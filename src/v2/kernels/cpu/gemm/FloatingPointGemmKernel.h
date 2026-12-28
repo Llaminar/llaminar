@@ -587,6 +587,45 @@ namespace llaminar2
                                 continue;
                             }
 #endif
+#if defined(__AVX2__) && defined(__FMA__)
+                            if (isa == ISALevel::AVX2 && N == 4)
+                            {
+                                const float *b0 = B;
+                                const float *b1 = B + static_cast<size_t>(K);
+                                const float *b2 = B + static_cast<size_t>(2) * K;
+                                const float *b3 = B + static_cast<size_t>(3) * K;
+                                __m256 acc0_lo = _mm256_setzero_ps(), acc0_hi = _mm256_setzero_ps();
+                                __m256 acc1_lo = _mm256_setzero_ps(), acc1_hi = _mm256_setzero_ps();
+                                __m256 acc2_lo = _mm256_setzero_ps(), acc2_hi = _mm256_setzero_ps();
+                                __m256 acc3_lo = _mm256_setzero_ps(), acc3_hi = _mm256_setzero_ps();
+                                for (int i = begin; i < end; i += 16)
+                                {
+                                    const __m256 av_lo = _mm256_loadu_ps(a_row + i);
+                                    acc0_lo = _mm256_fmadd_ps(av_lo, _mm256_loadu_ps(b0 + i), acc0_lo);
+                                    acc1_lo = _mm256_fmadd_ps(av_lo, _mm256_loadu_ps(b1 + i), acc1_lo);
+                                    acc2_lo = _mm256_fmadd_ps(av_lo, _mm256_loadu_ps(b2 + i), acc2_lo);
+                                    acc3_lo = _mm256_fmadd_ps(av_lo, _mm256_loadu_ps(b3 + i), acc3_lo);
+                                    const __m256 av_hi = _mm256_loadu_ps(a_row + i + 8);
+                                    acc0_hi = _mm256_fmadd_ps(av_hi, _mm256_loadu_ps(b0 + i + 8), acc0_hi);
+                                    acc1_hi = _mm256_fmadd_ps(av_hi, _mm256_loadu_ps(b1 + i + 8), acc1_hi);
+                                    acc2_hi = _mm256_fmadd_ps(av_hi, _mm256_loadu_ps(b2 + i + 8), acc2_hi);
+                                    acc3_hi = _mm256_fmadd_ps(av_hi, _mm256_loadu_ps(b3 + i + 8), acc3_hi);
+                                }
+                                alignas(32) float lanes[4][16];
+                                _mm256_store_ps(lanes[0], acc0_lo); _mm256_store_ps(lanes[0] + 8, acc0_hi);
+                                _mm256_store_ps(lanes[1], acc1_lo); _mm256_store_ps(lanes[1] + 8, acc1_hi);
+                                _mm256_store_ps(lanes[2], acc2_lo); _mm256_store_ps(lanes[2] + 8, acc2_hi);
+                                _mm256_store_ps(lanes[3], acc3_lo); _mm256_store_ps(lanes[3] + 8, acc3_hi);
+                                for (int col = 0; col < 4; ++col)
+                                {
+                                    float sum = lanes[col][0];
+                                    for (int l = 1; l < 16; ++l)
+                                        sum += lanes[col][l];
+                                    col_acc[col] += sum;
+                                }
+                                continue;
+                            }
+#endif
                             for (int col = 0; col < N; ++col)
                                 col_acc[col] += dotFP32Fixed16LaneRange(
                                     a_row, B + static_cast<size_t>(col) * K, begin, end, isa);
@@ -3833,7 +3872,8 @@ namespace llaminar2
              * from a historical `M<=4` size range would conflate execution mode
              * with shape and break as soon as speculative depth grows.
              */
-            if (fp32MatmulUsesSkinnyPrimitive(M, N, transpose_B))
+            if (fp32MatmulUsesSkinnyPrimitive(M, N, transpose_B) ||
+                usesFixedTreeSkinnyFP32(N, K, transpose_B))
                 return run_fp32_skinny_matmul(A, B, C, M, N, K, transpose_B, alpha, beta, bias);
 
             using dt = dnnl::memory::data_type;

@@ -2268,4 +2268,108 @@ TEST(Test__CpuRoutedExpertStorageCache, PipelineStageNonZeroGlobalLayerOwnership
     EXPECT_FALSE(cache->managesLayer(4));
 }
 
+TEST(Test__CpuRoutedExpertStorageCache, QFNGeometryTopK10LiveIoEstimateAndBoundedLruScan)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 64;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 32;
+    constexpr int kTopK = 10; // QFN top_k=10 (> legacy TokenPriorSlot::kMaxExperts=8)
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    for (int l = 0; l < 2; ++l)
+    {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        loader.addQ8_0Tensor(p + "ffn_gate_exps.weight", kDModel, kInter, kExperts, 200 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_up_exps.weight", kDModel, kInter, kExperts, 201 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_down_exps.weight", kInter, kDModel, kExperts, 202 + l * 10);
+    }
+    loader.finalizeBackingFile();
+
+    // 1. Tight SSD cache (32 slots across 64 logical experts, top_k_per_step = 20):
+    //    0.42 * 32 / 20 = 0.672 <= 1.0 => max_safe_draft_depth MUST cap to 1 to avoid thrashing!
+    {
+        MoERoutedExpertStoragePolicy policy;
+        policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+        policy.max_cached_experts = 32;
+        policy.io_threads = 2;
+        policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+
+        auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+            loader, 0, 2, kExperts, kDModel, kInter, kTopK);
+        auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+        auto pma = makePMAForGeometry(geom);
+        auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+        // Publish a draft horizon and execute two confirmed steps for token 42 routing all 10 experts.
+        const std::array<std::int32_t, 2> horizon{42, 43};
+        const std::array<float, 2> confs{1.0f, 0.90f};
+        const std::array<int, 10> exps10{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        const std::array<int, 16> verifier_exps{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+
+        cache->publishDraftHorizon(/*step_id=*/1u, /*verify_depth=*/1, horizon, confs);
+        {
+            auto b0 = cache->acquireLayerExperts(0, exps10, CpuRoutedExpertAccessPhase::Decode);
+            EXPECT_EQ(b0.experts().size(), 10u);
+            b0.release();
+        }
+        cache->observeLayerRouting(0, verifier_exps, /*row_count=*/2);
+
+        cache->publishDraftHorizon(/*step_id=*/2u, /*verify_depth=*/1, horizon, confs);
+        {
+            auto b1 = cache->acquireLayerExperts(0, exps10, CpuRoutedExpertAccessPhase::Decode);
+            EXPECT_EQ(b1.experts().size(), 10u);
+            b1.release();
+        }
+        cache->observeLayerRouting(0, exps10, /*row_count=*/1);
+
+        // Verify liveStepIoEstimate() produces valid portable latency, cross-row dedup, and tight safe cap.
+        const auto est = cache->liveStepIoEstimate();
+        EXPECT_TRUE(est.valid);
+        EXPECT_GT(est.avg_expert_io_us, 0.0);
+        EXPECT_GT(est.base_step_io_us, 0.0);
+        EXPECT_GT(est.marginal_row_io_us, 0.0);
+        EXPECT_GE(est.row_dedup_factor, 0.10);
+        EXPECT_LE(est.row_dedup_factor, 1.0);
+        EXPECT_EQ(est.max_safe_draft_depth, 1);
+
+        // Verify all 10 experts (including indices 8 and 9 beyond legacy kMaxExperts=8) survive eviction protection
+        // when token 42 is republished in the H-OPT horizon after 2 confirmations.
+        cache->publishDraftHorizon(/*step_id=*/3u, /*verify_depth=*/0, std::span<const std::int32_t>{horizon.data(), 1},
+                                   std::span<const float>{confs.data(), 1});
+        // Stream 12 unrelated experts on layer 1; none of layer 0's 10 confirmed horizon experts should be evicted
+        // while non-horizon slots remain available.
+        const std::array<int, 12> other_l1{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        auto bl1 = cache->acquireLayerExperts(1, other_l1, CpuRoutedExpertAccessPhase::Decode);
+        EXPECT_EQ(bl1.experts().size(), 12u);
+        bl1.release();
+        for (int e : exps10)
+            EXPECT_TRUE(cache->isResidentForTest(0, e)) << "Confirmed top_k=10 horizon expert " << e << " evicted";
+    }
+
+    // 2. Generous cache covering all 64 logical experts => max_safe_draft_depth == 15 (unrestricted).
+    {
+        MoERoutedExpertStoragePolicy policy;
+        policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+        policy.max_cached_experts = 64;
+        policy.io_threads = 2;
+        policy.prefetch_mode = MoERoutedExpertPrefetchMode::ExactOnly;
+
+        auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+            loader, 0, 2, kExperts, kDModel, kInter, kTopK);
+        auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+        auto pma = makePMAForGeometry(geom);
+        auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+        const std::array<int, 10> exps10{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        auto b = cache->acquireLayerExperts(0, exps10, CpuRoutedExpertAccessPhase::Decode);
+        EXPECT_EQ(b.experts().size(), 10u);
+        b.release();
+
+        const auto est = cache->liveStepIoEstimate();
+        EXPECT_TRUE(est.valid);
+        EXPECT_EQ(est.max_safe_draft_depth, 15);
+    }
+}
+
 } // namespace llaminar2::test

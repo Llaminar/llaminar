@@ -158,7 +158,7 @@ namespace llaminar2::cpu::qwen4exp
         }
 
     private:
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__) && defined(__FMA__)
         template <bool GPUAligned>
         LLAMINAR_COMPACT_INJECT_EXACT_FP
         static inline __m128 accumulateBlock128(
@@ -184,7 +184,9 @@ namespace llaminar2::cpu::qwen4exp
                 return _mm_fmadd_ps(dot_fp32, combined, acc);
             }
         }
+#endif
 
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         template <bool GPUAligned>
         void executeAVX512(const Q8_1Block *A_q8, float *out) const noexcept
         {
@@ -357,6 +359,74 @@ namespace llaminar2::cpu::qwen4exp
             std::memcpy(out, acc, static_cast<size_t>(live_n_) * sizeof(float));
         }
 
+#if defined(__AVX2__) && defined(__FMA__)
+        template <bool GPUAligned>
+        void executeAVX2(const Q8_1Block *A_q8, float *out) const noexcept
+        {
+            const int bpr = blocks_per_row_;
+            const int g4_count = bpr / 4;
+            const uint8_t *const w4_base = w_4blk_.data();
+            const float *const sc_base = scales_.data();
+            const __m128i kSignFlip = _mm_set1_epi8(static_cast<char>(0x80u));
+            __m128 fp = _mm_setzero_ps();
+
+            auto eval_block = [&](const uint8_t *w_groups_base, size_t group_stride,
+                                  const Q8_1Block &a, const float *sc_ptr) noexcept
+            {
+                __m256i acc_pairs = _mm256_setzero_si256();
+#pragma GCC unroll 8
+                for (int group = 0; group < 8; ++group)
+                {
+                    const __m128i wu = _mm_load_si128(
+                        reinterpret_cast<const __m128i *>(w_groups_base + static_cast<size_t>(group) * group_stride));
+                    const __m256i ws16 = _mm256_cvtepi8_epi16(_mm_xor_si128(wu, kSignFlip));
+                    const __m128i aw = _mm_set1_epi32(
+                        cpu::native_quantised::nativeActivationWord(a, group * 4));
+                    const __m256i as16 = _mm256_cvtepi8_epi16(aw);
+                    acc_pairs = _mm256_add_epi32(acc_pairs, _mm256_madd_epi16(ws16, as16));
+                }
+                // acc_pairs holds [c0_lo, c0_hi, c1_lo, c1_hi | c2_lo, c2_hi, c3_lo, c3_hi]
+                const __m128i lo = _mm256_castsi256_si128(acc_pairs);
+                const __m128i hi = _mm256_extracti128_si256(acc_pairs, 1);
+                const __m128i dots4 = _mm_hadd_epi32(lo, hi);
+                const __m128 dot_f = _mm_cvtepi32_ps(dots4);
+                const __m128 ws = _mm_load_ps(sc_ptr);
+                const __m128 as = _mm_set1_ps(cpu::native_quantised::nativeQuantisedFP16ScaleToFP32(a.d));
+                fp = accumulateBlock128<GPUAligned>(fp, dot_f, ws, as);
+            };
+
+            for (int g4 = 0; g4 < g4_count; ++g4)
+            {
+                const int kb0 = g4 * 4;
+                const uint8_t *const wp = w4_base + static_cast<size_t>(g4) * 512u;
+                if (g4 + 2 < g4_count)
+                {
+                    const char *const pf = reinterpret_cast<const char *>(wp + 1024u);
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf + 128, _MM_HINT_T0);
+                    _mm_prefetch(pf + 256, _MM_HINT_T0);
+                    _mm_prefetch(pf + 384, _MM_HINT_T0);
+                }
+                eval_block(wp + 0u, 64u, A_q8[kb0 + 0], sc_base + static_cast<size_t>(kb0 + 0) * 4u);
+                eval_block(wp + 16u, 64u, A_q8[kb0 + 1], sc_base + static_cast<size_t>(kb0 + 1) * 4u);
+                eval_block(wp + 32u, 64u, A_q8[kb0 + 2], sc_base + static_cast<size_t>(kb0 + 2) * 4u);
+                eval_block(wp + 48u, 64u, A_q8[kb0 + 3], sc_base + static_cast<size_t>(kb0 + 3) * 4u);
+            }
+
+            const int tail_start = g4_count * 4;
+            for (int kb = tail_start; kb < bpr; ++kb)
+            {
+                const int tb = kb - tail_start;
+                const uint8_t *const wt = w_tail_.data() + static_cast<size_t>(tb) * 128u;
+                eval_block(wt, 16u, A_q8[kb], sc_base + static_cast<size_t>(kb) * 4u);
+            }
+
+            alignas(16) float tmp4[4];
+            _mm_store_ps(tmp4, fp);
+            std::memcpy(out, tmp4, static_cast<size_t>(live_n_) * sizeof(float));
+        }
+#endif
+
         template <bool GPUAligned>
         void executePolicy(const Q8_1Block *A_q8, float *out, ISALevel isa) const noexcept
         {
@@ -364,6 +434,13 @@ namespace llaminar2::cpu::qwen4exp
             if (isa >= ISALevel::AVX512)
             {
                 executeAVX512<GPUAligned>(A_q8, out);
+                return;
+            }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+            if (isa >= ISALevel::AVX2)
+            {
+                executeAVX2<GPUAligned>(A_q8, out);
                 return;
             }
 #endif
@@ -398,24 +475,52 @@ namespace llaminar2::cpu::qwen4exp
         int local_c0,
         int global_c0) noexcept
     {
+        const ISALevel isa = activeISALevel();
 #if defined(__AVX512F__)
-        for (int i = 0; i < 64; i += 16)
+        if (isa >= ISALevel::AVX512)
         {
-            const int channel = global_c0 + i;
-            __m512 sum = _mm512_setzero_ps();
-            for (int branch = 0; branch < 4; ++branch)
+            for (int i = 0; i < 64; i += 16)
             {
-                const size_t goff = static_cast<size_t>(branch) * static_cast<size_t>(local_hidden) + local_c0 + i;
-                const size_t noff = static_cast<size_t>(branch) * static_cast<size_t>(hidden) + channel;
-                sum = _mm512_fmadd_ps(
-                    ::llaminar2::qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(local_up_gate + goff)),
-                    _mm512_loadu_ps(norm_in + noff), sum);
+                const int channel = global_c0 + i;
+                __m512 sum = _mm512_setzero_ps();
+                for (int branch = 0; branch < 4; ++branch)
+                {
+                    const size_t goff = static_cast<size_t>(branch) * static_cast<size_t>(local_hidden) + local_c0 + i;
+                    const size_t noff = static_cast<size_t>(branch) * static_cast<size_t>(hidden) + channel;
+                    sum = _mm512_fmadd_ps(
+                        ::llaminar2::qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(local_up_gate + goff)),
+                        _mm512_loadu_ps(norm_in + noff), sum);
+                }
+                const __m512 out_v = _mm512_mul_ps(sum, _mm512_set1_ps(0.25f));
+                _mm512_store_ps(tmp_mixed + i, out_v);
+                _mm512_storeu_ps(out_ptr + i, out_v);
             }
-            const __m512 out_v = _mm512_mul_ps(sum, _mm512_set1_ps(0.25f));
-            _mm512_store_ps(tmp_mixed + i, out_v);
-            _mm512_storeu_ps(out_ptr + i, out_v);
+            return;
         }
-#else
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (isa >= ISALevel::AVX2)
+        {
+            for (int i = 0; i < 64; i += 8)
+            {
+                const int channel = global_c0 + i;
+                __m256 sum = _mm256_setzero_ps();
+                for (int branch = 0; branch < 4; ++branch)
+                {
+                    const size_t goff = static_cast<size_t>(branch) * static_cast<size_t>(local_hidden) + local_c0 + i;
+                    const size_t noff = static_cast<size_t>(branch) * static_cast<size_t>(hidden) + channel;
+                    sum = _mm256_fmadd_ps(
+                        ::llaminar2::avx2::fast_sigmoid(_mm256_load_ps(local_up_gate + goff)),
+                        _mm256_loadu_ps(norm_in + noff), sum);
+                }
+                const __m256 out_v = _mm256_mul_ps(sum, _mm256_set1_ps(0.25f));
+                _mm256_store_ps(tmp_mixed + i, out_v);
+                _mm256_storeu_ps(out_ptr + i, out_v);
+            }
+            return;
+        }
+#endif
+        (void)isa;
         for (int i = 0; i < 64; ++i)
         {
             const int channel = global_c0 + i;
@@ -431,7 +536,6 @@ namespace llaminar2::cpu::qwen4exp
             tmp_mixed[i] = out_v;
             out_ptr[i] = out_v;
         }
-#endif
     }
 
     /**

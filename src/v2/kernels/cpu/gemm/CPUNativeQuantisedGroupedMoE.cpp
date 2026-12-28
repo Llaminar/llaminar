@@ -6219,13 +6219,27 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
     const BatchedPrequantizedProjectionDesc *const down_desc_ptr = down_descriptors.data();
     const int *const row_idx_ptr = router_row_indices.data();
 
+#if LLAMINAR_COMPILED_WITH_AMX
+    codebook_panels_amx::AMXWorkerRegionGuard gv_moe_amx_guard;
+#endif
+
     // Stage compact unique router Q8 activations into thread-private stack L1d in staggered
-    // order (up to M=8 at K=2048 -> 512 blocks = 18.4 KiB) to prevent 28-core L3 HitM snoop
-    // stalls immediately after quantization.
-    alignas(64) Q8_1Block local_router_q8[512];
+    // order, bounded dynamically by runtime L1d capacity (<= 3/4 L1d, up to 1024 blocks =
+    // 36.8 KiB covering QFN K=2560 at M=12) to prevent multi-core L3 HitM snoop stalls.
+    constexpr int kMaxLocalRouterBlocks = 1024;
+    static const size_t l1d_bytes = []() noexcept -> size_t {
+        const auto &obs = cpu_cache_observation();
+        const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                : static_cast<size_t>(cpu_l1_cache_size());
+        return std::max<size_t>(16u * 1024u, l1 > 0 ? l1 : size_t{32u * 1024u});
+    }();
+    const int l1_router_block_cap = std::min(
+        kMaxLocalRouterBlocks,
+        static_cast<int>(((l1d_bytes * 3u) / 4u) / sizeof(Q8_1Block)));
+    alignas(64) Q8_1Block local_router_q8[kMaxLocalRouterBlocks];
 #if defined(__AVX2__)
-    alignas(32) float local_router_scales[512];
-    alignas(32) int16_t local_router_lows[512];
+    alignas(32) float local_router_scales[kMaxLocalRouterBlocks];
+    alignas(32) int16_t local_router_lows[kMaxLocalRouterBlocks];
     bool have_local_router_aux = false;
 #endif
     const Q8_1Block *router_q8_ptr = unique_router_q8;
@@ -6237,7 +6251,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
         (max_unique_row >= 0 && router_q8_blocks_per_row > 0)
             ? (max_unique_row + 1) * router_q8_blocks_per_row
             : 0;
-    if (total_router_blocks > 0 && total_router_blocks <= 512)
+    if (total_router_blocks > 0 && total_router_blocks <= l1_router_block_cap)
     {
         const int tid = omp_get_thread_num();
         const int nt = std::max(1, omp_get_num_threads());

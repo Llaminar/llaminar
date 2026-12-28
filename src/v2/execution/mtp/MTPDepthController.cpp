@@ -250,6 +250,11 @@ namespace llaminar2
         mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
         mtp2_issued_drafts_ = 0;
         mtp2_transaction_per_hop_active_ = false;
+        ssd_extra_base_step_us_ = 0.0f;
+        ssd_extra_marginal_row_us_ = 0.0f;
+        ssd_ema_l_ = 0.0f;
+        ssd_ema_t_ = 0.0f;
+        ssd_lambda_ = 0.0f;
     }
 
     bool MTPDepthController::depthZeroProbeReady() const
@@ -291,10 +296,17 @@ namespace llaminar2
         mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
         mtp2_issued_drafts_ = 0;
         mtp2_transaction_per_hop_active_ = false;
+        ssd_extra_base_step_us_ = 0.0f;
+        ssd_extra_marginal_row_us_ = 0.0f;
+        ssd_ema_l_ = 0.0f;
+        ssd_ema_t_ = 0.0f;
+        ssd_lambda_ = 0.0f;
         std::fill(rejected_depths_.begin(), rejected_depths_.end(), uint8_t{0});
     }
 
-    void MTPDepthController::beginDraftTransaction() noexcept
+    void MTPDepthController::beginDraftTransaction(
+        float extra_ssd_base_step_us,
+        float extra_ssd_marginal_row_us) noexcept
     {
         mtp2_survival_ = 1.0f;
         mtp2_issued_drafts_ = 0;
@@ -304,6 +316,8 @@ namespace llaminar2
              config_.use_generated_policy &&
              mtp2_policy_.valid);
         mtp2_draft_conf_q15_.fill(0u);
+        ssd_extra_base_step_us_ = (extra_ssd_base_step_us > 0.0f) ? extra_ssd_base_step_us : 0.0f;
+        ssd_extra_marginal_row_us_ = (extra_ssd_marginal_row_us > 0.0f) ? extra_ssd_marginal_row_us : 0.0f;
     }
 
     bool MTPDepthController::afterDraftHop(int draft_slot, float confidence_q) noexcept
@@ -326,6 +340,18 @@ namespace llaminar2
             ? mtp2_policy_.pav.lookup(confidence_q)
             : std::clamp(confidence_q, 0.0f, 1.0f);
         mtp2_issued_drafts_ = static_cast<int>(issued);
+        if (ssd_extra_marginal_row_us_ > 0.0f)
+        {
+            const float ram_t0_us = (mtp2_entry_idx_ >= 0)
+                ? mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_entry_idx_, 0u)
+                : 0.0f;
+            const float eff_t0_us = ram_t0_us + ssd_extra_base_step_us_;
+            const float serial_floor_lam = (eff_t0_us > 0.0f) ? (1.0f / eff_t0_us) : mtp2_lambda_;
+            const float eff_lambda = (ssd_lambda_ > serial_floor_lam) ? ssd_lambda_ : serial_floor_lam;
+            const float eff_cut_us = mtp2_policy_.cuts.cutAt(issued) + ssd_extra_marginal_row_us_;
+            return mtp2::afterDraftHopScalar(
+                issued, min_d, max_d, calibrated_p, eff_lambda, eff_cut_us, mtp2_survival_);
+        }
         return mtp2::afterDraftHop(
             issued, min_d, max_d, calibrated_p, mtp2_lambda_, mtp2_policy_.cuts, mtp2_survival_);
     }
@@ -689,6 +715,27 @@ namespace llaminar2
                     mtp2_lambda_ = mtp2::clampRenewalRateToSerialFloor(next_lam, t0_us);
                 }
             }
+        }
+        if (observation.observed_step_us > 0.0f)
+        {
+            constexpr float kSsdEmaEta = 0.25f;
+            const float tokens_l = static_cast<float>(accepted_prefix + 1);
+            if (ssd_ema_t_ <= 0.0f)
+            {
+                ssd_ema_l_ = tokens_l;
+                ssd_ema_t_ = observation.observed_step_us;
+            }
+            else
+            {
+                ssd_ema_l_ = (1.0f - kSsdEmaEta) * ssd_ema_l_ + kSsdEmaEta * tokens_l;
+                ssd_ema_t_ = (1.0f - kSsdEmaEta) * ssd_ema_t_ + kSsdEmaEta * observation.observed_step_us;
+            }
+            const float raw_ssd_lam = (ssd_ema_t_ > 0.0f) ? (ssd_ema_l_ / ssd_ema_t_) : 0.0f;
+            const float t0_floor_us = (observation.observed_serial_t0_us > 0.0f)
+                ? observation.observed_serial_t0_us
+                : ((mtp2_entry_idx_ >= 0 ? mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_entry_idx_, 0u) : 0.0f) +
+                   ssd_extra_base_step_us_);
+            ssd_lambda_ = mtp2::clampRenewalRateToSerialFloor(raw_ssd_lam, t0_floor_us);
         }
         const int active_mtp2_issued = mtp2_issued_drafts_;
         const bool active_mtp2_per_hop = mtp2_transaction_per_hop_active_;

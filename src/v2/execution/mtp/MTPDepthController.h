@@ -105,6 +105,13 @@ namespace llaminar2
          * Measured progress policy and v3 trace export reject missing evidence.
          */
         std::optional<MTPPublicationWitness> publication;
+        /** Optional live measured wall-clock transaction duration (us) for
+         * SSD-backed MoE streaming where storage I/O dominates the frozen
+         * RAM-resident ledger. Zero preserves exact RAM/GPU ledger parity.
+         */
+        float observed_step_us = 0.0f;
+        /** Optional live serial 1-row baseline duration (us) including SSD I/O. */
+        float observed_serial_t0_us = 0.0f;
     };
 
     /**
@@ -218,8 +225,12 @@ namespace llaminar2
          * @brief Reset per-transaction Dynamic MTP 2.0 survival state before hop 0.
          *
          * Called by CPU execution before issuing draft hop 0 in Dynamic mode.
+         * Optional SSD I/O cost parameters are non-zero only when CPU MoE SSD
+         * streaming is active; zero preserves exact RAM/GPU ledger parity.
          */
-        void beginDraftTransaction() noexcept;
+        void beginDraftTransaction(
+            float extra_ssd_base_step_us = 0.0f,
+            float extra_ssd_marginal_row_us = 0.0f) noexcept;
 
         /**
          * @brief Evaluate Track 106 per-hop confidence stopping after draft hop
@@ -296,6 +307,11 @@ namespace llaminar2
         float mtp2_lambda_ = 0.00025f;
         int mtp2_issued_drafts_ = 0;
         bool mtp2_transaction_per_hop_active_ = false;
+        float ssd_extra_base_step_us_ = 0.0f;
+        float ssd_extra_marginal_row_us_ = 0.0f;
+        float ssd_ema_l_ = 0.0f;
+        float ssd_ema_t_ = 0.0f;
+        float ssd_lambda_ = 0.0f;
     };
 
 } // namespace llaminar2

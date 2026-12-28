@@ -532,12 +532,21 @@ namespace
         if (total_local_chunks <= 0)
             return;
 
-        constexpr int kMaxLocalQ8Blocks = 192;
+        constexpr int kMaxLocalQ8Blocks = 384;
+        static const size_t l1d_bytes = []() noexcept -> size_t {
+            const auto &obs = cpu_cache_observation();
+            const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                    : static_cast<size_t>(cpu_l1_cache_size());
+            return std::max<size_t>(16u * 1024u, l1 > 0 ? l1 : size_t{32u * 1024u});
+        }();
+        const int l1_block_cap = std::min(
+            kMaxLocalQ8Blocks,
+            static_cast<int>((l1d_bytes / 2u) / sizeof(Q8_1Block)));
         alignas(64) Q8_1Block local_q8[kMaxLocalQ8Blocks];
         const Q8_1Block *active_q8 = input_q8;
         const int nt = std::max(1, omp_get_num_threads());
         const int tid = omp_get_thread_num();
-        if (nt > 1 && max_k_blocks > 0 && max_k_blocks <= kMaxLocalQ8Blocks)
+        if (nt > 1 && max_k_blocks > 0 && max_k_blocks <= l1_block_cap)
         {
             const int start = (tid * max_k_blocks) / nt;
             for (int step = 0; step < max_k_blocks; ++step)
@@ -728,12 +737,21 @@ namespace
     {
         if (num_descs <= 0)
             return;
-        constexpr int kMaxLocalQ8Blocks = 192;
+        constexpr int kMaxLocalQ8Blocks = 384;
+        static const size_t l1d_bytes = []() noexcept -> size_t {
+            const auto &obs = cpu_cache_observation();
+            const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                    : static_cast<size_t>(cpu_l1_cache_size());
+            return std::max<size_t>(16u * 1024u, l1 > 0 ? l1 : size_t{32u * 1024u});
+        }();
+        const int l1_block_cap = std::min(
+            kMaxLocalQ8Blocks,
+            static_cast<int>((l1d_bytes / 2u) / sizeof(Q8_1Block)));
         alignas(64) Q8_1Block local_q8[kMaxLocalQ8Blocks];
         const Q8_1Block *active_q8 = input_q8;
         const int k_blocks = descs[0].packed ? descs[0].packed->blocks_per_row : 0;
         const int nt = std::max(1, omp_get_num_threads());
-        if (nt > 1 && k_blocks > 0 && k_blocks <= kMaxLocalQ8Blocks)
+        if (nt > 1 && k_blocks > 0 && k_blocks <= l1_block_cap)
         {
             const int tid = omp_get_thread_num();
             const int start = (tid * k_blocks) / nt;

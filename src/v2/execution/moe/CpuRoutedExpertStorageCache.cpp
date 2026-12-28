@@ -416,211 +416,217 @@ namespace
         const std::size_t row_off = static_cast<std::size_t>(expert_idx) * static_cast<std::size_t>(d_model);
         const std::size_t stride = static_cast<std::size_t>(d_model);
         const TensorType type = gate_weights.native_type();
-        int i = 0;
+        for (int r0 = 0; r0 < rows; r0 += 8)
+        {
+            const int chunk_rows = std::min(8, rows - r0);
+            const float *const chunk_hidden = hidden_rows + static_cast<std::size_t>(r0) * stride;
+            float *const chunk_out = out_scores + r0;
+            int i = 0;
 
-        if (type == TensorType::BF16)
-        {
-            const auto *w = static_cast<const std::uint16_t *>(gate_weights.raw_data()) + row_off;
+            if (type == TensorType::BF16)
+            {
+                const auto *w = static_cast<const std::uint16_t *>(gate_weights.raw_data()) + row_off;
 #if defined(__AVX512F__)
-            if (rows == 1)
-            {
-                __m512 s0 = _mm512_setzero_ps();
-                __m512 s1 = _mm512_setzero_ps();
-                for (; i + 32 <= d_model; i += 32)
+                if (chunk_rows == 1)
                 {
-                    const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
-                    const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i + 16));
-                    const __m512 wf0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b0), 16));
-                    const __m512 wf1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b1), 16));
-                    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i), wf0, s0);
-                    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i + 16), wf1, s1);
+                    __m512 s0 = _mm512_setzero_ps();
+                    __m512 s1 = _mm512_setzero_ps();
+                    for (; i + 32 <= d_model; i += 32)
+                    {
+                        const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
+                        const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i + 16));
+                        const __m512 wf0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b0), 16));
+                        const __m512 wf1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b1), 16));
+                        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + i), wf0, s0);
+                        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + i + 16), wf1, s1);
+                    }
+                    chunk_out[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
                 }
-                out_scores[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
-            }
-            else
-            {
-                __m512 acc[8];
-                for (int r = 0; r < rows; ++r)
-                    acc[r] = _mm512_setzero_ps();
-                for (; i + 16 <= d_model; i += 16)
+                else
                 {
-                    const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
-                    const __m512 wf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b), 16));
-                    for (int r = 0; r < rows; ++r)
-                        acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    __m512 acc[8];
+                    for (int r = 0; r < chunk_rows; ++r)
+                        acc[r] = _mm512_setzero_ps();
+                    for (; i + 16 <= d_model; i += 16)
+                    {
+                        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
+                        const __m512 wf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b), 16));
+                        for (int r = 0; r < chunk_rows; ++r)
+                            acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    }
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] = _mm512_reduce_add_ps(acc[r]);
                 }
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] = _mm512_reduce_add_ps(acc[r]);
-            }
 #elif defined(__AVX2__) && defined(__FMA__)
-            if (rows == 1)
-            {
-                __m256 s0 = _mm256_setzero_ps();
-                __m256 s1 = _mm256_setzero_ps();
-                for (; i + 16 <= d_model; i += 16)
+                if (chunk_rows == 1)
                 {
-                    const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
-                    const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i + 8));
-                    const __m256 wf0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
-                    const __m256 wf1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
-                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i), wf0, s0);
-                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i + 8), wf1, s1);
+                    __m256 s0 = _mm256_setzero_ps();
+                    __m256 s1 = _mm256_setzero_ps();
+                    for (; i + 16 <= d_model; i += 16)
+                    {
+                        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
+                        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i + 8));
+                        const __m256 wf0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+                        const __m256 wf1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
+                        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + i), wf0, s0);
+                        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + i + 8), wf1, s1);
+                    }
+                    chunk_out[0] = hsum256Ps(_mm256_add_ps(s0, s1));
                 }
-                out_scores[0] = hsum256Ps(_mm256_add_ps(s0, s1));
-            }
-            else
-            {
-                __m256 acc[8];
-                for (int r = 0; r < rows; ++r)
-                    acc[r] = _mm256_setzero_ps();
-                for (; i + 8 <= d_model; i += 8)
+                else
                 {
-                    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
-                    const __m256 wf = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16));
-                    for (int r = 0; r < rows; ++r)
-                        acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    __m256 acc[8];
+                    for (int r = 0; r < chunk_rows; ++r)
+                        acc[r] = _mm256_setzero_ps();
+                    for (; i + 8 <= d_model; i += 8)
+                    {
+                        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
+                        const __m256 wf = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16));
+                        for (int r = 0; r < chunk_rows; ++r)
+                            acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    }
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] = hsum256Ps(acc[r]);
                 }
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] = hsum256Ps(acc[r]);
-            }
 #endif
-            for (; i < d_model; ++i)
-            {
-                const float wf = simd::bf16_to_fp32(w[i]);
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] += hidden_rows[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+                for (; i < d_model; ++i)
+                {
+                    const float wf = simd::bf16_to_fp32(w[i]);
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] += chunk_hidden[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+                }
             }
-        }
-        else if (type == TensorType::FP16)
-        {
-            const auto *w = static_cast<const std::uint16_t *>(gate_weights.raw_data()) + row_off;
+            else if (type == TensorType::FP16)
+            {
+                const auto *w = static_cast<const std::uint16_t *>(gate_weights.raw_data()) + row_off;
 #if defined(__AVX512F__)
-            if (rows == 1)
-            {
-                __m512 s0 = _mm512_setzero_ps();
-                __m512 s1 = _mm512_setzero_ps();
-                for (; i + 32 <= d_model; i += 32)
+                if (chunk_rows == 1)
                 {
-                    const __m256i h0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
-                    const __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i + 16));
-                    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i), _mm512_cvtph_ps(h0), s0);
-                    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i + 16), _mm512_cvtph_ps(h1), s1);
+                    __m512 s0 = _mm512_setzero_ps();
+                    __m512 s1 = _mm512_setzero_ps();
+                    for (; i + 32 <= d_model; i += 32)
+                    {
+                        const __m256i h0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
+                        const __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i + 16));
+                        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + i), _mm512_cvtph_ps(h0), s0);
+                        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + i + 16), _mm512_cvtph_ps(h1), s1);
+                    }
+                    chunk_out[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
                 }
-                out_scores[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
-            }
-            else
-            {
-                __m512 acc[8];
-                for (int r = 0; r < rows; ++r)
-                    acc[r] = _mm512_setzero_ps();
-                for (; i + 16 <= d_model; i += 16)
+                else
                 {
-                    const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
-                    const __m512 wf = _mm512_cvtph_ps(h);
-                    for (int r = 0; r < rows; ++r)
-                        acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    __m512 acc[8];
+                    for (int r = 0; r < chunk_rows; ++r)
+                        acc[r] = _mm512_setzero_ps();
+                    for (; i + 16 <= d_model; i += 16)
+                    {
+                        const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
+                        const __m512 wf = _mm512_cvtph_ps(h);
+                        for (int r = 0; r < chunk_rows; ++r)
+                            acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    }
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] = _mm512_reduce_add_ps(acc[r]);
                 }
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] = _mm512_reduce_add_ps(acc[r]);
-            }
 #elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
-            if (rows == 1)
-            {
-                __m256 s0 = _mm256_setzero_ps();
-                __m256 s1 = _mm256_setzero_ps();
-                for (; i + 16 <= d_model; i += 16)
+                if (chunk_rows == 1)
                 {
-                    const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
-                    const __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i + 8));
-                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i), _mm256_cvtph_ps(h0), s0);
-                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i + 8), _mm256_cvtph_ps(h1), s1);
+                    __m256 s0 = _mm256_setzero_ps();
+                    __m256 s1 = _mm256_setzero_ps();
+                    for (; i + 16 <= d_model; i += 16)
+                    {
+                        const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
+                        const __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i + 8));
+                        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + i), _mm256_cvtph_ps(h0), s0);
+                        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + i + 8), _mm256_cvtph_ps(h1), s1);
+                    }
+                    chunk_out[0] = hsum256Ps(_mm256_add_ps(s0, s1));
                 }
-                out_scores[0] = hsum256Ps(_mm256_add_ps(s0, s1));
-            }
-            else
-            {
-                __m256 acc[8];
-                for (int r = 0; r < rows; ++r)
-                    acc[r] = _mm256_setzero_ps();
-                for (; i + 8 <= d_model; i += 8)
+                else
                 {
-                    const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
-                    const __m256 wf = _mm256_cvtph_ps(h);
-                    for (int r = 0; r < rows; ++r)
-                        acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    __m256 acc[8];
+                    for (int r = 0; r < chunk_rows; ++r)
+                        acc[r] = _mm256_setzero_ps();
+                    for (; i + 8 <= d_model; i += 8)
+                    {
+                        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
+                        const __m256 wf = _mm256_cvtph_ps(h);
+                        for (int r = 0; r < chunk_rows; ++r)
+                            acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    }
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] = hsum256Ps(acc[r]);
                 }
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] = hsum256Ps(acc[r]);
-            }
 #endif
-            for (; i < d_model; ++i)
-            {
-                const float wf = fp16_to_fp32(w[i]);
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] += hidden_rows[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+                for (; i < d_model; ++i)
+                {
+                    const float wf = fp16_to_fp32(w[i]);
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] += chunk_hidden[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+                }
             }
-        }
-        else if (type == TensorType::FP32)
-        {
-            const auto *w = static_cast<const float *>(gate_weights.raw_data()) + row_off;
+            else if (type == TensorType::FP32)
+            {
+                const auto *w = static_cast<const float *>(gate_weights.raw_data()) + row_off;
 #if defined(__AVX512F__)
-            if (rows == 1)
-            {
-                __m512 s0 = _mm512_setzero_ps();
-                __m512 s1 = _mm512_setzero_ps();
-                for (; i + 32 <= d_model; i += 32)
+                if (chunk_rows == 1)
                 {
-                    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i), _mm512_loadu_ps(w + i), s0);
-                    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i + 16), _mm512_loadu_ps(w + i + 16), s1);
+                    __m512 s0 = _mm512_setzero_ps();
+                    __m512 s1 = _mm512_setzero_ps();
+                    for (; i + 32 <= d_model; i += 32)
+                    {
+                        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + i), _mm512_loadu_ps(w + i), s0);
+                        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + i + 16), _mm512_loadu_ps(w + i + 16), s1);
+                    }
+                    chunk_out[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
                 }
-                out_scores[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
-            }
-            else
-            {
-                __m512 acc[8];
-                for (int r = 0; r < rows; ++r)
-                    acc[r] = _mm512_setzero_ps();
-                for (; i + 16 <= d_model; i += 16)
+                else
                 {
-                    const __m512 wf = _mm512_loadu_ps(w + i);
-                    for (int r = 0; r < rows; ++r)
-                        acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    __m512 acc[8];
+                    for (int r = 0; r < chunk_rows; ++r)
+                        acc[r] = _mm512_setzero_ps();
+                    for (; i + 16 <= d_model; i += 16)
+                    {
+                        const __m512 wf = _mm512_loadu_ps(w + i);
+                        for (int r = 0; r < chunk_rows; ++r)
+                            acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(chunk_hidden + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    }
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] = _mm512_reduce_add_ps(acc[r]);
                 }
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] = _mm512_reduce_add_ps(acc[r]);
-            }
 #elif defined(__AVX2__) && defined(__FMA__)
-            if (rows == 1)
-            {
-                __m256 s0 = _mm256_setzero_ps();
-                __m256 s1 = _mm256_setzero_ps();
-                for (; i + 16 <= d_model; i += 16)
+                if (chunk_rows == 1)
                 {
-                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i), _mm256_loadu_ps(w + i), s0);
-                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i + 8), _mm256_loadu_ps(w + i + 8), s1);
+                    __m256 s0 = _mm256_setzero_ps();
+                    __m256 s1 = _mm256_setzero_ps();
+                    for (; i + 16 <= d_model; i += 16)
+                    {
+                        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + i), _mm256_loadu_ps(w + i), s0);
+                        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + i + 8), _mm256_loadu_ps(w + i + 8), s1);
+                    }
+                    chunk_out[0] = hsum256Ps(_mm256_add_ps(s0, s1));
                 }
-                out_scores[0] = hsum256Ps(_mm256_add_ps(s0, s1));
-            }
-            else
-            {
-                __m256 acc[8];
-                for (int r = 0; r < rows; ++r)
-                    acc[r] = _mm256_setzero_ps();
-                for (; i + 8 <= d_model; i += 8)
+                else
                 {
-                    const __m256 wf = _mm256_loadu_ps(w + i);
-                    for (int r = 0; r < rows; ++r)
-                        acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    __m256 acc[8];
+                    for (int r = 0; r < chunk_rows; ++r)
+                        acc[r] = _mm256_setzero_ps();
+                    for (; i + 8 <= d_model; i += 8)
+                    {
+                        const __m256 wf = _mm256_loadu_ps(w + i);
+                        for (int r = 0; r < chunk_rows; ++r)
+                            acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(chunk_hidden + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                    }
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] = hsum256Ps(acc[r]);
                 }
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] = hsum256Ps(acc[r]);
-            }
 #endif
-            for (; i < d_model; ++i)
-            {
-                const float wf = w[i];
-                for (int r = 0; r < rows; ++r)
-                    out_scores[r] += hidden_rows[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+                for (; i < d_model; ++i)
+                {
+                    const float wf = w[i];
+                    for (int r = 0; r < chunk_rows; ++r)
+                        chunk_out[r] += chunk_hidden[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+                }
             }
         }
     }
@@ -1214,6 +1220,7 @@ struct CpuRoutedExpertStorageCache::Impl final
         std::size_t compact_layer = 0u;
         std::size_t flat_idx = 0u;
         std::uint64_t last_touch = 0u;
+        std::uint64_t protected_epoch = 0u;
         std::uint32_t pin_count = 0u;
         bool in_protected = false;
         bool in_lru = false;
@@ -1282,7 +1289,7 @@ struct CpuRoutedExpertStorageCache::Impl final
     /** @brief Compact preallocated online `(token_id, compact_layer) -> top-k experts` prior slot. */
     struct TokenPriorSlot
     {
-        static constexpr std::size_t kMaxExperts = 8u;
+        static constexpr std::size_t kMaxExperts = 16u;
         std::uint64_t tag = 0u; // bit 63 = valid, bits [62:16] = token_id, bits [15:0] = compact_layer
         std::array<std::uint16_t, kMaxExperts> experts{};
         std::uint8_t count = 0u;
@@ -1353,6 +1360,7 @@ struct CpuRoutedExpertStorageCache::Impl final
     double lrfu_step_mul = 1.0;
     double lrfu_phase_beta = 0.0;
     std::uint64_t lrfu_clock = 0u;
+    std::uint64_t batch_protect_epoch = 0u;
 
     // H-OPT (arXiv:2612.35846) finite-horizon next-use state & online zero-sidecar forecaster (protected by mutex).
     std::vector<ExpertHorizonEntry> horizon_entries;
@@ -1374,6 +1382,8 @@ struct CpuRoutedExpertStorageCache::Impl final
     std::vector<std::uint32_t> layer_window_samples;
     double expert_copy_cost_ns = 0.0;
     std::uint64_t copy_cost_sample_tick = 0u;
+    double row_dedup_ema = 0.75;
+    std::uint64_t row_dedup_samples = 0u;
     bool has_prev_layer_entry = false;
     std::size_t prev_layer_compact = 0u;
     std::chrono::steady_clock::time_point prev_layer_entry_tp{};
@@ -2135,6 +2145,25 @@ struct CpuRoutedExpertStorageCache::Impl final
         }
     }
 
+    /** @brief Stamp O(1) batch protection epoch on every currently resident expert in @p expert_ids (caller holds mutex). */
+    std::uint64_t stampProtectedBatchLocked(std::size_t compact, std::span<const int> expert_ids) noexcept
+    {
+        if (expert_ids.empty() || compact >= layer_lookup_base.size())
+            return 0u;
+        const std::uint64_t epoch = ++batch_protect_epoch;
+        const int num_experts = geometry.layers()[compact].num_experts;
+        const std::size_t base = layer_lookup_base[compact];
+        for (const int eid : expert_ids)
+        {
+            if (eid < 0 || eid >= num_experts)
+                continue;
+            const std::int32_t sidx = expert_to_slot[base + static_cast<std::size_t>(eid)];
+            if (sidx >= 0)
+                slots[static_cast<std::size_t>(sidx)].protected_epoch = epoch;
+        }
+        return epoch;
+    }
+
     /**
      * @brief Select and detach a victim slot from @p pool using H-OPT 3-Tier Finite-Horizon Next-Use
      *        Eviction with Phase-Aware LRFU tie-breaking (caller holds mutex).
@@ -2155,7 +2184,7 @@ struct CpuRoutedExpertStorageCache::Impl final
         int request_layer_idx,
         int request_expert_id,
         bool for_speculative,
-        const std::unordered_set<ExpertKey, ExpertKeyHash> *protected_batch_keys,
+        std::uint64_t protect_epoch = 0u,
         bool use_hopt_tiers = true,
         bool strict_prefetch_step = false,
         std::uint64_t candidate_step = kHoptInf) noexcept
@@ -2167,13 +2196,6 @@ struct CpuRoutedExpertStorageCache::Impl final
             pool.free_slots.pop_back();
             return idx;
         }
-
-        const auto isProtectedByBatch = [&](const ExpertSlot &s) -> bool
-        {
-            if (!protected_batch_keys || s.layer_idx < 0)
-                return false;
-            return protected_batch_keys->count(ExpertKey{s.layer_idx, s.expert_id}) > 0u;
-        };
 
         const std::size_t num_layers = std::max<std::size_t>(1u, geometry.layers().size());
         const auto cur_it = layer_to_compact.find(request_layer_idx);
@@ -2193,12 +2215,12 @@ struct CpuRoutedExpertStorageCache::Impl final
         bool best_is_unverified_spec = false;
         bool skipped_any_by_step = false;
 
-        for (std::uint32_t offset = 0u; offset < pool.slot_count; ++offset)
+        auto considerSlot = [&](std::uint32_t sidx) noexcept
         {
-            const std::uint32_t sidx = pool.first_slot + offset;
             const auto &s = slots[sidx];
-            if (s.pin_count > 0 || s.layer_idx < 0 || isProtectedByBatch(s))
-                continue;
+            if (s.pin_count > 0 || s.layer_idx < 0 ||
+                (protect_epoch != 0u && s.protected_epoch == protect_epoch))
+                return;
 
             int tier = 0;
             std::uint16_t sec_rank = 0u;
@@ -2235,13 +2257,16 @@ struct CpuRoutedExpertStorageCache::Impl final
             if (strict_prefetch_step && tier > 0 && candidate_step != kHoptInf && victim_step <= candidate_step)
             {
                 skipped_any_by_step = true;
-                continue;
+                return;
             }
 
+            // Branchless cyclic forward distance in [1, num_layers] (zero integer division).
             const std::size_t d_ahead =
                 (num_layers <= 1u)
                     ? 1u
-                    : (((s.compact_layer + num_layers - cur_compact - 1u) % num_layers) + 1u);
+                    : ((s.compact_layer > cur_compact)
+                           ? (s.compact_layer - cur_compact)
+                           : (s.compact_layer + num_layers - cur_compact));
             const double true_s =
                 (s.flat_idx < expert_scaled_score.size())
                     ? (expert_scaled_score[s.flat_idx] * inv_scale)
@@ -2307,6 +2332,41 @@ struct CpuRoutedExpertStorageCache::Impl final
                 best_expert_id = s.expert_id;
                 best_is_unverified_spec = is_unverified_spec;
             }
+        };
+
+        // For large slot pools (>512 slots), sample the coldest LRU tails first in O(1) bounded time
+        // instead of walking all 3K-5K slots under mutex on every eviction (which serialized OpenMP
+        // routing stages). Under H-OPT (`tiers_enabled`), any Tier-0 (non-horizon) victim strictly
+        // dominates every Tier-1/Tier-2 horizon slot anywhere in the pool; if no Tier-0 victim is
+        // found in the LRU tails, fall back to the exact full-pool scan so H-OPT Belady ordering
+        // across Tier-1/Tier-2 slots is never compromised.
+        if (pool.slot_count > 512u)
+        {
+            const std::uint32_t prob_budget =
+                (active_step_phase == CpuRoutedExpertAccessPhase::Prefill) ? 128u : 192u;
+            constexpr std::uint32_t kProtBudget = 64u;
+            std::uint32_t scanned = 0u;
+            for (std::int32_t cur = pool.probation.tail; cur >= 0 && scanned < prob_budget; ++scanned)
+            {
+                const std::int32_t prev = slots[static_cast<std::size_t>(cur)].prev;
+                considerSlot(static_cast<std::uint32_t>(cur));
+                cur = prev;
+            }
+            if (best_victim < 0 || (tiers_enabled && best_tier > 0))
+            {
+                scanned = 0u;
+                for (std::int32_t cur = pool.protected_lru.tail; cur >= 0 && scanned < kProtBudget; ++scanned)
+                {
+                    const std::int32_t prev = slots[static_cast<std::size_t>(cur)].prev;
+                    considerSlot(static_cast<std::uint32_t>(cur));
+                    cur = prev;
+                }
+            }
+        }
+        if (best_victim < 0 || (tiers_enabled && best_tier > 0))
+        {
+            for (std::uint32_t offset = 0u; offset < pool.slot_count; ++offset)
+                considerSlot(pool.first_slot + offset);
         }
 
         if (best_victim < 0)
@@ -3606,22 +3666,14 @@ struct CpuRoutedExpertStorageCache::Impl final
             if (poisoned || stop_requested)
                 return;
             // For exact layer prefetches (from MoERoutingStage before acquireLayerExpertsSplit),
-            // exclude every active expert in this batch so prefetching a miss never self-evicts
-            // a resident hit of the same layer. Do NOT advance hopt_logical_now here because
-            // publishDraftHorizon() also calls enqueuePrefetchInternal() for future layers (e.g.
-            // DSV4 hash-routed layers 0..2) before Layer 0 enters.
-            std::unordered_set<ExpertKey, ExpertKeyHash> exact_exclude;
-            const std::unordered_set<ExpertKey, ExpertKeyHash> *exclude_ptr = nullptr;
-            if (!is_speculative && expert_ids.size() > 1u)
-            {
-                exact_exclude.reserve(expert_ids.size() * 2u);
-                for (const int eid : expert_ids)
-                {
-                    if (eid >= 0 && eid < num_experts)
-                        exact_exclude.insert(ExpertKey{layer_idx, eid});
-                }
-                exclude_ptr = &exact_exclude;
-            }
+            // stamp every active resident expert in this batch with an O(1) protect_epoch so
+            // prefetching a miss never self-evicts a resident hit of the same layer. Do NOT
+            // advance hopt_logical_now here because publishDraftHorizon() also calls
+            // enqueuePrefetchInternal() for future layers (e.g. DSV4 hash-routed layers 0..2).
+            const std::uint64_t protect_epoch =
+                (!is_speculative && expert_ids.size() > 1u)
+                    ? stampProtectedBatchLocked(compact, expert_ids)
+                    : 0u;
             // Bound speculative backlog so stale cross-layer guesses never starve upcoming layers.
             const std::size_t max_spec_queue = static_cast<std::size_t>(geometry.policy().io_threads) * 8u;
             for (const int expert_id : expert_ids)
@@ -3638,7 +3690,7 @@ struct CpuRoutedExpertStorageCache::Impl final
                     continue; // Already in-flight.
 
                 const auto victim = tryAcquireVictimSlotLocked(
-                    class_idx, layer_idx, expert_id, is_speculative, exclude_ptr,
+                    class_idx, layer_idx, expert_id, is_speculative, protect_epoch,
                     /*use_hopt_tiers=*/true,
                     /*strict_prefetch_step=*/strict_step,
                     candidate_step);
@@ -3716,7 +3768,7 @@ struct CpuRoutedExpertStorageCache::Impl final
             const auto victim = tryAcquireVictimSlotLocked(
                 class_idx, cand.layer_idx, cand.expert_id,
                 /*for_speculative=*/!cand.is_exact_hash,
-                nullptr,
+                /*protect_epoch=*/0u,
                 /*use_hopt_tiers=*/true,
                 /*strict_prefetch_step=*/true,
                 cand.step);
@@ -4104,6 +4156,7 @@ CpuRoutedExpertStorageCache::SplitExpertAcquisition CpuRoutedExpertStorageCache:
             }
         }
 
+        std::uint64_t protect_epoch = impl_->stampProtectedBatchLocked(compact, unique_experts);
         bool woke_workers = false;
         for (const int eid : miss_eids)
         {
@@ -4175,7 +4228,7 @@ CpuRoutedExpertStorageCache::SplitExpertAcquisition CpuRoutedExpertStorageCache:
                 }
 
                 victim = impl_->tryAcquireVictimSlotLocked(
-                    class_idx, layer_idx, eid, /*for_speculative=*/false, &batch_keys, use_hopt_tiers);
+                    class_idx, layer_idx, eid, /*for_speculative=*/false, protect_epoch, use_hopt_tiers);
                 if (victim.has_value())
                     break;
 
@@ -4213,6 +4266,7 @@ CpuRoutedExpertStorageCache::SplitExpertAcquisition CpuRoutedExpertStorageCache:
                 if (impl_->io_ring.active())
                     impl_->notifyAllRepackWorkers();
                 impl_->completion_cv.wait(lock);
+                protect_epoch = impl_->stampProtectedBatchLocked(compact, unique_experts);
             }
             if (resolved_existing)
                 continue;
@@ -4395,6 +4449,7 @@ CpuRoutedExpertStorageCache::PinnedExpertBatch CpuRoutedExpertStorageCache::acqu
         }
 
         // Pass 2: join in-flight prefetches or allocate victim slots for misses.
+        std::uint64_t protect_epoch = impl_->stampProtectedBatchLocked(compact, unique_experts);
         bool woke_workers = false;
         for (const std::size_t pos : miss_positions)
         {
@@ -4471,7 +4526,7 @@ CpuRoutedExpertStorageCache::PinnedExpertBatch CpuRoutedExpertStorageCache::acqu
                 }
 
                 victim = impl_->tryAcquireVictimSlotLocked(
-                    class_idx, layer_idx, eid, /*for_speculative=*/false, &batch_keys, use_hopt_tiers);
+                    class_idx, layer_idx, eid, /*for_speculative=*/false, protect_epoch, use_hopt_tiers);
                 if (victim.has_value())
                     break;
 
@@ -4511,6 +4566,7 @@ CpuRoutedExpertStorageCache::PinnedExpertBatch CpuRoutedExpertStorageCache::acqu
                     impl_->notifyAllRepackWorkers();
                 // Wait for an in-flight background prefetch to complete and release its load pin.
                 impl_->completion_cv.wait(lock);
+                protect_epoch = impl_->stampProtectedBatchLocked(compact, unique_experts);
             }
             if (resolved_existing)
                 continue;
@@ -4904,22 +4960,25 @@ void CpuRoutedExpertStorageCache::publishDraftHorizon(
     }
     else if (impl_->geometry.policy().speculativePrefetchEnabled() && j0_exact_batches.empty())
     {
-        // Score-routed models (e.g. Qwen4): overlap Layer 0 attention/GDN with earliest
+        // Score-routed models (e.g. Qwen4 / QFN): overlap Layer 0 attention/GDN with earliest
         // high-confidence j == 0 online-prior horizon candidates under strict step eligibility.
         bool woke = false;
         {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             if (!impl_->horizon_candidates.empty() && !impl_->poisoned && !impl_->stop_requested)
             {
+                const int first_top_k = impl_->geometry.layers().empty() ? 8 : impl_->geometry.layers()[0].top_k;
+                const std::size_t j0_cap = std::clamp<std::size_t>(static_cast<std::size_t>(first_top_k), 8u, 16u);
+                const int j0_budget = std::clamp<int>(first_top_k / 2, 4, 8);
                 std::vector<Impl::HorizonCandidate> early_j0;
-                early_j0.reserve(8u);
+                early_j0.reserve(j0_cap);
                 for (const auto &c : impl_->horizon_candidates)
                 {
-                    if (c.step == base_step && early_j0.size() < 8u)
+                    if (c.step == base_step && early_j0.size() < j0_cap)
                         early_j0.push_back(c);
                 }
                 if (!early_j0.empty())
-                    woke = impl_->dispatchHoptPrefetchLocked(early_j0, /*budget=*/4);
+                    woke = impl_->dispatchHoptPrefetchLocked(early_j0, /*budget=*/j0_budget);
             }
         }
         if (woke)
@@ -4978,10 +5037,10 @@ void CpuRoutedExpertStorageCache::observeLayerRouting(
 
     if (phase != CpuRoutedExpertAccessPhase::Prefill)
     {
-        // Keep the last step's selected experts (deduplicated, bounded to 2*top_k) for Signal 3 persistence.
+        // Keep the last step's selected experts (deduplicated, bounded to min(2*top_k, 24)) for Signal 3 persistence.
         auto &prev = impl_->last_layer_experts[compact_l];
         prev.clear();
-        const std::size_t cap = static_cast<std::size_t>(std::min(top_k * 2, 16));
+        const std::size_t cap = static_cast<std::size_t>(std::min(top_k * 2, 24));
         for (int r = 0; r < rows && prev.size() < cap; ++r)
         {
             const int *row = routing_expert_ids + static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k);
@@ -4990,6 +5049,40 @@ void CpuRoutedExpertStorageCache::observeLayerRouting(
                 const int eid = row[k];
                 if (std::find(prev.begin(), prev.end(), eid) == prev.end())
                     prev.push_back(eid);
+            }
+        }
+        // Measure live cross-row expert deduplication on multi-row verifier batches
+        // (zero hardcoded constants for liveStepIoEstimate marginal row cost).
+        if (phase == CpuRoutedExpertAccessPhase::Verifier && rows >= 2 && rows <= 16)
+        {
+            std::array<int, 256> uniq{};
+            std::size_t uniq_count = 0u;
+            const int total = std::min(rows * top_k, static_cast<int>(uniq.size()));
+            for (int idx = 0; idx < total; ++idx)
+            {
+                const int eid = routing_expert_ids[idx];
+                bool seen = false;
+                for (std::size_t u = 0u; u < uniq_count; ++u)
+                {
+                    if (uniq[u] == eid)
+                    {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen && uniq_count < uniq.size())
+                    uniq[uniq_count++] = eid;
+            }
+            const double extra_experts = std::max(0.0, static_cast<double>(uniq_count) - static_cast<double>(top_k));
+            const double denom = static_cast<double>(rows - 1) * static_cast<double>(top_k);
+            if (denom > 0.0)
+            {
+                const double ratio = std::clamp(extra_experts / denom, 0.10, 1.0);
+                if (impl_->row_dedup_samples == 0u)
+                    impl_->row_dedup_ema = ratio;
+                else
+                    impl_->row_dedup_ema = 0.95 * impl_->row_dedup_ema + 0.05 * ratio;
+                ++impl_->row_dedup_samples;
             }
         }
     }
@@ -5007,7 +5100,7 @@ void CpuRoutedExpertStorageCache::prefetchSpeculativeFromHidden(
     const bool has_next = managesLayer(next_layer);
     Impl::ScoreRoutedLayerBinding binding{};
     bool have_next_router = false;
-    if (hidden_fp32 && rows > 0 && rows <= 8 && d_model > 0)
+    if (hidden_fp32 && rows > 0 && rows <= 16 && d_model > 0)
     {
         std::lock_guard<std::mutex> lock(impl_->prefetch_reg_mutex);
         if (has_next)
@@ -5063,7 +5156,7 @@ void CpuRoutedExpertStorageCache::prefetchSpeculativeFromHidden(
     if (k <= 0)
         return;
 
-    // 1. Project hidden @ W_gate_{next_layer}^T once across all rows <= 8 using reused thread_local
+    // 1. Project hidden @ W_gate_{next_layer}^T once across all rows <= 16 using reused thread_local
     //    flat scratch (zero per-layer heap allocations / hash maps), collecting BOTH top-k
     //    (H-OPT Tier 2) and secondary ranks k..4k-1 (H-OPT Tier 1).
     const int n_exp = binding.num_experts;
@@ -5084,7 +5177,7 @@ void CpuRoutedExpertStorageCache::prefetchSpeculativeFromHidden(
 
     for (int e = 0; e < n_exp; ++e)
     {
-        float row_dots[8]{};
+        float row_dots[16]{};
         routerRowDotBatch(hidden_fp32, rows, d_model, *binding.gate_weights, e, row_dots);
         const float bias_e = readBiasElement(binding.score_bias, e);
         for (int r = 0; r < rows; ++r)
@@ -5352,6 +5445,7 @@ void CpuRoutedExpertStorageCache::resetForReplay(bool clear_cached_slots)
                 slot.compact_layer = 0u;
                 slot.flat_idx = 0u;
                 slot.last_touch = 0u;
+                slot.protected_epoch = 0u;
                 slot.in_protected = false;
                 slot.in_lru = false;
                 slot.loaded_by_speculative = false;
@@ -5365,6 +5459,7 @@ void CpuRoutedExpertStorageCache::resetForReplay(bool clear_cached_slots)
         std::fill(impl_->expert_scaled_score.begin(), impl_->expert_scaled_score.end(), 0.0);
         impl_->lrfu_scale = 1.0;
         impl_->lrfu_clock = 0u;
+        impl_->batch_protect_epoch = 0u;
         impl_->counters.resident_slots = 0u;
 
         // Reset H-OPT horizon, online token prior, and prefetch controller cleanly.
@@ -5383,6 +5478,8 @@ void CpuRoutedExpertStorageCache::resetForReplay(bool clear_cached_slots)
         std::fill(impl_->layer_window_samples.begin(), impl_->layer_window_samples.end(), 0u);
         impl_->expert_copy_cost_ns = 0.0;
         impl_->copy_cost_sample_tick = 0u;
+        impl_->row_dedup_ema = 0.75;
+        impl_->row_dedup_samples = 0u;
         for (auto &tp : impl_->token_priors)
             tp = Impl::TokenPriorSlot{};
         for (auto &le : impl_->last_layer_experts)
@@ -5412,6 +5509,73 @@ bool CpuRoutedExpertStorageCache::isResidentForTest(int layer_idx, int expert_id
     const std::size_t fidx = impl_->layer_lookup_base[compact] + static_cast<std::size_t>(expert_id);
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return fidx < impl_->expert_to_slot.size() && impl_->expert_to_slot[fidx] >= 0;
+}
+
+CpuRoutedExpertStorageCache::LiveStepIoEstimate
+CpuRoutedExpertStorageCache::liveStepIoEstimate() const noexcept
+{
+    LiveStepIoEstimate est{};
+    if (!impl_)
+        return est;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    double avg_expert_ns = impl_->expert_copy_cost_ns;
+    if (!(avg_expert_ns > 0.0) && impl_->counters.storage_reads > 0u && impl_->counters.storage_io_wait_ns > 0u)
+    {
+        avg_expert_ns = static_cast<double>(impl_->counters.storage_io_wait_ns) /
+                        static_cast<double>(impl_->counters.storage_reads);
+    }
+    if (!(avg_expert_ns > 0.0))
+        return est;
+
+    std::size_t total_top_k_per_step = 0u;
+    std::size_t total_logical_experts = 0u;
+    for (const auto &spec : impl_->geometry.layers())
+    {
+        total_top_k_per_step += static_cast<std::size_t>(std::max(0, spec.top_k));
+        total_logical_experts += static_cast<std::size_t>(std::max(0, spec.num_experts));
+    }
+    if (total_top_k_per_step == 0u)
+        return est;
+
+    const std::uint64_t dec_hits = impl_->counters.cache_hits_decode + impl_->counters.cache_hits_verifier;
+    const std::uint64_t dec_misses = impl_->counters.cache_misses_decode + impl_->counters.cache_misses_verifier;
+    const std::uint64_t dec_total = dec_hits + dec_misses;
+    double miss_rate = 0.0;
+    if (dec_total >= total_top_k_per_step)
+    {
+        miss_rate = static_cast<double>(dec_misses) / static_cast<double>(dec_total);
+    }
+    else
+    {
+        const double cap_frac = (total_logical_experts > 0u)
+            ? std::min(1.0, static_cast<double>(impl_->geometry.totalSlots()) /
+                                static_cast<double>(total_logical_experts))
+            : 1.0;
+        miss_rate = std::clamp(1.0 - std::min(0.95, 2.5 * cap_frac), 0.05, 0.85);
+    }
+    const double avg_expert_us = avg_expert_ns * 1e-3;
+    const double dedup = std::clamp(impl_->row_dedup_ema, 0.10, 1.0);
+    const std::size_t total_slots = impl_->geometry.totalSlots();
+    int safe_depth = 15;
+    if (total_slots < total_logical_experts)
+    {
+        // Keep a single verifier step's unique expert footprint within <= 42% of total cache slots
+        // so wide speculative batches never evict the hot temporal working set (Belady thrash cliff).
+        const double ratio = (0.42 * static_cast<double>(total_slots)) /
+                             static_cast<double>(total_top_k_per_step);
+        if (ratio <= 1.0)
+            safe_depth = 1;
+        else
+            safe_depth = std::clamp(static_cast<int>(std::floor((ratio - 1.0) / dedup)), 1, 15);
+    }
+    est.avg_expert_io_us = avg_expert_us;
+    est.miss_rate = miss_rate;
+    est.row_dedup_factor = dedup;
+    est.base_step_io_us = static_cast<double>(total_top_k_per_step) * miss_rate * avg_expert_us;
+    est.marginal_row_io_us = est.base_step_io_us * dedup;
+    est.max_safe_draft_depth = safe_depth;
+    est.valid = (est.marginal_row_io_us > 0.0);
+    return est;
 }
 
 CpuRoutedExpertStorageStats CpuRoutedExpertStorageCache::stats() const

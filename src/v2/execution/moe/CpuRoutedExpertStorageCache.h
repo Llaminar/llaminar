@@ -472,6 +472,26 @@ namespace llaminar2
         /** @brief Test-only helper: inspect whether `(layer_idx, expert_id)` is currently resident in RAM. */
         [[nodiscard]] bool isResidentForTest(int layer_idx, int expert_id) const noexcept;
 
+        /** @brief Live portable per-step SSD I/O latency estimate for adaptive speculative stopping. */
+        struct LiveStepIoEstimate
+        {
+            double base_step_io_us = 0.0;    ///< Estimated SSD I/O wall time (us) for 1 decode row (d=0).
+            double marginal_row_io_us = 0.0; ///< Estimated incremental SSD I/O wall time (us) per extra verifier row.
+            double miss_rate = 0.0;          ///< Live decode+verifier miss rate in [0, 1].
+            double avg_expert_io_us = 0.0;   ///< Live mean NVMe+repack time per missed expert (us).
+            double row_dedup_factor = 0.75;  ///< Live measured incremental unique experts per extra row / top_k.
+            int max_safe_draft_depth = 15;   ///< Cache-capacity-safe verifier draft cap avoiding single-step thrashing.
+            bool valid = false;              ///< True once live storage latency observations exist.
+        };
+
+        /**
+         * @brief Estimate live SSD I/O latency per 1-row step and per marginal verifier row.
+         *
+         * Derived strictly from runtime-measured storage wait/repack timings, live cache miss
+         * rate, and measured cross-row expert deduplication (zero hardcoded device constants).
+         */
+        [[nodiscard]] LiveStepIoEstimate liveStepIoEstimate() const noexcept;
+
         /** @return Coherent snapshot of lifetime storage, cache, and prefetch telemetry. */
         [[nodiscard]] CpuRoutedExpertStorageStats stats() const;
 

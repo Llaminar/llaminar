@@ -338,10 +338,11 @@ public:
            p_.kv.keys.q81_hadamard_basis==kv_hadamard::KVHadamardBasis::None &&
            p_.kv.values.q81_hadamard_basis==kv_hadamard::KVHadamardBasis::None)
         {
-            if(rowCount==4 && headCount<=8)
+            if(rowCount==4)
             {
                 switch(headCount)
                 {
+                case 12: return executeHeadGroupMultiRowAVX512<12,4>(rowBegin,headBegin);
                 case 8: return executeHeadGroupMultiRowAVX512<8,4>(rowBegin,headBegin);
                 case 6: return executeHeadGroupMultiRowAVX512<6,4>(rowBegin,headBegin);
                 case 4: return executeHeadGroupMultiRowAVX512<4,4>(rowBegin,headBegin);
@@ -365,16 +366,68 @@ public:
                 default: break;
                 }
             }
-            else if(rowCount==3 && headCount<=8)
+            else if(rowCount==3)
             {
                 switch(headCount)
                 {
+                case 12: return executeHeadGroupMultiRowAVX512<12,3>(rowBegin,headBegin);
                 case 8: return executeHeadGroupMultiRowAVX512<8,3>(rowBegin,headBegin);
                 case 6: return executeHeadGroupMultiRowAVX512<6,3>(rowBegin,headBegin);
                 case 4: return executeHeadGroupMultiRowAVX512<4,3>(rowBegin,headBegin);
                 case 3: return executeHeadGroupMultiRowAVX512<3,3>(rowBegin,headBegin);
                 case 2: return executeHeadGroupMultiRowAVX512<2,3>(rowBegin,headBegin);
                 case 1: return executeHeadGroupMultiRowAVX512<1,3>(rowBegin,headBegin);
+                default: break;
+                }
+            }
+        }
+#endif
+#if defined(__AVX2__)
+        if(rowCount>=2 && isa_==ISALevel::AVX2 &&
+           !detail::isRotated(p_.kv.keys) && !detail::isRotated(p_.kv.values) &&
+           !p_.kv_rotation &&
+           p_.kv.keys.q81_hadamard_basis==kv_hadamard::KVHadamardBasis::None &&
+           p_.kv.values.q81_hadamard_basis==kv_hadamard::KVHadamardBasis::None)
+        {
+            if(rowCount==4)
+            {
+                switch(headCount)
+                {
+                case 12: return executeHeadGroupMultiRowAVX2<12,4>(rowBegin,headBegin);
+                case 8: return executeHeadGroupMultiRowAVX2<8,4>(rowBegin,headBegin);
+                case 6: return executeHeadGroupMultiRowAVX2<6,4>(rowBegin,headBegin);
+                case 4: return executeHeadGroupMultiRowAVX2<4,4>(rowBegin,headBegin);
+                case 3: return executeHeadGroupMultiRowAVX2<3,4>(rowBegin,headBegin);
+                case 2: return executeHeadGroupMultiRowAVX2<2,4>(rowBegin,headBegin);
+                case 1: return executeHeadGroupMultiRowAVX2<1,4>(rowBegin,headBegin);
+                default: break;
+                }
+            }
+            else if(rowCount==3)
+            {
+                switch(headCount)
+                {
+                case 12: return executeHeadGroupMultiRowAVX2<12,3>(rowBegin,headBegin);
+                case 8: return executeHeadGroupMultiRowAVX2<8,3>(rowBegin,headBegin);
+                case 6: return executeHeadGroupMultiRowAVX2<6,3>(rowBegin,headBegin);
+                case 4: return executeHeadGroupMultiRowAVX2<4,3>(rowBegin,headBegin);
+                case 3: return executeHeadGroupMultiRowAVX2<3,3>(rowBegin,headBegin);
+                case 2: return executeHeadGroupMultiRowAVX2<2,3>(rowBegin,headBegin);
+                case 1: return executeHeadGroupMultiRowAVX2<1,3>(rowBegin,headBegin);
+                default: break;
+                }
+            }
+            else if(rowCount==2)
+            {
+                switch(headCount)
+                {
+                case 12: return executeHeadGroupMultiRowAVX2<12,2>(rowBegin,headBegin);
+                case 8: return executeHeadGroupMultiRowAVX2<8,2>(rowBegin,headBegin);
+                case 6: return executeHeadGroupMultiRowAVX2<6,2>(rowBegin,headBegin);
+                case 4: return executeHeadGroupMultiRowAVX2<4,2>(rowBegin,headBegin);
+                case 3: return executeHeadGroupMultiRowAVX2<3,2>(rowBegin,headBegin);
+                case 2: return executeHeadGroupMultiRowAVX2<2,2>(rowBegin,headBegin);
+                case 1: return executeHeadGroupMultiRowAVX2<1,2>(rowBegin,headBegin);
                 default: break;
                 }
             }
@@ -966,16 +1019,23 @@ private:
             }
         }
 
-        // Phase 3: Shared-prefix T=16 L1d V-tile accumulation + per-row tail in exact ascending i order.
+        // Phase 3: Shared-prefix L1d-adaptive V-tile accumulation + per-row tail in exact ascending i order.
+        const int v_tile_rows = []() noexcept -> int {
+            const auto &obs = cpu_cache_observation();
+            const std::size_t l1 = obs.private_l1d_bytes ? static_cast<std::size_t>(obs.private_l1d_bytes)
+                                                         : static_cast<std::size_t>(cpu_l1_cache_size());
+            const std::size_t l1_eff = l1 > 0 ? l1 : std::size_t{32u * 1024u};
+            return std::clamp(static_cast<int>((l1_eff / 3u) / (256u * sizeof(float))), 8, 16);
+        }();
         withDecoder(values_,kvHead,[&](const auto&decoder)
         {
             if constexpr(!std::remove_cvref_t<decltype(decoder)>::rotatedBasis)
             {
-                constexpr int kVTile=16;
-                alignas(64) float v_tile[kVTile][256];
-                for(int i0=0;i0<common;i0+=kVTile)
+                constexpr int kMaxVTile=16;
+                alignas(64) float v_tile[kMaxVTile][256];
+                for(int i0=0;i0<common;i0+=v_tile_rows)
                 {
-                    const int tile_len=std::min(kVTile,common-i0);
+                    const int tile_len=std::min(v_tile_rows,common-i0);
                     for(int ti=0;ti<tile_len;++ti)
                     {
                         if(i0+ti+2<common)
@@ -1029,9 +1089,9 @@ private:
                 // Per-row tail V accumulation for tokens [common..counts[r]).
                 for(int r=0;r<R;++r)
                 {
-                    for(int i0=common;i0<counts[r];i0+=kVTile)
+                    for(int i0=common;i0<counts[r];i0+=v_tile_rows)
                     {
-                        const int tile_len=std::min(kVTile,counts[r]-i0);
+                        const int tile_len=std::min(v_tile_rows,counts[r]-i0);
                         for(int ti=0;ti<tile_len;++ti)
                         {
                             const auto source=decoder.row(detail::physicalRow(selected[r][i0+ti],origin0,capacity0));
@@ -1061,6 +1121,324 @@ private:
                             {
                                 _mm512_storeu_ps(outputs[r][h]+c,acc0[h]);
                                 _mm512_storeu_ps(outputs[r][h]+c+16,acc1[h]);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Phase 4: Optional output gate, finiteness validation, and traffic observations.
+        for(int r=0;r<R;++r)
+        {
+            const int row=rowBegin+r;
+            const int cnt=counts[r];
+            for(int h=0;h<HeadCount;++h)
+            {
+                const int rowHead=row*p_.query_heads+headBegin+h;
+                float*output=outputs[r][h];
+                for(int c=0;c<256;++c)
+                {
+                    if(p_.gate)
+                    {const auto gate=p_.gate[std::size_t(rowHead)*256+c];if(!std::isfinite(gate))native::rejectCodec();output[c]*=1.0f/(1.0f+std::exp(-gate));}
+                    if(!std::isfinite(output[c]))native::rejectCodec();
+                }
+                if(p_.observations)p_.observations[rowHead]={std::uint64_t(cnt)*256,std::uint64_t(cnt)*256,std::uint32_t(cnt)};
+            }
+        }
+    }
+#endif
+
+#if defined(__AVX2__)
+    /** @brief AVX2 shared-prefix multi-row QSA executor (2..4 consecutive rows sharing 1 KV head).
+     *
+     * Decodes each shared-prefix K row ONCE into L1d (`k_dec[256]`) and scores all `R` rows
+     * in <=6-head register blocks, then decodes each runtime L1d-bounded V tile ONCE into L1d
+     * (`v_tile[v_tile_rows][256]`) and accumulates all `R` rows in exact ascending token order
+     * with <=15 live YMM registers (zero spills). 0-ULP bitwise identical to `R` independent
+     * calls to @ref executeHeadGroupFixed on AVX2.
+     */
+    template<int HeadCount, int R>
+    void executeHeadGroupMultiRowAVX2(int rowBegin,int headBegin)const noexcept
+    {
+        static_assert(HeadCount>=1&&HeadCount<=12&&R>=2&&R<=4);
+        const int kvHead=(p_.query_head_start+headBegin)/p_.gqa_group_size-p_.kv_head_start;
+        if((p_.query_head_start+headBegin+HeadCount-1)/p_.gqa_group_size-p_.kv_head_start!=kvHead)native::rejectCodec();
+
+        int counts[R];
+        const std::int32_t*selected[R];
+        int origin0=0,capacity0=0;
+        bool same_mapping=true;
+        int min_count=QwenSparseSelected;
+        int max_count=0;
+        for(int r=0;r<R;++r)
+        {
+            const int row=rowBegin+r;
+            counts[r]=p_.selected_count[row];
+            if(counts[r]<=0||counts[r]>QwenSparseSelected)native::rejectCodec();
+            selected[r]=p_.selected+std::size_t(row)*QwenSparseSelected;
+            int org=0,cap=0;
+            if(!detail::resolveMapping(p_.kv,replay_,row,p_.token_capacity,org,cap))native::rejectCodec();
+            if(r==0){origin0=org;capacity0=cap;}
+            else if(org!=origin0||cap!=capacity0)same_mapping=false;
+            min_count=std::min(min_count,counts[r]);
+            max_count=std::max(max_count,counts[r]);
+        }
+        if(!same_mapping||min_count<16)
+        {
+            for(int r=0;r<R;++r)executeHeadGroupFixed<HeadCount>(rowBegin+r,headBegin);
+            return;
+        }
+
+        int common=0;
+        {
+            const int vec_end=min_count&~7;
+            for(;common<vec_end;common+=8)
+            {
+                const __m256i v0=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(selected[0]+common));
+                __m256i all_eq=_mm256_set1_epi32(-1);
+                for(int r=1;r<R;++r)
+                    all_eq=_mm256_and_si256(all_eq,_mm256_cmpeq_epi32(v0,_mm256_loadu_si256(reinterpret_cast<const __m256i*>(selected[r]+common))));
+                const unsigned mask=static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(all_eq)));
+                if(mask!=0xffu)
+                {
+                    common+=std::countr_zero((~mask)&0xffu);
+                    goto prefix_done_avx2;
+                }
+            }
+            for(;common<min_count;++common)
+            {
+                const std::int32_t tok=selected[0][common];
+                bool ok=true;
+                for(int r=1;r<R;++r)if(selected[r][common]!=tok){ok=false;break;}
+                if(!ok)break;
+            }
+        }
+    prefix_done_avx2:
+        if(common<16)
+        {
+            for(int r=0;r<R;++r)executeHeadGroupFixed<HeadCount>(rowBegin+r,headBegin);
+            return;
+        }
+
+        const float*queries[R][HeadCount];
+        float*outputs[R][HeadCount];
+        for(int r=0;r<R;++r)
+        {
+            const int row=rowBegin+r;
+            for(int h=0;h<HeadCount;++h)
+            {
+                const int rowHead=row*p_.query_heads+headBegin+h;
+                queries[r][h]=p_.query+std::size_t(rowHead)*256;
+                outputs[r][h]=p_.output+std::size_t(rowHead)*256;
+            }
+        }
+
+        constexpr std::size_t kMaxHeadStride=(static_cast<std::size_t>(QwenSparseSelected)+15u)&~std::size_t{15u};
+        const std::size_t stride=(static_cast<std::size_t>(max_count)+15u)&~std::size_t{15u};
+        alignas(32) float logits_buf[R*HeadCount*kMaxHeadStride];
+        auto logitsRow=[&](int r,int h)noexcept -> float*
+        {
+            return logits_buf+static_cast<std::size_t>(r*HeadCount+h)*stride;
+        };
+        float maximum[R][HeadCount];
+        for(int r=0;r<R;++r)
+            for(int h=0;h<HeadCount;++h)maximum[r][h]=-std::numeric_limits<float>::infinity();
+
+        // Phase 1: Shared-prefix K-scoring — decode each K row ONCE into L1d (1 KiB).
+        withDecoder(keys_,kvHead,[&](const auto&decoder)
+        {
+            alignas(32) float k_dec[256];
+            for(int i=0;i<common;++i)
+            {
+                if(i+2<common)
+                {
+                    const auto*pb=decoder.row(detail::physicalRow(selected[0][i+2],origin0,capacity0)).rawBytes();
+                    _mm_prefetch(reinterpret_cast<const char*>(pb),_MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(pb+128),_MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(pb+256),_MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(pb+384),_MM_HINT_T0);
+                }
+                const auto nativeRow=decoder.row(detail::physicalRow(selected[0][i],origin0,capacity0));
+                for(int c=0;c<256;c+=8)
+                    native::store8(&k_dec[c],nativeRow.read(c));
+                for(int r=0;r<R;++r)
+                {
+                    for(int half=0;half<HeadCount;half+=6)
+                    {
+                        const int chunk=std::min(6,HeadCount-half);
+                        native::Fragment8 totals[6];
+                        for(int h=0;h<chunk;++h)totals[h]=native::zero8();
+                        for(int c=0;c<256;c+=8)
+                        {
+                            const auto k=native::load8(&k_dec[c]);
+                            for(int h=0;h<chunk;++h)
+                                totals[h]=native::fma8(totals[h],native::load8(queries[r][half+h]+c),k);
+                        }
+                        for(int h=0;h<chunk;++h)
+                        {
+                            const float s=native::fold8(totals[h])*0.0625f;
+                            if(!std::isfinite(s))native::rejectCodec();
+                            logitsRow(r,half+h)[i]=s;
+                            maximum[r][half+h]=std::max(maximum[r][half+h],s);
+                        }
+                    }
+                }
+            }
+            for(int r=0;r<R;++r)
+            {
+                for(int i=common;i<counts[r];++i)
+                {
+                    const auto nativeRow=decoder.row(detail::physicalRow(selected[r][i],origin0,capacity0));
+                    for(int c=0;c<256;c+=8)
+                        native::store8(&k_dec[c],nativeRow.read(c));
+                    for(int half=0;half<HeadCount;half+=6)
+                    {
+                        const int chunk=std::min(6,HeadCount-half);
+                        native::Fragment8 totals[6];
+                        for(int h=0;h<chunk;++h)totals[h]=native::zero8();
+                        for(int c=0;c<256;c+=8)
+                        {
+                            const auto k=native::load8(&k_dec[c]);
+                            for(int h=0;h<chunk;++h)
+                                totals[h]=native::fma8(totals[h],native::load8(queries[r][half+h]+c),k);
+                        }
+                        for(int h=0;h<chunk;++h)
+                        {
+                            const float s=native::fold8(totals[h])*0.0625f;
+                            if(!std::isfinite(s))native::rejectCodec();
+                            logitsRow(r,half+h)[i]=s;
+                            maximum[r][half+h]=std::max(maximum[r][half+h],s);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Phase 2: Exact per-(row, head) softmax.
+        for(int r=0;r<R;++r)
+        {
+            const int cnt=counts[r];
+            for(int h=0;h<HeadCount;++h)
+            {
+                float*lr=logitsRow(r,h);
+                float denominator=0.0f;
+                const float m=maximum[r][h];
+                for(int i=0;i<cnt;++i){lr[i]=std::exp(lr[i]-m);denominator+=lr[i];}
+                if(!std::isfinite(denominator)||denominator<=0.0f)native::rejectCodec();
+                for(int i=0;i<cnt;++i)lr[i]/=denominator;
+            }
+        }
+
+        // Phase 3: Runtime L1d-bounded shared V-tile accumulation + per-row tail in exact ascending i order.
+        const int v_tile_rows = []() noexcept -> int {
+            const auto &obs = cpu_cache_observation();
+            const std::size_t l1 = obs.private_l1d_bytes ? static_cast<std::size_t>(obs.private_l1d_bytes)
+                                                         : static_cast<std::size_t>(cpu_l1_cache_size());
+            const std::size_t l1_eff = l1 > 0 ? l1 : std::size_t{32u * 1024u};
+            return std::clamp(static_cast<int>((l1_eff / 3u) / (256u * sizeof(float))), 8, 16);
+        }();
+        withDecoder(values_,kvHead,[&](const auto&decoder)
+        {
+            if constexpr(!std::remove_cvref_t<decltype(decoder)>::rotatedBasis)
+            {
+                constexpr int kMaxVTile=16;
+                alignas(32) float v_tile[kMaxVTile][256];
+                for(int i0=0;i0<common;i0+=v_tile_rows)
+                {
+                    const int tile_len=std::min(v_tile_rows,common-i0);
+                    for(int ti=0;ti<tile_len;++ti)
+                    {
+                        if(i0+ti+2<common)
+                        {
+                            const auto*pb=decoder.row(detail::physicalRow(selected[0][i0+ti+2],origin0,capacity0)).rawBytes();
+                            _mm_prefetch(reinterpret_cast<const char*>(pb),_MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(pb+128),_MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(pb+256),_MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(pb+384),_MM_HINT_T0);
+                        }
+                        const auto source=decoder.row(detail::physicalRow(selected[0][i0+ti],origin0,capacity0));
+                        for(int c=0;c<256;c+=8)
+                            native::store8(&v_tile[ti][c],source.read(c));
+                    }
+                    for(int r=0;r<R;++r)
+                    {
+                        for(int half=0;half<HeadCount;half+=6)
+                        {
+                            const int chunk=std::min(6,HeadCount-half);
+                            for(int c=0;c<256;c+=16)
+                            {
+                                native::Fragment8 acc0[6],acc1[6];
+                                if(i0==0)
+                                {
+                                    for(int h=0;h<chunk;++h){acc0[h]=native::zero8();acc1[h]=native::zero8();}
+                                }
+                                else
+                                {
+                                    for(int h=0;h<chunk;++h)
+                                    {
+                                        acc0[h]=native::load8(outputs[r][half+h]+c);
+                                        acc1[h]=native::load8(outputs[r][half+h]+c+8);
+                                    }
+                                }
+                                for(int ti=0;ti<tile_len;++ti)
+                                {
+                                    const auto v0=native::load8(&v_tile[ti][c]);
+                                    const auto v1=native::load8(&v_tile[ti][c+8]);
+                                    for(int h=0;h<chunk;++h)
+                                    {
+                                        const auto prob=native::broadcast8(logitsRow(r,half+h)[i0+ti]);
+                                        acc0[h]=native::fma8(acc0[h],prob,v0);
+                                        acc1[h]=native::fma8(acc1[h],prob,v1);
+                                    }
+                                }
+                                for(int h=0;h<chunk;++h)
+                                {
+                                    native::store8(outputs[r][half+h]+c,acc0[h]);
+                                    native::store8(outputs[r][half+h]+c+8,acc1[h]);
+                                }
+                            }
+                        }
+                    }
+                }
+                for(int r=0;r<R;++r)
+                {
+                    for(int i0=common;i0<counts[r];i0+=v_tile_rows)
+                    {
+                        const int tile_len=std::min(v_tile_rows,counts[r]-i0);
+                        for(int ti=0;ti<tile_len;++ti)
+                        {
+                            const auto source=decoder.row(detail::physicalRow(selected[r][i0+ti],origin0,capacity0));
+                            for(int c=0;c<256;c+=8)
+                                native::store8(&v_tile[ti][c],source.read(c));
+                        }
+                        for(int half=0;half<HeadCount;half+=6)
+                        {
+                            const int chunk=std::min(6,HeadCount-half);
+                            for(int c=0;c<256;c+=16)
+                            {
+                                native::Fragment8 acc0[6],acc1[6];
+                                for(int h=0;h<chunk;++h)
+                                {
+                                    acc0[h]=native::load8(outputs[r][half+h]+c);
+                                    acc1[h]=native::load8(outputs[r][half+h]+c+8);
+                                }
+                                for(int ti=0;ti<tile_len;++ti)
+                                {
+                                    const auto v0=native::load8(&v_tile[ti][c]);
+                                    const auto v1=native::load8(&v_tile[ti][c+8]);
+                                    for(int h=0;h<chunk;++h)
+                                    {
+                                        const auto prob=native::broadcast8(logitsRow(r,half+h)[i0+ti]);
+                                        acc0[h]=native::fma8(acc0[h],prob,v0);
+                                        acc1[h]=native::fma8(acc1[h],prob,v1);
+                                    }
+                                }
+                                for(int h=0;h<chunk;++h)
+                                {
+                                    native::store8(outputs[r][half+h]+c,acc0[h]);
+                                    native::store8(outputs[r][half+h]+c+8,acc1[h]);
+                                }
                             }
                         }
                     }

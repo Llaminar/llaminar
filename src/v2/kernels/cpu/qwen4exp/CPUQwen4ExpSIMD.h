@@ -228,6 +228,13 @@ inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gat
 #if defined(__AVX512F__)
     if (vectorWidth == 16 && (hidden % 256) == 0)
     {
+        // When streaming large prefill rows and the updated branch fits comfortably in
+        // thread-private L1d, stage `val` in L1d and stream `out` and `norm` with NT
+        // stores to cut 2x Read-For-Ownership DRAM traffic (matching the AVX2 path).
+        const bool nt = use_nt_stores && hidden <= 4096 &&
+            ((reinterpret_cast<std::uintptr_t>(out) & 63u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(norm) & 63u) == 0u);
+        alignas(64) float val_l1[4096];
         const __m512 vgate = _mm512_set1_ps(gate);
         const __m512 vzero = _mm512_setzero_ps();
         __m512 acc[16];
@@ -242,7 +249,15 @@ inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gat
                 const int off = seg + b * 16;
                 const __m512 upd = _mm512_fmadd_ps(vgate, _mm512_loadu_ps(blk + off), vzero);
                 const __m512 val = _mm512_add_ps(_mm512_loadu_ps(res + off), upd);
-                _mm512_storeu_ps(out + off, val);
+                if (nt)
+                {
+                    _mm512_store_ps(val_l1 + off, val);
+                    _mm512_stream_ps(out + off, val);
+                }
+                else
+                {
+                    _mm512_storeu_ps(out + off, val);
+                }
                 acc[b] = _mm512_fmadd_ps(val, val, acc[b]);
             }
         }
@@ -261,11 +276,15 @@ inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gat
                 partial[lane] += partial[lane + stride];
         const float inverse = 1.0f / std::sqrt(partial[0] / static_cast<float>(hidden) + epsilon);
         const __m512 vinv = _mm512_set1_ps(inverse);
+        const float *const src = nt ? val_l1 : out;
         for (int c = 0; c < hidden; c += 16)
         {
-            _mm512_storeu_ps(norm + c,
-                _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(out + c), vinv),
-                              _mm512_loadu_ps(gain + c)));
+            const __m512 nv = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(src + c), vinv),
+                                            _mm512_loadu_ps(gain + c));
+            if (nt)
+                _mm512_stream_ps(norm + c, nv);
+            else
+                _mm512_storeu_ps(norm + c, nv);
         }
         return;
     }

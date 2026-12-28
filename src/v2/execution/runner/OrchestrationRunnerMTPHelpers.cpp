@@ -705,7 +705,9 @@ namespace llaminar2
         int accepted_speculative_prefix,
         bool budget_limited,
         bool rollback,
-        const MTPPublicationWitness &publication)
+        const MTPPublicationWitness &publication,
+        float observed_step_us,
+        float observed_serial_t0_us)
     {
         if (!mtp_depth_controller_)
         {
@@ -721,6 +723,8 @@ namespace llaminar2
             .rollback = rollback,
             .newly_emitted_tokens = publication.newlyEmittedTokens(),
             .publication = publication,
+            .observed_step_us = observed_step_us,
+            .observed_serial_t0_us = observed_serial_t0_us,
         };
         if (trace && mtp_stats_.verifier_runs == 1)
             publishCPUDepthTransactionTraceInitial(*mtp_depth_controller_,
