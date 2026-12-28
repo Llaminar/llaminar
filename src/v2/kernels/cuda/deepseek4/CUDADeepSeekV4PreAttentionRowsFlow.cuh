@@ -62,7 +62,7 @@ namespace llaminar2::deepseek4::cuda
         {
             using Schedule = decode_flow::PreAttentionSchedule;
             const unsigned heads = unsigned(sparse.attention.heads), largest = heads > decode_flow::kResidualWorkers ? heads : decode_flow::kResidualWorkers;
-            return !(!rows || rows > decode_flow::PreAttentionRowsSchedule::kMaxRows || !roles.admits(heads) || roles.query < largest * rows ||
+            return !(!rows || rows > decode_flow::PreAttentionRowsSchedule::kMaxRows || !roles.admits(heads) || roles.query < largest ||
                 after.a.groups != int(Schedule::kGroups) || after.a.rank != 1024 || after.columns != 4096 ||
                 args.normalized.projections[0].columns != 1024 || args.normalized.projections[1].columns != 512 || args.bottleneck.count != (Selected ? 2u : 1u) ||
                 args.bottleneck.projections[0].columns != 16384 || (Selected && args.bottleneck.projections[1].columns != 8192));
@@ -125,7 +125,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     };
     constexpr unsigned kKept = 3, kKeptAt = sizeof(ValueBank);
     static_assert(kKeptAt + kKept * sizeof(KeptValues) + 64u <= decode_flow::kSharedBytes); // The last 64 bytes hold the slots of a key tile.
-    static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kOutputBlocks)); // More blocks than that share them.
+    static_assert(kMaxRows * kValueBlocks <= (kKept + 1u) * (Schedule::kMinimumGrid - kOutputBlocks)); // A block's 4th value job spills to Bank::extraKept.
+    static_assert(sizeof(KeptValues) == sizeof(Bank::extraKept[0]) && kValueBlocks == 64u);
 
     /** @brief The rows of this launch, their banks and their launch numbers. */
     struct Forward
@@ -801,15 +802,21 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto holder = [&] { return b() >= roles().early + Schedule::kRowBlocks ? roles().holder(b()) : ~0u; };
         if (holder() < residual::kWorkers * rows)
         {
-            const unsigned row = holder() / residual::kWorkers, worker = holder() % residual::kWorkers;
+            // Residual mix/collapse synchronize across all 32 workers of one row, so process rows in waves of floor(roles.query / 32).
+            const unsigned rowStride = max(1u, roles().query / residual::kWorkers) * residual::kWorkers;
             auto &bank = *reinterpret_cast<residual::Scratch *>(storage);
             const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
-            const auto &own = all[row];
-            if (own.prior) residual::update(writeOf(args, own), weights, worker, bank, residual::Arriving{own.priorSum, own.prior, own.routed}, [&] { all.common().hint(Streams); });
-            else residual::loadStreams(own.streams, weights, worker, bank, [&] { all.common().hint(Streams); });
-            residual::mix(banks[row].residual, all.tag(row), worker, bank);
-            residual::collapse(readOf(args, own), banks[row].residual, all.tag(row), worker, bank);
-            all.phase(row).arrive(Hidden);
+#pragma unroll 1
+            for (unsigned task = holder(); task < residual::kWorkers * rows; task += rowStride)
+            {
+                const unsigned row = task / residual::kWorkers, worker = task % residual::kWorkers;
+                const auto &own = all[row];
+                if (own.prior) residual::update(writeOf(args, own), weights, worker, bank, residual::Arriving{own.priorSum, own.prior, own.routed}, [&] { all.common().hint(Streams); });
+                else residual::loadStreams(own.streams, weights, worker, bank, [&] { all.common().hint(Streams); });
+                residual::mix(banks[row].residual, all.tag(row), worker, bank);
+                residual::collapse(readOf(args, own), banks[row].residual, all.tag(row), worker, bank);
+                all.phase(row).arrive(Hidden);
+            }
         }
         else if (holder() != ~0u && RowsSchedule::stateUnit(roles(), scoring(), b()) == RowsSchedule::kNone)
             all.common().await(Streams, residual::kWorkers * rows); // As in the one-row program: weights that are needed later do not compete with the streams.
@@ -951,13 +958,17 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         if (holder() < heads * rows)
         {
-            const unsigned row = holder() / heads, task = holder() % heads;
-            const auto head = fixedHead<512, true, ActivationQuant::None>(headOf(args.queryFinish, all[row], all[row].query));
-            const HeadConstants constants = headConstants(head);
             all.common().await(QueryB, Schedule::kQueryPanels);
-            finishHead(head, task, constants, scratch.head);
-            splitQueryHead(attentionOf(sparseArgs.attention, all[row]), task, scratch.head);
-            all.phase(row).arrive(Heads);
+#pragma unroll 1
+            for (unsigned htask = holder(); htask < heads * rows; htask += roles().query)
+            {
+                const unsigned row = htask / heads, task = htask % heads;
+                const auto head = fixedHead<512, true, ActivationQuant::None>(headOf(args.queryFinish, all[row], all[row].query));
+                const HeadConstants constants = headConstants(head);
+                finishHead(head, task, constants, scratch.head);
+                splitQueryHead(attentionOf(sparseArgs.attention, all[row]), task, scratch.head);
+                all.phase(row).arrive(Heads);
+            }
         }
         // ---- work beside the critical path
         const auto mainState = [&](unsigned r) {
@@ -1167,7 +1178,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             continue;
                         }
                         auto &bank = *reinterpret_cast<ValueBank *>(storage);
-                        auto &kept = reinterpret_cast<KeptValues *>(storage + kKeptAt)[parked(frame.kept)];
+                        const unsigned keptSlot = parked(frame.kept);
+                        auto &kept = keptSlot < kKept
+                            ? reinterpret_cast<KeptValues *>(storage + kKeptAt)[keptSlot]
+                            : *reinterpret_cast<KeptValues *>(banks[now()].extraKept[task()]);
                         float m = 0.f, l = 0.f, o[4] = {};
                         awaitRows(plan(), now(), 0, plan().strip.live);
                         if (Selected) awaitEntries(now()); // A value task reads one slice of every row.

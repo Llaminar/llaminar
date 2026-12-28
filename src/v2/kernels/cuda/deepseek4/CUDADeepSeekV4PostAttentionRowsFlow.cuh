@@ -212,7 +212,7 @@ namespace
                             if (!threadIdx.x && reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(a.experts.routes).source) != s.bank) __trap();
                         phase.arrive(Ranked);
                     }
-                    else if (kind < Rows::kSwiGLU)
+                    else if (kind < Rows::kCoefficients)
                     {
                         const unsigned packer = kind - Rows::kFirstPacker;
                         float gain[4];

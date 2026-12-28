@@ -8,7 +8,7 @@ namespace llaminar2::deepseek4::cuda
     static_assert(sizeof(DecodeIngressArgs) + sizeof(ResidentSparseDecode) + sizeof(DecodeOutputArgs) + sizeof(decode_flow::PreAttentionWeights) +
                   sizeof(PreAttentionRowTable) + 32u < 32764u);
     /** Shared memory of one block: the slab of the one-row program and the launch numbers of the rows. */
-    inline constexpr unsigned kRowsSharedBytes = decode_flow::kSharedBytes + 144u;
+    inline constexpr unsigned kRowsSharedBytes = decode_flow::kSharedBytes + 256u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
     static_assert(sizeof(pre_attention_rows::Frame) <= kRowsSharedBytes - decode_flow::kSharedBytes);
 #endif
@@ -194,7 +194,7 @@ namespace llaminar2::deepseek4::cuda
                                             : reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowWindowOrHCA);
         const auto admitted = Native::prepare(device, function, backend::kThreads, kRowsSharedBytes, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
         const auto roles = decode_flow::PreAttentionSchedule::of(first.liveOutputBlocks, first.indexed ? 64u : 0u);
-        require(admitted.maximumGrid() >= first.liveOutputBlocks && roles.query >= 32u * count, "the device does not keep a block resident for every job");
+        require(admitted.maximumGrid() >= first.liveOutputBlocks && roles.query >= 32u, "the device does not keep a block resident for every job");
         return NativeAttentionRowsGrid(std::make_shared<const Impl>(Impl{admitted, base.ingress,
             ResidentSparseDecode{first.attention, first.raw, first.indexed.value_or(CompetitiveShortlist{}), first.rows.groups, first.admittedContext, first.visit},
             base.output, first.exact, table, first.flow, count, first.liveOutputBlocks, workspaceGeneration, {rows.begin(), rows.end()}}));
