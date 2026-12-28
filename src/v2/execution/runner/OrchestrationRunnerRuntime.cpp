@@ -2881,7 +2881,15 @@ namespace llaminar2
         {
             std::string error;
             if (!openGPULowerTier(window->arithmeticIdentity(), std::move(wakeup), error)) return setError(error);
-            serving_session_ = std::make_unique<GPUServingSession>(*window, kServingWaitingRequests, admitted_gpu_serving_->most_steps, gpu_lower_tier_.get(), plan_.runtime.mtp);
+            MTPRuntimeConfig session_mtp = plan_.runtime.mtp;
+            if (plan_.speculation && !session_mtp.enabled &&
+                plan_.speculation->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost)
+            {
+                session_mtp.depth_policy.mode = MTPDepthPolicyMode::Dynamic;
+                session_mtp.depth_policy.min_depth = 1;
+                session_mtp.depth_policy.max_depth = plan_.speculation->comparisons();
+            }
+            serving_session_ = std::make_unique<GPUServingSession>(*window, kServingWaitingRequests, admitted_gpu_serving_->most_steps, gpu_lower_tier_.get(), session_mtp);
             return true;
         }
         std::string error;

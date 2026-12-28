@@ -1193,4 +1193,59 @@ TEST(Test__ServingStepRulesReplay, PressureTakesTheOldestPrefixFromItsEnd)
     EXPECT_EQ(play(1, 81), 80u) << "this one was used later";
     EXPECT_EQ(play(2, 81), 16u) << "only its first page is left";
 }
+
+TEST(Test__ServingStepRulesReplay, DynamicPolicyCapsDraftsByLiveDecodersToFitOneBody)
+{
+    using namespace llaminar2::serving_step;
+    using namespace llaminar2::sampling_math;
+    // 8 seats, most_body_rows = 8, most_drafts = 5.
+    ToySession session(8, 128);
+    session.state.most_body_rows = 8;
+    session.state.most_drafts = 5;
+    session.state.block_drafts = 5;
+    std::vector<std::int32_t> policies(8 * kDeviceGenerationControlCount, 0);
+    for (int i = 0; i < 8; ++i)
+    {
+        auto *p = policies.data() + i * kDeviceGenerationControlCount;
+        p[kDeviceGenerationControlDepthPolicyMode] = static_cast<std::int32_t>(DeviceGenerationPolicyMode::Dynamic);
+        p[kDeviceGenerationControlCurrentDraftDepth] = 5;
+    }
+    session.state.depth_policies = policies.data();
+    const auto makeSeat = [&](std::uint64_t id) {
+        Seat s{};
+        s.id = id;
+        s.order = static_cast<std::uint32_t>(id);
+        s.prompt_tokens = 4;
+        s.max_output = 32;
+        s.permitted = 32;
+        s.drafts = 5;
+        return s;
+    };
+    const auto makeReady = [&](std::uint32_t seat) {
+        ASSERT_TRUE(admit(session.state, seat, makeSeat(seat + 1)));
+        ASSERT_TRUE(llaminar2::serving_pages::grantAppend(session.state.pages, seat, 4));
+        llaminar2::serving_pages::commitAppend(session.state.pages, seat, 4);
+        session.state.seats[seat].phase = Phase::Decode;
+        session.state.seats[seat].tokens = 5;
+        session.state.seats[seat].forced_until = 4;
+    };
+
+    // n=1: full depth 5 allowed (1 * 6 = 6 <= 8).
+    makeReady(0);
+    EXPECT_EQ(draftsOf(session.state, 0, 1u), 5u);
+    // n=2: capped to 3 (2 * 4 = 8 <= 8).
+    makeReady(1);
+    EXPECT_EQ(draftsOf(session.state, 0, 2u), 3u);
+    // n=4: capped to 1 (4 * 2 = 8 <= 8).
+    makeReady(2);
+    makeReady(3);
+    EXPECT_EQ(draftsOf(session.state, 0, 4u), 1u);
+    // n=8: capped to 0 (8 * 1 = 8 <= 8, zero wasted draft forwards).
+    for (std::uint32_t i = 4; i < 8; ++i) makeReady(i);
+    Step step{};
+    plan(session.state, step);
+    EXPECT_EQ(step.decode_rows, 8u);
+    for (std::uint32_t i = 0; i < 8; ++i) EXPECT_EQ(step.drafts[i], 0u);
+    session.state.depth_policies = nullptr;
+}
 } // namespace

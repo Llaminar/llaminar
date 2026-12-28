@@ -359,12 +359,24 @@ SERVING_PAGE_RULE void suspendForOlder(State &s, std::uint32_t seat, std::uint32
  * Every row of the step can give an output, so all of them have to be allowed. Outputs of the host are not drawn. A
  * draft is never a reason to wait: a request that finds pages for one row only goes on without drafts.
  */
-SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat)
+SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat, std::uint32_t live_decoders = 1u)
 {
     const Seat &r = s.seats[seat];
     std::uint32_t drafts = r.drafts < s.most_drafts ? r.drafts : s.most_drafts;
     if (!drafts || r.tokens < r.forced_until) return 0u;
     if (s.block_drafts && (!s.pages.rows[seat] || s.context - s.pages.rows[seat] < s.block_drafts)) return 0u;
+    // Under dynamic depth policy, cap drafts per request so all live decoders fit in one
+    // target forward (s.most_body_rows) instead of splitting into multiple forwards + serial drafts.
+    if (s.block_drafts && s.depth_policies && live_decoders > 1u)
+    {
+        const std::int32_t *policy = s.depth_policies + static_cast<std::uint64_t>(seat) * sampling_math::kDeviceGenerationControlCount;
+        if (policy[sampling_math::kDeviceGenerationControlDepthPolicyMode] == static_cast<int>(sampling_math::DeviceGenerationPolicyMode::Dynamic))
+        {
+            const std::uint32_t max_width = s.most_body_rows / live_decoders;
+            const std::uint32_t load_cap = max_width > 1u ? max_width - 1u : 0u;
+            if (drafts > load_cap) drafts = load_cap;
+        }
+    }
     const auto limit = [&](std::uint32_t outputs) { if (outputs <= drafts) drafts = outputs ? outputs - 1u : 0u; };
     limit(r.permitted - r.outputs());
     limit(r.max_output - r.outputs());
@@ -520,11 +532,17 @@ SERVING_PAGE_RULE void plan(State &s, Step &step)
         if (s.seats[seat].lives() && s.needy_frames > usable) suspendForOlder(s, seat, s.needy_frames - usable);
         s.needy = 0u;
     }
+    std::uint32_t live_decoders = 0u;
+    if (s.most_drafts && s.depth_policies)
+    {
+        for (std::uint32_t i = 0; i < s.seat_count; ++i)
+            if (s.seats[i].phase == Phase::Decode && s.seats[i].mayProduce()) ++live_decoders;
+    }
     InOrder running;
     for (std::uint32_t seat; (seat = running.next(s, Phase::Decode)) != s.seat_count;)
     {
         if (!s.seats[seat].mayProduce()) continue;
-        const std::uint32_t drafts = draftsOf(s, seat);
+        const std::uint32_t drafts = draftsOf(s, seat, live_decoders ? live_decoders : 1u);
         if (!takePages(s, step, seat, drafts + 1u)) continue;
         step.decode_seat[step.decode_rows] = seat;
         step.drafts[step.decode_rows] = drafts;

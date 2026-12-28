@@ -37,7 +37,17 @@ sampling_math::DeviceGenerationPolicy depthPolicy(MTPRuntimeConfig mtp, MTPVerif
 {
     using sampling_math::DeviceGenerationPolicy;
     if (!most_drafts) return DeviceGenerationPolicy::ordinary();
-    if (!mtp.enabled) return DeviceGenerationPolicy::fixed(most_drafts);
+    if (!mtp.enabled)
+    {
+        if (mtp.depth_policy.mode != MTPDepthPolicyMode::Dynamic)
+            return DeviceGenerationPolicy::fixed(most_drafts);
+        // External drafters (DSpark / LearnedNextN) leave mtp.enabled false while
+        // still honoring --mtp-depth-policy dynamic via the session's depth policy.
+        mtp.enabled = true;
+        mtp.draft_tokens = std::clamp(mtp.draft_tokens > 0 ? mtp.draft_tokens : most_drafts, 1, most_drafts);
+        if (mtp.depth_policy.min_depth < 1) mtp.depth_policy.min_depth = 1;
+        if (mtp.depth_policy.max_depth < 1) mtp.depth_policy.max_depth = most_drafts;
+    }
     mtp.verify_mode = verify;
     auto policy = resolveMTPDeviceGenerationDepthPolicy(mtp);
     if (!policy.valid()) throw std::invalid_argument("the MTP depth policy cannot run on a GPU; it needs a smallest depth of at least 1");
