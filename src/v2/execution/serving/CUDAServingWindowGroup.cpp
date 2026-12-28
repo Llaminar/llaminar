@@ -81,17 +81,30 @@ struct CUDAServingWindowGroup::Impl
         if (std::exchange(aborted, true)) return;
         if (!limits.abort || !limits.abort()) LOG_ERROR("[Serving] The exchange between the cards could not be ended");
     }
-    /** @brief Wait until the first @p count cards have ended. @return False if that takes longer than @p most. */
+    /** @brief Poll the first @p count cards round-robin until all have ended. @return False if that takes longer than @p most. */
     bool wait(std::size_t count, std::chrono::milliseconds most)
     {
         const auto until = std::chrono::steady_clock::now() + most;
-        for (std::size_t i = 0; i < count; ++i)
+        std::vector<char> done(count, 0);
+        std::size_t remaining = count;
+        while (remaining > 0)
         {
-            bool done = false;
-            cards[i].context->submitAndWait([&] {
-                while (!(done = windows[i]->ended()) && std::chrono::steady_clock::now() < until) std::this_thread::yield();
-            });
-            if (!done) return false;
+            // Poll each card non-blockingly so no worker thread is held for the whole window
+            // and the caller thread stays free to interleave host-side work between rounds.
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                if (done[i]) continue;
+                bool finished = false;
+                cards[i].context->submitAndWait([&] { finished = windows[i]->ended(); });
+                if (finished)
+                {
+                    done[i] = 1;
+                    --remaining;
+                }
+            }
+            if (remaining == 0) return true;
+            if (std::chrono::steady_clock::now() >= until) return false;
+            std::this_thread::yield();
         }
         return true;
     }
