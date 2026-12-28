@@ -67,7 +67,8 @@ Target for every row: the new system, and the other paths deleted (design
 | Throughput with 1 to 16 clients at `209ba82e1`, against the pool as it was at `e2c1079ed` (llama-benchy, Qwen2.5-0.5B) | 0.98 to 1.02 times the output rate, lower median time to first token at every level |
 | The same at `3d309b416` (grouped rows computed as if alone), against the commit before it | 1.00 to 1.01 times the output rate with one client, 1.09 to 1.23 times with 2 to 16 |
 | MTP with grouped drafts and verifiers, against one forward per request (Qwen3.5-0.8B) | 1.00, 1.10, 1.17 and 1.26 times the output rate with 1, 2, 4 and 8 clients; equal answers |
-| ROCm-only unit suite on `gfx1151` (`HAVE_ROCM=ON HAVE_CUDA=OFF`, `a71129408` → `2df3aa507` → `14648bdfe`, 2026-12-28) | `llaminar2` builds with 0 failed steps and 0 memory spills. After the fixes, `V2_Unit_` is 1,124 of 1,130: `2df3aa507` clears the three failures of `376bd3843`/`a71129408` (`PersistentBanksKeepTheirAlignment`, `LocalGeometryAndPublicationBankContract`, `ServingSessionOnTwoCardsHasOneSize`) and the `PooledPrefixStore` wakeup race; `14648bdfe` omits the 47 pooled-immutable replays on ROCm-only (they drive CUDA; ROCm coverage is a follow-up). Remaining: `QwenSparseAttentionStage` CUDA case (guarded since), the release-selection inventory (corrected since), `MoEOverlayCapacityResolver` (fails identically on `master` with ROCm, not ours), the two RCCL proof files (RCCL patch), and `MPIOwnedSharedBacking` (fails on this Arch container only, passes on the x86 EL8 pod) |
+| ROCm-only unit suite on `gfx1151` (`HAVE_ROCM=ON HAVE_CUDA=OFF`, `a71129408` → `2df3aa507` → `14648bdfe`, 2026-12-28) | `llaminar2` builds with 0 failed steps and 0 memory spills. After the fixes, `V2_Unit_` is 1,124 of 1,130: `2df3aa507` clears the three failures of `376bd3843`/`a71129408` (`PersistentBanksKeepTheirAlignment`, `LocalGeometryAndPublicationBankContract`, `ServingSessionOnTwoCardsHasOneSize`) and the `PooledPrefixStore` wakeup race; `14648bdfe` omits the 47 pooled-immutable replays on ROCm-only (they drive CUDA; ROCm coverage is a follow-up). Remaining: `QwenSparseAttentionStage` CUDA case (guarded since), the release-selection inventory (corrected since), `MoEOverlayCapacityResolver` (fails identically on `master` with ROCm; test hardcodes `DeviceType::CUDA` under `#if defined(HAVE_CUDA) || defined(HAVE_ROCM)`), the two RCCL proof files (RCCL patch), and `MPIOwnedSharedBacking` (fails on this Arch container only, passes on the x86 EL8 pod). *Note: `hp-laptop` is now out of commission for Llaminar; no further updates are expected from that host.* |
+| x86 CPU-only pod validation (`ab82dc7fb` → `1ed300a86`, 2026-12-28, `HAVE_CUDA=ON` build without GPUs, `LLAMINAR_FORCE_CPU_ONLY_STARTUP=1 LLAMINAR_MPI_PROCESS_IDENTITY=proc-directory`) | PR #67 CPU `Unit` suite: **171/171**; CPU serving lifecycle/metadata: **11/11**; `ChatCompletion\|ToolCall\|Reasoning`: **8/8**; `Test__ServerMode.OpenAI*`: **3/3**; `V2_Unit_Static_*`: **7/7** (re-verified at `1ed300a86`); `DeviceFree` `ContinuousBatching\|Serving\|Prefix`: **120/120** (`V2_Integration_PooledOwnStateContinuousBatchingE2E`: **Timeout 601 s → Passed 209.58 s** after `9dc25a8b7`; `NemoChonk`: 76.6 s / 71.4 s sys → 9.3 s / 8.6 s sys); `PhysicalPagePool`, `PagedKVInstance`, `MoEOverlayCapacityResolver`, `MPIOwnedSharedBacking.GuardianRetiresAfterChildEnumeratesInheritedDirectoryLoans`: **all passed**. `llaminar2_core` + `llaminar2` build cleanly at `1ed300a86` (215/215, `BUILD_EXIT=0`). Environment-only: `ServingOverRanks_{2,3}` (pod cgroup `Mems_allowed_list: 0`), `MPIOwnedSharedBackingRetirement` (Python lacks `os.pidfd_open`) |
 
 Not run for case 1, and needed to close it (design §15): native NUMA and more
 than one socket, AVX2 without AVX-512, frozen-history KLD panels, and Release
@@ -698,11 +699,12 @@ Open, in this order:
    there, so this needs a host with two sockets.
 4. Several forwards under way at once, one per stage, so that stages add speed.
 5. Several participants in one rank, and GPUs. Tensor parallelism over two CUDA cards of one
-   rank has begun, with DeepSeek-V4 Q8 as its first model (decisions 79 and 80). Proved on two
-   H100, without a model: collectives run inside the cases of a `SWITCH` in a `WHILE`. 1,000
-   windows with 17 bodies and 1,479 collectives gave exact sums. 82 injected differences between
-   the cards ended the window on both. The comparison costs at most 8 µs per step. A word written by the
-   host freed a waiting card within 8 ms, also from a sum of NCCL. No serving code exists for it yet.
+   rank with DeepSeek-V4 Q8 (all experts on GPUs) is **delivered and measured** (§1 case 4:
+   8 concurrent requests, ~1.06–1.18M KV with BF16 or split-MXFP4 Q8_0 DSpark and CPU vision
+   tower, RAM/SSD prefix tiers, 534/534 bitwise logit parity). Still open: GPU+CPU hosted
+   expert tiers (`--mpi-procs 2`; host-side round-robin polling, `Limits::poll` with abort
+   drain, and `MoEOverlayDispatchTicketStorage::pollCapturedPublication()` landed in
+   `7fdd7655a`–`1ed300a86`; GPU `Hosted` row flow and admission/lowering remain).
 
 A rank waits for the disk of the slowest one: the session installs a transfer
 when its own rank has finished it, and the others wait for theirs.
