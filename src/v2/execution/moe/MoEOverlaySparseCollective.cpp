@@ -773,6 +773,11 @@ namespace llaminar2
             if (error) *error = "Workspace declaration cannot poll a dispatch completion";
             return CapturedPublicationPollStatus::Error;
         }
+        if (!isBound())
+        {
+            if (error) *error = "Unbound dispatch ticket cannot poll a dispatch completion";
+            return CapturedPublicationPollStatus::Error;
+        }
         if (!source_device_.is_gpu())
             return CapturedPublicationPollStatus::Published;
         if (!hasCapturedPublicationContract())
@@ -811,6 +816,11 @@ namespace llaminar2
         if (isWorkspaceDeclaration())
         {
             if (error) *error = "Workspace declaration cannot await a dispatch completion";
+            return false;
+        }
+        if (!isBound())
+        {
+            if (error) *error = "Unbound dispatch ticket cannot await a dispatch completion";
             return false;
         }
         if (!source_device_.is_gpu())
