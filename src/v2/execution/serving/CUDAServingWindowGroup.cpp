@@ -81,8 +81,8 @@ struct CUDAServingWindowGroup::Impl
         if (std::exchange(aborted, true)) return;
         if (!limits.abort || !limits.abort()) LOG_ERROR("[Serving] The exchange between the cards could not be ended");
     }
-    /** @brief Poll the first @p count cards round-robin until all have ended. @return False if that takes longer than @p most. */
-    bool wait(std::size_t count, std::chrono::milliseconds most)
+    /** @brief Poll the first @p count cards round-robin until all have ended, interleaving @c limits.poll when provided. @return False if @p most expires or @c limits.poll fails. */
+    bool wait(std::size_t count, std::chrono::milliseconds most, std::string *poll_error = nullptr)
     {
         const auto until = std::chrono::steady_clock::now() + most;
         std::vector<char> done(count, 0);
@@ -103,6 +103,15 @@ struct CUDAServingWindowGroup::Impl
                 }
             }
             if (remaining == 0) return true;
+            if (limits.poll && poll_error)
+            {
+                std::string why;
+                if (!limits.poll(why))
+                {
+                    *poll_error = why.empty() ? "host poll callback failed while serving window was active" : std::move(why);
+                    return false;
+                }
+            }
             if (std::chrono::steady_clock::now() >= until) return false;
             std::this_thread::yield();
         }
@@ -236,9 +245,12 @@ bool CUDAServingWindowGroup::run(std::span<const serving_step::Command> commands
         d.stop(d.cards.size());
         return d.seal(error, "a serving window did not start on every card: " + why);
     }
-    if (!d.wait(d.cards.size(), d.limits.window))
+    std::string poll_error;
+    if (!d.wait(d.cards.size(), d.limits.window, &poll_error))
     {
         d.stop(d.cards.size());
+        if (!poll_error.empty())
+            return d.seal(error, "a serving window stopped during host poll: " + poll_error);
         return d.seal(error, "a serving window took longer than " + std::to_string(d.limits.window.count()) + " ms");
     }
     std::vector<ServingWindowResult> results(d.cards.size());
