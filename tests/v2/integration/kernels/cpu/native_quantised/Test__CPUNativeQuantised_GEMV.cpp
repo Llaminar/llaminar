@@ -3516,7 +3516,7 @@ namespace
                     std::stoi(record.tags.at("m")),
                     record.tags.at("isa") == "AMX"
                         ? 6
-                        : (record.tags.at("isa") == "AVX2" ? 8 : 16));
+                        : (record.tags.at("isa") == "AVX2" ? 8 : 5));
             }
             EXPECT_GT(std::stoi(record.tags.at("parallel_tasks")), 0);
             if (record.tags.at("route") == "two_row_pair_grid")
@@ -4433,7 +4433,7 @@ namespace
                     std::stoi(record.tags.at("m")),
                     record.tags.at("isa") == "AMX"
                         ? 6
-                        : (record.tags.at("isa") == "AVX2" ? 8 : 16));
+                        : (record.tags.at("isa") == "AVX2" ? 8 : 5));
                 packed_panel_launches += record.count;
                 kpart_launches += record.count;
                 continue;

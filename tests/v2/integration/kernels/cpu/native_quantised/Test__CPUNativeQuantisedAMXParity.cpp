@@ -171,7 +171,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 
             constexpr int K = 512;
             constexpr int kBlocks = K / 32;
-            constexpr int kRowCases[] = {6, 10, 16, 19, 37};
+            constexpr int kRowCases[] = {5, 6, 10, 16, 19, 37};
             constexpr int kNValues[] = {64, 37};
             constexpr CPUProjectionNumericalPolicy kPolicies[] = {
                 CPUProjectionNumericalPolicy::BackendNative,
@@ -464,7 +464,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 CPUProjectionNumericalPolicy::BackendNative,
                 CPUProjectionNumericalPolicy::GPUAlignedExpert,
             };
-            const std::array<std::string, 5> kTargetFormats = {"Q4_K", "Q5_K", "Q5_0", "Q4_0", "Q8_0"};
+            const std::array<std::string, 9> kTargetFormats = {
+                "Q4_K", "Q5_K", "Q5_0", "Q4_0", "Q8_0", "Q6_K", "IQ2_XS", "IQ3_XXS", "MXFP4"};
 
             const auto primary_fp = makeDeterministicInputs(37u * kLargeK, 15361u);
             const auto residual_fp = makeDeterministicInputs(37u * kLargeK, 15362u);
@@ -540,6 +541,195 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 }
             }
             EXPECT_EQ(tested, static_cast<int>(kTargetFormats.size()));
+        }
+
+        TEST(CPUNativeQuantisedAMXParityTest, VerifierDecodeEquivalentAndSwiGLUMatchSerialM1ZeroULP)
+        {
+            if (!canUseAMXInt8(activeISALevel()))
+                GTEST_SKIP() << "Host or build does not have active Intel AMX-INT8";
+
+            constexpr int K = 512;
+            constexpr int kRowCases[] = {5, 6, 16, 19};
+            constexpr int kNValues[] = {64, 96};
+            const std::array<std::string, 9> kTargetFormats = {
+                "Q8_0", "Q4_K", "Q5_K", "Q6_K", "MXFP4", "IQ2_XS", "IQ3_XXS", "Q4_0", "Q2_K"};
+
+            const auto input_fp = makeDeterministicInputs(19u * K, 31415u);
+            const auto gate_fp = makeDeterministicInputs(19u * K, 27182u);
+            const auto bias_fp = makeDeterministicInputs(96u, 16180u);
+
+            const auto &formats = llaminar2::test::quantizedVerifierFormats();
+            int tested = 0;
+
+            auto make_verifier_workspace = [](int max_m, int k, std::initializer_list<const ITensorGemm *> ks) {
+                auto reqs = ::llaminar2::test::cpuProjectionTestRequirements(max_m, ks);
+                // Ensure sufficient ordered-partial headroom for multi-projection fused plans.
+                reqs.merge(cpuProjectionPartialWorkspaceRequirements(
+                    static_cast<size_t>(max_m) * static_cast<size_t>(ks.size()) * 16384u));
+                return ::llaminar2::test::CPUProjectionTestWorkspace(max_m, k, std::move(reqs));
+            };
+
+            std::unique_ptr<TensorBase> q8_weights_for_mix;
+            std::unique_ptr<CPUNativeQuantisedGemmKernel> q8_kernel_for_mix;
+            std::unique_ptr<TensorBase> q6k_weights_for_mix;
+            std::unique_ptr<CPUNativeQuantisedGemmKernel> q6k_kernel_for_mix;
+
+            for (const auto &fmt : formats)
+            {
+                if (std::find(kTargetFormats.begin(), kTargetFormats.end(), std::string(fmt.label)) ==
+                    kTargetFormats.end())
+                {
+                    continue;
+                }
+                ++tested;
+                SCOPED_TRACE(fmt.label);
+
+                for (int N : kNValues)
+                {
+                    auto weights = fmt.create({static_cast<size_t>(N), static_cast<size_t>(K)},
+                                              700u + static_cast<uint32_t>(N));
+                    ASSERT_NE(weights, nullptr) << fmt.label;
+
+                    CPUNativeQuantisedGemmKernel kernel(
+                        weights.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+                    ASSERT_TRUE(kernel.isValid()) << fmt.label;
+
+                    if (N == 96 && std::string(fmt.label) == "Q8_0")
+                    {
+                        q8_weights_for_mix = fmt.create({96u, static_cast<size_t>(K)}, 901u);
+                        q8_kernel_for_mix = std::make_unique<CPUNativeQuantisedGemmKernel>(
+                            q8_weights_for_mix.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+                    }
+                    if (N == 96 && std::string(fmt.label) == "Q6_K")
+                    {
+                        q6k_weights_for_mix = fmt.create({96u, static_cast<size_t>(K)}, 902u);
+                        q6k_kernel_for_mix = std::make_unique<CPUNativeQuantisedGemmKernel>(
+                            q6k_weights_for_mix.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+                    }
+
+                    auto workspace = make_verifier_workspace(19, K, {&kernel});
+                    FP32Tensor bias_tensor({static_cast<size_t>(N)});
+                    std::memcpy(bias_tensor.mutable_data(), bias_fp.data(), static_cast<size_t>(N) * sizeof(float));
+
+                    // Build serial M=1 reference for all 19 rows (plain, biased, and SwiGLU).
+                    std::vector<float> serial_plain(19u * static_cast<size_t>(N), 0.0f);
+                    std::vector<float> serial_biased(19u * static_cast<size_t>(N), 0.0f);
+                    std::vector<float> serial_swiglu(19u * static_cast<size_t>(N), 0.0f);
+                    {
+                        ScopedAMXEnv off("0");
+                        for (int r = 0; r < 19; ++r)
+                        {
+                            FP32Tensor in_row({1u, static_cast<size_t>(K)});
+                            FP32Tensor g_row({1u, static_cast<size_t>(K)});
+                            FP32Tensor out_row({1u, static_cast<size_t>(N)});
+                            std::memcpy(in_row.mutable_data(), input_fp.data() + static_cast<size_t>(r) * K, K * sizeof(float));
+                            std::memcpy(g_row.mutable_data(), gate_fp.data() + static_cast<size_t>(r) * K, K * sizeof(float));
+
+                            ASSERT_TRUE(kernel.multiply_tensor(&in_row, &out_row, 1, N, K,
+                                true, 1.0f, 0.0f, nullptr, nullptr, -1, workspace.get()));
+                            std::memcpy(serial_plain.data() + static_cast<size_t>(r) * N, out_row.data(), N * sizeof(float));
+
+                            ASSERT_TRUE(kernel.multiply_tensor(&in_row, &out_row, 1, N, K,
+                                true, 1.0f, 0.0f, &bias_tensor, nullptr, -1, workspace.get()));
+                            std::memcpy(serial_biased.data() + static_cast<size_t>(r) * N, out_row.data(), N * sizeof(float));
+
+                            ASSERT_TRUE(kernel.multiply_tensor_with_fused_swiglu(&g_row, &in_row, &out_row,
+                                1, N, K, 1.0f, 0.0f, workspace.get()));
+                            std::memcpy(serial_swiglu.data() + static_cast<size_t>(r) * N, out_row.data(), N * sizeof(float));
+                        }
+                    }
+
+                    for (int M : kRowCases)
+                    {
+                        FP32Tensor in_t({static_cast<size_t>(M), static_cast<size_t>(K)});
+                        FP32Tensor g_t({static_cast<size_t>(M), static_cast<size_t>(K)});
+                        std::memcpy(in_t.mutable_data(), input_fp.data(), static_cast<size_t>(M) * K * sizeof(float));
+                        std::memcpy(g_t.mutable_data(), gate_fp.data(), static_cast<size_t>(M) * K * sizeof(float));
+
+                        for (const char *amx_flag : {"0", "1"})
+                        {
+                            ScopedAMXEnv env(amx_flag);
+                            const std::string tag = std::string(fmt.label) + " N=" + std::to_string(N) +
+                                " M=" + std::to_string(M) + " AMX=" + amx_flag;
+
+                            // Single-projection verifier (with bias)
+                            {
+                                FP32Tensor out1({static_cast<size_t>(M), static_cast<size_t>(N)});
+                                std::vector<ITensorGemm::TensorProjectionDesc> descs{
+                                    {&kernel, &out1, N, &bias_tensor, "ver_single"}};
+                                auto scope = kernel.beginVerifierDecodeEquivalentScope(DeviceRowRange::fullyActive(M));
+                                ASSERT_TRUE(kernel.multiply_fused_verifier_rows_decode_equivalent(
+                                    &in_t, descs, M, K, nullptr, workspace.get())) << tag;
+                                expectBitwiseEqual(tag + " ver_single_bias",
+                                                   out1.data(), serial_biased.data(),
+                                                   static_cast<size_t>(M) * static_cast<size_t>(N));
+                            }
+
+                            // Two-projection verifier (one plain, one biased)
+                            {
+                                FP32Tensor out0({static_cast<size_t>(M), static_cast<size_t>(N)});
+                                FP32Tensor out1({static_cast<size_t>(M), static_cast<size_t>(N)});
+                                std::vector<ITensorGemm::TensorProjectionDesc> descs{
+                                    {&kernel, &out0, N, nullptr, "ver_p0"},
+                                    {&kernel, &out1, N, &bias_tensor, "ver_p1"}};
+                                auto scope = kernel.beginVerifierDecodeEquivalentScope(DeviceRowRange::fullyActive(M));
+                                ASSERT_TRUE(kernel.multiply_fused_verifier_rows_decode_equivalent(
+                                    &in_t, descs, M, K, nullptr, workspace.get())) << tag;
+                                expectBitwiseEqual(tag + " ver_multi_p0",
+                                                   out0.data(), serial_plain.data(),
+                                                   static_cast<size_t>(M) * static_cast<size_t>(N));
+                                expectBitwiseEqual(tag + " ver_multi_p1",
+                                                   out1.data(), serial_biased.data(),
+                                                   static_cast<size_t>(M) * static_cast<size_t>(N));
+                            }
+
+                            // SwiGLU-down verifier
+                            {
+                                FP32Tensor sw_out({static_cast<size_t>(M), static_cast<size_t>(N)});
+                                auto scope = kernel.beginVerifierDecodeEquivalentScope(DeviceRowRange::fullyActive(M));
+                                ASSERT_TRUE(kernel.multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
+                                    &g_t, &in_t, &sw_out, M, N, K, 1.0f, 0.0f, workspace.get())) << tag;
+                                expectBitwiseEqual(tag + " ver_swiglu",
+                                                   sw_out.data(), serial_swiglu.data(),
+                                                   static_cast<size_t>(M) * static_cast<size_t>(N));
+                            }
+                        }
+                    }
+                }
+            }
+            EXPECT_EQ(tested, static_cast<int>(kTargetFormats.size()));
+
+            // Mixed-format multi-projection verifier bundle (AMX Q8_0 + DualScale AVX-512 Q6_K in one team).
+            ASSERT_NE(q8_kernel_for_mix, nullptr);
+            ASSERT_NE(q6k_kernel_for_mix, nullptr);
+            auto mix_ws = make_verifier_workspace(16, K, {q8_kernel_for_mix.get(), q6k_kernel_for_mix.get()});
+            for (int M : {5, 6, 16})
+            {
+                FP32Tensor in_t({static_cast<size_t>(M), static_cast<size_t>(K)});
+                std::memcpy(in_t.mutable_data(), input_fp.data(), static_cast<size_t>(M) * K * sizeof(float));
+                FP32Tensor ref0({static_cast<size_t>(M), 96u}), ref1({static_cast<size_t>(M), 96u});
+                FP32Tensor amx0({static_cast<size_t>(M), 96u}), amx1({static_cast<size_t>(M), 96u});
+                {
+                    ScopedAMXEnv off("0");
+                    std::vector<ITensorGemm::TensorProjectionDesc> descs{
+                        {q8_kernel_for_mix.get(), &ref0, 96, nullptr, "mix_q8"},
+                        {q6k_kernel_for_mix.get(), &ref1, 96, nullptr, "mix_q6k"}};
+                    auto scope = q8_kernel_for_mix->beginVerifierDecodeEquivalentScope(DeviceRowRange::fullyActive(M));
+                    ASSERT_TRUE(q8_kernel_for_mix->multiply_fused_verifier_rows_decode_equivalent(
+                        &in_t, descs, M, K, nullptr, mix_ws.get()));
+                }
+                {
+                    ScopedAMXEnv on("1");
+                    std::vector<ITensorGemm::TensorProjectionDesc> descs{
+                        {q8_kernel_for_mix.get(), &amx0, 96, nullptr, "mix_q8"},
+                        {q6k_kernel_for_mix.get(), &amx1, 96, nullptr, "mix_q6k"}};
+                    auto scope = q8_kernel_for_mix->beginVerifierDecodeEquivalentScope(DeviceRowRange::fullyActive(M));
+                    ASSERT_TRUE(q8_kernel_for_mix->multiply_fused_verifier_rows_decode_equivalent(
+                        &in_t, descs, M, K, nullptr, mix_ws.get()));
+                }
+                expectBitwiseEqual("MixedVerifier Q8_0 M=" + std::to_string(M), amx0.data(), ref0.data(), ref0.numel());
+                expectBitwiseEqual("MixedVerifier Q6_K M=" + std::to_string(M), amx1.data(), ref1.data(), ref1.numel());
+            }
         }
     } // namespace
 } // namespace llaminar2::cpu::native_quantised::codebook_panels_amx

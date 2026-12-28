@@ -44,8 +44,8 @@ enum class Step
     Separate, ///< `sum = sum + round(w * a)`, for loops that were written as `sum += w * a` and never fused.
 };
 
-/** @brief Most activation rows that share one weight read. */
-inline constexpr int kMaxRows = 4;
+/** @brief Most activation rows that share one weight read (AVX-512 runs 1..8 in one pass; AVX2 chunks at 4). */
+inline constexpr int kMaxRows = 8;
 /** @brief Most outputs of one call, on any instruction set. */
 inline constexpr int kMaxLanes = 16;
 /** @brief Values of one Q8_0 block, and its bytes. */
@@ -410,16 +410,190 @@ inline void vectorDot(const float *a, std::size_t aStride, const std::uint8_t *w
     }
 }
 
+/** @brief Run @p rows > V_Band by unpacking each weight group once into L1d and reusing across all rows (0-ULP). */
+template <class V, Weight W, Step S>
+inline void vectorDotBatched(const float *a, std::size_t aStride, int rows, const std::uint8_t *w, std::size_t wStride,
+    int columns, int k, float *out, std::size_t outStride) noexcept
+{
+    constexpr int kSuperTileRows = 64;
+    constexpr int kRegBand = (V::lanes >= 16) ? 8 : 4;
+
+    const std::uint8_t *row[V::lanes];
+    for (int j = 0; j < V::lanes; ++j) row[j] = w + static_cast<std::size_t>(std::min(j, columns - 1)) * wStride;
+
+    for (int rBase = 0; rBase < rows; rBase += kSuperTileRows)
+    {
+        const int tileRows = std::min(kSuperTileRows, rows - rBase);
+        const float *aBase = a + static_cast<std::size_t>(rBase) * aStride;
+        float *outBase = out + static_cast<std::size_t>(rBase) * outStride;
+
+        alignas(64) float accBuf[kSuperTileRows][V::lanes];
+        for (int r = 0; r < tileRows; ++r) V::store(accBuf[r], V::zero());
+
+        if constexpr (W == Weight::Q8_0)
+        {
+            alignas(64) float wf[kQ8BlockValues][V::lanes];
+            for (int block = 0; block < k / kQ8BlockValues; ++block)
+            {
+                const auto offset = static_cast<std::size_t>(block) * kQ8BlockBytes;
+                std::uint16_t scales[V::lanes];
+                for (int j = 0; j < V::lanes; ++j)
+                {
+                    std::memcpy(scales + j, row[j] + offset, 2);
+                    _mm_prefetch(reinterpret_cast<const char *>(row[j] + offset + 512), _MM_HINT_T0);
+                }
+                typename V::I t[8];
+                V::transposeBlock(row, offset + 2, t);
+                for (int g = 0; g < 8; ++g)
+                {
+                    V::store(wf[4 * g + 0], V::template signedByte<0>(t[g]));
+                    V::store(wf[4 * g + 1], V::template signedByte<1>(t[g]));
+                    V::store(wf[4 * g + 2], V::template signedByte<2>(t[g]));
+                    V::store(wf[4 * g + 3], V::template signedByte<3>(t[g]));
+                }
+                const auto scale = V::halves(scales);
+                const float *xBlock = aBase + static_cast<std::size_t>(block) * kQ8BlockValues;
+
+                const auto runBand = [&]<int Band>(int rOff) {
+                    typename V::F partial[Band];
+                    for (int r = 0; r < Band; ++r) partial[r] = V::zero();
+                    const float *x = xBlock + static_cast<std::size_t>(rOff) * aStride;
+                    for (int i = 0; i < kQ8BlockValues; ++i)
+                    {
+                        const auto wv = V::load(wf[i]);
+                        for (int r = 0; r < Band; ++r)
+                            partial[r] = V::template advance<S>(wv, V::broadcast(x + static_cast<std::size_t>(r) * aStride + i), partial[r]);
+                    }
+                    for (int r = 0; r < Band; ++r)
+                    {
+                        const auto acc = V::template advance<S>(scale, partial[r], V::load(accBuf[rOff + r]));
+                        V::store(accBuf[rOff + r], acc);
+                    }
+                };
+
+                int r = 0;
+                for (; r + kRegBand <= tileRows; r += kRegBand) runBand.template operator()<kRegBand>(r);
+                const int rem = tileRows - r;
+                if constexpr (kRegBand == 8)
+                {
+                    if (rem >= 4) { runBand.template operator()<4>(r); r += 4; }
+                }
+                switch (tileRows - r)
+                {
+                case 3: runBand.template operator()<3>(r); break;
+                case 2: runBand.template operator()<2>(r); break;
+                case 1: runBand.template operator()<1>(r); break;
+                default: break;
+                }
+            }
+        }
+        else
+        {
+            constexpr int bytes = W == Weight::FP32 ? 4 : 2;
+            constexpr int values = V::groupBytes / bytes;
+            alignas(64) float wf[values][V::lanes];
+
+            const auto processGroup = [&](const std::uint8_t *const *from, std::size_t offset, int kOff, int live) {
+                typename V::I t[V::lanes];
+                V::transpose(from, offset, t);
+                if constexpr (W == Weight::FP32)
+                {
+                    for (int i = 0; i < live; ++i) V::store(wf[i], V::asFloat(t[i]));
+                }
+                else
+                {
+                    for (int i = 0; i < live; i += 2)
+                    {
+                        V::store(wf[i], W == Weight::BF16 ? V::bf16Low(t[i / 2]) : V::fp16Low(t[i / 2]));
+                        if (i + 1 < live)
+                            V::store(wf[i + 1], W == Weight::BF16 ? V::bf16High(t[i / 2]) : V::fp16High(t[i / 2]));
+                    }
+                }
+
+                const float *xGroup = aBase + kOff;
+                const auto runBand = [&]<int Band>(int rOff) {
+                    typename V::F acc[Band];
+                    for (int r = 0; r < Band; ++r) acc[r] = V::load(accBuf[rOff + r]);
+                    const float *x = xGroup + static_cast<std::size_t>(rOff) * aStride;
+                    for (int i = 0; i < live; ++i)
+                    {
+                        const auto wv = V::load(wf[i]);
+                        for (int r = 0; r < Band; ++r)
+                            acc[r] = V::template advance<S>(V::broadcast(x + static_cast<std::size_t>(r) * aStride + i), wv, acc[r]);
+                    }
+                    for (int r = 0; r < Band; ++r) V::store(accBuf[rOff + r], acc[r]);
+                };
+
+                int r = 0;
+                for (; r + kRegBand <= tileRows; r += kRegBand) runBand.template operator()<kRegBand>(r);
+                const int rem = tileRows - r;
+                if constexpr (kRegBand == 8)
+                {
+                    if (rem >= 4) { runBand.template operator()<4>(r); r += 4; }
+                }
+                switch (tileRows - r)
+                {
+                case 3: runBand.template operator()<3>(r); break;
+                case 2: runBand.template operator()<2>(r); break;
+                case 1: runBand.template operator()<1>(r); break;
+                default: break;
+                }
+            };
+
+            const int whole = k - k % values;
+            for (int i = 0; i < whole; i += values)
+            {
+                const auto offset = static_cast<std::size_t>(i) * bytes;
+                for (int j = 0; j < V::lanes; ++j)
+                    _mm_prefetch(reinterpret_cast<const char *>(row[j] + offset + 512), _MM_HINT_T0);
+                processGroup(row, offset, i, values);
+            }
+            if (const int rest = k - whole)
+            {
+                alignas(64) std::uint8_t tail[V::lanes][V::groupBytes] = {};
+                const std::uint8_t *from[V::lanes];
+                for (int j = 0; j < V::lanes; ++j)
+                {
+                    std::memcpy(tail[j], row[j] + static_cast<std::size_t>(whole) * bytes, static_cast<std::size_t>(rest) * bytes);
+                    from[j] = tail[j];
+                }
+                processGroup(from, 0, whole, rest);
+            }
+        }
+
+        for (int r = 0; r < tileRows; ++r)
+            std::memcpy(outBase + static_cast<std::size_t>(r) * outStride, accBuf[r], static_cast<std::size_t>(columns) * sizeof(float));
+    }
+}
+
 template <class V, Weight W, Step S>
 inline void rowTile(const float *a, std::size_t aStride, int rows, const std::uint8_t *w, std::size_t wStride,
     int columns, int k, float *out, std::size_t outStride) noexcept
 {
+    if constexpr (V::lanes < 16)
+    {
+        if (rows > 4)
+            return vectorDotBatched<V, W, S>(a, aStride, rows, w, wStride, columns, k, out, outStride);
+        switch (rows)
+        {
+        case 1: return vectorDot<V, W, S, 1>(a, aStride, w, wStride, columns, k, out, outStride);
+        case 2: return vectorDot<V, W, S, 2>(a, aStride, w, wStride, columns, k, out, outStride);
+        case 3: return vectorDot<V, W, S, 3>(a, aStride, w, wStride, columns, k, out, outStride);
+        default: return vectorDot<V, W, S, 4>(a, aStride, w, wStride, columns, k, out, outStride);
+        }
+    }
+    if (rows > 8)
+        return vectorDotBatched<V, W, S>(a, aStride, rows, w, wStride, columns, k, out, outStride);
     switch (rows)
     {
     case 1: return vectorDot<V, W, S, 1>(a, aStride, w, wStride, columns, k, out, outStride);
     case 2: return vectorDot<V, W, S, 2>(a, aStride, w, wStride, columns, k, out, outStride);
     case 3: return vectorDot<V, W, S, 3>(a, aStride, w, wStride, columns, k, out, outStride);
-    default: return vectorDot<V, W, S, 4>(a, aStride, w, wStride, columns, k, out, outStride);
+    case 4: return vectorDot<V, W, S, 4>(a, aStride, w, wStride, columns, k, out, outStride);
+    case 5: return vectorDot<V, W, S, 5>(a, aStride, w, wStride, columns, k, out, outStride);
+    case 6: return vectorDot<V, W, S, 6>(a, aStride, w, wStride, columns, k, out, outStride);
+    case 7: return vectorDot<V, W, S, 7>(a, aStride, w, wStride, columns, k, out, outStride);
+    default: return vectorDot<V, W, S, 8>(a, aStride, w, wStride, columns, k, out, outStride);
     }
 }
 #endif
@@ -430,7 +604,7 @@ inline void rowTile(const float *a, std::size_t aStride, int rows, const std::ui
  * @tparam S Rounding of every step, for Q8_0 of the block sums as well.
  * @param isa Instruction set of the caller. It chooses the speed, never the result.
  * @param a First activation row; rows are @p aStride floats apart.
- * @param rows Activation rows, 1 to kMaxRows.
+ * @param rows Activation rows (>= 1); rows > 8 (AVX-512) or > 4 (AVX2) reuse each unpacked weight group in L1d.
  * @param w First weight row; rows are @p wStride bytes apart.
  * @param columns Outputs, 1 to lanes(isa).
  * @param k Length of every dot product, a multiple of 32 for Q8_0.

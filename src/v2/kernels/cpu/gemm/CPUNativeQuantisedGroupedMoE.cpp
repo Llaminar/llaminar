@@ -3490,11 +3490,26 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             down_info[0] = prepareMatrixInfoCached(
                 down_descriptors[0].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
             const bool all_q8_shared =
-                matrixNeedsPrefillU8AuxX86(gate_info[0], isa) &&
-                matrixNeedsPrefillU8AuxX86(up_info[0], isa) &&
-                matrixNeedsPrefillU8AuxX86(down_info[0], isa);
+                gate_info[0].packed && gate_info[0].is_signed_int8 &&
+                up_info[0].packed && up_info[0].is_signed_int8 &&
+                down_info[0].packed && down_info[0].is_signed_int8;
+            bool amx_q8_shared = false;
+#if LLAMINAR_COMPILED_WITH_AMX
+            if (all_q8_shared && can_use_team_aux &&
+                gate_info[0].packed && up_info[0].packed && down_info[0].packed &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*gate_info[0].packed, isa) &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*up_info[0].packed, isa) &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*down_info[0].packed, isa))
+            {
+                const int min_amx_rows = std::min(
+                    std::max(codebook_panels_amx::codebookPanelMinRowsAMX(*gate_info[0].packed),
+                             codebook_panels_amx::codebookPanelMinRowsAMX(*up_info[0].packed)),
+                    codebook_panels_amx::codebookPanelMinRowsAMX(*down_info[0].packed));
+                amx_q8_shared = (route_rows >= min_amx_rows);
+            }
+#endif
             const bool all_native_panel_shared =
-                !all_q8_shared && can_use_team_aux &&
+                (!all_q8_shared || amx_q8_shared) && can_use_team_aux &&
                 matrixNeedsPrefillScaleAuxX86(gate_info[0], isa) &&
                 matrixNeedsPrefillScaleAuxX86(up_info[0], isa) &&
                 matrixNeedsPrefillScaleAuxX86(down_info[0], isa);

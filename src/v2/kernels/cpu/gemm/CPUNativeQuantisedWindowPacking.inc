@@ -85,7 +85,7 @@ inline void initializeNativeWindowOutput(const NativeQuantisedFormatInfo& format
  */
 inline void appendNativeWeightGroups(const IINT8Unpackable& source,const NativeQuantisedFormatInfo& format,
     int source_k,int source_row,int source_kb,int rows,int blocks,int destination_row,int destination_kb,
-    std::span<std::byte> scratch,CPUNativeQuantisedPackedWeights& out) {
+    std::span<std::byte> scratch,CPUNativeQuantisedPackedWeights& out,bool allow_omp=true) {
     const auto* source_tensor=dynamic_cast<const TensorBase*>(&source);
     if(!source_tensor || source_tensor->shape().size()!=2 ||
        source_tensor->shape()[1]!=size_t(source_k) || source_row<0 ||
@@ -124,7 +124,7 @@ inline void appendNativeWeightGroups(const IINT8Unpackable& source,const NativeQ
     const int first_chunk=destination_row/64,last_chunk=(destination_row+rows-1)/64;
     // Each window rewrites part of the publication; the producer seals after the last window.
     const auto interleaved=out.native_interleaved.beginRewrite();
-#pragma omp parallel for collapse(2) schedule(static)
+#pragma omp parallel for collapse(2) schedule(static) if(allow_omp)
     for(int chunk=first_chunk;chunk<=last_chunk;++chunk)for(int group=0;group<groups;++group) {
         const int first=std::max(destination_row,chunk*64);
         const int end=std::min(destination_row+rows,(chunk+1)*64);

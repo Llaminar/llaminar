@@ -269,6 +269,22 @@ namespace llaminar2::cpu::native_quantised
 
         const CPUNativeQuantisedPackedWeights &packedWeights() const { return packed_; }
 
+        /**
+         * @brief Repack raw GGUF weight bytes in-place into this preallocated PMA-leased slot.
+         *
+         * Opens a new publication generation (`beginRewrite`), repacks chunks of up to 64 rows
+         * via the canonical `appendNativeWeightGroups` codec using caller-supplied PMA staging
+         * scratch, normalizes padding metadata, and reseals the publication. Performs zero heap
+         * allocations when @p scratch is sized for 64 rows of @p original_type.
+         */
+        void repackInPlaceFromRawNative(
+            TensorType original_type,
+            int n,
+            int k,
+            std::span<const std::byte> raw_native_bytes,
+            std::span<std::byte> repack_scratch,
+            bool allow_omp = false);
+
         uint8_t codebookId() const { return packed_.codebook_id; }
 
         int get_n() const override { return packed_.N; }
