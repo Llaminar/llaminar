@@ -107,10 +107,10 @@ The PR is ready when no request of any front end runs on the old path and §3 is
 1. Code that this PR added and nothing uses (§3) is deleted.
 2. DeepSeek-V4 on the GPU pool. The operator chose it as the next architecture. Only its Q8 model counts, and that needs two
    H100, so the window over several CUDA cards of one rank comes with it (decisions 79 and 80), which is the first part of case 4.
-   The GPU-only expert form is delivered and measured (§1 case 4). Still open in case 4: a session whose
+   The GPU-only expert form is delivered and measured (§1 case 4). Recent CPU-only preparation landed: `5ad9664bd` retires CUDA drafter host source weights after upload (runtime `RssAnon`/`VmRSS` delta pending next 2× H100 run), `9dc25a8b7` leaves CPU `PhysicalPagePool::backing_` uninitialized until written (`V2_Integration_PooledOwnStateContinuousBatchingE2E`: Timeout 601 s → Passed 209.58 s, `NemoChonk`: 76.6 s / 71.4 s sys → 9.3 s / 8.6 s sys), `7fdd7655a` switches `CUDAServingWindowGroup::Impl::wait()` to non-blocking round-robin polling, `666fbf78c`/`990dd48a8` add the optional `Limits::poll` host callback (drained during abort teardown too), and `MoEOverlayDispatchTicketStorage::pollCapturedPublication()` adds the non-blocking ticket poll primitive. Still open in case 4: a session whose
    expert tiers include CPU shards (`moe_hosted_dispatch_cuda` exists for the one-request path; the serving gates at
-   `MoEOverlayLocalCapacityPlanner.cpp:1244` and `ResolvedRankOrchestration.cpp:895` restrict the session to CUDA-only
-   domains, and the row flow hands live rows to CPU experts between captured launches, which is not built; needs GPU work).
+   `MoEOverlayLocalCapacityPlanner.cpp:1244` and `ResolvedRankOrchestration.cpp:901` restrict the session to CUDA-only
+   domains, and the row flow hands live rows to CPU experts via `publishHostedTicket` / `materializeHostedTicket` / `retireHostedTicket`, which is not yet built in `CUDADeepSeekV4PostAttentionRowsFlow.cuh`; needs GPU work).
 3. The other models of one CUDA GPU: Qwen4-35B-A3B, NemoChonk, and image prompts. Then the old path has no caller there. After
    that the rest of case 4: other models over several GPUs, several participants in one rank, and ExpertOverlay plans.
 4. The rest of case 5: routed experts and models with their own state over CPU ranks, the disk tier and MTP with stages.

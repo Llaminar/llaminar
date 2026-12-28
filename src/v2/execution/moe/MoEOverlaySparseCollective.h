@@ -325,11 +325,28 @@ namespace llaminar2
             void *stream,
             std::string *error = nullptr) noexcept;
 
+        /** @brief Result of one non-blocking poll of a captured mapped publication word. */
+        enum class CapturedPublicationPollStatus : std::uint8_t
+        {
+            Pending,   ///< Producer has not yet system-released the ticket for this replay.
+            Published, ///< Payload is visible (or the ticket is CPU-sourced).
+            Error,     ///< Invalid contract or publication timeline exceeded its fixed replay value.
+        };
+
         /**
-         * @brief Acquire the exact captured payload publication on the host.
+         * @brief Non-blockingly inspect a captured mapped publication edge.
          *
-         * This bounded wait observes only the isolated timeline word. It never
-         * synchronizes a GPU stream or device, so later GPU work remains
+         * Intended for cooperative host poll loops (such as interleaving
+         * hosted CPU expert service with round-robin GPU serving window polling)
+         * without blocking the caller thread.
+         *
+         * @param error Optional protocol diagnostic populated only on @c Error.
+         * @return Current publication state.
+         */
+        [[nodiscard]] CapturedPublicationPollStatus pollCapturedPublication(std::string *error = nullptr) const noexcept;
+
+        /**
+         * @brief Wait for a captured mapped publication edge to become visible
          * concurrent with CPU expert execution.
          *
          * @param error Optional timeout or protocol diagnostic.
