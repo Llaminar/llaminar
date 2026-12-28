@@ -23,6 +23,7 @@
 #include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedFastRepack.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedWeightPacker.h"
 #include "kernels/cpu/moe/CPUMoEKernel.h"
 #include "loaders/IModelLoader.h"
@@ -873,7 +874,7 @@ TEST(Test__CpuRoutedExpertStorageCache, StorageTierDeclarativeAndCLIConfigValida
                  std::invalid_argument);
 }
 
-TEST(Test__CpuRoutedExpertStorageCache, FastRepackBitExactParityAcrossAllHotFormats)
+TEST(Test__CpuRoutedExpertStorageCache, FastRepackBitExactParityAcrossAll23Codebooks)
 {
     using namespace cpu::native_quantised;
 
@@ -888,6 +889,15 @@ TEST(Test__CpuRoutedExpertStorageCache, FastRepackBitExactParityAcrossAllHotForm
         std::uniform_int_distribution<int> byte_dist(0, 255);
         std::uniform_real_distribution<float> scale_dist(-0.5f, 0.5f);
 
+        const auto nextFp16 = [&](std::size_t g) -> std::uint16_t {
+            // Exercise signed zero (-0.0 = 0x8000) and +0.0 canonicalization along with normal values.
+            if ((g % 31u) == 0u)
+                return 0x8000u;
+            if ((g % 37u) == 0u)
+                return 0x0000u;
+            return fp32_to_fp16(scale_dist(rng));
+        };
+
         auto *dst = reinterpret_cast<std::uint8_t *>(raw.data());
         for (std::size_t g = 0; g < groups; ++g)
         {
@@ -895,9 +905,28 @@ TEST(Test__CpuRoutedExpertStorageCache, FastRepackBitExactParityAcrossAllHotForm
             for (std::size_t i = 0; i < group_bytes; ++i)
                 blk[i] = static_cast<std::uint8_t>(byte_dist(rng));
 
-            if (type == TensorType::IQ2_XS)
+            switch (type)
             {
-                const std::uint16_t d = fp32_to_fp16(scale_dist(rng));
+            case TensorType::Q4_0:
+            case TensorType::IQ4_NL:
+            case TensorType::Q2_0:
+            case TensorType::Q5_0:
+            case TensorType::Q8_0:
+            case TensorType::Q8_1:
+            case TensorType::IQ4_XS:
+            case TensorType::IQ3_S:
+            case TensorType::IQ3_XXS:
+            case TensorType::IQ2_S:
+            case TensorType::IQ2_XXS:
+            case TensorType::IQ1_S:
+            {
+                const std::uint16_t d = nextFp16(g);
+                std::memcpy(blk, &d, 2);
+                break;
+            }
+            case TensorType::IQ2_XS:
+            {
+                const std::uint16_t d = nextFp16(g);
                 std::memcpy(blk, &d, 2);
                 // Ensure all 128 7-bit sign indices are covered deterministically.
                 for (int q = 0; q < 32; ++q)
@@ -907,13 +936,59 @@ TEST(Test__CpuRoutedExpertStorageCache, FastRepackBitExactParityAcrossAllHotForm
                         (((g * 32u + static_cast<std::size_t>(q)) & 0x7Fu) << 9));
                     std::memcpy(blk + 2 + q * 2, &entry, 2);
                 }
+                break;
             }
-            else if (type == TensorType::IQ3_XXS)
+            case TensorType::Q4_1:
+            case TensorType::Q5_1:
+            case TensorType::Q4_K:
+            case TensorType::Q5_K:
             {
-                const std::uint16_t d = fp32_to_fp16(scale_dist(rng));
+                const std::uint16_t d = nextFp16(g);
+                const std::uint16_t m = nextFp16(g + 1u);
                 std::memcpy(blk, &d, 2);
+                std::memcpy(blk + 2, &m, 2);
+                break;
             }
-            else if (type == TensorType::MXFP4)
+            case TensorType::Q2_K:
+            {
+                const std::uint16_t d = nextFp16(g);
+                const std::uint16_t dmin = nextFp16(g + 1u);
+                std::memcpy(blk + 80, &d, 2);
+                std::memcpy(blk + 82, &dmin, 2);
+                break;
+            }
+            case TensorType::Q3_K:
+            {
+                const std::uint16_t d = nextFp16(g);
+                std::memcpy(blk + 108, &d, 2);
+                break;
+            }
+            case TensorType::Q6_K:
+            {
+                const std::uint16_t d = nextFp16(g);
+                std::memcpy(blk + 208, &d, 2);
+                break;
+            }
+            case TensorType::Q8_K:
+            {
+                const float d = ((g % 31u) == 0u) ? -0.0f : scale_dist(rng);
+                std::memcpy(blk, &d, 4);
+                break;
+            }
+            case TensorType::IQ1_M:
+            {
+                // Top 4 bits of each uint16_t in scales[8] reconstruct the 16-bit FP16 scale d.
+                const std::uint16_t d = nextFp16(g);
+                std::uint16_t sc[4];
+                std::memcpy(sc, blk + 48, 8);
+                sc[0] = static_cast<std::uint16_t>((sc[0] & 0x0FFFu) | ((d & 0x000Fu) << 12));
+                sc[1] = static_cast<std::uint16_t>((sc[1] & 0x0FFFu) | ((d & 0x00F0u) << 8));
+                sc[2] = static_cast<std::uint16_t>((sc[2] & 0x0FFFu) | ((d & 0x0F00u) << 4));
+                sc[3] = static_cast<std::uint16_t>((sc[3] & 0x0FFFu) | (d & 0xF000u));
+                std::memcpy(blk + 48, sc, 8);
+                break;
+            }
+            case TensorType::MXFP4:
             {
                 if ((g % 19u) == 0u)
                 {
@@ -924,34 +999,55 @@ TEST(Test__CpuRoutedExpertStorageCache, FastRepackBitExactParityAcrossAllHotForm
                 {
                     blk[0] = static_cast<std::uint8_t>(2u + (rng() % 251u));
                 }
+                break;
             }
-            else if (type == TensorType::Q4_K)
-            {
-                const std::uint16_t d = fp32_to_fp16(scale_dist(rng));
-                const std::uint16_t dmin = fp32_to_fp16(scale_dist(rng));
-                std::memcpy(blk, &d, 2);
-                std::memcpy(blk + 2, &dmin, 2);
-            }
-            else if (type == TensorType::Q8_0)
-            {
-                const std::uint16_t d = fp32_to_fp16(scale_dist(rng));
-                std::memcpy(blk, &d, 2);
+            default:
+                break;
             }
         }
         return raw;
     };
 
-    const std::array<TensorType, 5> types = {
+    const std::array<TensorType, 23> all_types = {
+        TensorType::IQ4_NL,
+        TensorType::Q8_0,
+        TensorType::Q8_1,
+        TensorType::Q4_0,
+        TensorType::Q4_1,
+        TensorType::Q5_0,
+        TensorType::Q5_1,
+        TensorType::Q6_K,
+        TensorType::Q2_K,
+        TensorType::Q5_K,
+        TensorType::Q3_K,
+        TensorType::Q4_K,
+        TensorType::Q8_K,
+        TensorType::IQ4_XS,
+        TensorType::IQ2_XXS,
         TensorType::IQ2_XS,
         TensorType::IQ3_XXS,
+        TensorType::IQ2_S,
+        TensorType::IQ3_S,
+        TensorType::IQ1_S,
+        TensorType::IQ1_M,
         TensorType::MXFP4,
-        TensorType::Q4_K,
-        TensorType::Q8_0,
+        TensorType::Q2_0,
     };
+
+    // Enforce exhaustive totality against the canonical kAllSourceFormats catalog.
+    static_assert(native_quantised_formats::kAllSourceFormats.size() == 23u,
+                  "Update all_types and tryFastRepackInPlaceFromRawNative when adding a new codebook");
+    for (std::size_t idx = 0; idx < native_quantised_formats::kAllSourceFormats.size(); ++idx)
+    {
+        ASSERT_EQ(std::string_view(tensorTypeName(all_types[idx])),
+                  native_quantised_formats::kAllSourceFormats[idx].quant_type)
+            << "Catalog order mismatch at index " << idx;
+    }
+
     const std::array<int, 4> ns = {63, 64, 65, 128};
     constexpr int k = 512;
 
-    for (TensorType type : types)
+    for (TensorType type : all_types)
     {
         const auto *fmt = native_quantised_formats::forQuantType(tensorTypeName(type));
         ASSERT_NE(fmt, nullptr);
@@ -980,28 +1076,34 @@ TEST(Test__CpuRoutedExpertStorageCache, FastRepackBitExactParityAcrossAllHotForm
             ref_packed.normalizePaddingMetadata();
             ref_packed.sealPublication();
 
+            const auto &exp = ref_packed.native_interleaved;
+
             for (bool allow_omp : {false, true})
             {
-                CPUNativeQuantisedPackedWeights slot_packed;
-                initializeNativeWindowOutput(*fmt, n, k, CPUWeightStoragePlacement::local(), slot_packed);
-                {
-                    auto bytes = slot_packed.native_interleaved.beginRewrite();
-                    std::memset(bytes.data(), 0, bytes.size());
-                    slot_packed.normalizePaddingMetadata();
-                    slot_packed.sealPublication();
-                }
-                CPUNativeQuantisedGemmKernel kernel(std::move(slot_packed), CPUProjectionNumericalPolicy::BackendNative);
-                // First repack with different data to verify full overwrite on slot reuse (no stale bits).
-                kernel.repackInPlaceFromRawNative(type, n, k, raw_dirty, fast_scratch, allow_omp);
-                // Second repack with target data must match canonical bytes bit-for-bit!
-                kernel.repackInPlaceFromRawNative(type, n, k, raw_target, fast_scratch, allow_omp);
+                // 1. Directly assert the fast path handles this codebook (zero silent fallback!)
+                //    even when overwriting a 0xA5-poisoned buffer (detects any unwritten nibble/crumb).
+                std::vector<std::uint8_t> poisoned_dst(ref_packed.preparedBytes(), std::uint8_t{0xA5});
+                const bool fast_ok = tryFastRepackInPlaceFromRawNative(
+                    type, n, k, raw_target, ref_packed, poisoned_dst, allow_omp);
+                ASSERT_TRUE(fast_ok)
+                    << "Fast repack silently fell back for type=" << tensorTypeName(type)
+                    << " n=" << n << " omp=" << allow_omp;
+                ASSERT_EQ(poisoned_dst.size(), exp.size());
+                EXPECT_EQ(std::memcmp(poisoned_dst.data(), exp.data(), exp.size()), 0)
+                    << "Direct fast repack mismatch for type=" << tensorTypeName(type)
+                    << " n=" << n << " omp=" << allow_omp;
 
-                const auto &got = kernel.packedWeights().native_interleaved;
-                const auto &exp = ref_packed.native_interleaved;
+                // 2. Full kernel slot birth + dirty-slot reuse -> target overwrite -> sealed publication.
+                auto kernel = CPUNativeQuantisedGemmKernel::createPreallocatedSlot(
+                    *fmt, n, k, CPUWeightStoragePlacement::local(), CPUProjectionNumericalPolicy::BackendNative);
+                kernel->repackInPlaceFromRawNative(type, n, k, raw_dirty, fast_scratch, allow_omp);
+                kernel->repackInPlaceFromRawNative(type, n, k, raw_target, fast_scratch, allow_omp);
+
+                const auto &got = kernel->packedWeights().native_interleaved;
                 ASSERT_EQ(got.size(), exp.size())
                     << "type=" << tensorTypeName(type) << " n=" << n << " omp=" << allow_omp;
                 EXPECT_EQ(std::memcmp(got.data(), exp.data(), exp.size()), 0)
-                    << "Bitwise mismatch for type=" << tensorTypeName(type)
+                    << "Kernel slot reuse mismatch for type=" << tensorTypeName(type)
                     << " n=" << n << " omp=" << allow_omp;
             }
         }
@@ -1017,20 +1119,97 @@ TEST(Test__CpuRoutedExpertStorageCache, FastRepackBitExactParityAcrossAllHotForm
         raw_bad[1] = std::byte{0x11};
         const auto scratch_layout = NativePackGroupScratch::checked(*fmt);
         std::vector<std::byte> fast_scratch(64u * (static_cast<std::size_t>(k) / 32u) * scratch_layout.bytes);
-        CPUNativeQuantisedPackedWeights slot_packed;
-        initializeNativeWindowOutput(*fmt, n, k, CPUWeightStoragePlacement::local(), slot_packed);
-        {
-            auto bytes = slot_packed.native_interleaved.beginRewrite();
-            std::memset(bytes.data(), 0, bytes.size());
-            slot_packed.normalizePaddingMetadata();
-            slot_packed.sealPublication();
-        }
-        CPUNativeQuantisedGemmKernel kernel(std::move(slot_packed), CPUProjectionNumericalPolicy::BackendNative);
-        EXPECT_THROW(kernel.repackInPlaceFromRawNative(TensorType::MXFP4, n, k, raw_bad, fast_scratch, false),
+        auto kernel = CPUNativeQuantisedGemmKernel::createPreallocatedSlot(
+            *fmt, n, k, CPUWeightStoragePlacement::local(), CPUProjectionNumericalPolicy::BackendNative);
+        EXPECT_THROW(kernel->repackInPlaceFromRawNative(TensorType::MXFP4, n, k, raw_bad, fast_scratch, false),
                      std::runtime_error);
-        EXPECT_THROW(kernel.repackInPlaceFromRawNative(TensorType::MXFP4, n, k, raw_bad, fast_scratch, true),
+        EXPECT_THROW(kernel->repackInPlaceFromRawNative(TensorType::MXFP4, n, k, raw_bad, fast_scratch, true),
                      std::runtime_error);
     }
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, MultiRowRouterBatchAndPooledRingPrefetchParity)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 16;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    for (int l = 0; l < 3; ++l)
+    {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        loader.addQ8_0Tensor(p + "ffn_gate_exps.weight", kDModel, kInter, kExperts, 100 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_up_exps.weight", kDModel, kInter, kExperts, 101 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_down_exps.weight", kInter, kDModel, kExperts, 102 + l * 10);
+    }
+    loader.finalizeBackingFile();
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = 32;
+    policy.io_threads = 2;
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(loader, 0, 3, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    // Register FP32 (layer 0), BF16 (layer 1), and FP16 (layer 2) routers to exercise all 3 SIMD batch paths.
+    FP32Tensor gate_fp32({kExperts, kDModel});
+    std::memset(gate_fp32.mutable_data(), 0, gate_fp32.size_bytes());
+    gate_fp32.mutable_data()[3 * kDModel + 0] = 6.0f;
+    gate_fp32.mutable_data()[9 * kDModel + 1] = 6.0f;
+    cache->registerScoreRoutedLayer(0, &gate_fp32, nullptr, kTopK, /*use_sigmoid=*/false);
+
+    std::vector<std::uint16_t> bf16_raw(static_cast<std::size_t>(kExperts * kDModel), 0u);
+    bf16_raw[5 * kDModel + 0] = simd::fp32_to_bf16(6.0f);
+    bf16_raw[11 * kDModel + 1] = simd::fp32_to_bf16(6.0f);
+    BF16Tensor gate_bf16({kExperts, kDModel}, std::move(bf16_raw));
+    cache->registerScoreRoutedLayer(1, &gate_bf16, nullptr, kTopK, /*use_sigmoid=*/true);
+
+    std::vector<std::uint16_t> fp16_raw(static_cast<std::size_t>(kExperts * kDModel), 0u);
+    fp16_raw[2 * kDModel + 0] = fp32_to_fp16(6.0f);
+    fp16_raw[14 * kDModel + 1] = fp32_to_fp16(6.0f);
+    FP16Tensor gate_fp16({kExperts, kDModel}, std::move(fp16_raw));
+    cache->registerScoreRoutedLayer(2, &gate_fp16, nullptr, kTopK, /*use_sigmoid=*/false);
+
+    // 4-row hidden batch activates distinct experts across rows 0..3 for all 3 router dtypes.
+    std::vector<float> hidden(4u * kDModel, 0.0f);
+    hidden[0 * kDModel + 0] = 1.0f;
+    hidden[1 * kDModel + 1] = 1.0f;
+    hidden[2 * kDModel + 0] = 1.0f;
+    hidden[3 * kDModel + 1] = 1.0f;
+    cache->prefetchSpeculativeFromHidden(0, hidden.data(), /*rows=*/4, kDModel);
+    cache->prefetchSpeculativeFromHidden(1, hidden.data(), /*rows=*/4, kDModel);
+    cache->prefetchSpeculativeFromHidden(2, hidden.data(), /*rows=*/4, kDModel);
+
+    for (int wait = 0; wait < 100; ++wait)
+    {
+        if (cache->stats().resident_slots >= 6u)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    // Also exercise pooled io_uring sliding window (> ring_buf_count ops: 12 experts = 36 reads!).
+    const std::array<int, 12> big_wave{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    auto batch = cache->acquireLayerExperts(0, big_wave, CpuRoutedExpertAccessPhase::Prefill);
+    EXPECT_EQ(batch.experts().size(), 12u);
+    batch.release();
+
+    const std::array<int, 2> l1_pair{5, 11};
+    auto b1 = cache->acquireLayerExperts(1, l1_pair, CpuRoutedExpertAccessPhase::Verifier);
+    EXPECT_EQ(b1.experts().size(), 2u);
+    b1.release();
+
+    const std::array<int, 2> l2_pair{2, 14};
+    auto b2 = cache->acquireLayerExperts(2, l2_pair, CpuRoutedExpertAccessPhase::Verifier);
+    EXPECT_EQ(b2.experts().size(), 2u);
+    b2.release();
+
+    EXPECT_GE(cache->stats().prefetch_speculative_hits, 4u);
 }
 
 } // namespace llaminar2::test

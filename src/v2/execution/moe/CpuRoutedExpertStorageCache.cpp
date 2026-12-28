@@ -323,18 +323,8 @@ namespace
         const auto *fmt = native_quantised_formats::forQuantType(tensorTypeName(type));
         if (!fmt)
             throw std::invalid_argument("allocateMatrixSlot: unsupported quant type");
-        cpu::native_quantised::CPUNativeQuantisedPackedWeights packed;
-        cpu::native_quantised::initializeNativeWindowOutput(*fmt, n, k, placement, packed);
-        packed.numerical_policy = numerical_policy;
-        // Zero-fill and seal the initial empty slot so publication metadata is valid from birth.
-        {
-            auto bytes = packed.native_interleaved.beginRewrite();
-            std::memset(bytes.data(), 0, bytes.size());
-            packed.normalizePaddingMetadata();
-            packed.sealPublication();
-        }
-        auto native = std::make_unique<cpu::native_quantised::CPUNativeQuantisedGemmKernel>(
-            std::move(packed), numerical_policy);
+        auto native = cpu::native_quantised::CPUNativeQuantisedGemmKernel::createPreallocatedSlot(
+            *fmt, n, k, placement, numerical_policy);
         out.native_kernel = native.get();
         out.kernel = std::move(native);
         return out;
@@ -376,93 +366,245 @@ namespace
 #endif
     }
 
-    /** @brief Compute one row dot product of FP32 hidden vector against BF16/FP16/FP32 router weight row. */
-    [[nodiscard]] float routerRowDot(
-        const float *hidden,
+#if defined(__AVX2__) && defined(__FMA__)
+    [[nodiscard]] inline float hsum256Ps(__m256 v) noexcept
+    {
+        const __m128 lo = _mm256_castps256_ps128(v);
+        const __m128 hi = _mm256_extractf128_ps(v, 1);
+        const __m128 sum4 = _mm_add_ps(lo, hi);
+        const __m128 shuf = _mm_movehdup_ps(sum4);
+        const __m128 sums = _mm_add_ps(sum4, shuf);
+        return _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(shuf, sums)));
+    }
+#endif
+
+    /**
+     * @brief Compute up to 8 row dot products against one BF16/FP16/FP32 router weight row in a single pass.
+     *
+     * Reading the router weight row once across all `rows <= 8` verifier hidden vectors cuts
+     * speculative-prefetch DRAM traffic by up to 6-8x, with first-class 2x-unrolled AVX2+FMA+F16C
+     * and AVX-512 kernels across BF16, FP16, and FP32 router weights.
+     */
+    void routerRowDotBatch(
+        const float *hidden_rows,
+        int rows,
+        int d_model,
         const TensorBase &gate_weights,
         int expert_idx,
-        int d_model) noexcept
+        float *out_scores) noexcept
     {
+        for (int r = 0; r < rows; ++r)
+            out_scores[r] = 0.0f;
         const std::size_t row_off = static_cast<std::size_t>(expert_idx) * static_cast<std::size_t>(d_model);
+        const std::size_t stride = static_cast<std::size_t>(d_model);
         const TensorType type = gate_weights.native_type();
         int i = 0;
-        float acc = 0.0f;
+
         if (type == TensorType::BF16)
         {
             const auto *w = static_cast<const std::uint16_t *>(gate_weights.raw_data()) + row_off;
 #if defined(__AVX512F__)
-            __m512 s0 = _mm512_setzero_ps();
-            __m512 s1 = _mm512_setzero_ps();
-            for (; i + 32 <= d_model; i += 32)
+            if (rows == 1)
             {
-                const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
-                const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i + 16));
-                const __m512 wf0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b0), 16));
-                const __m512 wf1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b1), 16));
-                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden + i), wf0, s0);
-                s1 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden + i + 16), wf1, s1);
+                __m512 s0 = _mm512_setzero_ps();
+                __m512 s1 = _mm512_setzero_ps();
+                for (; i + 32 <= d_model; i += 32)
+                {
+                    const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
+                    const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i + 16));
+                    const __m512 wf0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b0), 16));
+                    const __m512 wf1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b1), 16));
+                    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i), wf0, s0);
+                    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i + 16), wf1, s1);
+                }
+                out_scores[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
             }
-            acc = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+            else
+            {
+                __m512 acc[8];
+                for (int r = 0; r < rows; ++r)
+                    acc[r] = _mm512_setzero_ps();
+                for (; i + 16 <= d_model; i += 16)
+                {
+                    const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
+                    const __m512 wf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b), 16));
+                    for (int r = 0; r < rows; ++r)
+                        acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                }
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] = _mm512_reduce_add_ps(acc[r]);
+            }
 #elif defined(__AVX2__) && defined(__FMA__)
-            __m256 s0 = _mm256_setzero_ps();
-            for (; i + 8 <= d_model; i += 8)
+            if (rows == 1)
             {
-                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
-                const __m256 wf = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16));
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden + i), wf, s0);
+                __m256 s0 = _mm256_setzero_ps();
+                __m256 s1 = _mm256_setzero_ps();
+                for (; i + 16 <= d_model; i += 16)
+                {
+                    const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
+                    const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i + 8));
+                    const __m256 wf0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+                    const __m256 wf1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
+                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i), wf0, s0);
+                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i + 8), wf1, s1);
+                }
+                out_scores[0] = hsum256Ps(_mm256_add_ps(s0, s1));
             }
-            const __m128 lo = _mm256_castps256_ps128(s0);
-            const __m128 hi = _mm256_extractf128_ps(s0, 1);
-            const __m128 sum4 = _mm_add_ps(lo, hi);
-            const __m128 shuf = _mm_movehdup_ps(sum4);
-            const __m128 sums = _mm_add_ps(sum4, shuf);
-            acc = _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(shuf, sums)));
+            else
+            {
+                __m256 acc[8];
+                for (int r = 0; r < rows; ++r)
+                    acc[r] = _mm256_setzero_ps();
+                for (; i + 8 <= d_model; i += 8)
+                {
+                    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
+                    const __m256 wf = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16));
+                    for (int r = 0; r < rows; ++r)
+                        acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                }
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] = hsum256Ps(acc[r]);
+            }
 #endif
             for (; i < d_model; ++i)
-                acc += hidden[i] * simd::bf16_to_fp32(w[i]);
+            {
+                const float wf = simd::bf16_to_fp32(w[i]);
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] += hidden_rows[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+            }
         }
         else if (type == TensorType::FP16)
         {
             const auto *w = static_cast<const std::uint16_t *>(gate_weights.raw_data()) + row_off;
 #if defined(__AVX512F__)
-            __m512 s0 = _mm512_setzero_ps();
-            for (; i + 16 <= d_model; i += 16)
+            if (rows == 1)
             {
-                const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
-                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden + i), _mm512_cvtph_ps(h), s0);
+                __m512 s0 = _mm512_setzero_ps();
+                __m512 s1 = _mm512_setzero_ps();
+                for (; i + 32 <= d_model; i += 32)
+                {
+                    const __m256i h0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
+                    const __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i + 16));
+                    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i), _mm512_cvtph_ps(h0), s0);
+                    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i + 16), _mm512_cvtph_ps(h1), s1);
+                }
+                out_scores[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
             }
-            acc = _mm512_reduce_add_ps(s0);
+            else
+            {
+                __m512 acc[8];
+                for (int r = 0; r < rows; ++r)
+                    acc[r] = _mm512_setzero_ps();
+                for (; i + 16 <= d_model; i += 16)
+                {
+                    const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + i));
+                    const __m512 wf = _mm512_cvtph_ps(h);
+                    for (int r = 0; r < rows; ++r)
+                        acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                }
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] = _mm512_reduce_add_ps(acc[r]);
+            }
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+            if (rows == 1)
+            {
+                __m256 s0 = _mm256_setzero_ps();
+                __m256 s1 = _mm256_setzero_ps();
+                for (; i + 16 <= d_model; i += 16)
+                {
+                    const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
+                    const __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i + 8));
+                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i), _mm256_cvtph_ps(h0), s0);
+                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i + 8), _mm256_cvtph_ps(h1), s1);
+                }
+                out_scores[0] = hsum256Ps(_mm256_add_ps(s0, s1));
+            }
+            else
+            {
+                __m256 acc[8];
+                for (int r = 0; r < rows; ++r)
+                    acc[r] = _mm256_setzero_ps();
+                for (; i + 8 <= d_model; i += 8)
+                {
+                    const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + i));
+                    const __m256 wf = _mm256_cvtph_ps(h);
+                    for (int r = 0; r < rows; ++r)
+                        acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                }
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] = hsum256Ps(acc[r]);
+            }
 #endif
             for (; i < d_model; ++i)
-                acc += hidden[i] * fp16_to_fp32(w[i]);
+            {
+                const float wf = fp16_to_fp32(w[i]);
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] += hidden_rows[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+            }
         }
         else if (type == TensorType::FP32)
         {
             const auto *w = static_cast<const float *>(gate_weights.raw_data()) + row_off;
 #if defined(__AVX512F__)
-            __m512 s0 = _mm512_setzero_ps();
-            __m512 s1 = _mm512_setzero_ps();
-            for (; i + 32 <= d_model; i += 32)
+            if (rows == 1)
             {
-                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden + i), _mm512_loadu_ps(w + i), s0);
-                s1 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden + i + 16), _mm512_loadu_ps(w + i + 16), s1);
+                __m512 s0 = _mm512_setzero_ps();
+                __m512 s1 = _mm512_setzero_ps();
+                for (; i + 32 <= d_model; i += 32)
+                {
+                    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i), _mm512_loadu_ps(w + i), s0);
+                    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + i + 16), _mm512_loadu_ps(w + i + 16), s1);
+                }
+                out_scores[0] = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
             }
-            acc = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+            else
+            {
+                __m512 acc[8];
+                for (int r = 0; r < rows; ++r)
+                    acc[r] = _mm512_setzero_ps();
+                for (; i + 16 <= d_model; i += 16)
+                {
+                    const __m512 wf = _mm512_loadu_ps(w + i);
+                    for (int r = 0; r < rows; ++r)
+                        acc[r] = _mm512_fmadd_ps(_mm512_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                }
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] = _mm512_reduce_add_ps(acc[r]);
+            }
 #elif defined(__AVX2__) && defined(__FMA__)
-            __m256 s0 = _mm256_setzero_ps();
-            for (; i + 8 <= d_model; i += 8)
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden + i), _mm256_loadu_ps(w + i), s0);
-            const __m128 lo = _mm256_castps256_ps128(s0);
-            const __m128 hi = _mm256_extractf128_ps(s0, 1);
-            const __m128 sum4 = _mm_add_ps(lo, hi);
-            const __m128 shuf = _mm_movehdup_ps(sum4);
-            const __m128 sums = _mm_add_ps(sum4, shuf);
-            acc = _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(shuf, sums)));
+            if (rows == 1)
+            {
+                __m256 s0 = _mm256_setzero_ps();
+                __m256 s1 = _mm256_setzero_ps();
+                for (; i + 16 <= d_model; i += 16)
+                {
+                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i), _mm256_loadu_ps(w + i), s0);
+                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + i + 8), _mm256_loadu_ps(w + i + 8), s1);
+                }
+                out_scores[0] = hsum256Ps(_mm256_add_ps(s0, s1));
+            }
+            else
+            {
+                __m256 acc[8];
+                for (int r = 0; r < rows; ++r)
+                    acc[r] = _mm256_setzero_ps();
+                for (; i + 8 <= d_model; i += 8)
+                {
+                    const __m256 wf = _mm256_loadu_ps(w + i);
+                    for (int r = 0; r < rows; ++r)
+                        acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(hidden_rows + static_cast<std::size_t>(r) * stride + i), wf, acc[r]);
+                }
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] = hsum256Ps(acc[r]);
+            }
 #endif
             for (; i < d_model; ++i)
-                acc += hidden[i] * w[i];
+            {
+                const float wf = w[i];
+                for (int r = 0; r < rows; ++r)
+                    out_scores[r] += hidden_rows[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(i)] * wf;
+            }
         }
-        return acc;
     }
 
     [[nodiscard]] float readBiasElement(const TensorBase *bias, int expert_idx) noexcept
@@ -1731,9 +1873,16 @@ struct CpuRoutedExpertStorageCache::Impl final
     void ioRingWorkerLoop()
     {
         const std::size_t ring_buf_count = totalRingReadBuffers();
-        const std::size_t max_exact_jobs = std::max<std::size_t>(1u, ring_buf_count / 3u);
-        const std::size_t max_spec_jobs = std::min<std::size_t>(2u, max_exact_jobs);
+        // Batch up to 32 experts (96 offset-sorted matrices) in one unbroken sliding-window
+        // NVMe sweep while keeping speculative batches small so demand misses preempt quickly.
+        const std::size_t max_exact_jobs = std::max<std::size_t>(32u, ring_buf_count);
+        const std::size_t max_spec_jobs = std::min<std::size_t>(4u, std::max<std::size_t>(1u, ring_buf_count / 3u));
         auto &repack_buf = worker_scratches[0].repack_buf;
+
+        std::vector<std::uint8_t *> ring_buf_pool;
+        ring_buf_pool.reserve(ring_buf_count);
+        for (std::size_t i = 0u; i < ring_buf_count; ++i)
+            ring_buf_pool.push_back(ringReadBufferAt(i).data());
 
         struct MatrixReadTask
         {
@@ -1752,8 +1901,8 @@ struct CpuRoutedExpertStorageCache::Impl final
         std::vector<MatrixReadTask> ring_tasks;
         std::vector<DirectIOReadOp> ring_ops;
         batch_jobs.reserve(max_exact_jobs);
-        ring_tasks.reserve(ring_buf_count);
-        ring_ops.reserve(ring_buf_count);
+        ring_tasks.reserve(max_exact_jobs * 3u);
+        ring_ops.reserve(max_exact_jobs * 3u);
 
         for (;;)
         {
@@ -1767,7 +1916,7 @@ struct CpuRoutedExpertStorageCache::Impl final
                 if (stop_requested && exact_queue.empty() && speculative_queue.empty())
                     return;
 
-                // Strict priority: batch exact/demand jobs together up to full ring QD;
+                // Strict priority: batch exact/demand jobs together up to full ring sweep;
                 // only take small speculative batches when exact_queue is empty.
                 if (!exact_queue.empty())
                 {
@@ -1920,29 +2069,28 @@ struct CpuRoutedExpertStorageCache::Impl final
                 });
             }
 
-            // Execute sorted ring tasks in chunks bounded by ring_buf_count (typically 1 chunk of up to 24 ops).
+            // Execute all sorted ring tasks in one unbroken sliding-window sweep using the pooled staging buffers.
             std::uint64_t batch_ring_io_ns = 0u;
-            for (std::size_t chunk_begin = 0u; chunk_begin < ring_tasks.size(); chunk_begin += ring_buf_count)
+            if (!ring_tasks.empty())
             {
-                const std::size_t chunk_end = std::min(ring_tasks.size(), chunk_begin + ring_buf_count);
-                const std::size_t chunk_len = chunk_end - chunk_begin;
-                ring_ops.resize(chunk_len);
-                for (std::size_t i = 0u; i < chunk_len; ++i)
+                const std::size_t total_ops = ring_tasks.size();
+                ring_ops.resize(total_ops);
+                for (std::size_t i = 0u; i < total_ops; ++i)
                 {
-                    const auto &t = ring_tasks[chunk_begin + i];
+                    const auto &t = ring_tasks[i];
                     ring_ops[i] = DirectIOReadOp{
                         .fd = t.fd,
-                        .dst = ringReadBufferAt(i).data(),
+                        .dst = nullptr,
                         .offset = t.aligned_off,
                         .length = t.read_len,
                         .user_data = i,
                     };
                 }
 
-                std::uint64_t chunk_repack_ns = 0u;
+                std::uint64_t batch_repack_ns = 0u;
                 const auto t0 = std::chrono::steady_clock::now();
-                io_ring.executeBatch(ring_ops, chunk_len, [&](std::size_t op_idx, int err_errno) {
-                    if (op_idx >= chunk_len)
+                io_ring.executeBatchPooled(ring_ops, ring_buf_pool, [&](std::size_t op_idx, std::uint8_t *buf_ptr, int err_errno) {
+                    if (op_idx >= total_ops)
                     {
                         // Fatal io_uring_enter error affects all remaining unpublished jobs.
                         const std::string msg =
@@ -1959,7 +2107,7 @@ struct CpuRoutedExpertStorageCache::Impl final
                         return;
                     }
 
-                    const auto &t = ring_tasks[chunk_begin + op_idx];
+                    const auto &t = ring_tasks[op_idx];
                     const std::size_t ji = t.job_idx;
                     if (err_errno != 0)
                     {
@@ -1989,12 +2137,12 @@ struct CpuRoutedExpertStorageCache::Impl final
                     try
                     {
                         const std::span<const std::byte> raw_slice{
-                            reinterpret_cast<const std::byte *>(ringReadBufferAt(op_idx).data() + t.head_pad),
+                            reinterpret_cast<const std::byte *>(buf_ptr + t.head_pad),
                             t.raw_bytes};
                         std::uint64_t mat_repack_ns = 0u;
                         repackRawIntoSlot(*t.mat_slot, raw_slice, repack_buf, mat_repack_ns);
                         job_repack_ns[ji] += mat_repack_ns;
-                        chunk_repack_ns += mat_repack_ns;
+                        batch_repack_ns += mat_repack_ns;
                     }
                     catch (const std::exception &ex)
                     {
@@ -2023,9 +2171,9 @@ struct CpuRoutedExpertStorageCache::Impl final
                     }
                 });
                 const auto t1 = std::chrono::steady_clock::now();
-                const std::uint64_t chunk_wall_ns = static_cast<std::uint64_t>(
+                const std::uint64_t batch_wall_ns = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-                batch_ring_io_ns += (chunk_wall_ns > chunk_repack_ns) ? (chunk_wall_ns - chunk_repack_ns) : 0u;
+                batch_ring_io_ns += (batch_wall_ns > batch_repack_ns) ? (batch_wall_ns - batch_repack_ns) : 0u;
             }
 
             // Record net unhidden wall-clock io_uring wait time & publish any remaining jobs (failures or mock-only).
@@ -3165,20 +3313,33 @@ void CpuRoutedExpertStorageCache::prefetchSpeculativeFromHidden(
 
     const int sort_k = std::min(binding.num_experts, k + 1);
     std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(binding.num_experts));
+    std::vector<float> all_scores(static_cast<std::size_t>(rows) * static_cast<std::size_t>(binding.num_experts));
     std::unordered_map<int, float> best_margin_by_expert;
     best_margin_by_expert.reserve(static_cast<std::size_t>(rows) * static_cast<std::size_t>(k_eff) * 2u);
 
-    for (int r = 0; r < rows; ++r)
+    // Read each router weight row ONCE across all `rows <= 8` hidden vectors (up to 6-8x less DRAM traffic!).
+    for (int e = 0; e < binding.num_experts; ++e)
     {
-        const float *x = hidden_fp32 + static_cast<std::size_t>(r) * static_cast<std::size_t>(d_model);
-        for (int e = 0; e < binding.num_experts; ++e)
+        float row_dots[8]{};
+        routerRowDotBatch(hidden_fp32, rows, d_model, *binding.gate_weights, e, row_dots);
+        const float bias_e = readBiasElement(binding.score_bias, e);
+        for (int r = 0; r < rows; ++r)
         {
-            float s = routerRowDot(x, *binding.gate_weights, e, d_model);
+            float s = row_dots[r];
             if (binding.use_sigmoid)
                 s = 1.0f / (1.0f + std::exp(-s));
-            s += readBiasElement(binding.score_bias, e);
-            scored[static_cast<std::size_t>(e)] = {s, e};
+            s += bias_e;
+            all_scores[static_cast<std::size_t>(r) * static_cast<std::size_t>(binding.num_experts) +
+                       static_cast<std::size_t>(e)] = s;
         }
+    }
+
+    for (int r = 0; r < rows; ++r)
+    {
+        const float *r_scores =
+            all_scores.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(binding.num_experts);
+        for (int e = 0; e < binding.num_experts; ++e)
+            scored[static_cast<std::size_t>(e)] = {r_scores[e], e};
         std::partial_sort(
             scored.begin(),
             scored.begin() + sort_k,

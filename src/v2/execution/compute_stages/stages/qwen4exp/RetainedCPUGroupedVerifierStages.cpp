@@ -33,6 +33,7 @@
 #include "execution/compute_stages/stages/KVCacheAppendStage.h"
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "execution/compute_stages/stages/QGateSplitStage.h"
 #include "execution/compute_stages/stages/QKNormStage.h"
 #include "execution/compute_stages/stages/RoPEStage.h"
@@ -4281,6 +4282,31 @@ namespace
                     {
                         if (!decl_.routed.has_value() && team_cpu_moe_kernel_)
                             team_cpu_moe_kernel_->markRouterQ8HiddenPublished(r.mixed_ptr, live, r.d_model);
+                        if (!decl_.routed.has_value() && rt.cpu_expert_storage_cache &&
+                            rt.layer_idx >= 0 && rt.cpu_expert_storage_cache->managesLayer(rt.layer_idx) &&
+                            rt.cpu_expert_storage_cache->geometry().policy().exactPrefetchEnabled())
+                        {
+                            std::array<int, 256> wave{};
+                            const size_t max_pin = std::min<size_t>(
+                                wave.size(),
+                                std::max<size_t>(1u, rt.cpu_expert_storage_cache->maxBatchPinSlots(rt.layer_idx)));
+                            size_t wave_count = 0;
+                            const int total_slots = live * r.top_k;
+                            for (int slot = 0; slot < total_slots && wave_count < max_pin; ++slot)
+                            {
+                                const int eid = static_cast<int>(r.out_idx_ptr[slot]);
+                                if (eid < 0 || eid >= r.num_experts)
+                                    continue;
+                                bool dup = false;
+                                for (size_t j = 0; j < wave_count; ++j)
+                                    if (wave[j] == eid) { dup = true; break; }
+                                if (!dup)
+                                    wave[wave_count++] = eid;
+                            }
+                            if (wave_count > 0)
+                                rt.cpu_expert_storage_cache->prefetchExact(
+                                    rt.layer_idx, std::span<const int>(wave.data(), wave_count));
+                        }
                         if (decl_.routed)
                             prepareActiveMoEPlanOnMaster(live, r, router_q8_dst, ok);
                     }

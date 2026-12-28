@@ -1918,7 +1918,7 @@ namespace
             {
                 codebook_panels::runCodebookStripChunkPanelAVX512(
                     packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt,
-                    aux.low_sum_ptrs, aux.scale_ptrs);
+                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols);
                 (void)bounded;
                 return;
             }
@@ -2761,7 +2761,7 @@ namespace
             {
                 codebook_panels::runCodebookStripChunkPanelAVX512(
                     packed, row_ptrs, rows, out_buf, chunk, m.k_blocks, m.k_tiles, m.k_blocks_per_tile,
-                    aux.low_sum_ptrs, aux.scale_ptrs);
+                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols);
                 return;
             }
             if (m.is_signed_int8)
@@ -3160,6 +3160,10 @@ namespace
             return false;
 #if LLAMINAR_COMPILED_WITH_AMX
         if (codebook_panels_amx::canUseCodebookPanelAMX(*info.packed, isa))
+            return false;
+#endif
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (isa >= ISALevel::AVX512 && codebook_panels::supportsCodebookPanelAVX512(*info.packed))
             return false;
 #endif
         return isa >= ISALevel::AVX512;
@@ -6510,6 +6514,13 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     if (isa >= ISALevel::AVX512)
     {
+        if (codebook_panels::supportsCodebookPanelAVX512(packed) &&
+            live_rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(packed))
+        {
+            codebook_panels::runCodebookStripChunkKRangePanelAVX512(
+                packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, cols);
+            return;
+        }
         if (is_compact_ms)
         {
             int r = 0;

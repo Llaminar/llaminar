@@ -191,6 +191,38 @@ inline void decode(ISALevel isa, const PackedKVEntryFormat &format, const std::u
     }
     else
 #endif
+#if defined(__AVX2__)
+    if (isa >= ISALevel::AVX2)
+    {
+        const __m256i bias = _mm256_set1_epi32(120 << 23);
+        const __m256 grid = _mm256_set1_ps(0.001953125f);
+        const __m256i mask7f = _mm256_set1_epi32(0x7f);
+        const __m256i mask80 = _mm256_set1_epi32(0x80);
+        const __m256i eight = _mm256_set1_epi32(8);
+        for (int b = 0; b < format.scaleCount(); ++b)
+        {
+            const __m256 scale = _mm256_set1_ps(scaleOf(b));
+            for (int i = b * kFP8BlockSize; i < (b + 1) * kFP8BlockSize; i += 8)
+            {
+                const __m256i code = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(entry + i)));
+                const __m256i low = _mm256_and_si256(code, mask7f);
+                const __m256 normal = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(low, 20), bias));
+                const __m256 subnorm = _mm256_mul_ps(_mm256_cvtepi32_ps(low), grid);
+                const __m256 is_sub = _mm256_castsi256_ps(_mm256_cmpgt_epi32(eight, low));
+                const __m256 magnitude = _mm256_blendv_ps(normal, subnorm, is_sub);
+                const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(code, mask80), 24);
+                const __m256 value = _mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(magnitude), sign));
+                _mm256_storeu_ps(out + i, _mm256_mul_ps(value, scale));
+            }
+        }
+        for (; c + 8 <= format.ropeDim; c += 8)
+        {
+            const __m128i half = _mm_loadu_si128(reinterpret_cast<const __m128i *>(rope + 2 * c));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(tail + c), _mm256_slli_epi32(_mm256_cvtepu16_epi32(half), 16));
+        }
+    }
+    else
+#endif
     {
         const float *table = e4m3Values();
         for (int b = 0; b < format.scaleCount(); ++b)
@@ -260,6 +292,36 @@ inline void gather(ISALevel isa, const PackedIndexerKeyFormat &format, const std
                 for (int i = 0; i < 8; ++i)
                     _mm512_store_ps(tile.channel[c + 8 * g + i],
                         _mm512_permutexvar_ps(_mm512_srl_epi32(t[g], _mm_cvtsi32_si128(4 * i)), table));
+        }
+    }
+#endif
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    if (isa >= ISALevel::AVX2)
+    {
+        alignas(32) float mag_codes[8];
+        for (int code = 0; code < 8; ++code) mag_codes[code] = qat::decodeE2M1(static_cast<std::uint8_t>(code));
+        const __m256 mag_table = _mm256_load_ps(mag_codes);
+        const __m256i mask7 = _mm256_set1_epi32(7);
+        const __m256i mask8 = _mm256_set1_epi32(8);
+        for (; c + 64 <= format.headDim; c += 64)
+        {
+            for (int half = 0; half < kTileKeys; half += 8)
+            {
+                __m256i t[8];
+                detail::columns::detail::AVX2::transpose(row + half, static_cast<std::size_t>(c) / 2, t);
+                for (int g = 0; g < 8; ++g)
+                {
+                    __m256i w = t[g];
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        const __m256 mag = _mm256_permutevar8x32_ps(mag_table, _mm256_and_si256(w, mask7));
+                        const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(w, mask8), 28);
+                        _mm256_store_ps(tile.channel[c + 8 * g + i] + half,
+                            _mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(mag), sign)));
+                        w = _mm256_srli_epi32(w, 4);
+                    }
+                }
+            }
         }
     }
 #endif

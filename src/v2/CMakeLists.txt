@@ -1776,6 +1776,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/cpu/gemm/CPUNativeQuantisedDecodePolicyLookup.cpp
     kernels/cpu/gemm/CPUNativeQuantisedVerifierPolicyLookup.cpp
     kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedFastRepack.cpp
     kernels/cpu/gemm/CPUNativeQuantisedStandaloneMoE.cpp
     kernels/cpu/gemm/CPUNativeQuantisedGroupedMoE.cpp
     kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.cpp

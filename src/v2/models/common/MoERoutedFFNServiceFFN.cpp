@@ -2730,6 +2730,20 @@ namespace llaminar2
                     : nullptr;
             if (policy_.configure_router)
                 policy_.configure_router(route_params, layer_idx, layer);
+            if (route_params.cpu_expert_storage_cache &&
+                route_params.cpu_expert_storage_cache->managesLayer(layer_idx) &&
+                layer.moe_gate &&
+                !route_params.scoring_token_ids &&
+                !route_params.scoring_selection_bias &&
+                route_params.scoring_function == MoERouterScoringPolicy::Function::Softmax)
+            {
+                route_params.cpu_expert_storage_cache->registerScoreRoutedLayer(
+                    layer_idx,
+                    layer.moe_gate,
+                    nullptr,
+                    route_params.top_k,
+                    /*use_sigmoid=*/false);
+            }
             route_params.output_indices = routing_indices;
             route_params.output_weights = routing_weights;
             route_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);

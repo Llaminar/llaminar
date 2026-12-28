@@ -349,6 +349,223 @@ namespace llaminar2
 #endif
         }
 
+        /**
+         * @brief Execute an arbitrary-length batch of positioned reads using a bounded sliding-window buffer pool.
+         *
+         * Keeps up to `min(buffer_pool.size(), sq_entries_)` reads continuously in flight across
+         * the entire @p ops span with zero drain-per-chunk bubbles and zero extra staging RAM.
+         * As each read completes, `on_complete(op_idx, buf_ptr, err_errno)` consumes `buf_ptr`
+         * inline, returns the buffer to the free pool, and immediately refills the SQ so NVMe
+         * stays saturated across multi-expert waves.
+         *
+         * @return true if every operation succeeded with exact length; false if any failed.
+         */
+        template <typename OnCompleteFn>
+        bool executeBatchPooled(
+            std::span<const DirectIOReadOp> ops,
+            std::span<std::uint8_t *const> buffer_pool,
+            OnCompleteFn &&on_complete)
+        {
+            if (ops.empty())
+                return true;
+#if LLAMINAR_HAS_LINUX_IO_URING_HEADER && defined(__NR_io_uring_enter)
+            if (!active_ || buffer_pool.empty())
+                return false;
+
+            const std::size_t qd_limit = std::max<std::size_t>(
+                1u, std::min<std::size_t>(buffer_pool.size(), static_cast<std::size_t>(sq_entries_)));
+
+            struct OpState
+            {
+                std::size_t done = 0u;
+                std::size_t buf_idx = 0u;
+            };
+            struct ReapedCqe
+            {
+                std::size_t op_idx = 0u;
+                std::int32_t res = 0;
+            };
+
+            std::vector<OpState> states(ops.size());
+            std::vector<std::size_t> free_bufs;
+            free_bufs.reserve(qd_limit);
+            for (std::size_t b = qd_limit; b > 0u; --b)
+                free_bufs.push_back(b - 1u);
+            std::vector<std::size_t> retry_queue;
+            retry_queue.reserve(qd_limit);
+            std::vector<ReapedCqe> reaped;
+            reaped.reserve(qd_limit);
+
+            std::size_t next_new = 0u;
+            std::size_t inflight = 0u;
+            std::uint32_t queued_sqes = 0u;
+            bool any_error = false;
+
+            const auto submitOp = [&](std::size_t op_idx) -> bool
+            {
+                const std::uint32_t head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+                const std::uint32_t tail = *sq_tail_;
+                if ((tail - head) >= sq_entries_)
+                    return false;
+                const std::uint32_t mask = *sq_ring_mask_;
+                const std::uint32_t sq_idx = tail & mask;
+                const auto &op = ops[op_idx];
+                const std::size_t done = states[op_idx].done;
+                const std::size_t rem = op.length - done;
+                const std::uint32_t chunk = static_cast<std::uint32_t>(
+                    rem > (1u << 30u) ? (1u << 30u) : rem);
+                std::uint8_t *const dst = buffer_pool[states[op_idx].buf_idx];
+
+                io_uring_sqe &sqe = sqes_[sq_idx];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode = IORING_OP_READ;
+                sqe.fd = op.fd;
+                sqe.off = op.offset + static_cast<std::uint64_t>(done);
+                sqe.addr = reinterpret_cast<std::uint64_t>(dst + done);
+                sqe.len = chunk;
+                sqe.user_data = static_cast<std::uint64_t>(op_idx);
+                sq_array_[sq_idx] = sq_idx;
+                __atomic_store_n(sq_tail_, tail + 1u, __ATOMIC_RELEASE);
+                ++inflight;
+                ++queued_sqes;
+                return true;
+            };
+
+            const auto refillQueue = [&]()
+            {
+                if (any_error)
+                    return;
+                while (inflight < qd_limit && !retry_queue.empty())
+                {
+                    const std::size_t op_idx = retry_queue.back();
+                    if (!submitOp(op_idx))
+                        break;
+                    retry_queue.pop_back();
+                }
+                while (inflight < qd_limit && next_new < ops.size() && !free_bufs.empty())
+                {
+                    const std::size_t buf_idx = free_bufs.back();
+                    states[next_new].buf_idx = buf_idx;
+                    if (!submitOp(next_new))
+                        break;
+                    free_bufs.pop_back();
+                    ++next_new;
+                }
+            };
+
+            const auto enterRing = [&](std::uint32_t min_complete) -> bool
+            {
+                std::uint32_t to_submit = queued_sqes;
+                queued_sqes = 0u;
+                if (to_submit == 0u && min_complete == 0u)
+                    return true;
+                long rc = 0;
+                do
+                {
+                    rc = ::syscall(
+                        __NR_io_uring_enter,
+                        ring_fd_,
+                        to_submit,
+                        min_complete,
+                        min_complete > 0u ? IORING_ENTER_GETEVENTS : 0u,
+                        nullptr,
+                        0u);
+                    if (rc < 0 && errno == EINTR)
+                        to_submit = 0u;
+                } while (rc < 0 && errno == EINTR);
+                if (rc < 0)
+                {
+                    const int err = errno;
+                    any_error = true;
+                    on_complete(ops.size(), nullptr, err);
+                    return false;
+                }
+                return true;
+            };
+
+            while ((!any_error && (next_new < ops.size() || !retry_queue.empty())) || inflight > 0u)
+            {
+                refillQueue();
+                const std::uint32_t min_complete = (inflight > 0u) ? 1u : 0u;
+                if (!enterRing(min_complete))
+                    return false;
+
+                reaped.clear();
+                std::uint32_t cq_head = *cq_head_;
+                const std::uint32_t cq_tail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+                const std::uint32_t cq_mask = *cq_ring_mask_;
+                while (cq_head != cq_tail)
+                {
+                    const io_uring_cqe &cqe = cqes_[cq_head & cq_mask];
+                    reaped.push_back(ReapedCqe{
+                        .op_idx = static_cast<std::size_t>(cqe.user_data),
+                        .res = cqe.res,
+                    });
+                    ++cq_head;
+                    if (inflight > 0u)
+                        --inflight;
+                }
+                __atomic_store_n(cq_head_, cq_head, __ATOMIC_RELEASE);
+
+                for (const auto &item : reaped)
+                {
+                    const std::size_t op_idx = item.op_idx;
+                    const std::int32_t res = item.res;
+                    if (res > 0)
+                    {
+                        states[op_idx].done += static_cast<std::size_t>(res);
+                        if (states[op_idx].done < ops[op_idx].length)
+                        {
+                            if (!any_error)
+                                retry_queue.push_back(op_idx);
+                            else
+                                free_bufs.push_back(states[op_idx].buf_idx);
+                        }
+                        else
+                        {
+                            std::uint8_t *const buf = buffer_pool[states[op_idx].buf_idx];
+                            on_complete(op_idx, buf, 0);
+                            free_bufs.push_back(states[op_idx].buf_idx);
+                        }
+                    }
+                    else if (res == -EAGAIN || res == -EINTR)
+                    {
+                        if (!any_error)
+                            retry_queue.push_back(op_idx);
+                        else
+                            free_bufs.push_back(states[op_idx].buf_idx);
+                    }
+                    else
+                    {
+                        const int err = (res < 0) ? -res : EIO;
+                        any_error = true;
+                        std::uint8_t *const buf = buffer_pool[states[op_idx].buf_idx];
+                        on_complete(op_idx, buf, err);
+                        free_bufs.push_back(states[op_idx].buf_idx);
+                    }
+
+                    // Keep NVMe saturated while consuming a burst of CQEs inline:
+                    // immediately queue replacement SQEs and kick the kernel non-blockingly.
+                    if (!any_error && (!retry_queue.empty() || next_new < ops.size()))
+                    {
+                        refillQueue();
+                        if (queued_sqes >= 4u || (queued_sqes > 0u && inflight * 2u < qd_limit))
+                        {
+                            if (!enterRing(/*min_complete=*/0u))
+                                return false;
+                        }
+                    }
+                }
+            }
+
+            return !any_error;
+#else
+            (void)buffer_pool;
+            (void)on_complete;
+            return false;
+#endif
+        }
+
     private:
         bool active_ = false;
         std::uint32_t sq_entries_ = 0u;

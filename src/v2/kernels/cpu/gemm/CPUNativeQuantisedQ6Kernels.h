@@ -49,6 +49,8 @@
 
 #include <immintrin.h>
 
+#include "CPUNativeQuantisedAVX2CachePlan.h"
+#include "CPUNativeQuantisedAVX512CachePlan.h"
 #include "CPUNativeQuantisedContributionContract.h"
 #include "CPUNativeQuantisedFP16.h"
 #include "CPUNativeQuantisedWeightPacker.h"
@@ -367,6 +369,7 @@ namespace llaminar2::cpu::native_quantised
                 const __m512i v32 = _mm512_set1_epi8(0x20);
                 const Q8_1Block *const act0 = activations[0];
 
+                const int pf_dist = avx512_cache_plan::decodePrefetchBlocksAVX512(geometry.block_stride);
                 for (int kb = kb_start; kb < kb_end;)
                 {
                     const int sb_end = std::min(kb_end, static_cast<int>(geometry.superblockEnd(kb)));
@@ -381,8 +384,14 @@ namespace llaminar2::cpu::native_quantised
                     for (; kb < sb_end; ++kb)
                     {
                         const auto *unit = data + geometry.blockOffset(0, kb);
-                        const int pf_kb = (kb + 1 < kb_end) ? (kb + 1) : kb;
+                        const int pf_kb = std::min(kb + pf_dist, kb_end - 1);
                         const char *next_u = reinterpret_cast<const char *>(data + geometry.blockOffset(0, pf_kb));
+                        if (kb + pf_dist == sb_end && sb_end < kb_end)
+                        {
+                            const char *const nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, sb_end));
+                            _mm_prefetch(nh, _MM_HINT_T0);
+                            _mm_prefetch(nh + 64, _MM_HINT_T0);
+                        }
                         const Q8_1Block &activation = act0[kb];
                         __m512i dl0 = _mm512_setzero_si512(), dl1 = _mm512_setzero_si512();
                         __m512i dl2 = _mm512_setzero_si512(), dl3 = _mm512_setzero_si512();
@@ -396,13 +405,14 @@ namespace llaminar2::cpu::native_quantised
 #endif
                         for (int group = 0; group < 4; ++group)
                         {
-                            // Distribute 128B-strided next-block prefetches across the 4 groups
-                            // (nibble planes + high-bit planes; L2 spatial prefetcher pulls the
-                            // paired +64B lines) so all 26 lines of the 1664B block arrive in L1
-                            // without bursting Cascade Lake's 10-entry L1 Fill Buffer.
+                            // Distribute 64B-strided cache-adaptive prefetches across all 4 groups
+                            // (all 4 nibble lines + both high-bit lines per group).
                             _mm_prefetch(next_u + group * 256 + 0, _MM_HINT_T0);
+                            _mm_prefetch(next_u + group * 256 + 64, _MM_HINT_T0);
                             _mm_prefetch(next_u + group * 256 + 128, _MM_HINT_T0);
-                            _mm_prefetch(next_u + 1024 + group * 128, _MM_HINT_T0);
+                            _mm_prefetch(next_u + group * 256 + 192, _MM_HINT_T0);
+                            _mm_prefetch(next_u + 1024 + group * 128 + 0, _MM_HINT_T0);
+                            _mm_prefetch(next_u + 1024 + group * 128 + 64, _MM_HINT_T0);
                             const __m512i a_lo = _mm512_set1_epi32(packSignedActivationWord(activation, group * 4));
                             const __m512i a_hi = _mm512_set1_epi32(packSignedActivationWord(activation, group * 4 + 16));
                             const uint8_t *n_ptr = unit + group * 256;
@@ -434,11 +444,12 @@ namespace llaminar2::cpu::native_quantised
 
                         const int low_sum = activationLowHalfSum(activation);
                         const int high_sum = static_cast<int>(activation.sum_qs) - low_sum;
-                        const __m512i low_center = _mm512_slli_epi32(_mm512_set1_epi32(low_sum), 5);
-                        const __m512i high_center = _mm512_slli_epi32(_mm512_set1_epi32(high_sum), 5);
+                        const __m512i low_center = _mm512_set1_epi32(low_sum << 5);
+                        const __m512i high_center = _mm512_set1_epi32(high_sum << 5);
                         const __m512 act_scale = _mm512_set1_ps(nativeQuantisedFP16ScaleToFP32(activation.d));
                         const auto *coefficients = reinterpret_cast<const std::uint16_t *>(unit + 1536);
                         _mm_prefetch(next_u + 1536, _MM_HINT_T0);
+                        _mm_prefetch(next_u + 1600, _MM_HINT_T0);
 
                         auto finish = [&](int z, __m512 base, __m512 &fp, __m512i dl, __m512i dh) noexcept {
                             const __m512i words = _mm512_cvtepu16_epi32(_mm256_load_si256(
@@ -1263,7 +1274,123 @@ namespace llaminar2::cpu::native_quantised
                 return {_mm256_mul_ps(base, low), _mm256_mul_ps(base, high)};
             };
 
-            if constexpr (Rows == 1 || Rows == 2)
+            if constexpr (Rows == 1)
+            {
+                // Zero-spill single-linear-pass block-outer Q6_K M=1 AVX2 kernel:
+                // walks each 1664B block monotonically ONCE across DRAM (eliminating 8-pass
+                // superblock re-walks), keeps acc_buf[8][8] and base_buf[8][8] in L1d so only
+                // <= 13 YMMs are live in the inner pair loop (0 spills), and streams superblock-aware
+                // cache-adaptive lookahead prefetches derived from detected private L2.
+                alignas(32) float acc_buf[8][8];
+                for (int s = 0; s < 8; ++s)
+                    _mm256_store_ps(acc_buf[s], accumulate ? _mm256_loadu_ps(outputs[0] + s * 8) : _mm256_setzero_ps());
+                const __m256i rep_mask = _mm256_setr_epi8(
+                    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                    2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+                const __m256i bit_sel = _mm256_setr_epi8(
+                    1, 2, 4, 8, 16, 32, 64, static_cast<char>(0x80),
+                    1, 2, 4, 8, 16, 32, 64, static_cast<char>(0x80),
+                    1, 2, 4, 8, 16, 32, 64, static_cast<char>(0x80),
+                    1, 2, 4, 8, 16, 32, 64, static_cast<char>(0x80));
+                const __m256i v10 = _mm256_set1_epi8(0x10);
+                const __m256i v20 = _mm256_set1_epi8(0x20);
+                auto expand_hi = [&](const uint8_t *src, int half) noexcept -> __m256i {
+                    int32_t lm = 0, hm = 0;
+                    std::memcpy(&lm, src + static_cast<size_t>(half) * 4u, 4);
+                    std::memcpy(&hm, src + 8u + static_cast<size_t>(half) * 4u, 4);
+                    const __m256i lp = _mm256_cmpeq_epi8(
+                        _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(lm), rep_mask), bit_sel), bit_sel);
+                    const __m256i hp = _mm256_cmpeq_epi8(
+                        _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(hm), rep_mask), bit_sel), bit_sel);
+                    return _mm256_or_si256(_mm256_and_si256(lp, v10), _mm256_and_si256(hp, v20));
+                };
+                const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(geometry.block_stride);
+                alignas(32) float base_buf[8][8];
+                for (int first = kb_start; first < kb_end;)
+                {
+                    const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                    const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, first));
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_store_ps(base_buf[s], _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(bases + s * 8))));
+                    const auto *unit = data + geometry.blockOffset(0, first);
+                    for (int kb = first; kb < last; ++kb, unit += geometry.block_stride)
+                    {
+                        const int pf_kb = std::min(kb + pf_dist, kb_end - 1);
+                        const char *const pf = reinterpret_cast<const char *>(data + geometry.blockOffset(0, pf_kb));
+                        if (kb + pf_dist == last && last < kb_end)
+                        {
+                            const char *const nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, last));
+                            _mm_prefetch(nh, _MM_HINT_T0);
+                            _mm_prefetch(nh + 64, _MM_HINT_T0);
+                        }
+                        const Q8_1Block &a = activations[0][kb];
+                        const int ls = activationLowHalfSum(a);
+                        const int low_shift_s = ls << 5;
+                        const int high_shift_s = (static_cast<int>(a.sum_qs) - ls) << 5;
+                        const float act_scale_s = nativeQuantisedFP16ScaleToFP32(a.d);
+                        int32_t act_words[8];
+                        std::memcpy(act_words, a.qs, 32);
+                        const auto *coefficients = reinterpret_cast<const std::uint16_t *>(unit + 1536);
+                        for (int z = 0; z < 4; ++z)
+                        {
+                            _mm_prefetch(pf + z * 64 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 256, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 512, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 768, _MM_HINT_T0);
+                            _mm_prefetch(pf + 1024 + z * 64, _MM_HINT_T0);
+                            _mm_prefetch(pf + 1280 + z * 64, _MM_HINT_T0);
+                            if (z < 2)
+                                _mm_prefetch(pf + 1536 + z * 64, _MM_HINT_T0);
+
+                            for (int z_half = 0; z_half < 2; ++z_half)
+                            {
+                                const int s = z * 2 + z_half;
+                                const uint8_t *const nb_p = unit + z * 64 + z_half * 32;
+                                const uint8_t *const hb_p = unit + 1024 + z * 16;
+                                __m256i dl = _mm256_setzero_si256();
+                                __m256i dh = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                                for (int pair = 0; pair < 2; ++pair)
+                                {
+                                    const int g0 = pair * 2;
+                                    const __m256i r0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(nb_p + g0 * 256));
+                                    const __m256i pl = _mm256_maddubs_epi16(
+                                        _mm256_or_si256(_mm256_and_si256(r0, nibble_mask), expand_hi(hb_p + g0 * 64, z_half)),
+                                        _mm256_set1_epi32(act_words[g0]));
+                                    const __m256i ph = _mm256_maddubs_epi16(
+                                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(r0, 4), nibble_mask), expand_hi(hb_p + (g0 + 4) * 64, z_half)),
+                                        _mm256_set1_epi32(act_words[g0 + 4]));
+                                    const __m256i r1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(nb_p + (g0 + 1) * 256));
+                                    dl = _mm256_add_epi32(dl, _mm256_madd_epi16(_mm256_add_epi16(pl, _mm256_maddubs_epi16(
+                                        _mm256_or_si256(_mm256_and_si256(r1, nibble_mask), expand_hi(hb_p + (g0 + 1) * 64, z_half)),
+                                        _mm256_set1_epi32(act_words[g0 + 1]))), ones16));
+                                    dh = _mm256_add_epi32(dh, _mm256_madd_epi16(_mm256_add_epi16(ph, _mm256_maddubs_epi16(
+                                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(r1, 4), nibble_mask), expand_hi(hb_p + (g0 + 5) * 64, z_half)),
+                                        _mm256_set1_epi32(act_words[g0 + 5]))), ones16));
+#if defined(__GNUC__) || defined(__clang__)
+                                    asm volatile("" : "+x"(dl), "+x"(dh));
+#endif
+                                }
+                                const auto sc = scalesFromBase(_mm256_load_ps(base_buf[s]), coefficients + s * 8);
+                                const __m256 cl = _mm256_cvtepi32_ps(_mm256_sub_epi32(dl, _mm256_set1_epi32(low_shift_s)));
+                                const __m256 ch = _mm256_cvtepi32_ps(_mm256_sub_epi32(dh, _mm256_set1_epi32(high_shift_s)));
+                                const __m256 dot_term = _mm256_add_ps(_mm256_mul_ps(sc.low, cl), _mm256_mul_ps(sc.high, ch));
+                                _mm256_store_ps(acc_buf[s], accumulateQ6AVX2<Ordered>(
+                                    _mm256_load_ps(acc_buf[s]), _mm256_mul_ps(_mm256_set1_ps(act_scale_s), dot_term)));
+                            }
+                        }
+                    }
+                    first = last;
+                }
+                for (int s = 0; s < 8; ++s)
+                    _mm256_storeu_ps(outputs[0] + s * 8, _mm256_load_ps(acc_buf[s]));
+                return;
+            }
+            if constexpr (Rows == 2)
             {
                 // Superblock-outer Q6_K M=1/M=2 AVX2 kernel: each 8-block superblock (13.4 KiB)
                 // streams ONCE sequentially into 32 KiB L1d, precomputes per-block activation

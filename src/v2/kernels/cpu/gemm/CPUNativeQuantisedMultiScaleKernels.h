@@ -901,9 +901,18 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                 // signGrid tests one bit per value byte, so the shared sign
                 // byte must be replicated into every byte of each lane.
                 const I signs = Ops::template repeatByte<Q>(word(2));
-                I low, high, unused;
-                Ops::gridPair(iq3xxs_grid64, index_even, low, unused);
-                Ops::gridPair(iq3xxs_grid64, index_odd, high, unused);
+                I low, high;
+                if constexpr (Lanes == 16)
+                {
+                    low = Ops::grid4(iq3xxs_grid, index_even);
+                    high = Ops::grid4(iq3xxs_grid, index_odd);
+                }
+                else
+                {
+                    I unused;
+                    Ops::gridPair(iq3xxs_grid64, index_even, low, unused);
+                    Ops::gridPair(iq3xxs_grid64, index_odd, high, unused);
+                }
                 const auto consume = [&]<int H>(I weights) {
                     weights = Ops::template signGrid<H>(weights, signs);
                     if constexpr (Lanes == 16)
@@ -1395,6 +1404,15 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                                     bool accumulate, int partitions, int blocks_per_partition);
     }
 #endif
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    namespace avx512_compact
+    {
+        template <Reduction Tree, typename Packed>
+        inline bool dispatchCompactM1AVX512(
+            const Packed &packed, const Q8_1Block *activation, float *output,
+            int chunk, int begin, int end, bool accumulate, int partitions, int blocks_per_partition);
+    }
+#endif
 
     /**
      * @brief Dispatch native format once outside the entire K traversal.
@@ -1415,6 +1433,17 @@ namespace llaminar2::cpu::native_quantised::multi_scale
     {
         if (!packed.usesCompactMultiScale())
             throw std::invalid_argument("Compact multi-scale kernel requires its native encoding");
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+        if constexpr (Lanes == 16 && Rows == 1)
+        {
+            if (columns == 64 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
+            {
+                if (avx512_compact::dispatchCompactM1AVX512<Reduction::Contiguous>(
+                        packed, activation[0], output[0], chunk, begin, end, accumulate, 1, 0))
+                    return;
+            }
+        }
+#endif
 #if defined(__AVX2__)
         // x86 owns dedicated contiguous leaves for the whole-block single-scale
         // codebooks; their padded callers always pass complete 64-column chunks.
@@ -1481,6 +1510,17 @@ namespace llaminar2::cpu::native_quantised::multi_scale
             static_cast<int64_t>(partitions) * blocks_per_partition < blocks ||
             static_cast<int64_t>(partitions) * blocks_per_partition > INT32_MAX)
             throw std::invalid_argument("Compact ordered dot requires its exact admitted K tree");
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+        if constexpr (Lanes == 16 && Rows == 1)
+        {
+            if (columns == 64 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
+            {
+                if (avx512_compact::dispatchCompactM1AVX512<Reduction::OrderedPartitions>(
+                        packed, activation[0], output[0], chunk, 0, blocks, false, partitions, blocks_per_partition))
+                    return;
+            }
+        }
+#endif
 #if defined(__AVX2__)
         // The x86 single-scale leaves also own the ordered tree (GPU-aligned
         // expert decode), with the same partition starts and left fold.
@@ -1515,6 +1555,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale
     }
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#include "CPUNativeQuantisedAVX512CompactKernels.h"
+#endif
 #if defined(__AVX2__)
 #include "CPUNativeQuantisedSingleScaleX86Kernels.h"
 #endif

@@ -115,6 +115,7 @@ namespace llaminar2::cpu::native_quantised
                 // and shares every activation broadcast across 4 vectors.
                 alignas(32) float reduced_buf[8][8]{};
                 alignas(32) float acc_buf[8][8];
+                const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(block_stride);
                 for (int p = 0; p < partition_count; ++p)
                 {
                     for (int s = 0; s < 8; ++s)
@@ -129,8 +130,9 @@ namespace llaminar2::cpu::native_quantised
                     for (int kb = first; kb < last; ++kb, unit += block_stride)
                     {
                         const Q8_1Block &act = a[0][kb];
+                        const int pf_kb = std::min(kb + pf_dist, last - 1);
                         const char *const pf = reinterpret_cast<const char *>(
-                            unit + ((kb + 1 < last) ? block_stride : 0u));
+                            chunk_base + static_cast<std::size_t>(pf_kb) * block_stride);
                         const float act_scale = nativeQuantisedFP16ScaleToFP32(act.d);
                         const __m256i bias_vec = _mm256_set1_epi32(weight_bias * act.sum_qs);
 
@@ -181,30 +183,50 @@ namespace llaminar2::cpu::native_quantised
                             }
                             else if constexpr (Domain == NibbleDotAVX2::Q2_0)
                             {
+                                // 4x4 activation-transpose trick: each 32-bit lane holds 4 bytes
+                                // [sub0..sub3] whose 2-bit bit-slices (>> 0,2,4,6 & 0x03030303)
+                                // align directly with transposed activations [a0,a4,a8,a12] etc.
+                                // Cuts unpack ops 6.8x (7 vs 48 ops/vec) and loads raw0/raw1 ONCE.
                                 _mm_prefetch(pf + col0 * 4 + 0, _MM_HINT_T0);
                                 _mm_prefetch(pf + col0 * 4 + 64, _MM_HINT_T0);
                                 _mm_prefetch(pf + 256 + col0 * 4 + 0, _MM_HINT_T0);
                                 _mm_prefetch(pf + 256 + col0 * 4 + 64, _MM_HINT_T0);
-                                __m256i s0_16 = _mm256_setzero_si256(), s1_16 = _mm256_setzero_si256();
-                                __m256i s2_16 = _mm256_setzero_si256(), s3_16 = _mm256_setzero_si256();
-                                const uint8_t *p0 = unit + col0 * 4;
-                                const uint8_t *p1 = unit + 256 + col0 * 4;
-                                for (int sub = 0; sub < 4; ++sub)
-                                {
-                                    const __m256i a_lo = _mm256_set1_epi32(nativeActivationWord(act, sub * 4));
-                                    const __m256i a_hi = _mm256_set1_epi32(nativeActivationWord(act, sub * 4 + 16));
-                                    auto step = [&](int off, __m256i &acc16) noexcept {
-                                        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p0 + off));
-                                        const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p1 + off));
-                                        acc16 = _mm256_add_epi16(acc16, _mm256_add_epi16(
-                                            _mm256_maddubs_epi16(unpackQ2_0SubgroupAVX2(r0, sub), a_lo),
-                                            _mm256_maddubs_epi16(unpackQ2_0SubgroupAVX2(r1, sub), a_hi)));
-                                    };
-                                    step(0, s0_16);
-                                    step(32, s1_16);
-                                    step(64, s2_16);
-                                    step(96, s3_16);
-                                }
+                                const __m128i shuf4x4 = _mm_setr_epi8(
+                                    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+                                const __m128i t_lo = _mm_shuffle_epi8(
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i *>(act.qs + 0)), shuf4x4);
+                                const __m128i t_hi = _mm_shuffle_epi8(
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i *>(act.qs + 16)), shuf4x4);
+                                const __m256i m3 = _mm256_set1_epi32(0x03030303);
+                                const uint8_t *const p0 = unit + col0 * 4;
+                                const uint8_t *const p1 = unit + 256 + col0 * 4;
+                                _mm_prefetch(pf + col0 * 4 + 0, _MM_HINT_T0);
+                                _mm_prefetch(pf + col0 * 4 + 64, _MM_HINT_T0);
+                                _mm_prefetch(pf + 256 + col0 * 4 + 0, _MM_HINT_T0);
+                                _mm_prefetch(pf + 256 + col0 * 4 + 64, _MM_HINT_T0);
+                                const __m256i al0 = _mm256_set1_epi32(_mm_cvtsi128_si32(t_lo));
+                                const __m256i al1 = _mm256_set1_epi32(_mm_extract_epi32(t_lo, 1));
+                                const __m256i al2 = _mm256_set1_epi32(_mm_extract_epi32(t_lo, 2));
+                                const __m256i al3 = _mm256_set1_epi32(_mm_extract_epi32(t_lo, 3));
+                                auto dot_half = [&](const uint8_t *ptr, __m256i a0, __m256i a1, __m256i a2, __m256i a3) noexcept -> __m256i {
+                                    const __m256i r = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ptr));
+                                    __m256i acc = _mm256_maddubs_epi16(_mm256_and_si256(r, m3), a0);
+                                    acc = _mm256_add_epi16(acc, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(r, 2), m3), a1));
+                                    acc = _mm256_add_epi16(acc, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(r, 4), m3), a2));
+                                    return _mm256_add_epi16(acc, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(r, 6), m3), a3));
+                                };
+                                __m256i s0_16 = dot_half(p0 + 0, al0, al1, al2, al3);
+                                __m256i s1_16 = dot_half(p0 + 32, al0, al1, al2, al3);
+                                __m256i s2_16 = dot_half(p0 + 64, al0, al1, al2, al3);
+                                __m256i s3_16 = dot_half(p0 + 96, al0, al1, al2, al3);
+                                const __m256i ah0 = _mm256_set1_epi32(_mm_cvtsi128_si32(t_hi));
+                                const __m256i ah1 = _mm256_set1_epi32(_mm_extract_epi32(t_hi, 1));
+                                const __m256i ah2 = _mm256_set1_epi32(_mm_extract_epi32(t_hi, 2));
+                                const __m256i ah3 = _mm256_set1_epi32(_mm_extract_epi32(t_hi, 3));
+                                s0_16 = _mm256_add_epi16(s0_16, dot_half(p1 + 0, ah0, ah1, ah2, ah3));
+                                s1_16 = _mm256_add_epi16(s1_16, dot_half(p1 + 32, ah0, ah1, ah2, ah3));
+                                s2_16 = _mm256_add_epi16(s2_16, dot_half(p1 + 64, ah0, ah1, ah2, ah3));
+                                s3_16 = _mm256_add_epi16(s3_16, dot_half(p1 + 96, ah0, ah1, ah2, ah3));
                                 d0 = _mm256_sub_epi32(_mm256_madd_epi16(s0_16, ones16), bias_vec);
                                 d1 = _mm256_sub_epi32(_mm256_madd_epi16(s1_16, ones16), bias_vec);
                                 d2 = _mm256_sub_epi32(_mm256_madd_epi16(s2_16, ones16), bias_vec);
@@ -212,13 +234,14 @@ namespace llaminar2::cpu::native_quantised
                             }
                             else if constexpr (Domain == NibbleDotAVX2::SmallLUT)
                             {
-                                // MXFP4: offset LUT in [0, 24] -> low/high 4-group chains stay <= 24576.
-                                alignas(32) int32_t dlo[4][8];
-                                {
-                                    __m256i s0_16 = _mm256_setzero_si256(), s1_16 = _mm256_setzero_si256();
-                                    __m256i s2_16 = _mm256_setzero_si256(), s3_16 = _mm256_setzero_si256();
-                                    const uint8_t *gp = unit + col0 * 4;
-                                    const char *pfg = pf + col0 * 4;
+                                // MXFP4: single-pass 16-col (2-strip) streaming per quarter loads
+                                // each nibble vector ONCE, accumulates low/high in 4 YMMs (<= 24576),
+                                // and eliminates the 2-pass reload & dlo stack spills.
+                                auto run_quarter = [&](int q_off, __m256i &out0, __m256i &out1) noexcept {
+                                    __m256i sl0 = _mm256_setzero_si256(), sh0 = _mm256_setzero_si256();
+                                    __m256i sl1 = _mm256_setzero_si256(), sh1 = _mm256_setzero_si256();
+                                    const uint8_t *gp = unit + col0 * 4 + q_off;
+                                    const char *pfg = pf + col0 * 4 + q_off;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
@@ -226,39 +249,21 @@ namespace llaminar2::cpu::native_quantised
 #endif
                                     for (int g = 0; g < 4; ++g, gp += 256, pfg += 256)
                                     {
-                                        _mm_prefetch(pfg + 0, _MM_HINT_T0);
-                                        _mm_prefetch(pfg + 64, _MM_HINT_T0);
+                                        _mm_prefetch(pfg, _MM_HINT_T0);
                                         const __m256i a_lo = _mm256_set1_epi32(nativeActivationWord(act, g * 4));
-                                        s0_16 = _mm256_add_epi16(s0_16, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 0)), mask_0F)), a_lo));
-                                        s1_16 = _mm256_add_epi16(s1_16, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 32)), mask_0F)), a_lo));
-                                        s2_16 = _mm256_add_epi16(s2_16, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 64)), mask_0F)), a_lo));
-                                        s3_16 = _mm256_add_epi16(s3_16, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 96)), mask_0F)), a_lo));
+                                        const __m256i a_hi = _mm256_set1_epi32(nativeActivationWord(act, g * 4 + 16));
+                                        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 0));
+                                        sl0 = _mm256_add_epi16(sl0, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(r0, mask_0F)), a_lo));
+                                        sh0 = _mm256_add_epi16(sh0, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(r0, 4), mask_0F)), a_hi));
+                                        const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 32));
+                                        sl1 = _mm256_add_epi16(sl1, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(r1, mask_0F)), a_lo));
+                                        sh1 = _mm256_add_epi16(sh1, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(r1, 4), mask_0F)), a_hi));
                                     }
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dlo[0]), _mm256_madd_epi16(s0_16, ones16));
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dlo[1]), _mm256_madd_epi16(s1_16, ones16));
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dlo[2]), _mm256_madd_epi16(s2_16, ones16));
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dlo[3]), _mm256_madd_epi16(s3_16, ones16));
-                                }
-                                __m256i s0_16 = _mm256_setzero_si256(), s1_16 = _mm256_setzero_si256();
-                                __m256i s2_16 = _mm256_setzero_si256(), s3_16 = _mm256_setzero_si256();
-                                const uint8_t *gp = unit + col0 * 4;
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-                                for (int g = 0; g < 4; ++g, gp += 256)
-                                {
-                                    const __m256i a_hi = _mm256_set1_epi32(nativeActivationWord(act, g * 4 + 16));
-                                    s0_16 = _mm256_add_epi16(s0_16, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 0)), 4), mask_0F)), a_hi));
-                                    s1_16 = _mm256_add_epi16(s1_16, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 32)), 4), mask_0F)), a_hi));
-                                    s2_16 = _mm256_add_epi16(s2_16, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 64)), 4), mask_0F)), a_hi));
-                                    s3_16 = _mm256_add_epi16(s3_16, _mm256_maddubs_epi16(_mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 96)), 4), mask_0F)), a_hi));
-                                }
-                                d0 = _mm256_sub_epi32(_mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dlo[0])), _mm256_madd_epi16(s0_16, ones16)), bias_vec);
-                                d1 = _mm256_sub_epi32(_mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dlo[1])), _mm256_madd_epi16(s1_16, ones16)), bias_vec);
-                                d2 = _mm256_sub_epi32(_mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dlo[2])), _mm256_madd_epi16(s2_16, ones16)), bias_vec);
-                                d3 = _mm256_sub_epi32(_mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dlo[3])), _mm256_madd_epi16(s3_16, ones16)), bias_vec);
+                                    out0 = _mm256_sub_epi32(_mm256_add_epi32(_mm256_madd_epi16(sl0, ones16), _mm256_madd_epi16(sh0, ones16)), bias_vec);
+                                    out1 = _mm256_sub_epi32(_mm256_add_epi32(_mm256_madd_epi16(sl1, ones16), _mm256_madd_epi16(sh1, ones16)), bias_vec);
+                                };
+                                run_quarter(0, d0, d1);
+                                run_quarter(64, d2, d3);
                             }
                             else
                             {
@@ -295,7 +300,15 @@ namespace llaminar2::cpu::native_quantised
                                 }
                             }
                             if (half == 0)
+                            {
                                 _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                                _mm_prefetch(pf + data_stride + 64, _MM_HINT_T0);
+                                if (is_asym)
+                                {
+                                    _mm_prefetch(pf + data_stride + 128, _MM_HINT_T0);
+                                    _mm_prefetch(pf + data_stride + 192, _MM_HINT_T0);
+                                }
+                            }
                             const __m256i dots[4] = {d0, d1, d2, d3};
 #pragma GCC unroll 4
                             for (int i = 0; i < 4; ++i)
@@ -358,18 +371,30 @@ namespace llaminar2::cpu::native_quantised
                 const int last = (Tree == multi_scale::Reduction::OrderedPartitions)
                     ? std::min(first + blocks_per_partition, kb_end) : kb_end;
                 const uint8_t *unit = chunk_base + static_cast<std::size_t>(first) * block_stride;
+                const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(block_stride);
                 for (int kb = first; kb < last; ++kb, unit += block_stride)
                 {
                     const char *const pf = reinterpret_cast<const char *>(
-                        unit + ((kb + 1 < last) ? block_stride : 0u));
+                        chunk_base + static_cast<std::size_t>(std::min(kb + pf_dist, last - 1)) * block_stride);
                     float act_scales[Rows];
                     [[maybe_unused]] bool any_min = false;
+                    [[maybe_unused]] alignas(16) int32_t q2_tlo[Rows][4];
+                    [[maybe_unused]] alignas(16) int32_t q2_thi[Rows][4];
+                    const __m128i q2_shuf4x4 = _mm_setr_epi8(
+                        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
 #pragma GCC unroll 4
                     for (std::size_t r = 0; r < Rows; ++r)
                     {
                         act_scales[r] = nativeQuantisedFP16ScaleToFP32(a[r][kb].d);
                         if constexpr (Domain == NibbleDotAVX2::SignedLUT)
                             any_min = any_min || q8BlockHasInt8MinAVX2(a[r][kb]);
+                        if constexpr (Domain == NibbleDotAVX2::Q2_0)
+                        {
+                            _mm_store_si128(reinterpret_cast<__m128i *>(q2_tlo[r]),
+                                _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a[r][kb].qs + 0)), q2_shuf4x4));
+                            _mm_store_si128(reinterpret_cast<__m128i *>(q2_thi[r]),
+                                _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a[r][kb].qs + 16)), q2_shuf4x4));
+                        }
                     }
                     for (int s = 0; s < 8; ++s)
                     {
@@ -424,24 +449,27 @@ namespace llaminar2::cpu::native_quantised
                         }
                         else if constexpr (Domain == NibbleDotAVX2::Q2_0)
                         {
+                            const __m256i m3 = _mm256_set1_epi32(0x03030303);
                             __m256i s16[Rows];
 #pragma GCC unroll 4
                             for (std::size_t r = 0; r < Rows; ++r) s16[r] = _mm256_setzero_si256();
                             const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + 0 * 256 + col * 4));
                             const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + 1 * 256 + col * 4));
-                            for (int sub = 0; sub < 4; ++sub)
-                            {
-                                const __m256i w0 = unpackQ2_0SubgroupAVX2(raw0, sub);
-                                const __m256i w1 = unpackQ2_0SubgroupAVX2(raw1, sub);
+                            auto step_k = [&]<int K>() noexcept {
+                                const __m256i w0 = _mm256_and_si256(K == 0 ? raw0 : _mm256_srli_epi32(raw0, K * 2), m3);
+                                const __m256i w1 = _mm256_and_si256(K == 0 ? raw1 : _mm256_srli_epi32(raw1, K * 2), m3);
 #pragma GCC unroll 4
                                 for (std::size_t r = 0; r < Rows; ++r)
                                 {
-                                    const __m256i a_lo = _mm256_set1_epi32(nativeActivationWord(a[r][kb], sub * 4));
-                                    const __m256i a_hi = _mm256_set1_epi32(nativeActivationWord(a[r][kb], sub * 4 + 16));
                                     s16[r] = _mm256_add_epi16(s16[r], _mm256_add_epi16(
-                                        _mm256_maddubs_epi16(w0, a_lo), _mm256_maddubs_epi16(w1, a_hi)));
+                                        _mm256_maddubs_epi16(w0, _mm256_set1_epi32(q2_tlo[r][K])),
+                                        _mm256_maddubs_epi16(w1, _mm256_set1_epi32(q2_thi[r][K]))));
                                 }
-                            }
+                            };
+                            step_k.template operator()<0>();
+                            step_k.template operator()<1>();
+                            step_k.template operator()<2>();
+                            step_k.template operator()<3>();
 #pragma GCC unroll 4
                             for (std::size_t r = 0; r < Rows; ++r)
                                 dots[r] = _mm256_sub_epi32(_mm256_madd_epi16(s16[r], ones16),
