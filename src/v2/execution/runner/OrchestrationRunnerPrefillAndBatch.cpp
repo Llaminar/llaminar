@@ -722,6 +722,7 @@ namespace llaminar2
                         {
                             request.depth = deepseek4::DSparkVerificationDepthMode::ConfidenceCost;
                             request.price = deepseek4::speculativeTransactionPrice(block->method(), block->costCurve());
+                            request.calibrateRuntimePrice = !config_.deterministic;
                         }
                         const bool compact = !sampling.has_penalties() && sampling.top_k > 0 &&
                             sampling.top_k <= dspark_cpu_requirements_->arena().targetSupport();

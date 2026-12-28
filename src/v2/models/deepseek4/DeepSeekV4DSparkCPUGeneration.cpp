@@ -10,8 +10,10 @@
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "memory/BufferArena.h"
 #include "tensors/TensorClasses.h"
+#include "utils/Logger.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 
 namespace llaminar2::deepseek4
@@ -124,7 +126,7 @@ void DSparkCPUGeneration::admit(DSparkCPUGenerationRequest request)
         : Law(DSparkCPUGreedyTarget{view_.targetIds, view_.targetScratch});
     active_.emplace(Active{DSparkCPUTargetSampler(view_.response.vocab, width_, operands),
         compact || (general && !general->law.is_greedy()) ? DSparkDraftSelection::Stochastic : DSparkDraftSelection::Greedy, request.comparisons, request.stops,
-        request.depth, request.price});
+        request.depth, request.price, request.calibrateRuntimePrice});
     view_.transaction.seed = request.seed;
 }
 
@@ -150,6 +152,87 @@ void DSparkCPUGeneration::requireOriginalExecution(const DeviceGraphExecutor &ex
     require(active_ && executor.arena() == &arena_ && context.deviceId() == device_, "unadmitted request or foreign execution actor");
 }
 
+DSparkVerificationPrice DSparkCPUGeneration::activePrice(const Active &request) const noexcept
+{
+    if (request.calibrateRuntimePrice && priceCalibrator_.calibrated())
+        return priceCalibrator_.price();
+    return request.price;
+}
+
+void DSparkCPUGeneration::recordCalibrationSample(int probedK, std::uint64_t draftNs, std::uint64_t targetNs)
+{
+    using Phase = RuntimePriceCalibrator::Phase;
+    if (priceCalibrator_.phase == Phase::ProbeLow)
+    {
+        priceCalibrator_.kLow = probedK;
+        priceCalibrator_.draftLowNs = draftNs;
+        priceCalibrator_.targetLowNs = targetNs;
+        priceCalibrator_.phase = Phase::ProbeHigh;
+        return;
+    }
+    if (priceCalibrator_.phase != Phase::ProbeHigh)
+        return;
+
+    priceCalibrator_.kHigh = probedK;
+    priceCalibrator_.draftHighNs = draftNs;
+    priceCalibrator_.targetHighNs = targetNs;
+
+    const int dk = std::max(1, priceCalibrator_.kHigh - priceCalibrator_.kLow);
+    if (method_ == DrafterMethod::DSparkBlock)
+    {
+        // Block drafter pays the same fixed draft cost for every verified K >= 0.
+        const double draftAvg = 0.5 * (static_cast<double>(priceCalibrator_.draftHighNs) +
+                                       static_cast<double>(priceCalibrator_.draftLowNs));
+        const double tHigh = static_cast<double>(priceCalibrator_.targetHighNs);
+        const double tLow = static_cast<double>(priceCalibrator_.targetLowNs);
+        const double slope = (tHigh > tLow) ? ((tHigh - tLow) / static_cast<double>(dk)) : 0.0;
+        const double tZero = std::max(0.5 * tLow, tLow - slope * static_cast<double>(priceCalibrator_.kLow));
+        for (int k = 0; k < RuntimePriceCalibrator::kEntries; ++k)
+        {
+            const double total = draftAvg + tZero + slope * static_cast<double>(k);
+            priceCalibrator_.table[static_cast<std::size_t>(k)] =
+                std::max<std::uint64_t>(1u, static_cast<std::uint64_t>(total));
+        }
+    }
+    else
+    {
+        // Recurrent NextN drafter runs K draft steps + target verification of K+1 rows.
+        const double totHigh = static_cast<double>(priceCalibrator_.draftHighNs + priceCalibrator_.targetHighNs);
+        const double totLow = static_cast<double>(priceCalibrator_.draftLowNs + priceCalibrator_.targetLowNs);
+        const double slope = (totHigh > totLow) ? ((totHigh - totLow) / static_cast<double>(dk)) : 0.0;
+        const double tZero = std::max(0.5 * totLow, totLow - slope * static_cast<double>(priceCalibrator_.kLow));
+        for (int k = 0; k < RuntimePriceCalibrator::kEntries; ++k)
+        {
+            const double total = tZero + slope * static_cast<double>(k);
+            priceCalibrator_.table[static_cast<std::size_t>(k)] =
+                std::max<std::uint64_t>(1u, static_cast<std::uint64_t>(total));
+        }
+    }
+    // Enforce non-decreasing monotonicity against clock jitter.
+    for (int k = 1; k < RuntimePriceCalibrator::kEntries; ++k)
+    {
+        const auto prev = priceCalibrator_.table[static_cast<std::size_t>(k - 1)];
+        auto &cur = priceCalibrator_.table[static_cast<std::size_t>(k)];
+        if (cur < prev) cur = prev;
+    }
+
+    priceCalibrator_.phase = Phase::Calibrated;
+    LOG_INFO("[DSparkPrice] Calibrated portable runtime CPU transaction curve (ms): "
+             << "kHigh=" << priceCalibrator_.kHigh
+             << "(draft=" << (static_cast<double>(priceCalibrator_.draftHighNs) / 1e6)
+             << ",target=" << (static_cast<double>(priceCalibrator_.targetHighNs) / 1e6) << ") "
+             << "kLow=" << priceCalibrator_.kLow
+             << "(draft=" << (static_cast<double>(priceCalibrator_.draftLowNs) / 1e6)
+             << ",target=" << (static_cast<double>(priceCalibrator_.targetLowNs) / 1e6) << ") "
+             << "curve[0..5]=["
+             << (static_cast<double>(priceCalibrator_.table[0]) / 1e6) << ", "
+             << (static_cast<double>(priceCalibrator_.table[1]) / 1e6) << ", "
+             << (static_cast<double>(priceCalibrator_.table[2]) / 1e6) << ", "
+             << (static_cast<double>(priceCalibrator_.table[3]) / 1e6) << ", "
+             << (static_cast<double>(priceCalibrator_.table[4]) / 1e6) << ", "
+             << (static_cast<double>(priceCalibrator_.table[5]) / 1e6) << "]");
+}
+
 void DSparkCPUGeneration::computeTarget(DeviceGraphExecutor &executor, IDeviceContext &context,
     DSparkVerificationDepth depth, int before, int anchor)
 {
@@ -162,28 +245,37 @@ void DSparkCPUGeneration::computeTarget(DeviceGraphExecutor &executor, IDeviceCo
 }
 
 DSparkVerificationDepth DSparkCPUGeneration::propose(DeviceGraphExecutor &executor, IDeviceContext &context,
-    DSparkVerificationDepthInput live, int capacity)
+    DSparkVerificationDepthInput live, int capacity, int forcedDepth)
 {
     const auto &request = *active_;
     auto &draft = request.draft == DSparkDraftSelection::Greedy ? greedyDraft_ : compactDraft_;
+    const auto price = activePrice(request);
     const auto choose = [&](int available) {
         live.scheduledCap = available;
-        return chooseDSparkVerificationDepth(request.depth, live, view_.confidence, request.price);
+        return chooseDSparkVerificationDepth(request.depth, live, view_.confidence, price);
     };
     if (method_ == DrafterMethod::DSparkBlock)
     {
         execute(draft, executor, context);
+        if (forcedDepth >= 0)
+            return {std::min(forcedDepth, capacity)};
         return choose(capacity);
     }
+    const int limit = forcedDepth >= 0 ? std::min(forcedDepth, capacity) : capacity;
     DSparkVerificationDepth chosen;
-    for (int step = 0; step < capacity; ++step)
+    for (int step = 0; step < limit; ++step)
     {
         view_.transaction.step = step;
         execute(draft, executor, context);
+        if (forcedDepth >= 0)
+        {
+            chosen = {step + 1};
+            continue;
+        }
         chosen = choose(step + 1);
         if (chosen.proposals <= step) break; // Invalid, or this proposal does not pay for its row.
     }
-    return chosen;
+    return forcedDepth == 0 ? DSparkVerificationDepth{0} : chosen;
 }
 
 void DSparkCPUGeneration::publishFreshStop(int token)
@@ -278,10 +370,47 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         const int capacity = dsparkComparisonCapacity(live);
         require(capacity >= 0, "comparison cap is not admitted for this exact request");
         view_.transaction.before = before;
+
+        // Portable once-per-loaded-model runtime price calibration:
+        // tx 0..1 warm post-prefill state (including SSD MoE hot-core warmup),
+        // tx 2 probes K_lo=1, tx 3 probes K_hi=capacity, then freezes forever.
+        // Probed depths depend solely on transaction ordinal (never proposal values), preserving exact sampling.
+        using CalPhase = RuntimePriceCalibrator::Phase;
+        int forcedDepth = -1;
+        bool timingProbe = false;
+        const bool canCalibrate =
+            request.calibrateRuntimePrice &&
+            request.depth == DSparkVerificationDepthMode::ConfidenceCost &&
+            !priceCalibrator_.calibrated() &&
+            capacity >= 2;
+        if (canCalibrate)
+        {
+            if (priceCalibrator_.phase == CalPhase::Warmup1)
+            {
+                priceCalibrator_.phase = CalPhase::Warmup2;
+            }
+            else if (priceCalibrator_.phase == CalPhase::Warmup2)
+            {
+                priceCalibrator_.phase = CalPhase::ProbeLow;
+            }
+            else if (priceCalibrator_.phase == CalPhase::ProbeLow)
+            {
+                forcedDepth = 1;
+                timingProbe = true;
+            }
+            else if (priceCalibrator_.phase == CalPhase::ProbeHigh)
+            {
+                forcedDepth = capacity;
+                timingProbe = true;
+            }
+        }
+
+        const auto tDraft0 = timingProbe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // The draft runs only if at least one proposal could be used.
-        const auto depth = capacity > 0 ? propose(executor, context, live, capacity)
-            : chooseDSparkVerificationDepth(request.depth, live, nullptr, request.price);
+        const auto depth = capacity > 0 ? propose(executor, context, live, capacity, forcedDepth)
+            : chooseDSparkVerificationDepth(request.depth, live, nullptr, activePrice(request));
         if (!depth.valid()) throw std::runtime_error("DeepSeek-V4 drafter published an invalid confidence");
+        const auto tTarget0 = timingProbe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         computeTarget(executor, context, depth, before, anchor);
         bounds.proposals = depth.proposals;
         const int evaluated = view_.transaction.evaluated;
@@ -290,6 +419,15 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         if (!decision.valid()) throw std::runtime_error("DeepSeek-V4 DSpark CPU target decision is invalid");
         view_.transaction.accepted = decision.prefix().targetRowsToCommit;
         state_.publish(executor, context);
+        if (timingProbe)
+        {
+            const auto tEnd = std::chrono::steady_clock::now();
+            const auto draftNs = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(tTarget0 - tDraft0).count());
+            const auto targetNs = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(tEnd - tTarget0).count());
+            recordCalibrationSample(depth.proposals, draftNs, targetNs);
+        }
         frontier = before + view_.transaction.accepted;
         if (!finalizeDSparkResponse(decision, view_.targetInput.tokens, frontier, publication))
             throw std::runtime_error("DeepSeek-V4 DSpark CPU canonical response publication failed");
