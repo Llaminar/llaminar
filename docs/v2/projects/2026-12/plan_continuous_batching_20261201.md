@@ -67,6 +67,7 @@ Target for every row: the new system, and the other paths deleted (design
 | Throughput with 1 to 16 clients at `209ba82e1`, against the pool as it was at `e2c1079ed` (llama-benchy, Qwen2.5-0.5B) | 0.98 to 1.02 times the output rate, lower median time to first token at every level |
 | The same at `3d309b416` (grouped rows computed as if alone), against the commit before it | 1.00 to 1.01 times the output rate with one client, 1.09 to 1.23 times with 2 to 16 |
 | MTP with grouped drafts and verifiers, against one forward per request (Qwen3.5-0.8B) | 1.00, 1.10, 1.17 and 1.26 times the output rate with 1, 2, 4 and 8 clients; equal answers |
+| ROCm-only unit suite on `gfx1151` (`HAVE_ROCM=ON HAVE_CUDA=OFF`, `a71129408` → `2df3aa507` → `14648bdfe`, 2026-12-28) | `llaminar2` builds with 0 failed steps and 0 memory spills. After the fixes, `V2_Unit_` is 1,124 of 1,130: `2df3aa507` clears the three failures of `376bd3843`/`a71129408` (`PersistentBanksKeepTheirAlignment`, `LocalGeometryAndPublicationBankContract`, `ServingSessionOnTwoCardsHasOneSize`) and the `PooledPrefixStore` wakeup race; `14648bdfe` omits the 47 pooled-immutable replays on ROCm-only (they drive CUDA; ROCm coverage is a follow-up). Remaining: `QwenSparseAttentionStage` CUDA case (guarded since), the release-selection inventory (corrected since), `MoEOverlayCapacityResolver` (fails identically on `master` with ROCm, not ours), the two RCCL proof files (RCCL patch), and `MPIOwnedSharedBacking` (fails on this Arch container only, passes on the x86 EL8 pod) |
 
 Not run for case 1, and needed to close it (design §15): native NUMA and more
 than one socket, AVX2 without AVX-512, frozen-history KLD panels, and Release
@@ -106,6 +107,10 @@ The PR is ready when no request of any front end runs on the old path and §3 is
 1. Code that this PR added and nothing uses (§3) is deleted.
 2. DeepSeek-V4 on the GPU pool. The operator chose it as the next architecture. Only its Q8 model counts, and that needs two
    H100, so the window over several CUDA cards of one rank comes with it (decisions 79 and 80), which is the first part of case 4.
+   The GPU-only expert form is delivered and measured (§1 case 4). Still open in case 4: a session whose
+   expert tiers include CPU shards (`moe_hosted_dispatch_cuda` exists for the one-request path; the serving gates at
+   `MoEOverlayLocalCapacityPlanner.cpp:1244` and `ResolvedRankOrchestration.cpp:895` restrict the session to CUDA-only
+   domains, and the row flow hands live rows to CPU experts between captured launches, which is not built; needs GPU work).
 3. The other models of one CUDA GPU: Qwen4-35B-A3B, NemoChonk, and image prompts. Then the old path has no caller there. After
    that the rest of case 4: other models over several GPUs, several participants in one rank, and ExpertOverlay plans.
 4. The rest of case 5: routed experts and models with their own state over CPU ranks, the disk tier and MTP with stages.
