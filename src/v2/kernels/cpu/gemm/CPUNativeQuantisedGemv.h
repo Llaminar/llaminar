@@ -3368,17 +3368,8 @@ namespace llaminar2::cpu::native_quantised
                 base, destination, valid_columns, k_tiles, use_avx512);
     }
 
-    /**
-     * @brief Admit a packed publication before an x86 entry reads its bytes.
-     * @param packed Owner whose resident stream the entry will read.
-     * @details O(1), as on NEON: the current byte generation must carry a
-     * metadata seal covering this owner's interpretation. Unsealed or stale
-     * bytes are fatal; the entry never reads unadmitted metadata.
-     */
-    inline void requireAdmittedNativeQuantisedWeights(const CPUNativeQuantisedPackedWeights &packed)
-    {
-        (void)packed.readView();
-    }
+    // requireAdmittedNativeQuantisedWeights() is defined in CPUNativeQuantisedPackedWeights.h
+    // so both x86 and AArch64 NEON entrypoints share one admission gate.
 
     /**
      * @brief Add one projection bias row using the selected runtime ISA.
