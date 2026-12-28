@@ -4504,9 +4504,12 @@ namespace llaminar2
         /**
          * @brief Build the window of a session over the cards of @p runners, which compute every layer together.
          * @param exchange Of these cards, in the order of @p runners. It outlives the window.
+         * @param host_poll Optional non-blocking host poll hook interleaved between GPU wait rounds (e.g. hosted CPU expert tickets).
          * @throws std::exception with the reason if a card cannot take part.
          */
-        static std::unique_ptr<class IServingWindowDevice> openGPUServingGroup(std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange);
+        static std::unique_ptr<class IServingWindowDevice> openGPUServingGroup(
+            std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange,
+            std::function<bool(std::string &error)> host_poll = {});
         /** @return Whether this runner is a card of a session over several cards. */
         bool servesInGPUGroup() const noexcept;
 

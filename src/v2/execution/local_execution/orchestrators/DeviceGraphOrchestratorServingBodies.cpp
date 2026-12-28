@@ -381,7 +381,9 @@ void DeviceGraphOrchestrator::reportGPUServingWindow(const CUDAServingWindowDevi
 }
 #endif
 
-std::unique_ptr<IServingWindowDevice> DeviceGraphOrchestrator::openGPUServingGroup(std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange)
+std::unique_ptr<IServingWindowDevice> DeviceGraphOrchestrator::openGPUServingGroup(
+    std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange,
+    std::function<bool(std::string &error)> host_poll)
 {
 #if defined(HAVE_CUDA)
     const auto started = std::chrono::steady_clock::now();
@@ -399,12 +401,12 @@ std::unique_ptr<IServingWindowDevice> DeviceGraphOrchestrator::openGPUServingGro
             throw std::runtime_error("the cards have no direct access to each other");
     }
     auto group = std::make_unique<CUDAServingWindowGroup>(*runners.front()->gpu_serving_, std::move(cards), runners.front()->servingCodecParameters(),
-        CUDAServingWindowGroup::Limits{.abort = [&exchange] { return exchange.signalNativeCompletionAbort(); }});
+        CUDAServingWindowGroup::Limits{.abort = [&exchange] { return exchange.signalNativeCompletionAbort(); }, .poll = std::move(host_poll)});
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     for (std::size_t i = 0; i < runners.size(); ++i) runners[i]->reportGPUServingWindow(group->card(i), seconds);
     return group;
 #else
-    (void)runners; (void)exchange;
+    (void)runners; (void)exchange; (void)host_poll;
     throw std::runtime_error("this build has no serving window for several GPUs");
 #endif
 }

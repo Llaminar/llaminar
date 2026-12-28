@@ -35297,6 +35297,7 @@ foreach(_serving_rule IN ITEMS
         "serving_draft_scheduler|kernels/common/Test__ServingDraftSchedulerReplay.cpp|ServingDraftScheduler|Replay"
         "serving_penalty_rules|kernels/common/Test__ServingPenaltyRulesReplay.cpp|ServingPenaltyRules|Replay"
         "gpu_serving_session|execution/serving/Test__GPUServingSession.cpp|GPUServingSession|Lifecycle"
+        "hosted_serving_ticket_poller|execution/serving/Test__HostedServingTicketPoller.cpp|HostedServingTicketPoller|Contract"
         "gpu_serving_pages|execution/serving/Test__GPUServingPages.cpp|GPUServingPages|Geometry"
         "paged_body_binding|kernels/common/Test__PagedBodyBinding.cpp|PagedBodyBinding|Contract")
     string(REPLACE "|" ";" _serving_rule "${_serving_rule}")
