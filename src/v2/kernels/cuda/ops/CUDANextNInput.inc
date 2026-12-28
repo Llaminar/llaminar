@@ -132,6 +132,26 @@ __global__ void nextNRingCopyKernel(const std::uint32_t *source, std::uint32_t *
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x) target[i] = source[i];
 }
 
+/** @brief Copy scratch ring + carry back into one serving seat's slot. */
+__global__ void nextNSeatRingStoreKernel(const std::uint32_t *ringIn, std::uint32_t *rings, const std::uint32_t *seat, size_t ringWords)
+{
+    auto *target = rings + size_t(*seat) * ringWords;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < ringWords; i += size_t(gridDim.x) * blockDim.x)
+        target[i] = ringIn[i];
+}
+/** @brief Copy one serving seat's ring + carry into scratch ring and optional proposal ring. */
+__global__ void nextNSeatRingCopyKernel(const std::uint32_t *rings, const std::uint32_t *seat, size_t ringWords,
+    std::uint32_t *ringOut, std::uint32_t *pendingOut, size_t stageWords)
+{
+    const auto *source = rings + size_t(*seat) * ringWords;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < ringWords; i += size_t(gridDim.x) * blockDim.x)
+    {
+        const std::uint32_t word = source[i];
+        ringOut[i] = word;
+        if (pendingOut && i < stageWords) pendingOut[i] = word;
+    }
+}
+
 /** @brief Sum the softmax mass of the other tokens relative to the winner, one fixed column range per CTA. */
 __global__ __launch_bounds__(kNextNThreads) void nextNPartialMassKernel(CUDANextNProposal a)
 {
@@ -247,6 +267,30 @@ void recordCUDANextNRingCopy(const void *ring, void *pending, std::size_t bytes,
     nextNRingCopyKernel<<<static_cast<unsigned>((words + kNextNThreads - 1) / kNextNThreads), kNextNThreads, 0, nextNStream(exactStream)>>>(
         static_cast<const std::uint32_t *>(ring), static_cast<std::uint32_t *>(pending), words);
     checkNextN(cudaGetLastError(), "ring copy");
+}
+
+void recordCUDANextNSeatRingCopy(const void *rings, const std::uint32_t *seat, std::size_t ringBytes,
+    void *ringOut, void *pendingOut, std::size_t stageBytes, void *exactStream)
+{
+    requireNextN(rings && seat && ringOut && ringBytes > 0 && ringBytes % 4 == 0 &&
+        (!pendingOut || (stageBytes > 0 && stageBytes <= ringBytes && stageBytes % 4 == 0)),
+        "seat ring copy operands are incomplete");
+    const auto ringWords = ringBytes / 4;
+    const auto stageWords = stageBytes / 4;
+    nextNSeatRingCopyKernel<<<static_cast<unsigned>((ringWords + kNextNThreads - 1) / kNextNThreads), kNextNThreads, 0, nextNStream(exactStream)>>>(
+        static_cast<const std::uint32_t *>(rings), seat, ringWords,
+        static_cast<std::uint32_t *>(ringOut), static_cast<std::uint32_t *>(pendingOut), stageWords);
+    checkNextN(cudaGetLastError(), "seat ring copy");
+}
+
+void recordCUDANextNSeatRingStore(const void *ringIn, std::size_t ringBytes,
+    void *rings, const std::uint32_t *seat, void *exactStream)
+{
+    requireNextN(ringIn && rings && seat && ringBytes > 0 && ringBytes % 4 == 0, "seat ring store operands are incomplete");
+    const auto ringWords = ringBytes / 4;
+    nextNSeatRingStoreKernel<<<static_cast<unsigned>((ringWords + kNextNThreads - 1) / kNextNThreads), kNextNThreads, 0, nextNStream(exactStream)>>>(
+        static_cast<const std::uint32_t *>(ringIn), static_cast<std::uint32_t *>(rings), seat, ringWords);
+    checkNextN(cudaGetLastError(), "seat ring store");
 }
 
 void recordCUDANextNProposal(const CUDANextNProposal &a, void *exactStream)

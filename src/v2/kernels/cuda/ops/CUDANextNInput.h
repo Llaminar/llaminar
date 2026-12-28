@@ -82,6 +82,22 @@ void recordCUDANextNCarry(const std::int32_t *count, int capacity, const float *
 /** @brief Copy the committed ring into the proposal ring, so proposals never write committed records. */
 void recordCUDANextNRingCopy(const void *ring, void *pending, std::size_t bytes, void *exactStream);
 
+/**
+ * @brief Copy one serving seat's committed ring (plus trailing carry) into the scratch ring and proposal ring.
+ * @param rings Base pointer to contiguous per-seat rings, each @p ringBytes bytes.
+ * @param seat Device pointer to the active seat index.
+ * @param ringBytes Stride between consecutive seat rings (stageBytes + carryBytes).
+ * @param ringOut Scratch full ring receiving @p ringBytes.
+ * @param pendingOut Optional scratch proposal ring receiving the leading @p stageBytes (may be null).
+ * @param stageBytes Leading packed-record bytes copied into @p pendingOut.
+ */
+void recordCUDANextNSeatRingCopy(const void *rings, const std::uint32_t *seat, std::size_t ringBytes,
+    void *ringOut, void *pendingOut, std::size_t stageBytes, void *exactStream);
+
+/** @brief Write the updated scratch ring (plus trailing carry) back into the active serving seat's slot. */
+void recordCUDANextNSeatRingStore(const void *ringIn, std::size_t ringBytes,
+    void *rings, const std::uint32_t *seat, void *exactStream);
+
 /** @brief One greedy proposal and its acceptance estimate. */
 struct CUDANextNProposal
 {

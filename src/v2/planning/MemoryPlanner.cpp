@@ -2265,7 +2265,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     if (cfg.dspark_cuda && serving->drafts)
                     {
                         const auto &m = cfg.dspark_cuda->weights().manifest();
-                        geom = geom.withDrafterRings(static_cast<std::uint32_t>(m.stages()), m.contextLayout().stageBytes());
+                        const std::size_t ringBytes = m.method() == DrafterMethod::LearnedNextN
+                            ? m.contextLayout().ringBytes() : m.contextLayout().stageBytes();
+                        geom = geom.withDrafterRings(static_cast<std::uint32_t>(m.stages()), ringBytes);
                     }
                     return geom.servingState();
                 }();

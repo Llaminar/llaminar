@@ -807,7 +807,9 @@ deepseek4::PreAttentionSeats DeepSeekV4Graph::servingSeats(int layer) const
     if (cuda_prefill_tape_)
     {
         const auto &m = cuda_prefill_tape_->manifest();
-        geometry = geometry.withDrafterRings(static_cast<uint32_t>(m.stages()), m.contextLayout().stageBytes());
+        const std::size_t ringBytes = m.method() == DrafterMethod::LearnedNextN
+            ? m.contextLayout().ringBytes() : m.contextLayout().stageBytes();
+        geometry = geometry.withDrafterRings(static_cast<uint32_t>(m.stages()), ringBytes);
     }
     return deepSeekV4ServingSeats(geometry, *serving_body_, layer);
 }

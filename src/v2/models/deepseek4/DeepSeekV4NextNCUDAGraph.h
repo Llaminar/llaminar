@@ -67,11 +67,46 @@ public:
         const FrozenModelWeightSet &target, BufferArena &arena, int capacity, Source source);
 
     /**
+     * @brief Build a serving prompt-piece context append operating on one seat's ring + carry in @p rings.
+     * @param count Device pointer to live rows in this prompt piece.
+     * @param tokens Device pointer to input tokens [capacity].
+     * @param positions Device pointer to token positions [capacity].
+     * @param seat Device pointer to active serving seat index.
+     * @param seatCount Total seats in @p rings.
+     * @param rings Contiguous per-seat ring+carry storage (stride = manifest.contextLayout().ringBytes()).
+     */
+    [[nodiscard]] static std::unique_ptr<IComputeStage> makeServingPieceStage(
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const FrozenModelWeightSet &target, BufferArena &arena,
+        int capacity, const std::int32_t *count, const std::int32_t *tokens, const std::int32_t *positions,
+        const std::uint32_t *seat, std::uint32_t seatCount, std::uint8_t *rings);
+
+    /** @brief Device controls and contiguous per-seat rings (stageBytes + carryBytes each) bound for GPU serving. */
+    struct ServingDraftBinding
+    {
+        const std::int32_t *frontier = nullptr;
+        const std::int32_t *anchor = nullptr;
+        const std::uint32_t *seat = nullptr;
+        std::int32_t *proposals = nullptr;
+        std::uint8_t *rings = nullptr;
+        std::uint32_t seatCount = 0;
+    };
+
+    /**
      * @brief Build the captured graph of `proposals` consecutive steps.
      * @param cache Target cache whose device frontier positions the first step.
      * @param split Required when @p owner has halves: the layer of every step then is one DSparkCUDADraftLayer. Unused otherwise.
      */
     [[nodiscard]] static ComputeGraph buildProposals(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals, DraftTensorParallel split = {});
+
+    /** @brief Build the captured proposal graph over paged GPU serving seat rings and window controls. */
+    [[nodiscard]] static ComputeGraph buildServingGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        const FrozenModelWeightSet &target, BufferArena &arena, int proposals, DraftTensorParallel split,
+        const ServingDraftBinding &serving);
+
+private:
+    [[nodiscard]] static ComputeGraph buildProposalsImpl(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache *cache, int proposals, DraftTensorParallel split,
+        const ServingDraftBinding *serving);
 };
 } // namespace llaminar2::deepseek4

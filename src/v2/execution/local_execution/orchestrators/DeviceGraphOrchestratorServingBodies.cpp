@@ -53,7 +53,8 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
         const auto &model_state = *binding.model;
         const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*graph_builder_->config().deepseek_v4)
             .withIndexerStorage(deepseek4::indexerStorage(graph_builder_->config().deepseek_v4_routed_prefill_arithmetic))
-            .withDrafterRings(static_cast<std::uint32_t>(m.stages()), m.contextLayout().stageBytes());
+            .withDrafterRings(static_cast<std::uint32_t>(m.stages()),
+                m.method() == DrafterMethod::LearnedNextN ? m.contextLayout().ringBytes() : m.contextLayout().stageBytes());
         std::vector<std::uint8_t *> rings(m.stages());
         for (std::size_t stage = 0; stage < m.stages(); ++stage)
         {

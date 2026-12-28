@@ -2654,7 +2654,9 @@ namespace llaminar2
                 if (dspark_cuda_cold_ && gpu_serving_->block_drafts)
                 {
                     const auto &m = dspark_cuda_cold_->weights().manifest();
-                    geom = geom.withDrafterRings(static_cast<std::uint32_t>(m.stages()), m.contextLayout().stageBytes());
+                    const std::size_t ringBytes = m.method() == DrafterMethod::LearnedNextN
+                        ? m.contextLayout().ringBytes() : m.contextLayout().stageBytes();
+                    geom = geom.withDrafterRings(static_cast<std::uint32_t>(m.stages()), ringBytes);
                 }
                 return geom.servingState();
             }();
