@@ -384,15 +384,28 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             const size_t data_off = static_cast<size_t>(packed.data_stride);
             const int len = kb_end - kb_begin;
             const int col0 = qp * 16;
+            const int total_chunks = (packed.N + 63) / 64;
 
             for (int bi = 0; bi < len; ++bi)
             {
                 const int kb = kb_begin + bi;
                 const uint8_t *const u = base + (chunk_origin + static_cast<size_t>(kb)) * block_stride;
-                if (bi + prefetch_blocks < len)
+                const int pf_raw = kb + prefetch_blocks;
+                const char *pf = nullptr;
+                if (pf_raw < packed.blocks_per_row)
                 {
-                    const char *const pf = reinterpret_cast<const char *>(
-                        base + (chunk_origin + static_cast<size_t>(kb + prefetch_blocks)) * block_stride);
+                    pf = reinterpret_cast<const char *>(
+                        base + (chunk_origin + static_cast<size_t>(pf_raw)) * block_stride);
+                }
+                else if (chunk + 1 < total_chunks)
+                {
+                    const int next_kb = std::min(pf_raw - packed.blocks_per_row, packed.blocks_per_row - 1);
+                    pf = reinterpret_cast<const char *>(
+                        base + (static_cast<size_t>(chunk + 1) * static_cast<size_t>(packed.blocks_per_row) +
+                                static_cast<size_t>(next_kb)) * block_stride);
+                }
+                if (pf != nullptr)
+                {
                     for (int g = 0; g < 8; ++g)
                         _mm_prefetch(pf + static_cast<size_t>(g) * 256u + static_cast<size_t>(col0) * 4u, _MM_HINT_T0);
                     _mm_prefetch(pf + data_off + static_cast<size_t>(col0) * 2u, _MM_HINT_T0);
@@ -1047,16 +1060,20 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         const int parts = std::max(1, k_tiles);
         const int active_qps = std::clamp((cols_in_chunk + 15) / 16, 1, 4);
         const int active_cols = active_qps * 16;
+        const auto &cache = detectedCacheSizesAVX2();
         const auto plan = computeAVX2CacheTilingPlan(
-            detectedCacheSizesAVX2(), k_blocks - kb_range_start,
+            cache, k_blocks - kb_range_start,
             /*is_dual_scale=*/false, /*is_wide_panel_block=*/true,
             /*is_q8_direct=*/(Kind == PanelCodebookKindAVX2::Q8_Direct), isAVX2SmtContended());
-        const int outer_band = plan.outer_band_rows;
         const int slice_depth = std::clamp(plan.k_slice_depth, 8, kMaxExtraPanelDepth);
+        const size_t eff_l2 = std::max<size_t>(size_t{128u * 1024u}, cache.l2_bytes);
+        const size_t per_row_slice_bytes = static_cast<size_t>(slice_depth) * 40u + static_cast<size_t>(kPanelChunkCols) * sizeof(float);
+        const int slice_l2_band = (static_cast<int>((eff_l2 / 2u) / per_row_slice_bytes) / 4) * 4;
+        const int outer_band = std::clamp(slice_l2_band, std::max(8, plan.outer_band_rows), 512);
         const int pf_blocks = plan.prefetch_blocks;
 
         alignas(32) NibbleSplitQuarterPanelBlockAVX2 panel_q[kMaxExtraPanelDepth];
-        alignas(32) float part_band[kMaxOuterBandAVX2][kPanelChunkCols];
+        thread_local std::vector<AlignedPanelChunkRowAVX2> part_band_vec;
 
         for (int r0 = 0; r0 < strip_rows; r0 += outer_band)
         {
@@ -1094,15 +1111,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                     {
                         for (int r = 0; r < rn; ++r)
                             std::memset(dst_band[r], 0, kPanelChunkCols * sizeof(float));
+                        break;
                     }
-                    else if (ordered)
+                    if (ordered)
                     {
                         const __m256 z = _mm256_setzero_ps();
                         for (int r = 0; r < rn; ++r)
                             for (int c = 0; c < active_cols; c += 8)
                                 _mm256_storeu_ps(dst_band[r] + c, addOrderedAVX2(_mm256_loadu_ps(dst_band[r] + c), z));
                     }
-                    continue;
+                    break;
                 }
                 const bool can_fold_direct = (kt > 0) && ((kb_end - kb_start) <= step);
                 auto run_span = [&](float (*dst)[kPanelChunkCols], bool direct_fold) {
@@ -1132,6 +1150,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 }
                 else
                 {
+                    if (part_band_vec.size() < static_cast<size_t>(rn))
+                        part_band_vec.resize(static_cast<size_t>(rn));
+                    auto *const part_band = reinterpret_cast<float (*)[kPanelChunkCols]>(part_band_vec.data());
                     run_span(part_band, false);
                     for (int r = 0; r < rn; ++r)
                     {
@@ -1205,19 +1226,35 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             const size_t chunk_origin = static_cast<size_t>(chunk) * static_cast<size_t>(packed.blocks_per_row);
             const size_t data_off = static_cast<size_t>(packed.data_stride);
             const int len = kb_end - kb_begin;
+            const int total_chunks = (packed.N + 63) / 64;
 
             for (int bi = 0; bi < len; ++bi)
             {
                 const int kb = kb_begin + bi;
                 const uint8_t *const u = base + (chunk_origin + static_cast<size_t>(kb)) * block_stride;
-                if (bi + prefetch_blocks < len)
+                const int pf_raw = kb + prefetch_blocks;
+                const char *pf = nullptr;
+                if (pf_raw < packed.blocks_per_row)
                 {
-                    const char *const pf = reinterpret_cast<const char *>(
-                        base + (chunk_origin + static_cast<size_t>(kb + prefetch_blocks)) * block_stride);
+                    pf = reinterpret_cast<const char *>(
+                        base + (chunk_origin + static_cast<size_t>(pf_raw)) * block_stride);
+                }
+                else if (chunk + 1 < total_chunks)
+                {
+                    const int next_kb = std::min(pf_raw - packed.blocks_per_row, packed.blocks_per_row - 1);
+                    pf = reinterpret_cast<const char *>(
+                        base + (static_cast<size_t>(chunk + 1) * static_cast<size_t>(packed.blocks_per_row) +
+                                static_cast<size_t>(next_kb)) * block_stride);
+                }
+                if (pf != nullptr)
+                {
                     const int ng = (Kind == PanelCodebookKindAVX2::Q2_0) ? 2 : 4;
                     for (int g = 0; g < ng; ++g)
                         _mm_prefetch(pf + static_cast<size_t>(g) * 256u + static_cast<size_t>(col0) * 4u, _MM_HINT_T0);
-                    _mm_prefetch(pf + data_off + static_cast<size_t>(col0), _MM_HINT_T0);
+                    if constexpr (Kind == PanelCodebookKindAVX2::MXFP4)
+                        _mm_prefetch(pf + data_off + static_cast<size_t>(col0), _MM_HINT_T0);
+                    else
+                        _mm_prefetch(pf + data_off + static_cast<size_t>(col0) * 2u, _MM_HINT_T0);
                 }
                 auto &dst = panel_q[bi];
                 for (int sub = 0; sub < 2; ++sub)
@@ -1594,7 +1631,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
 
     /** @brief Zero-spill 4-row x 16-col AVX2 consumer for all Single-Scale codebooks (all unconditionally -128 safe). */
     template <CPUProjectionNumericalPolicy Policy, SingleDotModeAVX2 DotMode, int Center,
-              bool HasMin, bool ExactMultiScaleFP, bool UseQ5Sum, int R>
+              bool HasMin, bool ExactMultiScaleFP, bool UseQ5Sum, int R, bool FusedBpt = false>
     LLAMINAR_AVX2_PANEL_EXACT_INLINE inline void consumeSingleScaleQuarterTileAVX2(
         const SingleScaleQuarterPanelBlockAVX2 *qp_panel,
         int panel_len,
@@ -1603,13 +1640,22 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         int kb_begin,
         float (*dst_buf)[kPanelChunkCols],
         int col_base,
-        PanelAccumModeAVX2 mode) noexcept
+        PanelAccumModeAVX2 mode,
+        bool is_first_group = true,
+        int k_tile_bpt = 0,
+        bool append_zero_tail = false) noexcept
     {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
         static_assert(R >= 1 && R <= 4);
+        if constexpr (!FusedBpt)
+        {
+            (void)is_first_group;
+            (void)k_tile_bpt;
+            (void)append_zero_tail;
+        }
         const Q8_1Block *a[R];
         float sa_tile[R][kMaxPanelDepth];
 #pragma GCC unroll 4
@@ -1628,14 +1674,25 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                     sa_tile[r][bi] = nativeQuantisedFP16ScaleToFP32(a[r][bi].d);
             }
         }
-        const bool load_init = (mode == PanelAccumModeAVX2::Accumulate);
+        const bool load_init = (!FusedBpt) && (mode == PanelAccumModeAVX2::Accumulate);
         alignas(32) float fp_buf[R][2][8];
+        alignas(32) float tot_buf[FusedBpt ? R : 1][2][8];
 #pragma GCC unroll 4
         for (int r = 0; r < R; ++r)
         {
             _mm256_store_ps(fp_buf[r][0], load_init ? _mm256_loadu_ps(dst_buf[r] + col_base + 0) : _mm256_setzero_ps());
             _mm256_store_ps(fp_buf[r][1], load_init ? _mm256_loadu_ps(dst_buf[r] + col_base + 8) : _mm256_setzero_ps());
+            if constexpr (FusedBpt)
+            {
+                if (!is_first_group)
+                {
+                    _mm256_store_ps(tot_buf[r][0], _mm256_loadu_ps(dst_buf[r] + col_base + 0));
+                    _mm256_store_ps(tot_buf[r][1], _mm256_loadu_ps(dst_buf[r] + col_base + 8));
+                }
+            }
         }
+        [[maybe_unused]] bool tot_init = !is_first_group;
+        [[maybe_unused]] int in_tile = 0;
 
         for (int bi = 0; bi < panel_len; ++bi)
         {
@@ -1875,6 +1932,72 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 }
             }
             epilogueFenceAVX2();
+            if constexpr (FusedBpt)
+            {
+                ++in_tile;
+                if (in_tile == k_tile_bpt || bi + 1 == panel_len)
+                {
+                    const __m256 vzero = _mm256_setzero_ps();
+                    if (!tot_init)
+                    {
+#pragma GCC unroll 4
+                        for (int r = 0; r < R; ++r)
+                        {
+                            _mm256_store_ps(tot_buf[r][0], _mm256_load_ps(fp_buf[r][0]));
+                            _mm256_store_ps(tot_buf[r][1], _mm256_load_ps(fp_buf[r][1]));
+                            _mm256_store_ps(fp_buf[r][0], vzero);
+                            _mm256_store_ps(fp_buf[r][1], vzero);
+                        }
+                        tot_init = true;
+                    }
+                    else
+                    {
+#pragma GCC unroll 4
+                        for (int r = 0; r < R; ++r)
+                        {
+                            const __m256 p0 = _mm256_load_ps(tot_buf[r][0]);
+                            const __m256 p1 = _mm256_load_ps(tot_buf[r][1]);
+                            const __m256 c0 = _mm256_load_ps(fp_buf[r][0]);
+                            const __m256 c1 = _mm256_load_ps(fp_buf[r][1]);
+                            if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                            {
+                                _mm256_store_ps(tot_buf[r][0], addOrderedAVX2(p0, c0));
+                                _mm256_store_ps(tot_buf[r][1], addOrderedAVX2(p1, c1));
+                            }
+                            else
+                            {
+                                _mm256_store_ps(tot_buf[r][0], _mm256_add_ps(p0, c0));
+                                _mm256_store_ps(tot_buf[r][1], _mm256_add_ps(p1, c1));
+                            }
+                            _mm256_store_ps(fp_buf[r][0], vzero);
+                            _mm256_store_ps(fp_buf[r][1], vzero);
+                        }
+                    }
+                    in_tile = 0;
+                }
+            }
+        }
+
+        if constexpr (FusedBpt)
+        {
+            const __m256 vzero = _mm256_setzero_ps();
+#pragma GCC unroll 4
+            for (int r = 0; r < R; ++r)
+            {
+                __m256 o0 = _mm256_load_ps(tot_buf[r][0]);
+                __m256 o1 = _mm256_load_ps(tot_buf[r][1]);
+                if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                {
+                    if (append_zero_tail)
+                    {
+                        o0 = addOrderedAVX2(o0, vzero);
+                        o1 = addOrderedAVX2(o1, vzero);
+                    }
+                }
+                _mm256_storeu_ps(dst_buf[r] + col_base + 0, o0);
+                _mm256_storeu_ps(dst_buf[r] + col_base + 8, o1);
+            }
+            return;
         }
 
         if (mode == PanelAccumModeAVX2::FoldOrdered)
@@ -1910,7 +2033,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
     }
 
     template <CPUProjectionNumericalPolicy Policy, SingleDotModeAVX2 DotMode, int Center,
-              bool HasMin, bool ExactMultiScaleFP, bool UseQ5Sum>
+              bool HasMin, bool ExactMultiScaleFP, bool UseQ5Sum, bool FusedBpt = false>
     LLAMINAR_AVX2_PANEL_EXACT_NOINLINE void consumeSingleScaleQuarterRowsAVX2(
         const SingleScaleQuarterPanelBlockAVX2 *panel_q,
         int panel_len,
@@ -1920,7 +2043,10 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         int kb_begin,
         float (*dst_buf)[kPanelChunkCols],
         int col_base,
-        PanelAccumModeAVX2 mode) noexcept
+        PanelAccumModeAVX2 mode,
+        bool is_first_group = true,
+        int k_tile_bpt = 0,
+        bool append_zero_tail = false) noexcept
     {
         int r = 0;
         for (; r + 4 <= strip_rows; r += 4)
@@ -1931,23 +2057,23 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 for (int pr = r + 4; pr < pf_lim; ++pr)
                     _mm_prefetch(reinterpret_cast<const char *>(row_ptrs[pr] + kb_begin), _MM_HINT_T0);
             }
-            consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 4>(
+            consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 4, FusedBpt>(
                 panel_q, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                kb_begin, dst_buf + r, col_base, mode);
+                kb_begin, dst_buf + r, col_base, mode, is_first_group, k_tile_bpt, append_zero_tail);
         }
         const int rem = strip_rows - r;
         if (rem == 3)
-            consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 3>(
+            consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 3, FusedBpt>(
                 panel_q, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                kb_begin, dst_buf + r, col_base, mode);
+                kb_begin, dst_buf + r, col_base, mode, is_first_group, k_tile_bpt, append_zero_tail);
         else if (rem == 2)
-            consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 2>(
+            consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 2, FusedBpt>(
                 panel_q, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                kb_begin, dst_buf + r, col_base, mode);
+                kb_begin, dst_buf + r, col_base, mode, is_first_group, k_tile_bpt, append_zero_tail);
         else if (rem == 1)
-            consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 1>(
+            consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 1, FusedBpt>(
                 panel_q, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                kb_begin, dst_buf + r, col_base, mode);
+                kb_begin, dst_buf + r, col_base, mode, is_first_group, k_tile_bpt, append_zero_tail);
     }
 
     template <PanelCodebookKindAVX2 Kind>
@@ -1997,12 +2123,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
              Kind == PanelCodebookKindAVX2::IQ1_S);
         constexpr bool UseQ5Sum = (Kind == PanelCodebookKindAVX2::Q5_0);
 
+        const auto &cache = detectedCacheSizesAVX2();
         const auto plan = computeAVX2CacheTilingPlan(
-            detectedCacheSizesAVX2(), k_blocks - kb_range_start,
+            cache, k_blocks - kb_range_start,
             /*is_dual_scale=*/false, /*is_wide_panel_block=*/false,
             /*is_q8_direct=*/false, isAVX2SmtContended());
-        const int outer_band = plan.outer_band_rows;
         const int slice_depth = std::clamp(plan.k_slice_depth, 8, kMaxPanelDepth);
+        const size_t eff_l2 = std::max<size_t>(size_t{128u * 1024u}, cache.l2_bytes);
+        const size_t per_row_slice_bytes = static_cast<size_t>(slice_depth) * 40u + static_cast<size_t>(kPanelChunkCols) * sizeof(float);
+        const int slice_l2_band = (static_cast<int>((eff_l2 / 2u) / per_row_slice_bytes) / 4) * 4;
+        const int outer_band = std::clamp(slice_l2_band, std::max(8, plan.outer_band_rows), 512);
         const int pf_blocks = plan.prefetch_blocks;
         const int active_qps = std::clamp((cols_in_chunk + 15) / 16, 1, 4);
         const int active_cols = active_qps * 16;
@@ -2014,9 +2144,11 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             use_gather = avx2_cache_plan::fastAVX2GatherCaps().fast_gather64;
 
         alignas(32) SingleScaleQuarterPanelBlockAVX2 panel_q[kMaxPanelDepth];
-        alignas(32) float ss_part_band[kMaxOuterBandAVX2][kPanelChunkCols];
+        thread_local std::vector<AlignedPanelChunkRowAVX2> ss_part_band_vec;
         const bool ordered = (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
         const int parts = std::max(1, k_tiles);
+        const bool can_fuse_small_bpt =
+            (k_tiles > 1 && bpt > 0 && bpt < slice_depth && k_blocks > kb_range_start);
 
         for (int r0 = 0; r0 < strip_rows; r0 += outer_band)
         {
@@ -2040,6 +2172,39 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 }
             };
 
+            if (can_fuse_small_bpt)
+            {
+                const int fused_kb_end = std::min(k_blocks, kb_range_start + parts * bpt);
+                const int active_parts = (fused_kb_end - kb_range_start + bpt - 1) / bpt;
+                const bool has_empty_tail = (active_parts < parts);
+                const int group_blocks = std::max(bpt, (slice_depth / bpt) * bpt);
+                for (int kb = kb_range_start; kb < fused_kb_end; kb += group_blocks)
+                {
+                    const int end = std::min(kb + group_blocks, fused_kb_end);
+                    const bool is_first = (kb == kb_range_start);
+                    const bool append_z = has_empty_tail && (end >= fused_kb_end);
+                    for (int qp = 0; qp < active_qps; ++qp)
+                    {
+                        packSingleScaleQuarterAVX2<Kind>(packed, chunk, qp, kb, end, pf_blocks, use_gather, panel_q);
+                        if (ordered)
+                        {
+                            consumeSingleScaleQuarterRowsAVX2<
+                                CPUProjectionNumericalPolicy::GPUAlignedExpert, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, true>(
+                                panel_q, end - kb, r_ptrs, s_ptrs, rn, kb, dst_band, qp * 16,
+                                PanelAccumModeAVX2::Write, is_first, bpt, append_z);
+                        }
+                        else
+                        {
+                            consumeSingleScaleQuarterRowsAVX2<
+                                CPUProjectionNumericalPolicy::BackendNative, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, true>(
+                                panel_q, end - kb, r_ptrs, s_ptrs, rn, kb, dst_band, qp * 16,
+                                PanelAccumModeAVX2::Write, is_first, bpt, append_z);
+                        }
+                    }
+                }
+                continue;
+            }
+
             for (int kt = 0; kt < parts; ++kt)
             {
                 const int kb_start = (k_tiles <= 1) ? kb_range_start : std::min(kb_range_start + kt * bpt, k_blocks);
@@ -2050,15 +2215,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                     {
                         for (int r = 0; r < rn; ++r)
                             std::memset(dst_band[r], 0, kPanelChunkCols * sizeof(float));
+                        break;
                     }
-                    else if (ordered)
+                    if (ordered)
                     {
                         const __m256 z = _mm256_setzero_ps();
                         for (int r = 0; r < rn; ++r)
                             for (int c = 0; c < active_cols; c += 8)
                                 _mm256_storeu_ps(dst_band[r] + c, addOrderedAVX2(_mm256_loadu_ps(dst_band[r] + c), z));
                     }
-                    continue;
+                    break;
                 }
                 const bool can_fold_direct = (kt > 0) && ((kb_end - kb_start) <= slice_depth);
                 auto run_span = [&](float (*dst)[kPanelChunkCols], bool direct_fold) {
@@ -2081,6 +2247,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 }
                 else
                 {
+                    if (ss_part_band_vec.size() < static_cast<size_t>(rn))
+                        ss_part_band_vec.resize(static_cast<size_t>(rn));
+                    auto *const ss_part_band = reinterpret_cast<float (*)[kPanelChunkCols]>(ss_part_band_vec.data());
                     run_span(ss_part_band, false);
                     for (int r = 0; r < rn; ++r)
                     {

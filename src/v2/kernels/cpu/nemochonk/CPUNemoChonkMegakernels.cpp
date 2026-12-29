@@ -10,6 +10,7 @@
 #include "../../../tensors/MXFP4Format.h"
 #include "../../../utils/OpenMPUtils.h"
 #include "../../common/DeviceFP32NumericalContract.h"
+#include "../gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "../gemm/CPUNativeQuantisedGemmKernel.h"
 #include "../gemm/CPUProjectionQ8Publication.h"
 
@@ -181,6 +182,172 @@ namespace llaminar2::cpu::nemochonk
             if (x > 20.0f)
                 return x;
             return std::log1p(std::exp(x));
+        }
+
+#if defined(__AVX512F__)
+        // Exact Cody-Waite range-reduced degree-6 minimax expf (< 1 ULP across [-87.3, 88.3]).
+        inline __m512 fastExpfAVX512(__m512 x) noexcept
+        {
+            const __m512 lo_bound = _mm512_set1_ps(-87.33654475f);
+            const __m512 hi_bound = _mm512_set1_ps(88.37626266f);
+            const __mmask16 underflow = _mm512_cmp_ps_mask(x, lo_bound, _CMP_LT_OQ);
+            const __m512 xc = _mm512_min_ps(_mm512_max_ps(x, lo_bound), hi_bound);
+            const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(xc, _mm512_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT);
+            __m512 r = _mm512_fmadd_ps(n, _mm512_set1_ps(-0.693145751953125f), xc);
+            r = _mm512_fmadd_ps(n, _mm512_set1_ps(-1.428606765330187045e-6f), r);
+            __m512 p = _mm512_set1_ps(1.9875691500e-4f);
+            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3981999507e-3f));
+            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+            p = _mm512_fmadd_ps(p, _mm512_mul_ps(r, r), _mm512_add_ps(r, _mm512_set1_ps(1.0f)));
+            const __m512i ni = _mm512_cvtps_epi32(n);
+            const __m512 pow2n = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(ni, _mm512_set1_epi32(127)), 23));
+            return _mm512_mask_mov_ps(_mm512_mul_ps(p, pow2n), underflow, _mm512_setzero_ps());
+        }
+
+        inline __m512 fastSiluAVX512(__m512 x) noexcept
+        {
+            const __m512 neg_x = _mm512_sub_ps(_mm512_setzero_ps(), x);
+            const __mmask16 tiny = _mm512_cmp_ps_mask(x, _mm512_set1_ps(-87.33654475f), _CMP_LT_OQ);
+            const __m512 denom = _mm512_add_ps(_mm512_set1_ps(1.0f), fastExpfAVX512(neg_x));
+            return _mm512_mask_mov_ps(_mm512_div_ps(x, denom), tiny, _mm512_setzero_ps());
+        }
+
+        // Non-negative tanh(u) for u >= 0 (< 1 ULP across [0, +inf)).
+        inline __m512 fastTanhPosAVX512(__m512 u) noexcept
+        {
+            const __m512 one = _mm512_set1_ps(1.0f);
+            const __m512 uc = _mm512_min_ps(u, _mm512_set1_ps(9.5f));
+            const __m512 e = fastExpfAVX512(_mm512_mul_ps(uc, _mm512_set1_ps(-2.0f)));
+            const __m512 t_exp = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+            const __mmask16 small = _mm512_cmp_ps_mask(u, _mm512_set1_ps(0.25f), _CMP_LT_OQ);
+            if (__builtin_expect(small != 0u, 1))
+            {
+                const __m512 u2 = _mm512_mul_ps(u, u);
+                __m512 p = _mm512_set1_ps(-0.053968254f);
+                p = _mm512_fmadd_ps(p, u2, _mm512_set1_ps(0.133333340f));
+                p = _mm512_fmadd_ps(p, u2, _mm512_set1_ps(-0.333333343f));
+                const __m512 t_small = _mm512_fmadd_ps(_mm512_mul_ps(u, u2), p, u);
+                return _mm512_mask_mov_ps(t_exp, small, t_small);
+            }
+            return t_exp;
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
+        inline __m256 fastExpfAVX2(__m256 x) noexcept
+        {
+            const __m256 lo_bound = _mm256_set1_ps(-87.33654475f);
+            const __m256 hi_bound = _mm256_set1_ps(88.37626266f);
+            const __m256 underflow = _mm256_cmp_ps(x, lo_bound, _CMP_LT_OQ);
+            const __m256 xc = _mm256_min_ps(_mm256_max_ps(x, lo_bound), hi_bound);
+            const __m256 n = _mm256_round_ps(
+                _mm256_mul_ps(xc, _mm256_set1_ps(1.44269504088896341f)),
+                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            __m256 r = _mm256_fmadd_ps(n, _mm256_set1_ps(-0.693145751953125f), xc);
+            r = _mm256_fmadd_ps(n, _mm256_set1_ps(-1.428606765330187045e-6f), r);
+            __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+            p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+            const __m256i ni = _mm256_cvtps_epi32(n);
+            const __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+            return _mm256_andnot_ps(underflow, _mm256_mul_ps(p, pow2n));
+        }
+
+        inline __m256 fastSiluAVX2(__m256 x) noexcept
+        {
+            const __m256 neg_x = _mm256_sub_ps(_mm256_setzero_ps(), x);
+            const __m256 tiny = _mm256_cmp_ps(x, _mm256_set1_ps(-87.33654475f), _CMP_LT_OQ);
+            const __m256 denom = _mm256_add_ps(_mm256_set1_ps(1.0f), fastExpfAVX2(neg_x));
+            return _mm256_andnot_ps(tiny, _mm256_div_ps(x, denom));
+        }
+
+        inline __m256 fastTanhPosAVX2(__m256 u) noexcept
+        {
+            const __m256 one = _mm256_set1_ps(1.0f);
+            const __m256 uc = _mm256_min_ps(u, _mm256_set1_ps(9.5f));
+            const __m256 e = fastExpfAVX2(_mm256_mul_ps(uc, _mm256_set1_ps(-2.0f)));
+            const __m256 t_exp = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+            const __m256 small = _mm256_cmp_ps(u, _mm256_set1_ps(0.25f), _CMP_LT_OQ);
+            const __m256 u2 = _mm256_mul_ps(u, u);
+            __m256 p = _mm256_set1_ps(-0.053968254f);
+            p = _mm256_fmadd_ps(p, u2, _mm256_set1_ps(0.133333340f));
+            p = _mm256_fmadd_ps(p, u2, _mm256_set1_ps(-0.333333343f));
+            const __m256 t_small = _mm256_fmadd_ps(_mm256_mul_ps(u, u2), p, u);
+            return _mm256_blendv_ps(t_exp, t_small, small);
+        }
+#endif
+
+        // Vectorized clampedReluSqr(x, limit) used identically across M=1 decode, M=4 verifier,
+        // and M>=2 prefill so M=4 verifier vs 4xM=1 remains 0-ULP bit-exact while eliminating
+        // scalar libm std::tanh() calls across all 3 ISAs.
+        inline void applyClampedReluSqrSlice(const float *in, float *out, std::size_t n, float limit) noexcept
+        {
+            std::size_t i = 0;
+            const bool has_softcap = (limit > 0.0f);
+#if defined(__AVX512F__)
+            const __m512 vzero = _mm512_setzero_ps();
+            if (!has_softcap)
+            {
+                for (; i + 16u <= n; i += 16u)
+                {
+                    const __m512 v = _mm512_max_ps(_mm512_loadu_ps(in + i), vzero);
+                    _mm512_storeu_ps(out + i, _mm512_mul_ps(v, v));
+                }
+            }
+            else
+            {
+                const __m512 vlim = _mm512_set1_ps(limit);
+                const __m512 vinv = _mm512_set1_ps(1.0f / limit);
+                for (; i + 16u <= n; i += 16u)
+                {
+                    const __m512 vx = _mm512_loadu_ps(in + i);
+                    const __mmask16 pos = _mm512_cmp_ps_mask(vx, vzero, _CMP_GT_OQ);
+                    if (pos == 0u)
+                    {
+                        _mm512_storeu_ps(out + i, vzero);
+                        continue;
+                    }
+                    const __m512 xp = _mm512_maskz_mov_ps(pos, vx);
+                    const __m512 y = _mm512_mul_ps(fastTanhPosAVX512(_mm512_mul_ps(xp, vinv)), vlim);
+                    _mm512_storeu_ps(out + i, _mm512_mul_ps(y, y));
+                }
+            }
+#elif defined(__AVX2__) && defined(__FMA__)
+            const __m256 vzero = _mm256_setzero_ps();
+            if (!has_softcap)
+            {
+                for (; i + 8u <= n; i += 8u)
+                {
+                    const __m256 v = _mm256_max_ps(_mm256_loadu_ps(in + i), vzero);
+                    _mm256_storeu_ps(out + i, _mm256_mul_ps(v, v));
+                }
+            }
+            else
+            {
+                const __m256 vlim = _mm256_set1_ps(limit);
+                const __m256 vinv = _mm256_set1_ps(1.0f / limit);
+                for (; i + 8u <= n; i += 8u)
+                {
+                    const __m256 vx = _mm256_loadu_ps(in + i);
+                    const __m256 pos = _mm256_cmp_ps(vx, vzero, _CMP_GT_OQ);
+                    if (_mm256_movemask_ps(pos) == 0)
+                    {
+                        _mm256_storeu_ps(out + i, vzero);
+                        continue;
+                    }
+                    const __m256 xp = _mm256_and_ps(vx, pos);
+                    const __m256 y = _mm256_mul_ps(fastTanhPosAVX2(_mm256_mul_ps(xp, vinv)), vlim);
+                    _mm256_storeu_ps(out + i, _mm256_mul_ps(y, y));
+                }
+            }
+#endif
+            for (; i < n; ++i)
+                out[i] = clampedReluSqr(in[i], limit);
         }
 
         // Fixed 16-lane FP32 dot product: identical lane tree across AVX-512 (__m512),
@@ -731,7 +898,10 @@ namespace llaminar2::cpu::nemochonk
             {
                 const auto *wf = static_cast<const float *>(w.floating_data);
                 const int n_blocks = (N + 3) / 4;
-                const std::size_t total_blocks = static_cast<std::size_t>(M) * static_cast<std::size_t>(n_blocks);
+                auto store_val = [&](float &dst, float val) noexcept {
+                    val *= alpha;
+                    dst = accumulate ? (dst + val) : val;
+                };
                 auto eval_block = [&](int m, int nb) noexcept {
                     const int n0 = nb * 4;
                     const float *xm = x + static_cast<std::size_t>(m) * static_cast<std::size_t>(K);
@@ -746,26 +916,191 @@ namespace llaminar2::cpu::nemochonk
                             wf + static_cast<std::size_t>(n0 + 2) * static_cast<std::size_t>(K),
                             wf + static_cast<std::size_t>(n0 + 3) * static_cast<std::size_t>(K),
                             K, v0, v1, v2, v3);
-                        v0 *= alpha; v1 *= alpha; v2 *= alpha; v3 *= alpha;
-                        if (accumulate)
-                        {
-                            ym[0] += v0; ym[1] += v1; ym[2] += v2; ym[3] += v3;
-                        }
-                        else
-                        {
-                            ym[0] = v0; ym[1] = v1; ym[2] = v2; ym[3] = v3;
-                        }
+                        store_val(ym[0], v0); store_val(ym[1], v1); store_val(ym[2], v2); store_val(ym[3], v3);
                     }
                     else
                     {
                         for (int n = n0; n < N; ++n)
                         {
                             const float *wn = wf + static_cast<std::size_t>(n) * static_cast<std::size_t>(K);
-                            const float val = dot16LaneFP32(xm, wn, K) * alpha;
-                            ym[n - n0] = accumulate ? (ym[n - n0] + val) : val;
+                            store_val(ym[n - n0], dot16LaneFP32(xm, wn, K));
                         }
                     }
                 };
+
+                // Cache- & register-tiled 0-ULP FP32 GEMM for prefill (M >= 4, N >= 8):
+                // Keeps each weight tile L2-resident across all M tokens and reuses W[n0..n0+3]
+                // across MR rows in SIMD registers (covering router_w N=512, idx_proj N=32, and
+                // GDP ssm_alpha/ssm_beta N=24 while preserving exact 16-lane FMA order).
+                if (M >= 4 && N >= 8 && !verifier_serial_mode)
+                {
+                    const int tile_blocks = (n_blocks >= 16) ? 4 : 1;
+                    const int n_tiles = (n_blocks + tile_blocks - 1) / tile_blocks;
+                    auto do_fp32_tiled = [&]() {
+                        #pragma omp for schedule(static)
+                        for (int nt = 0; nt < n_tiles; ++nt)
+                        {
+                            const int nb_begin = nt * tile_blocks;
+                            const int nb_end = std::min(n_blocks, nb_begin + tile_blocks);
+                            for (int nb = nb_begin; nb < nb_end; ++nb)
+                            {
+                                const int n0 = nb * 4;
+                                if (n0 + 4 > N)
+                                {
+                                    for (int m = 0; m < M; ++m)
+                                        eval_block(m, nb);
+                                    continue;
+                                }
+                                const float *w0 = wf + static_cast<std::size_t>(n0 + 0) * static_cast<std::size_t>(K);
+                                const float *w1 = wf + static_cast<std::size_t>(n0 + 1) * static_cast<std::size_t>(K);
+                                const float *w2 = wf + static_cast<std::size_t>(n0 + 2) * static_cast<std::size_t>(K);
+                                const float *w3 = wf + static_cast<std::size_t>(n0 + 3) * static_cast<std::size_t>(K);
+                                int m0 = 0;
+#if defined(__AVX512F__)
+                                auto reduce16 = [](__m512 acc) noexcept -> float {
+                                    const __m256 s8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1));
+                                    const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+                                    const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                                    return _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+                                };
+                                for (; m0 + 6 <= M; m0 += 6)
+                                {
+                                    const float *x0 = x + static_cast<std::size_t>(m0 + 0) * static_cast<std::size_t>(K);
+                                    const float *x1 = x + static_cast<std::size_t>(m0 + 1) * static_cast<std::size_t>(K);
+                                    const float *x2 = x + static_cast<std::size_t>(m0 + 2) * static_cast<std::size_t>(K);
+                                    const float *x3 = x + static_cast<std::size_t>(m0 + 3) * static_cast<std::size_t>(K);
+                                    const float *x4 = x + static_cast<std::size_t>(m0 + 4) * static_cast<std::size_t>(K);
+                                    const float *x5 = x + static_cast<std::size_t>(m0 + 5) * static_cast<std::size_t>(K);
+                                    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps();
+                                    __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
+                                    __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps();
+                                    __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
+                                    __m512 c40 = _mm512_setzero_ps(), c41 = _mm512_setzero_ps(), c42 = _mm512_setzero_ps(), c43 = _mm512_setzero_ps();
+                                    __m512 c50 = _mm512_setzero_ps(), c51 = _mm512_setzero_ps(), c52 = _mm512_setzero_ps(), c53 = _mm512_setzero_ps();
+                                    int k = 0;
+                                    for (; k + 16 <= K; k += 16)
+                                    {
+                                        const __m512 vw0 = _mm512_loadu_ps(w0 + k);
+                                        const __m512 vw1 = _mm512_loadu_ps(w1 + k);
+                                        const __m512 vw2 = _mm512_loadu_ps(w2 + k);
+                                        const __m512 vw3 = _mm512_loadu_ps(w3 + k);
+                                        const __m512 vx0 = _mm512_loadu_ps(x0 + k);
+                                        c00 = _mm512_fmadd_ps(vx0, vw0, c00); c01 = _mm512_fmadd_ps(vx0, vw1, c01);
+                                        c02 = _mm512_fmadd_ps(vx0, vw2, c02); c03 = _mm512_fmadd_ps(vx0, vw3, c03);
+                                        const __m512 vx1 = _mm512_loadu_ps(x1 + k);
+                                        c10 = _mm512_fmadd_ps(vx1, vw0, c10); c11 = _mm512_fmadd_ps(vx1, vw1, c11);
+                                        c12 = _mm512_fmadd_ps(vx1, vw2, c12); c13 = _mm512_fmadd_ps(vx1, vw3, c13);
+                                        const __m512 vx2 = _mm512_loadu_ps(x2 + k);
+                                        c20 = _mm512_fmadd_ps(vx2, vw0, c20); c21 = _mm512_fmadd_ps(vx2, vw1, c21);
+                                        c22 = _mm512_fmadd_ps(vx2, vw2, c22); c23 = _mm512_fmadd_ps(vx2, vw3, c23);
+                                        const __m512 vx3 = _mm512_loadu_ps(x3 + k);
+                                        c30 = _mm512_fmadd_ps(vx3, vw0, c30); c31 = _mm512_fmadd_ps(vx3, vw1, c31);
+                                        c32 = _mm512_fmadd_ps(vx3, vw2, c32); c33 = _mm512_fmadd_ps(vx3, vw3, c33);
+                                        const __m512 vx4 = _mm512_loadu_ps(x4 + k);
+                                        c40 = _mm512_fmadd_ps(vx4, vw0, c40); c41 = _mm512_fmadd_ps(vx4, vw1, c41);
+                                        c42 = _mm512_fmadd_ps(vx4, vw2, c42); c43 = _mm512_fmadd_ps(vx4, vw3, c43);
+                                        const __m512 vx5 = _mm512_loadu_ps(x5 + k);
+                                        c50 = _mm512_fmadd_ps(vx5, vw0, c50); c51 = _mm512_fmadd_ps(vx5, vw1, c51);
+                                        c52 = _mm512_fmadd_ps(vx5, vw2, c52); c53 = _mm512_fmadd_ps(vx5, vw3, c53);
+                                    }
+                                    float s[6][4] = {
+                                        {reduce16(c00), reduce16(c01), reduce16(c02), reduce16(c03)},
+                                        {reduce16(c10), reduce16(c11), reduce16(c12), reduce16(c13)},
+                                        {reduce16(c20), reduce16(c21), reduce16(c22), reduce16(c23)},
+                                        {reduce16(c30), reduce16(c31), reduce16(c32), reduce16(c33)},
+                                        {reduce16(c40), reduce16(c41), reduce16(c42), reduce16(c43)},
+                                        {reduce16(c50), reduce16(c51), reduce16(c52), reduce16(c53)},
+                                    };
+                                    const float *xs[6] = {x0, x1, x2, x3, x4, x5};
+                                    for (; k < K; ++k)
+                                    {
+                                        const float fw0 = w0[k], fw1 = w1[k], fw2 = w2[k], fw3 = w3[k];
+                                        for (int r = 0; r < 6; ++r)
+                                        {
+                                            const float xi = xs[r][k];
+                                            s[r][0] += xi * fw0; s[r][1] += xi * fw1;
+                                            s[r][2] += xi * fw2; s[r][3] += xi * fw3;
+                                        }
+                                    }
+                                    for (int r = 0; r < 6; ++r)
+                                    {
+                                        float *ym = y + static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(N) + n0;
+                                        store_val(ym[0], s[r][0]); store_val(ym[1], s[r][1]);
+                                        store_val(ym[2], s[r][2]); store_val(ym[3], s[r][3]);
+                                    }
+                                }
+#elif defined(__AVX2__) && defined(__FMA__)
+                                auto reduce8 = [](__m256 lo, __m256 hi) noexcept -> float {
+                                    const __m256 s8 = _mm256_add_ps(lo, hi);
+                                    const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+                                    const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                                    return _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+                                };
+                                for (; m0 + 2 <= M; m0 += 2)
+                                {
+                                    const float *x0 = x + static_cast<std::size_t>(m0 + 0) * static_cast<std::size_t>(K);
+                                    const float *x1 = x + static_cast<std::size_t>(m0 + 1) * static_cast<std::size_t>(K);
+                                    __m256 l00 = _mm256_setzero_ps(), h00 = _mm256_setzero_ps();
+                                    __m256 l01 = _mm256_setzero_ps(), h01 = _mm256_setzero_ps();
+                                    __m256 l02 = _mm256_setzero_ps(), h02 = _mm256_setzero_ps();
+                                    __m256 l03 = _mm256_setzero_ps(), h03 = _mm256_setzero_ps();
+                                    __m256 l10 = _mm256_setzero_ps(), h10 = _mm256_setzero_ps();
+                                    __m256 l11 = _mm256_setzero_ps(), h11 = _mm256_setzero_ps();
+                                    __m256 l12 = _mm256_setzero_ps(), h12 = _mm256_setzero_ps();
+                                    __m256 l13 = _mm256_setzero_ps(), h13 = _mm256_setzero_ps();
+                                    int k = 0;
+                                    for (; k + 16 <= K; k += 16)
+                                    {
+                                        const __m256 vx0l = _mm256_loadu_ps(x0 + k);
+                                        const __m256 vx1l = _mm256_loadu_ps(x1 + k);
+                                        const __m256 vw0l = _mm256_loadu_ps(w0 + k);
+                                        l00 = _mm256_fmadd_ps(vx0l, vw0l, l00); l10 = _mm256_fmadd_ps(vx1l, vw0l, l10);
+                                        const __m256 vw1l = _mm256_loadu_ps(w1 + k);
+                                        l01 = _mm256_fmadd_ps(vx0l, vw1l, l01); l11 = _mm256_fmadd_ps(vx1l, vw1l, l11);
+                                        const __m256 vw2l = _mm256_loadu_ps(w2 + k);
+                                        l02 = _mm256_fmadd_ps(vx0l, vw2l, l02); l12 = _mm256_fmadd_ps(vx1l, vw2l, l12);
+                                        const __m256 vw3l = _mm256_loadu_ps(w3 + k);
+                                        l03 = _mm256_fmadd_ps(vx0l, vw3l, l03); l13 = _mm256_fmadd_ps(vx1l, vw3l, l13);
+
+                                        const __m256 vx0h = _mm256_loadu_ps(x0 + k + 8);
+                                        const __m256 vx1h = _mm256_loadu_ps(x1 + k + 8);
+                                        const __m256 vw0h = _mm256_loadu_ps(w0 + k + 8);
+                                        h00 = _mm256_fmadd_ps(vx0h, vw0h, h00); h10 = _mm256_fmadd_ps(vx1h, vw0h, h10);
+                                        const __m256 vw1h = _mm256_loadu_ps(w1 + k + 8);
+                                        h01 = _mm256_fmadd_ps(vx0h, vw1h, h01); h11 = _mm256_fmadd_ps(vx1h, vw1h, h11);
+                                        const __m256 vw2h = _mm256_loadu_ps(w2 + k + 8);
+                                        h02 = _mm256_fmadd_ps(vx0h, vw2h, h02); h12 = _mm256_fmadd_ps(vx1h, vw2h, h12);
+                                        const __m256 vw3h = _mm256_loadu_ps(w3 + k + 8);
+                                        h03 = _mm256_fmadd_ps(vx0h, vw3h, h03); h13 = _mm256_fmadd_ps(vx1h, vw3h, h13);
+                                    }
+                                    float s[2][4] = {
+                                        {reduce8(l00, h00), reduce8(l01, h01), reduce8(l02, h02), reduce8(l03, h03)},
+                                        {reduce8(l10, h10), reduce8(l11, h11), reduce8(l12, h12), reduce8(l13, h13)},
+                                    };
+                                    for (; k < K; ++k)
+                                    {
+                                        const float fw0 = w0[k], fw1 = w1[k], fw2 = w2[k], fw3 = w3[k];
+                                        s[0][0] += x0[k] * fw0; s[0][1] += x0[k] * fw1; s[0][2] += x0[k] * fw2; s[0][3] += x0[k] * fw3;
+                                        s[1][0] += x1[k] * fw0; s[1][1] += x1[k] * fw1; s[1][2] += x1[k] * fw2; s[1][3] += x1[k] * fw3;
+                                    }
+                                    for (int r = 0; r < 2; ++r)
+                                    {
+                                        float *ym = y + static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(N) + n0;
+                                        store_val(ym[0], s[r][0]); store_val(ym[1], s[r][1]);
+                                        store_val(ym[2], s[r][2]); store_val(ym[3], s[r][3]);
+                                    }
+                                }
+#endif
+                                for (; m0 < M; ++m0)
+                                    eval_block(m0, nb);
+                            }
+                        }
+                    };
+                    OMP_WORKSHARE_REGION(do_fp32_tiled);
+                    return;
+                }
+
+                const std::size_t total_blocks = static_cast<std::size_t>(M) * static_cast<std::size_t>(n_blocks);
                 if (::llaminar::v2::inLexicalWorkshare() ||
                     static_cast<std::size_t>(M) * static_cast<std::size_t>(N) >= 64u)
                 {
@@ -794,7 +1129,10 @@ namespace llaminar2::cpu::nemochonk
                 const auto *wh = static_cast<const std::uint16_t *>(w.floating_data);
                 const bool is_bf16 = (w.encoding == MatrixEncoding::BF16);
                 const int n_blocks = (N + 3) / 4;
-                const std::size_t total_blocks = static_cast<std::size_t>(M) * static_cast<std::size_t>(n_blocks);
+                auto store_val = [&](float &dst, float val) noexcept {
+                    val *= alpha;
+                    dst = accumulate ? (dst + val) : val;
+                };
                 auto run_half = [&]<bool IsBF16>() {
                     auto eval_block = [&](int m, int nb) noexcept {
                         const int n0 = nb * 4;
@@ -810,26 +1148,122 @@ namespace llaminar2::cpu::nemochonk
                                 wh + static_cast<std::size_t>(n0 + 2) * static_cast<std::size_t>(K),
                                 wh + static_cast<std::size_t>(n0 + 3) * static_cast<std::size_t>(K),
                                 K, v0, v1, v2, v3);
-                            v0 *= alpha; v1 *= alpha; v2 *= alpha; v3 *= alpha;
-                            if (accumulate)
-                            {
-                                ym[0] += v0; ym[1] += v1; ym[2] += v2; ym[3] += v3;
-                            }
-                            else
-                            {
-                                ym[0] = v0; ym[1] = v1; ym[2] = v2; ym[3] = v3;
-                            }
+                            store_val(ym[0], v0); store_val(ym[1], v1); store_val(ym[2], v2); store_val(ym[3], v3);
                         }
                         else
                         {
                             for (int n = n0; n < N; ++n)
                             {
                                 const std::uint16_t *wn = wh + static_cast<std::size_t>(n) * static_cast<std::size_t>(K);
-                                const float val = dot16LaneHalf<IsBF16>(xm, wn, K) * alpha;
-                                ym[n - n0] = accumulate ? (ym[n - n0] + val) : val;
+                                store_val(ym[n - n0], dot16LaneHalf<IsBF16>(xm, wn, K));
                             }
                         }
                     };
+                    if (M >= 4 && N >= 8 && !verifier_serial_mode)
+                    {
+                        const int tile_blocks = (n_blocks >= 16) ? 4 : 1;
+                        const int n_tiles = (n_blocks + tile_blocks - 1) / tile_blocks;
+                        auto do_half_tiled = [&]() {
+                            #pragma omp for schedule(static)
+                            for (int nt = 0; nt < n_tiles; ++nt)
+                            {
+                                const int nb_begin = nt * tile_blocks;
+                                const int nb_end = std::min(n_blocks, nb_begin + tile_blocks);
+                                for (int nb = nb_begin; nb < nb_end; ++nb)
+                                {
+                                    const int n0 = nb * 4;
+                                    if (n0 + 4 > N)
+                                    {
+                                        for (int m = 0; m < M; ++m)
+                                            eval_block(m, nb);
+                                        continue;
+                                    }
+                                    const std::uint16_t *w0 = wh + static_cast<std::size_t>(n0 + 0) * static_cast<std::size_t>(K);
+                                    const std::uint16_t *w1 = wh + static_cast<std::size_t>(n0 + 1) * static_cast<std::size_t>(K);
+                                    const std::uint16_t *w2 = wh + static_cast<std::size_t>(n0 + 2) * static_cast<std::size_t>(K);
+                                    const std::uint16_t *w3 = wh + static_cast<std::size_t>(n0 + 3) * static_cast<std::size_t>(K);
+                                    int m0 = 0;
+#if defined(__AVX512F__)
+                                    auto load16 = [](const std::uint16_t *p) noexcept -> __m512 {
+                                        const __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+                                        if constexpr (IsBF16)
+                                            return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16));
+                                        else
+                                            return _mm512_cvtph_ps(u16);
+                                    };
+                                    auto reduce16 = [](__m512 acc) noexcept -> float {
+                                        const __m256 s8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1));
+                                        const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+                                        const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                                        return _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+                                    };
+                                    for (; m0 + 4 <= M; m0 += 4)
+                                    {
+                                        const float *x0 = x + static_cast<std::size_t>(m0 + 0) * static_cast<std::size_t>(K);
+                                        const float *x1 = x + static_cast<std::size_t>(m0 + 1) * static_cast<std::size_t>(K);
+                                        const float *x2 = x + static_cast<std::size_t>(m0 + 2) * static_cast<std::size_t>(K);
+                                        const float *x3 = x + static_cast<std::size_t>(m0 + 3) * static_cast<std::size_t>(K);
+                                        __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps();
+                                        __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
+                                        __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps();
+                                        __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
+                                        int k = 0;
+                                        for (; k + 16 <= K; k += 16)
+                                        {
+                                            const __m512 vw0 = load16(w0 + k);
+                                            const __m512 vw1 = load16(w1 + k);
+                                            const __m512 vw2 = load16(w2 + k);
+                                            const __m512 vw3 = load16(w3 + k);
+                                            const __m512 vx0 = _mm512_loadu_ps(x0 + k);
+                                            c00 = _mm512_fmadd_ps(vx0, vw0, c00); c01 = _mm512_fmadd_ps(vx0, vw1, c01);
+                                            c02 = _mm512_fmadd_ps(vx0, vw2, c02); c03 = _mm512_fmadd_ps(vx0, vw3, c03);
+                                            const __m512 vx1 = _mm512_loadu_ps(x1 + k);
+                                            c10 = _mm512_fmadd_ps(vx1, vw0, c10); c11 = _mm512_fmadd_ps(vx1, vw1, c11);
+                                            c12 = _mm512_fmadd_ps(vx1, vw2, c12); c13 = _mm512_fmadd_ps(vx1, vw3, c13);
+                                            const __m512 vx2 = _mm512_loadu_ps(x2 + k);
+                                            c20 = _mm512_fmadd_ps(vx2, vw0, c20); c21 = _mm512_fmadd_ps(vx2, vw1, c21);
+                                            c22 = _mm512_fmadd_ps(vx2, vw2, c22); c23 = _mm512_fmadd_ps(vx2, vw3, c23);
+                                            const __m512 vx3 = _mm512_loadu_ps(x3 + k);
+                                            c30 = _mm512_fmadd_ps(vx3, vw0, c30); c31 = _mm512_fmadd_ps(vx3, vw1, c31);
+                                            c32 = _mm512_fmadd_ps(vx3, vw2, c32); c33 = _mm512_fmadd_ps(vx3, vw3, c33);
+                                        }
+                                        float s[4][4] = {
+                                            {reduce16(c00), reduce16(c01), reduce16(c02), reduce16(c03)},
+                                            {reduce16(c10), reduce16(c11), reduce16(c12), reduce16(c13)},
+                                            {reduce16(c20), reduce16(c21), reduce16(c22), reduce16(c23)},
+                                            {reduce16(c30), reduce16(c31), reduce16(c32), reduce16(c33)},
+                                        };
+                                        const float *xs[4] = {x0, x1, x2, x3};
+                                        for (; k < K; ++k)
+                                        {
+                                            const float fw0 = IsBF16 ? bf16ToFloat(w0[k]) : fp16ToFloat(w0[k]);
+                                            const float fw1 = IsBF16 ? bf16ToFloat(w1[k]) : fp16ToFloat(w1[k]);
+                                            const float fw2 = IsBF16 ? bf16ToFloat(w2[k]) : fp16ToFloat(w2[k]);
+                                            const float fw3 = IsBF16 ? bf16ToFloat(w3[k]) : fp16ToFloat(w3[k]);
+                                            for (int r = 0; r < 4; ++r)
+                                            {
+                                                const float xi = xs[r][k];
+                                                s[r][0] += xi * fw0; s[r][1] += xi * fw1;
+                                                s[r][2] += xi * fw2; s[r][3] += xi * fw3;
+                                            }
+                                        }
+                                        for (int r = 0; r < 4; ++r)
+                                        {
+                                            float *ym = y + static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(N) + n0;
+                                            store_val(ym[0], s[r][0]); store_val(ym[1], s[r][1]);
+                                            store_val(ym[2], s[r][2]); store_val(ym[3], s[r][3]);
+                                        }
+                                    }
+#endif
+                                    for (; m0 < M; ++m0)
+                                        eval_block(m0, nb);
+                                }
+                            }
+                        };
+                        OMP_WORKSHARE_REGION(do_half_tiled);
+                        return;
+                    }
+                    const std::size_t total_blocks = static_cast<std::size_t>(M) * static_cast<std::size_t>(n_blocks);
                     if (::llaminar::v2::inLexicalWorkshare() ||
                         static_cast<std::size_t>(M) * static_cast<std::size_t>(N) >= 64u)
                     {
@@ -1130,6 +1564,24 @@ namespace llaminar2::cpu::nemochonk
                 dst[c] += src[c];
         }
 
+        inline void finishMoELatentUpRow(
+            const PrevEpilogueDesc &ep,
+            float *streams,
+            float *ffn_out,
+            int m,
+            int H,
+            int D_latent) noexcept
+        {
+            const int stride = H + D_latent;
+            const float *shared = ep.prev_ar_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(stride);
+            float *dst = ffn_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+            addVectorInPlace(dst, shared, H);
+            if (ep.kind == PrevEpilogueKind::MoELatentUpWideResWrite)
+                applyWideResWriteRow(streams, ep.hc_mix, ep.hc_write, ffn_out, m, H);
+            else
+                addVectorInPlace(streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), dst, H);
+        }
+
         inline void finishMoELatentUpEpilogueSerial(
             const PrevEpilogueDesc &ep,
             float *streams,
@@ -1138,27 +1590,8 @@ namespace llaminar2::cpu::nemochonk
             int H,
             int D_latent) noexcept
         {
-            const int stride = H + D_latent;
             for (int m = 0; m < M; ++m)
-            {
-                const float *shared = ep.prev_ar_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(stride);
-                float *dst = ffn_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
-                addVectorInPlace(dst, shared, H);
-            }
-            if (ep.kind == PrevEpilogueKind::MoELatentUpWideResWrite)
-            {
-                applyWideResWriteSerial(streams, ep.hc_mix, ep.hc_write, ffn_out, M, H);
-            }
-            else
-            {
-                for (int m = 0; m < M; ++m)
-                {
-                    addVectorInPlace(
-                        streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H),
-                        ffn_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H),
-                        H);
-                }
-            }
+                finishMoELatentUpRow(ep, streams, ffn_out, m, H, D_latent);
         }
 
         void applyPrevEpilogue(
@@ -1335,13 +1768,14 @@ namespace llaminar2::cpu::nemochonk
             }
         }
 
-        void publishShortcutPrefetchFromLogitsSerial(
+        void publishShortcutPrefetchInTeam(
             const float *logits,
             int M,
             const CPUShortcutPrefetchContext *sp)
         {
             auto &h = *sp->handoff;
             const std::size_t total = static_cast<std::size_t>(M) * static_cast<std::size_t>(sp->top_k);
+            #pragma omp for schedule(static)
             for (int m = 0; m < M; ++m)
             {
                 scoreRouterLogitsRow(
@@ -1351,21 +1785,124 @@ namespace llaminar2::cpu::nemochonk
                     h.expert_ids.data() + static_cast<std::size_t>(m) * static_cast<std::size_t>(sp->top_k),
                     h.expert_weights.data() + static_cast<std::size_t>(m) * static_cast<std::size_t>(sp->top_k));
             }
-            h.layer_idx = sp->layer_idx;
-            h.rows = M;
-            h.top_k = sp->top_k;
-            h.valid = true;
+            OMP_SINGLE([&]() {
+                h.layer_idx = sp->layer_idx;
+                h.rows = M;
+                h.top_k = sp->top_k;
+                h.valid = true;
 
-            sp->storage_cache->observeLayerRouting(
-                sp->layer_idx, h.expert_ids.data(), M, sp->top_k, sp->access_phase);
-            if (sp->storage_cache->geometry().policy().exactPrefetchEnabled())
+                sp->storage_cache->observeLayerRouting(
+                    sp->layer_idx, h.expert_ids.data(), M, sp->top_k, sp->access_phase);
+                if (sp->storage_cache->geometry().policy().exactPrefetchEnabled())
+                {
+                    thread_local std::vector<int> unique_eids;
+                    collectUniqueExperts(h.expert_ids.data(), total, sp->num_experts, unique_eids);
+                    const std::size_t cap = std::max<std::size_t>(1u, sp->storage_cache->maxBatchPinSlots(sp->layer_idx));
+                    const std::size_t pref_n = std::min(unique_eids.size(), cap);
+                    if (pref_n > 0u)
+                        sp->storage_cache->prefetchExact(sp->layer_idx, std::span<const int>(unique_eids.data(), pref_n));
+                }
+            });
+        }
+
+        // Single-team zero-fork CPUNativeQuantised projection dispatch:
+        // - Prefill (M >= 3, !verifier_serial_mode): enters AMX/AVX-512/AVX2 L1 prefill panels directly in-team.
+        // - Decode (M <= 2) & MTP verifier: exact 0-ULP quantize + projectPrequantizedMulti in-team.
+        bool projectInTeam(
+            const float *x_fp32,
+            Q8_1Block *q8_buf,
+            int M,
+            int K,
+            const CPUNativeQuantisedPackedWeights *const *ptrs,
+            float *const *outs,
+            int cnt,
+            bool verifier_serial_mode,
+            std::span<float> shared_partials)
+        {
+            if (!verifier_serial_mode && M >= 3)
             {
-                thread_local std::vector<int> unique_eids;
-                collectUniqueExperts(h.expert_ids.data(), total, sp->num_experts, unique_eids);
-                const std::size_t cap = std::max<std::size_t>(1u, sp->storage_cache->maxBatchPinSlots(sp->layer_idx));
-                const std::size_t pref_n = std::min(unique_eids.size(), cap);
-                if (pref_n > 0u)
-                    sp->storage_cache->prefetchExact(sp->layer_idx, std::span<const int>(unique_eids.data(), pref_n));
+                return CPUNativeQuantisedGemmKernel::projectRawMulti(
+                    x_fp32, M, K, ptrs, outs, cnt, /*verifier_serial_mode=*/false, q8_buf, shared_partials);
+            }
+            CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(x_fp32, q8_buf, M, K);
+            return CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
+                q8_buf, M, K, ptrs, outs, cnt, verifier_serial_mode, shared_partials);
+        }
+
+        inline void weightedReduceRoutedRow(
+            float *output_buf,
+            const float *route_outputs,
+            const float *route_wts,
+            int m,
+            int stride,
+            int H,
+            int D,
+            int K) noexcept
+        {
+            float *routed_dst = output_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(stride) + H;
+            std::memset(routed_dst, 0, static_cast<std::size_t>(D) * sizeof(float));
+            for (int k = 0; k < K; ++k)
+            {
+                const float wk = route_wts[static_cast<std::size_t>(m) * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)];
+                const float *src = route_outputs + (static_cast<std::size_t>(m) * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(D);
+                int d = 0;
+#if defined(__AVX512F__)
+                const __m512 vw = _mm512_set1_ps(wk);
+                for (; d + 16 <= D; d += 16)
+                    _mm512_storeu_ps(routed_dst + d, _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + d), _mm512_loadu_ps(routed_dst + d)));
+#elif defined(__AVX2__) && defined(__FMA__)
+                const __m256 vw = _mm256_set1_ps(wk);
+                for (; d + 8 <= D; d += 8)
+                    _mm256_storeu_ps(routed_dst + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(src + d), _mm256_loadu_ps(routed_dst + d)));
+#endif
+                for (; d < D; ++d)
+                    routed_dst[d] = std::fma(wk, src[d], routed_dst[d]);
+            }
+        }
+
+        // Zero-OpenMP single-thread clampedReluSqr -> Q8_1 for expert-parallel routed MoE prefill.
+        void applyClampedReluSqrToQ8_1Serial(
+            const float *src,
+            Q8_1Block *dst,
+            int rows,
+            int F,
+            float limit) noexcept
+        {
+            if (rows <= 0 || F <= 0)
+                return;
+            const int f_blocks = (F + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+            if ((F % 64) == 0)
+            {
+                const int pairs = f_blocks / 2;
+                for (int r = 0; r < rows; ++r)
+                {
+                    const float *row_in = src + static_cast<std::size_t>(r) * static_cast<std::size_t>(F);
+                    Q8_1Block *row_out = dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(f_blocks);
+                    for (int p = 0; p < pairs; ++p)
+                    {
+                        const float *in = row_in + static_cast<std::size_t>(p) * 64u;
+                        alignas(64) float tmp[64];
+                        applyClampedReluSqrSlice(in, tmp, 64u, limit);
+                        llaminar2::cpu::native_quantised::quantizeTwoActivationBlocks(
+                            tmp, row_out[p * 2], row_out[p * 2 + 1],
+                            CPUProjectionNumericalPolicy::BackendNative);
+                    }
+                }
+                return;
+            }
+            for (int r = 0; r < rows; ++r)
+            {
+                const float *row_in = src + static_cast<std::size_t>(r) * static_cast<std::size_t>(F);
+                Q8_1Block *row_out = dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(f_blocks);
+                for (int b = 0; b < f_blocks; ++b)
+                {
+                    const int off = b * Q8_1Block::BLOCK_SIZE;
+                    const int valid = std::min(static_cast<int>(Q8_1Block::BLOCK_SIZE), F - off);
+                    alignas(64) float tmp[32] = {};
+                    applyClampedReluSqrSlice(row_in + off, tmp, static_cast<std::size_t>(valid), limit);
+                    llaminar2::cpu::native_quantised::quantizeActivationBlock(
+                        tmp, row_out[b], valid, CPUProjectionNumericalPolicy::BackendNative);
+                }
             }
         }
 
@@ -1424,10 +1961,18 @@ namespace llaminar2::cpu::nemochonk
 
         void applyClampedReluSqrParallel(float *data, std::size_t count, float limit) noexcept
         {
+            if (count == 0u)
+                return;
+            constexpr std::size_t kChunk = 256u;
+            const std::size_t n_chunks = (count + kChunk - 1u) / kChunk;
             auto do_act = [&]() {
                 #pragma omp for schedule(static)
-                for (std::size_t i = 0; i < count; ++i)
-                    data[i] = clampedReluSqr(data[i], limit);
+                for (std::size_t c = 0; c < n_chunks; ++c)
+                {
+                    const std::size_t beg = c * kChunk;
+                    const std::size_t len = std::min(kChunk, count - beg);
+                    applyClampedReluSqrSlice(data + beg, data + beg, len, limit);
+                }
             };
             if (::llaminar::v2::inLexicalWorkshare() || count >= 4096u)
             {
@@ -1435,8 +1980,7 @@ namespace llaminar2::cpu::nemochonk
             }
             else
             {
-                for (std::size_t i = 0; i < count; ++i)
-                    data[i] = clampedReluSqr(data[i], limit);
+                applyClampedReluSqrSlice(data, data, count, limit);
             }
         }
 
@@ -1466,8 +2010,7 @@ namespace llaminar2::cpu::nemochonk
                         const float *in = src + static_cast<std::size_t>(r) * static_cast<std::size_t>(F) +
                                           static_cast<std::size_t>(p) * 64u;
                         alignas(64) float tmp[64];
-                        for (int j = 0; j < 64; ++j)
-                            tmp[j] = clampedReluSqr(in[j], limit);
+                        applyClampedReluSqrSlice(in, tmp, 64u, limit);
                         Q8_1Block *out = dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(f_blocks) +
                                          static_cast<std::size_t>(p) * 2u;
                         llaminar2::cpu::native_quantised::quantizeTwoActivationBlocks(
@@ -1488,8 +2031,7 @@ namespace llaminar2::cpu::nemochonk
                         const float *in = src + static_cast<std::size_t>(r) * static_cast<std::size_t>(F) +
                                           static_cast<std::size_t>(p) * 64u;
                         alignas(64) float tmp[64];
-                        for (int j = 0; j < 64; ++j)
-                            tmp[j] = clampedReluSqr(in[j], limit);
+                        applyClampedReluSqrSlice(in, tmp, 64u, limit);
                         Q8_1Block *out = dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(f_blocks) +
                                          static_cast<std::size_t>(p) * 2u;
                         llaminar2::cpu::native_quantised::quantizeTwoActivationBlocks(
@@ -1510,8 +2052,7 @@ namespace llaminar2::cpu::nemochonk
                     const int valid = std::min(static_cast<int>(Q8_1Block::BLOCK_SIZE), F - off);
                     const float *in = src + static_cast<std::size_t>(r) * static_cast<std::size_t>(F) + off;
                     alignas(64) float tmp[32] = {};
-                    for (int j = 0; j < valid; ++j)
-                        tmp[j] = clampedReluSqr(in[j], limit);
+                    applyClampedReluSqrSlice(in, tmp, static_cast<std::size_t>(valid), limit);
                     llaminar2::cpu::native_quantised::quantizeActivationBlock(
                         tmp,
                         dst[static_cast<std::size_t>(r) * static_cast<std::size_t>(f_blocks) + b],
@@ -1534,8 +2075,7 @@ namespace llaminar2::cpu::nemochonk
                     const int valid = std::min(static_cast<int>(Q8_1Block::BLOCK_SIZE), F - off);
                     const float *in = src + static_cast<std::size_t>(r) * static_cast<std::size_t>(F) + off;
                     alignas(64) float tmp[32] = {};
-                    for (int j = 0; j < valid; ++j)
-                        tmp[j] = clampedReluSqr(in[j], limit);
+                    applyClampedReluSqrSlice(in, tmp, static_cast<std::size_t>(valid), limit);
                     llaminar2::cpu::native_quantised::quantizeActivationBlock(
                         tmp,
                         dst[static_cast<std::size_t>(r) * static_cast<std::size_t>(f_blocks) + b],
@@ -1637,9 +2177,11 @@ namespace llaminar2::cpu::nemochonk
                 const float decay = std::exp(g);
 
                 float *ot = gdp_out + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
+                const float *gt = gate + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
 
 #if defined(__AVX512F__)
                 alignas(64) float kt_all[3][256];
+                alignas(64) float qs_buf[256];
                 const float *vt_all[3];
                 float bt_all[3];
                 for (int step = 0; step < 3; ++step)
@@ -1650,80 +2192,91 @@ namespace llaminar2::cpu::nemochonk
                     vt_all[step] = v_ptrs[step] + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
                     bt_all[step] = 1.0f / (1.0f + std::exp(-b_ptrs[step][static_cast<std::size_t>(t) * static_cast<std::size_t>(hl) + head]));
                 }
-                const __m512 vdecay = _mm512_set1_ps(decay);
-                // Pass 1: fuse S *= decay with step-0 proj0 = S^T k0 (0-ULP identical)
-                __m512 p0 = _mm512_setzero_ps(), p1 = _mm512_setzero_ps();
-                __m512 p2 = _mm512_setzero_ps(), p3 = _mm512_setzero_ps();
+                {
+                    const __m512 vqs = _mm512_set1_ps(q_scale);
+                    int d = 0;
+                    for (; d + 16 <= dk; d += 16)
+                        _mm512_store_ps(qs_buf + d, _mm512_mul_ps(_mm512_load_ps(qt_buf + d), vqs));
+                    for (; d < dk; ++d)
+                        qs_buf[d] = qt_buf[d] * q_scale;
+                }
+                // 6 small Gram dot products (k_i . k_j, k_i . q_s) for exact 2-pass rank-3 Householder fusion
+                const float g01 = dot16LaneFP32(kt_all[0], kt_all[1], dk);
+                const float g02 = dot16LaneFP32(kt_all[0], kt_all[2], dk);
+                const float g12 = dot16LaneFP32(kt_all[1], kt_all[2], dk);
+                const float g0q = dot16LaneFP32(kt_all[0], qs_buf, dk);
+                const float g1q = dot16LaneFP32(kt_all[1], qs_buf, dk);
+                const float g2q = dot16LaneFP32(kt_all[2], qs_buf, dk);
+
+                // Pass 1 (read-only over S[dk][64]): compute r0=S^T k0, r1=S^T k1, r2=S^T k2, rq=S^T q_s simultaneously
+                __m512 r0[4], r1[4], r2[4], rq[4];
+                for (int j = 0; j < 4; ++j)
+                {
+                    r0[j] = _mm512_setzero_ps(); r1[j] = _mm512_setzero_ps();
+                    r2[j] = _mm512_setzero_ps(); rq[j] = _mm512_setzero_ps();
+                }
                 for (int d = 0; d < dk; ++d)
                 {
-                    const __m512 vkd = _mm512_set1_ps(kt_all[0][d]);
-                    float *Sd = S + static_cast<std::size_t>(d) * dv;
-                    const __m512 s0 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 0), vdecay);
-                    const __m512 s1 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 16), vdecay);
-                    const __m512 s2 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 32), vdecay);
-                    const __m512 s3 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 48), vdecay);
-                    _mm512_storeu_ps(Sd + 0, s0); _mm512_storeu_ps(Sd + 16, s1);
-                    _mm512_storeu_ps(Sd + 32, s2); _mm512_storeu_ps(Sd + 48, s3);
-                    p0 = _mm512_fmadd_ps(s0, vkd, p0); p1 = _mm512_fmadd_ps(s1, vkd, p1);
-                    p2 = _mm512_fmadd_ps(s2, vkd, p2); p3 = _mm512_fmadd_ps(s3, vkd, p3);
+                    const float *Sd = S + static_cast<std::size_t>(d) * dv;
+                    const __m512 s0 = _mm512_loadu_ps(Sd + 0);
+                    const __m512 s1 = _mm512_loadu_ps(Sd + 16);
+                    const __m512 s2 = _mm512_loadu_ps(Sd + 32);
+                    const __m512 s3 = _mm512_loadu_ps(Sd + 48);
+                    const __m512 vk0 = _mm512_set1_ps(kt_all[0][d]);
+                    const __m512 vk1 = _mm512_set1_ps(kt_all[1][d]);
+                    const __m512 vk2 = _mm512_set1_ps(kt_all[2][d]);
+                    const __m512 vqd = _mm512_set1_ps(qs_buf[d]);
+                    r0[0] = _mm512_fmadd_ps(s0, vk0, r0[0]); r0[1] = _mm512_fmadd_ps(s1, vk0, r0[1]);
+                    r0[2] = _mm512_fmadd_ps(s2, vk0, r0[2]); r0[3] = _mm512_fmadd_ps(s3, vk0, r0[3]);
+                    r1[0] = _mm512_fmadd_ps(s0, vk1, r1[0]); r1[1] = _mm512_fmadd_ps(s1, vk1, r1[1]);
+                    r1[2] = _mm512_fmadd_ps(s2, vk1, r1[2]); r1[3] = _mm512_fmadd_ps(s3, vk1, r1[3]);
+                    r2[0] = _mm512_fmadd_ps(s0, vk2, r2[0]); r2[1] = _mm512_fmadd_ps(s1, vk2, r2[1]);
+                    r2[2] = _mm512_fmadd_ps(s2, vk2, r2[2]); r2[3] = _mm512_fmadd_ps(s3, vk2, r2[3]);
+                    rq[0] = _mm512_fmadd_ps(s0, vqd, rq[0]); rq[1] = _mm512_fmadd_ps(s1, vqd, rq[1]);
+                    rq[2] = _mm512_fmadd_ps(s2, vqd, rq[2]); rq[3] = _mm512_fmadd_ps(s3, vqd, rq[3]);
                 }
-                for (int step = 0; step < 3; ++step)
+
+                // Exact 3x3 triangular Householder solve + fused SIMD SiLU gate in ZMM registers
+                const __m512 vdecay = _mm512_set1_ps(decay);
+                const __m512 vb0 = _mm512_set1_ps(bt_all[0]);
+                const __m512 vb1 = _mm512_set1_ps(bt_all[1]);
+                const __m512 vb2 = _mm512_set1_ps(bt_all[2]);
+                const __m512 vg01 = _mm512_set1_ps(g01), vg02 = _mm512_set1_ps(g02), vg12 = _mm512_set1_ps(g12);
+                const __m512 vg0q = _mm512_set1_ps(g0q), vg1q = _mm512_set1_ps(g1q), vg2q = _mm512_set1_ps(g2q);
+                __m512 u0[4], u1[4], u2[4];
+                for (int j = 0; j < 4; ++j)
                 {
-                    const __m512 vbt = _mm512_set1_ps(bt_all[step]);
-                    const float *vt = vt_all[step];
-                    p0 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + 0), p0), vbt);
-                    p1 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + 16), p1), vbt);
-                    p2 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + 32), p2), vbt);
-                    p3 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + 48), p3), vbt);
-                    if (step < 2)
+                    const int vo = j * 16;
+                    const __m512 p0 = _mm512_mul_ps(vdecay, r0[j]);
+                    u0[j] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt_all[0] + vo), p0), vb0);
+                    const __m512 p1 = _mm512_fmadd_ps(vg01, u0[j], _mm512_mul_ps(vdecay, r1[j]));
+                    u1[j] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt_all[1] + vo), p1), vb1);
+                    const __m512 p2 = _mm512_fmadd_ps(vg12, u1[j], _mm512_fmadd_ps(vg02, u0[j], _mm512_mul_ps(vdecay, r2[j])));
+                    u2[j] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt_all[2] + vo), p2), vb2);
+                    const __m512 o = _mm512_fmadd_ps(vg2q, u2[j], _mm512_fmadd_ps(vg1q, u1[j], _mm512_fmadd_ps(vg0q, u0[j], _mm512_mul_ps(vdecay, rq[j]))));
+                    _mm512_storeu_ps(ot + vo, _mm512_mul_ps(o, fastSiluAVX512(_mm512_loadu_ps(gt + vo))));
+                }
+
+                // Pass 2 (single read+write pass over S[dk][64]): S = decay*S + k0*u0^T + k1*u1^T + k2*u2^T
+                for (int d = 0; d < dk; ++d)
+                {
+                    const __m512 vk0 = _mm512_set1_ps(kt_all[0][d]);
+                    const __m512 vk1 = _mm512_set1_ps(kt_all[1][d]);
+                    const __m512 vk2 = _mm512_set1_ps(kt_all[2][d]);
+                    float *Sd = S + static_cast<std::size_t>(d) * dv;
+                    #pragma GCC unroll 4
+                    for (int j = 0; j < 4; ++j)
                     {
-                        // Passes 2 & 3: fuse rank-1 S += k_step p^T with next step's proj = S^T k_{step+1} (saves 2 full 32 KiB passes!)
-                        __m512 n0 = _mm512_setzero_ps(), n1 = _mm512_setzero_ps();
-                        __m512 n2 = _mm512_setzero_ps(), n3 = _mm512_setzero_ps();
-                        const float *k_cur = kt_all[step];
-                        const float *k_nxt = kt_all[step + 1];
-                        for (int d = 0; d < dk; ++d)
-                        {
-                            const __m512 vkd = _mm512_set1_ps(k_cur[d]);
-                            const __m512 vkn = _mm512_set1_ps(k_nxt[d]);
-                            float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            const __m512 s0 = _mm512_fmadd_ps(vkd, p0, _mm512_loadu_ps(Sd + 0));
-                            const __m512 s1 = _mm512_fmadd_ps(vkd, p1, _mm512_loadu_ps(Sd + 16));
-                            const __m512 s2 = _mm512_fmadd_ps(vkd, p2, _mm512_loadu_ps(Sd + 32));
-                            const __m512 s3 = _mm512_fmadd_ps(vkd, p3, _mm512_loadu_ps(Sd + 48));
-                            _mm512_storeu_ps(Sd + 0, s0); _mm512_storeu_ps(Sd + 16, s1);
-                            _mm512_storeu_ps(Sd + 32, s2); _mm512_storeu_ps(Sd + 48, s3);
-                            n0 = _mm512_fmadd_ps(s0, vkn, n0); n1 = _mm512_fmadd_ps(s1, vkn, n1);
-                            n2 = _mm512_fmadd_ps(s2, vkn, n2); n3 = _mm512_fmadd_ps(s3, vkn, n3);
-                        }
-                        p0 = n0; p1 = n1; p2 = n2; p3 = n3;
-                    }
-                    else
-                    {
-                        // Pass 4: fuse step-2 rank-1 S update with final readout ot = S^T (qt * q_scale)
-                        __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
-                        __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
-                        const float *k_cur = kt_all[2];
-                        for (int d = 0; d < dk; ++d)
-                        {
-                            const __m512 vkd = _mm512_set1_ps(k_cur[d]);
-                            const __m512 vqd = _mm512_set1_ps(qt_buf[d] * q_scale);
-                            float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            const __m512 s0 = _mm512_fmadd_ps(vkd, p0, _mm512_loadu_ps(Sd + 0));
-                            const __m512 s1 = _mm512_fmadd_ps(vkd, p1, _mm512_loadu_ps(Sd + 16));
-                            const __m512 s2 = _mm512_fmadd_ps(vkd, p2, _mm512_loadu_ps(Sd + 32));
-                            const __m512 s3 = _mm512_fmadd_ps(vkd, p3, _mm512_loadu_ps(Sd + 48));
-                            _mm512_storeu_ps(Sd + 0, s0); _mm512_storeu_ps(Sd + 16, s1);
-                            _mm512_storeu_ps(Sd + 32, s2); _mm512_storeu_ps(Sd + 48, s3);
-                            o0 = _mm512_fmadd_ps(s0, vqd, o0); o1 = _mm512_fmadd_ps(s1, vqd, o1);
-                            o2 = _mm512_fmadd_ps(s2, vqd, o2); o3 = _mm512_fmadd_ps(s3, vqd, o3);
-                        }
-                        _mm512_storeu_ps(ot + 0, o0); _mm512_storeu_ps(ot + 16, o1);
-                        _mm512_storeu_ps(ot + 32, o2); _mm512_storeu_ps(ot + 48, o3);
+                        __m512 s = _mm512_mul_ps(_mm512_loadu_ps(Sd + j * 16), vdecay);
+                        s = _mm512_fmadd_ps(vk0, u0[j], s);
+                        s = _mm512_fmadd_ps(vk1, u1[j], s);
+                        s = _mm512_fmadd_ps(vk2, u2[j], s);
+                        _mm512_storeu_ps(Sd + j * 16, s);
                     }
                 }
 #elif defined(__AVX2__) && defined(__FMA__)
                 alignas(64) float kt_all[3][256];
+                alignas(64) float qs_buf[256];
                 const float *vt_all[3];
                 float bt_all[3];
                 for (int step = 0; step < 3; ++step)
@@ -1734,86 +2287,77 @@ namespace llaminar2::cpu::nemochonk
                     vt_all[step] = v_ptrs[step] + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
                     bt_all[step] = 1.0f / (1.0f + std::exp(-b_ptrs[step][static_cast<std::size_t>(t) * static_cast<std::size_t>(hl) + head]));
                 }
-                const __m256 vdecay = _mm256_set1_ps(decay);
-                __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
-                __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
-                __m256 p4 = _mm256_setzero_ps(), p5 = _mm256_setzero_ps();
-                __m256 p6 = _mm256_setzero_ps(), p7 = _mm256_setzero_ps();
-                for (int d = 0; d < dk; ++d)
                 {
-                    const __m256 vkd = _mm256_set1_ps(kt_all[0][d]);
-                    float *Sd = S + static_cast<std::size_t>(d) * dv;
-                    const __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 0), vdecay);
-                    const __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 8), vdecay);
-                    const __m256 s2 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 16), vdecay);
-                    const __m256 s3 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 24), vdecay);
-                    const __m256 s4 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 32), vdecay);
-                    const __m256 s5 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 40), vdecay);
-                    const __m256 s6 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 48), vdecay);
-                    const __m256 s7 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 56), vdecay);
-                    _mm256_storeu_ps(Sd + 0, s0); _mm256_storeu_ps(Sd + 8, s1);
-                    _mm256_storeu_ps(Sd + 16, s2); _mm256_storeu_ps(Sd + 24, s3);
-                    _mm256_storeu_ps(Sd + 32, s4); _mm256_storeu_ps(Sd + 40, s5);
-                    _mm256_storeu_ps(Sd + 48, s6); _mm256_storeu_ps(Sd + 56, s7);
-                    p0 = _mm256_fmadd_ps(s0, vkd, p0); p1 = _mm256_fmadd_ps(s1, vkd, p1);
-                    p2 = _mm256_fmadd_ps(s2, vkd, p2); p3 = _mm256_fmadd_ps(s3, vkd, p3);
-                    p4 = _mm256_fmadd_ps(s4, vkd, p4); p5 = _mm256_fmadd_ps(s5, vkd, p5);
-                    p6 = _mm256_fmadd_ps(s6, vkd, p6); p7 = _mm256_fmadd_ps(s7, vkd, p7);
+                    const __m256 vqs = _mm256_set1_ps(q_scale);
+                    int d = 0;
+                    for (; d + 8 <= dk; d += 8)
+                        _mm256_store_ps(qs_buf + d, _mm256_mul_ps(_mm256_load_ps(qt_buf + d), vqs));
+                    for (; d < dk; ++d)
+                        qs_buf[d] = qt_buf[d] * q_scale;
                 }
-                alignas(64) float p_mem[dv];
-                for (int step = 0; step < 3; ++step)
-                {
-                    const __m256 vbt = _mm256_set1_ps(bt_all[step]);
-                    const float *vt = vt_all[step];
-                    _mm256_store_ps(p_mem + 0, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 0), p0), vbt));
-                    _mm256_store_ps(p_mem + 8, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 8), p1), vbt));
-                    _mm256_store_ps(p_mem + 16, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 16), p2), vbt));
-                    _mm256_store_ps(p_mem + 24, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 24), p3), vbt));
-                    _mm256_store_ps(p_mem + 32, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 32), p4), vbt));
-                    _mm256_store_ps(p_mem + 40, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 40), p5), vbt));
-                    _mm256_store_ps(p_mem + 48, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 48), p6), vbt));
-                    _mm256_store_ps(p_mem + 56, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 56), p7), vbt));
+                const float g01 = dot16LaneFP32(kt_all[0], kt_all[1], dk);
+                const float g02 = dot16LaneFP32(kt_all[0], kt_all[2], dk);
+                const float g12 = dot16LaneFP32(kt_all[1], kt_all[2], dk);
+                const float g0q = dot16LaneFP32(kt_all[0], qs_buf, dk);
+                const float g1q = dot16LaneFP32(kt_all[1], qs_buf, dk);
+                const float g2q = dot16LaneFP32(kt_all[2], qs_buf, dk);
 
-                    __m256 n0 = _mm256_setzero_ps(), n1 = _mm256_setzero_ps();
-                    __m256 n2 = _mm256_setzero_ps(), n3 = _mm256_setzero_ps();
-                    __m256 n4 = _mm256_setzero_ps(), n5 = _mm256_setzero_ps();
-                    __m256 n6 = _mm256_setzero_ps(), n7 = _mm256_setzero_ps();
-                    const float *k_cur = kt_all[step];
-                    const float *k_nxt = (step < 2) ? kt_all[step + 1] : qt_buf;
-                    const float nxt_scale = (step < 2) ? 1.0f : q_scale;
+                const __m256 vdecay = _mm256_set1_ps(decay);
+                const __m256 vb0 = _mm256_set1_ps(bt_all[0]);
+                const __m256 vb1 = _mm256_set1_ps(bt_all[1]);
+                const __m256 vb2 = _mm256_set1_ps(bt_all[2]);
+                const __m256 vg01 = _mm256_set1_ps(g01), vg02 = _mm256_set1_ps(g02), vg12 = _mm256_set1_ps(g12);
+                const __m256 vg0q = _mm256_set1_ps(g0q), vg1q = _mm256_set1_ps(g1q), vg2q = _mm256_set1_ps(g2q);
+
+                // 4 L1d-hot 16-column slices (8 KiB each): zero YMM spills, 2-pass rank-3 update + fused SiLU gate
+                for (int v0 = 0; v0 < dv; v0 += 16)
+                {
+                    __m256 r0a = _mm256_setzero_ps(), r0b = _mm256_setzero_ps();
+                    __m256 r1a = _mm256_setzero_ps(), r1b = _mm256_setzero_ps();
+                    __m256 r2a = _mm256_setzero_ps(), r2b = _mm256_setzero_ps();
+                    __m256 rqa = _mm256_setzero_ps(), rqb = _mm256_setzero_ps();
                     for (int d = 0; d < dk; ++d)
                     {
-                        const __m256 vkd = _mm256_set1_ps(k_cur[d]);
-                        const __m256 vkn = _mm256_set1_ps(step < 2 ? k_nxt[d] : (k_nxt[d] * nxt_scale));
-                        float *Sd = S + static_cast<std::size_t>(d) * dv;
-                        const __m256 s0 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 0), _mm256_loadu_ps(Sd + 0));
-                        const __m256 s1 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 8), _mm256_loadu_ps(Sd + 8));
-                        const __m256 s2 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 16), _mm256_loadu_ps(Sd + 16));
-                        const __m256 s3 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 24), _mm256_loadu_ps(Sd + 24));
-                        const __m256 s4 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 32), _mm256_loadu_ps(Sd + 32));
-                        const __m256 s5 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 40), _mm256_loadu_ps(Sd + 40));
-                        const __m256 s6 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 48), _mm256_loadu_ps(Sd + 48));
-                        const __m256 s7 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 56), _mm256_loadu_ps(Sd + 56));
-                        _mm256_storeu_ps(Sd + 0, s0); _mm256_storeu_ps(Sd + 8, s1);
-                        _mm256_storeu_ps(Sd + 16, s2); _mm256_storeu_ps(Sd + 24, s3);
-                        _mm256_storeu_ps(Sd + 32, s4); _mm256_storeu_ps(Sd + 40, s5);
-                        _mm256_storeu_ps(Sd + 48, s6); _mm256_storeu_ps(Sd + 56, s7);
-                        n0 = _mm256_fmadd_ps(s0, vkn, n0); n1 = _mm256_fmadd_ps(s1, vkn, n1);
-                        n2 = _mm256_fmadd_ps(s2, vkn, n2); n3 = _mm256_fmadd_ps(s3, vkn, n3);
-                        n4 = _mm256_fmadd_ps(s4, vkn, n4); n5 = _mm256_fmadd_ps(s5, vkn, n5);
-                        n6 = _mm256_fmadd_ps(s6, vkn, n6); n7 = _mm256_fmadd_ps(s7, vkn, n7);
+                        const float *Sd = S + static_cast<std::size_t>(d) * dv + v0;
+                        const __m256 sa = _mm256_loadu_ps(Sd + 0);
+                        const __m256 sb = _mm256_loadu_ps(Sd + 8);
+                        const __m256 vk0 = _mm256_set1_ps(kt_all[0][d]);
+                        const __m256 vk1 = _mm256_set1_ps(kt_all[1][d]);
+                        const __m256 vk2 = _mm256_set1_ps(kt_all[2][d]);
+                        const __m256 vqd = _mm256_set1_ps(qs_buf[d]);
+                        r0a = _mm256_fmadd_ps(sa, vk0, r0a); r0b = _mm256_fmadd_ps(sb, vk0, r0b);
+                        r1a = _mm256_fmadd_ps(sa, vk1, r1a); r1b = _mm256_fmadd_ps(sb, vk1, r1b);
+                        r2a = _mm256_fmadd_ps(sa, vk2, r2a); r2b = _mm256_fmadd_ps(sb, vk2, r2b);
+                        rqa = _mm256_fmadd_ps(sa, vqd, rqa); rqb = _mm256_fmadd_ps(sb, vqd, rqb);
                     }
-                    if (step < 2)
+                    const __m256 u0a = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt_all[0] + v0 + 0), _mm256_mul_ps(vdecay, r0a)), vb0);
+                    const __m256 u0b = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt_all[0] + v0 + 8), _mm256_mul_ps(vdecay, r0b)), vb0);
+                    const __m256 p1a = _mm256_fmadd_ps(vg01, u0a, _mm256_mul_ps(vdecay, r1a));
+                    const __m256 p1b = _mm256_fmadd_ps(vg01, u0b, _mm256_mul_ps(vdecay, r1b));
+                    const __m256 u1a = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt_all[1] + v0 + 0), p1a), vb1);
+                    const __m256 u1b = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt_all[1] + v0 + 8), p1b), vb1);
+                    const __m256 p2a = _mm256_fmadd_ps(vg12, u1a, _mm256_fmadd_ps(vg02, u0a, _mm256_mul_ps(vdecay, r2a)));
+                    const __m256 p2b = _mm256_fmadd_ps(vg12, u1b, _mm256_fmadd_ps(vg02, u0b, _mm256_mul_ps(vdecay, r2b)));
+                    const __m256 u2a = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt_all[2] + v0 + 0), p2a), vb2);
+                    const __m256 u2b = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt_all[2] + v0 + 8), p2b), vb2);
+                    const __m256 oa = _mm256_fmadd_ps(vg2q, u2a, _mm256_fmadd_ps(vg1q, u1a, _mm256_fmadd_ps(vg0q, u0a, _mm256_mul_ps(vdecay, rqa))));
+                    const __m256 ob = _mm256_fmadd_ps(vg2q, u2b, _mm256_fmadd_ps(vg1q, u1b, _mm256_fmadd_ps(vg0q, u0b, _mm256_mul_ps(vdecay, rqb))));
+                    _mm256_storeu_ps(ot + v0 + 0, _mm256_mul_ps(oa, fastSiluAVX2(_mm256_loadu_ps(gt + v0 + 0))));
+                    _mm256_storeu_ps(ot + v0 + 8, _mm256_mul_ps(ob, fastSiluAVX2(_mm256_loadu_ps(gt + v0 + 8))));
+
+                    for (int d = 0; d < dk; ++d)
                     {
-                        p0 = n0; p1 = n1; p2 = n2; p3 = n3;
-                        p4 = n4; p5 = n5; p6 = n6; p7 = n7;
-                    }
-                    else
-                    {
-                        _mm256_storeu_ps(ot + 0, n0); _mm256_storeu_ps(ot + 8, n1);
-                        _mm256_storeu_ps(ot + 16, n2); _mm256_storeu_ps(ot + 24, n3);
-                        _mm256_storeu_ps(ot + 32, n4); _mm256_storeu_ps(ot + 40, n5);
-                        _mm256_storeu_ps(ot + 48, n6); _mm256_storeu_ps(ot + 56, n7);
+                        float *Sd = S + static_cast<std::size_t>(d) * dv + v0;
+                        const __m256 vk0 = _mm256_set1_ps(kt_all[0][d]);
+                        const __m256 vk1 = _mm256_set1_ps(kt_all[1][d]);
+                        const __m256 vk2 = _mm256_set1_ps(kt_all[2][d]);
+                        __m256 sa = _mm256_mul_ps(_mm256_loadu_ps(Sd + 0), vdecay);
+                        __m256 sb = _mm256_mul_ps(_mm256_loadu_ps(Sd + 8), vdecay);
+                        sa = _mm256_fmadd_ps(vk0, u0a, sa); sb = _mm256_fmadd_ps(vk0, u0b, sb);
+                        sa = _mm256_fmadd_ps(vk1, u1a, sa); sb = _mm256_fmadd_ps(vk1, u1b, sb);
+                        sa = _mm256_fmadd_ps(vk2, u2a, sa); sb = _mm256_fmadd_ps(vk2, u2b, sb);
+                        _mm256_storeu_ps(Sd + 0, sa);
+                        _mm256_storeu_ps(Sd + 8, sb);
                     }
                 }
 #else
@@ -1879,11 +2423,10 @@ namespace llaminar2::cpu::nemochonk
                         }
                     }
                 }
-#endif
-                // Gate BEFORE per-head RMSNorm (NemoChonk exact order!)
-                const float *gt = gate + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
                 for (int v = 0; v < dv; ++v)
                     ot[v] *= silu(gt[v]);
+#endif
+                // Gate BEFORE per-head RMSNorm (NemoChonk exact order!)
                 rmsNormRow(ot, ssm_norm_w + head * dv, ot, dv, rms_eps);
                 if (save_snapshot && ssm_snapshot)
                 {
@@ -1974,51 +2517,142 @@ namespace llaminar2::cpu::nemochonk
             {4 * q_dim + 1 * v_dim, v_dim, inv.conv_v_w[1], v_raw[1]},
             {4 * q_dim + 2 * v_dim, v_dim, inv.conv_v_w[2], v_raw[2]},
         };
-        const int q_end1 = q_dim;
-        const int q_end2 = 2 * q_dim;
-        const int q_end3 = 3 * q_dim;
-        const int q_end4 = 4 * q_dim;
-        const int v_end1 = q_end4 + v_dim;
-        const int v_end2 = v_end1 + v_dim;
         const std::size_t conv_stride = static_cast<std::size_t>(3) * static_cast<std::size_t>(local_ch);
+#if defined(__AVX512F__)
+        constexpr int kConvVec = 16;
+#elif defined(__AVX2__) && defined(__FMA__)
+        constexpr int kConvVec = 8;
+#else
+        constexpr int kConvVec = 1;
+#endif
+        int conv_blk_off[8];
+        conv_blk_off[0] = 0;
+        for (int s = 0; s < 7; ++s)
+            conv_blk_off[s + 1] = conv_blk_off[s] + (slices[s].width + kConvVec - 1) / kConvVec;
+        const int total_conv_blocks = conv_blk_off[7];
+        const bool save_conv_snap = (inv.save_mtp_snapshot && inv.conv_snapshot != nullptr);
+
         auto do_conv = [&]() {
             #pragma omp for schedule(static)
-            for (int gc = 0; gc < local_ch; ++gc)
+            for (int blk = 0; blk < total_conv_blocks; ++blk)
             {
                 int s = 0;
-                if (gc < q_end4)
-                    s = (gc < q_end2) ? (gc < q_end1 ? 0 : 1) : (gc < q_end3 ? 2 : 3);
-                else
-                    s = (gc < v_end1) ? 4 : (gc < v_end2 ? 5 : 6);
+                while (s < 6 && blk >= conv_blk_off[s + 1])
+                    ++s;
                 const auto &sl = slices[s];
-                const int c = gc - sl.ch_offset;
-                float h0 = inv.conv_state[0 * local_ch + gc];
-                float h1 = inv.conv_state[1 * local_ch + gc];
-                float h2 = inv.conv_state[2 * local_ch + gc];
-                const float w0 = sl.conv_w[c * 4 + 0];
-                const float w1 = sl.conv_w[c * 4 + 1];
-                const float w2 = sl.conv_w[c * 4 + 2];
-                const float w3 = sl.conv_w[c * 4 + 3];
-                for (int t = 0; t < M; ++t)
+                const int c = (blk - conv_blk_off[s]) * kConvVec;
+                const int gc = sl.ch_offset + c;
+                const int rem = sl.width - c;
+#if defined(__AVX512F__)
+                if (rem >= 16)
                 {
-                    float &slot = sl.data[static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + c];
-                    const float xt = slot;
-                    const float y = std::fma(xt, w3, std::fma(h2, w2, std::fma(h1, w1, h0 * w0)));
-                    slot = silu(y);
-                    h0 = h1;
-                    h1 = h2;
-                    h2 = xt;
-                    if (inv.save_mtp_snapshot && inv.conv_snapshot)
+                    alignas(64) float w0_a[16], w1_a[16], w2_a[16], w3_a[16];
+                    for (int j = 0; j < 16; ++j)
                     {
-                        float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
-                        snap_t[0 * local_ch + gc] = h0;
-                        snap_t[1 * local_ch + gc] = h1;
-                        snap_t[2 * local_ch + gc] = h2;
+                        const float *cw = sl.conv_w + (c + j) * 4;
+                        w0_a[j] = cw[0]; w1_a[j] = cw[1]; w2_a[j] = cw[2]; w3_a[j] = cw[3];
                     }
+                    const __m512 vw0 = _mm512_load_ps(w0_a);
+                    const __m512 vw1 = _mm512_load_ps(w1_a);
+                    const __m512 vw2 = _mm512_load_ps(w2_a);
+                    const __m512 vw3 = _mm512_load_ps(w3_a);
+                    __m512 h0 = _mm512_loadu_ps(inv.conv_state + 0 * local_ch + gc);
+                    __m512 h1 = _mm512_loadu_ps(inv.conv_state + 1 * local_ch + gc);
+                    __m512 h2 = _mm512_loadu_ps(inv.conv_state + 2 * local_ch + gc);
+                    for (int t = 0; t < M; ++t)
+                    {
+                        float *slot = sl.data + static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + c;
+                        const __m512 xt = _mm512_loadu_ps(slot);
+                        const __m512 y = _mm512_fmadd_ps(xt, vw3, _mm512_fmadd_ps(h2, vw2, _mm512_fmadd_ps(h1, vw1, _mm512_mul_ps(h0, vw0))));
+                        _mm512_storeu_ps(slot, fastSiluAVX512(y));
+                        h0 = h1;
+                        h1 = h2;
+                        h2 = xt;
+                        if (save_conv_snap)
+                        {
+                            float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
+                            _mm512_storeu_ps(snap_t + 0 * local_ch + gc, h0);
+                            _mm512_storeu_ps(snap_t + 1 * local_ch + gc, h1);
+                            _mm512_storeu_ps(snap_t + 2 * local_ch + gc, h2);
+                        }
+                    }
+                    _mm512_storeu_ps(inv.conv_state + 0 * local_ch + gc, h0);
+                    _mm512_storeu_ps(inv.conv_state + 1 * local_ch + gc, h1);
+                    _mm512_storeu_ps(inv.conv_state + 2 * local_ch + gc, h2);
+                    continue;
                 }
-                inv.conv_state[0 * local_ch + gc] = h0;
-                inv.conv_state[1 * local_ch + gc] = h1;
-                inv.conv_state[2 * local_ch + gc] = h2;
+#elif defined(__AVX2__) && defined(__FMA__)
+                if (rem >= 8)
+                {
+                    alignas(32) float w0_a[8], w1_a[8], w2_a[8], w3_a[8];
+                    for (int j = 0; j < 8; ++j)
+                    {
+                        const float *cw = sl.conv_w + (c + j) * 4;
+                        w0_a[j] = cw[0]; w1_a[j] = cw[1]; w2_a[j] = cw[2]; w3_a[j] = cw[3];
+                    }
+                    const __m256 vw0 = _mm256_load_ps(w0_a);
+                    const __m256 vw1 = _mm256_load_ps(w1_a);
+                    const __m256 vw2 = _mm256_load_ps(w2_a);
+                    const __m256 vw3 = _mm256_load_ps(w3_a);
+                    __m256 h0 = _mm256_loadu_ps(inv.conv_state + 0 * local_ch + gc);
+                    __m256 h1 = _mm256_loadu_ps(inv.conv_state + 1 * local_ch + gc);
+                    __m256 h2 = _mm256_loadu_ps(inv.conv_state + 2 * local_ch + gc);
+                    for (int t = 0; t < M; ++t)
+                    {
+                        float *slot = sl.data + static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + c;
+                        const __m256 xt = _mm256_loadu_ps(slot);
+                        const __m256 y = _mm256_fmadd_ps(xt, vw3, _mm256_fmadd_ps(h2, vw2, _mm256_fmadd_ps(h1, vw1, _mm256_mul_ps(h0, vw0))));
+                        _mm256_storeu_ps(slot, fastSiluAVX2(y));
+                        h0 = h1;
+                        h1 = h2;
+                        h2 = xt;
+                        if (save_conv_snap)
+                        {
+                            float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
+                            _mm256_storeu_ps(snap_t + 0 * local_ch + gc, h0);
+                            _mm256_storeu_ps(snap_t + 1 * local_ch + gc, h1);
+                            _mm256_storeu_ps(snap_t + 2 * local_ch + gc, h2);
+                        }
+                    }
+                    _mm256_storeu_ps(inv.conv_state + 0 * local_ch + gc, h0);
+                    _mm256_storeu_ps(inv.conv_state + 1 * local_ch + gc, h1);
+                    _mm256_storeu_ps(inv.conv_state + 2 * local_ch + gc, h2);
+                    continue;
+                }
+#endif
+                const int lim = std::min(kConvVec, rem);
+                for (int j = 0; j < lim; ++j)
+                {
+                    const int cj = c + j;
+                    const int gcj = gc + j;
+                    float h0 = inv.conv_state[0 * local_ch + gcj];
+                    float h1 = inv.conv_state[1 * local_ch + gcj];
+                    float h2 = inv.conv_state[2 * local_ch + gcj];
+                    const float w0 = sl.conv_w[cj * 4 + 0];
+                    const float w1 = sl.conv_w[cj * 4 + 1];
+                    const float w2 = sl.conv_w[cj * 4 + 2];
+                    const float w3 = sl.conv_w[cj * 4 + 3];
+                    for (int t = 0; t < M; ++t)
+                    {
+                        float &slot = sl.data[static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + cj];
+                        const float xt = slot;
+                        const float y = std::fma(xt, w3, std::fma(h2, w2, std::fma(h1, w1, h0 * w0)));
+                        slot = silu(y);
+                        h0 = h1;
+                        h1 = h2;
+                        h2 = xt;
+                        if (save_conv_snap)
+                        {
+                            float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
+                            snap_t[0 * local_ch + gcj] = h0;
+                            snap_t[1 * local_ch + gcj] = h1;
+                            snap_t[2 * local_ch + gcj] = h2;
+                        }
+                    }
+                    inv.conv_state[0 * local_ch + gcj] = h0;
+                    inv.conv_state[1 * local_ch + gcj] = h1;
+                    inv.conv_state[2 * local_ch + gcj] = h2;
+                }
             }
         };
 
@@ -2100,11 +2734,15 @@ namespace llaminar2::cpu::nemochonk
             }
         };
 
-        // Retained-team single-fork decode / MTP-verifier fast path (1 OpenMP fork instead of 9!)
-        // Handles mixed CPUNativeQuantised (Q/K/V/G) + FP32 (ssm_alpha/ssm_beta) projections!
+        // Single-OpenMP-team GDP megakernel (<= 1 team fork for BOTH decode and prefill):
+        // Handles mixed CPUNativeQuantised (Q/K/V/G/wo) + FP32 (ssm_alpha/ssm_beta/router) projections
+        // with worker-scoped AMXWorkerRegionGuard and AMX/AVX-512/AVX2 L1 prefill panels in-team.
         const bool ep_needs_latent_up =
             (inv.prev_epilogue.kind == PrevEpilogueKind::MoELatentUpWideResWrite ||
              inv.prev_epilogue.kind == PrevEpilogueKind::MTPPlainResidualMoELatentUp);
+        const int D_latent = (ep_needs_latent_up && inv.prev_epilogue.latent_up.cols > 0)
+            ? inv.prev_epilogue.latent_up.cols
+            : 768;
         const bool sp_active =
             (inv.has_moe_shortcut && shortcut_prefetch && shortcut_prefetch->storage_cache &&
              shortcut_prefetch->handoff && inv.shortcut_out &&
@@ -2142,14 +2780,12 @@ namespace llaminar2::cpu::nemochonk
              shortcut_prefetch->router_w.encoding == MatrixEncoding::BF16) &&
             shortcut_prefetch->router_w.cols == H;
         const bool can_fuse_team =
-            (M == 1 || inv.verifier_serial_mode) &&
             all_gdp_supported &&
-            (!ep_needs_latent_up || isValidCPUNativeQuantised(inv.prev_epilogue.latent_up, 768)) &&
+            (!ep_needs_latent_up || isValidCPUNativeQuantised(inv.prev_epilogue.latent_up, D_latent)) &&
             (!sp_active || sp_router_floating);
 
         if (can_fuse_team)
         {
-            constexpr int D_latent = 768;
             const int d_lat_blocks = (D_latent + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
             const int h_blocks = (H + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
             const int v_blocks = (v_dim + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
@@ -2160,9 +2796,9 @@ namespace llaminar2::cpu::nemochonk
             const CPUNativeQuantisedPackedWeights *ep_packed = nullptr;
             if (ep_needs_latent_up)
             {
-                ep_normed = scratch.alloc<float>(static_cast<std::size_t>(M) * D_latent);
-                ep_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * d_lat_blocks);
-                ep_ffn_out = scratch.alloc<float>(static_cast<std::size_t>(M) * H);
+                ep_normed = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(D_latent));
+                ep_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(d_lat_blocks));
+                ep_ffn_out = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
                 ep_packed = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.prev_epilogue.latent_up.floating_data);
             }
 
@@ -2177,11 +2813,11 @@ namespace llaminar2::cpu::nemochonk
                 shortcut_prefetch->handoff->expert_weights.resize(total_routes);
             }
 
-            Q8_1Block *cur_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * h_blocks);
-            Q8_1Block *gdp_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * v_blocks);
+            Q8_1Block *cur_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(h_blocks));
+            Q8_1Block *gdp_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(v_blocks));
             const std::span<float> shared_partials = ensureSharedPartialSpan(scratch, M);
 
-            // Precompute fused FP32 4-row block table across ssm_alpha + ssm_beta[0..2] (1 workshare, 0 forks!)
+            // Precompute fused FP32 4-row block table across ssm_alpha + ssm_beta[0..2] for decode/verifier.
             int fp32_block_ends[12];
             int total_fp32_blocks = 0;
             for (int f = 0; f < gdp_fp32_cnt; ++f)
@@ -2197,116 +2833,122 @@ namespace llaminar2::cpu::nemochonk
             std::atomic<bool> team_failed{false};
 
             auto run_gdp_team = [&]() {
+                llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
                 if (ep_needs_latent_up)
                 {
-                    OMP_SINGLE([&]() {
-                        const int stride = H + D_latent;
-                        for (int m = 0; m < M; ++m)
-                        {
-                            const float *routed_in = inv.prev_epilogue.prev_ar_buf +
-                                                     static_cast<std::size_t>(m) * static_cast<std::size_t>(stride) + H;
-                            rmsNormRow(routed_in, inv.prev_epilogue.routed_norm_w,
-                                       ep_normed + static_cast<std::size_t>(m) * D_latent,
-                                       D_latent, inv.prev_epilogue.rms_eps);
-                        }
-                    });
-                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(ep_normed, ep_q8, M, D_latent);
-                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                            ep_q8, M, D_latent, &ep_packed, &ep_ffn_out, 1,
-                            inv.verifier_serial_mode, shared_partials))
+                    const int stride = H + D_latent;
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        const float *routed_in = inv.prev_epilogue.prev_ar_buf +
+                                                 static_cast<std::size_t>(m) * static_cast<std::size_t>(stride) + H;
+                        rmsNormRow(routed_in, inv.prev_epilogue.routed_norm_w,
+                                   ep_normed + static_cast<std::size_t>(m) * static_cast<std::size_t>(D_latent),
+                                   D_latent, inv.prev_epilogue.rms_eps);
+                    }
+                    if (!projectInTeam(ep_normed, ep_q8, M, D_latent, &ep_packed, &ep_ffn_out, 1,
+                                       inv.verifier_serial_mode, shared_partials))
                     {
                         team_failed.store(true, std::memory_order_relaxed);
                     }
-                    OMP_SINGLE([&]() {
-                        finishMoELatentUpEpilogueSerial(inv.prev_epilogue, inv.streams, ep_ffn_out, M, H, D_latent);
-                        applyWideResReadNormSerial(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, M, H, inv.rms_eps);
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        finishMoELatentUpRow(inv.prev_epilogue, inv.streams, ep_ffn_out, m, H, D_latent);
+                        applyWideResReadNormRow(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, m, H, inv.rms_eps);
                         if (inv.has_moe_shortcut)
                         {
-                            applyWideResReadNormSerial(inv.streams, inv.hc_moe_read, inv.ffn_pre_exp_norm_w,
-                                                       inv.shortcut_out, M, H, inv.rms_eps);
+                            applyWideResReadNormRow(inv.streams, inv.hc_moe_read, inv.ffn_pre_exp_norm_w,
+                                                    inv.shortcut_out, m, H, inv.rms_eps);
                         }
-                    });
+                    }
                 }
                 else
                 {
-                    OMP_SINGLE([&]() {
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
                         if (inv.prev_epilogue.kind == PrevEpilogueKind::InitWideResFromEmbed)
                         {
-                            for (int m = 0; m < M; ++m)
-                            {
-                                const float *src = inv.prev_epilogue.prev_ar_buf + static_cast<std::size_t>(m) * H;
-                                float *dst = inv.streams + static_cast<std::size_t>(m) * 3u * H;
-                                std::memcpy(dst + 0 * H, src, static_cast<std::size_t>(H) * sizeof(float));
-                                std::memcpy(dst + 1 * H, src, static_cast<std::size_t>(H) * sizeof(float));
-                                std::memcpy(dst + 2 * H, src, static_cast<std::size_t>(H) * sizeof(float));
-                            }
+                            const float *src = inv.prev_epilogue.prev_ar_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                            float *dst = inv.streams + static_cast<std::size_t>(m) * 3u * static_cast<std::size_t>(H);
+                            std::memcpy(dst + 0 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                            std::memcpy(dst + 1 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                            std::memcpy(dst + 2 * H, src, static_cast<std::size_t>(H) * sizeof(float));
                         }
                         else if (inv.prev_epilogue.kind == PrevEpilogueKind::PlainWideResWrite)
                         {
-                            applyWideResWriteSerial(inv.streams, inv.prev_epilogue.hc_mix, inv.prev_epilogue.hc_write,
-                                                    inv.prev_epilogue.prev_ar_buf, M, H);
+                            applyWideResWriteRow(inv.streams, inv.prev_epilogue.hc_mix, inv.prev_epilogue.hc_write,
+                                                 inv.prev_epilogue.prev_ar_buf, m, H);
                         }
-                        applyWideResReadNormSerial(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, M, H, inv.rms_eps);
+                        applyWideResReadNormRow(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, m, H, inv.rms_eps);
                         if (inv.has_moe_shortcut)
                         {
-                            applyWideResReadNormSerial(inv.streams, inv.hc_moe_read, inv.ffn_pre_exp_norm_w,
-                                                       inv.shortcut_out, M, H, inv.rms_eps);
+                            applyWideResReadNormRow(inv.streams, inv.hc_moe_read, inv.ffn_pre_exp_norm_w,
+                                                    inv.shortcut_out, m, H, inv.rms_eps);
                         }
-                    });
+                    }
                 }
 
                 if (sp_active)
                 {
                     matmulRows(inv.shortcut_out, shortcut_prefetch->router_w, router_logits, M,
                                inv.verifier_serial_mode, scratch);
-                    OMP_SINGLE([&]() {
-                        publishShortcutPrefetchFromLogitsSerial(router_logits, M, shortcut_prefetch);
-                    });
+                    publishShortcutPrefetchInTeam(router_logits, M, shortcut_prefetch);
                 }
 
                 if (gdp_q_cnt > 0)
                 {
-                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(cur, cur_q8, M, H);
-                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                            cur_q8, M, H, gdp_q_ptrs, gdp_q_outs, gdp_q_cnt,
-                            inv.verifier_serial_mode, shared_partials))
+                    if (!projectInTeam(cur, cur_q8, M, H, gdp_q_ptrs, gdp_q_outs, gdp_q_cnt,
+                                       inv.verifier_serial_mode, shared_partials))
                     {
                         team_failed.store(true, std::memory_order_relaxed);
                     }
                 }
 
-                if (total_fp32_blocks > 0)
+                if (gdp_fp32_cnt > 0)
                 {
-                    #pragma omp for schedule(static)
-                    for (int g = 0; g < total_fp32_blocks; ++g)
+                    if (M >= 4 && !inv.verifier_serial_mode)
                     {
-                        int f = 0;
-                        while (f + 1 < gdp_fp32_cnt && g >= fp32_block_ends[f])
-                            ++f;
-                        const int prev = (f > 0) ? fp32_block_ends[f - 1] : 0;
-                        const int local = g - prev;
-                        const int mi = gdp_fp32_idx[f];
-                        const int N = gdp_mats[mi].rows;
-                        const int nb = (N + 3) / 4;
-                        const int m = local / nb;
-                        const int n0 = (local % nb) * 4;
-                        const auto *wf = static_cast<const float *>(gdp_mats[mi].floating_data);
-                        const float *xm = cur + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
-                        float *ym = gdp_outs[mi] + static_cast<std::size_t>(m) * static_cast<std::size_t>(N) + n0;
-                        if (n0 + 4 <= N)
+                        for (int f = 0; f < gdp_fp32_cnt; ++f)
                         {
-                            dot16LaneFP32_x4(
-                                xm,
-                                wf + static_cast<std::size_t>(n0 + 0) * static_cast<std::size_t>(H),
-                                wf + static_cast<std::size_t>(n0 + 1) * static_cast<std::size_t>(H),
-                                wf + static_cast<std::size_t>(n0 + 2) * static_cast<std::size_t>(H),
-                                wf + static_cast<std::size_t>(n0 + 3) * static_cast<std::size_t>(H),
-                                H, ym[0], ym[1], ym[2], ym[3]);
+                            const int mi = gdp_fp32_idx[f];
+                            matmulRows(cur, gdp_mats[mi], gdp_outs[mi], M, false, scratch);
                         }
-                        else
+                    }
+                    else if (total_fp32_blocks > 0)
+                    {
+                        #pragma omp for schedule(static)
+                        for (int g = 0; g < total_fp32_blocks; ++g)
                         {
-                            for (int n = n0; n < N; ++n)
-                                ym[n - n0] = dot16LaneFP32(xm, wf + static_cast<std::size_t>(n) * static_cast<std::size_t>(H), H);
+                            int f = 0;
+                            while (f + 1 < gdp_fp32_cnt && g >= fp32_block_ends[f])
+                                ++f;
+                            const int prev = (f > 0) ? fp32_block_ends[f - 1] : 0;
+                            const int local = g - prev;
+                            const int mi = gdp_fp32_idx[f];
+                            const int N = gdp_mats[mi].rows;
+                            const int nb = (N + 3) / 4;
+                            const int m = local / nb;
+                            const int n0 = (local % nb) * 4;
+                            const auto *wf = static_cast<const float *>(gdp_mats[mi].floating_data);
+                            const float *xm = cur + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                            float *ym = gdp_outs[mi] + static_cast<std::size_t>(m) * static_cast<std::size_t>(N) + n0;
+                            if (n0 + 4 <= N)
+                            {
+                                dot16LaneFP32_x4(
+                                    xm,
+                                    wf + static_cast<std::size_t>(n0 + 0) * static_cast<std::size_t>(H),
+                                    wf + static_cast<std::size_t>(n0 + 1) * static_cast<std::size_t>(H),
+                                    wf + static_cast<std::size_t>(n0 + 2) * static_cast<std::size_t>(H),
+                                    wf + static_cast<std::size_t>(n0 + 3) * static_cast<std::size_t>(H),
+                                    H, ym[0], ym[1], ym[2], ym[3]);
+                            }
+                            else
+                            {
+                                for (int n = n0; n < N; ++n)
+                                    ym[n - n0] = dot16LaneFP32(xm, wf + static_cast<std::size_t>(n) * static_cast<std::size_t>(H), H);
+                            }
                         }
                     }
                 }
@@ -2314,10 +2956,8 @@ namespace llaminar2::cpu::nemochonk
                 do_conv();
                 do_gdp();
 
-                CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(gdp_out, gdp_q8, M, v_dim);
-                if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                        gdp_q8, M, v_dim, &wo_ptr, &wo_out, 1,
-                        inv.verifier_serial_mode, shared_partials))
+                if (!projectInTeam(gdp_out, gdp_q8, M, v_dim, &wo_ptr, &wo_out, 1,
+                                   inv.verifier_serial_mode, shared_partials))
                 {
                     team_failed.store(true, std::memory_order_relaxed);
                 }
@@ -2329,8 +2969,95 @@ namespace llaminar2::cpu::nemochonk
             return;
         }
 
-        // Prefill / non-CPUNativeQuantised fallback path
-        applyPrevEpilogue(inv.prev_epilogue, inv.streams, M, H, 768, inv.verifier_serial_mode, scratch);
+        // Single-OpenMP-team floating / GPU-layout NativeQuantised replay path (strictly <= 1 fork!)
+        const bool any_nq =
+            (ep_needs_latent_up && inv.prev_epilogue.latent_up.encoding == MatrixEncoding::CPUNativeQuantised) ||
+            (sp_active && shortcut_prefetch->router_w.encoding == MatrixEncoding::CPUNativeQuantised) ||
+            (inv.wo.encoding == MatrixEncoding::CPUNativeQuantised) ||
+            std::any_of(std::begin(gdp_mats), std::end(gdp_mats), [](const MatrixDesc &m) {
+                return m.encoding == MatrixEncoding::CPUNativeQuantised;
+            });
+        if (!any_nq)
+        {
+            float *ep_normed = ep_needs_latent_up
+                ? scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(D_latent))
+                : nullptr;
+            float *ep_ffn_out = ep_needs_latent_up
+                ? scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H))
+                : nullptr;
+            float *router_logits = nullptr;
+            if (sp_active)
+            {
+                router_logits = scratch.alloc<float>(
+                    static_cast<std::size_t>(M) * static_cast<std::size_t>(shortcut_prefetch->num_experts));
+                const std::size_t total_routes =
+                    static_cast<std::size_t>(M) * static_cast<std::size_t>(shortcut_prefetch->top_k);
+                shortcut_prefetch->handoff->expert_ids.resize(total_routes);
+                shortcut_prefetch->handoff->expert_weights.resize(total_routes);
+            }
+            auto run_gdp_float_team = [&]() {
+                if (ep_needs_latent_up)
+                {
+                    const int stride = H + D_latent;
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        const float *routed_in = inv.prev_epilogue.prev_ar_buf +
+                                                 static_cast<std::size_t>(m) * static_cast<std::size_t>(stride) + H;
+                        rmsNormRow(routed_in, inv.prev_epilogue.routed_norm_w,
+                                   ep_normed + static_cast<std::size_t>(m) * static_cast<std::size_t>(D_latent),
+                                   D_latent, inv.prev_epilogue.rms_eps);
+                    }
+                    matmulRows(ep_normed, inv.prev_epilogue.latent_up, ep_ffn_out, M, inv.verifier_serial_mode, scratch);
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        finishMoELatentUpRow(inv.prev_epilogue, inv.streams, ep_ffn_out, m, H, D_latent);
+                        applyWideResReadNormRow(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, m, H, inv.rms_eps);
+                        if (inv.has_moe_shortcut)
+                            applyWideResReadNormRow(inv.streams, inv.hc_moe_read, inv.ffn_pre_exp_norm_w, inv.shortcut_out, m, H, inv.rms_eps);
+                    }
+                }
+                else
+                {
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        if (inv.prev_epilogue.kind == PrevEpilogueKind::InitWideResFromEmbed)
+                        {
+                            const float *src = inv.prev_epilogue.prev_ar_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                            float *dst = inv.streams + static_cast<std::size_t>(m) * 3u * static_cast<std::size_t>(H);
+                            std::memcpy(dst + 0 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                            std::memcpy(dst + 1 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                            std::memcpy(dst + 2 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                        }
+                        else if (inv.prev_epilogue.kind == PrevEpilogueKind::PlainWideResWrite)
+                        {
+                            applyWideResWriteRow(inv.streams, inv.prev_epilogue.hc_mix, inv.prev_epilogue.hc_write,
+                                                 inv.prev_epilogue.prev_ar_buf, m, H);
+                        }
+                        applyWideResReadNormRow(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, m, H, inv.rms_eps);
+                        if (inv.has_moe_shortcut)
+                            applyWideResReadNormRow(inv.streams, inv.hc_moe_read, inv.ffn_pre_exp_norm_w, inv.shortcut_out, m, H, inv.rms_eps);
+                    }
+                }
+                if (sp_active)
+                {
+                    matmulRows(inv.shortcut_out, shortcut_prefetch->router_w, router_logits, M, inv.verifier_serial_mode, scratch);
+                    publishShortcutPrefetchInTeam(router_logits, M, shortcut_prefetch);
+                }
+                for (int i = 0; i < 12; ++i)
+                    matmulRows(cur, gdp_mats[i], gdp_outs[i], M, inv.verifier_serial_mode, scratch);
+                do_conv();
+                do_gdp();
+                matmulRows(gdp_out, inv.wo, inv.mixer_out, M, inv.verifier_serial_mode, scratch);
+            };
+            OMP_WORKSHARE_REGION(run_gdp_float_team);
+            return;
+        }
+
+        // Mixed CPUNativeQuantised + non-FP32 fallback
+        applyPrevEpilogue(inv.prev_epilogue, inv.streams, M, H, D_latent, inv.verifier_serial_mode, scratch);
         applyWideResReadNorm(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, M, H, inv.rms_eps);
         if (inv.has_moe_shortcut)
         {
@@ -2388,6 +3115,9 @@ namespace llaminar2::cpu::nemochonk
         const bool ep_needs_latent_up =
             (inv.prev_epilogue.kind == PrevEpilogueKind::MoELatentUpWideResWrite ||
              inv.prev_epilogue.kind == PrevEpilogueKind::MTPPlainResidualMoELatentUp);
+        const int D_latent = (ep_needs_latent_up && inv.prev_epilogue.latent_up.cols > 0)
+            ? inv.prev_epilogue.latent_up.cols
+            : 768;
         const bool sp_active =
             (!inv.is_mtp_plain_residual && inv.has_moe_shortcut && shortcut_prefetch &&
              shortcut_prefetch->storage_cache && shortcut_prefetch->handoff && inv.shortcut_out &&
@@ -2414,14 +3144,26 @@ namespace llaminar2::cpu::nemochonk
              shortcut_prefetch->router_w.encoding == MatrixEncoding::BF16) &&
             shortcut_prefetch->router_w.cols == H;
         const bool can_fuse_team =
-            (M == 1 || inv.verifier_serial_mode) &&
             qkv_cpunq && sparse_cpunq &&
-            (!ep_needs_latent_up || isValidCPUNativeQuantised(inv.prev_epilogue.latent_up, 768)) &&
+            (!ep_needs_latent_up || isValidCPUNativeQuantised(inv.prev_epilogue.latent_up, D_latent)) &&
             (!sp_active || sp_router_floating);
+        const bool any_nq =
+            (ep_needs_latent_up && inv.prev_epilogue.latent_up.encoding == MatrixEncoding::CPUNativeQuantised) ||
+            (sp_active && shortcut_prefetch->router_w.encoding == MatrixEncoding::CPUNativeQuantised) ||
+            (inv.wk.encoding == MatrixEncoding::CPUNativeQuantised) ||
+            (inv.wv.encoding == MatrixEncoding::CPUNativeQuantised) ||
+            (inv.idx_k.encoding == MatrixEncoding::CPUNativeQuantised) ||
+            (!inv.kv_cache_only &&
+             (inv.wq.encoding == MatrixEncoding::CPUNativeQuantised ||
+              inv.wo.encoding == MatrixEncoding::CPUNativeQuantised)) ||
+            (use_sparse &&
+             (inv.idx_q_b.encoding == MatrixEncoding::CPUNativeQuantised ||
+              inv.idx_proj.encoding == MatrixEncoding::CPUNativeQuantised));
 
-        if (can_fuse_team)
+        // Single-OpenMP-team MQA+DSA megakernel (<= 1 team fork for BOTH decode and prefill,
+        // covering both CPUNativeQuantised production weights and pure-floating/GPU-NQ replay tests).
+        if (can_fuse_team || !any_nq)
         {
-            constexpr int D_latent = 768;
             const int d_lat_blocks = (D_latent + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
             const int h_blocks = (H + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
             const int q_blocks = (q_dim + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
@@ -2432,10 +3174,13 @@ namespace llaminar2::cpu::nemochonk
             const CPUNativeQuantisedPackedWeights *ep_packed = nullptr;
             if (ep_needs_latent_up)
             {
-                ep_normed = scratch.alloc<float>(static_cast<std::size_t>(M) * D_latent);
-                ep_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * d_lat_blocks);
-                ep_ffn_out = scratch.alloc<float>(static_cast<std::size_t>(M) * H);
-                ep_packed = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.prev_epilogue.latent_up.floating_data);
+                ep_normed = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(D_latent));
+                ep_ffn_out = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
+                if (can_fuse_team)
+                {
+                    ep_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(d_lat_blocks));
+                    ep_packed = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.prev_epilogue.latent_up.floating_data);
+                }
             }
 
             float *router_logits = nullptr;
@@ -2449,7 +3194,9 @@ namespace llaminar2::cpu::nemochonk
                 shortcut_prefetch->handoff->expert_weights.resize(total_routes);
             }
 
-            Q8_1Block *cur_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * h_blocks);
+            Q8_1Block *cur_q8 = can_fuse_team
+                ? scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(h_blocks))
+                : nullptr;
             float *q_ln = nullptr;
             Q8_1Block *q_ln_q8 = nullptr;
             float *idx_q = nullptr;
@@ -2457,165 +3204,195 @@ namespace llaminar2::cpu::nemochonk
             int *selected_all = nullptr;
             if (use_sparse)
             {
-                q_ln = scratch.alloc<float>(static_cast<std::size_t>(M) * H);
-                q_ln_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * h_blocks);
-                idx_q = scratch.alloc<float>(static_cast<std::size_t>(M) * inv.idx_heads * inv.idx_dim);
-                idx_w = scratch.alloc<float>(static_cast<std::size_t>(M) * inv.idx_heads);
+                q_ln = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
+                if (can_fuse_team)
+                    q_ln_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(h_blocks));
+                idx_q = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(inv.idx_heads) * static_cast<std::size_t>(inv.idx_dim));
+                idx_w = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(inv.idx_heads));
                 selected_all = scratch.alloc<int>(static_cast<std::size_t>(M) * static_cast<std::size_t>(inv.idx_top_k));
             }
 
-            float *attn_out = inv.kv_cache_only ? nullptr : scratch.alloc<float>(static_cast<std::size_t>(M) * q_dim);
-            Q8_1Block *attn_q8 = inv.kv_cache_only ? nullptr : scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * q_blocks);
-            const std::span<float> shared_partials = ensureSharedPartialSpan(scratch, M);
+            float *attn_out = inv.kv_cache_only ? nullptr : scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(q_dim));
+            Q8_1Block *attn_q8 = (inv.kv_cache_only || !can_fuse_team)
+                ? nullptr
+                : scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(q_blocks));
+            const std::span<float> shared_partials = can_fuse_team
+                ? ensureSharedPartialSpan(scratch, M)
+                : std::span<float>{};
 
-            const CPUNativeQuantisedPackedWeights *qkv_ptrs[4];
-            float *qkv_outs[4];
+            const CPUNativeQuantisedPackedWeights *qkv_ptrs[4] = {};
+            float *qkv_outs[4] = {};
             int qkv_cnt = 0;
-            if (inv.kv_cache_only)
+            if (can_fuse_team)
             {
-                qkv_ptrs[0] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wk.floating_data);
-                qkv_ptrs[1] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wv.floating_data);
-                qkv_ptrs[2] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.idx_k.floating_data);
-                qkv_outs[0] = K; qkv_outs[1] = V; qkv_outs[2] = idx_k_raw;
-                qkv_cnt = 3;
-            }
-            else
-            {
-                qkv_ptrs[0] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wq.floating_data);
-                qkv_ptrs[1] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wk.floating_data);
-                qkv_ptrs[2] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wv.floating_data);
-                qkv_ptrs[3] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.idx_k.floating_data);
-                qkv_outs[0] = Q; qkv_outs[1] = K; qkv_outs[2] = V; qkv_outs[3] = idx_k_raw;
-                qkv_cnt = 4;
+                if (inv.kv_cache_only)
+                {
+                    qkv_ptrs[0] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wk.floating_data);
+                    qkv_ptrs[1] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wv.floating_data);
+                    qkv_ptrs[2] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.idx_k.floating_data);
+                    qkv_outs[0] = K; qkv_outs[1] = V; qkv_outs[2] = idx_k_raw;
+                    qkv_cnt = 3;
+                }
+                else
+                {
+                    qkv_ptrs[0] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wq.floating_data);
+                    qkv_ptrs[1] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wk.floating_data);
+                    qkv_ptrs[2] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wv.floating_data);
+                    qkv_ptrs[3] = static_cast<const CPUNativeQuantisedPackedWeights *>(inv.idx_k.floating_data);
+                    qkv_outs[0] = Q; qkv_outs[1] = K; qkv_outs[2] = V; qkv_outs[3] = idx_k_raw;
+                    qkv_cnt = 4;
+                }
             }
             const CPUNativeQuantisedPackedWeights *wo_ptr =
-                inv.kv_cache_only ? nullptr : static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wo.floating_data);
+                (inv.kv_cache_only || !can_fuse_team)
+                    ? nullptr
+                    : static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wo.floating_data);
             float *wo_out = inv.mixer_out;
             const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
             const int total_th = M * qh;
             std::atomic<bool> team_failed{false};
 
             auto run_mqa_team = [&]() {
+                llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
                 if (ep_needs_latent_up)
                 {
-                    OMP_SINGLE([&]() {
-                        const int stride = H + D_latent;
-                        for (int m = 0; m < M; ++m)
-                        {
-                            const float *routed_in = inv.prev_epilogue.prev_ar_buf +
-                                                     static_cast<std::size_t>(m) * static_cast<std::size_t>(stride) + H;
-                            rmsNormRow(routed_in, inv.prev_epilogue.routed_norm_w,
-                                       ep_normed + static_cast<std::size_t>(m) * D_latent,
-                                       D_latent, inv.prev_epilogue.rms_eps);
-                        }
-                    });
-                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(ep_normed, ep_q8, M, D_latent);
-                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                            ep_q8, M, D_latent, &ep_packed, &ep_ffn_out, 1,
-                            inv.verifier_serial_mode, shared_partials))
+                    const int stride = H + D_latent;
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
                     {
-                        team_failed.store(true, std::memory_order_relaxed);
+                        const float *routed_in = inv.prev_epilogue.prev_ar_buf +
+                                                 static_cast<std::size_t>(m) * static_cast<std::size_t>(stride) + H;
+                        rmsNormRow(routed_in, inv.prev_epilogue.routed_norm_w,
+                                   ep_normed + static_cast<std::size_t>(m) * static_cast<std::size_t>(D_latent),
+                                   D_latent, inv.prev_epilogue.rms_eps);
                     }
-                    OMP_SINGLE([&]() {
-                        finishMoELatentUpEpilogueSerial(inv.prev_epilogue, inv.streams, ep_ffn_out, M, H, D_latent);
-                    });
-                }
-                else if (inv.prev_epilogue.kind != PrevEpilogueKind::None)
-                {
-                    OMP_SINGLE([&]() {
-                        if (inv.prev_epilogue.kind == PrevEpilogueKind::InitWideResFromEmbed)
-                        {
-                            for (int m = 0; m < M; ++m)
-                            {
-                                const float *src = inv.prev_epilogue.prev_ar_buf + static_cast<std::size_t>(m) * H;
-                                float *dst = inv.streams + static_cast<std::size_t>(m) * 3u * H;
-                                std::memcpy(dst + 0 * H, src, static_cast<std::size_t>(H) * sizeof(float));
-                                std::memcpy(dst + 1 * H, src, static_cast<std::size_t>(H) * sizeof(float));
-                                std::memcpy(dst + 2 * H, src, static_cast<std::size_t>(H) * sizeof(float));
-                            }
-                        }
-                        else if (inv.prev_epilogue.kind == PrevEpilogueKind::PlainWideResWrite)
-                        {
-                            applyWideResWriteSerial(inv.streams, inv.prev_epilogue.hc_mix, inv.prev_epilogue.hc_write,
-                                                    inv.prev_epilogue.prev_ar_buf, M, H);
-                        }
-                    });
-                }
-
-                OMP_SINGLE([&]() {
-                    if (inv.is_mtp_plain_residual)
+                    if (can_fuse_team)
                     {
-                        for (int m = 0; m < M; ++m)
-                            rmsNormRow(inv.streams + static_cast<std::size_t>(m) * H, inv.attn_norm_w,
-                                       cur + static_cast<std::size_t>(m) * H, H, inv.rms_eps);
-                        if (inv.has_moe_shortcut)
+                        if (!projectInTeam(ep_normed, ep_q8, M, D_latent, &ep_packed, &ep_ffn_out, 1,
+                                           inv.verifier_serial_mode, shared_partials))
                         {
-                            for (int m = 0; m < M; ++m)
-                                rmsNormRow(inv.streams + static_cast<std::size_t>(m) * H, inv.ffn_pre_exp_norm_w,
-                                           inv.shortcut_out + static_cast<std::size_t>(m) * H, H, inv.rms_eps);
+                            team_failed.store(true, std::memory_order_relaxed);
                         }
                     }
                     else
                     {
-                        applyWideResReadNormSerial(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, M, H, inv.rms_eps);
-                        if (inv.has_moe_shortcut)
+                        matmulRows(ep_normed, inv.prev_epilogue.latent_up, ep_ffn_out, M, inv.verifier_serial_mode, scratch);
+                    }
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                        finishMoELatentUpRow(inv.prev_epilogue, inv.streams, ep_ffn_out, m, H, D_latent);
+                }
+                else if (inv.prev_epilogue.kind != PrevEpilogueKind::None)
+                {
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        if (inv.prev_epilogue.kind == PrevEpilogueKind::InitWideResFromEmbed)
                         {
-                            applyWideResReadNormSerial(inv.streams, inv.hc_moe_read, inv.ffn_pre_exp_norm_w,
-                                                       inv.shortcut_out, M, H, inv.rms_eps);
+                            const float *src = inv.prev_epilogue.prev_ar_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                            float *dst = inv.streams + static_cast<std::size_t>(m) * 3u * static_cast<std::size_t>(H);
+                            std::memcpy(dst + 0 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                            std::memcpy(dst + 1 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                            std::memcpy(dst + 2 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                        }
+                        else if (inv.prev_epilogue.kind == PrevEpilogueKind::PlainWideResWrite)
+                        {
+                            applyWideResWriteRow(inv.streams, inv.prev_epilogue.hc_mix, inv.prev_epilogue.hc_write,
+                                                 inv.prev_epilogue.prev_ar_buf, m, H);
                         }
                     }
-                });
+                }
+
+                #pragma omp for schedule(static)
+                for (int m = 0; m < M; ++m)
+                {
+                    if (inv.is_mtp_plain_residual)
+                    {
+                        rmsNormRow(inv.streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H),
+                                   inv.attn_norm_w,
+                                   cur + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H, inv.rms_eps);
+                        if (inv.has_moe_shortcut)
+                        {
+                            rmsNormRow(inv.streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H),
+                                       inv.ffn_pre_exp_norm_w,
+                                       inv.shortcut_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H, inv.rms_eps);
+                        }
+                    }
+                    else
+                    {
+                        applyWideResReadNormRow(inv.streams, inv.hc_attn_read, inv.attn_norm_w, cur, m, H, inv.rms_eps);
+                        if (inv.has_moe_shortcut)
+                        {
+                            applyWideResReadNormRow(inv.streams, inv.hc_moe_read, inv.ffn_pre_exp_norm_w,
+                                                    inv.shortcut_out, m, H, inv.rms_eps);
+                        }
+                    }
+                }
 
                 if (sp_active)
                 {
                     matmulRows(inv.shortcut_out, shortcut_prefetch->router_w, router_logits, M,
                                inv.verifier_serial_mode, scratch);
-                    OMP_SINGLE([&]() {
-                        publishShortcutPrefetchFromLogitsSerial(router_logits, M, shortcut_prefetch);
-                    });
+                    publishShortcutPrefetchInTeam(router_logits, M, shortcut_prefetch);
                 }
 
-                CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(cur, cur_q8, M, H);
-                if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                        cur_q8, M, H, qkv_ptrs, qkv_outs, qkv_cnt,
-                        inv.verifier_serial_mode, shared_partials))
+                if (can_fuse_team)
                 {
-                    team_failed.store(true, std::memory_order_relaxed);
+                    if (!projectInTeam(cur, cur_q8, M, H, qkv_ptrs, qkv_outs, qkv_cnt,
+                                       inv.verifier_serial_mode, shared_partials))
+                    {
+                        team_failed.store(true, std::memory_order_relaxed);
+                    }
+                }
+                else
+                {
+                    if (!inv.kv_cache_only)
+                        matmulRows(cur, inv.wq, Q, M, inv.verifier_serial_mode, scratch);
+                    matmulRows(cur, inv.wk, K, M, inv.verifier_serial_mode, scratch);
+                    matmulRows(cur, inv.wv, V, M, inv.verifier_serial_mode, scratch);
+                    matmulRows(cur, inv.idx_k, idx_k_raw, M, inv.verifier_serial_mode, scratch);
                 }
 
-                OMP_SINGLE([&]() {
-                    for (int t = 0; t < M; ++t)
-                    {
-                        const int pos = past + t;
-                        std::memcpy(inv.kv_k_cache + static_cast<std::size_t>(pos) * hd,
-                                    K + static_cast<std::size_t>(t) * hd, static_cast<std::size_t>(hd) * sizeof(float));
-                        std::memcpy(inv.kv_v_cache + static_cast<std::size_t>(pos) * hd,
-                                    V + static_cast<std::size_t>(t) * hd, static_cast<std::size_t>(hd) * sizeof(float));
-                        layerNormRow(idx_k_raw + static_cast<std::size_t>(t) * inv.idx_dim,
-                                     inv.idx_k_norm_w, inv.idx_k_norm_b,
-                                     inv.idx_k_cache + static_cast<std::size_t>(pos) * inv.idx_dim,
-                                     inv.idx_dim, inv.ln_eps);
-                    }
+                #pragma omp for schedule(static)
+                for (int t = 0; t < M; ++t)
+                {
+                    const int pos = past + t;
+                    std::memcpy(inv.kv_k_cache + static_cast<std::size_t>(pos) * static_cast<std::size_t>(hd),
+                                K + static_cast<std::size_t>(t) * static_cast<std::size_t>(hd),
+                                static_cast<std::size_t>(hd) * sizeof(float));
+                    std::memcpy(inv.kv_v_cache + static_cast<std::size_t>(pos) * static_cast<std::size_t>(hd),
+                                V + static_cast<std::size_t>(t) * static_cast<std::size_t>(hd),
+                                static_cast<std::size_t>(hd) * sizeof(float));
+                    layerNormRow(idx_k_raw + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_dim),
+                                 inv.idx_k_norm_w, inv.idx_k_norm_b,
+                                 inv.idx_k_cache + static_cast<std::size_t>(pos) * static_cast<std::size_t>(inv.idx_dim),
+                                 inv.idx_dim, inv.ln_eps);
                     if (use_sparse)
                     {
-                        for (int t = 0; t < M; ++t)
-                            layerNormRow(cur + static_cast<std::size_t>(t) * H, inv.idx_q_norm_w, inv.idx_q_norm_b,
-                                         q_ln + static_cast<std::size_t>(t) * H, H, inv.ln_eps);
+                        layerNormRow(cur + static_cast<std::size_t>(t) * static_cast<std::size_t>(H),
+                                     inv.idx_q_norm_w, inv.idx_q_norm_b,
+                                     q_ln + static_cast<std::size_t>(t) * static_cast<std::size_t>(H),
+                                     H, inv.ln_eps);
                     }
-                });
+                }
 
                 if (!inv.kv_cache_only)
                 {
                     if (use_sparse)
                     {
-                        const CPUNativeQuantisedPackedWeights *iq_ptr =
-                            static_cast<const CPUNativeQuantisedPackedWeights *>(inv.idx_q_b.floating_data);
-                        CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(q_ln, q_ln_q8, M, H);
-                        if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                                q_ln_q8, M, H, &iq_ptr, &idx_q, 1,
-                                inv.verifier_serial_mode, shared_partials))
+                        if (can_fuse_team)
                         {
-                            team_failed.store(true, std::memory_order_relaxed);
+                            const CPUNativeQuantisedPackedWeights *iq_ptr =
+                                static_cast<const CPUNativeQuantisedPackedWeights *>(inv.idx_q_b.floating_data);
+                            if (!projectInTeam(q_ln, q_ln_q8, M, H, &iq_ptr, &idx_q, 1,
+                                               inv.verifier_serial_mode, shared_partials))
+                            {
+                                team_failed.store(true, std::memory_order_relaxed);
+                            }
+                        }
+                        else
+                        {
+                            matmulRows(q_ln, inv.idx_q_b, idx_q, M, inv.verifier_serial_mode, scratch);
                         }
                         matmulRows(cur, inv.idx_proj, idx_w, M, inv.verifier_serial_mode, scratch, false,
                                    1.0f / std::sqrt(static_cast<float>(inv.idx_heads * inv.idx_dim)));
@@ -2626,11 +3403,11 @@ namespace llaminar2::cpu::nemochonk
                             if (causal_len <= inv.idx_top_k)
                                 continue;
                             std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(causal_len));
-                            const float *iq_t = idx_q + static_cast<std::size_t>(t) * inv.idx_heads * inv.idx_dim;
-                            const float *iw_t = idx_w + static_cast<std::size_t>(t) * inv.idx_heads;
+                            const float *iq_t = idx_q + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_heads) * static_cast<std::size_t>(inv.idx_dim);
+                            const float *iw_t = idx_w + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_heads);
                             for (int ik = 0; ik < causal_len; ++ik)
                             {
-                                const float *ik_vec = inv.idx_k_cache + static_cast<std::size_t>(ik) * inv.idx_dim;
+                                const float *ik_vec = inv.idx_k_cache + static_cast<std::size_t>(ik) * static_cast<std::size_t>(inv.idx_dim);
                                 float sc = 0.0f;
                                 for (int h = 0; h < inv.idx_heads; ++h)
                                 {
@@ -2659,17 +3436,17 @@ namespace llaminar2::cpu::nemochonk
                         const int causal_len = past + t + 1;
                         const bool row_sparse = use_sparse && (causal_len > inv.idx_top_k);
                         const int n_attend = row_sparse ? inv.idx_top_k : causal_len;
-                        const int *sel_t = row_sparse ? (selected_all + static_cast<std::size_t>(t) * inv.idx_top_k) : nullptr;
+                        const int *sel_t = row_sparse ? (selected_all + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_top_k)) : nullptr;
                         if (tl_logits.size() < static_cast<std::size_t>(n_attend))
                             tl_logits.resize(static_cast<std::size_t>(n_attend));
 
-                        const float *qh_vec = Q + (static_cast<std::size_t>(t) * qh + h) * hd;
-                        float *oh_vec = attn_out + (static_cast<std::size_t>(t) * qh + h) * hd;
+                        const float *qh_vec = Q + (static_cast<std::size_t>(t) * static_cast<std::size_t>(qh) + static_cast<std::size_t>(h)) * static_cast<std::size_t>(hd);
+                        float *oh_vec = attn_out + (static_cast<std::size_t>(t) * static_cast<std::size_t>(qh) + static_cast<std::size_t>(h)) * static_cast<std::size_t>(hd);
                         float max_v = -std::numeric_limits<float>::infinity();
                         for (int i = 0; i < n_attend; ++i)
                         {
                             const int ik = row_sparse ? sel_t[i] : i;
-                            const float *kv_k = inv.kv_k_cache + static_cast<std::size_t>(ik) * hd;
+                            const float *kv_k = inv.kv_k_cache + static_cast<std::size_t>(ik) * static_cast<std::size_t>(hd);
                             const float s = dot16LaneFP32(qh_vec, kv_k, hd) * attn_scale;
                             tl_logits[static_cast<std::size_t>(i)] = s;
                             if (s > max_v)
@@ -2688,7 +3465,7 @@ namespace llaminar2::cpu::nemochonk
                         {
                             const float w = tl_logits[static_cast<std::size_t>(i)] * inv_sum;
                             const int ik = row_sparse ? sel_t[i] : i;
-                            const float *kv_v = inv.kv_v_cache + static_cast<std::size_t>(ik) * hd;
+                            const float *kv_v = inv.kv_v_cache + static_cast<std::size_t>(ik) * static_cast<std::size_t>(hd);
                             int d = 0;
 #if defined(__AVX512F__)
                             const __m512 vw = _mm512_set1_ps(w);
@@ -2704,12 +3481,17 @@ namespace llaminar2::cpu::nemochonk
                         }
                     }
 
-                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(attn_out, attn_q8, M, q_dim);
-                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                            attn_q8, M, q_dim, &wo_ptr, &wo_out, 1,
-                            inv.verifier_serial_mode, shared_partials))
+                    if (can_fuse_team)
                     {
-                        team_failed.store(true, std::memory_order_relaxed);
+                        if (!projectInTeam(attn_out, attn_q8, M, q_dim, &wo_ptr, &wo_out, 1,
+                                           inv.verifier_serial_mode, shared_partials))
+                        {
+                            team_failed.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    else
+                    {
+                        matmulRows(attn_out, inv.wo, inv.mixer_out, M, inv.verifier_serial_mode, scratch);
                     }
                 }
             };
@@ -2728,8 +3510,8 @@ namespace llaminar2::cpu::nemochonk
             return;
         }
 
-        // Prefill / non-CPUNativeQuantised fallback path
-        applyPrevEpilogue(inv.prev_epilogue, inv.streams, M, H, 768, inv.verifier_serial_mode, scratch);
+        // Mixed CPUNativeQuantised + non-floating fallback path
+        applyPrevEpilogue(inv.prev_epilogue, inv.streams, M, H, D_latent, inv.verifier_serial_mode, scratch);
         if (inv.is_mtp_plain_residual)
         {
             for (int m = 0; m < M; ++m)
@@ -2765,7 +3547,6 @@ namespace llaminar2::cpu::nemochonk
             matmulRowsBundle(cur, M, H, qkv_mats, qkv_outs, 4, inv.verifier_serial_mode, scratch);
         }
 
-        // Append K, V, and LayerNormed idx_k to caches
         for (int t = 0; t < M; ++t)
         {
             const int pos = past + t;
@@ -2843,8 +3624,6 @@ namespace llaminar2::cpu::nemochonk
         float *attn_out = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(q_dim));
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
         const int total_th = M * qh;
-
-        // Single OpenMP region over all (t, h) pairs with SIMD Q·K and SIMD V accumulation!
         auto do_attn = [&]() {
             thread_local std::vector<float> tl_logits;
             #pragma omp for schedule(dynamic, 1)
@@ -3293,138 +4072,6 @@ namespace llaminar2::cpu::nemochonk
             Q8_1Block *act_q8 = nullptr;
         };
 
-        PreparedFusedMoEBatch prepareFusedMoEBatch(
-            std::span<const ActiveExpertPair> batch,
-            const Q8_1Block *latent_q8,
-            const int *route_expert_ids,
-            float *route_outputs,
-            int M,
-            int E,
-            int K,
-            int D,
-            int F_exp,
-            BumpScratch &scratch)
-        {
-            PreparedFusedMoEBatch plan{};
-            if (batch.empty() || !latent_q8 || M <= 0 || E <= 0 || K <= 0 || D <= 0)
-                return plan;
-
-            const int nb = static_cast<int>(batch.size());
-            const int total_routes = M * K;
-            int f_common = F_exp;
-            for (int b = 0; b < nb; ++b)
-            {
-                const auto &ep = batch[static_cast<std::size_t>(b)];
-                if (ep.up.rows <= 0 || ep.down.rows <= 0)
-                    continue;
-                if (f_common <= 0)
-                    f_common = ep.up.rows;
-                if (!isValidCPUNativeQuantised(ep.up, D) ||
-                    !isValidCPUNativeQuantised(ep.down, f_common) ||
-                    ep.up.rows != f_common || ep.down.rows != D)
-                {
-                    return plan; // Caller falls back to generic runRoutedExpertBatch
-                }
-            }
-            if (f_common <= 0)
-                return plan;
-
-            const std::size_t tmp_mark = scratch.mark();
-            int *eid_to_batch = scratch.alloc<int>(static_cast<std::size_t>(E));
-            std::fill(eid_to_batch, eid_to_batch + E, -1);
-            for (int b = 0; b < nb; ++b)
-            {
-                const int eid = batch[static_cast<std::size_t>(b)].expert_id;
-                if (eid >= 0 && eid < E &&
-                    batch[static_cast<std::size_t>(b)].up.rows == f_common &&
-                    batch[static_cast<std::size_t>(b)].down.rows == D)
-                {
-                    eid_to_batch[eid] = b;
-                }
-            }
-
-            int *counts = scratch.alloc<int>(static_cast<std::size_t>(nb));
-            std::memset(counts, 0, static_cast<std::size_t>(nb) * sizeof(int));
-            int matched_routes = 0;
-            for (int r = 0; r < total_routes; ++r)
-            {
-                const int eid = route_expert_ids[r];
-                if (eid >= 0 && eid < E && eid_to_batch[eid] >= 0)
-                {
-                    ++counts[eid_to_batch[eid]];
-                    ++matched_routes;
-                }
-            }
-            if (matched_routes == 0)
-            {
-                scratch.rewind(tmp_mark);
-                plan.valid = true;
-                return plan;
-            }
-
-            int *offsets = scratch.alloc<int>(static_cast<std::size_t>(nb) + 1u);
-            int *cursors = scratch.alloc<int>(static_cast<std::size_t>(nb));
-            offsets[0] = 0;
-            for (int b = 0; b < nb; ++b)
-            {
-                cursors[b] = offsets[b];
-                offsets[b + 1] = offsets[b] + counts[b];
-            }
-            int *slot_list = scratch.alloc<int>(static_cast<std::size_t>(matched_routes));
-            for (int r = 0; r < total_routes; ++r)
-            {
-                const int eid = route_expert_ids[r];
-                if (eid >= 0 && eid < E)
-                {
-                    const int b = eid_to_batch[eid];
-                    if (b >= 0)
-                        slot_list[cursors[b]++] = r;
-                }
-            }
-
-            // Copy expert-ordered descriptor metadata into persistent scratch allocations
-            const int f_blocks = (f_common + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
-            const int d_blocks = (D + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
-            const int slice_cap = std::min(PreparedFusedMoEBatch::kSliceMax, matched_routes);
-
-            plan.up_q8_ptrs = scratch.alloc<const Q8_1Block *>(static_cast<std::size_t>(matched_routes));
-            plan.up_ptrs = scratch.alloc<const CPUNativeQuantisedPackedWeights *>(static_cast<std::size_t>(matched_routes));
-            plan.up_outs = scratch.alloc<float *>(static_cast<std::size_t>(matched_routes));
-            plan.dn_q8_ptrs = scratch.alloc<const Q8_1Block *>(static_cast<std::size_t>(matched_routes));
-            plan.dn_ptrs = scratch.alloc<const CPUNativeQuantisedPackedWeights *>(static_cast<std::size_t>(matched_routes));
-            plan.dn_outs = scratch.alloc<float *>(static_cast<std::size_t>(matched_routes));
-            plan.up_buf = scratch.alloc<float>(static_cast<std::size_t>(slice_cap) * static_cast<std::size_t>(f_common));
-            plan.act_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(slice_cap) * static_cast<std::size_t>(f_blocks));
-
-            int out_idx = 0;
-            for (int b = 0; b < nb; ++b)
-            {
-                const auto &ep = batch[static_cast<std::size_t>(b)];
-                const auto *up_p = static_cast<const CPUNativeQuantisedPackedWeights *>(ep.up.floating_data);
-                const auto *dn_p = static_cast<const CPUNativeQuantisedPackedWeights *>(ep.down.floating_data);
-                for (int idx = offsets[b]; idx < offsets[b + 1]; ++idx)
-                {
-                    const int slot = slot_list[idx];
-                    const int m = slot / K;
-                    const int local = out_idx % PreparedFusedMoEBatch::kSliceMax;
-                    plan.up_q8_ptrs[out_idx] = latent_q8 + static_cast<std::size_t>(m) * static_cast<std::size_t>(d_blocks);
-                    plan.up_ptrs[out_idx] = up_p;
-                    plan.up_outs[out_idx] = plan.up_buf + static_cast<std::size_t>(local) * static_cast<std::size_t>(f_common);
-                    plan.dn_q8_ptrs[out_idx] = plan.act_q8 + static_cast<std::size_t>(local) * static_cast<std::size_t>(f_blocks);
-                    plan.dn_ptrs[out_idx] = dn_p;
-                    plan.dn_outs[out_idx] = route_outputs + static_cast<std::size_t>(slot) * static_cast<std::size_t>(D);
-                    ++out_idx;
-                }
-            }
-            plan.n_fused = out_idx;
-            plan.f_common = f_common;
-            plan.f_blocks = f_blocks;
-            plan.d_blocks = d_blocks;
-            plan.all_same_m0 = (M == 1);
-            plan.valid = true;
-            return plan;
-        }
-
         void executePreparedFusedMoEBatchInTeam(
             const PreparedFusedMoEBatch &plan,
             const Q8_1Block *latent_q8,
@@ -3459,6 +4106,339 @@ namespace llaminar2::cpu::nemochonk
                 }
             }
         }
+
+        // Pre-allocated workspace for zero-allocation in-team plan population (used when routing
+        // runs inside Wave-A for resident MoE so the entire megakernel executes in 1 OpenMP team).
+        struct PreallocMoEPlanStorage
+        {
+            int *eid_to_batch = nullptr; // [E]
+            int *counts = nullptr;       // [E]
+            int *offsets = nullptr;      // [E + 1]
+            int *cursors = nullptr;      // [E]
+            int *slot_list = nullptr;    // [total_routes]
+            int *order = nullptr;        // [E]
+            // Optional fused M1 / verifier descriptor arrays (only allocated when !use_ep_prefill)
+            const Q8_1Block **up_q8_ptrs = nullptr;
+            const CPUNativeQuantisedPackedWeights **up_ptrs = nullptr;
+            float **up_outs = nullptr;
+            const Q8_1Block **dn_q8_ptrs = nullptr;
+            const CPUNativeQuantisedPackedWeights **dn_ptrs = nullptr;
+            float **dn_outs = nullptr;
+            float *up_buf = nullptr;
+            Q8_1Block *act_q8 = nullptr;
+        };
+
+        struct PreparedExpertParallelBatch
+        {
+            bool all_cpu_nq = false;
+            int n_active = 0;
+            int *order = nullptr;     // [n_active] batch indices sorted descending by counts[b] (LPT)
+            int *counts = nullptr;    // [nb]
+            int *offsets = nullptr;   // [nb + 1]
+            int *slot_list = nullptr; // [matched_routes]
+        };
+
+        PreallocMoEPlanStorage allocateMoEPlanStorage(
+            int E, int total_routes, int f_exp, bool need_fused_descs, BumpScratch &scratch)
+        {
+            PreallocMoEPlanStorage st{};
+            const std::size_t e_sz = static_cast<std::size_t>(std::max(1, E));
+            const std::size_t r_sz = static_cast<std::size_t>(std::max(1, total_routes));
+            st.eid_to_batch = scratch.alloc<int>(e_sz);
+            st.counts = scratch.alloc<int>(e_sz);
+            st.offsets = scratch.alloc<int>(e_sz + 1u);
+            st.cursors = scratch.alloc<int>(e_sz);
+            st.slot_list = scratch.alloc<int>(r_sz);
+            st.order = scratch.alloc<int>(e_sz);
+            if (need_fused_descs && f_exp > 0)
+            {
+                const int f_blocks = (f_exp + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+                const int slice_cap = std::min(PreparedFusedMoEBatch::kSliceMax, std::max(1, total_routes));
+                st.up_q8_ptrs = scratch.alloc<const Q8_1Block *>(r_sz);
+                st.up_ptrs = scratch.alloc<const CPUNativeQuantisedPackedWeights *>(r_sz);
+                st.up_outs = scratch.alloc<float *>(r_sz);
+                st.dn_q8_ptrs = scratch.alloc<const Q8_1Block *>(r_sz);
+                st.dn_ptrs = scratch.alloc<const CPUNativeQuantisedPackedWeights *>(r_sz);
+                st.dn_outs = scratch.alloc<float *>(r_sz);
+                st.up_buf = scratch.alloc<float>(static_cast<std::size_t>(slice_cap) * static_cast<std::size_t>(f_exp));
+                st.act_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(slice_cap) * static_cast<std::size_t>(f_blocks));
+            }
+            return st;
+        }
+
+        PreparedExpertParallelBatch buildExpertParallelBatchInPlace(
+            std::span<const ActiveExpertPair> batch,
+            const int *route_expert_ids,
+            int M,
+            int E,
+            int K,
+            int D,
+            int F_exp,
+            const PreallocMoEPlanStorage &st) noexcept
+        {
+            PreparedExpertParallelBatch plan{};
+            const int nb = static_cast<int>(batch.size());
+            if (nb <= 0 || nb > E || M <= 0 || E <= 0 || K <= 0 || D <= 0)
+                return plan;
+
+            std::fill(st.eid_to_batch, st.eid_to_batch + E, -1);
+            for (int b = 0; b < nb; ++b)
+            {
+                const auto &ep = batch[static_cast<std::size_t>(b)];
+                if (ep.up.rows <= 0 || ep.down.rows <= 0)
+                    continue;
+                const int f_e = ep.up.rows > 0 ? ep.up.rows : F_exp;
+                if (!isValidCPUNativeQuantised(ep.up, D) ||
+                    !isValidCPUNativeQuantised(ep.down, f_e) ||
+                    ep.down.rows != D)
+                {
+                    return plan;
+                }
+                if (ep.expert_id >= 0 && ep.expert_id < E)
+                    st.eid_to_batch[ep.expert_id] = b;
+            }
+
+            std::memset(st.counts, 0, static_cast<std::size_t>(nb) * sizeof(int));
+            const int total_routes = M * K;
+            int matched = 0;
+            for (int r = 0; r < total_routes; ++r)
+            {
+                const int eid = route_expert_ids[r];
+                if (eid >= 0 && eid < E)
+                {
+                    const int b = st.eid_to_batch[eid];
+                    if (b >= 0)
+                    {
+                        ++st.counts[b];
+                        ++matched;
+                    }
+                }
+            }
+            plan.all_cpu_nq = true;
+            if (matched == 0)
+                return plan;
+
+            st.offsets[0] = 0;
+            int n_active = 0;
+            for (int b = 0; b < nb; ++b)
+            {
+                st.cursors[b] = st.offsets[b];
+                st.offsets[b + 1] = st.offsets[b] + st.counts[b];
+                if (st.counts[b] > 0)
+                    st.order[n_active++] = b;
+            }
+            for (int r = 0; r < total_routes; ++r)
+            {
+                const int eid = route_expert_ids[r];
+                if (eid >= 0 && eid < E)
+                {
+                    const int b = st.eid_to_batch[eid];
+                    if (b >= 0)
+                        st.slot_list[st.cursors[b]++] = r;
+                }
+            }
+            // Longest Processing Time (LPT) first: schedule highest-multiplicity experts first
+            // so dynamic scheduling eliminates tail stragglers across cores.
+            std::sort(st.order, st.order + n_active, [&](int a, int b) {
+                return st.counts[a] > st.counts[b];
+            });
+            plan.n_active = n_active;
+            plan.order = st.order;
+            plan.counts = st.counts;
+            plan.offsets = st.offsets;
+            plan.slot_list = st.slot_list;
+            return plan;
+        }
+
+        PreparedFusedMoEBatch buildFusedMoEBatchInPlace(
+            std::span<const ActiveExpertPair> batch,
+            const Q8_1Block *latent_q8,
+            const int *route_expert_ids,
+            float *route_outputs,
+            int M,
+            int E,
+            int K,
+            int D,
+            int F_exp,
+            const PreallocMoEPlanStorage &st) noexcept
+        {
+            PreparedFusedMoEBatch plan{};
+            const int nb = static_cast<int>(batch.size());
+            if (nb <= 0 || nb > E || !latent_q8 || !st.up_q8_ptrs || M <= 0 || E <= 0 || K <= 0 || D <= 0)
+                return plan;
+
+            int f_common = F_exp;
+            for (int b = 0; b < nb; ++b)
+            {
+                const auto &ep = batch[static_cast<std::size_t>(b)];
+                if (ep.up.rows <= 0 || ep.down.rows <= 0)
+                    continue;
+                if (f_common <= 0)
+                    f_common = ep.up.rows;
+                if (!isValidCPUNativeQuantised(ep.up, D) ||
+                    !isValidCPUNativeQuantised(ep.down, f_common) ||
+                    ep.up.rows != f_common || ep.down.rows != D)
+                {
+                    return plan;
+                }
+            }
+            if (f_common <= 0 || (F_exp > 0 && f_common != F_exp))
+                return plan;
+
+            std::fill(st.eid_to_batch, st.eid_to_batch + E, -1);
+            for (int b = 0; b < nb; ++b)
+            {
+                const auto &ep = batch[static_cast<std::size_t>(b)];
+                if (ep.expert_id >= 0 && ep.expert_id < E && ep.up.rows == f_common && ep.down.rows == D)
+                    st.eid_to_batch[ep.expert_id] = b;
+            }
+            std::memset(st.counts, 0, static_cast<std::size_t>(nb) * sizeof(int));
+            const int total_routes = M * K;
+            int matched = 0;
+            for (int r = 0; r < total_routes; ++r)
+            {
+                const int eid = route_expert_ids[r];
+                if (eid >= 0 && eid < E && st.eid_to_batch[eid] >= 0)
+                {
+                    ++st.counts[st.eid_to_batch[eid]];
+                    ++matched;
+                }
+            }
+            if (matched == 0)
+            {
+                plan.valid = true;
+                return plan;
+            }
+
+            st.offsets[0] = 0;
+            for (int b = 0; b < nb; ++b)
+            {
+                st.cursors[b] = st.offsets[b];
+                st.offsets[b + 1] = st.offsets[b] + st.counts[b];
+            }
+            for (int r = 0; r < total_routes; ++r)
+            {
+                const int eid = route_expert_ids[r];
+                if (eid >= 0 && eid < E)
+                {
+                    const int b = st.eid_to_batch[eid];
+                    if (b >= 0)
+                        st.slot_list[st.cursors[b]++] = r;
+                }
+            }
+
+            const int f_blocks = (f_common + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+            const int d_blocks = (D + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+            plan.up_q8_ptrs = st.up_q8_ptrs;
+            plan.up_ptrs = st.up_ptrs;
+            plan.up_outs = st.up_outs;
+            plan.dn_q8_ptrs = st.dn_q8_ptrs;
+            plan.dn_ptrs = st.dn_ptrs;
+            plan.dn_outs = st.dn_outs;
+            plan.up_buf = st.up_buf;
+            plan.act_q8 = st.act_q8;
+
+            int out_idx = 0;
+            for (int b = 0; b < nb; ++b)
+            {
+                const auto &ep = batch[static_cast<std::size_t>(b)];
+                const auto *up_p = static_cast<const CPUNativeQuantisedPackedWeights *>(ep.up.floating_data);
+                const auto *dn_p = static_cast<const CPUNativeQuantisedPackedWeights *>(ep.down.floating_data);
+                for (int idx = st.offsets[b]; idx < st.offsets[b + 1]; ++idx)
+                {
+                    const int slot = st.slot_list[idx];
+                    const int m = slot / K;
+                    const int local = out_idx % PreparedFusedMoEBatch::kSliceMax;
+                    plan.up_q8_ptrs[out_idx] = latent_q8 + static_cast<std::size_t>(m) * static_cast<std::size_t>(d_blocks);
+                    plan.up_ptrs[out_idx] = up_p;
+                    plan.up_outs[out_idx] = plan.up_buf + static_cast<std::size_t>(local) * static_cast<std::size_t>(f_common);
+                    plan.dn_q8_ptrs[out_idx] = plan.act_q8 + static_cast<std::size_t>(local) * static_cast<std::size_t>(f_blocks);
+                    plan.dn_ptrs[out_idx] = dn_p;
+                    plan.dn_outs[out_idx] = route_outputs + static_cast<std::size_t>(slot) * static_cast<std::size_t>(D);
+                    ++out_idx;
+                }
+            }
+            plan.n_fused = out_idx;
+            plan.f_common = f_common;
+            plan.f_blocks = f_blocks;
+            plan.d_blocks = d_blocks;
+            plan.all_same_m0 = (M == 1);
+            plan.valid = true;
+            return plan;
+        }
+
+        // Expert-parallel routed MoE prefill inside an active OpenMP team (ZERO nested forks,
+        // ZERO activation re-quantization, persistent outer AMXWorkerRegionGuard):
+        // Each core owns whole experts end-to-end (gather latent_q8 -> up -> clampedReluSqr->Q8_1 -> down -> scatter),
+        // keeping the entire activated hidden tile L1/L2-resident and avoiding M=2 double weight reads.
+        void executeExpertParallelBatchInTeam(
+            std::span<const ActiveExpertPair> batch,
+            const PreparedExpertParallelBatch &plan,
+            const Q8_1Block *latent_q8,
+            float *route_outputs,
+            int K,
+            int D,
+            float relu_clamp,
+            std::atomic<bool> &team_failed) noexcept
+        {
+            if (!plan.all_cpu_nq || plan.n_active <= 0)
+                return;
+            const int d_blocks = (D + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+
+            thread_local std::vector<Q8_1Block> tl_in_q8;
+            thread_local std::vector<float> tl_up_buf;
+            thread_local std::vector<Q8_1Block> tl_act_q8;
+            thread_local std::vector<float> tl_dn_buf;
+
+            #pragma omp for schedule(dynamic, 1)
+            for (int oi = 0; oi < plan.n_active; ++oi)
+            {
+                const int b = plan.order[oi];
+                const int n_tok = plan.counts[b];
+                const int *slots_b = plan.slot_list + plan.offsets[b];
+                const auto &ep = batch[static_cast<std::size_t>(b)];
+                const auto *up_p = static_cast<const CPUNativeQuantisedPackedWeights *>(ep.up.floating_data);
+                const auto *dn_p = static_cast<const CPUNativeQuantisedPackedWeights *>(ep.down.floating_data);
+                const int f_e = up_p->N;
+                const int f_blocks = (f_e + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+
+                const std::size_t in_need = static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(d_blocks);
+                const std::size_t up_need = static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(f_e);
+                const std::size_t act_need = static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(f_blocks);
+                const std::size_t dn_need = static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(D);
+                if (tl_in_q8.size() < in_need) tl_in_q8.resize(in_need);
+                if (tl_up_buf.size() < up_need) tl_up_buf.resize(up_need);
+                if (tl_act_q8.size() < act_need) tl_act_q8.resize(act_need);
+                if (tl_dn_buf.size() < dn_need) tl_dn_buf.resize(dn_need);
+
+                for (int r = 0; r < n_tok; ++r)
+                {
+                    const int m = slots_b[r] / K;
+                    std::memcpy(tl_in_q8.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(d_blocks),
+                                latent_q8 + static_cast<std::size_t>(m) * static_cast<std::size_t>(d_blocks),
+                                static_cast<std::size_t>(d_blocks) * sizeof(Q8_1Block));
+                }
+                if (!CPUNativeQuantisedGemmKernel::projectPrequantizedSingleThread(
+                        tl_in_q8.data(), n_tok, D, *up_p, tl_up_buf.data(), /*caller_holds_amx_guard=*/true))
+                {
+                    team_failed.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+                applyClampedReluSqrToQ8_1Serial(tl_up_buf.data(), tl_act_q8.data(), n_tok, f_e, relu_clamp);
+                if (!CPUNativeQuantisedGemmKernel::projectPrequantizedSingleThread(
+                        tl_act_q8.data(), n_tok, f_e, *dn_p, tl_dn_buf.data(), /*caller_holds_amx_guard=*/true))
+                {
+                    team_failed.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+                for (int r = 0; r < n_tok; ++r)
+                {
+                    std::memcpy(route_outputs + static_cast<std::size_t>(slots_b[r]) * static_cast<std::size_t>(D),
+                                tl_dn_buf.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(D),
+                                static_cast<std::size_t>(D) * sizeof(float));
+                }
+            }
+        }
     } // namespace
 
     void executeFFNMoE(
@@ -3472,34 +4452,42 @@ namespace llaminar2::cpu::nemochonk
 
         BumpScratch scratch(inv.scratch, inv.scratch_bytes);
         float *cur = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
-        if (inv.is_mtp_plain_residual)
-        {
+
+        auto apply_ffn_residual_norm_in_team = [&]() {
+            #pragma omp for schedule(static)
             for (int m = 0; m < M; ++m)
             {
-                float *res = inv.streams + static_cast<std::size_t>(m) * H;
-                const float *ao = inv.attn_out + static_cast<std::size_t>(m) * H;
-                addVectorInPlace(res, ao, H);
-                rmsNormRow(res, inv.ffn_norm_w, cur + static_cast<std::size_t>(m) * H, H, inv.rms_eps);
+                if (inv.is_mtp_plain_residual)
+                {
+                    float *res = inv.streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                    const float *ao = inv.attn_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                    addVectorInPlace(res, ao, H);
+                    rmsNormRow(res, inv.ffn_norm_w, cur + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H, inv.rms_eps);
+                }
+                else
+                {
+                    applyWideResWriteRow(inv.streams, inv.hc_attn_mix, inv.hc_attn_write, inv.attn_out, m, H);
+                    applyWideResReadNormRow(inv.streams, inv.hc_ffn_read, inv.ffn_norm_w, cur, m, H, inv.rms_eps);
+                }
             }
-        }
-        else
-        {
-            applyWideResWrite(inv.streams, inv.hc_attn_mix, inv.hc_attn_write, inv.attn_out, M, H);
-            applyWideResReadNorm(inv.streams, inv.hc_ffn_read, inv.ffn_norm_w, cur, M, H, inv.rms_eps);
-        }
+        };
 
         if (!inv.is_moe)
         {
             const int f = inv.dense_up.rows;
             float *hidden = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(f));
-            if ((M == 1 || inv.verifier_serial_mode) &&
+            const bool dense_cpunq =
                 isValidCPUNativeQuantised(inv.dense_up, H) &&
-                isValidCPUNativeQuantised(inv.dense_down, f))
+                isValidCPUNativeQuantised(inv.dense_down, f);
+            const bool dense_any_nq =
+                (inv.dense_up.encoding == MatrixEncoding::CPUNativeQuantised) ||
+                (inv.dense_down.encoding == MatrixEncoding::CPUNativeQuantised);
+            if (dense_cpunq)
             {
                 const int h_blocks = (H + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
                 const int f_blocks = (f + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
-                Q8_1Block *cur_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * h_blocks);
-                Q8_1Block *act_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * f_blocks);
+                Q8_1Block *cur_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(h_blocks));
+                Q8_1Block *act_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(f_blocks));
                 const std::span<float> shared_partials = ensureSharedPartialSpan(scratch, M);
                 const CPUNativeQuantisedPackedWeights *up_ptr =
                     static_cast<const CPUNativeQuantisedPackedWeights *>(inv.dense_up.floating_data);
@@ -3509,23 +4497,59 @@ namespace llaminar2::cpu::nemochonk
                 std::atomic<bool> team_failed{false};
 
                 auto run_dense_team = [&]() {
-                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(cur, cur_q8, M, H);
-                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                            cur_q8, M, H, &up_ptr, &hidden, 1, inv.verifier_serial_mode, shared_partials))
+                    llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+                    apply_ffn_residual_norm_in_team();
+                    if (!projectInTeam(cur, cur_q8, M, H, &up_ptr, &hidden, 1,
+                                       inv.verifier_serial_mode, shared_partials))
                     {
                         team_failed.store(true, std::memory_order_relaxed);
                     }
-                    applyClampedReluSqrToQ8_1(hidden, act_q8, M, f, inv.relu_clamp);
-                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                            act_q8, M, f, &dn_ptr, &dn_out, 1, inv.verifier_serial_mode, shared_partials))
+                    if (!inv.verifier_serial_mode && M >= 3)
                     {
-                        team_failed.store(true, std::memory_order_relaxed);
+                        applyClampedReluSqrParallel(hidden, static_cast<std::size_t>(M) * static_cast<std::size_t>(f), inv.relu_clamp);
+                        if (!projectInTeam(hidden, act_q8, M, f, &dn_ptr, &dn_out, 1, false, shared_partials))
+                            team_failed.store(true, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        applyClampedReluSqrToQ8_1(hidden, act_q8, M, f, inv.relu_clamp);
+                        if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
+                                act_q8, M, f, &dn_ptr, &dn_out, 1, inv.verifier_serial_mode, shared_partials))
+                        {
+                            team_failed.store(true, std::memory_order_relaxed);
+                        }
                     }
                 };
                 OMP_WORKSHARE_REGION(run_dense_team);
                 if (team_failed.load(std::memory_order_relaxed))
                     throw std::runtime_error("CPUNemoChonkMegakernels: fused dense FFN projection failed");
                 return;
+            }
+            if (!dense_any_nq)
+            {
+                auto run_dense_float_team = [&]() {
+                    apply_ffn_residual_norm_in_team();
+                    matmulRows(cur, inv.dense_up, hidden, M, inv.verifier_serial_mode, scratch);
+                    applyClampedReluSqrParallel(hidden, static_cast<std::size_t>(M) * static_cast<std::size_t>(f), inv.relu_clamp);
+                    matmulRows(hidden, inv.dense_down, inv.output_buf, M, inv.verifier_serial_mode, scratch);
+                };
+                OMP_WORKSHARE_REGION(run_dense_float_team);
+                return;
+            }
+            // Mixed CPUNativeQuantised + floating dense fallback
+            if (inv.is_mtp_plain_residual)
+            {
+                for (int m = 0; m < M; ++m)
+                {
+                    float *res = inv.streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                    addVectorInPlace(res, inv.attn_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H);
+                    rmsNormRow(res, inv.ffn_norm_w, cur + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H, inv.rms_eps);
+                }
+            }
+            else
+            {
+                applyWideResWrite(inv.streams, inv.hc_attn_mix, inv.hc_attn_write, inv.attn_out, M, H);
+                applyWideResReadNorm(inv.streams, inv.hc_ffn_read, inv.ffn_norm_w, cur, M, H, inv.rms_eps);
             }
             matmulRows(cur, inv.dense_up, hidden, M, inv.verifier_serial_mode, scratch);
             runActivatedDownProjection(hidden, inv.dense_down, inv.output_buf, M, f, inv.relu_clamp,
@@ -3541,8 +4565,9 @@ namespace llaminar2::cpu::nemochonk
         const int K = inv.top_k;
         const float *sc_in = inv.shortcut_in ? inv.shortcut_in : cur;
         const std::size_t total_routes = static_cast<std::size_t>(M) * static_cast<std::size_t>(K);
+        const bool ssd_backed = (storage_ctx && storage_ctx->storage_cache &&
+                                 storage_ctx->storage_cache->managesLayer(storage_ctx->layer_idx));
 
-        // 1. Obtain exact routing (reuse pre-mixer shortcut handoff if valid, else compute now)
         int *route_ids = scratch.alloc<int>(total_routes);
         float *route_wts = scratch.alloc<float>(total_routes);
         bool reused_handoff = false;
@@ -3555,8 +4580,43 @@ namespace llaminar2::cpu::nemochonk
             storage_ctx->handoff->valid = false;
             reused_handoff = true;
         }
-        else
+
+        const int f_sh = inv.shared_up.rows;
+        const bool router_floating =
+            (inv.router_w.encoding == MatrixEncoding::FP32 ||
+             inv.router_w.encoding == MatrixEncoding::FP16 ||
+             inv.router_w.encoding == MatrixEncoding::BF16) &&
+            inv.router_w.cols == H;
+        const bool router_cpunq = isValidCPUNativeQuantised(inv.router_w, H);
+        const bool can_fuse_moe =
+            isValidCPUNativeQuantised(inv.shared_up, H) &&
+            isValidCPUNativeQuantised(inv.shared_down, f_sh) &&
+            isValidCPUNativeQuantised(inv.latent_down, H) &&
+            (reused_handoff || router_floating || router_cpunq);
+
+        // If we cannot defer routing into Wave-A (either SSD-backed without handoff, so NVMe DMA must
+        // start before shared compute, or non-CPUNativeQuantised fallback), run residual+router now.
+        const bool defer_route_in_wave_a = can_fuse_moe && !ssd_backed && !reused_handoff;
+        bool did_pre_residual = false;
+        thread_local std::vector<int> unique_eids;
+
+        if (!reused_handoff && !defer_route_in_wave_a)
         {
+            if (inv.is_mtp_plain_residual)
+            {
+                for (int m = 0; m < M; ++m)
+                {
+                    float *res = inv.streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                    addVectorInPlace(res, inv.attn_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H);
+                    rmsNormRow(res, inv.ffn_norm_w, cur + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H, inv.rms_eps);
+                }
+            }
+            else
+            {
+                applyWideResWrite(inv.streams, inv.hc_attn_mix, inv.hc_attn_write, inv.attn_out, M, H);
+                applyWideResReadNorm(inv.streams, inv.hc_ffn_read, inv.ffn_norm_w, cur, M, H, inv.rms_eps);
+            }
+            did_pre_residual = true;
             computeRouterTopK(
                 sc_in, inv.router_w, inv.router_bias,
                 M, E, K, inv.expert_scale, inv.expert_norm, inv.router_bias_on_logits,
@@ -3568,114 +4628,221 @@ namespace llaminar2::cpu::nemochonk
             }
         }
 
-        // 2. If SSD-backed, initiate split acquisition / wave-0 prefetch BEFORE Shared Expert + latent_down
-        //    so NVMe DMA + repack overlaps ~29.3 MB of shared expert + latent_down compute!
-        const bool ssd_backed = (storage_ctx && storage_ctx->storage_cache &&
-                                 storage_ctx->storage_cache->managesLayer(storage_ctx->layer_idx));
-        thread_local std::vector<int> unique_eids;
-        collectUniqueExperts(route_ids, total_routes, E, unique_eids);
-
-        std::size_t max_pin = unique_eids.size();
+        // If SSD-backed, initiate split acquisition / wave-0 prefetch BEFORE Wave-A so NVMe DMA + repack
+        // overlaps WideRes + ~29.3 MB of shared expert + latent_down compute!
+        std::size_t max_pin = 0u;
         bool single_wave_split = false;
         CpuRoutedExpertStorageCache::SplitExpertAcquisition split_acq;
-        if (ssd_backed)
+        if (!defer_route_in_wave_a)
         {
-            max_pin = std::max<std::size_t>(1u, storage_ctx->storage_cache->maxBatchPinSlots(storage_ctx->layer_idx));
-            if (unique_eids.size() <= max_pin)
+            collectUniqueExperts(route_ids, total_routes, E, unique_eids);
+            max_pin = unique_eids.size();
+            if (ssd_backed)
             {
-                split_acq = storage_ctx->storage_cache->acquireLayerExpertsSplit(
-                    storage_ctx->layer_idx, unique_eids, storage_ctx->access_phase);
-                single_wave_split = true;
-            }
-            else if (!reused_handoff && storage_ctx->storage_cache->geometry().policy().exactPrefetchEnabled())
-            {
-                storage_ctx->storage_cache->prefetchExact(
-                    storage_ctx->layer_idx, std::span<const int>(unique_eids.data(), max_pin));
+                max_pin = std::max<std::size_t>(1u, storage_ctx->storage_cache->maxBatchPinSlots(storage_ctx->layer_idx));
+                if (unique_eids.size() <= max_pin)
+                {
+                    split_acq = storage_ctx->storage_cache->acquireLayerExpertsSplit(
+                        storage_ctx->layer_idx, unique_eids, storage_ctx->access_phase);
+                    single_wave_split = true;
+                }
+                else if (!reused_handoff && storage_ctx->storage_cache->geometry().policy().exactPrefetchEnabled())
+                {
+                    storage_ctx->storage_cache->prefetchExact(
+                        storage_ctx->layer_idx, std::span<const int>(unique_eids.data(), max_pin));
+                }
             }
         }
 
-        const int f_sh = inv.shared_up.rows;
         float *sh_h = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(f_sh));
         float *sh_out = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
         float *latent = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(D));
         float *route_outputs = scratch.alloc<float>(total_routes * static_cast<std::size_t>(D));
-        std::memset(route_outputs, 0, total_routes * static_cast<std::size_t>(D) * sizeof(float));
 
         const int d_blocks = (D + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
         Q8_1Block *latent_q8 = scratch.alloc<Q8_1Block>(
             static_cast<std::size_t>(M) * static_cast<std::size_t>(d_blocks));
 
-        thread_local std::vector<ActiveExpertPair> batch_pairs;
-
-        // Retained-team single-fork Wave-A (shared + latent_down + ready_hits/resident) and
-        // Wave-B (missed_batch after pending_misses.wait() with ZERO spinning during NVMe I/O!).
-        const bool can_fuse_moe =
-            (M == 1 || inv.verifier_serial_mode) &&
-            (!ssd_backed || single_wave_split) &&
-            isValidCPUNativeQuantised(inv.shared_up, H) &&
-            isValidCPUNativeQuantised(inv.shared_down, f_sh) &&
-            isValidCPUNativeQuantised(inv.latent_down, H);
+        ActiveExpertPair *batch_pairs_buf = scratch.alloc<ActiveExpertPair>(
+            static_cast<std::size_t>(std::max(1, E)));
+        int batch_pair_cnt = 0;
+        auto batch_pairs_span = [&]() noexcept {
+            return std::span<const ActiveExpertPair>(batch_pairs_buf, static_cast<std::size_t>(batch_pair_cnt));
+        };
+        bool reduced_done = false;
 
         if (can_fuse_moe)
         {
+            const bool use_ep_prefill = (M >= 2 && !inv.verifier_serial_mode);
             const int h_blocks = (H + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
             const int f_sh_blocks = (f_sh + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
-            Q8_1Block *cur_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * h_blocks);
+            Q8_1Block *cur_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(h_blocks));
             Q8_1Block *sc_q8 = (sc_in == cur)
                 ? cur_q8
-                : scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * h_blocks);
-            Q8_1Block *sh_act_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * f_sh_blocks);
-
-            batch_pairs.clear();
-            if (ssd_backed)
-            {
-                if (!split_acq.ready_hits.empty())
-                {
-                    for (const auto &tr : split_acq.ready_hits.experts())
-                        batch_pairs.push_back(pairFromPinnedTriple(tr, D, inv.expert_intermediate));
-                }
-            }
-            else
-            {
-                batch_pairs.reserve(unique_eids.size());
-                for (const int eid : unique_eids)
-                {
-                    const auto &up_e = inv.routed_up_exps[eid];
-                    const auto &dn_e = inv.routed_down_exps[eid];
-                    if (up_e.rows <= 0 || dn_e.rows <= 0)
-                        continue;
-                    batch_pairs.push_back(ActiveExpertPair{.expert_id = eid, .up = up_e, .down = dn_e});
-                }
-            }
+                : scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(h_blocks));
+            Q8_1Block *sh_act_q8 = scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(f_sh_blocks));
+            float *router_logits = defer_route_in_wave_a
+                ? scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(E))
+                : nullptr;
 
             const std::size_t wave_a_mark = scratch.mark();
-            PreparedFusedMoEBatch wave_a_plan{};
-            bool wave_a_fallback = false;
-            if (!batch_pairs.empty())
-            {
-                wave_a_plan = prepareFusedMoEBatch(
-                    batch_pairs, latent_q8, route_ids, route_outputs,
-                    M, E, K, D, inv.expert_intermediate, scratch);
-                wave_a_fallback = !wave_a_plan.valid;
-            }
-            const std::span<float> shared_partials = ensureSharedPartialSpan(scratch, M);
+            const PreallocMoEPlanStorage plan_storage = allocateMoEPlanStorage(
+                E, static_cast<int>(total_routes), inv.expert_intermediate, /*need_fused_descs=*/!use_ep_prefill, scratch);
 
+            batch_pair_cnt = 0;
+            PreparedFusedMoEBatch wave_a_fused{};
+            PreparedExpertParallelBatch wave_a_ep{};
+            bool wave_a_fallback = false;
+
+            if (!defer_route_in_wave_a)
+            {
+                if (ssd_backed)
+                {
+                    if (single_wave_split && !split_acq.ready_hits.empty())
+                    {
+                        for (const auto &tr : split_acq.ready_hits.experts())
+                        {
+                            if (batch_pair_cnt < E)
+                                batch_pairs_buf[batch_pair_cnt++] = pairFromPinnedTriple(tr, D, inv.expert_intermediate);
+                        }
+                    }
+                }
+                else
+                {
+                    for (const int eid : unique_eids)
+                    {
+                        const auto &up_e = inv.routed_up_exps[eid];
+                        const auto &dn_e = inv.routed_down_exps[eid];
+                        if (up_e.rows <= 0 || dn_e.rows <= 0)
+                            continue;
+                        if (batch_pair_cnt < E)
+                            batch_pairs_buf[batch_pair_cnt++] = ActiveExpertPair{.expert_id = eid, .up = up_e, .down = dn_e};
+                    }
+                }
+                if (batch_pair_cnt > 0)
+                {
+                    if (use_ep_prefill)
+                    {
+                        wave_a_ep = buildExpertParallelBatchInPlace(
+                            batch_pairs_span(), route_ids, M, E, K, D, inv.expert_intermediate, plan_storage);
+                        wave_a_fallback = !wave_a_ep.all_cpu_nq;
+                    }
+                    else
+                    {
+                        wave_a_fused = buildFusedMoEBatchInPlace(
+                            batch_pairs_span(), latent_q8, route_ids, route_outputs,
+                            M, E, K, D, inv.expert_intermediate, plan_storage);
+                        wave_a_fallback = !wave_a_fused.valid;
+                    }
+                }
+            }
+
+            const std::span<float> shared_partials = ensureSharedPartialSpan(scratch, M);
             const CPUNativeQuantisedPackedWeights *sh_up_ptr =
                 static_cast<const CPUNativeQuantisedPackedWeights *>(inv.shared_up.floating_data);
             const CPUNativeQuantisedPackedWeights *sh_dn_ptr =
                 static_cast<const CPUNativeQuantisedPackedWeights *>(inv.shared_down.floating_data);
             const CPUNativeQuantisedPackedWeights *lat_dn_ptr =
                 static_cast<const CPUNativeQuantisedPackedWeights *>(inv.latent_down.floating_data);
+            const CPUNativeQuantisedPackedWeights *router_ptr = router_cpunq
+                ? static_cast<const CPUNativeQuantisedPackedWeights *>(inv.router_w.floating_data)
+                : nullptr;
+            const bool can_reduce_in_wave_a =
+                (!ssd_backed) || (single_wave_split && split_acq.pending_misses.empty());
             std::atomic<bool> team_failed{false};
 
-            // Wave-A retained team: 1 fork covers shared_up + latent_down + shared_down + latent_q8 + ready_hits!
+            // Wave-A retained team: strictly 1 OpenMP fork covers WideRes + (optional resident router) +
+            // shared_up/latent_down/shared_down + latent_q8 + all resident/ready_hit routed experts +
+            // weighted reduction (when resident or 100% cache hit)!
             auto run_wave_a_team = [&]() {
-                CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(cur, cur_q8, M, H);
-                if (sc_q8 != cur_q8)
-                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(sc_in, sc_q8, M, H);
+                llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
 
+                #pragma omp for schedule(static)
+                for (int m = 0; m < M; ++m)
+                {
+                    if (!did_pre_residual)
+                    {
+                        if (inv.is_mtp_plain_residual)
+                        {
+                            float *res = inv.streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                            const float *ao = inv.attn_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                            addVectorInPlace(res, ao, H);
+                            rmsNormRow(res, inv.ffn_norm_w, cur + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H, inv.rms_eps);
+                        }
+                        else
+                        {
+                            applyWideResWriteRow(inv.streams, inv.hc_attn_mix, inv.hc_attn_write, inv.attn_out, m, H);
+                            applyWideResReadNormRow(inv.streams, inv.hc_ffn_read, inv.ffn_norm_w, cur, m, H, inv.rms_eps);
+                        }
+                    }
+                    std::memset(
+                        route_outputs + static_cast<std::size_t>(m) * static_cast<std::size_t>(K) * static_cast<std::size_t>(D),
+                        0,
+                        static_cast<std::size_t>(K) * static_cast<std::size_t>(D) * sizeof(float));
+                }
+
+                if (defer_route_in_wave_a)
+                {
+                    if (router_floating)
+                    {
+                        matmulRows(sc_in, inv.router_w, router_logits, M, inv.verifier_serial_mode, scratch);
+                    }
+                    else if (router_ptr)
+                    {
+                        if (!projectInTeam(sc_in, sc_q8, M, H, &router_ptr, &router_logits, 1,
+                                           inv.verifier_serial_mode, shared_partials))
+                        {
+                            team_failed.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        scoreRouterLogitsRow(
+                            router_logits + static_cast<std::size_t>(m) * static_cast<std::size_t>(E),
+                            inv.router_bias, E, K, inv.expert_scale, inv.expert_norm, inv.router_bias_on_logits,
+                            route_ids + static_cast<std::size_t>(m) * static_cast<std::size_t>(K),
+                            route_wts + static_cast<std::size_t>(m) * static_cast<std::size_t>(K));
+                    }
+                    auto build_wave_a_plan = [&]() {
+                        std::vector<int> local_unique_eids;
+                        collectUniqueExperts(route_ids, total_routes, E, local_unique_eids);
+                        batch_pair_cnt = 0;
+                        for (const int eid : local_unique_eids)
+                        {
+                            const auto &up_e = inv.routed_up_exps[eid];
+                            const auto &dn_e = inv.routed_down_exps[eid];
+                            if (up_e.rows <= 0 || dn_e.rows <= 0)
+                                continue;
+                            if (batch_pair_cnt < E)
+                                batch_pairs_buf[batch_pair_cnt++] = ActiveExpertPair{.expert_id = eid, .up = up_e, .down = dn_e};
+                        }
+                        if (batch_pair_cnt > 0)
+                        {
+                            if (use_ep_prefill)
+                            {
+                                wave_a_ep = buildExpertParallelBatchInPlace(
+                                    batch_pairs_span(), route_ids, M, E, K, D, inv.expert_intermediate, plan_storage);
+                                wave_a_fallback = !wave_a_ep.all_cpu_nq;
+                            }
+                            else
+                            {
+                                wave_a_fused = buildFusedMoEBatchInPlace(
+                                    batch_pairs_span(), latent_q8, route_ids, route_outputs,
+                                    M, E, K, D, inv.expert_intermediate, plan_storage);
+                                wave_a_fallback = !wave_a_fused.valid;
+                            }
+                        }
+                    };
+                    OMP_SINGLE(build_wave_a_plan);
+                }
+
+                // Shared expert + latent_down (overlaps NVMe DMA when SSD-backed!)
                 if (M == 1)
                 {
+                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(cur, cur_q8, 1, H);
+                    if (sc_q8 != cur_q8)
+                        CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(sc_in, sc_q8, 1, H);
                     const Q8_1Block *in_ptrs[2] = {cur_q8, sc_q8};
                     const CPUNativeQuantisedPackedWeights *w_ptrs[2] = {sh_up_ptr, lat_dn_ptr};
                     float *o_ptrs[2] = {sh_h, latent};
@@ -3684,9 +4851,38 @@ namespace llaminar2::cpu::nemochonk
                     {
                         team_failed.store(true, std::memory_order_relaxed);
                     }
+                    applyClampedReluSqrToQ8_1(sh_h, sh_act_q8, 1, f_sh, inv.relu_clamp);
+                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
+                            sh_act_q8, 1, f_sh, &sh_dn_ptr, &sh_out, 1, false, shared_partials))
+                    {
+                        team_failed.store(true, std::memory_order_relaxed);
+                    }
+                }
+                else if (!inv.verifier_serial_mode && M >= 3)
+                {
+                    if (sc_in == cur)
+                    {
+                        const CPUNativeQuantisedPackedWeights *w_ptrs[2] = {sh_up_ptr, lat_dn_ptr};
+                        float *o_ptrs[2] = {sh_h, latent};
+                        if (!projectInTeam(cur, cur_q8, M, H, w_ptrs, o_ptrs, 2, false, shared_partials))
+                            team_failed.store(true, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        if (!projectInTeam(cur, cur_q8, M, H, &sh_up_ptr, &sh_h, 1, false, shared_partials))
+                            team_failed.store(true, std::memory_order_relaxed);
+                        if (!projectInTeam(sc_in, sc_q8, M, H, &lat_dn_ptr, &latent, 1, false, shared_partials))
+                            team_failed.store(true, std::memory_order_relaxed);
+                    }
+                    applyClampedReluSqrParallel(sh_h, static_cast<std::size_t>(M) * static_cast<std::size_t>(f_sh), inv.relu_clamp);
+                    if (!projectInTeam(sh_h, sh_act_q8, M, f_sh, &sh_dn_ptr, &sh_out, 1, false, shared_partials))
+                        team_failed.store(true, std::memory_order_relaxed);
                 }
                 else
                 {
+                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(cur, cur_q8, M, H);
+                    if (sc_q8 != cur_q8)
+                        CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(sc_in, sc_q8, M, H);
                     if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
                             cur_q8, M, H, &sh_up_ptr, &sh_h, 1, inv.verifier_serial_mode, shared_partials))
                     {
@@ -3697,21 +4893,46 @@ namespace llaminar2::cpu::nemochonk
                     {
                         team_failed.store(true, std::memory_order_relaxed);
                     }
+                    applyClampedReluSqrToQ8_1(sh_h, sh_act_q8, M, f_sh, inv.relu_clamp);
+                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
+                            sh_act_q8, M, f_sh, &sh_dn_ptr, &sh_out, 1, inv.verifier_serial_mode, shared_partials))
+                    {
+                        team_failed.store(true, std::memory_order_relaxed);
+                    }
                 }
 
-                applyClampedReluSqrToQ8_1(sh_h, sh_act_q8, M, f_sh, inv.relu_clamp);
-                if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                        sh_act_q8, M, f_sh, &sh_dn_ptr, &sh_out, 1, inv.verifier_serial_mode, shared_partials))
+                #pragma omp for schedule(static)
+                for (int m = 0; m < M; ++m)
                 {
-                    team_failed.store(true, std::memory_order_relaxed);
+                    std::memcpy(inv.output_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(stride),
+                                sh_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H),
+                                static_cast<std::size_t>(H) * sizeof(float));
                 }
 
                 CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(latent, latent_q8, M, D);
 
-                if (wave_a_plan.valid && wave_a_plan.n_fused > 0)
+                if (use_ep_prefill)
                 {
-                    executePreparedFusedMoEBatchInTeam(
-                        wave_a_plan, latent_q8, D, inv.relu_clamp, shared_partials, team_failed);
+                    if (wave_a_ep.all_cpu_nq && wave_a_ep.n_active > 0)
+                    {
+                        executeExpertParallelBatchInTeam(
+                            batch_pairs_span(), wave_a_ep, latent_q8, route_outputs, K, D, inv.relu_clamp, team_failed);
+                    }
+                }
+                else
+                {
+                    if (wave_a_fused.valid && wave_a_fused.n_fused > 0)
+                    {
+                        executePreparedFusedMoEBatchInTeam(
+                            wave_a_fused, latent_q8, D, inv.relu_clamp, shared_partials, team_failed);
+                    }
+                }
+
+                if (can_reduce_in_wave_a && !wave_a_fallback)
+                {
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                        weightedReduceRoutedRow(inv.output_buf, route_outputs, route_wts, m, stride, H, D, K);
                 }
             };
             OMP_WORKSHARE_REGION(run_wave_a_team);
@@ -3719,62 +4940,163 @@ namespace llaminar2::cpu::nemochonk
             if (team_failed.load(std::memory_order_relaxed))
                 throw std::runtime_error("CPUNemoChonkMegakernels: fused MoE Wave-A projection failed");
 
+            if (can_reduce_in_wave_a && !wave_a_fallback)
+                reduced_done = true;
+
             if (wave_a_fallback)
             {
-                runRoutedExpertBatch(batch_pairs, latent, latent_q8, route_ids, route_outputs,
+                runRoutedExpertBatch(batch_pairs_span(), latent, latent_q8, route_ids, route_outputs,
                                      M, E, K, D, inv.expert_intermediate, inv.relu_clamp,
                                      inv.verifier_serial_mode, scratch);
             }
-            if (ssd_backed && !split_acq.ready_hits.empty())
+            if (ssd_backed && single_wave_split && !split_acq.ready_hits.empty())
                 split_acq.ready_hits.release();
             scratch.rewind(wave_a_mark);
 
-            for (int m = 0; m < M; ++m)
-            {
-                std::memcpy(inv.output_buf + static_cast<std::size_t>(m) * stride,
-                            sh_out + static_cast<std::size_t>(m) * H,
-                            static_cast<std::size_t>(H) * sizeof(float));
-            }
-
-            // Wave-B: wait for pending NVMe misses with ZERO OpenMP threads spinning, then run 1 fused team!
-            if (ssd_backed && !split_acq.pending_misses.empty())
-            {
-                auto missed_batch = split_acq.pending_misses.wait();
-                batch_pairs.clear();
-                for (const auto &tr : missed_batch.experts())
-                    batch_pairs.push_back(pairFromPinnedTriple(tr, D, inv.expert_intermediate));
-
-                const std::size_t wave_b_mark = scratch.mark();
-                const auto wave_b_plan = prepareFusedMoEBatch(
-                    batch_pairs, latent_q8, route_ids, route_outputs,
-                    M, E, K, D, inv.expert_intermediate, scratch);
-                if (wave_b_plan.valid)
+            // Helper for running one pinned expert batch (prefill expert-parallel or decode/verifier fused)
+            // in 1 single OpenMP team, optionally fusing the final weighted reduction.
+            auto run_pinned_wave = [&](std::span<const PinnedRoutedExpertTriple> triples, bool is_final_wave) {
+                if (triples.empty())
+                    return;
+                batch_pair_cnt = 0;
+                for (const auto &tr : triples)
                 {
-                    if (wave_b_plan.n_fused > 0)
+                    if (batch_pair_cnt < E)
+                        batch_pairs_buf[batch_pair_cnt++] = pairFromPinnedTriple(tr, D, inv.expert_intermediate);
+                }
+
+                const std::size_t w_mark = scratch.mark();
+                const auto w_storage = allocateMoEPlanStorage(
+                    E, static_cast<int>(total_routes), inv.expert_intermediate, /*need_fused_descs=*/!use_ep_prefill, scratch);
+                if (use_ep_prefill)
+                {
+                    const auto ep_plan = buildExpertParallelBatchInPlace(
+                        batch_pairs_span(), route_ids, M, E, K, D, inv.expert_intermediate, w_storage);
+                    if (ep_plan.all_cpu_nq)
                     {
-                        const std::span<float> b_partials = ensureSharedPartialSpan(scratch, M);
-                        std::atomic<bool> b_failed{false};
-                        auto run_wave_b_team = [&]() {
-                            executePreparedFusedMoEBatchInTeam(
-                                wave_b_plan, latent_q8, D, inv.relu_clamp, b_partials, b_failed);
+                        std::atomic<bool> w_failed{false};
+                        auto run_ep_wave = [&]() {
+                            llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+                            if (ep_plan.n_active > 0)
+                                executeExpertParallelBatchInTeam(batch_pairs_span(), ep_plan, latent_q8, route_outputs, K, D, inv.relu_clamp, w_failed);
+                            if (is_final_wave)
+                            {
+                                #pragma omp for schedule(static)
+                                for (int m = 0; m < M; ++m)
+                                    weightedReduceRoutedRow(inv.output_buf, route_outputs, route_wts, m, stride, H, D, K);
+                            }
                         };
-                        OMP_WORKSHARE_REGION(run_wave_b_team);
-                        if (b_failed.load(std::memory_order_relaxed))
-                            throw std::runtime_error("CPUNemoChonkMegakernels: fused MoE Wave-B projection failed");
+                        OMP_WORKSHARE_REGION(run_ep_wave);
+                        if (w_failed.load(std::memory_order_relaxed))
+                            throw std::runtime_error("CPUNemoChonkMegakernels: MoE micro-wave expert-parallel projection failed");
+                        if (is_final_wave)
+                            reduced_done = true;
+                    }
+                    else
+                    {
+                        runRoutedExpertBatch(batch_pairs_span(), latent, latent_q8, route_ids, route_outputs,
+                                             M, E, K, D, inv.expert_intermediate, inv.relu_clamp,
+                                             inv.verifier_serial_mode, scratch);
                     }
                 }
                 else
                 {
-                    runRoutedExpertBatch(batch_pairs, latent, latent_q8, route_ids, route_outputs,
-                                         M, E, K, D, inv.expert_intermediate, inv.relu_clamp,
-                                         inv.verifier_serial_mode, scratch);
+                    const auto fused_plan = buildFusedMoEBatchInPlace(
+                        batch_pairs_span(), latent_q8, route_ids, route_outputs,
+                        M, E, K, D, inv.expert_intermediate, w_storage);
+                    if (fused_plan.valid)
+                    {
+                        const std::span<float> b_partials = ensureSharedPartialSpan(scratch, M);
+                        std::atomic<bool> b_failed{false};
+                        auto run_b_wave = [&]() {
+                            llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+                            if (fused_plan.n_fused > 0)
+                                executePreparedFusedMoEBatchInTeam(fused_plan, latent_q8, D, inv.relu_clamp, b_partials, b_failed);
+                            if (is_final_wave)
+                            {
+                                #pragma omp for schedule(static)
+                                for (int m = 0; m < M; ++m)
+                                    weightedReduceRoutedRow(inv.output_buf, route_outputs, route_wts, m, stride, H, D, K);
+                            }
+                        };
+                        OMP_WORKSHARE_REGION(run_b_wave);
+                        if (b_failed.load(std::memory_order_relaxed))
+                            throw std::runtime_error("CPUNemoChonkMegakernels: fused MoE Wave-B projection failed");
+                        if (is_final_wave)
+                            reduced_done = true;
+                    }
+                    else
+                    {
+                        runRoutedExpertBatch(batch_pairs_span(), latent, latent_q8, route_ids, route_outputs,
+                                             M, E, K, D, inv.expert_intermediate, inv.relu_clamp,
+                                             inv.verifier_serial_mode, scratch);
+                    }
                 }
-                scratch.rewind(wave_b_mark);
+                scratch.rewind(w_mark);
+            };
+
+            // Yielded-team cold miss draining:
+            // - Prefill (M >= 2): streaming micro-waves (8..32 experts) overlap expert compute with ongoing NVMe DMA!
+            // - Decode / verifier: single Wave-B wait + 1 fused team!
+            if (ssd_backed && single_wave_split && !split_acq.pending_misses.empty())
+            {
+                if (use_ep_prefill)
+                {
+                    while (!split_acq.pending_misses.empty())
+                    {
+                        auto micro_batch = split_acq.pending_misses.waitNextBatch(/*min_batch=*/8u, /*max_batch=*/32u);
+                        const bool is_last = split_acq.pending_misses.empty();
+                        run_pinned_wave(micro_batch.experts(), is_last);
+                    }
+                }
+                else
+                {
+                    auto missed_batch = split_acq.pending_misses.wait();
+                    run_pinned_wave(missed_batch.experts(), /*is_final_wave=*/true);
+                }
+            }
+            else if (ssd_backed && !single_wave_split)
+            {
+                // Multi-wave prefill with wave-ahead exact prefetch + split hit-first + micro-wave draining
+                const bool exact_pf = storage_ctx->storage_cache->geometry().policy().exactPrefetchEnabled();
+                for (std::size_t wave_begin = 0; wave_begin < unique_eids.size(); wave_begin += max_pin)
+                {
+                    if (wave_begin > 0)
+                        storage_ctx->storage_cache->recordWaveSplit();
+                    const std::size_t wave_end = std::min(unique_eids.size(), wave_begin + max_pin);
+                    const bool last_outer_wave = (wave_end >= unique_eids.size());
+                    auto wave_split = storage_ctx->storage_cache->acquireLayerExpertsSplit(
+                        storage_ctx->layer_idx,
+                        std::span<const int>(unique_eids.data() + wave_begin, wave_end - wave_begin),
+                        storage_ctx->access_phase);
+                    if (exact_pf && !last_outer_wave)
+                    {
+                        const std::size_t next_end = std::min(unique_eids.size(), wave_end + max_pin);
+                        storage_ctx->storage_cache->prefetchExact(
+                            storage_ctx->layer_idx,
+                            std::span<const int>(unique_eids.data() + wave_end, next_end - wave_end));
+                    }
+                    if (!wave_split.ready_hits.empty())
+                    {
+                        const bool final_here = last_outer_wave && wave_split.pending_misses.empty();
+                        run_pinned_wave(wave_split.ready_hits.experts(), final_here);
+                        wave_split.ready_hits.release();
+                    }
+                    while (!wave_split.pending_misses.empty())
+                    {
+                        auto micro = use_ep_prefill
+                            ? wave_split.pending_misses.waitNextBatch(/*min_batch=*/8u, /*max_batch=*/32u)
+                            : wave_split.pending_misses.wait();
+                        const bool final_here = last_outer_wave && wave_split.pending_misses.empty();
+                        run_pinned_wave(micro.experts(), final_here);
+                    }
+                }
             }
         }
         else
         {
-            // 3. Shared expert (26.8 MB Q8_0) + latent_down (2.5 MB Q8_0) — overlaps SSD DMA!
+            std::memset(route_outputs, 0, total_routes * static_cast<std::size_t>(D) * sizeof(float));
+            // Floating / mixed fallback path
             matmulRows(cur, inv.shared_up, sh_h, M, inv.verifier_serial_mode, scratch);
             runActivatedDownProjection(sh_h, inv.shared_down, sh_out, M, f_sh, inv.relu_clamp,
                                        inv.verifier_serial_mode, scratch);
@@ -3782,25 +5104,25 @@ namespace llaminar2::cpu::nemochonk
 
             for (int m = 0; m < M; ++m)
             {
-                std::memcpy(inv.output_buf + static_cast<std::size_t>(m) * stride,
-                            sh_out + static_cast<std::size_t>(m) * H,
+                std::memcpy(inv.output_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(stride),
+                            sh_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H),
                             static_cast<std::size_t>(H) * sizeof(float));
             }
-
-            // 4. Routed experts (with exact per-route output buffer so hit-first ordering is 0-ULP invariant!)
             CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(latent, latent_q8, M, D);
 
             if (ssd_backed)
             {
                 if (single_wave_split)
                 {
-                    // Compute resident hits first while NVMe DMA completes pending misses!
                     if (!split_acq.ready_hits.empty())
                     {
-                        batch_pairs.clear();
+                        batch_pair_cnt = 0;
                         for (const auto &tr : split_acq.ready_hits.experts())
-                            batch_pairs.push_back(pairFromPinnedTriple(tr, D, inv.expert_intermediate));
-                        runRoutedExpertBatch(batch_pairs, latent, latent_q8, route_ids, route_outputs,
+                        {
+                            if (batch_pair_cnt < E)
+                                batch_pairs_buf[batch_pair_cnt++] = pairFromPinnedTriple(tr, D, inv.expert_intermediate);
+                        }
+                        runRoutedExpertBatch(batch_pairs_span(), latent, latent_q8, route_ids, route_outputs,
                                              M, E, K, D, inv.expert_intermediate, inv.relu_clamp,
                                              inv.verifier_serial_mode, scratch);
                         split_acq.ready_hits.release();
@@ -3808,17 +5130,19 @@ namespace llaminar2::cpu::nemochonk
                     if (!split_acq.pending_misses.empty())
                     {
                         auto missed_batch = split_acq.pending_misses.wait();
-                        batch_pairs.clear();
+                        batch_pair_cnt = 0;
                         for (const auto &tr : missed_batch.experts())
-                            batch_pairs.push_back(pairFromPinnedTriple(tr, D, inv.expert_intermediate));
-                        runRoutedExpertBatch(batch_pairs, latent, latent_q8, route_ids, route_outputs,
+                        {
+                            if (batch_pair_cnt < E)
+                                batch_pairs_buf[batch_pair_cnt++] = pairFromPinnedTriple(tr, D, inv.expert_intermediate);
+                        }
+                        runRoutedExpertBatch(batch_pairs_span(), latent, latent_q8, route_ids, route_outputs,
                                              M, E, K, D, inv.expert_intermediate, inv.relu_clamp,
                                              inv.verifier_serial_mode, scratch);
                     }
                 }
                 else
                 {
-                    // Multi-wave prefill with wave-ahead exact prefetching
                     const bool exact_pf = storage_ctx->storage_cache->geometry().policy().exactPrefetchEnabled();
                     for (std::size_t wave_begin = 0; wave_begin < unique_eids.size(); wave_begin += max_pin)
                     {
@@ -3836,10 +5160,13 @@ namespace llaminar2::cpu::nemochonk
                                 storage_ctx->layer_idx,
                                 std::span<const int>(unique_eids.data() + wave_end, next_end - wave_end));
                         }
-                        batch_pairs.clear();
+                        batch_pair_cnt = 0;
                         for (const auto &tr : wave_pin.experts())
-                            batch_pairs.push_back(pairFromPinnedTriple(tr, D, inv.expert_intermediate));
-                        runRoutedExpertBatch(batch_pairs, latent, latent_q8, route_ids, route_outputs,
+                        {
+                            if (batch_pair_cnt < E)
+                                batch_pairs_buf[batch_pair_cnt++] = pairFromPinnedTriple(tr, D, inv.expert_intermediate);
+                        }
+                        runRoutedExpertBatch(batch_pairs_span(), latent, latent_q8, route_ids, route_outputs,
                                              M, E, K, D, inv.expert_intermediate, inv.relu_clamp,
                                              inv.verifier_serial_mode, scratch);
                     }
@@ -3847,45 +5174,27 @@ namespace llaminar2::cpu::nemochonk
             }
             else
             {
-                // Resident experts (MTP blk.40 or non-SSD execution)
-                batch_pairs.clear();
-                batch_pairs.reserve(unique_eids.size());
+                batch_pair_cnt = 0;
                 for (const int eid : unique_eids)
                 {
                     const auto &up_e = inv.routed_up_exps[eid];
                     const auto &dn_e = inv.routed_down_exps[eid];
                     if (up_e.rows <= 0 || dn_e.rows <= 0)
                         continue;
-                    batch_pairs.push_back(ActiveExpertPair{.expert_id = eid, .up = up_e, .down = dn_e});
+                    if (batch_pair_cnt < E)
+                        batch_pairs_buf[batch_pair_cnt++] = ActiveExpertPair{.expert_id = eid, .up = up_e, .down = dn_e};
                 }
-                runRoutedExpertBatch(batch_pairs, latent, latent_q8, route_ids, route_outputs,
+                runRoutedExpertBatch(batch_pairs_span(), latent, latent_q8, route_ids, route_outputs,
                                      M, E, K, D, inv.expert_intermediate, inv.relu_clamp,
                                      inv.verifier_serial_mode, scratch);
             }
         }
 
-        // 5. Weighted reduction in exact k = 0..K-1 order (0-ULP deterministic independent of hit/miss split!)
-        for (int m = 0; m < M; ++m)
+        // 5. Weighted reduction in exact k = 0..K-1 order (skipped when already fused into Wave-A / last wave!)
+        if (!reduced_done)
         {
-            float *routed_dst = inv.output_buf + static_cast<std::size_t>(m) * stride + H;
-            std::memset(routed_dst, 0, static_cast<std::size_t>(D) * sizeof(float));
-            for (int k = 0; k < K; ++k)
-            {
-                const float wk = route_wts[static_cast<std::size_t>(m) * K + k];
-                const float *src = route_outputs + (static_cast<std::size_t>(m) * K + k) * D;
-                int d = 0;
-#if defined(__AVX512F__)
-                const __m512 vw = _mm512_set1_ps(wk);
-                for (; d + 16 <= D; d += 16)
-                    _mm512_storeu_ps(routed_dst + d, _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + d), _mm512_loadu_ps(routed_dst + d)));
-#elif defined(__AVX2__) && defined(__FMA__)
-                const __m256 vw = _mm256_set1_ps(wk);
-                for (; d + 8 <= D; d += 8)
-                    _mm256_storeu_ps(routed_dst + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(src + d), _mm256_loadu_ps(routed_dst + d)));
-#endif
-                for (; d < D; ++d)
-                    routed_dst[d] = std::fma(wk, src[d], routed_dst[d]);
-            }
+            for (int m = 0; m < M; ++m)
+                weightedReduceRoutedRow(inv.output_buf, route_outputs, route_wts, m, stride, H, D, K);
         }
 
         // 6. Tier-3 / H-OPT cross-layer speculative lookahead to next MoE layer
@@ -3897,7 +5206,7 @@ namespace llaminar2::cpu::nemochonk
     }
 
     // =========================================================================
-    // 4. Head / MTP Readout & Input Mix Megakernel
+    // 4. Head / MTP Readout & Input Mix Megakernel (Single OpenMP Team)
     // =========================================================================
     void executeHeadMTP(const HeadMTPMegakernelInvocation &inv)
     {
@@ -3907,70 +5216,165 @@ namespace llaminar2::cpu::nemochonk
         const int H = inv.d_model;
         BumpScratch scratch(inv.scratch, inv.scratch_bytes);
 
-        if (inv.mode == HeadMTPMegakernelInvocation::Mode::TrunkFinalReadout)
-        {
-            applyPrevEpilogue(inv.prev_epilogue, inv.streams, M, H, inv.d_latent, /*verifier_serial_mode=*/false, scratch);
-            if (inv.pre_norm_hidden_out)
-            {
-                const float w0 = inv.hc_head_read[0], w1 = inv.hc_head_read[1], w2 = inv.hc_head_read[2];
+        auto run_head_epilogue_and_tail = [&](bool is_trunk) {
+            const bool ep_needs_latent_up =
+                (inv.prev_epilogue.kind == PrevEpilogueKind::MoELatentUpWideResWrite ||
+                 inv.prev_epilogue.kind == PrevEpilogueKind::MTPPlainResidualMoELatentUp);
+            const int D_latent = (ep_needs_latent_up && inv.prev_epilogue.latent_up.cols > 0)
+                ? inv.prev_epilogue.latent_up.cols
+                : inv.d_latent;
+            const bool ep_cpunq = ep_needs_latent_up && isValidCPUNativeQuantised(inv.prev_epilogue.latent_up, D_latent);
+            const int d_lat_blocks = (D_latent + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+
+            float *ep_normed = ep_needs_latent_up
+                ? scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(D_latent))
+                : nullptr;
+            float *ep_ffn_out = ep_needs_latent_up
+                ? scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H))
+                : nullptr;
+            Q8_1Block *ep_q8 = ep_cpunq
+                ? scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(d_lat_blocks))
+                : nullptr;
+            const CPUNativeQuantisedPackedWeights *ep_packed = ep_cpunq
+                ? static_cast<const CPUNativeQuantisedPackedWeights *>(inv.prev_epilogue.latent_up.floating_data)
+                : nullptr;
+            const std::span<float> shared_partials = ep_cpunq
+                ? ensureSharedPartialSpan(scratch, M)
+                : std::span<float>{};
+            std::atomic<bool> team_failed{false};
+
+            auto run_head_team = [&]() {
+                llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+                if (ep_needs_latent_up)
+                {
+                    const int stride = H + D_latent;
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        const float *routed_in = inv.prev_epilogue.prev_ar_buf +
+                                                 static_cast<std::size_t>(m) * static_cast<std::size_t>(stride) + H;
+                        rmsNormRow(routed_in, inv.prev_epilogue.routed_norm_w,
+                                   ep_normed + static_cast<std::size_t>(m) * static_cast<std::size_t>(D_latent),
+                                   D_latent, inv.prev_epilogue.rms_eps);
+                    }
+                    if (ep_cpunq)
+                    {
+                        if (!projectInTeam(ep_normed, ep_q8, M, D_latent, &ep_packed, &ep_ffn_out, 1, false, shared_partials))
+                            team_failed.store(true, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        matmulRows(ep_normed, inv.prev_epilogue.latent_up, ep_ffn_out, M, false, scratch);
+                    }
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                        finishMoELatentUpRow(inv.prev_epilogue, inv.streams, ep_ffn_out, m, H, D_latent);
+                }
+                else if (inv.prev_epilogue.kind != PrevEpilogueKind::None)
+                {
+                    #pragma omp for schedule(static)
+                    for (int m = 0; m < M; ++m)
+                    {
+                        if (inv.prev_epilogue.kind == PrevEpilogueKind::InitWideResFromEmbed)
+                        {
+                            const float *src = inv.prev_epilogue.prev_ar_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                            float *dst = inv.streams + static_cast<std::size_t>(m) * 3u * static_cast<std::size_t>(H);
+                            std::memcpy(dst + 0 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                            std::memcpy(dst + 1 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                            std::memcpy(dst + 2 * H, src, static_cast<std::size_t>(H) * sizeof(float));
+                        }
+                        else if (inv.prev_epilogue.kind == PrevEpilogueKind::PlainWideResWrite)
+                        {
+                            applyWideResWriteRow(inv.streams, inv.prev_epilogue.hc_mix, inv.prev_epilogue.hc_write,
+                                                 inv.prev_epilogue.prev_ar_buf, m, H);
+                        }
+                    }
+                }
+
+                #pragma omp for schedule(static)
                 for (int m = 0; m < M; ++m)
                 {
-                    const float *sm = inv.streams + static_cast<std::size_t>(m) * 3u * H;
-                    float *pm = inv.pre_norm_hidden_out + static_cast<std::size_t>(m) * H;
-                    for (int c = 0; c < H; ++c)
-                        pm[c] = std::fma(w2, sm[2 * H + c], std::fma(w1, sm[1 * H + c], w0 * sm[0 * H + c]));
-                    rmsNormRow(pm, inv.norm_w, inv.output + static_cast<std::size_t>(m) * H, H, inv.rms_eps);
-                    std::memcpy(pm, inv.output + static_cast<std::size_t>(m) * H, static_cast<std::size_t>(H) * sizeof(float));
+                    if (is_trunk)
+                    {
+                        if (inv.pre_norm_hidden_out)
+                        {
+                            const float w0 = inv.hc_head_read[0], w1 = inv.hc_head_read[1], w2 = inv.hc_head_read[2];
+                            const float *sm = inv.streams + static_cast<std::size_t>(m) * 3u * static_cast<std::size_t>(H);
+                            float *pm = inv.pre_norm_hidden_out + static_cast<std::size_t>(m) * static_cast<std::size_t>(H);
+                            for (int c = 0; c < H; ++c)
+                                pm[c] = std::fma(w2, sm[2 * H + c], std::fma(w1, sm[1 * H + c], w0 * sm[0 * H + c]));
+                            rmsNormRow(pm, inv.norm_w, inv.output + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H, inv.rms_eps);
+                            std::memcpy(pm, inv.output + static_cast<std::size_t>(m) * static_cast<std::size_t>(H),
+                                        static_cast<std::size_t>(H) * sizeof(float));
+                        }
+                        else
+                        {
+                            applyWideResReadNormRow(inv.streams, inv.hc_head_read, inv.norm_w, inv.output, m, H, inv.rms_eps);
+                        }
+                    }
+                    else
+                    {
+                        rmsNormRow(inv.streams + static_cast<std::size_t>(m) * static_cast<std::size_t>(H),
+                                   inv.norm_w, inv.output + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), H, inv.rms_eps);
+                    }
                 }
-            }
-            else
-            {
-                applyWideResReadNorm(inv.streams, inv.hc_head_read, inv.norm_w, inv.output, M, H, inv.rms_eps);
-            }
+            };
+            OMP_WORKSHARE_REGION(run_head_team);
+            if (team_failed.load(std::memory_order_relaxed))
+                throw std::runtime_error("CPUNemoChonkMegakernels: fused Head/MTP readout epilogue failed");
+        };
+
+        if (inv.mode == HeadMTPMegakernelInvocation::Mode::TrunkFinalReadout)
+        {
+            run_head_epilogue_and_tail(/*is_trunk=*/true);
             return;
         }
         if (inv.mode == HeadMTPMegakernelInvocation::Mode::MTPInputMix)
         {
-            float *eh = scratch.alloc<float>(static_cast<std::size_t>(M) * 2u * static_cast<std::size_t>(H));
-            for (int m = 0; m < M; ++m)
-            {
-                rmsNormRow(inv.embd_in + static_cast<std::size_t>(m) * H, inv.norm_w,
-                           eh + static_cast<std::size_t>(m) * 2u * H, H, inv.rms_eps);
-                rmsNormRow(inv.hidden_in + static_cast<std::size_t>(m) * H, inv.hnorm_w,
-                           eh + static_cast<std::size_t>(m) * 2u * H + H, H, inv.rms_eps);
-            }
-            if (M == 1 && isValidCPUNativeQuantised(inv.eh_proj, 2 * H))
-            {
-                const int k2 = 2 * H;
-                const int k2_blocks = (k2 + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
-                Q8_1Block *eh_q8 = scratch.alloc<Q8_1Block>(k2_blocks);
-                const std::span<float> shared_partials = ensureSharedPartialSpan(scratch, 1);
-                const CPUNativeQuantisedPackedWeights *eh_ptr =
-                    static_cast<const CPUNativeQuantisedPackedWeights *>(inv.eh_proj.floating_data);
-                float *out_ptr = inv.output;
-                std::atomic<bool> team_failed{false};
-                auto run_mtp_mix_team = [&]() {
-                    CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(eh, eh_q8, 1, k2);
-                    if (!CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
-                            eh_q8, 1, k2, &eh_ptr, &out_ptr, 1, false, shared_partials))
-                    {
+            const int k2 = 2 * H;
+            float *eh = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(k2));
+            const bool eh_cpunq = isValidCPUNativeQuantised(inv.eh_proj, k2);
+            const int k2_blocks = (k2 + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+            Q8_1Block *eh_q8 = eh_cpunq
+                ? scratch.alloc<Q8_1Block>(static_cast<std::size_t>(M) * static_cast<std::size_t>(k2_blocks))
+                : nullptr;
+            const std::span<float> shared_partials = eh_cpunq
+                ? ensureSharedPartialSpan(scratch, M)
+                : std::span<float>{};
+            const CPUNativeQuantisedPackedWeights *eh_ptr = eh_cpunq
+                ? static_cast<const CPUNativeQuantisedPackedWeights *>(inv.eh_proj.floating_data)
+                : nullptr;
+            float *out_ptr = inv.output;
+            std::atomic<bool> team_failed{false};
+
+            auto run_mtp_mix_team = [&]() {
+                llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+                #pragma omp for schedule(static)
+                for (int m = 0; m < M; ++m)
+                {
+                    rmsNormRow(inv.embd_in + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), inv.norm_w,
+                               eh + static_cast<std::size_t>(m) * static_cast<std::size_t>(k2), H, inv.rms_eps);
+                    rmsNormRow(inv.hidden_in + static_cast<std::size_t>(m) * static_cast<std::size_t>(H), inv.hnorm_w,
+                               eh + static_cast<std::size_t>(m) * static_cast<std::size_t>(k2) + H, H, inv.rms_eps);
+                }
+                if (eh_cpunq)
+                {
+                    if (!projectInTeam(eh, eh_q8, M, k2, &eh_ptr, &out_ptr, 1, false, shared_partials))
                         team_failed.store(true, std::memory_order_relaxed);
-                    }
-                };
-                OMP_WORKSHARE_REGION(run_mtp_mix_team);
-                if (team_failed.load(std::memory_order_relaxed))
-                    throw std::runtime_error("CPUNemoChonkMegakernels: fused MTPInputMix projection failed");
-                return;
-            }
-            matmulRows(eh, inv.eh_proj, inv.output, M, /*verifier_serial_mode=*/false, scratch);
+                }
+                else
+                {
+                    matmulRows(eh, inv.eh_proj, inv.output, M, /*verifier_serial_mode=*/false, scratch);
+                }
+            };
+            OMP_WORKSHARE_REGION(run_mtp_mix_team);
+            if (team_failed.load(std::memory_order_relaxed))
+                throw std::runtime_error("CPUNemoChonkMegakernels: fused MTPInputMix projection failed");
             return;
         }
         if (inv.mode == HeadMTPMegakernelInvocation::Mode::MTPFinalReadout)
         {
-            applyPrevEpilogue(inv.prev_epilogue, inv.streams, M, H, inv.d_latent, /*verifier_serial_mode=*/false, scratch);
-            for (int m = 0; m < M; ++m)
-                rmsNormRow(inv.streams + static_cast<std::size_t>(m) * H, inv.norm_w,
-                           inv.output + static_cast<std::size_t>(m) * H, H, inv.rms_eps);
+            run_head_epilogue_and_tail(/*is_trunk=*/false);
         }
     }
 

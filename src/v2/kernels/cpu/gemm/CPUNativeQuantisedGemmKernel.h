@@ -951,6 +951,22 @@ namespace llaminar2::cpu::native_quantised
             std::span<float> partial_scratch,
             CPUProjectionNumericalPolicy act_policy = CPUProjectionNumericalPolicy::BackendNative);
 
+        /**
+         * @brief Execute one pre-quantized projection strictly on the calling thread (zero OpenMP forks).
+         *
+         * Designed for expert-parallel MoE prefill regions where each worker thread owns whole
+         * routed experts end-to-end. Reuses exact 0-ULP AMX-INT8, AVX-512, AVX2, and scalar
+         * microkernels across all 23 codebooks. When @p caller_holds_amx_guard is true, skips
+         * per-call AMX tile configuration because the outer team holds AMXWorkerRegionGuard.
+         */
+        static bool projectPrequantizedSingleThread(
+            const Q8_1Block *q8_input,
+            int m,
+            int k,
+            const CPUNativeQuantisedPackedWeights &packed,
+            float *output,
+            bool caller_holds_amx_guard = false) noexcept;
+
     private:
         /**
          * @brief Prove shared-bank Down ownership using the router's existing inverse.

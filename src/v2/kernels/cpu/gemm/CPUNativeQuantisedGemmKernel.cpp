@@ -15,6 +15,7 @@
 #include "CPUNativeQuantisedCodebookPanelsAVX512.h"
 #include "CPUNativeQuantisedCodebookPanelsAVX2.h"
 #include "CPUNativeQuantisedCodebookPanelsAMX.h"
+#include "CPUNativeQuantisedSingleThread.h"
 #include "CPUQ8ResidualCorrection.h"
 #include "tensors/TensorClasses.h"
 #include "tensors/TensorFactory.h"
@@ -3292,7 +3293,7 @@ namespace llaminar2::cpu::native_quantised
             for (int p = 0; p < num_projections; ++p)
                 any_nt = any_nt || metas[p].use_nt_store;
 
-#pragma omp for schedule(dynamic, 1)
+#pragma omp for schedule(dynamic, 1) nowait
             for (int task = 0; task < total_tasks; ++task)
             {
                 const int chunk_global = task / eff_bands;
@@ -3388,6 +3389,7 @@ namespace llaminar2::cpu::native_quantised
             }
             if (any_nt)
                 _mm_sfence();
+#pragma omp barrier
         }
 
         int choosePrefillFullChunkRowBands(
@@ -3398,13 +3400,16 @@ namespace llaminar2::cpu::native_quantised
             {
                 if (total_full_chunks <= 0)
                     return 1;
-                const int l2_band = codebook_panels_amx::chooseCodebookL2TaskBandAMX(k_blocks);
-                const size_t a_bytes =
-                    static_cast<size_t>((m + 15) >> 4) * static_cast<size_t>(k_blocks) * 576u;
-                const size_t eff_l2 = codebook_panels_amx::detectedCacheSizesAMX().l2_bytes;
+                const size_t eff_l2 = std::max<size_t>(
+                    size_t{256u * 1024u}, codebook_panels_amx::detectedCacheSizesAMX().l2_bytes);
+                const int slice_kb = std::min(k_blocks, 32);
+                const size_t bytes_per_tile_slice = static_cast<size_t>(slice_kb) * 576u;
+                const size_t a_slice_bytes = static_cast<size_t>((m + 15) >> 4) * bytes_per_tile_slice;
+                const int l2_slice_band = std::clamp(
+                    static_cast<int>((eff_l2 / 2u) / bytes_per_tile_slice) * 16, 32, 512);
                 const int l2_bands =
-                    (total_full_chunks >= std::max(1, workers) * 4 && a_bytes > eff_l2 && m > l2_band)
-                        ? ((m + l2_band - 1) / l2_band)
+                    (total_full_chunks >= std::max(1, workers) * 4 && a_slice_bytes > (eff_l2 / 2u) && m > l2_slice_band)
+                        ? ((m + l2_slice_band - 1) / l2_slice_band)
                         : 1;
                 if (workers <= 1)
                     return l2_bands;
@@ -3412,7 +3417,7 @@ namespace llaminar2::cpu::native_quantised
                 const int parallel_bands = (total_full_chunks >= target_tasks)
                     ? 1
                     : ((target_tasks + total_full_chunks - 1) / total_full_chunks);
-                const int min_band = std::max(16, std::min(l2_band, 64) / 2);
+                const int min_band = std::max(16, std::min(l2_slice_band, 64) / 2);
                 const int max_by_rows = std::max(1, m / min_band);
                 return std::clamp(std::max(l2_bands, parallel_bands), 1, max_by_rows);
             }
@@ -3420,13 +3425,16 @@ namespace llaminar2::cpu::native_quantised
             {
                 if (total_full_chunks <= 0)
                     return 1;
-                const int l2_band = avx512_cache_plan::chooseCodebookL2TaskBandAVX512(k_blocks);
-                const size_t a_bytes =
-                    static_cast<size_t>(m) * static_cast<size_t>(k_blocks) * 40u;
-                const size_t eff_l2 = avx512_cache_plan::detectedCacheSizesAVX512().l2_bytes;
+                const size_t eff_l2 = std::max<size_t>(
+                    size_t{256u * 1024u}, avx512_cache_plan::detectedCacheSizesAVX512().l2_bytes);
+                const int slice_kb = std::min(k_blocks, 16);
+                const size_t bytes_per_row_slice = static_cast<size_t>(slice_kb) * 40u;
+                const size_t a_slice_bytes = static_cast<size_t>(m) * bytes_per_row_slice;
+                const int l2_slice_band = std::clamp(
+                    (static_cast<int>((eff_l2 / 2u) / bytes_per_row_slice) / 6) * 6, 24, 512);
                 const int l2_bands =
-                    (total_full_chunks >= std::max(1, workers) * 4 && a_bytes > eff_l2 && m > l2_band)
-                        ? ((m + l2_band - 1) / l2_band)
+                    (total_full_chunks >= std::max(1, workers) * 4 && a_slice_bytes > (eff_l2 / 2u) && m > l2_slice_band)
+                        ? ((m + l2_slice_band - 1) / l2_slice_band)
                         : 1;
                 if (workers <= 1)
                     return l2_bands;
@@ -3434,7 +3442,7 @@ namespace llaminar2::cpu::native_quantised
                 const int parallel_bands = (total_full_chunks >= target_tasks)
                     ? 1
                     : ((target_tasks + total_full_chunks - 1) / total_full_chunks);
-                const int min_band = std::max(12, std::min(l2_band, 48) / 2);
+                const int min_band = std::max(12, std::min(l2_slice_band, 48) / 2);
                 const int max_by_rows = std::max(1, m / min_band);
                 return std::clamp(std::max(l2_bands, parallel_bands), 1, max_by_rows);
             }
@@ -3536,7 +3544,7 @@ namespace llaminar2::cpu::native_quantised
             {
                 return false;
             }
-            const bool use_fullchunk_team = !omp_in_parallel();
+            const bool in_team = ::llaminar::v2::inLexicalWorkshare();
             const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
             const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
             std::array<PrefillQ8HalfProjMeta, NativeQuantisedFusedRowsPlan::capacity> metas{};
@@ -3564,7 +3572,7 @@ namespace llaminar2::cpu::native_quantised
                     ? codebook_panels::codebookPanelMinPrefillRowsAVX512(*packed)
                     : 3;
                 const bool is_panel =
-                    !use_amx && use_fullchunk_team &&
+                    !use_amx &&
                     codebook_panels::supportsCodebookPanelAVX512(*packed) &&
                     m >= panel_min_m;
                 const bool is_sym_q8 =
@@ -3619,54 +3627,9 @@ namespace llaminar2::cpu::native_quantised
                 return false;
             if (!any_panel && m < 16)
                 return false;
-            if (any_panel && !use_fullchunk_team)
-                return false;
-
-            uint8_t *a_u8_ptr = nullptr;
-            int16_t *low_ptr = nullptr;
-            float *dr_ptr = nullptr;
-            int16_t *q5_ptr = nullptr;
-            std::array<int16_t, 4> *qsums_ptr = nullptr;
-            if (use_fullchunk_team)
-            {
-                thread_local PersistentAlignedScratch<uint8_t> a_u8_storage;
-                thread_local PersistentAlignedScratch<int16_t> low_storage;
-                thread_local PersistentAlignedScratch<float> dr_storage;
-                thread_local PersistentAlignedScratch<int16_t> q5_storage;
-                thread_local PersistentAlignedScratch<std::array<int16_t, 4>> qsums_storage;
-                const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
-                if (any_q8_u8)
-                {
-                    a_u8_ptr = a_u8_storage.ensure(total_blocks * 32u);
-                    if (!a_u8_ptr)
-                        return false;
-                }
-                if (any_low_sum)
-                {
-                    low_ptr = low_storage.ensure(total_blocks);
-                    if (!low_ptr)
-                        return false;
-                }
-                if (any_q5_sum)
-                {
-                    q5_ptr = q5_storage.ensure(total_blocks);
-                    if (!q5_ptr)
-                        return false;
-                }
-                if (any_qsums)
-                {
-                    qsums_ptr = qsums_storage.ensure(total_blocks);
-                    if (!qsums_ptr)
-                        return false;
-                }
-                dr_ptr = dr_storage.ensure(total_blocks);
-                if (!dr_ptr)
-                    return false;
-            }
 
             const int full_row_bands = choosePrefillFullChunkRowBands(
                 m, total_full_chunks, workers, any_panel, any_amx, k_blocks);
-            const int half_row_bands = choosePrefillQ8RowBands(m, total_half_chunks, workers);
             const int amx_num_tiles = (m + 15) >> 4;
             bool any_amx_needs_sum = false;
             if (any_amx)
@@ -3681,36 +3644,75 @@ namespace llaminar2::cpu::native_quantised
                     }
                 }
             }
-            int8_t *amx_a_ptr = nullptr;
-            float *amx_sa_ptr = nullptr;
-            float *amx_sf_ptr = nullptr;
-            float *amx_ssa_ptr = nullptr;
-            int32_t *amx_s0_ptr = nullptr;
-            int32_t *amx_s1_ptr = nullptr;
-            if (use_fullchunk_team && any_amx)
+            struct TeamScratchPtrs
             {
+                uint8_t *a_u8 = nullptr;
+                int16_t *low = nullptr;
+                float *dr = nullptr;
+                int16_t *q5 = nullptr;
+                std::array<int16_t, 4> *qsums = nullptr;
+                int8_t *amx_a = nullptr;
+                float *amx_sa = nullptr;
+                float *amx_sf = nullptr;
+                float *amx_ssa = nullptr;
+                int32_t *amx_s0 = nullptr;
+                int32_t *amx_s1 = nullptr;
+                bool ok = true;
+            };
+            auto ensure_scratch = [&]() noexcept -> TeamScratchPtrs
+            {
+                thread_local PersistentAlignedScratch<uint8_t> a_u8_storage;
+                thread_local PersistentAlignedScratch<int16_t> low_storage;
+                thread_local PersistentAlignedScratch<float> dr_storage;
+                thread_local PersistentAlignedScratch<int16_t> q5_storage;
+                thread_local PersistentAlignedScratch<std::array<int16_t, 4>> qsums_storage;
                 thread_local PersistentAlignedScratch<int8_t> amx_a_storage;
                 thread_local PersistentAlignedScratch<float> amx_sa_storage;
                 thread_local PersistentAlignedScratch<float> amx_sf_storage;
                 thread_local PersistentAlignedScratch<float> amx_ssa_storage;
                 thread_local PersistentAlignedScratch<int32_t> amx_s0_storage;
                 thread_local PersistentAlignedScratch<int32_t> amx_s1_storage;
-                const size_t nblk = static_cast<size_t>(amx_num_tiles) * static_cast<size_t>(k_blocks);
-                amx_a_ptr = amx_a_storage.ensure(nblk * 512u);
-                amx_sa_ptr = amx_sa_storage.ensure(nblk * 16u);
-                if (any_amx_needs_sum)
+                TeamScratchPtrs out{};
+                const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
+                if (any_q8_u8 && !(out.a_u8 = a_u8_storage.ensure(total_blocks * 32u))) { out.ok = false; return out; }
+                if (any_low_sum && !(out.low = low_storage.ensure(total_blocks))) { out.ok = false; return out; }
+                if (any_q5_sum && !(out.q5 = q5_storage.ensure(total_blocks))) { out.ok = false; return out; }
+                if (any_qsums && !(out.qsums = qsums_storage.ensure(total_blocks))) { out.ok = false; return out; }
+                if (!(out.dr = dr_storage.ensure(total_blocks))) { out.ok = false; return out; }
+                if (any_amx)
                 {
-                    amx_sf_ptr = amx_sf_storage.ensure(nblk * 16u);
-                    amx_ssa_ptr = amx_ssa_storage.ensure(nblk * 16u);
+                    const size_t nblk = static_cast<size_t>(amx_num_tiles) * static_cast<size_t>(k_blocks);
+                    out.amx_a = amx_a_storage.ensure(nblk * 512u);
+                    out.amx_sa = amx_sa_storage.ensure(nblk * 16u);
+                    if (any_amx_needs_sum)
+                    {
+                        out.amx_sf = amx_sf_storage.ensure(nblk * 16u);
+                        out.amx_ssa = amx_ssa_storage.ensure(nblk * 16u);
+                    }
+                    if (any_low_sum)
+                    {
+                        out.amx_s0 = amx_s0_storage.ensure(nblk * 16u);
+                        out.amx_s1 = amx_s1_storage.ensure(nblk * 16u);
+                    }
                 }
-                if (any_low_sum)
+                return out;
+            };
+            TeamScratchPtrs sp{};
+            if (in_team)
+            {
+#pragma omp single copyprivate(sp)
                 {
-                    amx_s0_ptr = amx_s0_storage.ensure(nblk * 16u);
-                    amx_s1_ptr = amx_s1_storage.ensure(nblk * 16u);
+                    sp = ensure_scratch();
                 }
             }
+            else
+            {
+                sp = ensure_scratch();
+            }
+            if (!sp.ok)
+                return false;
             const codebook_panels_amx::PrepackedAMXInputView prepacked_view{
-                amx_a_ptr, amx_sa_ptr, amx_sf_ptr, amx_ssa_ptr, amx_s0_ptr, amx_s1_ptr,
+                sp.amx_a, sp.amx_sa, sp.amx_sf, sp.amx_ssa, sp.amx_s0, sp.amx_s1,
                 m, k_blocks, 0
             };
             const PrefillQ8HalfProjMeta *const metas_ptr = metas.data();
@@ -3723,11 +3725,11 @@ namespace llaminar2::cpu::native_quantised
                     const float *const src_row = A_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
                     const size_t blk_off = static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
                     Q8_1Block *const dst_row = shared_q8 + blk_off;
-                    uint8_t *const u8_row = a_u8_ptr ? (a_u8_ptr + blk_off * 32u) : nullptr;
-                    int16_t *const low_row = low_ptr ? (low_ptr + blk_off) : nullptr;
-                    float *const dr_row = dr_ptr ? (dr_ptr + blk_off) : nullptr;
-                    int16_t *const q5_row = q5_ptr ? (q5_ptr + blk_off) : nullptr;
-                    std::array<int16_t, 4> *const qsums_row = qsums_ptr ? (qsums_ptr + blk_off) : nullptr;
+                    uint8_t *const u8_row = sp.a_u8 ? (sp.a_u8 + blk_off * 32u) : nullptr;
+                    int16_t *const low_row = sp.low ? (sp.low + blk_off) : nullptr;
+                    float *const dr_row = sp.dr ? (sp.dr + blk_off) : nullptr;
+                    int16_t *const q5_row = sp.q5 ? (sp.q5 + blk_off) : nullptr;
+                    std::array<int16_t, 4> *const qsums_row = sp.qsums ? (sp.qsums + blk_off) : nullptr;
                     int kb = 0;
                     for (; (kb + 2) * 32 <= k; kb += 2)
                     {
@@ -3777,7 +3779,7 @@ namespace llaminar2::cpu::native_quantised
                     }
                 }
                 // Implicit barrier publishes shared_q8 / a_u8 / low / dr / q5 / qsums across all workers.
-                if (use_fullchunk_team && amx_a_ptr)
+                if (sp.amx_a)
                 {
 #pragma omp for schedule(static)
                     for (int t = 0; t < amx_num_tiles; ++t)
@@ -3788,47 +3790,40 @@ namespace llaminar2::cpu::native_quantised
                         const size_t dst_blk = static_cast<size_t>(t) * static_cast<size_t>(k_blocks);
                         codebook_panels_amx::packAMXContiguousTile(
                             shared_q8 + src_off,
-                            low_ptr ? (low_ptr + src_off) : nullptr,
-                            dr_ptr ? (dr_ptr + src_off) : nullptr,
+                            sp.low ? (sp.low + src_off) : nullptr,
+                            sp.dr ? (sp.dr + src_off) : nullptr,
                             tr, k_blocks, static_cast<size_t>(k_blocks),
-                            amx_a_ptr + dst_blk * 512u,
-                            amx_sa_ptr + dst_blk * 16u,
-                            amx_sf_ptr ? (amx_sf_ptr + dst_blk * 16u) : nullptr,
-                            amx_ssa_ptr ? (amx_ssa_ptr + dst_blk * 16u) : nullptr,
-                            amx_s0_ptr ? (amx_s0_ptr + dst_blk * 16u) : nullptr,
-                            amx_s1_ptr ? (amx_s1_ptr + dst_blk * 16u) : nullptr);
+                            sp.amx_a + dst_blk * 512u,
+                            sp.amx_sa + dst_blk * 16u,
+                            sp.amx_sf ? (sp.amx_sf + dst_blk * 16u) : nullptr,
+                            sp.amx_ssa ? (sp.amx_ssa + dst_blk * 16u) : nullptr,
+                            sp.amx_s0 ? (sp.amx_s0 + dst_blk * 16u) : nullptr,
+                            sp.amx_s1 ? (sp.amx_s1 + dst_blk * 16u) : nullptr);
                     }
                 }
-                if (use_fullchunk_team)
-                {
-                    runPrefillNativeFullChunkBundleInTeam(
-                        shared_q8, a_u8_ptr, low_ptr, dr_ptr, m, k_blocks, metas_ptr, num_projections,
-                        total_full_chunks, full_row_bands,
-                        amx_a_ptr ? &prepacked_view : nullptr,
-                        q5_ptr, qsums_ptr);
-                }
-                else
-                {
-                    runPrefillQ8HalfChunkBundleInTeam(
-                        shared_q8, m, k_blocks, metas_ptr, num_projections,
-                        total_half_chunks, half_row_bands);
-                }
+                runPrefillNativeFullChunkBundleInTeam(
+                    shared_q8, sp.a_u8, sp.low, sp.dr, m, k_blocks, metas_ptr, num_projections,
+                    total_full_chunks, full_row_bands,
+                    sp.amx_a ? &prepacked_view : nullptr,
+                    sp.q5, sp.qsums);
             };
-            for (int p = 0; p < num_projections; ++p)
+            if (!in_team || omp_get_thread_num() == 0)
             {
-                const auto &meta = metas[static_cast<size_t>(p)];
-                recordPrefillNativeL1PanelLaunch(
-                    *meta.packed,
-                    m,
-                    policy_ns[p],
-                    meta.use_amx ? "AMX" : "AVX512",
-                    meta.use_amx ? 16 : (use_fullchunk_team ? 6 : 8),
-                    use_fullchunk_team ? "full_chunk_row_bands" : "half_chunk_row_bands",
-                    meta.bpt,
-                    meta.k_tiles,
-                    use_fullchunk_team ? (meta.full_chunks * full_row_bands)
-                                       : (meta.half_chunks * half_row_bands),
-                    workers);
+                for (int p = 0; p < num_projections; ++p)
+                {
+                    const auto &meta = metas[static_cast<size_t>(p)];
+                    recordPrefillNativeL1PanelLaunch(
+                        *meta.packed,
+                        m,
+                        policy_ns[p],
+                        meta.use_amx ? "AMX" : "AVX512",
+                        meta.use_amx ? 16 : 6,
+                        "full_chunk_row_bands",
+                        meta.bpt,
+                        meta.k_tiles,
+                        meta.full_chunks * full_row_bands,
+                        workers);
+                }
             }
             OMP_WORKSHARE_REGION(run_all);
             return true;
@@ -5191,18 +5186,24 @@ namespace llaminar2::cpu::native_quantised
             (void)is_q8_direct;
             if (total_full_chunks <= 0)
                 return 1;
-            // Inner strip runners already bound out_buf inside L1d via chooseCodebookOuterBandAVX2.
-            // OpenMP outer row-banding keeps each task's A_q8 slice inside private L2 while
-            // avoiding over-sharding small-K projections (such as HC-up K=256) into thousands of tasks.
-            const int l2_band = codebook_panels_avx2::chooseCodebookL2TaskBandAVX2(k_blocks);
-            const int l2_bands = (m > l2_band) ? ((m + l2_band - 1) / l2_band) : 1;
+            const size_t eff_l2 = std::max<size_t>(
+                size_t{128u * 1024u}, codebook_panels_avx2::detectedCacheSizesAVX2().l2_bytes);
+            const int slice_kb = std::min(std::max(1, k_blocks), 16);
+            const size_t bytes_per_row_slice = static_cast<size_t>(slice_kb) * 40u;
+            const size_t a_slice_bytes = static_cast<size_t>(m) * bytes_per_row_slice;
+            const int l2_slice_band = std::clamp(
+                (static_cast<int>((eff_l2 / 2u) / bytes_per_row_slice) / 4) * 4, 16, 512);
+            const int l2_bands =
+                (total_full_chunks >= std::max(1, workers) * 4 && a_slice_bytes > (eff_l2 / 2u) && m > l2_slice_band)
+                    ? ((m + l2_slice_band - 1) / l2_slice_band)
+                    : 1;
             if (workers <= 1)
                 return l2_bands;
             const int target_tasks = workers * 2;
             const int parallel_bands = (total_full_chunks >= target_tasks)
                 ? 1
                 : ((target_tasks + total_full_chunks - 1) / total_full_chunks);
-            const int min_band = std::max(8, std::min(l2_band, 64) / 2);
+            const int min_band = std::max(8, std::min(l2_slice_band, 64) / 2);
             const int max_by_rows = std::max(1, m / min_band);
             return std::clamp(std::max(l2_bands, parallel_bands), 1, max_by_rows);
         }
@@ -5270,11 +5271,12 @@ namespace llaminar2::cpu::native_quantised
             int num_projections) noexcept
         {
             constexpr int kMaxProjs = static_cast<int>(NativeQuantisedFusedRowsPlan::capacity);
-            if (!A_fp32 || !shared_q8 || m < 3 || k <= 0 || omp_in_parallel() ||
+            if (!A_fp32 || !shared_q8 || m < 3 || k <= 0 ||
                 num_projections <= 0 || num_projections > kMaxProjs)
             {
                 return false;
             }
+            const bool in_team = ::llaminar::v2::inLexicalWorkshare();
             const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
             const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
             std::array<PrefillPanelProjMetaAVX2, NativeQuantisedFusedRowsPlan::capacity> metas{};
@@ -5311,18 +5313,30 @@ namespace llaminar2::cpu::native_quantised
             if (total_full_chunks <= 0)
                 return false;
 
-            thread_local PersistentAlignedScratchAVX2<int16_t> low_storage;
-            thread_local PersistentAlignedScratchAVX2<float> dr_storage;
-            const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
-            int16_t *low_ptr = nullptr;
-            if (any_low_sum)
+            struct TeamScratchPtrsAVX2 { int16_t *low = nullptr; float *dr = nullptr; bool ok = true; };
+            auto ensure_scratch = [&]() noexcept -> TeamScratchPtrsAVX2
             {
-                low_ptr = low_storage.ensure(total_blocks);
-                if (!low_ptr)
-                    return false;
+                thread_local PersistentAlignedScratchAVX2<int16_t> low_storage;
+                thread_local PersistentAlignedScratchAVX2<float> dr_storage;
+                TeamScratchPtrsAVX2 out{};
+                const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
+                if (any_low_sum && !(out.low = low_storage.ensure(total_blocks))) { out.ok = false; return out; }
+                if (!(out.dr = dr_storage.ensure(total_blocks))) { out.ok = false; return out; }
+                return out;
+            };
+            TeamScratchPtrsAVX2 sp{};
+            if (in_team)
+            {
+#pragma omp single copyprivate(sp)
+                {
+                    sp = ensure_scratch();
+                }
             }
-            float *const dr_ptr = dr_storage.ensure(total_blocks);
-            if (!dr_ptr)
+            else
+            {
+                sp = ensure_scratch();
+            }
+            if (!sp.ok)
                 return false;
 
             const bool any_q8_direct = (metas[0].packed != nullptr) &&
@@ -5339,8 +5353,8 @@ namespace llaminar2::cpu::native_quantised
                     const float *const src_row = A_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
                     const size_t blk_off = static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
                     Q8_1Block *const dst_row = shared_q8 + blk_off;
-                    int16_t *const low_row = low_ptr ? (low_ptr + blk_off) : nullptr;
-                    float *const dr_row = dr_ptr + blk_off;
+                    int16_t *const low_row = sp.low ? (sp.low + blk_off) : nullptr;
+                    float *const dr_row = sp.dr + blk_off;
                     for (int kb = 0; kb < k_blocks; ++kb)
                     {
                         quantizeActivationBlock(src_row + kb * 32, dst_row[kb], std::min(32, k - kb * 32), act_policy);
@@ -5351,23 +5365,26 @@ namespace llaminar2::cpu::native_quantised
                 }
                 // Implicit barrier publishes shared_q8 / low / dr across all workers.
                 runPrefillNativeFullChunkBundleInTeamAVX2(
-                    shared_q8, low_ptr, dr_ptr, m, k_blocks, metas_ptr, num_projections,
+                    shared_q8, sp.low, sp.dr, m, k_blocks, metas_ptr, num_projections,
                     total_full_chunks, row_bands);
             };
-            for (int p = 0; p < num_projections; ++p)
+            if (!in_team || omp_get_thread_num() == 0)
             {
-                const auto &meta = metas[static_cast<size_t>(p)];
-                recordPrefillNativeL1PanelLaunch(
-                    *meta.packed,
-                    m,
-                    policy_ns[p],
-                    "AVX2",
-                    4,
-                    "full_chunk_row_bands",
-                    meta.bpt,
-                    meta.k_tiles,
-                    meta.full_chunks * row_bands,
-                    workers);
+                for (int p = 0; p < num_projections; ++p)
+                {
+                    const auto &meta = metas[static_cast<size_t>(p)];
+                    recordPrefillNativeL1PanelLaunch(
+                        *meta.packed,
+                        m,
+                        policy_ns[p],
+                        "AVX2",
+                        4,
+                        "full_chunk_row_bands",
+                        meta.bpt,
+                        meta.k_tiles,
+                        meta.full_chunks * row_bands,
+                        workers);
+                }
             }
             OMP_WORKSHARE_REGION(run_all);
             return true;
@@ -6588,6 +6605,27 @@ namespace llaminar2::cpu::native_quantised
         quantize_activations_to_q8_1(input_fp32, q8_out, m, k, k_blocks, act_policy);
     }
 
+    namespace
+    {
+        template <typename T>
+        T *ensureTeamSharedScratch(PersistentAlignedScratch<T> &storage, std::size_t needed) noexcept
+        {
+            T *ptr = nullptr;
+            if (::llaminar::v2::inLexicalWorkshare())
+            {
+#pragma omp single copyprivate(ptr)
+                {
+                    ptr = storage.ensure(needed);
+                }
+            }
+            else
+            {
+                ptr = storage.ensure(needed);
+            }
+            return ptr;
+        }
+    } // namespace
+
     bool CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
         const Q8_1Block *q8_input,
         int m,
@@ -6608,7 +6646,7 @@ namespace llaminar2::cpu::native_quantised
         auto ensurePartials = [&](std::size_t needed) -> std::span<float> {
             if (needed <= partial_scratch.size())
                 return partial_scratch;
-            float *buf = fallback_partials.ensure(needed);
+            float *buf = ensureTeamSharedScratch(fallback_partials, needed);
             return buf ? std::span<float>(buf, needed) : std::span<float>{};
         };
 
@@ -6711,7 +6749,7 @@ namespace llaminar2::cpu::native_quantised
         auto ensurePartials = [&](std::size_t needed) -> std::span<float> {
             if (needed <= partial_scratch.size())
                 return partial_scratch;
-            float *buf = fallback_partials.ensure(needed);
+            float *buf = ensureTeamSharedScratch(fallback_partials, needed);
             return buf ? std::span<float>(buf, needed) : std::span<float>{};
         };
 
@@ -6772,7 +6810,7 @@ namespace llaminar2::cpu::native_quantised
         if (!q8_buf)
         {
             const std::size_t need = static_cast<std::size_t>(m) * static_cast<std::size_t>(k_blocks);
-            q8_buf = fallback_q8.ensure(need);
+            q8_buf = ensureTeamSharedScratch(fallback_q8, need);
             if (!q8_buf)
                 return false;
         }
@@ -6842,6 +6880,18 @@ namespace llaminar2::cpu::native_quantised
         quantize_activations_to_q8_1(input_fp32, q8_buf, m, k, k_blocks, act_policy);
         return projectPrequantizedMulti(
             q8_buf, m, k, packed_ptrs, outputs, num_projections, verifier_serial_mode, partial_scratch);
+    }
+
+    bool CPUNativeQuantisedGemmKernel::projectPrequantizedSingleThread(
+        const Q8_1Block *q8_input,
+        int m,
+        int k,
+        const CPUNativeQuantisedPackedWeights &packed,
+        float *output,
+        bool caller_holds_amx_guard) noexcept
+    {
+        return detail::projectPrequantizedSingleThreadImpl(
+            q8_input, m, k, packed, output, caller_holds_amx_guard);
     }
 
 } // namespace llaminar2::cpu::native_quantised

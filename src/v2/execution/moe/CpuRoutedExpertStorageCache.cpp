@@ -2233,6 +2233,16 @@ struct CpuRoutedExpertStorageCache::Impl final
         const double inv_scale = 1.0 / lrfu_scale;
         const double phase_pen_scale = lrfu_phase_beta / static_cast<double>(num_layers);
         const bool tiers_enabled = use_hopt_tiers && hopt_horizon_active;
+        // During multi-layer prefill scans (outside H-OPT decode horizons), layers are visited
+        // cyclically (0..L-1) across prompt chunks. Classic LRU evicts the oldest layer (layer 0)
+        // right before the next chunk revisits it (0% hit rate). Preferring Probationary slots
+        // with the largest cyclic forward distance d_ahead (just-finished layer L-1) implements
+        // Belady-optimal cyclic scan resistance while keeping hot Protected decode experts safe.
+        const bool prefill_belady_scan =
+            (active_step_phase == CpuRoutedExpertAccessPhase::Prefill) &&
+            !for_speculative &&
+            !tiers_enabled &&
+            (num_layers > 1u);
 
         std::int32_t best_victim = -1;
         int best_tier = 99;
@@ -2305,7 +2315,9 @@ struct CpuRoutedExpertStorageCache::Impl final
                 for_speculative && tier == 0 && s.loaded_by_speculative && !s.ever_demanded && s.layer_idx != request_layer_idx;
             const double lrfu_rank = is_unverified_spec
                                          ? (-1e9 - static_cast<double>(d_ahead))
-                                         : (true_s - phase_pen_scale * static_cast<double>(d_ahead));
+                                         : ((prefill_belady_scan && !s.in_protected)
+                                                ? (-1e6 * static_cast<double>(d_ahead) + true_s)
+                                                : (true_s - phase_pen_scale * static_cast<double>(d_ahead)));
 
             bool better = false;
             if (best_victim < 0)
@@ -2366,12 +2378,31 @@ struct CpuRoutedExpertStorageCache::Impl final
 
         // For large slot pools (>512 slots), sample the coldest LRU tails first in O(1) bounded time
         // instead of walking all 3K-5K slots under mutex on every eviction (which serialized OpenMP
-        // routing stages). Under H-OPT (`tiers_enabled`), any Tier-0 (non-horizon) victim strictly
-        // dominates every Tier-1/Tier-2 horizon slot anywhere in the pool; if no Tier-0 victim is
-        // found in the LRU tails, fall back to the exact full-pool scan so H-OPT Belady ordering
-        // across Tier-1/Tier-2 slots is never compromised.
+        // routing stages). Under prefill Belady scan mode, also probe the MRU probation head
+        // (skipping pinned current-layer slots) so the just-finished layer (largest d_ahead) is
+        // found in O(1) instead of evicting layer 0 from the LRU tail.
         if (pool.slot_count > 512u)
         {
+            if (prefill_belady_scan)
+            {
+                std::uint32_t eligible_seen = 0u;
+                std::uint32_t hops = 0u;
+                constexpr std::uint32_t kHeadEligibleBudget = 128u;
+                constexpr std::uint32_t kHeadMaxHops = 768u;
+                for (std::int32_t cur = pool.probation.head;
+                     cur >= 0 && eligible_seen < kHeadEligibleBudget && hops < kHeadMaxHops;
+                     ++hops)
+                {
+                    const auto &sl = slots[static_cast<std::size_t>(cur)];
+                    const std::int32_t nxt = sl.next;
+                    if (sl.pin_count == 0 && sl.layer_idx >= 0)
+                    {
+                        considerSlot(static_cast<std::uint32_t>(cur));
+                        ++eligible_seen;
+                    }
+                    cur = nxt;
+                }
+            }
             const std::uint32_t prob_budget =
                 (active_step_phase == CpuRoutedExpertAccessPhase::Prefill) ? 128u : 192u;
             constexpr std::uint32_t kProtBudget = 64u;
@@ -3989,6 +4020,155 @@ CpuRoutedExpertStorageCache::PinnedExpertBatch CpuRoutedExpertStorageCache::Pend
         });
     }
     return PinnedExpertBatch(std::move(owner), std::move(st->slot_indices), std::move(triples));
+}
+
+CpuRoutedExpertStorageCache::PinnedExpertBatch CpuRoutedExpertStorageCache::PendingExpertBatch::waitNextBatch(
+    std::size_t min_batch,
+    std::size_t max_batch)
+{
+    if (!state_ || state_->jobs.empty())
+    {
+        release();
+        return PinnedExpertBatch{};
+    }
+
+    auto owner = state_->owner;
+    const std::size_t target = std::min(std::max<std::size_t>(1u, min_batch), state_->jobs.size());
+    const std::size_t cap = std::max(target, max_batch);
+
+    std::vector<std::uint32_t> ready_slots;
+    std::vector<PinnedRoutedExpertTriple> triples;
+    std::string fatal_err;
+    {
+        std::unique_lock<std::mutex> lock(owner->mutex);
+        auto scanReady = [&]() noexcept -> std::pair<std::size_t, const Impl::InflightJob *>
+        {
+            std::size_t ready = 0u;
+            const Impl::InflightJob *failed = nullptr;
+            for (const auto &j : state_->jobs)
+            {
+                if (j->done)
+                {
+                    ++ready;
+                    if (j->failed && !failed)
+                        failed = j.get();
+                }
+            }
+            return {ready, failed};
+        };
+
+        const auto t_wait0 = std::chrono::steady_clock::now();
+        auto [ready_cnt, failed_job] = scanReady();
+        if (ready_cnt < target && !owner->poisoned && !failed_job)
+        {
+            ++owner->demand_waiters;
+            if (owner->io_ring.active())
+                owner->notifyAllRepackWorkers();
+            struct DemandWaitGuard
+            {
+                Impl *self;
+                ~DemandWaitGuard() { --self->demand_waiters; }
+            } guard{owner.get()};
+
+            while (ready_cnt < target && !owner->poisoned && !failed_job)
+            {
+                if (owner->io_ring.active() && !owner->free_repack_scratches.empty())
+                {
+                    if (!owner->repack_demand_queue.empty())
+                    {
+                        auto task = std::move(owner->repack_demand_queue.front());
+                        owner->repack_demand_queue.pop_front();
+                        const std::size_t scratch_idx = owner->free_repack_scratches.back();
+                        owner->free_repack_scratches.pop_back();
+                        lock.unlock();
+                        owner->executeRepackTask(task, scratch_idx);
+                        lock.lock();
+                        std::tie(ready_cnt, failed_job) = scanReady();
+                        continue;
+                    }
+                    auto pit = std::find_if(
+                        owner->repack_spec_queue.begin(), owner->repack_spec_queue.end(),
+                        [](const Impl::MatrixRepackTask &t) { return t.job && t.job->promoted_to_demand; });
+                    if (pit != owner->repack_spec_queue.end())
+                    {
+                        auto task = std::move(*pit);
+                        owner->repack_spec_queue.erase(pit);
+                        const std::size_t scratch_idx = owner->free_repack_scratches.back();
+                        owner->free_repack_scratches.pop_back();
+                        lock.unlock();
+                        owner->executeRepackTask(task, scratch_idx);
+                        lock.lock();
+                        std::tie(ready_cnt, failed_job) = scanReady();
+                        continue;
+                    }
+                }
+                owner->completion_cv.wait(lock);
+                std::tie(ready_cnt, failed_job) = scanReady();
+            }
+        }
+
+        const auto t_wait1 = std::chrono::steady_clock::now();
+        const std::uint64_t wait_ns = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(
+                0,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t_wait1 - t_wait0).count()));
+
+        if (failed_job)
+        {
+            fatal_err = "MoE storage cache fatal read error: " + failed_job->error_msg;
+        }
+        else if (owner->poisoned)
+        {
+            fatal_err = "MoE storage cache poisoned: " + owner->poison_error;
+        }
+        else
+        {
+            const std::size_t take_reserve = std::min(ready_cnt, cap);
+            ready_slots.reserve(take_reserve);
+            triples.reserve(take_reserve);
+
+            std::size_t keep_write = 0u;
+            const std::size_t total = state_->jobs.size();
+            for (std::size_t i = 0; i < total; ++i)
+            {
+                if (state_->jobs[i]->done && ready_slots.size() < cap)
+                {
+                    const std::uint32_t sidx = state_->slot_indices[i];
+                    const auto &slot = owner->slots[sidx];
+                    ready_slots.push_back(sidx);
+                    triples.push_back(PinnedRoutedExpertTriple{
+                        .expert_id = state_->expert_ids[i],
+                        .gate = slot.gate.kernel.get(),
+                        .up = slot.up.kernel.get(),
+                        .down = slot.down.kernel.get(),
+                    });
+                }
+                else
+                {
+                    if (keep_write != i)
+                    {
+                        state_->expert_ids[keep_write] = state_->expert_ids[i];
+                        state_->slot_indices[keep_write] = state_->slot_indices[i];
+                        state_->jobs[keep_write] = std::move(state_->jobs[i]);
+                    }
+                    ++keep_write;
+                }
+            }
+            state_->expert_ids.resize(keep_write);
+            state_->slot_indices.resize(keep_write);
+            state_->jobs.resize(keep_write);
+            owner->recordDemandCopyCostSampleLocked(wait_ns, ready_slots.size());
+        }
+    }
+
+    if (!fatal_err.empty())
+    {
+        release();
+        throw std::runtime_error(fatal_err);
+    }
+    if (state_ && state_->jobs.empty())
+        state_.reset();
+    return PinnedExpertBatch(std::move(owner), std::move(ready_slots), std::move(triples));
 }
 
 // =============================================================================

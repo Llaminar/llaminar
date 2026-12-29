@@ -43,6 +43,7 @@
 #include "tensors/FP16Utils.h"
 #include "tensors/TensorFactory.h"
 #include "tensors/Tensors.h"
+#include "utils/OpenMPUtils.h"
 #include "utils/PerfStatsCollector.h"
 #include "../../../utils/PlanningGGUFFixture.h"
 #include "../../../utils/PlanningHostServiceFixture.h"
@@ -52,6 +53,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -2882,6 +2884,310 @@ TEST(Test__CpuRoutedExpertStorageCache, AutomaticPlannerSelectsResidentWhenFitsA
                 }
             },
             std::runtime_error);
+    }
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, ProjectPrequantizedSingleThreadZeroForkAndParityAcrossCodebooks)
+{
+    initCPUBackend(-1);
+    std::mt19937 rng(4242);
+    constexpr int K = 256;
+    constexpr int N = 192;
+    constexpr int kBlocks = K / Q8_1Block::BLOCK_SIZE;
+
+    // 1. Q8_0 packed matrix
+    std::unique_ptr<CPUNativeQuantisedGemmKernel> q8_kern;
+    {
+        const std::size_t row_bytes = static_cast<std::size_t>(kBlocks) * 34u;
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
+        std::uniform_real_distribution<float> sdist(0.002f, 0.015f);
+        std::uniform_int_distribution<int> qdist(-48, 48);
+        for (int r = 0; r < N; ++r)
+        {
+            std::uint8_t *rp = raw.data() + static_cast<std::size_t>(r) * row_bytes;
+            for (int b = 0; b < kBlocks; ++b)
+            {
+                const std::uint16_t d = fp32_to_fp16(sdist(rng));
+                std::memcpy(rp + static_cast<std::size_t>(b) * 34u, &d, 2u);
+                auto *qs = reinterpret_cast<std::int8_t *>(rp + static_cast<std::size_t>(b) * 34u + 2u);
+                for (int i = 0; i < 32; ++i)
+                    qs[i] = static_cast<std::int8_t>(qdist(rng));
+            }
+        }
+        Q8_0Tensor t({static_cast<std::size_t>(N), static_cast<std::size_t>(K)}, raw);
+        q8_kern = std::make_unique<CPUNativeQuantisedGemmKernel>(&t, 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+    }
+
+    // 2. MXFP4 packed matrix
+    std::unique_ptr<CPUNativeQuantisedGemmKernel> mxfp4_kern;
+    {
+        const std::size_t row_bytes = static_cast<std::size_t>(kBlocks) * sizeof(MXFP4Block);
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
+        std::uniform_int_distribution<int> edist(121, 130);
+        std::uniform_int_distribution<int> bdist(0, 255);
+        for (int r = 0; r < N; ++r)
+        {
+            std::uint8_t *rp = raw.data() + static_cast<std::size_t>(r) * row_bytes;
+            for (int b = 0; b < kBlocks; ++b)
+            {
+                MXFP4Block blk{};
+                blk.e = static_cast<std::uint8_t>(edist(rng));
+                for (int i = 0; i < 16; ++i)
+                    blk.qs[i] = static_cast<std::uint8_t>(bdist(rng));
+                std::memcpy(rp + static_cast<std::size_t>(b) * sizeof(MXFP4Block), &blk, sizeof(blk));
+            }
+        }
+        MXFP4Tensor t({static_cast<std::size_t>(N), static_cast<std::size_t>(K)}, raw);
+        mxfp4_kern = std::make_unique<CPUNativeQuantisedGemmKernel>(&t, 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+    }
+
+    // 2b. MXFP4 GPUAlignedExpert (exercises k_tiles > 1 single-pass E8M0 GEMV and fused small-bpt AMX)
+    std::unique_ptr<CPUNativeQuantisedGemmKernel> mxfp4_gpu_kern;
+    {
+        constexpr int kSmallK = 768; // 24 blocks -> k_tiles=16, bpt=2 (exact NemoChonk routed-up geometry)
+        const int small_blocks = kSmallK / Q8_1Block::BLOCK_SIZE;
+        const std::size_t row_bytes = static_cast<std::size_t>(small_blocks) * sizeof(MXFP4Block);
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
+        std::uniform_int_distribution<int> edist(121, 130);
+        std::uniform_int_distribution<int> bdist(0, 255);
+        for (int r = 0; r < N; ++r)
+        {
+            std::uint8_t *rp = raw.data() + static_cast<std::size_t>(r) * row_bytes;
+            for (int b = 0; b < small_blocks; ++b)
+            {
+                MXFP4Block blk{};
+                blk.e = static_cast<std::uint8_t>(edist(rng));
+                for (int i = 0; i < 16; ++i)
+                    blk.qs[i] = static_cast<std::uint8_t>(bdist(rng));
+                std::memcpy(rp + static_cast<std::size_t>(b) * sizeof(MXFP4Block), &blk, sizeof(blk));
+            }
+        }
+        MXFP4Tensor t({static_cast<std::size_t>(N), static_cast<std::size_t>(kSmallK)}, raw);
+        mxfp4_gpu_kern = std::make_unique<CPUNativeQuantisedGemmKernel>(&t, 0, -1, CPUProjectionNumericalPolicy::GPUAlignedExpert);
+    }
+
+    // 3. Q4_K packed matrix
+    std::unique_ptr<CPUNativeQuantisedGemmKernel> q4k_kern;
+    {
+        const std::size_t sb_per_row = static_cast<std::size_t>(K) / Q4_KBlock::BLOCK_SIZE;
+        const std::size_t row_bytes = sb_per_row * sizeof(Q4_KBlock);
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
+        std::uniform_real_distribution<float> sdist(0.002f, 0.012f);
+        std::uniform_int_distribution<int> bdist(0, 255);
+        for (int r = 0; r < N; ++r)
+        {
+            std::uint8_t *rp = raw.data() + static_cast<std::size_t>(r) * row_bytes;
+            for (std::size_t sb = 0; sb < sb_per_row; ++sb)
+            {
+                Q4_KBlock blk{};
+                blk.d = fp32_to_fp16(sdist(rng));
+                blk.dmin = fp32_to_fp16(sdist(rng) * 0.5f);
+                for (int i = 0; i < 12; ++i)
+                    blk.scales[i] = static_cast<std::uint8_t>(bdist(rng) & 0x3F);
+                for (int i = 0; i < 128; ++i)
+                    blk.qs[i] = static_cast<std::uint8_t>(bdist(rng));
+                std::memcpy(rp + sb * sizeof(Q4_KBlock), &blk, sizeof(blk));
+            }
+        }
+        Q4_KTensor t({static_cast<std::size_t>(N), static_cast<std::size_t>(K)}, raw);
+        q4k_kern = std::make_unique<CPUNativeQuantisedGemmKernel>(&t, 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+    }
+
+    const std::array<std::pair<const char *, const CPUNativeQuantisedPackedWeights *>, 3> matrices{{
+        {"Q8_0", q8_kern->exportCPUNativeQuantisedPackedWeights()},
+        {"MXFP4", mxfp4_kern->exportCPUNativeQuantisedPackedWeights()},
+        {"Q4_K", q4k_kern->exportCPUNativeQuantisedPackedWeights()},
+    }};
+
+    std::uniform_real_distribution<float> adist(-0.5f, 0.5f);
+    for (const int m : {1, 2, 3, 5, 6, 8, 12, 16, 20})
+    {
+        std::vector<float> a_fp32(static_cast<std::size_t>(m) * K);
+        for (float &v : a_fp32)
+            v = adist(rng);
+        std::vector<Q8_1Block> a_q8(static_cast<std::size_t>(m) * kBlocks);
+        CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(a_fp32.data(), a_q8.data(), m, K);
+
+        for (const auto &[name, packed] : matrices)
+        {
+            ASSERT_NE(packed, nullptr) << name;
+            std::vector<float> ref(static_cast<std::size_t>(m) * N, 0.0f);
+            std::vector<float> st_out(static_cast<std::size_t>(m) * N, 0.0f);
+            float *ref_ptr = ref.data();
+            ASSERT_TRUE(CPUNativeQuantisedGemmKernel::projectRawMulti(
+                a_fp32.data(), m, K, &packed, &ref_ptr, 1, /*verifier_serial_mode=*/true,
+                nullptr, {}, CPUProjectionNumericalPolicy::BackendNative));
+
+            {
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                ASSERT_TRUE(CPUNativeQuantisedGemmKernel::projectPrequantizedSingleThread(
+                    a_q8.data(), m, K, *packed, st_out.data(), /*caller_holds_amx_guard=*/false));
+                EXPECT_EQ(scope.forks(), 0u) << name << " m=" << m;
+            }
+
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < ref.size(); ++i)
+                max_diff = std::max(max_diff, std::fabs(ref[i] - st_out[i]));
+            EXPECT_LT(max_diff, 1e-4f) << "codebook=" << name << " m=" << m;
+        }
+
+        // Exact 0-ULP parity on GPUAlignedExpert MXFP4 (K=768, k_tiles=16, bpt=2)
+        {
+            constexpr int kSmallK = 768;
+            const int small_blocks = kSmallK / Q8_1Block::BLOCK_SIZE;
+            std::vector<float> a_small(static_cast<std::size_t>(m) * kSmallK);
+            for (float &v : a_small)
+                v = adist(rng);
+            std::vector<Q8_1Block> a_small_q8(static_cast<std::size_t>(m) * small_blocks);
+            CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(a_small.data(), a_small_q8.data(), m, kSmallK);
+            const auto *packed = mxfp4_gpu_kern->exportCPUNativeQuantisedPackedWeights();
+            ASSERT_NE(packed, nullptr);
+            std::vector<float> ref(static_cast<std::size_t>(m) * N, 0.0f);
+            std::vector<float> st_out(static_cast<std::size_t>(m) * N, 0.0f);
+            float *ref_ptr = ref.data();
+            ASSERT_TRUE(CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
+                a_small_q8.data(), m, kSmallK, &packed, &ref_ptr, 1, /*verifier_serial_mode=*/true, std::span<float>{}));
+            {
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                ASSERT_TRUE(CPUNativeQuantisedGemmKernel::projectPrequantizedSingleThread(
+                    a_small_q8.data(), m, kSmallK, *packed, st_out.data(), /*caller_holds_amx_guard=*/false));
+                EXPECT_EQ(scope.forks(), 0u) << "MXFP4_GPUAligned m=" << m;
+            }
+            for (std::size_t i = 0; i < ref.size(); ++i)
+            {
+                ASSERT_EQ(std::bit_cast<std::uint32_t>(ref[i]), std::bit_cast<std::uint32_t>(st_out[i]))
+                    << "0-ULP mismatch on MXFP4_GPUAligned m=" << m << " idx=" << i
+                    << " ref=" << ref[i] << " got=" << st_out[i];
+            }
+        }
+    }
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, PendingExpertBatchWaitNextBatchDrainsMicroWavesAndRespectsPoison)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 12;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 1201);
+    loader.addQ8_0Tensor("blk.0.ffn_up_exps.weight", kDModel, kInter, kExperts, 1202);
+    loader.addQ8_0Tensor("blk.0.ffn_down_exps.weight", kInter, kDModel, kExperts, 1203);
+    loader.finalizeBackingFile();
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = kExperts;
+    policy.io_threads = 2;
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::Off;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+        loader, 0, 1, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    std::vector<int> all_eids(kExperts);
+    for (int e = 0; e < kExperts; ++e)
+        all_eids[static_cast<std::size_t>(e)] = e;
+
+    auto split = cache->acquireLayerExpertsSplit(0, all_eids, CpuRoutedExpertAccessPhase::Prefill);
+    EXPECT_TRUE(split.ready_hits.empty());
+    EXPECT_FALSE(split.pending_misses.empty());
+
+    std::vector<bool> seen(kExperts, false);
+    std::size_t waves = 0u;
+    while (!split.pending_misses.empty())
+    {
+        auto wave = split.pending_misses.waitNextBatch(/*min_batch=*/2u, /*max_batch=*/4u);
+        ASSERT_FALSE(wave.empty());
+        EXPECT_LE(wave.experts().size(), 4u);
+        for (const auto &tr : wave.experts())
+        {
+            ASSERT_GE(tr.expert_id, 0);
+            ASSERT_LT(tr.expert_id, kExperts);
+            EXPECT_FALSE(seen[static_cast<std::size_t>(tr.expert_id)]);
+            seen[static_cast<std::size_t>(tr.expert_id)] = true;
+            EXPECT_NE(tr.up, nullptr);
+            EXPECT_NE(tr.down, nullptr);
+        }
+        ++waves;
+    }
+    EXPECT_GE(waves, 3u);
+    for (int e = 0; e < kExperts; ++e)
+        EXPECT_TRUE(seen[static_cast<std::size_t>(e)]);
+    EXPECT_EQ(cache->stats().pinned_slots, 0u);
+
+    // Fatal I/O poison must surface cleanly from waitNextBatch without leaking pins.
+    cache->resetForReplay(/*clear_cached_slots=*/true);
+    cache->setFaultInjectorForTest([](int, int expert_id, const char *) {
+        if (expert_id == 5)
+            throw std::runtime_error("injected fatal read failure on expert 5");
+    });
+    auto bad_split = cache->acquireLayerExpertsSplit(0, all_eids, CpuRoutedExpertAccessPhase::Prefill);
+    EXPECT_THROW(
+        {
+            while (!bad_split.pending_misses.empty())
+                (void)bad_split.pending_misses.waitNextBatch(2u, 4u);
+        },
+        std::runtime_error);
+    EXPECT_TRUE(cache->stats().poisoned);
+    cache->setFaultInjectorForTest({});
+    EXPECT_NO_THROW(cache->resetForReplay(/*clear_cached_slots=*/true));
+    EXPECT_EQ(cache->stats().pinned_slots, 0u);
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, PrefillBeladyCyclicScanResistancePreservesEarlyLayersAcrossChunks)
+{
+    initCPUBackend(-1);
+    constexpr int kLayers = 4;
+    constexpr int kExperts = 4;
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    for (int l = 0; l < kLayers; ++l)
+    {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        loader.addQ8_0Tensor(p + "ffn_gate_exps.weight", kDModel, kInter, kExperts, 1300 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_up_exps.weight", kDModel, kInter, kExperts, 1301 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_down_exps.weight", kInter, kDModel, kExperts, 1302 + l * 10);
+    }
+    loader.finalizeBackingFile();
+
+    // Cache holds 8 slots = 2 of the 4 layers (50% residency):
+    // Under pure LRU, a 4-layer prefill chunk evicts layer 0 when loading layer 2 -> 0% hit rate on Chunk 1.
+    // Under Belady cyclic prefill eviction, layer 2/3 evict just-finished layers (L-1) first, preserving layer 0!
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = 8;
+    policy.io_threads = 1;
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::Off;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+        loader, 0, kLayers, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    const std::array<int, 4> all_exps{0, 1, 2, 3};
+    // Chunk 0: scan all 4 layers in Prefill phase
+    for (int l = 0; l < kLayers; ++l)
+    {
+        auto pin = cache->acquireLayerExperts(l, all_exps, CpuRoutedExpertAccessPhase::Prefill);
+        ASSERT_EQ(pin.experts().size(), 4u);
+    }
+    const auto st_after_chunk0 = cache->stats();
+    EXPECT_EQ(st_after_chunk0.storage_reads, 16u);
+
+    // Chunk 1: re-enter layer 0 — Belady cyclic eviction must have preserved layer 0's experts!
+    {
+        auto split_l0 = cache->acquireLayerExpertsSplit(0, all_exps, CpuRoutedExpertAccessPhase::Prefill);
+        EXPECT_EQ(split_l0.ready_hits.experts().size(), 4u);
+        EXPECT_TRUE(split_l0.pending_misses.empty());
     }
 }
 

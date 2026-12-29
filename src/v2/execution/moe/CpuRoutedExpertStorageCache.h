@@ -299,6 +299,16 @@ namespace llaminar2
 
             [[nodiscard]] bool empty() const noexcept;
             [[nodiscard]] PinnedExpertBatch wait();
+            /**
+             * @brief Incrementally drain a micro-wave of completed experts while remaining I/O stays in flight.
+             *
+             * Blocks until at least `min(min_batch, remaining)` experts finish reading and repacking
+             * (helping drain the demand repack queue while waiting), then returns up to `max_batch`
+             * completed experts in a `PinnedExpertBatch` so compute can overlap the remaining NVMe reads.
+             */
+            [[nodiscard]] PinnedExpertBatch waitNextBatch(
+                std::size_t min_batch = 8u,
+                std::size_t max_batch = 32u);
             void release() noexcept;
 
         private:

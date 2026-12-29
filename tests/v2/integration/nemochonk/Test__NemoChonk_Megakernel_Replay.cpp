@@ -14,6 +14,7 @@
 #include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
 #include "tensors/FP16Utils.h"
 #include "tensors/Tensors.h"
+#include "utils/OpenMPUtils.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/nemochonk/CUDANemoChonkMegakernels.h"
 #include "backends/GPUDeviceProcessLifetime.h"
@@ -2381,6 +2382,362 @@ namespace llaminar2::nemochonk::test
                 cpu::nemochonk::executeFFNMoE(s_inv);
             }
             EXPECT_LT(maxAbsDiff(pf_ref, pf_out), 1e-3f) << "CPU NQ LatentMoE prefill M=8 vs 8xM=1";
+        }
+    }
+
+    // Enforces the single-OpenMP-team CPU megakernel contract (AGENTS.md):
+    // Every compute-only NemoChonk CPU megakernel (GDP, MQA+DSA, Dense FFN, Resident MoE,
+    // Head/MTP TrunkFinalReadout and MTPInputMix) executes with strictly <= 1 OpenMP team
+    // fork across BOTH decode (M=1), MTP verifier (M=4), AND prefill (M=16), while preserving
+    // numerical parity vs serial M=1 replay.
+    TEST(NemoChonkMegakernelReplay, CPU_SingleOpenMPTeam_ForkBudget_DecodeAndPrefill_AllFourMegakernels)
+    {
+        initCPUBackend(-1);
+        std::mt19937 rng(2026);
+        constexpr int H = 256;
+        constexpr int hl = 4;
+        constexpr int dk = 128;
+        constexpr int dv = 64;
+        constexpr int q_dim = hl * dk;
+        constexpr int v_dim = hl * dv;
+        constexpr int local_ch = q_dim + 3 * (q_dim + v_dim);
+        constexpr int D_latent = 128;
+        constexpr int F_dense = 256;
+        constexpr int F_sh = 256;
+        constexpr int F_exp = 192;
+        constexpr int E = 12;
+        constexpr int K_top = 4;
+        constexpr int qh = 4;
+        constexpr int hd = 128;
+        constexpr int mqa_q_dim = qh * hd;
+        constexpr int idx_h = 4;
+        constexpr int idx_d = 64;
+        constexpr int max_ctx = 96;
+        constexpr int past = 16;
+
+        std::vector<std::uint8_t> scratch_buf(32u * 1024u * 1024u, 0u);
+
+        // 1. GDP megakernel (mixed Q8_0 + FP32 ssm_alpha/ssm_beta): M=1, M=4 verifier, M=16 prefill -> <= 1 fork!
+        {
+            auto hc_attn_read = randVec(3, rng, 0.5f);
+            auto attn_norm = randVec(H, rng, 1.0f);
+            auto wq = makePackedQ8Matrix(q_dim, H, rng);
+            PackedCPUMatrix wk[3], wv[3];
+            std::vector<float> ssm_beta[3], conv_k[3], conv_v[3];
+            for (int p = 0; p < 3; ++p)
+            {
+                wk[p] = makePackedQ8Matrix(q_dim, H, rng);
+                wv[p] = makePackedQ8Matrix(v_dim, H, rng);
+                ssm_beta[p] = randVec(hl * H, rng, 0.08f);
+                conv_k[p] = randVec(q_dim * 4, rng, 0.2f);
+                conv_v[p] = randVec(v_dim * 4, rng, 0.2f);
+            }
+            auto wg = makePackedQ8Matrix(v_dim, H, rng);
+            auto ssm_alpha = randVec(hl * H, rng, 0.08f);
+            auto wo = makePackedQ8Matrix(H, v_dim, rng);
+            auto conv_q = randVec(q_dim * 4, rng, 0.2f);
+            auto ssm_a = randVec(hl, rng, 0.5f);
+            for (auto &a : ssm_a) a = -std::fabs(a) - 0.1f;
+            auto ssm_dt = randVec(hl, rng, 0.2f);
+            auto ssm_norm = randVec(v_dim, rng, 1.0f);
+            auto init_conv = randVec(3 * local_ch, rng, 0.1f);
+            auto init_ssm = randVec(hl * dk * dv, rng, 0.05f);
+
+            for (const auto &[M, verifier] : std::array<std::pair<int, bool>, 3>{{{1, false}, {4, true}, {16, false}}})
+            {
+                auto embed = randVec(static_cast<std::size_t>(M) * H, rng);
+                std::vector<float> streams(static_cast<std::size_t>(M) * 3u * H, 0.0f);
+                std::vector<float> out(static_cast<std::size_t>(M) * H, 0.0f);
+                auto conv = init_conv, ssm = init_ssm;
+
+                GDPMegakernelInvocation inv{};
+                inv.prev_epilogue.kind = PrevEpilogueKind::InitWideResFromEmbed;
+                inv.prev_epilogue.prev_ar_buf = embed.data();
+                inv.streams = streams.data();
+                inv.mixer_out = out.data();
+                inv.scratch = scratch_buf.data();
+                inv.scratch_bytes = scratch_buf.size();
+                inv.hc_attn_read = hc_attn_read.data();
+                inv.attn_norm_w = attn_norm.data();
+                inv.wq = wq.desc;
+                inv.wg = wg.desc;
+                inv.ssm_alpha = fp32Desc(ssm_alpha.data(), hl, H);
+                inv.wo = wo.desc;
+                inv.conv_q_w = conv_q.data();
+                for (int p = 0; p < 3; ++p)
+                {
+                    inv.wk[p] = wk[p].desc;
+                    inv.wv[p] = wv[p].desc;
+                    inv.ssm_beta[p] = fp32Desc(ssm_beta[p].data(), hl, H);
+                    inv.conv_k_w[p] = conv_k[p].data();
+                    inv.conv_v_w[p] = conv_v[p].data();
+                }
+                inv.ssm_a = ssm_a.data();
+                inv.ssm_dt_bias = ssm_dt.data();
+                inv.ssm_norm_w = ssm_norm.data();
+                inv.conv_state = conv.data();
+                inv.ssm_state = ssm.data();
+                inv.d_model = H; inv.h_local = hl; inv.d_k = dk; inv.d_v = dv;
+                inv.max_rows = M; inv.rms_eps = 1e-5f; inv.decay_min = -100.0f;
+                inv.verifier_serial_mode = verifier;
+
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                cpu::nemochonk::executeGDP(inv);
+                EXPECT_LE(scope.forks(), 1u) << "executeGDP M=" << M << " verifier=" << verifier;
+
+                if (M == 16)
+                {
+                    std::vector<float> s_streams(static_cast<std::size_t>(M) * 3u * H, 0.0f);
+                    std::vector<float> s_out(static_cast<std::size_t>(M) * H, 0.0f);
+                    auto s_conv = init_conv, s_ssm = init_ssm;
+                    for (int t = 0; t < M; ++t)
+                    {
+                        GDPMegakernelInvocation s_inv = inv;
+                        s_inv.max_rows = 1;
+                        s_inv.prev_epilogue.prev_ar_buf = embed.data() + static_cast<std::size_t>(t) * H;
+                        s_inv.streams = s_streams.data() + static_cast<std::size_t>(t) * 3u * H;
+                        s_inv.mixer_out = s_out.data() + static_cast<std::size_t>(t) * H;
+                        s_inv.conv_state = s_conv.data();
+                        s_inv.ssm_state = s_ssm.data();
+                        cpu::nemochonk::executeGDP(s_inv);
+                    }
+                    EXPECT_LT(maxAbsDiff(s_out, out), 2e-3f) << "executeGDP prefill M=16 parity";
+                }
+            }
+        }
+
+        // 2. MQA+DSA megakernel (sparse indexer active, Q8_0 + FP32 idx_proj): M=1, M=4 verifier, M=16 prefill -> <= 1 fork!
+        {
+            auto hc_read = randVec(3, rng, 0.5f);
+            auto attn_norm = randVec(H, rng, 1.0f);
+            auto wq = makePackedQ8Matrix(mqa_q_dim, H, rng);
+            auto wk = makePackedQ8Matrix(hd, H, rng);
+            auto wv = makePackedQ8Matrix(hd, H, rng);
+            auto wo = makePackedQ8Matrix(H, mqa_q_dim, rng);
+            auto idx_k = makePackedQ8Matrix(idx_d, H, rng);
+            auto idx_q_b = makePackedQ8Matrix(idx_h * idx_d, H, rng);
+            auto idx_proj = randVec(idx_h * H, rng, 0.1f);
+            auto iq_nw = randVec(H, rng, 1.0f), iq_nb = randVec(H, rng, 0.1f);
+            auto ik_nw = randVec(idx_d, rng, 1.0f), ik_nb = randVec(idx_d, rng, 0.1f);
+            auto init_k = randVec(max_ctx * hd, rng, 0.15f);
+            auto init_v = randVec(max_ctx * hd, rng, 0.15f);
+            auto init_ik = randVec(max_ctx * idx_d, rng, 0.15f);
+
+            for (const auto &[M, verifier] : std::array<std::pair<int, bool>, 3>{{{1, false}, {4, true}, {16, false}}})
+            {
+                auto embed = randVec(static_cast<std::size_t>(M) * H, rng);
+                std::vector<float> streams(static_cast<std::size_t>(M) * 3u * H, 0.0f);
+                std::vector<float> out(static_cast<std::size_t>(M) * H, 0.0f);
+                auto k_c = init_k, v_c = init_v, ik_c = init_ik;
+
+                MQADSAMegakernelInvocation inv{};
+                inv.prev_epilogue.kind = PrevEpilogueKind::InitWideResFromEmbed;
+                inv.prev_epilogue.prev_ar_buf = embed.data();
+                inv.streams = streams.data();
+                inv.mixer_out = out.data();
+                inv.scratch = scratch_buf.data();
+                inv.scratch_bytes = scratch_buf.size();
+                inv.hc_attn_read = hc_read.data();
+                inv.attn_norm_w = attn_norm.data();
+                inv.wq = wq.desc; inv.wk = wk.desc; inv.wv = wv.desc; inv.wo = wo.desc;
+                inv.idx_k = idx_k.desc; inv.idx_q_b = idx_q_b.desc;
+                inv.idx_proj = fp32Desc(idx_proj.data(), idx_h, H);
+                inv.idx_q_norm_w = iq_nw.data(); inv.idx_q_norm_b = iq_nb.data();
+                inv.idx_k_norm_w = ik_nw.data(); inv.idx_k_norm_b = ik_nb.data();
+                inv.kv_k_cache = k_c.data(); inv.kv_v_cache = v_c.data(); inv.idx_k_cache = ik_c.data();
+                inv.d_model = H; inv.local_q_heads = qh; inv.head_dim = hd;
+                inv.idx_heads = idx_h; inv.idx_dim = idx_d; inv.idx_top_k = 8; // Forces sparse indexer!
+                inv.max_ctx = max_ctx; inv.max_rows = M; inv.past_len = past;
+                inv.rms_eps = 1e-5f; inv.ln_eps = 1e-6f; inv.verifier_serial_mode = verifier;
+
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                cpu::nemochonk::executeMQADSA(inv);
+                EXPECT_LE(scope.forks(), 1u) << "executeMQADSA sparse M=" << M << " verifier=" << verifier;
+            }
+        }
+
+        // 3A. Dense FFN megakernel (Q8_0): M=1, M=4 verifier, M=16 prefill -> <= 1 fork!
+        {
+            auto hc_mix = randVec(9, rng, 0.4f);
+            auto hc_write = randVec(3, rng, 0.4f);
+            auto hc_read = randVec(3, rng, 0.4f);
+            auto ffn_norm = randVec(H, rng, 1.0f);
+            auto d_up = makePackedQ8Matrix(F_dense, H, rng);
+            auto d_dn = makePackedQ8Matrix(H, F_dense, rng);
+
+            for (const auto &[M, verifier] : std::array<std::pair<int, bool>, 3>{{{1, false}, {4, true}, {16, false}}})
+            {
+                auto streams = randVec(static_cast<std::size_t>(M) * 3u * H, rng, 0.25f);
+                auto attn_out = randVec(static_cast<std::size_t>(M) * H, rng, 0.2f);
+                std::vector<float> out(static_cast<std::size_t>(M) * H, 0.0f);
+
+                FFNMoEMegakernelInvocation inv{};
+                inv.streams = streams.data();
+                inv.attn_out = attn_out.data();
+                inv.output_buf = out.data();
+                inv.scratch = scratch_buf.data();
+                inv.scratch_bytes = scratch_buf.size();
+                inv.hc_attn_mix = hc_mix.data();
+                inv.hc_attn_write = hc_write.data();
+                inv.hc_ffn_read = hc_read.data();
+                inv.ffn_norm_w = ffn_norm.data();
+                inv.is_moe = false;
+                inv.dense_up = d_up.desc;
+                inv.dense_down = d_dn.desc;
+                inv.d_model = H; inv.max_rows = M;
+                inv.rms_eps = 1e-5f; inv.relu_clamp = 16.0f;
+                inv.verifier_serial_mode = verifier;
+
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                cpu::nemochonk::executeFFNMoE(inv);
+                EXPECT_LE(scope.forks(), 1u) << "executeFFNMoE dense M=" << M << " verifier=" << verifier;
+            }
+        }
+
+        // 3B. Resident Latent Shortcut MoE (Q8_0 shared+latent + FP32 router + MXFP4 routed):
+        //     M=1, M=4 verifier, M=16 prefill -> <= 1 fork AND parity vs 16x serial M=1!
+        {
+            auto hc_mix = randVec(9, rng, 0.4f);
+            auto hc_write = randVec(3, rng, 0.4f);
+            auto hc_read = randVec(3, rng, 0.4f);
+            auto ffn_norm = randVec(H, rng, 1.0f);
+            auto router_w = randVec(E * H, rng, 0.1f);
+            auto router_b = randVec(E, rng, 0.05f);
+            auto sh_up = makePackedQ8Matrix(F_sh, H, rng);
+            auto sh_dn = makePackedQ8Matrix(H, F_sh, rng);
+            auto lat_dn = makePackedQ8Matrix(D_latent, H, rng);
+            std::vector<PackedCPUMatrix> up_exps(E), dn_exps(E);
+            std::vector<MatrixDesc> up_descs(E), dn_descs(E);
+            for (int e = 0; e < E; ++e)
+            {
+                up_exps[e] = makePackedMXFP4Matrix(F_exp, D_latent, rng);
+                dn_exps[e] = makePackedMXFP4Matrix(D_latent, F_exp, rng);
+                up_descs[e] = up_exps[e].desc;
+                dn_descs[e] = dn_exps[e].desc;
+            }
+
+            const int stride = H + D_latent;
+            for (const auto &[M, verifier] : std::array<std::pair<int, bool>, 3>{{{1, false}, {4, true}, {16, false}}})
+            {
+                auto init_streams = randVec(static_cast<std::size_t>(M) * 3u * H, rng, 0.3f);
+                auto attn_out = randVec(static_cast<std::size_t>(M) * H, rng, 0.2f);
+                auto sc_in = randVec(static_cast<std::size_t>(M) * H, rng, 0.3f);
+                auto streams = init_streams;
+                std::vector<float> out(static_cast<std::size_t>(M) * stride, 0.0f);
+
+                FFNMoEMegakernelInvocation inv{};
+                inv.streams = streams.data();
+                inv.attn_out = attn_out.data();
+                inv.shortcut_in = sc_in.data();
+                inv.output_buf = out.data();
+                inv.scratch = scratch_buf.data();
+                inv.scratch_bytes = scratch_buf.size();
+                inv.hc_attn_mix = hc_mix.data();
+                inv.hc_attn_write = hc_write.data();
+                inv.hc_ffn_read = hc_read.data();
+                inv.ffn_norm_w = ffn_norm.data();
+                inv.is_moe = true;
+                inv.shared_up = sh_up.desc;
+                inv.shared_down = sh_dn.desc;
+                inv.router_w = fp32Desc(router_w.data(), E, H);
+                inv.router_bias = router_b.data();
+                inv.latent_down = lat_dn.desc;
+                inv.routed_up_exps = up_descs.data();
+                inv.routed_down_exps = dn_descs.data();
+                inv.d_model = H; inv.d_latent = D_latent;
+                inv.num_experts = E; inv.top_k = K_top; inv.expert_intermediate = F_exp;
+                inv.max_rows = M; inv.rms_eps = 1e-5f; inv.relu_clamp = 16.0f;
+                inv.expert_scale = 3.16f; inv.expert_norm = true;
+                inv.verifier_serial_mode = verifier;
+
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                cpu::nemochonk::executeFFNMoE(inv);
+                EXPECT_LE(scope.forks(), 1u) << "executeFFNMoE resident MoE M=" << M << " verifier=" << verifier;
+
+                if (M == 16)
+                {
+                    auto ref_streams = init_streams;
+                    std::vector<float> ref_out(static_cast<std::size_t>(M) * stride, 0.0f);
+                    for (int t = 0; t < M; ++t)
+                    {
+                        FFNMoEMegakernelInvocation s_inv = inv;
+                        s_inv.max_rows = 1;
+                        s_inv.verifier_serial_mode = false;
+                        s_inv.streams = ref_streams.data() + static_cast<std::size_t>(t) * 3u * H;
+                        s_inv.attn_out = attn_out.data() + static_cast<std::size_t>(t) * H;
+                        s_inv.shortcut_in = sc_in.data() + static_cast<std::size_t>(t) * H;
+                        s_inv.output_buf = ref_out.data() + static_cast<std::size_t>(t) * stride;
+                        cpu::nemochonk::executeFFNMoE(s_inv);
+                    }
+                    EXPECT_LT(maxAbsDiff(ref_out, out), 1e-3f) << "executeFFNMoE expert-parallel prefill M=16 parity";
+                }
+            }
+        }
+
+        // 4. Head / MTP megakernel (TrunkFinalReadout with MoELatentUp epilogue + MTPInputMix): M=1 & M=16 -> <= 1 fork!
+        {
+            auto hc_mix = randVec(9, rng, 0.4f);
+            auto hc_write = randVec(3, rng, 0.4f);
+            auto hc_head_read = randVec(3, rng, 0.5f);
+            auto routed_norm = randVec(D_latent, rng, 1.0f);
+            auto out_norm = randVec(H, rng, 1.0f);
+            auto hnorm = randVec(H, rng, 1.0f);
+            auto lat_up = makePackedQ8Matrix(H, D_latent, rng);
+            auto eh_proj = makePackedQ8Matrix(H, 2 * H, rng);
+
+            for (const int M : {1, 16})
+            {
+                auto streams = randVec(static_cast<std::size_t>(M) * 3u * H, rng, 0.2f);
+                auto prev_ar = randVec(static_cast<std::size_t>(M) * (H + D_latent), rng, 0.2f);
+                std::vector<float> final_out(static_cast<std::size_t>(M) * H, 0.0f);
+                std::vector<float> pre_norm_out(static_cast<std::size_t>(M) * H, 0.0f);
+
+                HeadMTPMegakernelInvocation head_inv{};
+                head_inv.mode = HeadMTPMegakernelInvocation::Mode::TrunkFinalReadout;
+                head_inv.prev_epilogue.kind = PrevEpilogueKind::MoELatentUpWideResWrite;
+                head_inv.prev_epilogue.prev_ar_buf = prev_ar.data();
+                head_inv.prev_epilogue.hc_mix = hc_mix.data();
+                head_inv.prev_epilogue.hc_write = hc_write.data();
+                head_inv.prev_epilogue.routed_norm_w = routed_norm.data();
+                head_inv.prev_epilogue.latent_up = lat_up.desc;
+                head_inv.prev_epilogue.rms_eps = 1e-5f;
+                head_inv.streams = streams.data();
+                head_inv.output = final_out.data();
+                head_inv.pre_norm_hidden_out = pre_norm_out.data();
+                head_inv.scratch = scratch_buf.data();
+                head_inv.scratch_bytes = scratch_buf.size();
+                head_inv.hc_head_read = hc_head_read.data();
+                head_inv.norm_w = out_norm.data();
+                head_inv.d_model = H; head_inv.d_latent = D_latent;
+                head_inv.max_rows = M; head_inv.rms_eps = 1e-5f;
+
+                {
+                    const llaminar::v2::OpenMPTeamForkScope scope;
+                    cpu::nemochonk::executeHeadMTP(head_inv);
+                    EXPECT_LE(scope.forks(), 1u) << "executeHeadMTP TrunkFinalReadout M=" << M;
+                }
+
+                auto embd = randVec(static_cast<std::size_t>(M) * H, rng, 0.2f);
+                auto hid = randVec(static_cast<std::size_t>(M) * H, rng, 0.2f);
+                std::vector<float> mix_out(static_cast<std::size_t>(M) * H, 0.0f);
+                HeadMTPMegakernelInvocation mix_inv{};
+                mix_inv.mode = HeadMTPMegakernelInvocation::Mode::MTPInputMix;
+                mix_inv.embd_in = embd.data();
+                mix_inv.hidden_in = hid.data();
+                mix_inv.output = mix_out.data();
+                mix_inv.scratch = scratch_buf.data();
+                mix_inv.scratch_bytes = scratch_buf.size();
+                mix_inv.norm_w = out_norm.data();
+                mix_inv.hnorm_w = hnorm.data();
+                mix_inv.eh_proj = eh_proj.desc;
+                mix_inv.d_model = H; mix_inv.max_rows = M; mix_inv.rms_eps = 1e-5f;
+
+                {
+                    const llaminar::v2::OpenMPTeamForkScope scope;
+                    cpu::nemochonk::executeHeadMTP(mix_inv);
+                    EXPECT_LE(scope.forks(), 1u) << "executeHeadMTP MTPInputMix M=" << M;
+                }
+            }
         }
     }
 

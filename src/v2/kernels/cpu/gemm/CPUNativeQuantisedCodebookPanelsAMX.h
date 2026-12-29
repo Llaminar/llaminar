@@ -808,4 +808,19 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         int rows,
         float (*out_tiles)[16][16]) noexcept;
 
+    /**
+     * @brief Entrypoint 6: Single-pass kb-outer 4-z L1d-fused shared-B AMX-INT8 E8M0 (MXFP4) projection.
+     *
+     * Decodes each 1088 B MXFP4 block once into a 4 KiB ping-pong L1d buffer overlapped with
+     * 4-quarter TMUL execution (1-tile for 7<=m<=16, 2-tile shared-B for 17<=m<=32, multi-pair
+     * shared-B for m>32), with 0-ULP K-tile boundary folding and cross-chunk T1/T0 prefetch.
+     */
+    bool runDirectE8M0KbOuter4zAMX(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const PrepackedAMXInputView &prepacked_a,
+        int m,
+        float *output,
+        int k_tiles,
+        int bpt) noexcept;
+
 } // namespace llaminar2::cpu::native_quantised::codebook_panels_amx
