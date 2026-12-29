@@ -123,6 +123,7 @@
 
 // AVX2 GEMV/GEMM kernels (same packed weight format, uses emulated VNNI)
 #include "CPUNativeAVX2Gemv.h"
+#include "CPUNativeQuantisedAVX512CachePlan.h"
 #include "CPUNativeX86PackedPrefill.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedPolicyLookup.h"
 
@@ -1362,23 +1363,50 @@ namespace llaminar2::cpu::native_quantised
         return _mm512_or_si512(_mm512_or_si512(q0, q1), _mm512_or_si512(q2, q3));
     }
 
-    /** @brief Dot one 16-column Q2_0 subchunk (8 bytes/col -> 32 weights) across @p Rows rows on AVX-512. */
+    /** @brief Dot one 16-column Q2_0 subchunk (8 bytes/col -> 32 weights) across @p Rows rows on AVX-512.
+     *
+     * Uses a 1-instruction 4x4 byte transpose (`_mm_shuffle_epi8`) on each 16-byte activation half
+     * so every 2-bit pair `bp = 0..3` extracts directly via `(raw >> (bp*2)) & 0x03030303` (2 ops
+     * instead of 12, 0-ULP identical integer sum).
+     */
     template <int Rows>
     inline void dotQ2_0SubchunkAVX512(const uint8_t *unit, int z,
         const Q8_1Block *const (&acts)[Rows], __m512i *(&accs)[Rows]) noexcept
     {
+        const __m128i tshuf = _mm_setr_epi8(
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        int32_t ta0[Rows][4], ta1[Rows][4];
+#pragma GCC unroll 4
+        for (int r = 0; r < Rows; ++r)
+        {
+            const __m128i a0 = _mm_shuffle_epi8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(acts[r]->qs)), tshuf);
+            const __m128i a1 = _mm_shuffle_epi8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(acts[r]->qs + 16)), tshuf);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(ta0[r]), a0);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(ta1[r]), a1);
+        }
+        const __m512i mask03 = _mm512_set1_epi8(0x03);
         const __m512i raw0 = _mm512_loadu_si512(unit + 0 * 256 + z * 64);
         const __m512i raw1 = _mm512_loadu_si512(unit + 1 * 256 + z * 64);
-        for (int sub = 0; sub < 4; ++sub)
-        {
-            const __m512i w0 = unpackQ2_0SubgroupAVX512(raw0, sub);
-            const __m512i w1 = unpackQ2_0SubgroupAVX512(raw1, sub);
+        auto dot_bp = [&]<int BP>() noexcept {
+            const __m512i w0 = (BP == 0)
+                ? _mm512_and_si512(raw0, mask03)
+                : _mm512_and_si512(_mm512_srli_epi32(raw0, BP * 2), mask03);
+            const __m512i w1 = (BP == 0)
+                ? _mm512_and_si512(raw1, mask03)
+                : _mm512_and_si512(_mm512_srli_epi32(raw1, BP * 2), mask03);
+#pragma GCC unroll 4
             for (int r = 0; r < Rows; ++r)
             {
-                *accs[r] = _mm512_dpbusd_epi32(*accs[r], w0, _mm512_set1_epi32(nativeActivationWord(*acts[r], sub * 4)));
-                *accs[r] = _mm512_dpbusd_epi32(*accs[r], w1, _mm512_set1_epi32(nativeActivationWord(*acts[r], sub * 4 + 16)));
+                *accs[r] = _mm512_dpbusd_epi32(*accs[r], w0, _mm512_set1_epi32(ta0[r][BP]));
+                *accs[r] = _mm512_dpbusd_epi32(*accs[r], w1, _mm512_set1_epi32(ta1[r][BP]));
             }
-        }
+        };
+        dot_bp.template operator()<0>();
+        dot_bp.template operator()<1>();
+        dot_bp.template operator()<2>();
+        dot_bp.template operator()<3>();
     }
 
     /** @brief Store a terminal FP32 ZMM vector into its live output columns. */
@@ -1527,6 +1555,62 @@ namespace llaminar2::cpu::native_quantised
                     reinterpret_cast<const __m256i *>(packed.chunkMins(chunk, block) + column))) : _mm512_setzero_ps()};
     }
 
+        template <CPUProjectionNumericalPolicy Policy, bool IsAsymmetric>
+        [[gnu::noinline]] inline void accumulateNonUniformNibbleFactors512(
+            const CPUNativeQuantisedPackedWeights &packed,
+            int chunk,
+            int kb,
+            const __m512i int_acc0,
+            const __m512i int_acc1,
+            const __m512i int_acc2,
+            const __m512i int_acc3,
+            int16_t a_sum,
+            float a_scale,
+            __m512 &fp_acc0,
+            __m512 &fp_acc1,
+            __m512 &fp_acc2,
+            __m512 &fp_acc3) noexcept
+        {
+            const auto factors0 = loadNibbleFactors512(packed, chunk, kb, 0);
+            const auto factors1 = loadNibbleFactors512(packed, chunk, kb, 16);
+            const auto factors2 = loadNibbleFactors512(packed, chunk, kb, 32);
+            const auto factors3 = loadNibbleFactors512(packed, chunk, kb, 48);
+            if constexpr (IsAsymmetric)
+            {
+                fp_acc0 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc0, int_acc0, factors0.primary, a_sum, factors0.secondary, a_scale, Policy);
+                fp_acc1 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc1, int_acc1, factors1.primary, a_sum, factors1.secondary, a_scale, Policy);
+                fp_acc2 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc2, int_acc2, factors2.primary, a_sum, factors2.secondary, a_scale, Policy);
+                fp_acc3 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc3, int_acc3, factors3.primary, a_sum, factors3.secondary, a_scale, Policy);
+            }
+            else
+            {
+                fp_acc0 = accumulateSingleScaleBlockAVX512(fp_acc0, int_acc0, factors0.primary, a_scale, Policy);
+                fp_acc1 = accumulateSingleScaleBlockAVX512(fp_acc1, int_acc1, factors1.primary, a_scale, Policy);
+                fp_acc2 = accumulateSingleScaleBlockAVX512(fp_acc2, int_acc2, factors2.primary, a_scale, Policy);
+                fp_acc3 = accumulateSingleScaleBlockAVX512(fp_acc3, int_acc3, factors3.primary, a_scale, Policy);
+            }
+        }
+
+        template <bool IsE8M0>
+        [[nodiscard, gnu::always_inline]] inline __m512 loadUniformNibbleScale512(
+            const uint8_t *meta, int z) noexcept
+        {
+            if constexpr (IsE8M0)
+            {
+                const __m128i e = _mm_loadu_si128(reinterpret_cast<const __m128i *>(meta + z * 16));
+                const __m128i biased = _mm_subs_epu8(e, _mm_set1_epi8(1));
+                return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(biased), 23));
+            }
+            else
+            {
+                return _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(meta + z * 32)));
+            }
+        }
+
     /**
      * @brief Append one native-nibble K block to four 16-lane accumulators.
      *
@@ -1577,12 +1661,34 @@ namespace llaminar2::cpu::native_quantised
 
         if constexpr (DecodeKind == NibbleDecodeKind::Q2_0)
         {
-            const Q8_1Block *const acts[1] = {&a_blk};
-            __m512i *acc0[1] = {&int_acc0}, *acc1[1] = {&int_acc1}, *acc2[1] = {&int_acc2}, *acc3[1] = {&int_acc3};
-            dotQ2_0SubchunkAVX512<1>(unit, 0, acts, acc0);
-            dotQ2_0SubchunkAVX512<1>(unit, 1, acts, acc1);
-            dotQ2_0SubchunkAVX512<1>(unit, 2, acts, acc2);
-            dotQ2_0SubchunkAVX512<1>(unit, 3, acts, acc3);
+            const __m128i q2_tshuf = _mm_setr_epi8(
+                0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+            const __m512i mask_03 = _mm512_set1_epi8(0x03);
+            int32_t ta0[4], ta1[4];
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(ta0),
+                _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a_blk.qs)), q2_tshuf));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(ta1),
+                _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a_blk.qs + 16)), q2_tshuf));
+            const __m512i b0_0 = _mm512_set1_epi32(ta0[0]), b1_0 = _mm512_set1_epi32(ta1[0]);
+            const __m512i b0_1 = _mm512_set1_epi32(ta0[1]), b1_1 = _mm512_set1_epi32(ta1[1]);
+            const __m512i b0_2 = _mm512_set1_epi32(ta0[2]), b1_2 = _mm512_set1_epi32(ta1[2]);
+            const __m512i b0_3 = _mm512_set1_epi32(ta0[3]), b1_3 = _mm512_set1_epi32(ta1[3]);
+            auto q2_sub = [&](int z, __m512i &acc) noexcept {
+                const __m512i r0 = _mm512_loadu_si512(unit + 0 * 256 + z * 64);
+                const __m512i r1 = _mm512_loadu_si512(unit + 1 * 256 + z * 64);
+                acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(r0, mask_03), b0_0);
+                acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(r1, mask_03), b1_0);
+                acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r0, 2), mask_03), b0_1);
+                acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r1, 2), mask_03), b1_1);
+                acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r0, 4), mask_03), b0_2);
+                acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r1, 4), mask_03), b1_2);
+                acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r0, 6), mask_03), b0_3);
+                acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r1, 6), mask_03), b1_3);
+            };
+            q2_sub(0, int_acc0);
+            q2_sub(1, int_acc1);
+            q2_sub(2, int_acc2);
+            q2_sub(3, int_acc3);
         }
         else
         {
@@ -1593,25 +1699,21 @@ namespace llaminar2::cpu::native_quantised
 #endif
             for (int group = 0; group < 4; ++group)
             {
-                /*
-                 * Consume one subchunk before loading the next so decoded values
-                 * do not displace the long-lived FP32 accumulators to the stack.
-                 */
+                const __m512i a_low = _mm512_set1_epi32(
+                    nativeActivationWord(a_blk, group * 4));
+                const __m512i a_high = _mm512_set1_epi32(
+                    nativeActivationWord(a_blk, group * 4 + 16));
+                const uint8_t *const gp = unit + group * 256;
 #define NIBBLE_BLOCK_SUBCHUNK(Z, ACC)                                          \
-                {                                                                  \
-                    const __m512i raw = _mm512_loadu_si512(                         \
-                        unit + group * 256 + (Z) * 64);                            \
-                    const __m512i low =                                            \
-                        decode_low_nibbles_avx512_static<DecodeKind>(              \
-                            raw, decode_lut, mask_0F);              \
-                    const __m512i a_low = _mm512_set1_epi32(                       \
-                        nativeActivationWord(a_blk, group * 4));                       \
+                {                                                              \
+                    const __m512i raw = _mm512_loadu_si512(gp + (Z) * 64);     \
+                    const __m512i low =                                        \
+                        decode_low_nibbles_avx512_static<DecodeKind>(          \
+                            raw, decode_lut, mask_0F);                         \
                     ACC = _mm512_dpbusd_epi32(ACC, low, a_low);                \
-                    const __m512i high =                                           \
-                        decode_high_nibbles_avx512_static<DecodeKind>(             \
-                            raw, decode_lut, mask_0F);              \
-                    const __m512i a_high = _mm512_set1_epi32(                      \
-                        nativeActivationWord(a_blk, group * 4 + 16));                  \
+                    const __m512i high =                                       \
+                        decode_high_nibbles_avx512_static<DecodeKind>(         \
+                            raw, decode_lut, mask_0F);                         \
                     ACC = _mm512_dpbusd_epi32(ACC, high, a_high);              \
                 }
                 NIBBLE_BLOCK_SUBCHUNK(0, int_acc0)
@@ -1626,57 +1728,214 @@ namespace llaminar2::cpu::native_quantised
         int_acc1 = correctNibbleDot512(int_acc1, a_blk, weight_bias);
         int_acc2 = correctNibbleDot512(int_acc2, a_blk, weight_bias);
         int_acc3 = correctNibbleDot512(int_acc3, a_blk, weight_bias);
-        const auto factors0 = loadNibbleFactors512(packed, chunk, kb, 0);
-        const auto factors1 = loadNibbleFactors512(packed, chunk, kb, 16);
-        const auto factors2 = loadNibbleFactors512(packed, chunk, kb, 32);
-        const auto factors3 = loadNibbleFactors512(packed, chunk, kb, 48);
 
-        if constexpr (IsAsymmetric)
+        const bool is_uniform = (packed.encoding != CPUNativeQuantisedEncoding::Q4KSuperblockCoded &&
+                                 packed.encoding != CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
+        if (__builtin_expect(is_uniform, 1))
         {
-            fp_acc0 = accumulateCorrectedSingleScaleBlockAVX512(
-                fp_acc0,
-                int_acc0,
-                factors0.primary,
-                a_blk.sum_qs,
-                factors0.secondary,
-                a_scale,
-                Policy);
-            fp_acc1 = accumulateCorrectedSingleScaleBlockAVX512(
-                fp_acc1,
-                int_acc1,
-                factors1.primary,
-                a_blk.sum_qs,
-                factors1.secondary,
-                a_scale,
-                Policy);
-            fp_acc2 = accumulateCorrectedSingleScaleBlockAVX512(
-                fp_acc2,
-                int_acc2,
-                factors2.primary,
-                a_blk.sum_qs,
-                factors2.secondary,
-                a_scale,
-                Policy);
-            fp_acc3 = accumulateCorrectedSingleScaleBlockAVX512(
-                fp_acc3,
-                int_acc3,
-                factors3.primary,
-                a_blk.sum_qs,
-                factors3.secondary,
-                a_scale,
-                Policy);
+            const uint8_t *const meta = unit + static_cast<size_t>(packed.data_stride);
+            if constexpr (IsAsymmetric)
+            {
+                const uint8_t *const mins = meta + 128u;
+                fp_acc0 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc0, int_acc0, loadUniformNibbleScale512<false>(meta, 0), a_blk.sum_qs,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + 0))), a_scale, Policy);
+                fp_acc1 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc1, int_acc1, loadUniformNibbleScale512<false>(meta, 1), a_blk.sum_qs,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + 32))), a_scale, Policy);
+                fp_acc2 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc2, int_acc2, loadUniformNibbleScale512<false>(meta, 2), a_blk.sum_qs,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + 64))), a_scale, Policy);
+                fp_acc3 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc3, int_acc3, loadUniformNibbleScale512<false>(meta, 3), a_blk.sum_qs,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + 96))), a_scale, Policy);
+            }
+            else if (packed.scaleEncoding() == CPUNativeQuantisedScaleEncoding::E8M0)
+            {
+                fp_acc0 = accumulateSingleScaleBlockAVX512(fp_acc0, int_acc0, loadUniformNibbleScale512<true>(meta, 0), a_scale, Policy);
+                fp_acc1 = accumulateSingleScaleBlockAVX512(fp_acc1, int_acc1, loadUniformNibbleScale512<true>(meta, 1), a_scale, Policy);
+                fp_acc2 = accumulateSingleScaleBlockAVX512(fp_acc2, int_acc2, loadUniformNibbleScale512<true>(meta, 2), a_scale, Policy);
+                fp_acc3 = accumulateSingleScaleBlockAVX512(fp_acc3, int_acc3, loadUniformNibbleScale512<true>(meta, 3), a_scale, Policy);
+            }
+            else
+            {
+                fp_acc0 = accumulateSingleScaleBlockAVX512(fp_acc0, int_acc0, loadUniformNibbleScale512<false>(meta, 0), a_scale, Policy);
+                fp_acc1 = accumulateSingleScaleBlockAVX512(fp_acc1, int_acc1, loadUniformNibbleScale512<false>(meta, 1), a_scale, Policy);
+                fp_acc2 = accumulateSingleScaleBlockAVX512(fp_acc2, int_acc2, loadUniformNibbleScale512<false>(meta, 2), a_scale, Policy);
+                fp_acc3 = accumulateSingleScaleBlockAVX512(fp_acc3, int_acc3, loadUniformNibbleScale512<false>(meta, 3), a_scale, Policy);
+            }
         }
         else
         {
-            fp_acc0 = accumulateSingleScaleBlockAVX512(
-                fp_acc0, int_acc0, factors0.primary, a_scale, Policy);
-            fp_acc1 = accumulateSingleScaleBlockAVX512(
-                fp_acc1, int_acc1, factors1.primary, a_scale, Policy);
-            fp_acc2 = accumulateSingleScaleBlockAVX512(
-                fp_acc2, int_acc2, factors2.primary, a_scale, Policy);
-            fp_acc3 = accumulateSingleScaleBlockAVX512(
-                fp_acc3, int_acc3, factors3.primary, a_scale, Policy);
+            accumulateNonUniformNibbleFactors512<Policy, IsAsymmetric>(
+                packed, chunk, kb, int_acc0, int_acc1, int_acc2, int_acc3,
+                a_blk.sum_qs, a_scale, fp_acc0, fp_acc1, fp_acc2, fp_acc3);
         }
+    }
+
+    template <
+        NibbleDecodeKind DecodeKind,
+        CPUProjectionNumericalPolicy Policy,
+        bool IsAsymmetric,
+        bool IsE8M0>
+    [[gnu::noinline]] inline void gemv_native_quantised_avx512_chunk_uniform(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *A_q8,
+        float *C,
+        int chunk,
+        int kb_start,
+        int kb_end,
+        const __m512i decode_lut,
+        bool accumulate) noexcept
+    {
+        __m512 fp_acc0 = accumulate ? _mm512_loadu_ps(C) : _mm512_setzero_ps();
+        __m512 fp_acc1 = accumulate ? _mm512_loadu_ps(C + 16) : _mm512_setzero_ps();
+        __m512 fp_acc2 = accumulate ? _mm512_loadu_ps(C + 32) : _mm512_setzero_ps();
+        __m512 fp_acc3 = accumulate ? _mm512_loadu_ps(C + 48) : _mm512_setzero_ps();
+
+        const int weight_bias = DecodeKind == NibbleDecodeKind::Q4_0_LINEAR ? 8 : DecodeKind == NibbleDecodeKind::Q2_0 ? 1 : DecodeKind == NibbleDecodeKind::LUT ? 128 : 0;
+        const __m512i mask_0F = _mm512_set1_epi8(0x0F);
+        const __m512i mask_03 = _mm512_set1_epi8(0x03);
+        const __m128i q2_tshuf = _mm_setr_epi8(
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
+        const size_t data_off = static_cast<size_t>(packed.data_stride);
+        const int pf_dist = avx512_cache_plan::decodePrefetchBlocksAVX512(block_stride);
+        const uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
+
+        for (int kb = kb_start; kb < kb_end; ++kb)
+        {
+            const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
+            const int pf_kb = std::min(kb + pf_dist, kb_end - 1);
+            const char *const pf_unit = reinterpret_cast<const char *>(
+                chunk_base + static_cast<size_t>(pf_kb) * block_stride);
+            if constexpr (DecodeKind == NibbleDecodeKind::Q2_0)
+            {
+                for (size_t off = 0; off < 512u; off += 64u)
+                    _mm_prefetch(pf_unit + off, _MM_HINT_T0);
+                _mm_prefetch(pf_unit + data_off, _MM_HINT_T0);
+                _mm_prefetch(pf_unit + data_off + 64u, _MM_HINT_T0);
+            }
+            else
+            {
+                for (size_t off = 0; off < 1024u; off += 64u)
+                    _mm_prefetch(pf_unit + off, _MM_HINT_T0);
+                _mm_prefetch(pf_unit + data_off, _MM_HINT_T0);
+                if constexpr (!IsE8M0)
+                    _mm_prefetch(pf_unit + data_off + 64u, _MM_HINT_T0);
+                if constexpr (IsAsymmetric)
+                {
+                    _mm_prefetch(pf_unit + data_off + 128u, _MM_HINT_T0);
+                    _mm_prefetch(pf_unit + data_off + 192u, _MM_HINT_T0);
+                }
+            }
+
+            const Q8_1Block &a_blk = A_q8[kb];
+            const float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
+            const int16_t a_sum = a_blk.sum_qs;
+
+            __m512i int_acc0 = _mm512_setzero_si512();
+            __m512i int_acc1 = _mm512_setzero_si512();
+            __m512i int_acc2 = _mm512_setzero_si512();
+            __m512i int_acc3 = _mm512_setzero_si512();
+
+            if constexpr (DecodeKind == NibbleDecodeKind::Q2_0)
+            {
+                int32_t ta0[4], ta1[4];
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(ta0),
+                    _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a_blk.qs)), q2_tshuf));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(ta1),
+                    _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a_blk.qs + 16)), q2_tshuf));
+                const __m512i b0_0 = _mm512_set1_epi32(ta0[0]), b1_0 = _mm512_set1_epi32(ta1[0]);
+                const __m512i b0_1 = _mm512_set1_epi32(ta0[1]), b1_1 = _mm512_set1_epi32(ta1[1]);
+                const __m512i b0_2 = _mm512_set1_epi32(ta0[2]), b1_2 = _mm512_set1_epi32(ta1[2]);
+                const __m512i b0_3 = _mm512_set1_epi32(ta0[3]), b1_3 = _mm512_set1_epi32(ta1[3]);
+                auto q2_sub = [&](int z, __m512i &acc) noexcept {
+                    const __m512i r0 = _mm512_loadu_si512(unit + 0 * 256 + z * 64);
+                    const __m512i r1 = _mm512_loadu_si512(unit + 1 * 256 + z * 64);
+                    acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(r0, mask_03), b0_0);
+                    acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(r1, mask_03), b1_0);
+                    acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r0, 2), mask_03), b0_1);
+                    acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r1, 2), mask_03), b1_1);
+                    acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r0, 4), mask_03), b0_2);
+                    acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r1, 4), mask_03), b1_2);
+                    acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r0, 6), mask_03), b0_3);
+                    acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(_mm512_srli_epi32(r1, 6), mask_03), b1_3);
+                };
+                q2_sub(0, int_acc0);
+                q2_sub(1, int_acc1);
+                q2_sub(2, int_acc2);
+                q2_sub(3, int_acc3);
+            }
+            else
+            {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                for (int group = 0; group < 4; ++group)
+                {
+                    const __m512i a_low = _mm512_set1_epi32(
+                        nativeActivationWord(a_blk, group * 4));
+                    const __m512i a_high = _mm512_set1_epi32(
+                        nativeActivationWord(a_blk, group * 4 + 16));
+                    const uint8_t *const gp = unit + group * 256;
+#define NIBBLE_UNIFORM_SUBCHUNK(Z, ACC)                                        \
+                    {                                                          \
+                        const __m512i raw = _mm512_loadu_si512(gp + (Z) * 64); \
+                        const __m512i low =                                    \
+                            decode_low_nibbles_avx512_static<DecodeKind>(      \
+                                raw, decode_lut, mask_0F);                     \
+                        ACC = _mm512_dpbusd_epi32(ACC, low, a_low);            \
+                        const __m512i high =                                   \
+                            decode_high_nibbles_avx512_static<DecodeKind>(     \
+                                raw, decode_lut, mask_0F);                     \
+                        ACC = _mm512_dpbusd_epi32(ACC, high, a_high);          \
+                    }
+                    NIBBLE_UNIFORM_SUBCHUNK(0, int_acc0)
+                    NIBBLE_UNIFORM_SUBCHUNK(1, int_acc1)
+                    NIBBLE_UNIFORM_SUBCHUNK(2, int_acc2)
+                    NIBBLE_UNIFORM_SUBCHUNK(3, int_acc3)
+#undef NIBBLE_UNIFORM_SUBCHUNK
+                }
+            }
+
+            int_acc0 = correctNibbleDot512(int_acc0, a_blk, weight_bias);
+            int_acc1 = correctNibbleDot512(int_acc1, a_blk, weight_bias);
+            int_acc2 = correctNibbleDot512(int_acc2, a_blk, weight_bias);
+            int_acc3 = correctNibbleDot512(int_acc3, a_blk, weight_bias);
+
+            const uint8_t *const meta = unit + data_off;
+            if constexpr (IsAsymmetric)
+            {
+                const uint8_t *const mins = meta + 128u;
+                fp_acc0 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc0, int_acc0, loadUniformNibbleScale512<false>(meta, 0), a_sum,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + 0))), a_scale, Policy);
+                fp_acc1 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc1, int_acc1, loadUniformNibbleScale512<false>(meta, 1), a_sum,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + 32))), a_scale, Policy);
+                fp_acc2 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc2, int_acc2, loadUniformNibbleScale512<false>(meta, 2), a_sum,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + 64))), a_scale, Policy);
+                fp_acc3 = accumulateCorrectedSingleScaleBlockAVX512(
+                    fp_acc3, int_acc3, loadUniformNibbleScale512<false>(meta, 3), a_sum,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + 96))), a_scale, Policy);
+            }
+            else
+            {
+                fp_acc0 = accumulateSingleScaleBlockAVX512(fp_acc0, int_acc0, loadUniformNibbleScale512<IsE8M0>(meta, 0), a_scale, Policy);
+                fp_acc1 = accumulateSingleScaleBlockAVX512(fp_acc1, int_acc1, loadUniformNibbleScale512<IsE8M0>(meta, 1), a_scale, Policy);
+                fp_acc2 = accumulateSingleScaleBlockAVX512(fp_acc2, int_acc2, loadUniformNibbleScale512<IsE8M0>(meta, 2), a_scale, Policy);
+                fp_acc3 = accumulateSingleScaleBlockAVX512(fp_acc3, int_acc3, loadUniformNibbleScale512<IsE8M0>(meta, 3), a_scale, Policy);
+            }
+        }
+
+        _mm512_storeu_ps(C, fp_acc0);
+        _mm512_storeu_ps(C + 16, fp_acc1);
+        _mm512_storeu_ps(C + 32, fp_acc2);
+        _mm512_storeu_ps(C + 48, fp_acc3);
     }
 
     /**
@@ -1710,128 +1969,82 @@ namespace llaminar2::cpu::native_quantised
         const __m512i decode_lut,
         bool accumulate = false)
     {
+        const bool is_uniform = (packed.encoding != CPUNativeQuantisedEncoding::Q4KSuperblockCoded &&
+                                 packed.encoding != CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
+        if (__builtin_expect(is_uniform, 1))
+        {
+            if constexpr (!IsAsymmetric)
+            {
+                if (packed.scaleEncoding() == CPUNativeQuantisedScaleEncoding::E8M0)
+                {
+                    gemv_native_quantised_avx512_chunk_uniform<DecodeKind, Policy, false, true>(
+                        packed, A_q8, C, chunk, kb_start, kb_end, decode_lut, accumulate);
+                    return;
+                }
+            }
+            gemv_native_quantised_avx512_chunk_uniform<DecodeKind, Policy, IsAsymmetric, false>(
+                packed, A_q8, C, chunk, kb_start, kb_end, decode_lut, accumulate);
+            return;
+        }
+
         __m512 fp_acc0 = accumulate ? _mm512_loadu_ps(C) : _mm512_setzero_ps();
         __m512 fp_acc1 = accumulate ? _mm512_loadu_ps(C + 16) : _mm512_setzero_ps();
         __m512 fp_acc2 = accumulate ? _mm512_loadu_ps(C + 32) : _mm512_setzero_ps();
         __m512 fp_acc3 = accumulate ? _mm512_loadu_ps(C + 48) : _mm512_setzero_ps();
-
 
         const int weight_bias = DecodeKind == NibbleDecodeKind::Q4_0_LINEAR ? 8 : DecodeKind == NibbleDecodeKind::Q2_0 ? 1 : DecodeKind == NibbleDecodeKind::LUT ? 128 : 0;
         const __m512i mask_0F = _mm512_set1_epi8(0x0F);
 
         for (int kb = kb_start; kb < kb_end; ++kb)
         {
-            const auto *unit = packed.admittedBlockUnit(chunk, kb);
+            const uint8_t *const unit = packed.admittedBlockUnit(chunk, kb);
             const Q8_1Block &a_blk = A_q8[kb];
-            float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
-            int16_t a_sum = a_blk.sum_qs;
+            const float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
 
             __m512i int_acc0 = _mm512_setzero_si512();
             __m512i int_acc1 = _mm512_setzero_si512();
             __m512i int_acc2 = _mm512_setzero_si512();
             __m512i int_acc3 = _mm512_setzero_si512();
 
-            // 4 groups: each loads 4 native bytes per column and extracts lo+hi nibbles.
-            // Group g covers native bytes [g*4..g*4+3]:
-            //   low  nibbles → K-elements [g*4 .. g*4+3]     (1st sub)
-            //   high nibbles → K-elements [g*4+16 .. g*4+19]  (2nd sub)
-            if constexpr (DecodeKind == NibbleDecodeKind::Q2_0)
-            {
-                const Q8_1Block *const acts[1] = {&a_blk};
-                __m512i *acc0[1] = {&int_acc0}, *acc1[1] = {&int_acc1}, *acc2[1] = {&int_acc2}, *acc3[1] = {&int_acc3};
-                dotQ2_0SubchunkAVX512<1>(unit, 0, acts, acc0);
-                dotQ2_0SubchunkAVX512<1>(unit, 1, acts, acc1);
-                dotQ2_0SubchunkAVX512<1>(unit, 2, acts, acc2);
-                dotQ2_0SubchunkAVX512<1>(unit, 3, acts, acc3);
-            }
-            else
-            {
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                for (int group = 0; group < 4; ++group)
-                {
-                    /*
-                     * Decode, consume, and retire one 16-column subchunk before
-                     * loading the next.  Keeping four raw vectors and four
-                     * decoded vectors alive beside both integer and FP32
-                     * accumulators made GCC spill ZMM values in this hottest
-                     * loop.  Low then high remains the exact per-lane arithmetic
-                     * order used by serial decode; only independent output lanes
-                     * are interleaved differently.
-                     */
+            for (int group = 0; group < 4; ++group)
+            {
+                const __m512i a_low = _mm512_set1_epi32(
+                    nativeActivationWord(a_blk, group * 4));
+                const __m512i a_high = _mm512_set1_epi32(
+                    nativeActivationWord(a_blk, group * 4 + 16));
+                const uint8_t *const gp = unit + group * 256;
 #define NIBBLE_1ROW_SUBCHUNK(Z, ACC)                                           \
-                    {                                                              \
-                        const __m512i raw = _mm512_loadu_si512(                     \
-                            unit + group * 256 + (Z) * 64);                        \
-                        const __m512i a_low = _mm512_set1_epi32(                   \
-                            nativeActivationWord(a_blk, group * 4));                    \
-                        const __m512i low =                                        \
-                            decode_low_nibbles_avx512_static<DecodeKind>(          \
-                                raw, decode_lut, mask_0F);          \
-                        ACC = _mm512_dpbusd_epi32(ACC, low, a_low);            \
-                        const __m512i a_high = _mm512_set1_epi32(                  \
-                            nativeActivationWord(                                      \
-                                a_blk, group * 4 + 16));                           \
-                        const __m512i high =                                       \
-                            decode_high_nibbles_avx512_static<DecodeKind>(         \
-                                raw, decode_lut, mask_0F);          \
-                        ACC = _mm512_dpbusd_epi32(ACC, high, a_high);          \
-                    }
-                    NIBBLE_1ROW_SUBCHUNK(0, int_acc0)
-                    NIBBLE_1ROW_SUBCHUNK(1, int_acc1)
-                    NIBBLE_1ROW_SUBCHUNK(2, int_acc2)
-                    NIBBLE_1ROW_SUBCHUNK(3, int_acc3)
-#undef NIBBLE_1ROW_SUBCHUNK
+                {                                                              \
+                    const __m512i raw = _mm512_loadu_si512(gp + (Z) * 64);     \
+                    const __m512i low =                                        \
+                        decode_low_nibbles_avx512_static<DecodeKind>(          \
+                            raw, decode_lut, mask_0F);                         \
+                    ACC = _mm512_dpbusd_epi32(ACC, low, a_low);                \
+                    const __m512i high =                                       \
+                        decode_high_nibbles_avx512_static<DecodeKind>(         \
+                            raw, decode_lut, mask_0F);                         \
+                    ACC = _mm512_dpbusd_epi32(ACC, high, a_high);              \
                 }
+                NIBBLE_1ROW_SUBCHUNK(0, int_acc0)
+                NIBBLE_1ROW_SUBCHUNK(1, int_acc1)
+                NIBBLE_1ROW_SUBCHUNK(2, int_acc2)
+                NIBBLE_1ROW_SUBCHUNK(3, int_acc3)
+#undef NIBBLE_1ROW_SUBCHUNK
             }
 
             int_acc0 = correctNibbleDot512(int_acc0, a_blk, weight_bias);
             int_acc1 = correctNibbleDot512(int_acc1, a_blk, weight_bias);
             int_acc2 = correctNibbleDot512(int_acc2, a_blk, weight_bias);
             int_acc3 = correctNibbleDot512(int_acc3, a_blk, weight_bias);
-            // Convert exact integer dots through the selected publication tree.
-            const auto factors0 = loadNibbleFactors512(packed, chunk, kb, 0);
-            const auto factors1 = loadNibbleFactors512(packed, chunk, kb, 16);
-            const auto factors2 = loadNibbleFactors512(packed, chunk, kb, 32);
-            const auto factors3 = loadNibbleFactors512(packed, chunk, kb, 48);
 
-            // Asymmetric correction: acc += a_scale * sum_qs * b_min[n]
-            // Formula: weight = scale * int_val + min, so the offset term
-            // contributes min * Σ A[k] ≈ min * a_scale * sum_qs per block.
-            // mins are FP16; load via F16C convert to FP32
-            if constexpr (IsAsymmetric)
-            {
-                fp_acc0 = accumulateCorrectedSingleScaleBlockAVX512(
-                    fp_acc0, int_acc0, factors0.primary, a_sum,
-                    factors0.secondary,
-                    a_scale, Policy);
-                fp_acc1 = accumulateCorrectedSingleScaleBlockAVX512(
-                    fp_acc1, int_acc1, factors1.primary, a_sum,
-                    factors1.secondary,
-                    a_scale, Policy);
-                fp_acc2 = accumulateCorrectedSingleScaleBlockAVX512(
-                    fp_acc2, int_acc2, factors2.primary, a_sum,
-                    factors2.secondary,
-                    a_scale, Policy);
-                fp_acc3 = accumulateCorrectedSingleScaleBlockAVX512(
-                    fp_acc3, int_acc3, factors3.primary, a_sum,
-                    factors3.secondary,
-                    a_scale, Policy);
-            }
-            else
-            {
-                fp_acc0 = accumulateSingleScaleBlockAVX512(
-                    fp_acc0, int_acc0, factors0.primary, a_scale, Policy);
-                fp_acc1 = accumulateSingleScaleBlockAVX512(
-                    fp_acc1, int_acc1, factors1.primary, a_scale, Policy);
-                fp_acc2 = accumulateSingleScaleBlockAVX512(
-                    fp_acc2, int_acc2, factors2.primary, a_scale, Policy);
-                fp_acc3 = accumulateSingleScaleBlockAVX512(
-                    fp_acc3, int_acc3, factors3.primary, a_scale, Policy);
-            }
+            accumulateNonUniformNibbleFactors512<Policy, IsAsymmetric>(
+                packed, chunk, kb, int_acc0, int_acc1, int_acc2, int_acc3,
+                a_blk.sum_qs, a_scale, fp_acc0, fp_acc1, fp_acc2, fp_acc3);
         }
 
         _mm512_storeu_ps(C, fp_acc0);
@@ -1924,6 +2137,12 @@ namespace llaminar2::cpu::native_quantised
         __m512 reduced1 = _mm512_setzero_ps();
         __m512 reduced2 = _mm512_setzero_ps();
         __m512 reduced3 = _mm512_setzero_ps();
+        const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
+        const size_t data_off = static_cast<size_t>(packed.data_stride);
+        const int pf_dist = avx512_cache_plan::decodePrefetchBlocksAVX512(block_stride);
+        const bool is_uniform = (packed.encoding != CPUNativeQuantisedEncoding::Q4KSuperblockCoded &&
+                                 packed.encoding != CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
+        const uint8_t *const chunk_base = is_uniform ? (packed.interleavedBase() + packed.blockOffset(chunk, 0)) : nullptr;
 
         for (int k_tile = 0; k_tile < k_tiles; ++k_tile)
         {
@@ -1936,6 +2155,20 @@ namespace llaminar2::cpu::native_quantised
                 kb_start + k_blocks_per_tile, K_blocks);
             for (int kb = kb_start; kb < kb_end; ++kb)
             {
+                const int pf_kb = std::min(kb + pf_dist, K_blocks - 1);
+                const char *const pf_unit = reinterpret_cast<const char *>(
+                    is_uniform ? (chunk_base + static_cast<size_t>(pf_kb) * block_stride)
+                               : packed.admittedBlockUnit(chunk, pf_kb));
+                constexpr size_t pf_span = (DecodeKind == NibbleDecodeKind::Q2_0) ? 512u : 1024u;
+                for (size_t off = 0; off < pf_span; off += 64u)
+                    _mm_prefetch(pf_unit + off, _MM_HINT_T0);
+                _mm_prefetch(pf_unit + data_off, _MM_HINT_T0);
+                _mm_prefetch(pf_unit + data_off + 64u, _MM_HINT_T0);
+                if constexpr (IsAsymmetric)
+                {
+                    _mm_prefetch(pf_unit + data_off + 128u, _MM_HINT_T0);
+                    _mm_prefetch(pf_unit + data_off + 192u, _MM_HINT_T0);
+                }
                 accumulate_native_avx512_nibble_block<
                     DecodeKind,
                     CPUProjectionNumericalPolicy::GPUAlignedExpert,
@@ -2838,6 +3071,7 @@ namespace llaminar2::cpu::native_quantised
             : ((next_chunk >= 0) ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0)) : nullptr);
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t scale_off = static_cast<size_t>(packed.data_stride);
+        const int pf_dist = avx512_cache_plan::decodePrefetchBlocksAVX512(block_stride);
         const __m512i sign_bit = _mm512_set1_epi8(-128);
 
         auto run_loop = [&]<bool GPUAligned>() noexcept {
@@ -2852,7 +3086,7 @@ namespace llaminar2::cpu::native_quantised
                 const float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
                 const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
                 const uint8_t *const pf_unit =
-                    (kb + 1 < kb_end) ? (unit + block_stride)
+                    (kb + pf_dist < kb_end) ? (unit + static_cast<size_t>(pf_dist) * block_stride)
                     : (next_chunk_base != nullptr ? next_chunk_base : unit);
 
                 __m512i int_acc0 = _mm512_setzero_si512();
@@ -3134,17 +3368,8 @@ namespace llaminar2::cpu::native_quantised
                 base, destination, valid_columns, k_tiles, use_avx512);
     }
 
-    /**
-     * @brief Admit a packed publication before an x86 entry reads its bytes.
-     * @param packed Owner whose resident stream the entry will read.
-     * @details O(1), as on NEON: the current byte generation must carry a
-     * metadata seal covering this owner's interpretation. Unsealed or stale
-     * bytes are fatal; the entry never reads unadmitted metadata.
-     */
-    inline void requireAdmittedNativeQuantisedWeights(const CPUNativeQuantisedPackedWeights &packed)
-    {
-        (void)packed.readView();
-    }
+    // requireAdmittedNativeQuantisedWeights() is defined in CPUNativeQuantisedPackedWeights.h
+    // so both x86 and AArch64 NEON entrypoints share one admission gate.
 
     /**
      * @brief Add one projection bias row using the selected runtime ISA.
@@ -11208,23 +11433,48 @@ namespace llaminar2::cpu::native_quantised
     inline void apply_bias_epilogue(float *C, const float *bias, int M, int N, int ldc,
         const ProjectionRowWork *work = nullptr)
     {
-        const CPUProjectionRowGrid row_grid(M,work);
-        for (int m = 0; m < M; ++m)
-        {
-            if(!row_grid.active(m))continue;
-            float *row = C + m * ldc;
+        const CPUProjectionRowGrid row_grid(M, work);
+        const auto add_row = [&](int m) {
+            if (!row_grid.active(m))
+                return;
+            float *row = C + static_cast<size_t>(m) * static_cast<size_t>(ldc);
             int j = 0;
 #if defined(__AVX512F__)
-            for (; j + 15 < N; j += 16)
+            if (activeISALevel() >= ISALevel::AVX512)
             {
-                __m512 c = _mm512_loadu_ps(row + j);
-                __m512 b = _mm512_loadu_ps(bias + j);
-                _mm512_storeu_ps(row + j, _mm512_add_ps(c, b));
+                for (; j + 15 < N; j += 16)
+                {
+                    __m512 c = _mm512_loadu_ps(row + j);
+                    __m512 b = _mm512_loadu_ps(bias + j);
+                    _mm512_storeu_ps(row + j, _mm512_add_ps(c, b));
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            if (activeISALevel() >= ISALevel::AVX2)
+            {
+                for (; j + 7 < N; j += 8)
+                {
+                    __m256 c = _mm256_loadu_ps(row + j);
+                    __m256 b = _mm256_loadu_ps(bias + j);
+                    _mm256_storeu_ps(row + j, _mm256_add_ps(c, b));
+                }
             }
 #endif
             for (; j < N; ++j)
                 row[j] += bias[j];
+        };
+#ifdef _OPENMP
+        if (omp_in_parallel())
+        {
+#pragma omp for schedule(static)
+            for (int m = 0; m < M; ++m)
+                add_row(m);
+            return;
         }
+#endif
+        for (int m = 0; m < M; ++m)
+            add_row(m);
     }
 
     // =========================================================================

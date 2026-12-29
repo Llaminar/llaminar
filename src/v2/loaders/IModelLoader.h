@@ -100,6 +100,27 @@ namespace llaminar2
             throw std::logic_error("Loader has no original native weight source geometry");
         }
 
+        /** @brief Physical file coordinate of an original tensor inside its GGUF shard. */
+        struct NativeWeightSourceFileLocation
+        {
+            std::string file_path;   ///< Original on-disk GGUF file path (single file or split shard).
+            uint64_t data_offset = 0; ///< Byte offset of element 0 of this tensor inside file_path.
+            uint64_t byte_size = 0;   ///< Total raw byte extent of this tensor on disk.
+        };
+
+        /**
+         * @brief Query exact on-disk file coordinates for an original GGUF tensor.
+         * @param name Original tensor name.
+         * @return Physical file coordinates, or std::nullopt for non-file-backed/mock loaders
+         *         or transcoded predictor views (callers fall back to readNativeWeightSourceWindow).
+         */
+        virtual std::optional<NativeWeightSourceFileLocation>
+        nativeWeightSourceFileLocation(const std::string &name) const
+        {
+            (void)name;
+            return std::nullopt;
+        }
+
         /**
          * @brief Read one exact native source rectangle into caller-owned storage.
          * @param name Original sealed tensor name, including paired-source ownership.

@@ -1138,7 +1138,7 @@ add_executable(v2_integration_cpu_serial_column_dot
 target_link_libraries(v2_integration_cpu_serial_column_dot PRIVATE llaminar2_core GTest::gtest_main)
 add_v2_test(V2_Integration_CPUSerialColumnDotReplay
     COMMAND $<TARGET_FILE:v2_integration_cpu_serial_column_dot>
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeepSeekV4;MTP;BF16;FP16;FP32;Q8_0;ByteExact;Replay;DeviceFree"
+    LABELS "V2;Integration;ProductionTestPreflight;AMX;CPU;DeepSeekV4;MTP;BF16;FP16;FP32;Q8_0;ByteExact;Replay;DeviceFree"
     MPI_PROCS 1
     NO_MODELS
     NO_MPI
@@ -2517,6 +2517,24 @@ add_v2_test(V2_Unit_MoERoutedExpertPlacementPlan
     COMMAND $<TARGET_FILE:v2_unit_moe_routed_expert_placement_plan>
     LABELS "V2;Unit;Execution;MoE;RoutedExpertPlacement;Configuration"
     MPI_PROCS 1
+)
+
+# Test: Issue #76 SSD-backed CPU MoE routed-expert storage cache + 3-tier predictive prefetch
+add_executable(v2_unit_cpu_routed_expert_storage_cache
+    unit/execution/moe/Test__CpuRoutedExpertStorageCache.cpp
+)
+target_link_libraries(v2_unit_cpu_routed_expert_storage_cache
+    llaminar2_core
+    GTest::gtest
+    GTest::gtest_main
+)
+add_v2_test(V2_Unit_CpuRoutedExpertStorageCache
+    COMMAND $<TARGET_FILE:v2_unit_cpu_routed_expert_storage_cache>
+    LABELS "V2;Unit;AMX;CPU;DeviceFree;MoE;DeepSeekV4;Replay;Regression"
+    MPI_PROCS 1
+    NO_MODELS
+    NO_MPI
+    TIMEOUT 60
 )
 
 # Test: MoE Expert Overlay Runtime Plan - resolved domain roles and rank plans

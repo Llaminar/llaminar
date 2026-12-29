@@ -871,7 +871,8 @@ namespace llaminar2
         if (params_.expert_weight_resolution_policy ==
                 MoEExpertWeightResolutionPolicy::PreparedRegistryOnly &&
             !invocation_published_registry_bank &&
-            !hasPreparedExpertGemmEnginesForLocalOwnership())
+            !hasPreparedExpertGemmEnginesForLocalOwnership() &&
+            !usesCpuStorageCache())
         {
             throw std::invalid_argument(
                 "[MoEExpertComputeStage] registry-only expert resolution requires a complete prepared triplet for every locally executable expert");
@@ -978,6 +979,52 @@ namespace llaminar2
         const std::vector<bool> &candidate) const noexcept
     {
         return params_.expert_mask == candidate;
+    }
+
+    bool MoEExpertComputeStage::usesCpuStorageCache() const noexcept
+    {
+        return !params_.device_id.is_gpu() &&
+               params_.cpu_expert_storage_cache &&
+               params_.layer_idx >= 0 &&
+               params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx);
+    }
+
+    void MoEExpertComputeStage::bindStoragePinBatch(
+        const void *triples_ptr,
+        size_t triple_count,
+        int num_experts)
+    {
+        const auto *triples = static_cast<const PinnedRoutedExpertTriple *>(triples_ptr);
+        const size_t cap = static_cast<size_t>(std::max(0, num_experts));
+        if (storage_pin_gate_table_.size() < cap)
+        {
+            storage_pin_gate_table_.assign(cap, nullptr);
+            storage_pin_up_table_.assign(cap, nullptr);
+            storage_pin_down_table_.assign(cap, nullptr);
+        }
+        for (size_t i = 0; i < triple_count; ++i)
+        {
+            const auto &t = triples[i];
+            if (t.expert_id >= 0 && static_cast<size_t>(t.expert_id) < cap)
+            {
+                const size_t idx = static_cast<size_t>(t.expert_id);
+                storage_pin_gate_table_[idx] = t.gate;
+                storage_pin_up_table_[idx] = t.up;
+                storage_pin_down_table_[idx] = t.down;
+            }
+        }
+        active_storage_pin_gate_ = storage_pin_gate_table_.data();
+        active_storage_pin_up_ = storage_pin_up_table_.data();
+        active_storage_pin_down_ = storage_pin_down_table_.data();
+        active_storage_pin_count_ = cap;
+    }
+
+    void MoEExpertComputeStage::clearStoragePinBatch() noexcept
+    {
+        active_storage_pin_gate_ = nullptr;
+        active_storage_pin_up_ = nullptr;
+        active_storage_pin_down_ = nullptr;
+        active_storage_pin_count_ = 0u;
     }
 
     bool MoEExpertComputeStage::validatePreparedWeights(std::string *error) const
@@ -2275,7 +2322,8 @@ namespace llaminar2
         if (!has_complete_raw_expert_tensors &&
             !has_complete_expert_views &&
             !has_prepared_expert_slabs &&
-            !has_locally_complete_prepared_engines)
+            !has_locally_complete_prepared_engines &&
+            !usesCpuStorageCache())
         {
             LOG_ERROR(
                 "[MoEExpertComputeStage] Missing a complete expert weight source: "
@@ -2429,6 +2477,7 @@ namespace llaminar2
         }
 
         const bool has_prepared_expert_state =
+            usesCpuStorageCache() ||
             (cpu_joint_invocation_layer_ != nullptr) ||
             (!params_.prepared_gate_gemm.empty() &&
              params_.prepared_gate_gemm.size() == static_cast<size_t>(num_experts)) ||
@@ -2633,6 +2682,7 @@ namespace llaminar2
         const bool is_gpu = params_.device_id.is_gpu();
 
         const bool has_prepared_expert_state =
+            usesCpuStorageCache() ||
             (cpu_joint_invocation_layer_ != nullptr) ||
             (!params_.prepared_gate_gemm.empty() &&
              params_.prepared_gate_gemm.size() == static_cast<size_t>(num_experts)) ||
@@ -3161,6 +3211,21 @@ namespace llaminar2
             }
         }
 
+        CpuRoutedExpertStorageCache::PinnedExpertBatch storage_pin_batch;
+        struct ScopedStoragePinClear
+        {
+            MoEExpertComputeStage *stage = nullptr;
+            ~ScopedStoragePinClear()
+            {
+                if (stage)
+                    stage->clearStoragePinBatch();
+            }
+        } storage_pin_clear{nullptr};
+
+        CpuRoutedExpertStorageCache::PinnedExpertBatch storage_pin_batch_misses;
+        CpuRoutedExpertStorageCache::SplitExpertAcquisition decode_storage_split;
+        bool decode_split_overlap_active = false;
+
         if (is_gpu)
         {
             std::vector<int> active_expert_ids;
@@ -3174,6 +3239,106 @@ namespace llaminar2
                 return false;
             }
         }
+        else if (usesCpuStorageCache())
+        {
+            int unique_active_ids[16];
+            int unique_active_count = 0;
+            for (int k = 0; k < top_k; ++k)
+            {
+                if (!compute_here[k])
+                    continue;
+                const int eid = routing_int_indices[k];
+                bool seen = false;
+                for (int j = 0; j < unique_active_count; ++j)
+                {
+                    if (unique_active_ids[j] == eid)
+                    {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen)
+                    unique_active_ids[unique_active_count++] = eid;
+            }
+            if (unique_active_count > 0)
+            {
+                const auto access_phase =
+                    phase == MoEOverlayServicePhaseHint::GroupedVerifier
+                        ? CpuRoutedExpertAccessPhase::Verifier
+                        : CpuRoutedExpertAccessPhase::Decode;
+                params_.cpu_expert_storage_cache->observeLayerRouting(
+                    params_.layer_idx,
+                    routing_int_indices,
+                    /*rows=*/1,
+                    top_k,
+                    access_phase);
+                // Enqueue current layer's demand misses FIRST (and pin resident hits immediately)
+                // BEFORE issuing any speculative L+1 prefetch so speculation never blocks demand!
+                decode_storage_split = params_.cpu_expert_storage_cache->acquireLayerExpertsSplit(
+                    params_.layer_idx,
+                    std::span<const int>(unique_active_ids, static_cast<size_t>(unique_active_count)),
+                    access_phase);
+                if (input_tensor && input_tensor->native_type() == TensorType::FP32 && input_tensor->data())
+                {
+                    params_.cpu_expert_storage_cache->prefetchSpeculativeFromHidden(
+                        params_.layer_idx + 1, input_tensor->data(), /*rows=*/1, d_model);
+                }
+                if (decode_storage_split.pending_misses.empty())
+                {
+                    storage_pin_batch = std::move(decode_storage_split.ready_hits);
+                    const auto triples = storage_pin_batch.experts();
+                    bindStoragePinBatch(triples.data(), triples.size(), num_experts);
+                    storage_pin_clear.stage = this;
+                }
+                else if (decode_storage_split.ready_hits.empty())
+                {
+                    storage_pin_batch = decode_storage_split.pending_misses.wait();
+                    const auto triples = storage_pin_batch.experts();
+                    bindStoragePinBatch(triples.data(), triples.size(), num_experts);
+                    storage_pin_clear.stage = this;
+                }
+                else
+                {
+                    bool hits_all_native = true;
+                    for (const auto &t : decode_storage_split.ready_hits.experts())
+                    {
+                        if (!dynamic_cast<CPUNativeQuantisedGemmKernel *>(t.gate) ||
+                            !dynamic_cast<CPUNativeQuantisedGemmKernel *>(t.up) ||
+                            !dynamic_cast<CPUNativeQuantisedGemmKernel *>(t.down))
+                        {
+                            hits_all_native = false;
+                            break;
+                        }
+                    }
+                    const size_t down_act_blocks =
+                        static_cast<size_t>(intermediate) / Q8_1Block::BLOCK_SIZE;
+                    const bool have_one_row_q8_ws =
+                        bound_workspace_ &&
+                        CPUInvocationWorkspace::available<Q8_1Block>(bound_workspace_, kCPUProjectionQ8).size() >=
+                            static_cast<size_t>(unique_active_count) * down_act_blocks;
+                    if (hits_all_native &&
+                        (phase == MoEOverlayServicePhaseHint::Decode ||
+                         phase == MoEOverlayServicePhaseHint::GroupedVerifier) &&
+                        !cpu_joint_invocation_layer_ &&
+                        have_one_row_q8_ws &&
+                        CPUNativeQuantisedGemmKernel::standaloneMoEOneRowWorkers(
+                            d_model, intermediate, static_cast<size_t>(unique_active_count)) > 0)
+                    {
+                        decode_split_overlap_active = true;
+                    }
+                    else
+                    {
+                        storage_pin_batch = std::move(decode_storage_split.ready_hits);
+                        storage_pin_batch_misses = decode_storage_split.pending_misses.wait();
+                        const auto t0 = storage_pin_batch.experts();
+                        const auto t1 = storage_pin_batch_misses.experts();
+                        bindStoragePinBatch(t0.data(), t0.size(), num_experts);
+                        bindStoragePinBatch(t1.data(), t1.size(), num_experts);
+                        storage_pin_clear.stage = this;
+                    }
+                }
+            }
+        }
         else if (!cpu_joint_invocation_layer_)
         {
             ensureGemmEnginesCached();
@@ -3185,24 +3350,26 @@ namespace llaminar2
                 continue;
 
             const int expert_id = routing_int_indices[k];
-
-            ITensorGemm *gate_gemm = activeGateGemm(expert_id);
-            ITensorGemm *up_gemm = activeUpGemm(expert_id);
-
-            if (!gate_gemm || !up_gemm)
+            if (!decode_split_overlap_active)
             {
-                LOG_ERROR("[MoEExpertComputeStage] FATAL: Null gate/up GEMM engine for expert "
-                          << expert_id << " (layer " << params_.layer_idx
-                          << ", mask=" << (int)activeExpertResident(expert_id)
-                          << ", replicated=" << params_.replica_set.isReplicatedForLayer(params_.layer_idx, expert_id)
-                          << ", prepared_gate=" << (bool)gate_gemm << ")");
-                MPI_Abort(MPI_COMM_WORLD, 1);
-            }
+                ITensorGemm *gate_gemm = activeGateGemm(expert_id);
+                ITensorGemm *up_gemm = activeUpGemm(expert_id);
 
-            batch_projections_.push_back(
-                {gate_gemm, scratch_gate_batch_[num_active].get(), intermediate, nullptr, "gate"});
-            batch_projections_.push_back(
-                {up_gemm, scratch_up_batch_[num_active].get(), intermediate, nullptr, "up"});
+                if (!gate_gemm || !up_gemm)
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] FATAL: Null gate/up GEMM engine for expert "
+                              << expert_id << " (layer " << params_.layer_idx
+                              << ", mask=" << (int)activeExpertResident(expert_id)
+                              << ", replicated=" << params_.replica_set.isReplicatedForLayer(params_.layer_idx, expert_id)
+                              << ", prepared_gate=" << (bool)gate_gemm << ")");
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+
+                batch_projections_.push_back(
+                    {gate_gemm, scratch_gate_batch_[num_active].get(), intermediate, nullptr, "gate"});
+                batch_projections_.push_back(
+                    {up_gemm, scratch_up_batch_[num_active].get(), intermediate, nullptr, "up"});
+            }
 
             active_experts[num_active] = {
                 expert_id,
@@ -3247,28 +3414,32 @@ namespace llaminar2
             bool projected = false;
             if (!is_gpu)
             {
-                bool any_native = false;
+                bool any_native = decode_split_overlap_active;
                 bool all_native = true;
-                for (const auto &projection : batch_projections_)
+                if (!decode_split_overlap_active)
                 {
-                    const bool native =
-                        dynamic_cast<CPUNativeQuantisedGemmKernel *>(projection.kernel) != nullptr;
-                    any_native = any_native || native;
-                    all_native = all_native && native;
-                }
-                if (any_native != all_native)
-                {
-                    LOG_ERROR("[MoEExpertComputeStage] CPU decode cannot mix "
-                              "NativeQuantised and floating gate/up projection contracts in layer "
-                              << params_.layer_idx);
-                    return false;
+                    for (const auto &projection : batch_projections_)
+                    {
+                        const bool native =
+                            dynamic_cast<CPUNativeQuantisedGemmKernel *>(projection.kernel) != nullptr;
+                        any_native = any_native || native;
+                        all_native = all_native && native;
+                    }
+                    if (any_native != all_native)
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] CPU decode cannot mix "
+                                  "NativeQuantised and floating gate/up projection contracts in layer "
+                                  << params_.layer_idx);
+                        return false;
+                    }
                 }
 
                 if (all_native)
                 {
                     auto *cpu_moe_kernel = dynamic_cast<CPUMoEKernel *>(kernel);
-                    auto *native_gate = dynamic_cast<CPUNativeQuantisedGemmKernel *>(
-                        batch_projections_[0].kernel);
+                    auto *native_gate = decode_split_overlap_active
+                        ? static_cast<CPUNativeQuantisedGemmKernel *>(decode_storage_split.ready_hits.experts()[0].gate)
+                        : dynamic_cast<CPUNativeQuantisedGemmKernel *>(batch_projections_[0].kernel);
                     const float *input_rows = input_tensor->data();
                     /*
                      * A graph-native ExpertOverlay participant receives this
@@ -3345,8 +3516,80 @@ namespace llaminar2
                         return false;
                     }
                     const size_t routes = static_cast<size_t>(num_active);
-                    if (phase == MoEOverlayServicePhaseHint::Decode &&
-                        CPUNativeQuantisedGemmKernel::standaloneMoEOneRowWorkers(d_model, intermediate, routes))
+                    if (decode_split_overlap_active)
+                    {
+                        // P1 intra-layer hit-first decode overlap: compute resident hit routes
+                        // concurrently while io_uring streams miss routes from SSD, writing every
+                        // route into its exact original canonical slot for 0-ULP invariance!
+                        const auto run_decode_subset = [&](std::span<const PinnedRoutedExpertTriple> triples) -> bool
+                        {
+                            using Projection = CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
+                            constexpr size_t capacity = std::extent_v<decltype(active_experts)>;
+                            if (!bound_workspace_) return false;
+                            if (!cpu_canonical_rows && scratch_down_batch_.size() < routes)
+                                throw std::logic_error("CPU decode exceeds its declared route output capacity");
+                            const size_t blocks = static_cast<size_t>(intermediate) / Q8_1Block::BLOCK_SIZE;
+                            auto activation = CPUInvocationWorkspace::available<Q8_1Block>(bound_workspace_, kCPUProjectionQ8);
+                            if (activation.size() < routes * blocks)
+                                throw std::logic_error("CPU one-row decode lacks its admitted Down activation workspace");
+
+                            std::array<Projection, 2 * capacity> gate_up;
+                            std::array<Projection, capacity> down;
+                            size_t sub_routes = 0u;
+                            for (size_t route = 0; route < routes; ++route)
+                            {
+                                const int eid = active_experts[route].expert_id;
+                                const PinnedRoutedExpertTriple *matched = nullptr;
+                                for (const auto &t : triples)
+                                {
+                                    if (t.expert_id == eid)
+                                    {
+                                        matched = &t;
+                                        break;
+                                    }
+                                }
+                                if (!matched) continue;
+                                auto *ng = dynamic_cast<CPUNativeQuantisedGemmKernel *>(matched->gate);
+                                auto *nu = dynamic_cast<CPUNativeQuantisedGemmKernel *>(matched->up);
+                                auto *nd = dynamic_cast<CPUNativeQuantisedGemmKernel *>(matched->down);
+                                if (!ng || !nu || !nd) return false;
+                                gate_up[2u * sub_routes] = {.kernel = ng, .input_q8 = published_router_q8,
+                                    .output = scratch_gate_batch_[route]->mutable_data(),
+                                    .rows = 1, .n = intermediate, .ldc = intermediate};
+                                gate_up[2u * sub_routes + 1u] = {.kernel = nu, .input_q8 = published_router_q8,
+                                    .output = scratch_up_batch_[route]->mutable_data(),
+                                    .rows = 1, .n = intermediate, .ldc = intermediate};
+                                float *const destination = cpu_canonical_rows
+                                    ? canonical_destination(active_experts[route])
+                                    : scratch_down_batch_[route]->mutable_data();
+                                down[sub_routes] = {.kernel = nd, .input_q8 = activation.data() + sub_routes * blocks,
+                                    .output = destination, .rows = 1, .n = d_model, .ldc = d_model};
+                                ++sub_routes;
+                            }
+                            if (sub_routes == 0u) return true;
+                            const auto cand = CPUNativeQuantisedGemmKernel::tryExecuteStandaloneMoEOneRow(
+                                std::span(gate_up).first(2u * sub_routes),
+                                std::span(down).first(sub_routes),
+                                activation.first(sub_routes * blocks),
+                                d_model, intermediate, params_.swiglu_activation.operandLimit());
+                            return cand.value_or(false);
+                        };
+
+                        if (!run_decode_subset(decode_storage_split.ready_hits.experts()))
+                            throw std::runtime_error("CPU hit-first decode MoE subwave failed");
+                        decode_storage_split.ready_hits.release();
+                        auto miss_batch = decode_storage_split.pending_misses.wait();
+                        if (!run_decode_subset(miss_batch.experts()))
+                            throw std::runtime_error("CPU miss decode MoE subwave failed");
+                        miss_batch.release();
+                        cpu_prepared_decode_completed = true;
+                    }
+                    else if ((phase == MoEOverlayServicePhaseHint::Decode ||
+                              phase == MoEOverlayServicePhaseHint::GroupedVerifier) &&
+                             bound_workspace_ &&
+                             CPUInvocationWorkspace::available<Q8_1Block>(bound_workspace_, kCPUProjectionQ8).size() >=
+                                 routes * (static_cast<size_t>(intermediate) / Q8_1Block::BLOCK_SIZE) &&
+                             CPUNativeQuantisedGemmKernel::standaloneMoEOneRowWorkers(d_model, intermediate, routes))
                     {
                         // Keep the prepared schedule's operand staging and
                         // stack frame independent of the existing grouped code.
@@ -4018,6 +4261,23 @@ namespace llaminar2
                 static_cast<size_t>(num_experts), 0u);
         }
 
+        const bool observe_storage_routing = usesCpuStorageCache();
+        int observed_routing_small[256];
+        std::vector<int> observed_routing_large;
+        int *observed_routing_ptr = nullptr;
+        if (observe_storage_routing)
+        {
+            if (route_slot_capacity <= 256u)
+            {
+                observed_routing_ptr = observed_routing_small;
+            }
+            else
+            {
+                observed_routing_large.resize(route_slot_capacity, -1);
+                observed_routing_ptr = observed_routing_large.data();
+            }
+        }
+
         for (int row = 0; row < seq_len; ++row)
         {
             int routing_int_indices[16] = {};
@@ -4042,11 +4302,15 @@ namespace llaminar2
                 if (weight == 0.0f)
                 {
                     routing_int_indices[route] = -1;
+                    if (observed_routing_ptr)
+                        observed_routing_ptr[flat_slot] = -1;
                     continue;
                 }
 
                 const int expert_id = static_cast<int>(routing_idx_data[flat_slot]);
                 routing_int_indices[route] = expert_id;
+                if (observed_routing_ptr)
+                    observed_routing_ptr[flat_slot] = expert_id;
                 if (expert_id < 0 || expert_id >= num_experts)
                 {
                     LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row invalid expert id "
@@ -4152,6 +4416,20 @@ namespace llaminar2
                 cpu_grouped_route_slots_.push_back(
                     {row, route, expert_id, row_weights[route]});
             }
+        }
+
+        if (observe_storage_routing && observed_routing_ptr)
+        {
+            const auto observe_phase =
+                verifier_rows ? CpuRoutedExpertAccessPhase::Verifier
+                              : (decode_rows ? CpuRoutedExpertAccessPhase::Decode
+                                             : CpuRoutedExpertAccessPhase::Prefill);
+            params_.cpu_expert_storage_cache->observeLayerRouting(
+                params_.layer_idx,
+                observed_routing_ptr,
+                seq_len,
+                top_k,
+                observe_phase);
         }
 
         if (record_route_distribution)
@@ -4421,91 +4699,193 @@ namespace llaminar2
             CPUNativeQuantisedGemmKernel *up = nullptr;
             CPUNativeQuantisedGemmKernel *down = nullptr;
         };
-        ITensorGemm *const *const cur_gate_data =
-            cpu_joint_invocation_layer_ ? nullptr : cached_gate_gemm_.data();
-        ITensorGemm *const *const cur_up_data =
-            cpu_joint_invocation_layer_ ? nullptr : cached_up_gemm_.data();
-        ITensorGemm *const *const cur_down_data =
-            cpu_joint_invocation_layer_ ? nullptr : cached_down_gemm_.data();
-        auto matches_layer_cache = [&](const CachedNativeLayerCache &entry) noexcept
+        const bool use_storage_cache = usesCpuStorageCache();
+        CpuRoutedExpertStorageCache::PinnedExpertBatch wave0_pin_batch;
+        CpuRoutedExpertStorageCache::PinnedExpertBatch wave0_pin_batch_misses;
+        CpuRoutedExpertStorageCache::SplitExpertAcquisition wave0_split;
+        bool wave0_split_overlap_active = false;
+        size_t storage_wave_cap = cpu_grouped_active_experts_.size();
+        size_t storage_wave_count = 1u;
+        const auto storage_access_phase =
+            verifier_rows ? CpuRoutedExpertAccessPhase::Verifier
+                          : (decode_rows ? CpuRoutedExpertAccessPhase::Decode
+                                         : CpuRoutedExpertAccessPhase::Prefill);
+        const float *storage_prefetch_hidden =
+            borrowed_transport_hidden
+                ? sparse_overlay_cpu_hidden_source_
+                : (params_.input && params_.input->native_type() == TensorType::FP32
+                       ? params_.input->data()
+                       : nullptr);
+        thread_local std::vector<ResolvedNativeExpertTriple> resolved_native_experts;
+
+        if (use_storage_cache)
         {
-            return entry.layer == cpu_joint_invocation_layer_ &&
-                   entry.gate_data == cur_gate_data &&
-                   entry.up_data == cur_up_data &&
-                   entry.down_data == cur_down_data &&
-                   entry.binding_generation == sparse_overlay_engine_binding_generation_ &&
-                   entry.triples.size() == static_cast<size_t>(num_experts);
-        };
-        size_t cache_idx = cached_native_layer_caches_.size();
-        // Fast probe: layers execute in ascending order 0..L-1; check next slot first, then last slot.
-        if (!cached_native_layer_caches_.empty())
-        {
-            const size_t next_idx =
-                (cached_native_last_cache_idx_ + 1u) % cached_native_layer_caches_.size();
-            if (matches_layer_cache(cached_native_layer_caches_[next_idx]))
-                cache_idx = next_idx;
-            else if (matches_layer_cache(cached_native_layer_caches_[cached_native_last_cache_idx_]))
-                cache_idx = cached_native_last_cache_idx_;
+            const size_t max_pins = std::max<size_t>(
+                1u, params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx));
+            const size_t max_desc_experts = static_cast<size_t>(
+                CPUNativeQuantisedGemmKernel::kMaxBatchedPrequantizedProjections / 2);
+            storage_wave_cap = std::max<size_t>(1u, std::min(max_pins, max_desc_experts));
+            storage_wave_count =
+                (cpu_grouped_active_experts_.size() + storage_wave_cap - 1u) / storage_wave_cap;
+            const size_t wave0_end = std::min(cpu_grouped_active_experts_.size(), storage_wave_cap);
+            if (storage_wave_count == 1u)
+            {
+                // P1 intra-layer hit-first overlap: pin resident hits immediately and start async
+                // io_uring streaming of misses BEFORE any speculative L+1 enqueue!
+                wave0_split = params_.cpu_expert_storage_cache->acquireLayerExpertsSplit(
+                    params_.layer_idx,
+                    std::span<const int>(cpu_grouped_active_experts_.data(), wave0_end),
+                    storage_access_phase);
+                if (wave0_split.pending_misses.empty())
+                {
+                    wave0_pin_batch = std::move(wave0_split.ready_hits);
+                }
+                else if (wave0_split.ready_hits.empty())
+                {
+                    wave0_pin_batch = wave0_split.pending_misses.wait();
+                }
+                else
+                {
+                    wave0_split_overlap_active = true;
+                }
+                if (seq_len <= 8 && storage_prefetch_hidden &&
+                    !(borrowed_transport_hidden && sparse_overlay_cpu_hidden_exact_q8_))
+                {
+                    params_.cpu_expert_storage_cache->prefetchSpeculativeFromHidden(
+                        params_.layer_idx + 1, storage_prefetch_hidden, seq_len, d_model);
+                }
+            }
             else
             {
-                for (size_t i = 0; i < cached_native_layer_caches_.size(); ++i)
+                params_.cpu_expert_storage_cache->recordWaveSplit();
+                wave0_pin_batch = params_.cpu_expert_storage_cache->acquireLayerExperts(
+                    params_.layer_idx,
+                    std::span<const int>(cpu_grouped_active_experts_.data(), wave0_end),
+                    storage_access_phase);
+                const size_t wave1_begin = storage_wave_cap;
+                const size_t wave1_end =
+                    std::min(cpu_grouped_active_experts_.size(), wave1_begin + storage_wave_cap);
+                params_.cpu_expert_storage_cache->prefetchExact(
+                    params_.layer_idx,
+                    std::span<const int>(
+                        cpu_grouped_active_experts_.data() + wave1_begin,
+                        wave1_end - wave1_begin));
+            }
+            const auto check_triples = wave0_split_overlap_active
+                ? wave0_split.ready_hits.experts()
+                : wave0_pin_batch.experts();
+            for (const auto &triple : check_triples)
+            {
+                auto *native_gate = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.gate);
+                auto *native_up = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.up);
+                auto *native_down = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.down);
+                const bool any_native = native_gate || native_up || native_down;
+                const bool all_native = native_gate && native_up && native_down;
+                if (any_native != all_native)
                 {
-                    if (matches_layer_cache(cached_native_layer_caches_[i]))
+                    LOG_ERROR("[MoEExpertComputeStage] CPU SSD storage cache returned mixed "
+                              "gate/up/down kernel contracts for expert "
+                              << triple.expert_id << " layer=" << params_.layer_idx);
+                    return false;
+                }
+                any_native_bundle = any_native_bundle || all_native;
+                all_native_bundles = all_native_bundles && all_native;
+            }
+            if (wave0_split_overlap_active && !all_native_bundles)
+            {
+                // Floating-point grouped fallback binds both hit and miss triples together.
+                wave0_pin_batch = std::move(wave0_split.ready_hits);
+                wave0_pin_batch_misses = wave0_split.pending_misses.wait();
+                wave0_split_overlap_active = false;
+            }
+        }
+        else
+        {
+            ITensorGemm *const *const cur_gate_data =
+                cpu_joint_invocation_layer_ ? nullptr : cached_gate_gemm_.data();
+            ITensorGemm *const *const cur_up_data =
+                cpu_joint_invocation_layer_ ? nullptr : cached_up_gemm_.data();
+            ITensorGemm *const *const cur_down_data =
+                cpu_joint_invocation_layer_ ? nullptr : cached_down_gemm_.data();
+            auto matches_layer_cache = [&](const CachedNativeLayerCache &entry) noexcept
+            {
+                return entry.layer == cpu_joint_invocation_layer_ &&
+                       entry.gate_data == cur_gate_data &&
+                       entry.up_data == cur_up_data &&
+                       entry.down_data == cur_down_data &&
+                       entry.binding_generation == sparse_overlay_engine_binding_generation_ &&
+                       entry.triples.size() == static_cast<size_t>(num_experts);
+            };
+            size_t cache_idx = cached_native_layer_caches_.size();
+            // Fast probe: layers execute in ascending order 0..L-1; check next slot first, then last slot.
+            if (!cached_native_layer_caches_.empty())
+            {
+                const size_t next_idx =
+                    (cached_native_last_cache_idx_ + 1u) % cached_native_layer_caches_.size();
+                if (matches_layer_cache(cached_native_layer_caches_[next_idx]))
+                    cache_idx = next_idx;
+                else if (matches_layer_cache(cached_native_layer_caches_[cached_native_last_cache_idx_]))
+                    cache_idx = cached_native_last_cache_idx_;
+                else
+                {
+                    for (size_t i = 0; i < cached_native_layer_caches_.size(); ++i)
                     {
-                        cache_idx = i;
-                        break;
+                        if (matches_layer_cache(cached_native_layer_caches_[i]))
+                        {
+                            cache_idx = i;
+                            break;
+                        }
                     }
                 }
             }
-        }
-        if (cache_idx == cached_native_layer_caches_.size())
-        {
-            // Evict stale generations if binding generation advanced (epoch swap).
-            if (!cached_native_layer_caches_.empty() &&
-                cached_native_layer_caches_[0].binding_generation != sparse_overlay_engine_binding_generation_)
+            if (cache_idx == cached_native_layer_caches_.size())
             {
-                cached_native_layer_caches_.clear();
+                // Evict stale generations if binding generation advanced (epoch swap).
+                if (!cached_native_layer_caches_.empty() &&
+                    cached_native_layer_caches_[0].binding_generation != sparse_overlay_engine_binding_generation_)
+                {
+                    cached_native_layer_caches_.clear();
+                }
+                CachedNativeLayerCache entry{};
+                entry.layer = cpu_joint_invocation_layer_;
+                entry.gate_data = cur_gate_data;
+                entry.up_data = cur_up_data;
+                entry.down_data = cur_down_data;
+                entry.binding_generation = sparse_overlay_engine_binding_generation_;
+                entry.triples.assign(static_cast<size_t>(num_experts), {});
+                cache_idx = cached_native_layer_caches_.size();
+                cached_native_layer_caches_.push_back(std::move(entry));
             }
-            CachedNativeLayerCache entry{};
-            entry.layer = cpu_joint_invocation_layer_;
-            entry.gate_data = cur_gate_data;
-            entry.up_data = cur_up_data;
-            entry.down_data = cur_down_data;
-            entry.binding_generation = sparse_overlay_engine_binding_generation_;
-            entry.triples.assign(static_cast<size_t>(num_experts), {});
-            cache_idx = cached_native_layer_caches_.size();
-            cached_native_layer_caches_.push_back(std::move(entry));
-        }
-        cached_native_last_cache_idx_ = cache_idx;
-        auto &layer_triples = cached_native_layer_caches_[cache_idx].triples;
-        thread_local std::vector<ResolvedNativeExpertTriple> resolved_native_experts;
-        resolved_native_experts.resize(cpu_grouped_active_experts_.size());
-        for (size_t idx = 0; idx < cpu_grouped_active_experts_.size(); ++idx)
-        {
-            const int expert_id = cpu_grouped_active_experts_[idx];
-            auto &cached = layer_triples[static_cast<size_t>(expert_id)];
-            if (!cached.resolved)
+            cached_native_last_cache_idx_ = cache_idx;
+            auto &layer_triples = cached_native_layer_caches_[cache_idx].triples;
+            resolved_native_experts.resize(cpu_grouped_active_experts_.size());
+            for (size_t idx = 0; idx < cpu_grouped_active_experts_.size(); ++idx)
             {
-                cached.gate = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeGateGemm(expert_id));
-                cached.up = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeUpGemm(expert_id));
-                cached.down = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeDownGemm(expert_id));
-                cached.resolved = true;
+                const int expert_id = cpu_grouped_active_experts_[idx];
+                auto &cached = layer_triples[static_cast<size_t>(expert_id)];
+                if (!cached.resolved)
+                {
+                    cached.gate = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeGateGemm(expert_id));
+                    cached.up = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeUpGemm(expert_id));
+                    cached.down = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeDownGemm(expert_id));
+                    cached.resolved = true;
+                }
+                auto *native_gate = static_cast<CPUNativeQuantisedGemmKernel *>(cached.gate);
+                auto *native_up = static_cast<CPUNativeQuantisedGemmKernel *>(cached.up);
+                auto *native_down = static_cast<CPUNativeQuantisedGemmKernel *>(cached.down);
+                resolved_native_experts[idx] = {native_gate, native_up, native_down};
+                const bool any_native = native_gate || native_up || native_down;
+                const bool all_native = native_gate && native_up && native_down;
+                if (any_native != all_native)
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row execution found mixed "
+                              "gate/up/down kernel contracts for expert "
+                              << expert_id << " layer=" << params_.layer_idx);
+                    return false;
+                }
+                any_native_bundle = any_native_bundle || all_native;
+                all_native_bundles = all_native_bundles && all_native;
             }
-            auto *native_gate = static_cast<CPUNativeQuantisedGemmKernel *>(cached.gate);
-            auto *native_up = static_cast<CPUNativeQuantisedGemmKernel *>(cached.up);
-            auto *native_down = static_cast<CPUNativeQuantisedGemmKernel *>(cached.down);
-            resolved_native_experts[idx] = {native_gate, native_up, native_down};
-            const bool any_native = native_gate || native_up || native_down;
-            const bool all_native = native_gate && native_up && native_down;
-            if (any_native != all_native)
-            {
-                LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row execution found mixed "
-                          "gate/up/down kernel contracts for expert "
-                          << expert_id << " layer=" << params_.layer_idx);
-                return false;
-            }
-            any_native_bundle = any_native_bundle || all_native;
-            all_native_bundles = all_native_bundles && all_native;
         }
         if (any_native_bundle != all_native_bundles)
         {
@@ -4778,8 +5158,6 @@ namespace llaminar2
                 BatchedProjection,
                 CPUNativeQuantisedGemmKernel::kMaxBatchedPrequantizedProjections>
                 down_projection_descriptors = {};
-            int gate_up_projection_count = 0;
-            int down_projection_count = 0;
             // Routing may make a prompt batch as small as one row or an MTP
             // verifier batch unusually large. Carry the graph's typed purpose
             // rather than guessing scheduling intent from the expert's M.
@@ -4830,107 +5208,284 @@ namespace llaminar2
             const int swiglu_q8_blocks_per_row =
                 (intermediate + Q8_1Block::BLOCK_SIZE - 1) /
                 Q8_1Block::BLOCK_SIZE;
-            for (size_t idx = 0; idx < cpu_grouped_active_experts_.size(); ++idx)
-            {
-                const int expert_id = cpu_grouped_active_experts_[idx];
-                const int expert_begin =
-                    cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
-                const int expert_end =
-                    cpu_grouped_expert_offsets_[
-                        static_cast<size_t>(expert_id) + 1u];
-                const int expert_rows = expert_end - expert_begin;
-                auto *native_gate = resolved_native_experts[idx].gate;
-                auto *native_up = resolved_native_experts[idx].up;
-                auto *native_down = resolved_native_experts[idx].down;
-                if (!native_gate || !native_up || !native_down ||
-                    gate_up_projection_count + 2 >
-                        CPUNativeQuantisedGemmKernel::
-                            kMaxBatchedPrequantizedProjections ||
-                    down_projection_count >=
-                        CPUNativeQuantisedGemmKernel::
-                            kMaxBatchedPrequantizedProjections)
-                {
-                    LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised batched "
-                              "FFN descriptor capacity exceeded in layer "
-                              << params_.layer_idx);
-                    return false;
-                }
-
-                const Q8_1Block *expert_input =
-                    grouped_router_q8.data() +
-                    static_cast<size_t>(expert_begin) *
-                        static_cast<size_t>(router_q8_blocks_per_row);
-                gate_up_projection_descriptors[
-                    static_cast<size_t>(gate_up_projection_count++)] = {
-                    .kernel = native_gate,
-                    .input_q8 = expert_input,
-                    .output = gate_rows +
-                        static_cast<size_t>(expert_begin) *
-                            static_cast<size_t>(intermediate),
-                    .bias = nullptr,
-                    .rows = expert_rows,
-                    .n = intermediate,
-                    .ldc = intermediate,
-                    .purpose = projection_purpose,
-                };
-                gate_up_projection_descriptors[
-                    static_cast<size_t>(gate_up_projection_count++)] = {
-                    .kernel = native_up,
-                    .input_q8 = expert_input,
-                    .output = up_rows +
-                        static_cast<size_t>(expert_begin) *
-                            static_cast<size_t>(intermediate),
-                    .bias = nullptr,
-                    .rows = expert_rows,
-                    .n = intermediate,
-                    .ldc = intermediate,
-                    .purpose = projection_purpose,
-                };
-                down_projection_descriptors[
-                    static_cast<size_t>(down_projection_count++)] = {
-                    .kernel = native_down,
-                    .input_q8 = grouped_swiglu_q8.data() +
-                        static_cast<size_t>(expert_begin) *
-                            static_cast<size_t>(swiglu_q8_blocks_per_row),
-                    .output = canonical_routes
-                        ? down_rows
-                        : down_rows + static_cast<size_t>(expert_begin) * d_model,
-                    .bias = nullptr,
-                    .rows = expert_rows,
-                    .n = d_model,
-                    .ldc = down_stride,
-                    .purpose = projection_purpose,
-                    .output_rows = canonical_routes
-                        ? cpu::native_quantised::CPUProjectionOutputRows::indexed(
-                              route_bank, down_stride, d_model,
-                              {cpu_grouped_token_indices_.data() + expert_begin,
-                               static_cast<size_t>(expert_rows)})
-                        : cpu::native_quantised::CPUProjectionOutputRows{},
-                };
-            }
-
             const auto grouped_ffn_start = record_cpu_moe_phase_timings
                                                ? PerfStatsCollector::Clock::now()
                                                : PerfStatsCollector::Clock::time_point{};
-            if (!CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
-                    {gate_up_projection_descriptors.data(), static_cast<size_t>(gate_up_projection_count)},
-                    unique_router_q8,
-                    seq_len,
-                    router_q8_blocks_per_row,
-                    {cpu_grouped_router_row_indices_.data(), static_cast<size_t>(local_route_rows)},
-                    d_model,
-                    grouped_swiglu_q8.data(),
-                    local_route_rows,
-                    intermediate,
-                    swiglu_q8_blocks_per_row,
-                    {down_projection_descriptors.data(), static_cast<size_t>(down_projection_count)},
-                    down_route_order,
-                    params_.swiglu_activation.operandLimit()))
+
+            if (wave0_split_overlap_active)
             {
-                LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised single-OMP "
-                          "fused grouped FFN transaction failed in layer "
-                          << params_.layer_idx);
-                return false;
+                thread_local std::vector<int> sub_router_row_indices;
+                const auto run_subwave = [&](std::span<const PinnedRoutedExpertTriple> sub_triples) -> bool
+                {
+                    if (sub_triples.empty())
+                        return true;
+                    sub_router_row_indices.clear();
+                    int gate_up_projection_count = 0;
+                    int down_projection_count = 0;
+                    int sub_row_cursor = 0;
+
+                    for (const auto &triple : sub_triples)
+                    {
+                        const int expert_id = triple.expert_id;
+                        const int expert_begin =
+                            cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
+                        const int expert_end =
+                            cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id) + 1u];
+                        const int expert_rows = expert_end - expert_begin;
+                        auto *native_gate = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.gate);
+                        auto *native_up = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.up);
+                        auto *native_down = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.down);
+                        if (!native_gate || !native_up || !native_down ||
+                            gate_up_projection_count + 2 >
+                                CPUNativeQuantisedGemmKernel::kMaxBatchedPrequantizedProjections ||
+                            down_projection_count >=
+                                CPUNativeQuantisedGemmKernel::kMaxBatchedPrequantizedProjections)
+                        {
+                            LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised split subwave "
+                                      "contract/capacity violation in layer " << params_.layer_idx);
+                            return false;
+                        }
+                        for (int r = expert_begin; r < expert_end; ++r)
+                            sub_router_row_indices.push_back(cpu_grouped_router_row_indices_[static_cast<size_t>(r)]);
+
+                        const Q8_1Block *expert_input =
+                            grouped_router_q8.data() +
+                            static_cast<size_t>(expert_begin) * static_cast<size_t>(router_q8_blocks_per_row);
+                        gate_up_projection_descriptors[static_cast<size_t>(gate_up_projection_count++)] = {
+                            .kernel = native_gate,
+                            .input_q8 = expert_input,
+                            .output = gate_rows + static_cast<size_t>(sub_row_cursor) * static_cast<size_t>(intermediate),
+                            .bias = nullptr,
+                            .rows = expert_rows,
+                            .n = intermediate,
+                            .ldc = intermediate,
+                            .purpose = projection_purpose,
+                        };
+                        gate_up_projection_descriptors[static_cast<size_t>(gate_up_projection_count++)] = {
+                            .kernel = native_up,
+                            .input_q8 = expert_input,
+                            .output = up_rows + static_cast<size_t>(sub_row_cursor) * static_cast<size_t>(intermediate),
+                            .bias = nullptr,
+                            .rows = expert_rows,
+                            .n = intermediate,
+                            .ldc = intermediate,
+                            .purpose = projection_purpose,
+                        };
+                        down_projection_descriptors[static_cast<size_t>(down_projection_count++)] = {
+                            .kernel = native_down,
+                            .input_q8 = grouped_swiglu_q8.data() +
+                                static_cast<size_t>(sub_row_cursor) * static_cast<size_t>(swiglu_q8_blocks_per_row),
+                            .output = canonical_routes
+                                ? down_rows
+                                : down_rows + static_cast<size_t>(expert_begin) * d_model,
+                            .bias = nullptr,
+                            .rows = expert_rows,
+                            .n = d_model,
+                            .ldc = down_stride,
+                            .purpose = projection_purpose,
+                            .output_rows = canonical_routes
+                                ? cpu::native_quantised::CPUProjectionOutputRows::indexed(
+                                      route_bank, down_stride, d_model,
+                                      {cpu_grouped_token_indices_.data() + expert_begin,
+                                       static_cast<size_t>(expert_rows)})
+                                : cpu::native_quantised::CPUProjectionOutputRows{},
+                        };
+                        sub_row_cursor += expert_rows;
+                    }
+
+                    return CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
+                        {gate_up_projection_descriptors.data(), static_cast<size_t>(gate_up_projection_count)},
+                        unique_router_q8,
+                        seq_len,
+                        router_q8_blocks_per_row,
+                        {sub_router_row_indices.data(), sub_router_row_indices.size()},
+                        d_model,
+                        grouped_swiglu_q8.data(),
+                        sub_row_cursor,
+                        intermediate,
+                        swiglu_q8_blocks_per_row,
+                        {down_projection_descriptors.data(), static_cast<size_t>(down_projection_count)},
+                        std::nullopt,
+                        params_.swiglu_activation.operandLimit());
+                };
+
+                if (!run_subwave(wave0_split.ready_hits.experts()))
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised hit-first subwave failed in layer "
+                              << params_.layer_idx);
+                    return false;
+                }
+                wave0_split.ready_hits.release();
+
+                auto miss_batch = wave0_split.pending_misses.wait();
+                if (!run_subwave(miss_batch.experts()))
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised miss subwave failed in layer "
+                              << params_.layer_idx);
+                    return false;
+                }
+                miss_batch.release();
+            }
+            else
+            for (size_t wave_idx = 0; wave_idx < storage_wave_count; ++wave_idx)
+            {
+                const size_t w_begin = wave_idx * storage_wave_cap;
+                const size_t w_end = std::min(cpu_grouped_active_experts_.size(), w_begin + storage_wave_cap);
+                CpuRoutedExpertStorageCache::PinnedExpertBatch wave_pin_batch;
+                if (use_storage_cache && wave_idx > 0u)
+                {
+                    wave_pin_batch = params_.cpu_expert_storage_cache->acquireLayerExperts(
+                        params_.layer_idx,
+                        std::span<const int>(cpu_grouped_active_experts_.data() + w_begin, w_end - w_begin),
+                        storage_access_phase);
+                    if (wave_idx + 1u < storage_wave_count)
+                    {
+                        const size_t next_begin = (wave_idx + 1u) * storage_wave_cap;
+                        const size_t next_end =
+                            std::min(cpu_grouped_active_experts_.size(), next_begin + storage_wave_cap);
+                        params_.cpu_expert_storage_cache->prefetchExact(
+                            params_.layer_idx,
+                            std::span<const int>(
+                                cpu_grouped_active_experts_.data() + next_begin,
+                                next_end - next_begin));
+                    }
+                    else if (seq_len <= 8 && storage_prefetch_hidden &&
+                             !(borrowed_transport_hidden && sparse_overlay_cpu_hidden_exact_q8_))
+                    {
+                        params_.cpu_expert_storage_cache->prefetchSpeculativeFromHidden(
+                            params_.layer_idx + 1, storage_prefetch_hidden, seq_len, d_model);
+                    }
+                }
+                const auto active_pins = use_storage_cache
+                    ? (wave_idx == 0u ? wave0_pin_batch.experts() : wave_pin_batch.experts())
+                    : std::span<const PinnedRoutedExpertTriple>{};
+
+                int gate_up_projection_count = 0;
+                int down_projection_count = 0;
+                const int wave_row_begin =
+                    cpu_grouped_expert_offsets_[static_cast<size_t>(cpu_grouped_active_experts_[w_begin])];
+                const int wave_row_end =
+                    cpu_grouped_expert_offsets_[static_cast<size_t>(cpu_grouped_active_experts_[w_end - 1u]) + 1u];
+                const int wave_route_rows = wave_row_end - wave_row_begin;
+
+                for (size_t idx = w_begin; idx < w_end; ++idx)
+                {
+                    const int expert_id = cpu_grouped_active_experts_[idx];
+                    const int expert_begin =
+                        cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
+                    const int expert_end =
+                        cpu_grouped_expert_offsets_[
+                            static_cast<size_t>(expert_id) + 1u];
+                    const int expert_rows = expert_end - expert_begin;
+                    CPUNativeQuantisedGemmKernel *native_gate = nullptr;
+                    CPUNativeQuantisedGemmKernel *native_up = nullptr;
+                    CPUNativeQuantisedGemmKernel *native_down = nullptr;
+                    if (use_storage_cache)
+                    {
+                        const auto &triple = active_pins[idx - w_begin];
+                        native_gate = static_cast<CPUNativeQuantisedGemmKernel *>(triple.gate);
+                        native_up = static_cast<CPUNativeQuantisedGemmKernel *>(triple.up);
+                        native_down = static_cast<CPUNativeQuantisedGemmKernel *>(triple.down);
+                    }
+                    else
+                    {
+                        native_gate = resolved_native_experts[idx].gate;
+                        native_up = resolved_native_experts[idx].up;
+                        native_down = resolved_native_experts[idx].down;
+                    }
+                    if (!native_gate || !native_up || !native_down ||
+                        gate_up_projection_count + 2 >
+                            CPUNativeQuantisedGemmKernel::
+                                kMaxBatchedPrequantizedProjections ||
+                        down_projection_count >=
+                            CPUNativeQuantisedGemmKernel::
+                                kMaxBatchedPrequantizedProjections)
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised batched "
+                                  "FFN descriptor capacity exceeded in layer "
+                                  << params_.layer_idx);
+                        return false;
+                    }
+
+                    const Q8_1Block *expert_input =
+                        grouped_router_q8.data() +
+                        static_cast<size_t>(expert_begin) *
+                            static_cast<size_t>(router_q8_blocks_per_row);
+                    gate_up_projection_descriptors[
+                        static_cast<size_t>(gate_up_projection_count++)] = {
+                        .kernel = native_gate,
+                        .input_q8 = expert_input,
+                        .output = gate_rows +
+                            static_cast<size_t>(expert_begin) *
+                                static_cast<size_t>(intermediate),
+                        .bias = nullptr,
+                        .rows = expert_rows,
+                        .n = intermediate,
+                        .ldc = intermediate,
+                        .purpose = projection_purpose,
+                    };
+                    gate_up_projection_descriptors[
+                        static_cast<size_t>(gate_up_projection_count++)] = {
+                        .kernel = native_up,
+                        .input_q8 = expert_input,
+                        .output = up_rows +
+                            static_cast<size_t>(expert_begin) *
+                                static_cast<size_t>(intermediate),
+                        .bias = nullptr,
+                        .rows = expert_rows,
+                        .n = intermediate,
+                        .ldc = intermediate,
+                        .purpose = projection_purpose,
+                    };
+                    down_projection_descriptors[
+                        static_cast<size_t>(down_projection_count++)] = {
+                        .kernel = native_down,
+                        .input_q8 = grouped_swiglu_q8.data() +
+                            static_cast<size_t>(expert_begin) *
+                                static_cast<size_t>(swiglu_q8_blocks_per_row),
+                        .output = canonical_routes
+                            ? down_rows
+                            : down_rows + static_cast<size_t>(expert_begin) * d_model,
+                        .bias = nullptr,
+                        .rows = expert_rows,
+                        .n = d_model,
+                        .ldc = down_stride,
+                        .purpose = projection_purpose,
+                        .output_rows = canonical_routes
+                            ? cpu::native_quantised::CPUProjectionOutputRows::indexed(
+                                  route_bank, down_stride, d_model,
+                                  {cpu_grouped_token_indices_.data() + expert_begin,
+                                   static_cast<size_t>(expert_rows)})
+                            : cpu::native_quantised::CPUProjectionOutputRows{},
+                    };
+                }
+
+                if (!CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
+                        {gate_up_projection_descriptors.data(), static_cast<size_t>(gate_up_projection_count)},
+                        unique_router_q8,
+                        seq_len,
+                        router_q8_blocks_per_row,
+                        {cpu_grouped_router_row_indices_.data() + wave_row_begin, static_cast<size_t>(wave_route_rows)},
+                        d_model,
+                        grouped_swiglu_q8.data() +
+                            static_cast<size_t>(wave_row_begin) * static_cast<size_t>(swiglu_q8_blocks_per_row),
+                        wave_route_rows,
+                        intermediate,
+                        swiglu_q8_blocks_per_row,
+                        {down_projection_descriptors.data(), static_cast<size_t>(down_projection_count)},
+                        storage_wave_count == 1u ? down_route_order : std::nullopt,
+                        params_.swiglu_activation.operandLimit()))
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised single-OMP "
+                              "fused grouped FFN transaction failed in layer "
+                              << params_.layer_idx);
+                    return false;
+                }
+                if (use_storage_cache && wave_idx == 0u)
+                {
+                    // Release wave 0 pins before acquiring wave 1 so working-floor caches never deadlock.
+                    wave0_pin_batch.release();
+                }
             }
             record_cpu_moe_phase(
                 "native_quantised_grouped_ffn_transaction",
@@ -4953,68 +5508,299 @@ namespace llaminar2
         }
         else
         {
-            bool handled_floating_fused = false;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-            const float *floating_input_rows = borrowed_transport_hidden
-                ? sparse_overlay_cpu_hidden_source_
-                : (params_.input && params_.input->native_type() == TensorType::FP32 ? params_.input->data() : nullptr);
-            if (activeISALevel() >= ISALevel::AVX512 &&
-                floating_input_rows != nullptr &&
-                !(borrowed_transport_hidden && sparse_overlay_cpu_hidden_exact_q8_) &&
-                (d_model % 256) == 0 && (intermediate % 256) == 0 &&
-                (d_model % 4) == 0 && (intermediate % 4) == 0 &&
-                !cpu_grouped_active_experts_.empty())
+            for (size_t wave_idx = 0; wave_idx < storage_wave_count; ++wave_idx)
             {
-                thread_local std::vector<gemm::bf16_avx512::FloatingMoEGroupedExpertDesc> fp_experts;
-                thread_local std::vector<float *> fp_down_dsts;
-                fp_experts.resize(cpu_grouped_active_experts_.size());
-                fp_down_dsts.resize(static_cast<size_t>(local_route_rows));
-                TensorType common_wt = TensorType::FP32;
-                bool all_fp16_bf16 = true;
-                for (size_t idx = 0; idx < cpu_grouped_active_experts_.size(); ++idx)
+                const size_t w_begin = wave_idx * storage_wave_cap;
+                const size_t w_end = std::min(cpu_grouped_active_experts_.size(), w_begin + storage_wave_cap);
+                const int wave_row_begin =
+                    cpu_grouped_expert_offsets_[static_cast<size_t>(cpu_grouped_active_experts_[w_begin])];
+                const int wave_row_end =
+                    cpu_grouped_expert_offsets_[static_cast<size_t>(cpu_grouped_active_experts_[w_end - 1u]) + 1u];
+                const int wave_route_rows = wave_row_end - wave_row_begin;
+
+                CpuRoutedExpertStorageCache::PinnedExpertBatch wave_pin_batch;
+                struct ScopedWavePinClear
+                {
+                    MoEExpertComputeStage *stage = nullptr;
+                    ~ScopedWavePinClear()
+                    {
+                        if (stage)
+                            stage->clearStoragePinBatch();
+                    }
+                } wave_pin_clear{nullptr};
+
+                if (use_storage_cache)
+                {
+                    if (wave_idx > 0u)
+                    {
+                        if (wave_idx + 1u < storage_wave_count)
+                        {
+                            const size_t next_begin = (wave_idx + 1u) * storage_wave_cap;
+                            const size_t next_end =
+                                std::min(cpu_grouped_active_experts_.size(), next_begin + storage_wave_cap);
+                            params_.cpu_expert_storage_cache->prefetchExact(
+                                params_.layer_idx,
+                                std::span<const int>(
+                                    cpu_grouped_active_experts_.data() + next_begin,
+                                    next_end - next_begin));
+                        }
+                        else if (seq_len <= 8 && storage_prefetch_hidden &&
+                                 !(borrowed_transport_hidden && sparse_overlay_cpu_hidden_exact_q8_))
+                        {
+                            params_.cpu_expert_storage_cache->prefetchSpeculativeFromHidden(
+                                params_.layer_idx + 1, storage_prefetch_hidden, seq_len, d_model);
+                        }
+                        wave_pin_batch = params_.cpu_expert_storage_cache->acquireLayerExperts(
+                            params_.layer_idx,
+                            std::span<const int>(cpu_grouped_active_experts_.data() + w_begin, w_end - w_begin),
+                            storage_access_phase);
+                    }
+                    const auto triples =
+                        wave_idx == 0u ? wave0_pin_batch.experts() : wave_pin_batch.experts();
+                    bindStoragePinBatch(triples.data(), triples.size(), num_experts);
+                    if (wave_idx == 0u && !wave0_pin_batch_misses.empty())
+                    {
+                        const auto extra = wave0_pin_batch_misses.experts();
+                        bindStoragePinBatch(extra.data(), extra.size(), num_experts);
+                    }
+                    wave_pin_clear.stage = this;
+                }
+
+                bool handled_floating_fused = false;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                const float *floating_input_rows = borrowed_transport_hidden
+                    ? sparse_overlay_cpu_hidden_source_
+                    : (params_.input && params_.input->native_type() == TensorType::FP32 ? params_.input->data() : nullptr);
+                if (activeISALevel() >= ISALevel::AVX512 &&
+                    floating_input_rows != nullptr &&
+                    !(borrowed_transport_hidden && sparse_overlay_cpu_hidden_exact_q8_) &&
+                    (d_model % 256) == 0 && (intermediate % 256) == 0 &&
+                    (d_model % 4) == 0 && (intermediate % 4) == 0 &&
+                    w_end > w_begin)
+                {
+                    thread_local std::vector<gemm::bf16_avx512::FloatingMoEGroupedExpertDesc> fp_experts;
+                    thread_local std::vector<float *> fp_down_dsts;
+                    fp_experts.resize(w_end - w_begin);
+                    fp_down_dsts.resize(static_cast<size_t>(wave_route_rows));
+                    TensorType common_wt = TensorType::FP32;
+                    bool all_fp16_bf16 = true;
+                    for (size_t idx = w_begin; idx < w_end; ++idx)
+                    {
+                        const int expert_id = cpu_grouped_active_experts_[idx];
+                        const int expert_begin = cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
+                        const int expert_end = cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id) + 1u];
+                        ITensorGemm *g = activeGateGemm(expert_id);
+                        ITensorGemm *u = activeUpGemm(expert_id);
+                        ITensorGemm *d = activeDownGemm(expert_id);
+                        ContiguousFloatingPointWeightDescriptor gd{}, ud{}, dd{};
+                        if (!g || !u || !d ||
+                            !g->exportContiguousFloatingPointWeights(gd) ||
+                            !u->exportContiguousFloatingPointWeights(ud) ||
+                            !d->exportContiguousFloatingPointWeights(dd) ||
+                            (gd.type != TensorType::BF16 && gd.type != TensorType::FP16) ||
+                            ud.type != gd.type || dd.type != gd.type ||
+                            gd.n != intermediate || gd.k != d_model ||
+                            ud.n != intermediate || ud.k != d_model ||
+                            dd.n != d_model || dd.k != intermediate ||
+                            g->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE ||
+                            u->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE ||
+                            d->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE)
+                        {
+                            all_fp16_bf16 = false;
+                            break;
+                        }
+                        if (idx == w_begin)
+                            common_wt = gd.type;
+                        else if (gd.type != common_wt)
+                        {
+                            all_fp16_bf16 = false;
+                            break;
+                        }
+                        fp_experts[idx - w_begin] = {
+                            static_cast<const uint16_t *>(gd.data),
+                            static_cast<const uint16_t *>(ud.data),
+                            static_cast<const uint16_t *>(dd.data),
+                            expert_begin - wave_row_begin,
+                            expert_end - expert_begin};
+                    }
+                    if (all_fp16_bf16)
+                    {
+                        for (int ep = wave_row_begin; ep < wave_row_end; ++ep)
+                        {
+                            const int local_slot = cpu_grouped_expert_local_slots_[static_cast<size_t>(ep)];
+                            float *destination = nullptr;
+                            if (packed_canonical_records)
+                            {
+                                destination = canonical_moe_route_record::record(
+                                    canonical_routes, static_cast<size_t>(local_slot), d_model);
+                            }
+                            else if (canonical_routes)
+                            {
+                                const auto &slot = cpu_grouped_route_slots_[static_cast<size_t>(local_slot)];
+                                const auto flat_slot = static_cast<size_t>(slot.row) * top_k + slot.route;
+                                destination = canonical_routes + flat_slot * d_model;
+                            }
+                            else
+                            {
+                                destination = grouped_route_outputs.data() + static_cast<size_t>(local_slot) * d_model;
+                            }
+                            fp_down_dsts[static_cast<size_t>(ep - wave_row_begin)] = destination;
+                        }
+                        const float clamp_lim = params_.swiglu_activation.clampsOperands()
+                            ? params_.swiglu_activation.operandLimit()
+                            : 0.0f;
+                        handled_floating_fused = (common_wt == TensorType::BF16)
+                            ? gemm::bf16_avx512::run_floating_moe_grouped_fused_ffn_avx512<TensorType::BF16>(
+                                  floating_input_rows, fp_experts.data(), static_cast<int>(fp_experts.size()),
+                                  cpu_grouped_token_indices_.data() + wave_row_begin, fp_down_dsts.data(),
+                                  wave_route_rows, d_model, intermediate, clamp_lim)
+                            : gemm::bf16_avx512::run_floating_moe_grouped_fused_ffn_avx512<TensorType::FP16>(
+                                  floating_input_rows, fp_experts.data(), static_cast<int>(fp_experts.size()),
+                                  cpu_grouped_token_indices_.data() + wave_row_begin, fp_down_dsts.data(),
+                                  wave_route_rows, d_model, intermediate, clamp_lim);
+                    }
+                }
+#endif
+                if (!handled_floating_fused)
+                for (size_t idx = w_begin; idx < w_end; ++idx)
                 {
                     const int expert_id = cpu_grouped_active_experts_[idx];
-                    const int expert_begin = cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
-                    const int expert_end = cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id) + 1u];
-                    ITensorGemm *g = activeGateGemm(expert_id);
-                    ITensorGemm *u = activeUpGemm(expert_id);
-                    ITensorGemm *d = activeDownGemm(expert_id);
-                    ContiguousFloatingPointWeightDescriptor gd{}, ud{}, dd{};
-                    if (!g || !u || !d ||
-                        !g->exportContiguousFloatingPointWeights(gd) ||
-                        !u->exportContiguousFloatingPointWeights(ud) ||
-                        !d->exportContiguousFloatingPointWeights(dd) ||
-                        (gd.type != TensorType::BF16 && gd.type != TensorType::FP16) ||
-                        ud.type != gd.type || dd.type != gd.type ||
-                        gd.n != intermediate || gd.k != d_model ||
-                        ud.n != intermediate || ud.k != d_model ||
-                        dd.n != d_model || dd.k != intermediate ||
-                        g->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE ||
-                        u->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE ||
-                        d->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE)
+                    const int expert_begin =
+                        cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
+                    const int expert_end =
+                        cpu_grouped_expert_offsets_[
+                            static_cast<size_t>(expert_id) + 1u];
+                    const int expert_rows = expert_end - expert_begin;
+                    ITensorGemm *gate_gemm = activeGateGemm(expert_id);
+                    ITensorGemm *up_gemm = activeUpGemm(expert_id);
+                    ITensorGemm *down_gemm = activeDownGemm(expert_id);
+                    if (!gate_gemm || !up_gemm || !down_gemm)
                     {
-                        all_fp16_bf16 = false;
-                        break;
+                        LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row execution "
+                                  "found null GEMM for expert "
+                                  << expert_id << " layer=" << params_.layer_idx);
+                        return false;
                     }
-                    if (idx == 0)
-                        common_wt = gd.type;
-                    else if (gd.type != common_wt)
+
+                    if (borrowed_transport_hidden)
                     {
-                        all_fp16_bf16 = false;
-                        break;
+                        if (sparse_overlay_cpu_hidden_exact_q8_)
+                        {
+                            LOG_ERROR(
+                                "[MoEExpertComputeStage] ExactQ8 CPU dispatch wire is admitted only for NativeQuantised expert bundles (layer="
+                                << params_.layer_idx << ")");
+                            return false;
+                        }
+                        kernel->gatherTokenBatch(
+                            sparse_overlay_cpu_hidden_source_,
+                            grouped_scratch_batch->mutable_data(),
+                            cpu_grouped_token_indices_.data() + expert_begin,
+                            expert_rows,
+                            d_model);
                     }
-                    fp_experts[idx] = {
-                        static_cast<const uint16_t *>(gd.data),
-                        static_cast<const uint16_t *>(ud.data),
-                        static_cast<const uint16_t *>(dd.data),
-                        expert_begin,
-                        expert_end - expert_begin};
-                }
-                if (all_fp16_bf16)
-                {
-                    for (int ep = 0; ep < local_route_rows; ++ep)
+                    else
                     {
-                        const int local_slot = cpu_grouped_expert_local_slots_[static_cast<size_t>(ep)];
+                        for (int expert_row = 0;
+                             expert_row < expert_rows;
+                             ++expert_row)
+                        {
+                            const int local_slot =
+                                cpu_grouped_expert_local_slots_[
+                                    static_cast<size_t>(expert_begin + expert_row)];
+                            cpu_grouped_token_indices_[
+                                static_cast<size_t>(expert_row)] =
+                                cpu_grouped_route_slots_[
+                                    static_cast<size_t>(local_slot)].row;
+                        }
+                        kernel->gatherTokenBatchFromTensors(
+                            params_.input,
+                            grouped_scratch_batch.get(),
+                            cpu_grouped_token_indices_.data(),
+                            expert_rows,
+                            d_model);
+                    }
+
+                    batch_projections_.clear();
+                    batch_projections_.push_back(
+                        {gate_gemm, grouped_scratch_gate.get(), intermediate, nullptr, "gate"});
+                    batch_projections_.push_back(
+                        {up_gemm, grouped_scratch_up.get(), intermediate, nullptr, "up"});
+
+                    const bool projected = verifier_rows && expert_rows > 1
+                        ? gate_gemm->multiply_fused_verifier_rows_decode_equivalent(
+                              grouped_scratch_batch.get(),
+                              batch_projections_,
+                              expert_rows,
+                              d_model,
+                              nullptr,
+                              getWorkspace())
+                        : gate_gemm->multiply_fused_tensor(
+                              grouped_scratch_batch.get(),
+                              batch_projections_,
+                              expert_rows,
+                              d_model,
+                              nullptr,
+                              getWorkspace());
+                    if (!projected)
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row gate/up projection failed"
+                                  << " expert=" << expert_id
+                                  << " rows=" << expert_rows
+                                  << " layer=" << params_.layer_idx);
+                        return false;
+                    }
+
+                    // Both down variants consume these materialized rows: clamp once.
+                    if (params_.swiglu_activation.clampsOperands() &&
+                        !ensureMoEKernel()->clampSwiGLUOperands(
+                            grouped_scratch_gate.get(), grouped_scratch_up.get(),
+                            expert_rows * intermediate, params_.swiglu_activation.operandLimit()))
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row SwiGLU operand clamp failed"
+                                  << " layer=" << params_.layer_idx);
+                        return false;
+                    }
+                    const bool down_ok = verifier_rows && expert_rows > 1
+                        ? down_gemm->
+                              multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
+                                  grouped_scratch_gate.get(),
+                                  grouped_scratch_up.get(),
+                                  grouped_scratch_out.get(),
+                                  expert_rows,
+                                  d_model,
+                                  intermediate,
+                                  1.0f,
+                                  0.0f,
+                                  getWorkspace())
+                        : fusedSwigluDown(
+                              *this,
+                              grouped_scratch_gate.get(),
+                              grouped_scratch_up.get(),
+                              grouped_scratch_out.get(),
+                              down_gemm,
+                              expert_rows,
+                              d_model,
+                              intermediate,
+                              getWorkspace(), nullptr, 0.0f);
+                    if (!down_ok)
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row SwiGLU/down projection failed"
+                                  << " expert=" << expert_id
+                                  << " rows=" << expert_rows
+                                  << " layer=" << params_.layer_idx);
+                        return false;
+                    }
+
+                    const float *expert_down_rows = grouped_scratch_out->data();
+                    if (!expert_down_rows)
+                        return false;
+                    for (int expert_row = 0;
+                         expert_row < expert_rows;
+                         ++expert_row)
+                    {
+                        const int local_slot =
+                            cpu_grouped_expert_local_slots_[
+                                static_cast<size_t>(expert_begin + expert_row)];
                         float *destination = nullptr;
                         if (packed_canonical_records)
                         {
@@ -5023,7 +5809,7 @@ namespace llaminar2
                         }
                         else if (canonical_routes)
                         {
-                            const auto &slot = cpu_grouped_route_slots_[static_cast<size_t>(local_slot)];
+                            const auto &slot = cpu_grouped_route_slots_[local_slot];
                             const auto flat_slot = static_cast<size_t>(slot.row) * top_k + slot.route;
                             destination = canonical_routes + flat_slot * d_model;
                         }
@@ -5031,185 +5817,20 @@ namespace llaminar2
                         {
                             destination = grouped_route_outputs.data() + static_cast<size_t>(local_slot) * d_model;
                         }
-                        fp_down_dsts[static_cast<size_t>(ep)] = destination;
+                        // The floating projection owns an expert-major matrix.
+                        // Transfer each finished row straight to its consumer.
+                        std::copy_n(
+                            expert_down_rows +
+                                static_cast<size_t>(expert_row) *
+                                    static_cast<size_t>(d_model),
+                            d_model, destination);
                     }
-                    const float clamp_lim = params_.swiglu_activation.clampsOperands()
-                        ? params_.swiglu_activation.operandLimit()
-                        : 0.0f;
-                    handled_floating_fused = (common_wt == TensorType::BF16)
-                        ? gemm::bf16_avx512::run_floating_moe_grouped_fused_ffn_avx512<TensorType::BF16>(
-                              floating_input_rows, fp_experts.data(), static_cast<int>(fp_experts.size()),
-                              cpu_grouped_token_indices_.data(), fp_down_dsts.data(),
-                              local_route_rows, d_model, intermediate, clamp_lim)
-                        : gemm::bf16_avx512::run_floating_moe_grouped_fused_ffn_avx512<TensorType::FP16>(
-                              floating_input_rows, fp_experts.data(), static_cast<int>(fp_experts.size()),
-                              cpu_grouped_token_indices_.data(), fp_down_dsts.data(),
-                              local_route_rows, d_model, intermediate, clamp_lim);
                 }
-            }
-#endif
-            if (!handled_floating_fused)
-            for (int expert_id : cpu_grouped_active_experts_)
-            {
-                const int expert_begin =
-                    cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
-                const int expert_end =
-                    cpu_grouped_expert_offsets_[
-                        static_cast<size_t>(expert_id) + 1u];
-                const int expert_rows = expert_end - expert_begin;
-                ITensorGemm *gate_gemm = activeGateGemm(expert_id);
-                ITensorGemm *up_gemm = activeUpGemm(expert_id);
-                ITensorGemm *down_gemm = activeDownGemm(expert_id);
-                if (!gate_gemm || !up_gemm || !down_gemm)
+                if (use_storage_cache && wave_idx == 0u)
                 {
-                    LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row execution "
-                              "found null GEMM for expert "
-                              << expert_id << " layer=" << params_.layer_idx);
-                    return false;
-                }
-
-                if (borrowed_transport_hidden)
-                {
-                    if (sparse_overlay_cpu_hidden_exact_q8_)
-                    {
-                        LOG_ERROR(
-                            "[MoEExpertComputeStage] ExactQ8 CPU dispatch wire is admitted only for NativeQuantised expert bundles (layer="
-                            << params_.layer_idx << ")");
-                        return false;
-                    }
-                    kernel->gatherTokenBatch(
-                        sparse_overlay_cpu_hidden_source_,
-                        grouped_scratch_batch->mutable_data(),
-                        cpu_grouped_token_indices_.data() + expert_begin,
-                        expert_rows,
-                        d_model);
-                }
-                else
-                {
-                    for (int expert_row = 0;
-                         expert_row < expert_rows;
-                         ++expert_row)
-                    {
-                        const int local_slot =
-                            cpu_grouped_expert_local_slots_[
-                                static_cast<size_t>(expert_begin + expert_row)];
-                        cpu_grouped_token_indices_[
-                            static_cast<size_t>(expert_row)] =
-                            cpu_grouped_route_slots_[
-                                static_cast<size_t>(local_slot)].row;
-                    }
-                    kernel->gatherTokenBatchFromTensors(
-                        params_.input,
-                        grouped_scratch_batch.get(),
-                        cpu_grouped_token_indices_.data(),
-                        expert_rows,
-                        d_model);
-                }
-
-                batch_projections_.clear();
-                batch_projections_.push_back(
-                    {gate_gemm, grouped_scratch_gate.get(), intermediate, nullptr, "gate"});
-                batch_projections_.push_back(
-                    {up_gemm, grouped_scratch_up.get(), intermediate, nullptr, "up"});
-
-                const bool projected = verifier_rows && expert_rows > 1
-                    ? gate_gemm->multiply_fused_verifier_rows_decode_equivalent(
-                          grouped_scratch_batch.get(),
-                          batch_projections_,
-                          expert_rows,
-                          d_model,
-                          nullptr,
-                          getWorkspace())
-                    : gate_gemm->multiply_fused_tensor(
-                          grouped_scratch_batch.get(),
-                          batch_projections_,
-                          expert_rows,
-                          d_model,
-                          nullptr,
-                          getWorkspace());
-                if (!projected)
-                {
-                    LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row gate/up projection failed"
-                              << " expert=" << expert_id
-                              << " rows=" << expert_rows
-                              << " layer=" << params_.layer_idx);
-                    return false;
-                }
-
-                // Both down variants consume these materialized rows: clamp once.
-                if (params_.swiglu_activation.clampsOperands() &&
-                    !ensureMoEKernel()->clampSwiGLUOperands(
-                        grouped_scratch_gate.get(), grouped_scratch_up.get(),
-                        expert_rows * intermediate, params_.swiglu_activation.operandLimit()))
-                {
-                    LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row SwiGLU operand clamp failed"
-                              << " layer=" << params_.layer_idx);
-                    return false;
-                }
-                const bool down_ok = verifier_rows && expert_rows > 1
-                    ? down_gemm->
-                          multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
-                              grouped_scratch_gate.get(),
-                              grouped_scratch_up.get(),
-                              grouped_scratch_out.get(),
-                              expert_rows,
-                              d_model,
-                              intermediate,
-                              1.0f,
-                              0.0f,
-                              getWorkspace())
-                    : fusedSwigluDown(
-                          *this,
-                          grouped_scratch_gate.get(),
-                          grouped_scratch_up.get(),
-                          grouped_scratch_out.get(),
-                          down_gemm,
-                          expert_rows,
-                          d_model,
-                          intermediate,
-                          getWorkspace(), nullptr, 0.0f);
-                if (!down_ok)
-                {
-                    LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row SwiGLU/down projection failed"
-                              << " expert=" << expert_id
-                              << " rows=" << expert_rows
-                              << " layer=" << params_.layer_idx);
-                    return false;
-                }
-
-                const float *expert_down_rows = grouped_scratch_out->data();
-                if (!expert_down_rows)
-                    return false;
-                for (int expert_row = 0;
-                     expert_row < expert_rows;
-                     ++expert_row)
-                {
-                    const int local_slot =
-                        cpu_grouped_expert_local_slots_[
-                            static_cast<size_t>(expert_begin + expert_row)];
-                    float *destination = nullptr;
-                    if (packed_canonical_records)
-                    {
-                        destination = canonical_moe_route_record::record(
-                            canonical_routes, static_cast<size_t>(local_slot), d_model);
-                    }
-                    else if (canonical_routes)
-                    {
-                        const auto &slot = cpu_grouped_route_slots_[local_slot];
-                        const auto flat_slot = static_cast<size_t>(slot.row) * top_k + slot.route;
-                        destination = canonical_routes + flat_slot * d_model;
-                    }
-                    else
-                    {
-                        destination = grouped_route_outputs.data() + static_cast<size_t>(local_slot) * d_model;
-                    }
-                    // The floating projection owns an expert-major matrix.
-                    // Transfer each finished row straight to its consumer.
-                    std::copy_n(
-                        expert_down_rows +
-                            static_cast<size_t>(expert_row) *
-                                static_cast<size_t>(d_model),
-                        d_model, destination);
+                    clearStoragePinBatch();
+                    wave_pin_clear.stage = nullptr;
+                    wave0_pin_batch.release();
                 }
             }
         }
@@ -5349,6 +5970,7 @@ namespace llaminar2
         }
 
         const bool has_prepared_expert_state =
+            usesCpuStorageCache() ||
             (cpu_joint_invocation_layer_ != nullptr) ||
             (!params_.prepared_gate_gemm.empty() &&
              params_.prepared_gate_gemm.size() == static_cast<size_t>(num_experts)) ||
@@ -5534,7 +6156,8 @@ namespace llaminar2
 
         if (!params_.device_id.is_gpu())
         {
-            if (!cpu_joint_invocation_layer_)
+            const bool storage_managed = usesCpuStorageCache();
+            if (!cpu_joint_invocation_layer_ && !storage_managed)
                 ensureGemmEnginesCached();
             for (int expert_id : expert_ids)
             {
@@ -5544,6 +6167,8 @@ namespace llaminar2
                                                                            << " for layer " << params_.layer_idx);
                     return false;
                 }
+                if (storage_managed)
+                    continue;
                 if (!activeGateGemm(expert_id) ||
                     !activeUpGemm(expert_id) ||
                     !activeDownGemm(expert_id))

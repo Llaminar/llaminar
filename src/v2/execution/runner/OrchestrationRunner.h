@@ -2381,6 +2381,7 @@ namespace llaminar2
             MPIWorkerCommandLifecycle::AcceptingCommands};
         std::shared_ptr<ITokenizer> tokenizer_;
         MTPStats mtp_stats_;
+        uint64_t hopt_horizon_step_{0};
         /** Frozen setup metadata; request reset does not change geometry or ownership. */
         MTPDepthPolicyScope mtp_depth_policy_scope_geometry_;
         const char *mtp_depth_policy_scope_generic_reason_ = "model_free";

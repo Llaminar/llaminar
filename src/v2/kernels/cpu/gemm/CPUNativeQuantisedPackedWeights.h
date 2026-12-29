@@ -522,4 +522,16 @@ namespace llaminar2::cpu::native_quantised
         return meta.preparedBytes();
     }
 
+    /**
+     * @brief Admit a packed publication before a native CPU entry reads its bytes.
+     * @param packed Owner whose resident stream the entry will read.
+     * @details O(1) across x86 and AArch64: the current byte generation must carry a
+     * metadata seal covering this owner's interpretation. Unsealed or stale
+     * bytes are fatal; the entry never reads unadmitted metadata.
+     */
+    inline void requireAdmittedNativeQuantisedWeights(const CPUNativeQuantisedPackedWeights &packed)
+    {
+        (void)packed.readView();
+    }
+
 } // namespace llaminar2::cpu::native_quantised

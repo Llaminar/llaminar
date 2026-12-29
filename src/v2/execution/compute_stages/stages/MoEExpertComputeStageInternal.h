@@ -30,6 +30,7 @@
 #include "../../../collective/ILocalTPContext.h"
 #include "../../../collective/IGlobalTPContext.h"
 #include "../../../execution/moe/CanonicalMoERouteRecord.h"
+#include "../../../execution/moe/CpuRoutedExpertStorageCache.h"
 #include "../../../execution/moe/DecodeExpertHistogram.h"
 #include "../../../execution/moe/DeviceMoEExpertDescriptorBuilder.h"
 #include "../../../execution/moe/ExpertWeightTransfer.h"

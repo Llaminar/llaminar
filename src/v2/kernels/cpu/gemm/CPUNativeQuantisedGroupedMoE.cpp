@@ -1918,7 +1918,7 @@ namespace
             {
                 codebook_panels::runCodebookStripChunkPanelAVX512(
                     packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt,
-                    aux.low_sum_ptrs, aux.scale_ptrs);
+                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols);
                 (void)bounded;
                 return;
             }
@@ -2761,7 +2761,7 @@ namespace
             {
                 codebook_panels::runCodebookStripChunkPanelAVX512(
                     packed, row_ptrs, rows, out_buf, chunk, m.k_blocks, m.k_tiles, m.k_blocks_per_tile,
-                    aux.low_sum_ptrs, aux.scale_ptrs);
+                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols);
                 return;
             }
             if (m.is_signed_int8)
@@ -3162,6 +3162,10 @@ namespace
         if (codebook_panels_amx::canUseCodebookPanelAMX(*info.packed, isa))
             return false;
 #endif
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (isa >= ISALevel::AVX512 && codebook_panels::supportsCodebookPanelAVX512(*info.packed))
+            return false;
+#endif
         return isa >= ISALevel::AVX512;
     }
 
@@ -3374,6 +3378,9 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                       << " violates the eager pre-quantized fused contract");
             return false;
         }
+        requireAdmittedNativeQuantisedWeights(g.kernel->packed_);
+        requireAdmittedNativeQuantisedWeights(u.kernel->packed_);
+        requireAdmittedNativeQuantisedWeights(d.kernel->packed_);
         summed_rows += d.rows;
     }
     if (summed_rows != route_rows)
@@ -3490,11 +3497,26 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             down_info[0] = prepareMatrixInfoCached(
                 down_descriptors[0].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
             const bool all_q8_shared =
-                matrixNeedsPrefillU8AuxX86(gate_info[0], isa) &&
-                matrixNeedsPrefillU8AuxX86(up_info[0], isa) &&
-                matrixNeedsPrefillU8AuxX86(down_info[0], isa);
+                gate_info[0].packed && gate_info[0].is_signed_int8 &&
+                up_info[0].packed && up_info[0].is_signed_int8 &&
+                down_info[0].packed && down_info[0].is_signed_int8;
+            bool amx_q8_shared = false;
+#if LLAMINAR_COMPILED_WITH_AMX
+            if (all_q8_shared && can_use_team_aux &&
+                gate_info[0].packed && up_info[0].packed && down_info[0].packed &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*gate_info[0].packed, isa) &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*up_info[0].packed, isa) &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*down_info[0].packed, isa))
+            {
+                const int min_amx_rows = std::min(
+                    std::max(codebook_panels_amx::codebookPanelMinRowsAMX(*gate_info[0].packed),
+                             codebook_panels_amx::codebookPanelMinRowsAMX(*up_info[0].packed)),
+                    codebook_panels_amx::codebookPanelMinRowsAMX(*down_info[0].packed));
+                amx_q8_shared = (route_rows >= min_amx_rows);
+            }
+#endif
             const bool all_native_panel_shared =
-                !all_q8_shared && can_use_team_aux &&
+                (!all_q8_shared || amx_q8_shared) && can_use_team_aux &&
                 matrixNeedsPrefillScaleAuxX86(gate_info[0], isa) &&
                 matrixNeedsPrefillScaleAuxX86(up_info[0], isa) &&
                 matrixNeedsPrefillScaleAuxX86(down_info[0], isa);
@@ -6114,6 +6136,9 @@ bool CPUNativeQuantisedGemmKernel::prepare_moe_grouped_verifier_plan(
         {
             return false;
         }
+        requireAdmittedNativeQuantisedWeights(g.kernel->packed_);
+        requireAdmittedNativeQuantisedWeights(u.kernel->packed_);
+        requireAdmittedNativeQuantisedWeights(d.kernel->packed_);
         scratch.expert_begins[e] = row_cursor;
         scratch.expert_order[e] = static_cast<int>(e);
         scratch.metadata->gate_info[e] = prepareMatrixInfoCached(
@@ -6495,6 +6520,13 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     if (isa >= ISALevel::AVX512)
     {
+        if (codebook_panels::supportsCodebookPanelAVX512(packed) &&
+            live_rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(packed))
+        {
+            codebook_panels::runCodebookStripChunkKRangePanelAVX512(
+                packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, cols);
+            return;
+        }
         if (is_compact_ms)
         {
             int r = 0;

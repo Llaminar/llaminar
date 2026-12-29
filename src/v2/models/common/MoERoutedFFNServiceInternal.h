@@ -6,6 +6,7 @@
 
 #include <functional>
 #include "../../execution/moe/DeviceMoECommittedMaintenanceScope.h"
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "execution/moe/MoEOverlayHostServiceContract.h"
 #include "execution/moe/MoELocalTPMaintenanceDomain.h"
 #include "execution/moe/DeviceMoEArrivalForwardDeclaration.h"

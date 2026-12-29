@@ -3,6 +3,10 @@
  * @brief MoEExpertComputeStage prefill, decode-equivalent verifier, and LLEP routing execution.
  */
 #include "MoEExpertComputeStageInternal.h"
+#include "backends/CPUExecutionGeometry.h"
+#include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "kernels/cpu/gemm/CPUProjectionWorkspaceContract.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedExecutionContract.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/moe/CUDAMoEKernel.h"
 #endif
@@ -2696,6 +2700,17 @@ namespace llaminar2
 
     bool MoEExpertComputeStage::extractExpertViews(Params &params)
     {
+        if (params.device_id.is_cpu() && params.cpu_expert_storage_cache &&
+            params.layer_idx >= 0 && params.cpu_expert_storage_cache->managesLayer(params.layer_idx))
+        {
+            params.expert_gate_views.clear();
+            params.expert_up_views.clear();
+            params.expert_down_views.clear();
+            params.gate_exps = nullptr;
+            params.up_exps = nullptr;
+            params.down_exps = nullptr;
+            return true;
+        }
         if (params.device_id.is_cpu() && params.prepared_store)
         {
             // Model CPU population has already committed exact final engines.
@@ -2791,6 +2806,11 @@ namespace llaminar2
 
     bool MoEExpertComputeStage::prepareExpertGemmEngines(Params &params)
     {
+        if (params.device_id.is_cpu() && params.cpu_expert_storage_cache &&
+            params.layer_idx >= 0 && params.cpu_expert_storage_cache->managesLayer(params.layer_idx))
+        {
+            return extractExpertViews(params);
+        }
         if (params.device_id.is_cpu() && params.expert_weight_resolution_policy == MoEExpertWeightResolutionPolicy::PreparedRegistryOnly)
         {
             if (!params.prepared_store)
@@ -3401,6 +3421,74 @@ namespace llaminar2
                 consumer->appendSwiGLUWorkspaceRequirements(
                     combined, workspace_rows, gemm->get_k());
                 if (!params_.device_id.is_cpu()) break;
+            }
+        }
+
+        if (params_.device_id.is_cpu() && params_.cpu_expert_storage_cache)
+        {
+            const int d_model = params_.d_model > 0 ? params_.d_model : n;
+            const int intermediate = params_.expert_intermediate > 0 ? params_.expert_intermediate : k;
+            const int down_rows = std::max(workspace_rows, workspace_top_k);
+            const auto &cache_layers = params_.cpu_expert_storage_cache->geometry().layers();
+            const MoERoutedExpertStorageLayerSpec *layer_spec = nullptr;
+            for (const auto &spec : cache_layers)
+            {
+                if (spec.layer_idx == params_.layer_idx)
+                {
+                    layer_spec = &spec;
+                    break;
+                }
+            }
+            if (layer_spec && d_model > 0 && intermediate > 0)
+            {
+                const int workers = std::max(1, cpu::native_quantised::nativeQuantisedInvocationWorkerCount());
+                const auto exec_geom = CPUExecutionGeometry::local();
+                const CPUProjectionWorkspaceGeometry gate_up_geom{
+                    .rows = workspace_rows,
+                    .n = intermediate,
+                    .k = d_model,
+                    .serial_n = intermediate,
+                    .workers = workers,
+                    .execution = exec_geom,
+                    .numerical_policy = layer_spec->numerical_policy,
+                };
+                combined.merge(CPUProjectionWorkspaceContract::sourceNative(layer_spec->gate_type, gate_up_geom));
+                combined.merge(CPUProjectionWorkspaceContract::sourceNative(layer_spec->up_type, gate_up_geom));
+                const CPUProjectionWorkspaceGeometry down_geom{
+                    .rows = down_rows,
+                    .n = d_model,
+                    .k = intermediate,
+                    .serial_n = d_model,
+                    .workers = workers,
+                    .execution = exec_geom,
+                    .numerical_policy = layer_spec->numerical_policy,
+                };
+                combined.merge(CPUProjectionWorkspaceContract::sourceNative(layer_spec->down_type, down_geom));
+                combined.merge(cpuSwiGLUWorkspaceRequirements(workspace_rows, intermediate));
+            }
+            else
+            {
+                if (d_model > 0)
+                    combined.merge(cpuProjectionQ8WorkspaceRequirements(workspace_rows, d_model));
+                if (intermediate > 0)
+                {
+                    combined.merge(cpuProjectionQ8WorkspaceRequirements(down_rows, intermediate));
+                    combined.merge(cpuSwiGLUWorkspaceRequirements(workspace_rows, intermediate));
+                }
+                if (d_model > 0 && intermediate > 0)
+                {
+                    const int workers = std::max(1, cpu::native_quantised::nativeQuantisedInvocationWorkerCount());
+                    const auto exec_geom = CPUExecutionGeometry::local();
+                    const int gate_k_tiles = std::max(1, (d_model + 31) / 32);
+                    const int down_k_tiles = std::max(1, (intermediate + 31) / 32);
+                    const size_t gate_floats = cpuProjectionPartialEnvelopeFloats(
+                        workspace_rows, intermediate, gate_k_tiles, workers,
+                        static_cast<int>(exec_geom.maximum_native_row_tile));
+                    const size_t down_floats = cpuProjectionPartialEnvelopeFloats(
+                        down_rows, d_model, down_k_tiles, workers,
+                        static_cast<int>(exec_geom.maximum_native_row_tile));
+                    combined.merge(cpuProjectionPartialWorkspaceRequirements(std::max(gate_floats, down_floats)));
+                }
             }
         }
 

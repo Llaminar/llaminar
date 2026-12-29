@@ -679,6 +679,9 @@ namespace llaminar2
             std::optional<ExpertSlabRef> gate_slab_ref;
             std::optional<ExpertSlabRef> up_slab_ref;
             std::optional<ExpertSlabRef> down_slab_ref;
+
+            /** @brief Optional Issue #76 SSD-backed CPU routed-expert storage cache. */
+            std::shared_ptr<class CpuRoutedExpertStorageCache> cpu_expert_storage_cache;
         };
 
         explicit MoEExpertComputeStage(Params params);
@@ -1810,9 +1813,18 @@ namespace llaminar2
             return expert_id >= local_start && expert_id < local_end;
         }
 
-        /** @brief Return the active gate engine for @p expert_id from the leased RCU layer or legacy cache. */
+        [[nodiscard]] bool usesCpuStorageCache() const noexcept;
+        void bindStoragePinBatch(const void *triples_ptr, size_t triple_count, int num_experts);
+        void clearStoragePinBatch() noexcept;
+
+        /** @brief Return the active gate engine for @p expert_id from storage pins, leased RCU layer, or legacy cache. */
         [[nodiscard]] ITensorGemm *activeGateGemm(int expert_id) const noexcept
         {
+            if (active_storage_pin_gate_)
+            {
+                const size_t idx = static_cast<size_t>(expert_id);
+                return idx < active_storage_pin_count_ ? active_storage_pin_gate_[idx] : nullptr;
+            }
             const size_t idx = static_cast<size_t>(expert_id);
             if (cpu_joint_invocation_layer_)
             {
@@ -1827,9 +1839,14 @@ namespace llaminar2
             return idx < cached_gate_gemm_.size() ? cached_gate_gemm_[idx] : nullptr;
         }
 
-        /** @brief Return the active up engine for @p expert_id from the leased RCU layer or legacy cache. */
+        /** @brief Return the active up engine for @p expert_id from storage pins, leased RCU layer, or legacy cache. */
         [[nodiscard]] ITensorGemm *activeUpGemm(int expert_id) const noexcept
         {
+            if (active_storage_pin_up_)
+            {
+                const size_t idx = static_cast<size_t>(expert_id);
+                return idx < active_storage_pin_count_ ? active_storage_pin_up_[idx] : nullptr;
+            }
             const size_t idx = static_cast<size_t>(expert_id);
             if (cpu_joint_invocation_layer_)
             {
@@ -1844,9 +1861,14 @@ namespace llaminar2
             return idx < cached_up_gemm_.size() ? cached_up_gemm_[idx] : nullptr;
         }
 
-        /** @brief Return the active down engine for @p expert_id from the leased RCU layer or legacy cache. */
+        /** @brief Return the active down engine for @p expert_id from storage pins, leased RCU layer, or legacy cache. */
         [[nodiscard]] ITensorGemm *activeDownGemm(int expert_id) const noexcept
         {
+            if (active_storage_pin_down_)
+            {
+                const size_t idx = static_cast<size_t>(expert_id);
+                return idx < active_storage_pin_count_ ? active_storage_pin_down_[idx] : nullptr;
+            }
             const size_t idx = static_cast<size_t>(expert_id);
             if (cpu_joint_invocation_layer_)
             {
@@ -1860,6 +1882,14 @@ namespace llaminar2
             }
             return idx < cached_down_gemm_.size() ? cached_down_gemm_[idx] : nullptr;
         }
+
+        ITensorGemm *const *active_storage_pin_gate_ = nullptr;
+        ITensorGemm *const *active_storage_pin_up_ = nullptr;
+        ITensorGemm *const *active_storage_pin_down_ = nullptr;
+        size_t active_storage_pin_count_ = 0u;
+        std::vector<ITensorGemm *> storage_pin_gate_table_;
+        std::vector<ITensorGemm *> storage_pin_up_table_;
+        std::vector<ITensorGemm *> storage_pin_down_table_;
 
         /**
          * @brief Whether the next sparse replay must republish placement metadata.

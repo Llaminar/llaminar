@@ -1396,6 +1396,8 @@ namespace llaminar2
             config.ngram_table_policy);
         plan.runtime.routed_expert_owner_order =
             config.routed_expert_owner_order;
+        plan.runtime.moe_expert_storage_policy =
+            config.moe_expert_storage_policy;
 
         return plan;
     }
@@ -1676,6 +1678,8 @@ namespace llaminar2
             config.ngram_table_policy);
         plan.runtime.routed_expert_owner_order =
             config.routed_expert_owner_order;
+        plan.runtime.moe_expert_storage_policy =
+            config.moe_expert_storage_policy;
 
         return plan;
     }

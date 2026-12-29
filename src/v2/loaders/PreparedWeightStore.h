@@ -96,7 +96,7 @@ namespace llaminar2
             /** @return Original immutable matrix/range and precision, never inferred from converted storage. */
             const CPUPreparedWeightSource& source() const & noexcept;
             /** @brief Synchronously append the next actual original native window using admitted scratch. */
-            void append(const NativeWeightSourceWindow&,std::span<const std::byte>,std::span<std::byte>);
+            void append(const NativeWeightSourceWindow&,std::span<const std::byte>,std::span<std::byte>,bool allow_omp=true);
             /** @brief Let the original reader fill a genuine final destination without an input shadow. */
             void readDirect(const NativeWeightSourceWindow&,const std::function<void(std::span<std::byte>)>&);
         private:

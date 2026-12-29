@@ -226,7 +226,7 @@ std::unique_ptr<CPUPreparedWeightWriter> CPUPreparedWeightWriter::begin(CPUPrepa
 }
 const CPUPreparedWeightSource& CPUPreparedWeightWriter::source() const & noexcept{return impl_->spec;}
 std::optional<NativeWeightLoadStagingRequest> CPUPreparedWeightWriter::stagingRequest() const{return impl_->quote;}
-void CPUPreparedWeightWriter::append(const NativeWeightSourceWindow& w,std::span<const std::byte> native,std::span<std::byte> scratch) {
+void CPUPreparedWeightWriter::append(const NativeWeightSourceWindow& w,std::span<const std::byte> native,std::span<std::byte> scratch,bool allow_omp) {
  try {
   impl_->check(w);
   if(native.size()!=w.nativeBytes() || !impl_->quote)throw std::invalid_argument("CPU append requires exact original source bytes and transient consumer");
@@ -250,11 +250,14 @@ void CPUPreparedWeightWriter::append(const NativeWeightSourceWindow& w,std::span
    if(impl_->native_packed) {
     const size_t pack_offset=(count*sizeof(float)+encoded_bytes+63)&~size_t(63);
     const auto* format=native_quantised_formats::forQuantType("Q8_0");
-    TensorFactory::visitNativeWeightWindow(TensorType::Q8_0,w.rows,w.columns,{encoded,encoded_bytes},[&](const TensorBase& source){
-     auto* codec=dynamic_cast<const IINT8Unpackable*>(&source);
-     cpu::native_quantised::appendNativeWeightGroups(*codec,*format,int(w.columns),0,0,int(w.rows),int(w.columns/32),
-       int(impl_->destinationRow()),int(impl_->destinationColumn()/32),scratch.subspan(pack_offset),impl_->packed);
-    });
+    if(!cpu::native_quantised::tryFastRepackNativeWindow(TensorType::Q8_0,int(w.rows),int(w.columns),
+       int(impl_->destinationRow()),int(impl_->destinationColumn()/32),{encoded,encoded_bytes},impl_->packed,allow_omp)) {
+     TensorFactory::visitNativeWeightWindow(TensorType::Q8_0,w.rows,w.columns,{encoded,encoded_bytes},[&](const TensorBase& source){
+      auto* codec=dynamic_cast<const IINT8Unpackable*>(&source);
+      cpu::native_quantised::appendNativeWeightGroups(*codec,*format,int(w.columns),0,0,int(w.rows),int(w.columns/32),
+        int(impl_->destinationRow()),int(impl_->destinationColumn()/32),scratch.subspan(pack_offset),impl_->packed,allow_omp);
+     });
+    }
    }
    impl_->advance(w);return;
   }
@@ -283,7 +286,7 @@ void CPUPreparedWeightWriter::append(const NativeWeightSourceWindow& w,std::span
          const size_t width=decoder->block_size();
          // Each complete source block writes its exact final row subrange;
          // no full-window FP32 shadow or row-sized stack workspace is needed.
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(allow_omp)
          for(size_t row=0;row<w.rows;++row)
           for(size_t first=0;first<w.columns;first+=width)
            decoder->decode_block_at(row,first/width,reinterpret_cast<float*>(impl_->final_bytes)+impl_->destinationIndex(row*w.columns,w)+first);
@@ -297,7 +300,7 @@ void CPUPreparedWeightWriter::append(const NativeWeightSourceWindow& w,std::span
           decoder->decoder_rows()!=w.rows || decoder->decoder_cols()!=w.columns || w.columns%decoder->block_size())
         throw std::invalid_argument("Prepared half window requires its original complete source decoder blocks");
        const size_t width=decoder->block_size();
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(allow_omp)
        for(size_t row=0;row<w.rows;++row)
         for(size_t first=0;first<w.columns;first+=width)
          decoder->decode_block_at(row,first/width,decoded+row*w.columns+first);
@@ -305,7 +308,7 @@ void CPUPreparedWeightWriter::append(const NativeWeightSourceWindow& w,std::span
    }
    if(!original_float && impl_->final_type==TensorType::FP32) {impl_->advance(w);return;}
    unsigned invalid=0;
-#pragma omp parallel for schedule(static) reduction(|:invalid)
+#pragma omp parallel for schedule(static) reduction(|:invalid) if(allow_omp)
    for(size_t i=0;i<count;++i) {
     const size_t destination=contiguous?offset+i:impl_->destinationIndex(i,w);
     float value;
@@ -340,12 +343,30 @@ void CPUPreparedWeightWriter::append(const NativeWeightSourceWindow& w,std::span
    blocks=(inter_end-inter_first)/32;
    destination_kb=(inter_first-logical_first)/32;
   }
-  TensorFactory::visitNativeWeightWindow(impl_->spec.original.original_type,w.rows,w.columns,native,[&](const TensorBase& source){
-   auto* codec=dynamic_cast<const IINT8Unpackable*>(&source);
-   if(!codec)throw std::logic_error("Original native window has no canonical codec");
-   cpu::native_quantised::appendNativeWeightGroups(*codec,*format,int(w.columns),0,int(source_kb),int(w.rows),int(blocks),
-    int(impl_->destinationRow()),int(destination_kb),scratch,impl_->packed);
-  });
+  bool used_fast_path=false;
+  if(!impl_->spec.columns && format) {
+   // Authenticate the exact same caller-scratch contract as appendNativeWeightGroups() before
+   // taking the direct zero-dispatch fast path so contract tests remain strictly enforced.
+   const auto layout=cpu::native_quantised::NativePackGroupScratch::checked(*format);
+   const size_t group_blocks=nativeQuantisedSourceBlockElements(*format)/32u;
+   const size_t groups=(blocks>0u)?((blocks+group_blocks-1u)/group_blocks):0u;
+   if(w.rows>0u && groups>0u &&
+      w.rows<=std::numeric_limits<size_t>::max()/groups/layout.bytes &&
+      scratch.size()>=w.rows*groups*layout.bytes &&
+      (reinterpret_cast<uintptr_t>(scratch.data())%alignof(uint32_t))==0u) {
+    used_fast_path=cpu::native_quantised::tryFastRepackNativeWindow(
+     impl_->spec.original.original_type,int(w.rows),int(w.columns),
+     int(impl_->destinationRow()),int(destination_kb),native,impl_->packed,allow_omp);
+   }
+  }
+  if(!used_fast_path) {
+   TensorFactory::visitNativeWeightWindow(impl_->spec.original.original_type,w.rows,w.columns,native,[&](const TensorBase& source){
+    auto* codec=dynamic_cast<const IINT8Unpackable*>(&source);
+    if(!codec)throw std::logic_error("Original native window has no canonical codec");
+    cpu::native_quantised::appendNativeWeightGroups(*codec,*format,int(w.columns),0,int(source_kb),int(w.rows),int(blocks),
+     int(impl_->destinationRow()),int(destination_kb),scratch,impl_->packed,allow_omp);
+   });
+  }
   impl_->advance(w);
  }catch(...) {impl_->failed=true;throw;}
 }

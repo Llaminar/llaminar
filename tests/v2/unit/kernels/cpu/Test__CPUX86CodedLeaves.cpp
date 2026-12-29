@@ -59,6 +59,7 @@
 #include <gtest/gtest.h>
 
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedAVX512CachePlan.h"
 
 #include <omp.h>
 
@@ -1685,6 +1686,138 @@ namespace llaminar2::test
                 }
                 check("retained");
             }
+    }
+
+    /** @test AVX2 cache-adaptive planner scales k_slice_depth, outer_band, prefetch & NT threshold across CPUs. */
+    TEST(CPUX86CodedLeaves, AVX2CachePlanAdaptsAcrossArchitectures)
+    {
+        using namespace llaminar2::cpu::native_quantised::avx2_cache_plan;
+
+        constexpr DetectedCacheSizesAVX2 kHaswell{32u * 1024u, 256u * 1024u, 8u * 1024u * 1024u, 2u};
+        constexpr DetectedCacheSizesAVX2 kZen2{32u * 1024u, 512u * 1024u, 32u * 1024u * 1024u, 2u};
+        constexpr DetectedCacheSizesAVX2 kRaptorLake{48u * 1024u, 1024u * 1024u, 32u * 1024u * 1024u, 2u};
+        constexpr DetectedCacheSizesAVX2 kEmeraldRapids{48u * 1024u, 2048u * 1024u, 260u * 1024u * 1024u, 2u};
+        constexpr DetectedCacheSizesAVX2 kGraniteRapids{64u * 1024u, 2048u * 1024u, 504u * 1024u * 1024u, 2u};
+
+        constexpr int kBlocks = 128; // K = 4096
+        const auto p_hsw = computeAVX2CacheTilingPlan(kHaswell, kBlocks, false, false, false, false);
+        const auto p_zen2 = computeAVX2CacheTilingPlan(kZen2, kBlocks, false, false, false, false);
+        const auto p_rpl = computeAVX2CacheTilingPlan(kRaptorLake, kBlocks, false, false, false, false);
+        const auto p_emr = computeAVX2CacheTilingPlan(kEmeraldRapids, kBlocks, false, false, false, false);
+        const auto p_gnr = computeAVX2CacheTilingPlan(kGraniteRapids, kBlocks, false, false, false, false);
+
+        // K-slice depth scales monotonically with L1d and stays superblock-aligned (multiple of 8).
+        EXPECT_EQ(p_hsw.k_slice_depth, 16);
+        EXPECT_EQ(p_zen2.k_slice_depth, 16);
+        EXPECT_EQ(p_rpl.k_slice_depth, 24);
+        EXPECT_EQ(p_emr.k_slice_depth, 24);
+        EXPECT_EQ(p_gnr.k_slice_depth, 32);
+
+        // Wide panel blocks (DualScaleExtra / NibbleU4x2) clamp to kMaxExtraPanelDepthAVX2 (16).
+        const auto p_hsw_wide = computeAVX2CacheTilingPlan(kHaswell, kBlocks, false, true, false, false);
+        const auto p_emr_wide = computeAVX2CacheTilingPlan(kEmeraldRapids, kBlocks, false, true, false, false);
+        EXPECT_EQ(p_hsw_wide.k_slice_depth, 8);
+        EXPECT_EQ(p_emr_wide.k_slice_depth, 16);
+
+        // Outer row band scales with both L1d (16-col output) and L2 (A_q8 activations) and aligns to 4.
+        EXPECT_EQ(p_hsw.outer_band_rows % 4, 0);
+        EXPECT_LE(p_hsw.outer_band_rows, p_zen2.outer_band_rows);
+        EXPECT_LE(p_zen2.outer_band_rows, p_rpl.outer_band_rows);
+        EXPECT_LE(p_rpl.outer_band_rows, p_emr.outer_band_rows);
+        EXPECT_EQ(p_hsw.outer_band_rows, 16);
+        EXPECT_EQ(p_emr.outer_band_rows, 156);
+
+        // SMT contention halves effective L1d & L2, shrinking both k_slice_depth and outer_band_rows.
+        const auto p_emr_smt = computeAVX2CacheTilingPlan(kEmeraldRapids, kBlocks, false, false, false, true);
+        EXPECT_LT(p_emr_smt.k_slice_depth, p_emr.k_slice_depth);
+        EXPECT_LE(p_emr_smt.outer_band_rows, p_emr.outer_band_rows);
+
+        // Software prefetch scales with private L2 tier; NT store threshold scales with shared L3.
+        EXPECT_EQ(p_hsw.prefetch_blocks, 1);
+        EXPECT_EQ(p_zen2.prefetch_blocks, 2);
+        EXPECT_EQ(p_rpl.prefetch_blocks, 2);
+        EXPECT_EQ(p_emr.prefetch_blocks, 3);
+        EXPECT_EQ(p_hsw.nt_store_threshold_bytes, 4u * 1024u * 1024u);
+        EXPECT_EQ(p_emr.nt_store_threshold_bytes, 130u * 1024u * 1024u);
+
+        // M=1 decode prefetch lookahead adapts to block stride and L2 size, clamped to [1, 5].
+        EXPECT_GE(decodePrefetchBlocksAVX2(2176u, kEmeraldRapids), 2); // Q8_0 (2176 B)
+        EXPECT_LE(decodePrefetchBlocksAVX2(2176u, kHaswell), decodePrefetchBlocksAVX2(2176u, kEmeraldRapids));
+        EXPECT_EQ(decodePrefetchBlocksAVX2(384u, kEmeraldRapids), 5);  // IQ1_S/IQ1_M (384 B) clamped to 5
+        EXPECT_GE(decodePrefetchBlocksAVX2(1152u, kEmeraldRapids), 4); // Q4_0/Q4_K (~1152 B)
+
+        // Live host detection always yields valid non-zero capacities.
+        const auto &host = detectedCacheSizesAVX2();
+        EXPECT_GE(host.l1d_bytes, 16u * 1024u);
+        EXPECT_GE(host.l2_bytes, 128u * 1024u);
+        EXPECT_GE(host.l3_bytes, 1024u * 1024u);
+        EXPECT_GE(host.smt_threads, 1u);
+    }
+
+    /** @test AVX-512 (no-AMX) cache-adaptive planner scales k_slice_depth, outer_band, prefetch & NT threshold across CPUs. */
+    TEST(CPUX86CodedLeaves, AVX512CachePlanAdaptsAcrossArchitectures)
+    {
+        using namespace llaminar2::cpu::native_quantised::avx512_cache_plan;
+
+        constexpr DetectedCacheSizesAVX512 kSkylakeX{32u * 1024u, 1024u * 1024u, 32u * 1024u * 1024u, 2u};
+        constexpr DetectedCacheSizesAVX512 kZen4{32u * 1024u, 1024u * 1024u, 32u * 1024u * 1024u, 2u};
+        constexpr DetectedCacheSizesAVX512 kIceLake{48u * 1024u, 1280u * 1024u, 48u * 1024u * 1024u, 2u};
+        constexpr DetectedCacheSizesAVX512 kEmeraldRapids{48u * 1024u, 2048u * 1024u, 260u * 1024u * 1024u, 2u};
+        constexpr DetectedCacheSizesAVX512 kGraniteRapids{64u * 1024u, 2048u * 1024u, 504u * 1024u * 1024u, 2u};
+
+        constexpr int kBlocks = 128; // K = 4096
+        const auto p_skx = computeAVX512CacheTilingPlan(kSkylakeX, kBlocks, false, false, false);
+        const auto p_zen4 = computeAVX512CacheTilingPlan(kZen4, kBlocks, false, false, false);
+        const auto p_icx = computeAVX512CacheTilingPlan(kIceLake, kBlocks, false, false, false);
+        const auto p_emr = computeAVX512CacheTilingPlan(kEmeraldRapids, kBlocks, false, false, false);
+        const auto p_gnr = computeAVX512CacheTilingPlan(kGraniteRapids, kBlocks, false, false, false);
+
+        // 1-half (32-col) K-slice depth scales monotonically with L1d and stays superblock-aligned (multiple of 8).
+        EXPECT_EQ(p_skx.k_slice_depth, 8);
+        EXPECT_EQ(p_zen4.k_slice_depth, 8);
+        EXPECT_EQ(p_icx.k_slice_depth, 16);
+        EXPECT_EQ(p_emr.k_slice_depth, 16);
+        EXPECT_EQ(p_gnr.k_slice_depth, 24);
+
+        // Extra-payload panel blocks (Q2_K) clamp to kMaxExtraPanelDepthAVX512 (16).
+        const auto p_skx_extra = computeAVX512CacheTilingPlan(kSkylakeX, kBlocks, true, true, false);
+        const auto p_gnr_extra = computeAVX512CacheTilingPlan(kGraniteRapids, kBlocks, true, true, false);
+        EXPECT_EQ(p_skx_extra.k_slice_depth, 8);
+        EXPECT_EQ(p_gnr_extra.k_slice_depth, 16);
+
+        // Outer row band scales with both L1d (32-col half output) and L2 (A_q8 activations) and aligns to 6.
+        EXPECT_EQ(p_skx.outer_band_rows % 6, 0);
+        EXPECT_EQ(p_skx.outer_band_rows, 72);
+        EXPECT_EQ(p_icx.outer_band_rows, 96);
+        EXPECT_EQ(p_emr.outer_band_rows, 114);
+        EXPECT_EQ(p_gnr.outer_band_rows, 150);
+
+        // SMT contention halves effective L1d & L2, shrinking both k_slice_depth and outer_band_rows.
+        const auto p_emr_smt = computeAVX512CacheTilingPlan(kEmeraldRapids, kBlocks, false, false, true);
+        EXPECT_EQ(p_emr_smt.k_slice_depth, 8);
+        EXPECT_EQ(p_emr_smt.outer_band_rows, 54);
+        EXPECT_LT(p_emr_smt.k_slice_depth, p_emr.k_slice_depth);
+        EXPECT_LT(p_emr_smt.outer_band_rows, p_emr.outer_band_rows);
+
+        // Software prefetch scales with private L2 tier; NT store threshold scales with shared L3.
+        EXPECT_EQ(p_skx.prefetch_blocks, 2);
+        EXPECT_EQ(p_icx.prefetch_blocks, 2);
+        EXPECT_EQ(p_emr.prefetch_blocks, 3);
+        EXPECT_EQ(p_skx.nt_store_threshold_bytes, 16u * 1024u * 1024u);
+        EXPECT_EQ(p_emr.nt_store_threshold_bytes, 130u * 1024u * 1024u);
+
+        // M=1 decode prefetch lookahead adapts to block stride and L2 size, clamped to [1, 5].
+        EXPECT_GE(decodePrefetchBlocksAVX512(2176u, kEmeraldRapids), 2);
+        EXPECT_LE(decodePrefetchBlocksAVX512(2176u, kSkylakeX), decodePrefetchBlocksAVX512(2176u, kEmeraldRapids));
+        EXPECT_EQ(decodePrefetchBlocksAVX512(384u, kEmeraldRapids), 5);
+        EXPECT_GE(decodePrefetchBlocksAVX512(1152u, kEmeraldRapids), 4);
+
+        // Live host detection always yields valid non-zero capacities.
+        const auto &host = detectedCacheSizesAVX512();
+        EXPECT_GE(host.l1d_bytes, 16u * 1024u);
+        EXPECT_GE(host.l2_bytes, 128u * 1024u);
+        EXPECT_GE(host.l3_bytes, 1024u * 1024u);
+        EXPECT_GE(host.smt_threads, 1u);
     }
 } // namespace llaminar2::test
 #endif // __AVX2__

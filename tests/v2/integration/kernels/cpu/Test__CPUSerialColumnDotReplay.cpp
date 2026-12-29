@@ -202,7 +202,7 @@ TEST(CPUSerialColumnDotReplay, GroupedProjectionKeepsTheSerialChain)
     for (const auto &[stored, format] : formats)
         for (const int groups : {1, 3})
             for (const int rank : {1, 7, 16, 33})
-                for (const int rows : {1, 2, 4, 6})
+                for (const int rows : {1, 2, 4, 6, 9, 19, 64})
                 {
                     constexpr int width = 96;
                     SCOPED_TRACE(::testing::Message() << "format=" << static_cast<int>(stored) << " groups=" << groups << " rank=" << rank << " rows=" << rows);

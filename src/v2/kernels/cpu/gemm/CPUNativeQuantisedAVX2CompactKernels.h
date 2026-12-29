@@ -28,6 +28,7 @@
 #if defined(__AVX2__)
 
 #include "CPUNativeOrderedKTile.h"
+#include "CPUNativeQuantisedAVX2CachePlan.h"
 #include "CPUNativeQuantisedMultiScaleKernels.h"
 #include <immintrin.h>
 #include <algorithm>
@@ -107,6 +108,15 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         return _mm256_sign_epi8(aq, _mm256_or_si256(neg, _mm256_set1_epi8(1)));
     }
 
+    /** @brief Apply sign bits directly to 32-bit lane activations (natural [c0..c7] column order) when !has_m128. */
+    template <int Half>
+    [[nodiscard, gnu::always_inline]] inline __m256i signActLaneAVX2(__m256i aw, __m256i signs) noexcept
+    {
+        const __m256i bits = _mm256_set1_epi32(0x08040201 << (Half * 4));
+        const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bits), bits);
+        return _mm256_sign_epi8(aw, _mm256_or_si256(neg, _mm256_set1_epi8(1)));
+    }
+
     /** @brief Pre-biased constexpr IQ1_S/IQ1_M grid table with +1 baked into every byte ({-1,0,+1} -> {0,1,2}).
      * Stored in .rodata (zero runtime static-init guard checks inside hot loops!).
      */
@@ -164,6 +174,19 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         constexpr int b1 = (PairIdx * 8 + 4 + Byte) * 0x01010101;
         const __m256i idx = _mm256_setr_epi32(b0, b0, b1, b1, b0, b0, b1, b1);
         return _mm256_shuffle_epi8(v, idx);
+    }
+
+    /** @brief Replicate byte `Byte` of cols (0,1 | 2,3) [Half=0] or (4,5 | 6,7) [Half=1] for vpgatherdq layout. */
+    template <int Byte, int Half>
+    [[nodiscard, gnu::always_inline]] inline __m256i repGather64SignByteAVX2(__m256i v) noexcept
+    {
+        const __m128i lane = (Half == 0) ? _mm256_castsi256_si128(v) : _mm256_extracti128_si256(v, 1);
+        const __m256i dup = _mm256_broadcastsi128_si256(lane);
+        constexpr int b0 = Byte * 0x01010101;
+        constexpr int b1 = (Byte + 4) * 0x01010101;
+        constexpr int b2 = (Byte + 8) * 0x01010101;
+        constexpr int b3 = (Byte + 12) * 0x01010101;
+        return _mm256_shuffle_epi8(dup, _mm256_setr_epi32(b0, b0, b1, b1, b2, b2, b3, b3));
     }
 
     /** @brief Gather 8 x 64-bit grid entries directly into paired layout in pure INT domain (vmovq + vpunpcklqdq, zero vpinsrq, zero FP-domain crossings!). */
@@ -328,10 +351,13 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
 
     /** @brief Zero-spill streaming M=1 decode + dot directly into dot_lo/dot_hi (ZERO w[8] array, ZERO vpextrd!).
      * Also returns reconstructed BlockFactorsAVX2 sharing any already-loaded code-in-payload words!
-     * When `UnsignedBiased == false` (valid for codebooks 12..15 when activations exclude -128),
-     * signs apply directly to activations so grid values stay in [0, 62] and two quarters fold in INT16.
+     * When `UnsignedBiased == false` (valid for codebooks 11..15 when activations exclude -128),
+     * signs apply directly to activations so grid values stay small (IQ3_S in [1,15] -> 1 vpmaddwd,
+     * IQ3_XXS/IQ2_* in [0,62] -> 2 quarters fold in INT16) with zero bias subtraction.
+     * When `UseGather == true` (gated by runtime `fastAVX2GatherCaps()`), uses `vpgatherdd`/`vpgatherdq`
+     * with pure SIMD index construction, eliminating scalar GPR spills on bit-merged codebooks.
      */
-    template <int Codebook, bool UnsignedBiased = true>
+    template <int Codebook, bool UnsignedBiased = true, bool UseGather = false>
     [[gnu::always_inline]] inline void decodeAndDotCompactM1AVX2(
         const uint8_t *unit, int data_stride, int col, typename SIMD<8>::I sb_word,
         const Q8_1Block &a, __m256i &dot_lo, __m256i &dot_hi, BlockFactorsAVX2 &fac) noexcept
@@ -393,126 +419,260 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         }
         else if constexpr (Codebook == 16 || Codebook == 17)
         {
-            // IQ1_S / IQ1_M: pre-biased +1 grid table (zero vpaddb), 32-bit single-shift index extraction
-            // (zero 16-bit partial-reg stalls), direct vmovsd+vmovhpd loads (zero vpinsrq!).
-            const uint8_t *const p0 = unit + col * 4;
-            uint16_t h16[8];
-            std::memcpy(h16, unit + 256 + col * 2, 16);
-            uint32_t h[8];
-#pragma GCC unroll 8
-            for (int c = 0; c < 8; ++c) h[c] = h16[c];
             const uint64_t *const grid = kIQ1SGridPlus1.data();
-            auto step_q = [&]<int Q>(__m256i &s16_0, __m256i &s16_1, bool first) noexcept {
-                auto idx_c = [&](int c) noexcept -> uint32_t {
-                    uint32_t hi_bits;
+            if constexpr (UseGather)
+            {
+                // Pure SIMD index construction + hardware-pipelined vpgatherdq (0 GPR spills!).
+                const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + col * 4));
+                const __m256i hv = _mm256_cvtepu16_epi32(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i *>(unit + 256 + col * 2)));
+                const __m256i mFF = _mm256_set1_epi32(0xFF);
+                const __m256i m700 = _mm256_set1_epi32(0x700);
+                const long long *const g64 = reinterpret_cast<const long long *>(grid);
+                auto step_q = [&]<int Q>(__m256i &s0, __m256i &s1, bool first) noexcept {
+                    const __m256i lo8 = (Q == 0)
+                        ? _mm256_and_si256(w0, mFF)
+                        : _mm256_and_si256(_mm256_srli_epi32(w0, Q * 8), mFF);
+                    __m256i hi_bits;
                     if constexpr (Codebook == 16)
                     {
-                        if constexpr (Q == 0) hi_bits = (h[c] << 8) & 0x700u;
-                        else if constexpr (Q == 1) hi_bits = (h[c] << 5) & 0x700u;
-                        else if constexpr (Q == 2) hi_bits = (h[c] << 2) & 0x700u;
-                        else hi_bits = (h[c] >> 1) & 0x700u;
+                        if constexpr (Q == 0) hi_bits = _mm256_and_si256(_mm256_slli_epi32(hv, 8), m700);
+                        else if constexpr (Q == 1) hi_bits = _mm256_and_si256(_mm256_slli_epi32(hv, 5), m700);
+                        else if constexpr (Q == 2) hi_bits = _mm256_and_si256(_mm256_slli_epi32(hv, 2), m700);
+                        else hi_bits = _mm256_and_si256(_mm256_srli_epi32(hv, 1), m700);
                     }
                     else
                     {
-                        if constexpr (Q == 0) hi_bits = (h[c] << 8) & 0x700u;
-                        else if constexpr (Q == 1) hi_bits = (h[c] << 4) & 0x700u;
-                        else if constexpr (Q == 2) hi_bits = h[c] & 0x700u;
-                        else hi_bits = (h[c] >> 4) & 0x700u;
+                        if constexpr (Q == 0) hi_bits = _mm256_and_si256(_mm256_slli_epi32(hv, 8), m700);
+                        else if constexpr (Q == 1) hi_bits = _mm256_and_si256(_mm256_slli_epi32(hv, 4), m700);
+                        else if constexpr (Q == 2) hi_bits = _mm256_and_si256(hv, m700);
+                        else hi_bits = _mm256_and_si256(_mm256_srli_epi32(hv, 4), m700);
                     }
-                    return static_cast<uint32_t>(p0[c * 4 + Q]) | hi_bits;
+                    const __m256i idx = _mm256_or_si256(lo8, hi_bits);
+                    const __m256i q0 = _mm256_i32gather_epi64(g64, _mm256_castsi256_si128(idx), 8);
+                    const __m256i q1 = _mm256_i32gather_epi64(g64, _mm256_extracti128_si256(idx, 1), 8);
+                    const __m256i aq = loadActQWordAVX2(a, Q);
+                    const __m256i m0 = _mm256_maddubs_epi16(q0, aq);
+                    const __m256i m1 = _mm256_maddubs_epi16(q1, aq);
+                    s0 = first ? m0 : _mm256_add_epi16(s0, m0);
+                    s1 = first ? m1 : _mm256_add_epi16(s1, m1);
                 };
-                __m256i q0, q1;
-                loadGridPairPairedDirectAVX2(
-                    grid,
-                    idx_c(0), idx_c(1), idx_c(2), idx_c(3),
-                    idx_c(4), idx_c(5), idx_c(6), idx_c(7),
-                    q0, q1);
-                const __m256i aq = loadActQWordAVX2(a, Q);
-                const __m256i m0 = _mm256_maddubs_epi16(q0, aq);
-                const __m256i m1 = _mm256_maddubs_epi16(q1, aq);
-                s16_0 = first ? m0 : _mm256_add_epi16(s16_0, m0);
-                s16_1 = first ? m1 : _mm256_add_epi16(s16_1, m1);
-            };
-            if constexpr (Codebook == 16)
-            {
-                __m256i s0, s1;
-                step_q.template operator()<0>(s0, s1, true);
-                step_q.template operator()<1>(s0, s1, false);
-                step_q.template operator()<2>(s0, s1, false);
-                step_q.template operator()<3>(s0, s1, false);
-                dot_lo = _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16));
-                dot_hi = _mm256_setzero_si256();
-                const __m256i h1v = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(h16)));
-                const I code = std::bit_cast<I>(_mm256_and_si256(_mm256_srli_epi32(h1v, 12), _mm256_set1_epi32(15)));
-                fac = loadBlockFactorsFromCodeAVX2<16>(unit, col, code, sb_word);
+                if constexpr (Codebook == 16)
+                {
+                    __m256i s0, s1;
+                    step_q.template operator()<0>(s0, s1, true);
+                    step_q.template operator()<1>(s0, s1, false);
+                    step_q.template operator()<2>(s0, s1, false);
+                    step_q.template operator()<3>(s0, s1, false);
+                    dot_lo = _mm256_permute4x64_epi64(
+                        _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16)), 0xD8);
+                    dot_hi = _mm256_setzero_si256();
+                    const I code = std::bit_cast<I>(_mm256_and_si256(_mm256_srli_epi32(hv, 12), _mm256_set1_epi32(15)));
+                    fac = loadBlockFactorsFromCodeAVX2<16>(unit, col, code, sb_word);
+                }
+                else
+                {
+                    __m256i s0, s1;
+                    step_q.template operator()<0>(s0, s1, true);
+                    step_q.template operator()<1>(s0, s1, false);
+                    dot_lo = _mm256_permute4x64_epi64(
+                        _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16)), 0xD8);
+                    step_q.template operator()<2>(s0, s1, true);
+                    step_q.template operator()<3>(s0, s1, false);
+                    dot_hi = _mm256_permute4x64_epi64(
+                        _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16)), 0xD8);
+                    fac = loadBlockFactorsAVX2<17>(unit, data_stride, col, sb_word);
+                }
             }
             else
             {
-                __m256i s0, s1;
-                step_q.template operator()<0>(s0, s1, true);
-                step_q.template operator()<1>(s0, s1, false);
-                dot_lo = _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16));
-                step_q.template operator()<2>(s0, s1, true);
-                step_q.template operator()<3>(s0, s1, false);
-                dot_hi = _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16));
-                fac = loadBlockFactorsAVX2<17>(unit, data_stride, col, sb_word);
+                // Scalar fallback for microcoded-gather CPUs (Zen 1/2/3, GDS-mitigated Skylake/ICL).
+                const uint8_t *const p0 = unit + col * 4;
+                uint16_t h16[8];
+                std::memcpy(h16, unit + 256 + col * 2, 16);
+                uint32_t h[8];
+#pragma GCC unroll 8
+                for (int c = 0; c < 8; ++c) h[c] = h16[c];
+                auto step_q = [&]<int Q>(__m256i &s16_0, __m256i &s16_1, bool first) noexcept {
+                    auto idx_c = [&](int c) noexcept -> uint32_t {
+                        uint32_t hi_bits;
+                        if constexpr (Codebook == 16)
+                        {
+                            if constexpr (Q == 0) hi_bits = (h[c] << 8) & 0x700u;
+                            else if constexpr (Q == 1) hi_bits = (h[c] << 5) & 0x700u;
+                            else if constexpr (Q == 2) hi_bits = (h[c] << 2) & 0x700u;
+                            else hi_bits = (h[c] >> 1) & 0x700u;
+                        }
+                        else
+                        {
+                            if constexpr (Q == 0) hi_bits = (h[c] << 8) & 0x700u;
+                            else if constexpr (Q == 1) hi_bits = (h[c] << 4) & 0x700u;
+                            else if constexpr (Q == 2) hi_bits = h[c] & 0x700u;
+                            else hi_bits = (h[c] >> 4) & 0x700u;
+                        }
+                        return static_cast<uint32_t>(p0[c * 4 + Q]) | hi_bits;
+                    };
+                    __m256i q0, q1;
+                    loadGridPairPairedDirectAVX2(
+                        grid,
+                        idx_c(0), idx_c(1), idx_c(2), idx_c(3),
+                        idx_c(4), idx_c(5), idx_c(6), idx_c(7),
+                        q0, q1);
+                    const __m256i aq = loadActQWordAVX2(a, Q);
+                    const __m256i m0 = _mm256_maddubs_epi16(q0, aq);
+                    const __m256i m1 = _mm256_maddubs_epi16(q1, aq);
+                    s16_0 = first ? m0 : _mm256_add_epi16(s16_0, m0);
+                    s16_1 = first ? m1 : _mm256_add_epi16(s16_1, m1);
+                };
+                if constexpr (Codebook == 16)
+                {
+                    __m256i s0, s1;
+                    step_q.template operator()<0>(s0, s1, true);
+                    step_q.template operator()<1>(s0, s1, false);
+                    step_q.template operator()<2>(s0, s1, false);
+                    step_q.template operator()<3>(s0, s1, false);
+                    dot_lo = _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16));
+                    dot_hi = _mm256_setzero_si256();
+                    const __m256i h1v = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(h16)));
+                    const I code = std::bit_cast<I>(_mm256_and_si256(_mm256_srli_epi32(h1v, 12), _mm256_set1_epi32(15)));
+                    fac = loadBlockFactorsFromCodeAVX2<16>(unit, col, code, sb_word);
+                }
+                else
+                {
+                    __m256i s0, s1;
+                    step_q.template operator()<0>(s0, s1, true);
+                    step_q.template operator()<1>(s0, s1, false);
+                    dot_lo = _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16));
+                    step_q.template operator()<2>(s0, s1, true);
+                    step_q.template operator()<3>(s0, s1, false);
+                    dot_hi = _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16));
+                    fac = loadBlockFactorsAVX2<17>(unit, data_stride, col, sb_word);
+                }
             }
         }
         else if constexpr (Codebook == 11)
         {
-            // IQ3_S: extract all 8 qh bytes from already-loaded w2 into one uint64_t register
-            // (zero extra memory loads, zero stack spills) + direct vmovd/vpunpckldq grid loads!
             const uint8_t *const p0 = unit + 0 * 256 + col * 4;
             const uint8_t *const p1 = unit + 1 * 256 + col * 4;
             const uint8_t *const p2 = unit + 2 * 256 + col * 4;
             const __m256i w2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p2));
             const __m256i w3 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(unit + 768 + col)));
-            const __m256i qh_shuf = _mm256_setr_epi8(
-                0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-            const __m256i qh_v = _mm256_shuffle_epi8(w2, qh_shuf);
-            const uint64_t qh8 = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(qh_v)))) |
-                                 (static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(qh_v, 1)))) << 32);
-            __m256i s16_0 = _mm256_setzero_si256(), s16_1 = _mm256_setzero_si256();
-            auto step_q = [&]<int Q, int SByte>(const uint8_t *pq, __m256i sw) noexcept {
-                constexpr int g0 = 2 * Q, g1 = 2 * Q + 1;
-                constexpr int o0 = g0 % 4, o1 = g1 % 4;
-                auto i_g0 = [&](int c) noexcept -> uint32_t {
-                    const uint32_t qhc = static_cast<uint32_t>(qh8 >> (c * 8));
-                    return static_cast<uint32_t>(pq[c * 4 + o0]) | ((qhc << (8 - g0)) & 0x100u);
+            if constexpr (!UnsignedBiased && UseGather)
+            {
+                // Unbiased (!has_m128) + hardware-pipelined vpgatherdd in natural [c0..c7] order:
+                // iq3s_grid in [1, 15] -> 8 * 2 * 15 * 127 = 30,480 <= 32,767 -> ALL 8 groups in 1 s16 YMM,
+                // 1 vpmaddwd, 0 vphaddd, 0 bias subtraction, 0 GPR spills!
+                const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p0));
+                const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p1));
+                const __m256i mFF = _mm256_set1_epi32(0xFF);
+                const __m256i m100 = _mm256_set1_epi32(0x100);
+                const int *const g32 = reinterpret_cast<const int *>(iq3s_grid);
+                __m256i s16 = _mm256_setzero_si256();
+                auto step_q = [&]<int Q, int SByte>(__m256i pq_w, __m256i sw) noexcept {
+                    constexpr int g0 = 2 * Q, g1 = 2 * Q + 1;
+                    constexpr int o0 = g0 % 4, o1 = g1 % 4;
+                    const __m256i signs = repLaneByteAVX2<SByte>(sw);
+                    const __m256i lo0 = (o0 == 0) ? _mm256_and_si256(pq_w, mFF)
+                                                  : _mm256_and_si256(_mm256_srli_epi32(pq_w, o0 * 8), mFF);
+                    const __m256i idx0 = _mm256_or_si256(lo0, _mm256_and_si256(_mm256_slli_epi32(w2, 8 - g0), m100));
+                    const __m256i v0 = _mm256_i32gather_epi32(g32, idx0, 4);
+                    s16 = _mm256_add_epi16(s16, _mm256_maddubs_epi16(v0, signActLaneAVX2<0>(loadActWordAVX2(a, g0), signs)));
+
+                    const __m256i lo1 = _mm256_and_si256(_mm256_srli_epi32(pq_w, o1 * 8), mFF);
+                    const __m256i idx1 = _mm256_or_si256(lo1, _mm256_and_si256(_mm256_slli_epi32(w2, 8 - g1), m100));
+                    const __m256i v1 = _mm256_i32gather_epi32(g32, idx1, 4);
+                    s16 = _mm256_add_epi16(s16, _mm256_maddubs_epi16(v1, signActLaneAVX2<1>(loadActWordAVX2(a, g1), signs)));
                 };
-                auto i_g1 = [&](int c) noexcept -> uint32_t {
-                    const uint32_t qhc = static_cast<uint32_t>(qh8 >> (c * 8));
-                    return static_cast<uint32_t>(pq[c * 4 + o1]) | ((qhc << (8 - g1)) & 0x100u);
+                step_q.template operator()<0, 1>(w0, w2);
+                step_q.template operator()<1, 2>(w0, w2);
+                step_q.template operator()<2, 3>(w1, w2);
+                step_q.template operator()<3, 0>(w1, w3);
+                dot_lo = _mm256_madd_epi16(s16, ones16);
+                dot_hi = _mm256_setzero_si256();
+            }
+            else
+            {
+                const __m256i qh_shuf = _mm256_setr_epi8(
+                    0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                    0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+                const __m256i qh_v = _mm256_shuffle_epi8(w2, qh_shuf);
+                const uint64_t qh8 = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(qh_v)))) |
+                                     (static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(qh_v, 1)))) << 32);
+                __m256i s16_0 = _mm256_setzero_si256(), s16_1 = _mm256_setzero_si256();
+                const uint32_t *const tbl = UnsignedBiased ? x86::kIQ3SGridPlus16.data() : iq3s_grid;
+                auto step_q = [&]<int Q, int SByte>(const uint8_t *pq, __m256i sw) noexcept {
+                    constexpr int g0 = 2 * Q, g1 = 2 * Q + 1;
+                    constexpr int o0 = g0 % 4, o1 = g1 % 4;
+                    auto i_g0 = [&](int c) noexcept -> uint32_t {
+                        const uint32_t qhc = static_cast<uint32_t>(qh8 >> (c * 8));
+                        return static_cast<uint32_t>(pq[c * 4 + o0]) | ((qhc << (8 - g0)) & 0x100u);
+                    };
+                    auto i_g1 = [&](int c) noexcept -> uint32_t {
+                        const uint32_t qhc = static_cast<uint32_t>(qh8 >> (c * 8));
+                        return static_cast<uint32_t>(pq[c * 4 + o1]) | ((qhc << (8 - g1)) & 0x100u);
+                    };
+                    __m256i q0, q1;
+                    loadGrid4PairPairedDirectAVX2(
+                        tbl,
+                        i_g0(0), i_g1(0), i_g0(1), i_g1(1), i_g0(2), i_g1(2), i_g0(3), i_g1(3),
+                        i_g0(4), i_g1(4), i_g0(5), i_g1(5), i_g0(6), i_g1(6), i_g0(7), i_g1(7),
+                        q0, q1);
+                    const __m256i aq = loadActQWordAVX2(a, Q);
+                    if constexpr (!UnsignedBiased)
+                    {
+                        s16_0 = _mm256_add_epi16(s16_0, _mm256_maddubs_epi16(q0, signActPairedAVX2(aq, repPairedSignByteAVX2<SByte, 0>(sw))));
+                        s16_1 = _mm256_add_epi16(s16_1, _mm256_maddubs_epi16(q1, signActPairedAVX2(aq, repPairedSignByteAVX2<SByte, 1>(sw))));
+                    }
+                    else
+                    {
+                        const __m256i u0 = signGridIQ3SPlus16PairedAVX2(q0, repPairedSignByteAVX2<SByte, 0>(sw));
+                        const __m256i u1 = signGridIQ3SPlus16PairedAVX2(q1, repPairedSignByteAVX2<SByte, 1>(sw));
+                        s16_0 = _mm256_add_epi16(s16_0, _mm256_maddubs_epi16(u0, aq));
+                        s16_1 = _mm256_add_epi16(s16_1, _mm256_maddubs_epi16(u1, aq));
+                    }
                 };
-                __m256i q0, q1;
-                loadGrid4PairPairedDirectAVX2(
-                    x86::kIQ3SGridPlus16.data(),
-                    i_g0(0), i_g1(0), i_g0(1), i_g1(1), i_g0(2), i_g1(2), i_g0(3), i_g1(3),
-                    i_g0(4), i_g1(4), i_g0(5), i_g1(5), i_g0(6), i_g1(6), i_g0(7), i_g1(7),
-                    q0, q1);
-                const __m256i u0 = signGridIQ3SPlus16PairedAVX2(q0, repPairedSignByteAVX2<SByte, 0>(sw));
-                const __m256i u1 = signGridIQ3SPlus16PairedAVX2(q1, repPairedSignByteAVX2<SByte, 1>(sw));
-                const __m256i aq = loadActQWordAVX2(a, Q);
-                s16_0 = _mm256_add_epi16(s16_0, _mm256_maddubs_epi16(u0, aq));
-                s16_1 = _mm256_add_epi16(s16_1, _mm256_maddubs_epi16(u1, aq));
-            };
-            step_q.template operator()<0, 1>(p0, w2);
-            step_q.template operator()<1, 2>(p0, w2);
-            step_q.template operator()<2, 3>(p1, w2);
-            step_q.template operator()<3, 0>(p1, w3);
-            dot_lo = _mm256_hadd_epi32(_mm256_madd_epi16(s16_0, ones16), _mm256_madd_epi16(s16_1, ones16));
-            dot_hi = _mm256_setzero_si256();
+                step_q.template operator()<0, 1>(p0, w2);
+                step_q.template operator()<1, 2>(p0, w2);
+                step_q.template operator()<2, 3>(p1, w2);
+                step_q.template operator()<3, 0>(p1, w3);
+                dot_lo = _mm256_hadd_epi32(_mm256_madd_epi16(s16_0, ones16), _mm256_madd_epi16(s16_1, ones16));
+                dot_hi = _mm256_setzero_si256();
+            }
             fac = loadBlockFactorsAVX2<11>(unit, data_stride, col, sb_word);
         }
         else if constexpr (Codebook == 12)
         {
-            // IQ3_XXS: direct GPR byte index loads + 6-op parity restore + 2-quarter INT16 when !has_m128!
             const uint8_t *const p0 = unit + 0 * 256 + col * 4;
             const uint8_t *const p1 = unit + 1 * 256 + col * 4;
             const __m256i w2_raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + 2 * 256 + col * 4));
             const __m256i w2 = restoreSignParityAVX2(w2_raw);
-            if constexpr (!UnsignedBiased)
+            if constexpr (!UnsignedBiased && UseGather)
+            {
+                // Hardware-pipelined vpgatherdd in natural [c0..c7] order:
+                // 2 groups per vpmaddwd (2 * 2 * 62 * 127 = 31,496 <= 32,767), 0 vphaddd, 0 GPR spills!
+                const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p0));
+                const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p1));
+                const __m256i mFF = _mm256_set1_epi32(0xFF);
+                const int *const g32 = reinterpret_cast<const int *>(iq3xxs_grid);
+                auto step_q = [&]<int Q>(__m256i pq_w) noexcept -> __m256i {
+                    constexpr int g0 = 2 * Q, g1 = 2 * Q + 1;
+                    constexpr int o0 = g0 % 4, o1 = g1 % 4;
+                    const __m256i signs = repLaneByteAVX2<Q>(w2);
+                    const __m256i idx0 = (o0 == 0) ? _mm256_and_si256(pq_w, mFF)
+                                                   : _mm256_and_si256(_mm256_srli_epi32(pq_w, o0 * 8), mFF);
+                    const __m256i idx1 = _mm256_and_si256(_mm256_srli_epi32(pq_w, o1 * 8), mFF);
+                    const __m256i v0 = _mm256_i32gather_epi32(g32, idx0, 4);
+                    const __m256i v1 = _mm256_i32gather_epi32(g32, idx1, 4);
+                    __m256i s16 = _mm256_maddubs_epi16(v0, signActLaneAVX2<0>(loadActWordAVX2(a, g0), signs));
+                    s16 = _mm256_add_epi16(s16, _mm256_maddubs_epi16(v1, signActLaneAVX2<1>(loadActWordAVX2(a, g1), signs)));
+                    return _mm256_madd_epi16(s16, ones16);
+                };
+                dot_lo = _mm256_add_epi32(
+                    _mm256_add_epi32(step_q.template operator()<0>(w0), step_q.template operator()<1>(w0)),
+                    _mm256_add_epi32(step_q.template operator()<2>(w1), step_q.template operator()<3>(w1)));
+                dot_hi = _mm256_setzero_si256();
+            }
+            else if constexpr (!UnsignedBiased)
             {
                 auto pair_q = [&]<int Q0, int Q1>(const uint8_t *pq) noexcept -> __m256i {
                     __m256i s0, s1;
@@ -581,7 +741,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         }
         else
         {
-            // IQ2_S (13), IQ2_XS (14), IQ2_XXS (15): vmovsd+vmovhpd + single-shift indices + 2-quarter INT16 when !has_m128!
+            // IQ2_S (13), IQ2_XS (14), IQ2_XXS (15): SIMD vpgatherdq (IQ2_S/IQ2_XS) or scalar64 (IQ2_XXS / fallback).
             static_assert(Codebook == 13 || Codebook == 14 || Codebook == 15);
             const uint8_t *const p0 = unit + 0 * 256 + col * 4;
             const uint8_t *const p1 = unit + 1 * 256 + col * 4;
@@ -590,94 +750,138 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
             [[maybe_unused]] const __m256i w2_raw = (Codebook == 15) ? _mm256_setzero_si256()
                 : _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(unit + 512 + col)));
             [[maybe_unused]] const __m256i w2 = (Codebook == 14) ? restoreSignParityAVX2(w2_raw) : w2_raw;
-            [[maybe_unused]] uint64_t qh8 = 0;
-            if constexpr (Codebook == 13 || Codebook == 14)
-            {
-                const __m256i qh_shuf = _mm256_setr_epi8(
-                    0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                    0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-                const __m256i qh_v = _mm256_shuffle_epi8(w1_raw, qh_shuf);
-                qh8 = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(qh_v)))) |
-                      (static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(qh_v, 1)))) << 32);
-            }
             const uint64_t *const table = (Codebook == 13) ? iq2s_grid
                 : (Codebook == 15) ? iq2xxs_grid : iq2xs_grid;
-            auto load_q = [&]<int Q>(__m256i &q0, __m256i &q1) noexcept {
-                auto idx_c = [&](int c) noexcept -> uint32_t {
-                    uint32_t v = p0[c * 4 + Q];
-                    if constexpr (Codebook == 13)
-                        v |= (static_cast<uint32_t>(qh8 >> (c * 8)) << (8 - Q * 2)) & 0x300u;
-                    else if constexpr (Codebook == 14)
-                        v |= (static_cast<uint32_t>(qh8 >> (c * 8)) << (8 - Q)) & 0x100u;
-                    return v;
-                };
-                loadGridPairPairedDirectAVX2(
-                    table,
-                    idx_c(0), idx_c(1), idx_c(2), idx_c(3),
-                    idx_c(4), idx_c(5), idx_c(6), idx_c(7),
-                    q0, q1);
-            };
-            if constexpr (!UnsignedBiased)
+
+            if constexpr (!UnsignedBiased && UseGather && (Codebook == 13 || Codebook == 14))
             {
+                // Pure SIMD index merge + hardware-pipelined vpgatherdq (0 GPR spills!).
+                const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p0));
+                const __m256i mFF = _mm256_set1_epi32(0xFF);
+                const __m256i mHi = _mm256_set1_epi32((Codebook == 13) ? 0x300 : 0x100);
+                const long long *const g64 = reinterpret_cast<const long long *>(table);
                 auto pair_q = [&]<int Q0, int Q1>() noexcept -> __m256i {
                     __m256i s0, s1;
                     {
-                        __m256i q0, q1;
-                        load_q.template operator()<Q0>(q0, q1);
-                        constexpr int sb = (Codebook == 15) ? (4 + Q0) : (5 + Q0);
+                        const __m256i lo = (Q0 == 0) ? _mm256_and_si256(w0, mFF)
+                                                     : _mm256_and_si256(_mm256_srli_epi32(w0, Q0 * 8), mFF);
+                        constexpr int sh = (Codebook == 13) ? (8 - Q0 * 2) : (8 - Q0);
+                        const __m256i idx = _mm256_or_si256(lo, _mm256_and_si256(_mm256_slli_epi32(w1_raw, sh), mHi));
+                        const __m256i q0 = _mm256_i32gather_epi64(g64, _mm256_castsi256_si128(idx), 8);
+                        const __m256i q1 = _mm256_i32gather_epi64(g64, _mm256_extracti128_si256(idx, 1), 8);
+                        constexpr int sb = 5 + Q0;
                         const __m256i sw = (sb < 8) ? w1 : w2;
                         const __m256i aq = loadActQWordAVX2(a, Q0);
-                        s0 = _mm256_maddubs_epi16(q0, signActPairedAVX2(aq, repPairedSignByteAVX2<sb % 4, 0>(sw)));
-                        s1 = _mm256_maddubs_epi16(q1, signActPairedAVX2(aq, repPairedSignByteAVX2<sb % 4, 1>(sw)));
+                        s0 = _mm256_maddubs_epi16(q0, signActPairedAVX2(aq, repGather64SignByteAVX2<sb % 4, 0>(sw)));
+                        s1 = _mm256_maddubs_epi16(q1, signActPairedAVX2(aq, repGather64SignByteAVX2<sb % 4, 1>(sw)));
                     }
                     {
-                        __m256i q0, q1;
-                        load_q.template operator()<Q1>(q0, q1);
-                        constexpr int sb = (Codebook == 15) ? (4 + Q1) : (5 + Q1);
+                        const __m256i lo = _mm256_and_si256(_mm256_srli_epi32(w0, Q1 * 8), mFF);
+                        constexpr int sh = (Codebook == 13) ? (8 - Q1 * 2) : (8 - Q1);
+                        const __m256i idx = _mm256_or_si256(lo, _mm256_and_si256(_mm256_slli_epi32(w1_raw, sh), mHi));
+                        const __m256i q0 = _mm256_i32gather_epi64(g64, _mm256_castsi256_si128(idx), 8);
+                        const __m256i q1 = _mm256_i32gather_epi64(g64, _mm256_extracti128_si256(idx, 1), 8);
+                        constexpr int sb = 5 + Q1;
                         const __m256i sw = (sb < 8) ? w1 : w2;
                         const __m256i aq = loadActQWordAVX2(a, Q1);
-                        s0 = _mm256_add_epi16(s0, _mm256_maddubs_epi16(q0, signActPairedAVX2(aq, repPairedSignByteAVX2<sb % 4, 0>(sw))));
-                        s1 = _mm256_add_epi16(s1, _mm256_maddubs_epi16(q1, signActPairedAVX2(aq, repPairedSignByteAVX2<sb % 4, 1>(sw))));
+                        s0 = _mm256_add_epi16(s0, _mm256_maddubs_epi16(q0, signActPairedAVX2(aq, repGather64SignByteAVX2<sb % 4, 0>(sw))));
+                        s1 = _mm256_add_epi16(s1, _mm256_maddubs_epi16(q1, signActPairedAVX2(aq, repGather64SignByteAVX2<sb % 4, 1>(sw))));
                     }
-                    return _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16));
+                    return _mm256_permute4x64_epi64(
+                        _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16)), 0xD8);
                 };
-                const __m256i d01 = pair_q.template operator()<0, 1>();
-                const __m256i d23 = pair_q.template operator()<2, 3>();
-                if constexpr (Codebook == 15)
-                {
-                    dot_lo = _mm256_add_epi32(d01, d23);
-                    dot_hi = _mm256_setzero_si256();
-                }
-                else
-                {
-                    dot_lo = d01;
-                    dot_hi = d23;
-                }
+                dot_lo = pair_q.template operator()<0, 1>();
+                dot_hi = pair_q.template operator()<2, 3>();
             }
             else
             {
-                dot_lo = _mm256_setzero_si256();
-                dot_hi = _mm256_setzero_si256();
-                auto step_q = [&]<int Q>() noexcept {
-                    __m256i q0, q1;
-                    load_q.template operator()<Q>(q0, q1);
-                    constexpr int sign_byte = (Codebook == 15) ? (4 + Q) : (5 + Q);
-                    const __m256i sw = (sign_byte < 8) ? w1 : w2;
-                    const __m256i u0 = signGridPlus64PairedAVX2(q0, repPairedSignByteAVX2<sign_byte % 4, 0>(sw));
-                    const __m256i u1 = signGridPlus64PairedAVX2(q1, repPairedSignByteAVX2<sign_byte % 4, 1>(sw));
-                    const __m256i aq = loadActQWordAVX2(a, Q);
-                    const __m256i m0 = _mm256_madd_epi16(_mm256_maddubs_epi16(u0, aq), ones16);
-                    const __m256i m1 = _mm256_madd_epi16(_mm256_maddubs_epi16(u1, aq), ones16);
-                    const __m256i d = _mm256_hadd_epi32(m0, m1);
-                    if constexpr (Codebook == 15 || Q < 2)
-                        dot_lo = _mm256_add_epi32(dot_lo, d);
-                    else
-                        dot_hi = _mm256_add_epi32(dot_hi, d);
+                [[maybe_unused]] uint64_t qh8 = 0;
+                if constexpr (Codebook == 13 || Codebook == 14)
+                {
+                    const __m256i qh_shuf = _mm256_setr_epi8(
+                        0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                        0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+                    const __m256i qh_v = _mm256_shuffle_epi8(w1_raw, qh_shuf);
+                    qh8 = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(qh_v)))) |
+                          (static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(qh_v, 1)))) << 32);
+                }
+                auto load_q = [&]<int Q>(__m256i &q0, __m256i &q1) noexcept {
+                    auto idx_c = [&](int c) noexcept -> uint32_t {
+                        uint32_t v = p0[c * 4 + Q];
+                        if constexpr (Codebook == 13)
+                            v |= (static_cast<uint32_t>(qh8 >> (c * 8)) << (8 - Q * 2)) & 0x300u;
+                        else if constexpr (Codebook == 14)
+                            v |= (static_cast<uint32_t>(qh8 >> (c * 8)) << (8 - Q)) & 0x100u;
+                        return v;
+                    };
+                    loadGridPairPairedDirectAVX2(
+                        table,
+                        idx_c(0), idx_c(1), idx_c(2), idx_c(3),
+                        idx_c(4), idx_c(5), idx_c(6), idx_c(7),
+                        q0, q1);
                 };
-                step_q.template operator()<0>();
-                step_q.template operator()<1>();
-                step_q.template operator()<2>();
-                step_q.template operator()<3>();
+                if constexpr (!UnsignedBiased)
+                {
+                    auto pair_q = [&]<int Q0, int Q1>() noexcept -> __m256i {
+                        __m256i s0, s1;
+                        {
+                            __m256i q0, q1;
+                            load_q.template operator()<Q0>(q0, q1);
+                            constexpr int sb = (Codebook == 15) ? (4 + Q0) : (5 + Q0);
+                            const __m256i sw = (sb < 8) ? w1 : w2;
+                            const __m256i aq = loadActQWordAVX2(a, Q0);
+                            s0 = _mm256_maddubs_epi16(q0, signActPairedAVX2(aq, repPairedSignByteAVX2<sb % 4, 0>(sw)));
+                            s1 = _mm256_maddubs_epi16(q1, signActPairedAVX2(aq, repPairedSignByteAVX2<sb % 4, 1>(sw)));
+                        }
+                        {
+                            __m256i q0, q1;
+                            load_q.template operator()<Q1>(q0, q1);
+                            constexpr int sb = (Codebook == 15) ? (4 + Q1) : (5 + Q1);
+                            const __m256i sw = (sb < 8) ? w1 : w2;
+                            const __m256i aq = loadActQWordAVX2(a, Q1);
+                            s0 = _mm256_add_epi16(s0, _mm256_maddubs_epi16(q0, signActPairedAVX2(aq, repPairedSignByteAVX2<sb % 4, 0>(sw))));
+                            s1 = _mm256_add_epi16(s1, _mm256_maddubs_epi16(q1, signActPairedAVX2(aq, repPairedSignByteAVX2<sb % 4, 1>(sw))));
+                        }
+                        return _mm256_hadd_epi32(_mm256_madd_epi16(s0, ones16), _mm256_madd_epi16(s1, ones16));
+                    };
+                    const __m256i d01 = pair_q.template operator()<0, 1>();
+                    const __m256i d23 = pair_q.template operator()<2, 3>();
+                    if constexpr (Codebook == 15)
+                    {
+                        dot_lo = _mm256_add_epi32(d01, d23);
+                        dot_hi = _mm256_setzero_si256();
+                    }
+                    else
+                    {
+                        dot_lo = d01;
+                        dot_hi = d23;
+                    }
+                }
+                else
+                {
+                    dot_lo = _mm256_setzero_si256();
+                    dot_hi = _mm256_setzero_si256();
+                    auto step_q = [&]<int Q>() noexcept {
+                        __m256i q0, q1;
+                        load_q.template operator()<Q>(q0, q1);
+                        constexpr int sign_byte = (Codebook == 15) ? (4 + Q) : (5 + Q);
+                        const __m256i sw = (sign_byte < 8) ? w1 : w2;
+                        const __m256i u0 = signGridPlus64PairedAVX2(q0, repPairedSignByteAVX2<sign_byte % 4, 0>(sw));
+                        const __m256i u1 = signGridPlus64PairedAVX2(q1, repPairedSignByteAVX2<sign_byte % 4, 1>(sw));
+                        const __m256i aq = loadActQWordAVX2(a, Q);
+                        const __m256i m0 = _mm256_madd_epi16(_mm256_maddubs_epi16(u0, aq), ones16);
+                        const __m256i m1 = _mm256_madd_epi16(_mm256_maddubs_epi16(u1, aq), ones16);
+                        const __m256i d = _mm256_hadd_epi32(m0, m1);
+                        if constexpr (Codebook == 15 || Q < 2)
+                            dot_lo = _mm256_add_epi32(dot_lo, d);
+                        else
+                            dot_hi = _mm256_add_epi32(dot_hi, d);
+                    };
+                    step_q.template operator()<0>();
+                    step_q.template operator()<1>();
+                    step_q.template operator()<2>();
+                    step_q.template operator()<3>();
+                }
             }
             if constexpr (Codebook == 15)
             {
@@ -696,6 +900,116 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
             {
                 fac = loadBlockFactorsAVX2<13>(unit, data_stride, col, sb_word);
             }
+        }
+    }
+
+    /** @brief 16-column (2-strip = 1 cache line) M=1 decode sharing all 8 activation broadcasts for Q2_K & Q3_K. */
+    template <int Codebook>
+    [[gnu::always_inline]] inline void decodeAndDotCompactM1PairAVX2(
+        const uint8_t *unit, int data_stride, int col0,
+        typename SIMD<8>::I sb_word0, typename SIMD<8>::I sb_word1,
+        const Q8_1Block &a,
+        __m256i &dot_lo0, __m256i &dot_hi0, BlockFactorsAVX2 &fac0,
+        __m256i &dot_lo1, __m256i &dot_hi1, BlockFactorsAVX2 &fac1) noexcept
+    {
+        static_assert(Codebook == 9 || Codebook == 10);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+        const __m256i m3 = _mm256_set1_epi32(0x03030303);
+        const int col1 = col0 + 8;
+
+        if constexpr (Codebook == 10)
+        {
+            const __m256i w0a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + 0 * 256 + col0 * 4));
+            const __m256i w0b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + 0 * 256 + col1 * 4));
+            __m256i s0a, s0b;
+            {
+                const __m256i aw = loadActWordAVX2(a, 0);
+                s0a = _mm256_maddubs_epi16(_mm256_and_si256(w0a, m3), aw);
+                s0b = _mm256_maddubs_epi16(_mm256_and_si256(w0b, m3), aw);
+            }
+            {
+                const __m256i aw = loadActWordAVX2(a, 1);
+                s0a = _mm256_add_epi16(s0a, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w0a, 2), m3), aw));
+                s0b = _mm256_add_epi16(s0b, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w0b, 2), m3), aw));
+            }
+            {
+                const __m256i aw = loadActWordAVX2(a, 2);
+                s0a = _mm256_add_epi16(s0a, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w0a, 4), m3), aw));
+                s0b = _mm256_add_epi16(s0b, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w0b, 4), m3), aw));
+            }
+            {
+                const __m256i aw = loadActWordAVX2(a, 3);
+                s0a = _mm256_add_epi16(s0a, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w0a, 6), m3), aw));
+                s0b = _mm256_add_epi16(s0b, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w0b, 6), m3), aw));
+            }
+            dot_lo0 = _mm256_madd_epi16(s0a, ones16);
+            dot_lo1 = _mm256_madd_epi16(s0b, ones16);
+
+            const __m256i w1a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + 1 * 256 + col0 * 4));
+            const __m256i w1b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + 1 * 256 + col1 * 4));
+            __m256i s1a, s1b;
+            {
+                const __m256i aw = loadActWordAVX2(a, 4);
+                s1a = _mm256_maddubs_epi16(_mm256_and_si256(w1a, m3), aw);
+                s1b = _mm256_maddubs_epi16(_mm256_and_si256(w1b, m3), aw);
+            }
+            {
+                const __m256i aw = loadActWordAVX2(a, 5);
+                s1a = _mm256_add_epi16(s1a, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w1a, 2), m3), aw));
+                s1b = _mm256_add_epi16(s1b, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w1b, 2), m3), aw));
+            }
+            {
+                const __m256i aw = loadActWordAVX2(a, 6);
+                s1a = _mm256_add_epi16(s1a, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w1a, 4), m3), aw));
+                s1b = _mm256_add_epi16(s1b, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w1b, 4), m3), aw));
+            }
+            {
+                const __m256i aw = loadActWordAVX2(a, 7);
+                s1a = _mm256_add_epi16(s1a, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w1a, 6), m3), aw));
+                s1b = _mm256_add_epi16(s1b, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi32(w1b, 6), m3), aw));
+            }
+            dot_hi0 = _mm256_madd_epi16(s1a, ones16);
+            dot_hi1 = _mm256_madd_epi16(s1b, ones16);
+            fac0 = loadBlockFactorsAVX2<10>(unit, data_stride, col0, sb_word0);
+            fac1 = loadBlockFactorsAVX2<10>(unit, data_stride, col1, sb_word1);
+        }
+        else // Codebook == 9 (Q3_K)
+        {
+            const __m256i m4 = _mm256_set1_epi8(4);
+            const __m256i b_lo = _mm256_set1_epi32(0x08040201);
+            const __m256i b_hi = _mm256_set1_epi32(static_cast<int>(0x80402010u));
+            auto hi_bit = [&](__m256i rep, __m256i bits) noexcept -> __m256i {
+                return _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(rep, bits), bits), m4);
+            };
+            auto do_half = [&]<int Half>(int col, __m256i aw0, __m256i aw1, __m256i aw2, __m256i aw3) noexcept -> __m256i {
+                const __m256i wq = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + Half * 256 + col * 4));
+                const __m256i w2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + 2 * 256 + col * 4));
+                const __m256i r0 = repLaneByteAVX2<Half * 2 + 0>(w2);
+                __m256i s = _mm256_maddubs_epi16(_mm256_or_si256(_mm256_and_si256(wq, m3), hi_bit(r0, b_lo)), aw0);
+                s = _mm256_add_epi16(s, _mm256_maddubs_epi16(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(wq, 2), m3), hi_bit(r0, b_hi)), aw1));
+                const __m256i r1 = repLaneByteAVX2<Half * 2 + 1>(w2);
+                s = _mm256_add_epi16(s, _mm256_maddubs_epi16(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(wq, 4), m3), hi_bit(r1, b_lo)), aw2));
+                s = _mm256_add_epi16(s, _mm256_maddubs_epi16(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(wq, 6), m3), hi_bit(r1, b_hi)), aw3));
+                return _mm256_madd_epi16(s, ones16);
+            };
+            {
+                const __m256i aw0 = loadActWordAVX2(a, 0);
+                const __m256i aw1 = loadActWordAVX2(a, 1);
+                const __m256i aw2 = loadActWordAVX2(a, 2);
+                const __m256i aw3 = loadActWordAVX2(a, 3);
+                dot_lo0 = do_half.template operator()<0>(col0, aw0, aw1, aw2, aw3);
+                dot_lo1 = do_half.template operator()<0>(col1, aw0, aw1, aw2, aw3);
+            }
+            {
+                const __m256i aw4 = loadActWordAVX2(a, 4);
+                const __m256i aw5 = loadActWordAVX2(a, 5);
+                const __m256i aw6 = loadActWordAVX2(a, 6);
+                const __m256i aw7 = loadActWordAVX2(a, 7);
+                dot_hi0 = do_half.template operator()<1>(col0, aw4, aw5, aw6, aw7);
+                dot_hi1 = do_half.template operator()<1>(col1, aw4, aw5, aw6, aw7);
+            }
+            fac0 = loadBlockFactorsAVX2<9>(unit, data_stride, col0, sb_word0);
+            fac1 = loadBlockFactorsAVX2<9>(unit, data_stride, col1, sb_word1);
         }
     }
 
@@ -975,7 +1289,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         constexpr int bias = ApplyBias ? kUnsignedBias<Codebook> : 0;
         if constexpr (Codebook == 11)
         {
-            const __m256i dot = _mm256_sub_epi32(_mm256_add_epi32(dot_lo, dot_hi), _mm256_set1_epi32(bias * am.sum_all));
+            const __m256i dot = (bias == 0)
+                ? dot_lo
+                : _mm256_sub_epi32(_mm256_add_epi32(dot_lo, dot_hi), _mm256_set1_epi32(bias * am.sum_all));
             if constexpr (OrderedNaN)
                 return accumulateSingleScaleBlockAVX2Static<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
                     acc, dot, fac.scale0, am.scale);
@@ -1204,6 +1520,17 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         const uint8_t *const chunk_base = packed.interleavedBase() + static_cast<std::size_t>(chunk) * geometry.rowBytes();
         const int partition_count = (Tree == Reduction::OrderedPartitions) ? partitions : 1;
 
+        const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(block_stride);
+        constexpr bool kSupportsGatherM1 =
+            (Rows == 1) && (Codebook == 11 || Codebook == 12 || Codebook == 13 ||
+                            Codebook == 14 || Codebook == 16 || Codebook == 17);
+        bool use_gather_m1 = false;
+        if constexpr (kSupportsGatherM1)
+        {
+            const auto &gcaps = avx2_cache_plan::fastAVX2GatherCaps();
+            use_gather_m1 = (Codebook == 11 || Codebook == 12) ? gcaps.fast_gather32 : gcaps.fast_gather64;
+        }
+
         alignas(32) float reduced_buf[Rows][8][8]{};
         alignas(32) float acc_buf[Rows][8][8];
         alignas(32) int32_t sb_words[8][8];
@@ -1220,37 +1547,113 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
 
             const int first = (Tree == Reduction::OrderedPartitions) ? begin + partition * blocks_per_partition : begin;
             const int last = (Tree == Reduction::OrderedPartitions) ? std::min(first + blocks_per_partition, end) : end;
-            for (int kb = first; kb < last;)
-            {
-                if (kb >= cur_sb_end)
+
+            auto run_partition = [&]<bool UseGather>() noexcept {
+                for (int kb = first; kb < last;)
                 {
-                    cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
-                    const uint8_t *const header = chunk_base + geometry.headerOffset(0, kb);
-                    for (int s = 0; s < 8; ++s)
+                    if (kb >= cur_sb_end)
                     {
-                        const I sw = L::template superblockWords<static_cast<std::uint8_t>(Codebook)>(header, s * 8);
-                        std::memcpy(sb_words[s], &sw, sizeof(I));
-                    }
-                }
-                const int sub_end = std::min(last, cur_sb_end);
-                const uint8_t *unit = chunk_base + geometry.blockOffset(0, kb);
-                for (; kb < sub_end; ++kb, unit += block_stride)
-                {
-                    const char *const pf_base = (kb + 2 < sub_end)
-                        ? reinterpret_cast<const char *>(unit + 2u * block_stride)
-                        : ((kb + 1 < sub_end)
-                               ? reinterpret_cast<const char *>(unit + block_stride)
-                               : nullptr);
-                    if constexpr (Rows == 1)
-                    {
-                        const Q8_1Block &a0 = activation[0][kb];
-                        const ActMetaAVX2 am0 = computeActMetaAVX2<Codebook>(a0);
-                        if constexpr (Codebook >= 12 && Codebook <= 15)
+                        cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                        const uint8_t *const header = chunk_base + geometry.headerOffset(0, kb);
+                        for (int s = 0; s < 8; ++s)
                         {
-                            const bool has_m128 = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(
-                                _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a0.qs)),
-                                _mm256_set1_epi8(-128))) != 0);
-                            if (__builtin_expect(!has_m128, 1))
+                            const I sw = L::template superblockWords<static_cast<std::uint8_t>(Codebook)>(header, s * 8);
+                            std::memcpy(sb_words[s], &sw, sizeof(I));
+                        }
+                    }
+                    const int sub_end = std::min(last, cur_sb_end);
+                    const uint8_t *unit = chunk_base + geometry.blockOffset(0, kb);
+                    for (; kb < sub_end; ++kb, unit += block_stride)
+                    {
+                        // Always-non-null superblock-aware cache-adaptive prefetch eliminates
+                        // GCC 2x loop-cloning on `if (pf_base)` and crosses SB boundaries cleanly.
+                        const int pf_kb = std::min(kb + pf_dist, last - 1);
+                        const char *const pf_base = reinterpret_cast<const char *>(
+                            chunk_base + geometry.blockOffset(0, pf_kb));
+                        if (pf_kb >= cur_sb_end)
+                            _mm_prefetch(reinterpret_cast<const char *>(
+                                chunk_base + geometry.headerOffset(0, pf_kb)), _MM_HINT_T0);
+
+                        if constexpr (Rows == 1)
+                        {
+                            const Q8_1Block &a0 = activation[0][kb];
+                            const ActMetaAVX2 am0 = computeActMetaAVX2<Codebook>(a0);
+                            if constexpr (Codebook == 9 || Codebook == 10)
+                            {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                                for (int s = 0; s < 8; s += 2)
+                                {
+                                    const std::size_t off = static_cast<std::size_t>(s) * 128u;
+                                    if (off + 0u < block_stride) _mm_prefetch(pf_base + off + 0u, _MM_HINT_T0);
+                                    if (off + 64u < block_stride) _mm_prefetch(pf_base + off + 64u, _MM_HINT_T0);
+                                    if (off + 128u < block_stride) _mm_prefetch(pf_base + off + 128u, _MM_HINT_T0);
+                                    if (off + 192u < block_stride) _mm_prefetch(pf_base + off + 192u, _MM_HINT_T0);
+                                    if constexpr (block_stride > 1024u)
+                                    {
+                                        if (s == 6)
+                                            _mm_prefetch(pf_base + 1024u, _MM_HINT_T0);
+                                    }
+                                    const I sw0 = load<I>(sb_words[s]);
+                                    const I sw1 = load<I>(sb_words[s + 1]);
+                                    __m256i d_lo0, d_hi0, d_lo1, d_hi1;
+                                    BlockFactorsAVX2 fac0, fac1;
+                                    decodeAndDotCompactM1PairAVX2<Codebook>(
+                                        unit, data_stride, s * 8, sw0, sw1, a0,
+                                        d_lo0, d_hi0, fac0, d_lo1, d_hi1, fac1);
+                                    _mm256_store_ps(acc_buf[0][s],
+                                        applyCompactContributionAVX2<Codebook, OrderedNaN, true>(
+                                            _mm256_load_ps(acc_buf[0][s]), d_lo0, d_hi0, fac0, am0));
+                                    _mm256_store_ps(acc_buf[0][s + 1],
+                                        applyCompactContributionAVX2<Codebook, OrderedNaN, true>(
+                                            _mm256_load_ps(acc_buf[0][s + 1]), d_lo1, d_hi1, fac1, am0));
+                                }
+                            }
+                            else if constexpr (Codebook >= 11 && Codebook <= 15)
+                            {
+                                const bool has_m128 = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a0.qs)),
+                                    _mm256_set1_epi8(-128))) != 0);
+                                if (__builtin_expect(!has_m128, 1))
+                                {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                                    for (int s = 0; s < 8; ++s)
+                                    {
+                                        const std::size_t off = static_cast<std::size_t>(s) * 128u;
+                                        if (off < block_stride)
+                                            _mm_prefetch(pf_base + off, _MM_HINT_T0);
+                                        if (off + 64u < block_stride)
+                                            _mm_prefetch(pf_base + off + 64u, _MM_HINT_T0);
+                                        if constexpr (block_stride > 1024u)
+                                        {
+                                            if (s == 7)
+                                                _mm_prefetch(pf_base + 1024u, _MM_HINT_T0);
+                                        }
+                                        const int col = s * 8;
+                                        const I sw = load<I>(sb_words[s]);
+                                        __m256i d_lo, d_hi;
+                                        BlockFactorsAVX2 fac;
+                                        decodeAndDotCompactM1AVX2<Codebook, false, UseGather>(
+                                            unit, data_stride, col, sw, a0, d_lo, d_hi, fac);
+                                        _mm256_store_ps(acc_buf[0][s],
+                                            applyCompactContributionAVX2<Codebook, OrderedNaN, false>(
+                                                _mm256_load_ps(acc_buf[0][s]), d_lo, d_hi, fac, am0));
+                                    }
+                                }
+                                else
+                                {
+                                    compactBlockM1BiasedColdAVX2<OrderedNaN, Codebook>(
+                                        unit, data_stride, sb_words, a0, am0, acc_buf[0]);
+                                }
+                            }
+                            else
                             {
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
@@ -1259,85 +1662,63 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
 #endif
                                 for (int s = 0; s < 8; ++s)
                                 {
-                                    if (pf_base)
-                                    {
-                                        const std::size_t off = static_cast<std::size_t>(s) * 128u;
-                                        if (off < block_stride)
-                                            _mm_prefetch(pf_base + off, _MM_HINT_T0);
-                                        if (off + 64u < block_stride)
-                                            _mm_prefetch(pf_base + off + 64u, _MM_HINT_T0);
-                                    }
-                                    const int col = s * 8;
-                                    const I sw = load<I>(sb_words[s]);
-                                    __m256i d_lo, d_hi;
-                                    BlockFactorsAVX2 fac;
-                                    decodeAndDotCompactM1AVX2<Codebook, false>(unit, data_stride, col, sw, a0, d_lo, d_hi, fac);
-                                    _mm256_store_ps(acc_buf[0][s],
-                                        applyCompactContributionAVX2<Codebook, OrderedNaN, false>(
-                                            _mm256_load_ps(acc_buf[0][s]), d_lo, d_hi, fac, am0));
-                                }
-                            }
-                            else
-                            {
-                                compactBlockM1BiasedColdAVX2<OrderedNaN, Codebook>(
-                                    unit, data_stride, sb_words, a0, am0, acc_buf[0]);
-                            }
-                        }
-                        else
-                        {
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-                            for (int s = 0; s < 8; ++s)
-                            {
-                                if (pf_base)
-                                {
                                     const std::size_t off = static_cast<std::size_t>(s) * 128u;
                                     if (off < block_stride)
                                         _mm_prefetch(pf_base + off, _MM_HINT_T0);
                                     if (off + 64u < block_stride)
                                         _mm_prefetch(pf_base + off + 64u, _MM_HINT_T0);
+                                    const int col = s * 8;
+                                    const I sw = load<I>(sb_words[s]);
+                                    __m256i d_lo, d_hi;
+                                    BlockFactorsAVX2 fac;
+                                    decodeAndDotCompactM1AVX2<Codebook, true, UseGather>(
+                                        unit, data_stride, col, sw, a0, d_lo, d_hi, fac);
+                                    _mm256_store_ps(acc_buf[0][s],
+                                        applyCompactContributionAVX2<Codebook, OrderedNaN, true>(
+                                            _mm256_load_ps(acc_buf[0][s]), d_lo, d_hi, fac, am0));
                                 }
+                            }
+                        }
+                        else
+                        {
+                            ActMetaAVX2 am[Rows];
+                            const Q8_1Block *a_blk[Rows];
+#pragma GCC unroll 4
+                            for (std::size_t r = 0; r < Rows; ++r)
+                            {
+                                a_blk[r] = activation[r] + kb;
+                                am[r] = computeActMetaAVX2<Codebook>(*a_blk[r]);
+                            }
+                            for (int s = 0; s < 8; ++s)
+                            {
                                 const int col = s * 8;
+                                alignas(32) uint8_t w_blk[8][32];
                                 const I sw = load<I>(sb_words[s]);
-                                __m256i d_lo, d_hi;
                                 BlockFactorsAVX2 fac;
-                                decodeAndDotCompactM1AVX2<Codebook, true>(unit, data_stride, col, sw, a0, d_lo, d_hi, fac);
-                                _mm256_store_ps(acc_buf[0][s],
-                                    applyCompactContributionAVX2<Codebook, OrderedNaN, true>(
-                                        _mm256_load_ps(acc_buf[0][s]), d_lo, d_hi, fac, am0));
+                                decodeCompactBlockToPanelAVX2<Codebook>(unit, data_stride, col, sw, w_blk, fac);
+                                __m256i dot_lo[Rows], dot_hi[Rows];
+                                dotPanelCompactAVX2<Codebook, Rows>(w_blk, a_blk, dot_lo, dot_hi);
+#pragma GCC unroll 4
+                                for (std::size_t r = 0; r < Rows; ++r)
+                                    _mm256_store_ps(acc_buf[r][s],
+                                        applyCompactContributionAVX2<Codebook, OrderedNaN>(
+                                            _mm256_load_ps(acc_buf[r][s]), dot_lo[r], dot_hi[r], fac, am[r]));
                             }
                         }
                     }
-                    else
-                    {
-                        ActMetaAVX2 am[Rows];
-                        const Q8_1Block *a_blk[Rows];
-#pragma GCC unroll 4
-                        for (std::size_t r = 0; r < Rows; ++r)
-                        {
-                            a_blk[r] = activation[r] + kb;
-                            am[r] = computeActMetaAVX2<Codebook>(*a_blk[r]);
-                        }
-                        for (int s = 0; s < 8; ++s)
-                        {
-                            const int col = s * 8;
-                            alignas(32) uint8_t w_blk[8][32];
-                            const I sw = load<I>(sb_words[s]);
-                            BlockFactorsAVX2 fac;
-                            decodeCompactBlockToPanelAVX2<Codebook>(unit, data_stride, col, sw, w_blk, fac);
-                            __m256i dot_lo[Rows], dot_hi[Rows];
-                            dotPanelCompactAVX2<Codebook, Rows>(w_blk, a_blk, dot_lo, dot_hi);
-#pragma GCC unroll 4
-                            for (std::size_t r = 0; r < Rows; ++r)
-                                _mm256_store_ps(acc_buf[r][s],
-                                    applyCompactContributionAVX2<Codebook, OrderedNaN>(
-                                        _mm256_load_ps(acc_buf[r][s]), dot_lo[r], dot_hi[r], fac, am[r]));
-                        }
-                    }
                 }
+            };
+
+            if constexpr (kSupportsGatherM1)
+            {
+                if (use_gather_m1)
+                    run_partition.template operator()<true>();
+                else
+                    run_partition.template operator()<false>();
+            }
+            else
+            {
+                run_partition.template operator()<false>();
             }
             if constexpr (Tree == Reduction::OrderedPartitions)
             {

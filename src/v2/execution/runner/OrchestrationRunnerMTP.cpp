@@ -4,6 +4,7 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "utils/Logger.h"
 
 namespace llaminar2
@@ -4166,6 +4167,17 @@ namespace llaminar2
             {
                 return fail_after_checkpoint(
                     "Grouped host publication received a device-owned token shadow");
+            }
+            if (auto storage_cache = runner_->cpuExpertStorageCache())
+            {
+                const int verify_depth =
+                    std::max(0, static_cast<int>(draft_tokens.size()) - 1);
+                storage_cache->publishDraftHorizon(
+                    ++hopt_horizon_step_,
+                    verify_depth,
+                    std::span<const std::int32_t>(
+                        draft_tokens.data(),
+                        draft_tokens.size()));
             }
             {
                 PerfStatsCollector::ScopedTimer verifier_timer(

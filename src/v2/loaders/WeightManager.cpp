@@ -9,6 +9,12 @@
 #include <chrono>
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
+#include "utils/OpenMPUtils.h"
+#include <atomic>
+#include <exception>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace llaminar2
 {
@@ -2087,6 +2093,422 @@ namespace llaminar2
         return store->finishCPUPreparation(std::move(preparation));
     }
 
+    void WeightManager::prepareCPUWeightSourceBatch(
+        std::vector<WeightBinding> originals, const std::string &name,
+        std::vector<CPUPreparedWeightSource> sources, PhysicalMemoryOwner memory_owner,
+        CPUStoragePlacement placement, std::optional<size_t> budget,
+        const std::function<void(size_t, WeightBinding &&)> &on_committed)
+    {
+        const size_t count = originals.size();
+        if (count != sources.size())
+            throw std::invalid_argument("CPU batch weight population requires matching original/source counts");
+        if (count == 0u)
+            return;
+        if (count == 1u)
+        {
+            on_committed(0u, prepareCPUWeightSource(
+                std::move(originals[0]), name, std::move(sources[0]), memory_owner, placement, budget));
+            return;
+        }
+
+        const auto memory = physicalMemoryAuthority();
+        const auto loader_geom = loader_.nativeWeightSourceGeometry(name);
+        const DeviceId device = originals[0].residency.home_device;
+        const auto model_id = originals[0].identity.model_id;
+        if (!memory || !model_id.value || !device.is_valid() || !device.is_cpu())
+            throw std::invalid_argument("CPU batch weight population requires valid original CPU/PMA identity");
+
+        // Validate every item identically to prepareCPUWeightSource() before claiming any resources.
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto &original = originals[i];
+            const auto &source = sources[i];
+            if (original.identity.model_id != model_id || original.tensor || original.tensor_owner ||
+                original.prepared || original.residency.home_device != device ||
+                source.original != loader_geom)
+            {
+                throw std::invalid_argument("CPU batch weight population requires uniform original unmaterialized plan/source/PMA identity");
+            }
+            size_t outer = 1;
+            for (size_t axis = 2; axis < source.original.original_shape.size(); ++axis)
+            {
+                const auto dimension = source.original.original_shape[axis];
+                if (!dimension || outer > std::numeric_limits<size_t>::max() / dimension)
+                    throw std::invalid_argument("CPU source population has invalid original outer geometry");
+                outer *= dimension;
+            }
+            if (!source.matrix_count || source.range.original_expert >= outer ||
+                source.matrix_count > outer - source.range.original_expert)
+                throw std::invalid_argument("CPU source population exceeds its original outer extent");
+            if (original.joint_source)
+            {
+                const auto &member = original.joint_source->participant();
+                if (member.world_rank != memory->worldRank() || original.residency.home_device != member.device ||
+                    placement != CPUStoragePlacement::onNode(member.address.numa_node))
+                    throw std::invalid_argument("CPU source population changed original retained member placement");
+            }
+            else if (placement != loader_.nativeWeightSourcePlacement())
+            {
+                throw std::invalid_argument("CPU source population changed original backend placement");
+            }
+        }
+
+        const auto store = preparedWeightStore();
+        if (!store->bindModelIdIfUnset(model_id))
+            throw std::invalid_argument("CPU source population belongs to another original model store");
+
+        // Check whether any sibling GPU in this rank's PMA plan shares (DeviceId::cpu(), WeightLoadStaging)
+        // for pinned host upload rings. When sibling GPUs exist, unclaimed headroom in that shared CPU owner
+        // includes GPU upload rings that sibling LoadOrchestrator threads may claim concurrently without taking
+        // acquireCPUWeightSourceTransaction(); stay strictly within single-slot CPU staging in that case.
+        const auto &admitted_resources = memory->admission()->plan().resources();
+        const bool has_sibling_gpu = std::any_of(
+            admitted_resources.begin(),
+            admitted_resources.end(),
+            [rank = memory->worldRank()](const PhysicalMemoryBOM &bom) {
+                return bom.resource().world_rank == rank && bom.resource().device.is_gpu();
+            });
+#ifdef _OPENMP
+        const size_t hw_threads = static_cast<size_t>(std::max(1, omp_get_max_threads()));
+#else
+        const size_t hw_threads = 1u;
+#endif
+
+        // If fewer than 2 threads are active or sibling GPUs share the CPU WeightLoadStaging pool,
+        // keep the exact single-source path so CPU never claims bytes reserved for sibling GPU upload rings.
+        if (hw_threads < 2u || has_sibling_gpu)
+        {
+            for (size_t i = 0; i < count; ++i)
+            {
+                on_committed(i, prepareCPUWeightSource(
+                    std::move(originals[i]), name, std::move(sources[i]), memory_owner, placement, budget));
+            }
+            return;
+        }
+
+        // Hold ONE shared CPU weight-source transaction for the entire homogeneous expert batch,
+        // then query live unclaimed PMA WeightLoadStaging headroom (not static plannedBytes).
+        auto source_scope = memory->acquireCPUWeightSourceTransaction(device);
+        const size_t remaining_staging =
+            memory->remainingAdmittedNewAllocationBytes(device, PhysicalMemoryOwner::WeightLoadStaging);
+        const size_t effective_cap = budget ? std::min(*budget, remaining_staging) : remaining_staging;
+
+        std::vector<std::optional<WeightBinding>> results(count);
+        std::vector<std::unique_ptr<PreparedWeightStore::CPUPreparation>> preps(count);
+        std::vector<size_t> fresh_indices;
+        fresh_indices.reserve(count);
+        bool all_staged = true;
+
+        for (size_t i = 0; i < count; ++i)
+        {
+            auto &original = originals[i];
+            const auto &source = sources[i];
+            original.native_source = NativeWeightSourceProjection{
+                source.original, source.range, source.matrix_count, source.assembly, source.columns};
+            const auto kind = source.consumer == CPUWeightConsumer::PreparedGemm
+                                  ? PreparedWeightKind::CpuPackedGemm
+                                  : PreparedWeightKind::CPUResidentTensor;
+            const PreparedWeightRef expected_ref{original.identity.model_id, original.binding_id, kind, device};
+            if (const auto retained = store->binding(expected_ref))
+            {
+                TensorType expected_type = source.original.original_type;
+                switch (source.destination_precision)
+                {
+                case WeightPrecision::NATIVE: break;
+                case WeightPrecision::CONVERT_TO_FP32: expected_type = TensorType::FP32; break;
+                case WeightPrecision::CONVERT_TO_FP16: expected_type = TensorType::FP16; break;
+                case WeightPrecision::CONVERT_TO_BF16: expected_type = TensorType::BF16; break;
+                case WeightPrecision::CONVERT_TO_INT8: expected_type = TensorType::Q8_0; break;
+                }
+                if (!retained->identity.sameSourceDefinition(original.identity) || retained->slice != original.slice ||
+                    retained->native_source != original.native_source ||
+                    retained->projection_ownership != original.projection_ownership ||
+                    bool(retained->joint_source) != bool(original.joint_source) ||
+                    (original.joint_source && (*retained->joint_source != *original.joint_source ||
+                        retained->joint_source->cohort() != original.joint_source->cohort())) ||
+                    !retained->tensor || retained->tensor_owner.get() != retained->tensor ||
+                    retained->tensor->native_type() != expected_type || retained->tensor->home_device() != device ||
+                    retained->floating_operand_precision != source.operand_precision || !retained->prepared ||
+                    retained->prepared->kind != kind || retained->prepared->device != device ||
+                    store->physicalMemoryAuthority() != memory)
+                {
+                    throw std::invalid_argument("CPU source reuse changed the original completed Store definition");
+                }
+                if (kind == PreparedWeightKind::CpuPackedGemm)
+                {
+                    const auto engine = store->gemmKernelLifetime(expected_ref);
+                    if (!engine || !engine->weights_converted())
+                        throw std::logic_error("CPU source reuse has no actual complete original engine");
+                }
+                results[i] = *retained;
+                continue;
+            }
+            if (!original.joint_source && isRoutedExpertRole(original.identity.role))
+            {
+                const auto role = original.identity.role == WeightRole::MoEExpertGate
+                                      ? ExpertGemmRegistry::WeightRole::GATE
+                                      : original.identity.role == WeightRole::MoEExpertUp
+                                            ? ExpertGemmRegistry::WeightRole::UP
+                                            : ExpertGemmRegistry::WeightRole::DOWN;
+                auto *existing = original.identity.overlay_domain.empty()
+                                     ? expert_gemm_registry_.getEngine(
+                                           device, original.identity.layer, original.identity.expert, role)
+                                     : expert_gemm_registry_.getEngineForParticipant(
+                                           original.identity.overlay_domain, device,
+                                           original.identity.overlay_participant_world_rank,
+                                           original.identity.overlay_participant_index,
+                                           original.identity.layer, original.identity.expert, role);
+                if (existing)
+                    throw std::logic_error("CPU prepared registry has no matching original committed source record");
+            }
+            fresh_indices.push_back(i);
+        }
+
+        if (!fresh_indices.empty())
+        {
+            const auto sameStagingShape = [](const CPUPreparedWeightSource &a, const CPUPreparedWeightSource &b) {
+                return a.original == b.original &&
+                       a.range.rows == b.range.rows &&
+                       a.range.columns == b.range.columns &&
+                       a.matrix_count == b.matrix_count &&
+                       a.consumer == b.consumer &&
+                       a.destination_precision == b.destination_precision &&
+                       a.operand_precision == b.operand_precision &&
+                       a.assembly == b.assembly &&
+                       a.columns == b.columns;
+            };
+            bool uniform_staging = (fresh_indices.size() >= 2u);
+            if (uniform_staging)
+            {
+                const auto &s0 = sources[fresh_indices[0]];
+                for (size_t k = 1u; k < fresh_indices.size(); ++k)
+                {
+                    if (!sameStagingShape(s0, sources[fresh_indices[k]]))
+                    {
+                        uniform_staging = false;
+                        break;
+                    }
+                }
+            }
+
+            // Probe staging geometry: for uniform 3D expert batches (the 99.9% case), only
+            // prepare expert 0 serially so the remaining N-1 beginCPUPreparation() calls
+            // (including NUMA first-touch page faulting & move_pages certification) execute
+            // lock-free in parallel inside the hoisted OpenMP team instead of stalling 1 core.
+            size_t slot_count = 1u;
+            size_t per_slot_native = 0u;
+            size_t per_slot_scratch_off = 0u;
+            size_t per_slot_scratch = 0u;
+            size_t per_slot_stride = 0u;
+
+            if (uniform_staging)
+            {
+                const size_t i0 = fresh_indices[0];
+                preps[i0] = store->beginCPUPreparation(originals[i0], sources[i0], memory_owner, placement);
+                if (!preps[i0]->stagingRequest().has_value())
+                    all_staged = false;
+                else
+                {
+                    const auto g = resolveNativeWeightLoadStaging(*preps[i0]->stagingRequest(), placement, budget);
+                    per_slot_native = g.native_bytes;
+                    per_slot_scratch_off = g.scratch_offset;
+                    per_slot_scratch = g.scratch_bytes;
+                }
+            }
+            else
+            {
+                for (const size_t idx : fresh_indices)
+                {
+                    preps[idx] = store->beginCPUPreparation(originals[idx], sources[idx], memory_owner, placement);
+                    if (!preps[idx]->stagingRequest().has_value())
+                        all_staged = false;
+                }
+                if (all_staged && fresh_indices.size() >= 2u)
+                {
+                    for (const size_t idx : fresh_indices)
+                    {
+                        const auto g = resolveNativeWeightLoadStaging(*preps[idx]->stagingRequest(), placement, budget);
+                        per_slot_native = std::max(per_slot_native, g.native_bytes);
+                        per_slot_scratch_off = std::max(per_slot_scratch_off, g.scratch_offset);
+                        per_slot_scratch = std::max(per_slot_scratch, g.scratch_bytes);
+                    }
+                }
+            }
+
+            if (all_staged && fresh_indices.size() >= 2u)
+            {
+                const size_t raw_slot = per_slot_scratch ? (per_slot_scratch_off + per_slot_scratch) : per_slot_native;
+                per_slot_stride = (raw_slot + 63u) & ~size_t(63u);
+
+                if (per_slot_stride > 0u)
+                {
+                    slot_count = std::min(hw_threads, fresh_indices.size());
+                    while (slot_count > 1u &&
+                           (slot_count > std::numeric_limits<size_t>::max() / per_slot_stride ||
+                            placement.physicalBytes<uint8_t>(slot_count * per_slot_stride) > effective_cap))
+                    {
+                        --slot_count;
+                    }
+                }
+            }
+
+            if (slot_count >= 2u)
+            {
+                const CPUStorageRoot<uint8_t> root(
+                    slot_count * per_slot_stride,
+                    PhysicalMemoryOwner::WeightLoadStaging,
+                    device,
+                    placement,
+                    CPUStorageInitialization::Uninitialized);
+                auto staging = root.allocate(memory);
+
+                std::atomic<bool> failed{false};
+                std::mutex err_mutex;
+                std::exception_ptr first_err;
+                const int hoisted_threads = static_cast<int>(slot_count);
+
+                ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel num_threads(hoisted_threads)
+                {
+#ifdef _OPENMP
+                    const size_t tid = static_cast<size_t>(omp_get_thread_num());
+#else
+                    const size_t tid = 0u;
+#endif
+                    std::byte *const slot_base =
+                        reinterpret_cast<std::byte *>(staging.data()) + tid * per_slot_stride;
+                    auto scratch_span = std::span<std::byte>(slot_base + per_slot_scratch_off, per_slot_scratch);
+
+#pragma omp for schedule(dynamic, 1)
+                    for (size_t k = 0; k < fresh_indices.size(); ++k)
+                    {
+                        if (failed.load(std::memory_order_acquire))
+                            continue;
+                        try
+                        {
+                            const size_t idx = fresh_indices[k];
+                            if (!preps[idx])
+                                preps[idx] = store->beginCPUPreparation(originals[idx], sources[idx], memory_owner, placement);
+                            auto &prep = preps[idx];
+                            const auto &src = sources[idx];
+                            for (size_t matrix = 0; matrix < src.matrix_count; ++matrix)
+                            {
+                                auto range = src.range;
+                                range.original_expert += matrix;
+                                range.selected_expert_ordinal += matrix;
+                                forEachNativeWeightSourceStripe(src.original, range, src.assembly,
+                                    [&](const auto &stripe, size_t, size_t) {
+                                        size_t win_cap = per_slot_native;
+                                        if (stripe.rows > 1u && stripe.native_row_bytes > 0u &&
+                                            stripe.nativeBytes() > win_cap)
+                                        {
+                                            const size_t chunk64 = 64u * stripe.native_row_bytes;
+                                            if (win_cap >= chunk64)
+                                                win_cap = (win_cap / chunk64) * chunk64;
+                                        }
+                                        forEachNativeWeightSourceWindow(src.original, stripe, win_cap,
+                                            [&](const auto &window) {
+                                                auto native_span = std::span<std::byte>(slot_base, window.nativeBytes());
+                                                loader_.readNativeWeightSourceWindow(name, window, native_span);
+                                                prep->append(window, std::span<const std::byte>(native_span),
+                                                             scratch_span, /*allow_omp=*/false);
+                                            });
+                                    });
+                            }
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard<std::mutex> lock(err_mutex);
+                            if (!first_err)
+                                first_err = std::current_exception();
+                            failed.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+
+                if (first_err)
+                    std::rethrow_exception(first_err);
+
+                for (const size_t idx : fresh_indices)
+                    results[idx] = store->finishCPUPreparation(std::move(preps[idx]));
+                for (size_t i = 0; i < count; ++i)
+                    on_committed(i, std::move(*results[i]));
+            }
+            else
+            {
+                // Tight PMA staging cap or direct-read path: reuse the single source_scope serially
+                // and invoke on_committed immediately per projection so mid-tensor failures preserve
+                // exact per-projection publication/registry semantics.
+                for (size_t idx = 0; idx < count; ++idx)
+                {
+                    if (results[idx].has_value())
+                    {
+                        on_committed(idx, std::move(*results[idx]));
+                        continue;
+                    }
+                    if (!preps[idx])
+                        preps[idx] = store->beginCPUPreparation(originals[idx], sources[idx], memory_owner, placement);
+                    auto &prep = preps[idx];
+                    const auto &src = sources[idx];
+                    if (const auto req = prep->stagingRequest())
+                    {
+                        const auto g = resolveNativeWeightLoadStaging(*req, placement, budget);
+                        const size_t bytes = g.scratch_bytes ? (g.scratch_offset + g.scratch_bytes) : g.native_bytes;
+                        const CPUStorageRoot<uint8_t> root(
+                            bytes, PhysicalMemoryOwner::WeightLoadStaging,
+                            device, placement, CPUStorageInitialization::Uninitialized);
+                        auto buf = root.allocate(memory);
+                        auto scratch_span = std::span<std::byte>(
+                            reinterpret_cast<std::byte *>(buf.data()) + g.scratch_offset, g.scratch_bytes);
+                        for (size_t matrix = 0; matrix < src.matrix_count; ++matrix)
+                        {
+                            auto range = src.range;
+                            range.original_expert += matrix;
+                            range.selected_expert_ordinal += matrix;
+                            forEachNativeWeightSourceStripe(src.original, range, src.assembly,
+                                [&](const auto &stripe, size_t, size_t) {
+                                    forEachNativeWeightSourceWindow(src.original, stripe, g.native_bytes,
+                                        [&](const auto &window) {
+                                            auto native_span = std::span<std::byte>(
+                                                reinterpret_cast<std::byte *>(buf.data()), window.nativeBytes());
+                                            loader_.readNativeWeightSourceWindow(name, window, native_span);
+                                            prep->append(window, std::span<const std::byte>(native_span),
+                                                         scratch_span, /*allow_omp=*/true);
+                                        });
+                                });
+                        }
+                    }
+                    else
+                    {
+                        for (size_t matrix = 0; matrix < src.matrix_count; ++matrix)
+                        {
+                            auto range = src.range;
+                            range.original_expert += matrix;
+                            range.selected_expert_ordinal += matrix;
+                            forEachNativeWeightSourceStripe(src.original, range, src.assembly,
+                                [&](const auto &stripe, size_t, size_t) {
+                                    auto capacity = budget.value_or(std::numeric_limits<size_t>::max());
+                                    if (src.assembly && src.assembly->axis == NativeWeightSourceAssembly::Axis::Columns)
+                                        capacity = std::min(capacity, stripe.native_row_bytes);
+                                    forEachNativeWeightSourceWindow(src.original, stripe, capacity,
+                                        [&](const auto &window) {
+                                            prep->readDirect(window, [&](std::span<std::byte> destination) {
+                                                loader_.readNativeWeightSourceWindow(name, window, destination);
+                                            });
+                                        });
+                                });
+                        }
+                    }
+                    on_committed(idx, store->finishCPUPreparation(std::move(prep)));
+                }
+            }
+            return;
+        }
+
+        for (size_t i = 0; i < count; ++i)
+            on_committed(i, std::move(*results[i]));
+    }
+
     void WeightManager::materializeCPURequirement(const WeightRequirement &requirement,
         const InferenceStrategy &strategy, PhysicalMemoryOwner memory_owner,
         std::optional<size_t> budget, ModelWeightSetBuilder &builder,
@@ -2200,7 +2622,10 @@ namespace llaminar2
                 tied_owner=source;
             }
         }
-        for (const auto &projection : projections) {
+
+        const auto buildOriginalAndConsumer = [&](const NativeWeightSourceProjection &projection,
+                                                  WeightBinding &original,
+                                                  CPUPreparedWeightSource &consumer) {
             if (selected) {
                 const auto expected = selected->ownership().projection(role);
                 if (projection.range.selected_expert_ordinal >= selected->expertIds().size() ||
@@ -2209,7 +2634,6 @@ namespace llaminar2
                     projection.logicalFirstColumn() != size_t(expected.first_column) || projection.finalColumns() != size_t(expected.columns))
                     throw std::invalid_argument("Retained CPU projection changed its exact original source rectangle");
             }
-            WeightBinding original;
             original.binding_id = expert ? staticProjectedExpertBindingId(parent_id,requirement.canonical_name,
                 int(projection.range.original_expert)) : parent_id;
             original.identity = makeSourceWeightIdentity(requirement.canonical_name,strategy.model_id,original.binding_id);
@@ -2254,7 +2678,7 @@ namespace llaminar2
             original.residency.raw_host_data_available = false;
             original.floating_operand_precision = operand;
             original.immutable = true;
-            CPUPreparedWeightSource consumer{.original=geometry,.range=projection.range,
+            consumer = CPUPreparedWeightSource{.original=geometry,.range=projection.range,
                 .matrix_count=projection.matrix_count,.destination_precision=precision,
                 .consumer=gemm?CPUWeightConsumer::PreparedGemm:CPUWeightConsumer::ResidentTensor,
                 .operand_precision=operand,.numerical_policy=expert?CPUProjectionNumericalPolicy::GPUAlignedExpert:
@@ -2263,6 +2687,64 @@ namespace llaminar2
                     (representation==ModelPreparedWeightRepresentation::FP16 || operand==FloatingActivationOperandPrecision::FP16RNE) ?
                     CPUPreparedHalfConversion::ModelPreparedHalf : CPUPreparedHalfConversion::GenericTensor,
                 .assembly=projection.assembly,.columns=projection.columns};
+        };
+
+        const auto finalizeCommitted = [&](const NativeWeightSourceProjection &projection, WeightBinding committed) {
+            if (requirement.expected_prepared_kind == PreparedWeightKind::PreparedEmbedding) {
+                if (role != WeightRole::Embedding || projection.matrix_count != 1 || projection.range.columns > size_t(std::numeric_limits<int>::max()))
+                    throw std::invalid_argument("CPU prepared embedding declaration has foreign source geometry/role");
+                committed.prepared = preparedWeightStore()->prepareEmbedding(committed,int(projection.finalColumns()),
+                    projection.range.first_row,geometry.original_shape.size()>1?geometry.original_shape[1]:1,memory_owner);
+            }
+            if (expert && selected) {
+                expert_gemm_registry_.registerCommittedCPUProjection(committed,*preparedWeightStore());
+            } else if (expert) {
+                if (!committed.prepared) throw std::logic_error("CPU expert source committed no actual prepared engine");
+                auto owner = preparedWeightStore()->gemmKernelLifetime(*committed.prepared);
+                if (!owner) throw std::logic_error("CPU expert source lost original prepared ownership");
+                auto *engine = owner.get();
+                const auto engine_role = role == WeightRole::MoEExpertGate ? ExpertGemmRegistry::WeightRole::GATE :
+                    role == WeightRole::MoEExpertUp ? ExpertGemmRegistry::WeightRole::UP : ExpertGemmRegistry::WeightRole::DOWN;
+                auto *retained = requirement.overlay_domain.empty() ?
+                    expert_gemm_registry_.getEngine(requirement.target_device,committed.identity.layer,committed.identity.expert,engine_role) :
+                    expert_gemm_registry_.getEngineForParticipant(requirement.overlay_domain,requirement.target_device,
+                        requirement.overlay_participant_world_rank,requirement.overlay_participant_index,
+                        committed.identity.layer,committed.identity.expert,engine_role);
+                if (retained && retained != engine)
+                    throw std::logic_error("CPU source reuse replaced an original physical prepared slot");
+                if (requirement.overlay_domain.empty()) {
+                    expert_gemm_registry_.registerEngine(requirement.target_device,committed.identity.layer,
+                        committed.identity.expert,engine_role,engine,std::move(owner));
+                } else {
+                    expert_gemm_registry_.registerEngineForParticipant(requirement.overlay_domain,requirement.target_device,
+                        requirement.overlay_participant_world_rank,requirement.overlay_participant_index,
+                        committed.identity.layer,committed.identity.expert,engine_role,engine,owner);
+                    expert_gemm_registry_.registerEngineForDomain(requirement.overlay_domain,requirement.target_device,
+                        committed.identity.layer,committed.identity.expert,engine_role,engine,std::move(owner));
+                }
+            }
+            builder.addBinding(std::move(committed));
+        };
+
+        // Issue #141: hoist a single OpenMP team and pipeline concurrent lock-free pread() +
+        // per-thread repacking across all independent experts in this 3-D MoE tensor.
+        if (expert && projections.size() > 1u && !tied_owner) {
+            std::vector<WeightBinding> originals(projections.size());
+            std::vector<CPUPreparedWeightSource> consumers(projections.size());
+            for (size_t i = 0; i < projections.size(); ++i)
+                buildOriginalAndConsumer(projections[i], originals[i], consumers[i]);
+            prepareCPUWeightSourceBatch(
+                std::move(originals), name, std::move(consumers), memory_owner, placement, budget,
+                [&](size_t i, WeightBinding &&committed) {
+                    finalizeCommitted(projections[i], std::move(committed));
+                });
+            return;
+        }
+
+        for (const auto &projection : projections) {
+            WeightBinding original;
+            CPUPreparedWeightSource consumer;
+            buildOriginalAndConsumer(projection, original, consumer);
             auto committed = [&]() -> WeightBinding {
                 if (!tied_owner)
                     return prepareCPUWeightSource(std::move(original),name,std::move(consumer),memory_owner,placement,budget);
@@ -2338,40 +2820,7 @@ namespace llaminar2
                 }
                 return original;
             }();
-            if (requirement.expected_prepared_kind == PreparedWeightKind::PreparedEmbedding) {
-                if (role != WeightRole::Embedding || projection.matrix_count != 1 || projection.range.columns > size_t(std::numeric_limits<int>::max()))
-                    throw std::invalid_argument("CPU prepared embedding declaration has foreign source geometry/role");
-                committed.prepared = preparedWeightStore()->prepareEmbedding(committed,int(projection.finalColumns()),
-                    projection.range.first_row,geometry.original_shape.size()>1?geometry.original_shape[1]:1,memory_owner);
-            }
-            if (expert && selected) {
-                expert_gemm_registry_.registerCommittedCPUProjection(committed,*preparedWeightStore());
-            } else if (expert) {
-                if (!committed.prepared) throw std::logic_error("CPU expert source committed no actual prepared engine");
-                auto owner = preparedWeightStore()->gemmKernelLifetime(*committed.prepared);
-                if (!owner) throw std::logic_error("CPU expert source lost original prepared ownership");
-                auto *engine = owner.get();
-                const auto engine_role = role == WeightRole::MoEExpertGate ? ExpertGemmRegistry::WeightRole::GATE :
-                    role == WeightRole::MoEExpertUp ? ExpertGemmRegistry::WeightRole::UP : ExpertGemmRegistry::WeightRole::DOWN;
-                auto *retained = requirement.overlay_domain.empty() ?
-                    expert_gemm_registry_.getEngine(requirement.target_device,committed.identity.layer,committed.identity.expert,engine_role) :
-                    expert_gemm_registry_.getEngineForParticipant(requirement.overlay_domain,requirement.target_device,
-                        requirement.overlay_participant_world_rank,requirement.overlay_participant_index,
-                        committed.identity.layer,committed.identity.expert,engine_role);
-                if (retained && retained != engine)
-                    throw std::logic_error("CPU source reuse replaced an original physical prepared slot");
-                if (requirement.overlay_domain.empty()) {
-                    expert_gemm_registry_.registerEngine(requirement.target_device,committed.identity.layer,
-                        committed.identity.expert,engine_role,engine,std::move(owner));
-                } else {
-                    expert_gemm_registry_.registerEngineForParticipant(requirement.overlay_domain,requirement.target_device,
-                        requirement.overlay_participant_world_rank,requirement.overlay_participant_index,
-                        committed.identity.layer,committed.identity.expert,engine_role,engine,owner);
-                    expert_gemm_registry_.registerEngineForDomain(requirement.overlay_domain,requirement.target_device,
-                        committed.identity.layer,committed.identity.expert,engine_role,engine,std::move(owner));
-                }
-            }
-            builder.addBinding(std::move(committed));
+            finalizeCommitted(projection, std::move(committed));
         }
     }
 

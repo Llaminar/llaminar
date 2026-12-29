@@ -118,6 +118,7 @@ namespace llaminar2
         current.cpu_serial_expert_storage=std::move(cpu_storage);
         current.retained_host_services=original.retained_host_services;
         current.lm_head_shadow_screen_policy=original.lm_head_shadow_screen_policy;
+        current.cpu_expert_storage_geometries=original.cpu_expert_storage_geometries;
     }
 
     /**

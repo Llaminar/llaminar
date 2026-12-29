@@ -226,19 +226,21 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         {
         case PanelCodebookKindAMX::Q2_0:
         case PanelCodebookKindAMX::MXFP4:
-            return 8;
+            return 6;
         case PanelCodebookKindAMX::Q8_Direct:
-            return gpu_aligned ? 32 : 10;
+            return gpu_aligned ? 32 : 8;
         case PanelCodebookKindAMX::Q5_0:
         case PanelCodebookKindAMX::Q5_1:
             return gpu_aligned ? 40 : 10;
+        case PanelCodebookKindAMX::IQ3_XXS:
+            if (gpu_aligned)
+                return (p.blocks_per_row < 32) ? 0x7fffffff : 40;
+            return 40;
         case PanelCodebookKindAMX::Q4_0:
         case PanelCodebookKindAMX::Q4_1:
         case PanelCodebookKindAMX::IQ4_NL:
-        case PanelCodebookKindAMX::Q5_K:
         case PanelCodebookKindAMX::IQ2_XXS:
         case PanelCodebookKindAMX::IQ3_S:
-        case PanelCodebookKindAMX::IQ3_XXS:
         case PanelCodebookKindAMX::IQ1_S:
             if (gpu_aligned)
                 return (p.blocks_per_row < 32) ? 0x7fffffff : 48;
@@ -247,15 +249,21 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         case PanelCodebookKindAMX::IQ4_XS:
             if (gpu_aligned)
                 return (p.blocks_per_row < 32) ? 0x7fffffff : 48;
-            return 14;
-        // 16-element DualScale sub-blocks utilize only 25% of AMX's 64B K-width per tdpbssd
-        // while AVX-512 VNNI utilizes 100% of 512b vectors; route DualScale inference to AVX-512
-        // while keeping all 6 DualScale AMX kernels intact and 0-ULP parity-verified.
+            return 40;
+        case PanelCodebookKindAMX::Q5_K:
+            if (gpu_aligned)
+                return (p.blocks_per_row < 32) ? 0x7fffffff : 48;
+            return 64;
+        // Ping-pong TMUL/AVX-512 DualScale consumers cross over AVX-512 end-to-end on
+        // Q6_K (BackendNative, M >= 40) and IQ2_XS (K >= 1024, M >= 32); smaller DualScale
+        // formats remain on AVX-512 while keeping all 6 DualScale AMX kernels 0-ULP verified.
         case PanelCodebookKindAMX::Q6_K:
+            return gpu_aligned ? 0x7fffffff : 40;
+        case PanelCodebookKindAMX::IQ2_XS:
+            return (p.blocks_per_row < 32) ? 0x7fffffff : 32;
         case PanelCodebookKindAMX::Q3_K:
         case PanelCodebookKindAMX::Q2_K:
         case PanelCodebookKindAMX::IQ2_S:
-        case PanelCodebookKindAMX::IQ2_XS:
         case PanelCodebookKindAMX::IQ1_M:
         default:
             return 0x7fffffff;

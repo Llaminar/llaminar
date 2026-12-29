@@ -88,6 +88,9 @@ namespace
     ENUM(MoEContinuationDensePolicyIntent, VALUE(Resolved), VALUE(Automatic), VALUE(Explicit))
     ENUM(MoEContinuationActivationLayout, VALUE(ReplicatedHidden), VALUE(RootOnlyHidden), VALUE(ShardedHiddenRequiresGather))
     ENUM(DenseParallelPolicy, VALUE(Replicated), VALUE(TensorParallel), VALUE(TensorParallelDecodeMirroredEmbedding), VALUE(PrefillTensorParallelDecodeReplicated))
+    ENUM(RoutedExpertTierKind, VALUE(Compute), VALUE(Storage))
+    ENUM(MoERoutedExpertStorageMode, VALUE(Resident), VALUE(StorageBackedSSD))
+    ENUM(MoERoutedExpertPrefetchMode, VALUE(Off), VALUE(ExactOnly), VALUE(All))
 #undef ENUM
 #undef VALUE
 
@@ -197,9 +200,13 @@ namespace
     X(routed_prefill_assignment_policy) X(weights)
     RECORD(RoutedExpertDomain, name, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(domain) X(priority) X(max_experts_per_layer) X(memory_budget_bytes) \
+#define MEMBERS(X) X(domain) X(kind) X(priority) X(max_experts_per_layer) X(memory_budget_bytes) \
     X(fallback) X(resolved_live_experts_per_layer)
     RECORD(RoutedExpertTier, name, MEMBERS)
+#undef MEMBERS
+#define MEMBERS(X) X(cache_budget_bytes) X(max_cached_experts) X(io_threads) X(use_direct_io) \
+    X(prefetch_mode) X(speculative_prefetch_top_k) X(protected_numerator) X(protected_denominator) X(aging_factor)
+    RECORD(MoERoutedExpertStoragePolicy, mode, MEMBERS)
 #undef MEMBERS
 #define MEMBERS(X) X(logical_root_participant) X(dense_tp_enabled) X(dense_decode_replicated) \
     X(dense_decode_mirrored_embedding) X(dense_policy) X(hidden_layout) X(shared_expert_uses_dense_tp)
@@ -251,7 +258,7 @@ namespace
     X(max_cpu_memory_mb) X(moe_shared_experts_gpu) X(moe_sparse_experts_cpu) X(routed_expert_compute_policy) \
     X(routed_expert_owner_order) X(moe_hot_expert_cache) X(moe_routed_prefill) X(moe_rebalance) \
     X(moe_startup_seeding) X(moe_routed_expert_plan) X(activation_precision) X(kv_cache_precision) X(tp_allreduce_precision_override) \
-    X(prefix_cache) X(ngram_table_policy) X(mtp_activation_policy) X(mtp) X(mtp_draft_diet) X(shard_weights) X(disable_weight_sharding) X(heterogeneous_mode) \
+    X(prefix_cache) X(ngram_table_policy) X(moe_expert_storage_policy) X(mtp_activation_policy) X(mtp) X(mtp_draft_diet) X(shard_weights) X(disable_weight_sharding) X(heterogeneous_mode) \
     X(cpu_compute_fraction) X(disable_gpu_tp) X(disable_cpu_tp) X(min_layers_per_domain)
     RECORD(OrchestrationConfig, planning_mode, MEMBERS)
 #undef MEMBERS

@@ -32,7 +32,7 @@
 #include <mutex>
 #include <unordered_map>
 
-#if defined(__AVX512F__) || defined(__AVX2__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__F16C__)
 #include <immintrin.h>
 #endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -219,6 +219,368 @@ namespace
             out[i] = static_cast<float>(b_vals[i]) * b_scale + b_min;
     }
 
+    /**
+     * @brief L2-optimal Q4_0 block quantization over asymmetric [-8, +7] + 1 LS refinement step.
+     *
+     * Uses SIMD nearest-integer rounding for the inner scale search and final quantization, then
+     * accumulates `(err_sq, w_sq, q_sq)` in exact IEEE-754 FP64 from the emitted `q` values so
+     * the Track 70 Cauchy-Schwarz upper-bound radius remains 0-ULP sound.
+     */
+    inline void quantizeShadowBlockL2Opt(
+        const float *__restrict__ w,
+        ISALevel isa,
+        std::uint16_t &out_d_h,
+        std::uint8_t out_qs[16],
+        double &err_sq,
+        double &w_sq,
+        double &q_sq) noexcept
+    {
+        constexpr float kAlphas[6] = {1.0f, 0.90f, 0.82f, 0.75f, 0.68f, 0.62f};
+        alignas(64) std::int32_t q_arr[32];
+        std::uint16_t best_dh = 0u;
+
+        auto fast_f32_to_f16 = [](float x) noexcept -> std::uint16_t {
+#if defined(__F16C__)
+            return static_cast<std::uint16_t>(_cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+#else
+            return fp32_to_fp16(x);
+#endif
+        };
+        auto fast_f16_to_f32 = [](std::uint16_t h) noexcept -> float {
+#if defined(__F16C__)
+            return _cvtsh_ss(h);
+#else
+            return fp16_to_fp32(h);
+#endif
+        };
+
+#if defined(__AVX512F__)
+        if (isa >= ISALevel::AVX512)
+        {
+            const __m512 w0 = _mm512_load_ps(w + 0);
+            const __m512 w1 = _mm512_load_ps(w + 16);
+            const __m512 vzero = _mm512_setzero_ps();
+            const float max_pos = _mm512_reduce_max_ps(_mm512_max_ps(vzero, _mm512_max_ps(w0, w1)));
+            const float min_neg = _mm512_reduce_min_ps(_mm512_min_ps(vzero, _mm512_min_ps(w0, w1)));
+            const float d_max = std::max(max_pos / 7.0f, -min_neg / 8.0f);
+
+            const __m512 vmin_f = _mm512_set1_ps(-8.0f);
+            const __m512 vmax_f = _mm512_set1_ps(7.0f);
+            if (d_max > 0.0f)
+            {
+                float best_blk_err = std::numeric_limits<float>::infinity();
+                auto eval_candidate = [&](float d_cand) noexcept {
+                    const std::uint16_t dh = fast_f32_to_f16(d_cand);
+                    const float df = fast_f16_to_f32(dh);
+                    const float inv = df > 0.0f ? (1.0f / df) : 0.0f;
+                    const __m512 vinv = _mm512_set1_ps(inv);
+                    const __m512 vdf = _mm512_set1_ps(df);
+                    const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtps_epi32(
+                        _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(w0, vinv), vmin_f), vmax_f)));
+                    const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtps_epi32(
+                        _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(w1, vinv), vmin_f), vmax_f)));
+                    const __m512 diff0 = _mm512_fnmadd_ps(q0, vdf, w0);
+                    const __m512 diff1 = _mm512_fnmadd_ps(q1, vdf, w1);
+                    const float e = _mm512_reduce_add_ps(
+                        _mm512_fmadd_ps(diff0, diff0, _mm512_mul_ps(diff1, diff1)));
+                    if (e < best_blk_err)
+                    {
+                        best_blk_err = e;
+                        best_dh = dh;
+                    }
+                    const float num = _mm512_reduce_add_ps(
+                        _mm512_fmadd_ps(w0, q0, _mm512_mul_ps(w1, q1)));
+                    const float den = _mm512_reduce_add_ps(
+                        _mm512_fmadd_ps(q0, q0, _mm512_mul_ps(q1, q1)));
+                    if (den > 0.0f && num > 0.0f)
+                    {
+                        const std::uint16_t dh_ls = fast_f32_to_f16(num / den);
+                        if (dh_ls != dh)
+                        {
+                            const float df_ls = fast_f16_to_f32(dh_ls);
+                            const float inv_ls = df_ls > 0.0f ? (1.0f / df_ls) : 0.0f;
+                            const __m512 vinv_ls = _mm512_set1_ps(inv_ls);
+                            const __m512 vdf_ls = _mm512_set1_ps(df_ls);
+                            const __m512 ql0 = _mm512_cvtepi32_ps(_mm512_cvtps_epi32(
+                                _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(w0, vinv_ls), vmin_f), vmax_f)));
+                            const __m512 ql1 = _mm512_cvtepi32_ps(_mm512_cvtps_epi32(
+                                _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(w1, vinv_ls), vmin_f), vmax_f)));
+                            const __m512 dl0 = _mm512_fnmadd_ps(ql0, vdf_ls, w0);
+                            const __m512 dl1 = _mm512_fnmadd_ps(ql1, vdf_ls, w1);
+                            const float e_ls = _mm512_reduce_add_ps(
+                                _mm512_fmadd_ps(dl0, dl0, _mm512_mul_ps(dl1, dl1)));
+                            if (e_ls < best_blk_err)
+                            {
+                                best_blk_err = e_ls;
+                                best_dh = dh_ls;
+                            }
+                        }
+                    }
+                };
+                for (float alpha : kAlphas)
+                    eval_candidate(d_max * alpha);
+            }
+            out_d_h = best_dh;
+            const float d = fast_f16_to_f32(best_dh);
+            const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+            const __m512 vinv_d = _mm512_set1_ps(inv_d);
+            const __m512i qi0 = _mm512_cvtps_epi32(
+                _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(w0, vinv_d), vmin_f), vmax_f));
+            const __m512i qi1 = _mm512_cvtps_epi32(
+                _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(w1, vinv_d), vmin_f), vmax_f));
+            _mm512_store_si512(q_arr + 0, qi0);
+            _mm512_store_si512(q_arr + 16, qi1);
+
+            for (int j = 0; j < 16; ++j)
+            {
+                const std::uint8_t u0 = static_cast<std::uint8_t>(q_arr[j] + 8);
+                const std::uint8_t u1 = static_cast<std::uint8_t>(q_arr[j + 16] + 8);
+                out_qs[j] = static_cast<std::uint8_t>((u0 & 0x0Fu) | ((u1 & 0x0Fu) << 4));
+            }
+
+            const __m512d vd = _mm512_set1_pd(static_cast<double>(d));
+            __m512d verr = _mm512_setzero_pd();
+            __m512d vw = _mm512_setzero_pd();
+            __m512d vq = _mm512_setzero_pd();
+            for (int base = 0; base < 32; base += 8)
+            {
+                const __m512d wd = _mm512_cvtps_pd(_mm256_load_ps(w + base));
+                const __m512d qd = _mm512_mul_pd(
+                    _mm512_cvtepi32_pd(_mm256_load_si256(reinterpret_cast<const __m256i *>(q_arr + base))),
+                    vd);
+                const __m512d ed = _mm512_sub_pd(wd, qd);
+                verr = _mm512_fmadd_pd(ed, ed, verr);
+                vw = _mm512_fmadd_pd(wd, wd, vw);
+                vq = _mm512_fmadd_pd(qd, qd, vq);
+            }
+            err_sq += _mm512_reduce_add_pd(verr);
+            w_sq += _mm512_reduce_add_pd(vw);
+            q_sq += _mm512_reduce_add_pd(vq);
+            return;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (isa >= ISALevel::AVX2)
+        {
+            auto hsum256 = [](__m256 v) noexcept -> float {
+                const __m128 hi = _mm256_extractf128_ps(v, 1);
+                const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(v), hi);
+                const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                return _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+            };
+            auto hmax256 = [](__m256 v) noexcept -> float {
+                const __m128 hi = _mm256_extractf128_ps(v, 1);
+                const __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(v), hi);
+                const __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+                return _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1)));
+            };
+            auto hmin256 = [](__m256 v) noexcept -> float {
+                const __m128 hi = _mm256_extractf128_ps(v, 1);
+                const __m128 m4 = _mm_min_ps(_mm256_castps256_ps128(v), hi);
+                const __m128 m2 = _mm_min_ps(m4, _mm_movehl_ps(m4, m4));
+                return _mm_cvtss_f32(_mm_min_ss(m2, _mm_shuffle_ps(m2, m2, 1)));
+            };
+
+            const __m256 w0 = _mm256_load_ps(w + 0);
+            const __m256 w1 = _mm256_load_ps(w + 8);
+            const __m256 w2 = _mm256_load_ps(w + 16);
+            const __m256 w3 = _mm256_load_ps(w + 24);
+            const __m256 vzero = _mm256_setzero_ps();
+            const float max_pos = hmax256(_mm256_max_ps(
+                vzero, _mm256_max_ps(_mm256_max_ps(w0, w1), _mm256_max_ps(w2, w3))));
+            const float min_neg = hmin256(_mm256_min_ps(
+                vzero, _mm256_min_ps(_mm256_min_ps(w0, w1), _mm256_min_ps(w2, w3))));
+            const float d_max = std::max(max_pos / 7.0f, -min_neg / 8.0f);
+
+            const __m256 vmin_f = _mm256_set1_ps(-8.0f);
+            const __m256 vmax_f = _mm256_set1_ps(7.0f);
+            if (d_max > 0.0f)
+            {
+                float best_blk_err = std::numeric_limits<float>::infinity();
+                auto eval_candidate = [&](float d_cand) noexcept {
+                    const std::uint16_t dh = fast_f32_to_f16(d_cand);
+                    const float df = fast_f16_to_f32(dh);
+                    const float inv = df > 0.0f ? (1.0f / df) : 0.0f;
+                    const __m256 vinv = _mm256_set1_ps(inv);
+                    const __m256 vdf = _mm256_set1_ps(df);
+                    const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(
+                        _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w0, vinv), vmin_f), vmax_f)));
+                    const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(
+                        _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w1, vinv), vmin_f), vmax_f)));
+                    const __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(
+                        _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w2, vinv), vmin_f), vmax_f)));
+                    const __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(
+                        _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w3, vinv), vmin_f), vmax_f)));
+                    const __m256 d0 = _mm256_fnmadd_ps(q0, vdf, w0);
+                    const __m256 d1 = _mm256_fnmadd_ps(q1, vdf, w1);
+                    const __m256 d2 = _mm256_fnmadd_ps(q2, vdf, w2);
+                    const __m256 d3 = _mm256_fnmadd_ps(q3, vdf, w3);
+                    const float e = hsum256(_mm256_add_ps(
+                        _mm256_fmadd_ps(d0, d0, _mm256_mul_ps(d1, d1)),
+                        _mm256_fmadd_ps(d2, d2, _mm256_mul_ps(d3, d3))));
+                    if (e < best_blk_err)
+                    {
+                        best_blk_err = e;
+                        best_dh = dh;
+                    }
+                    const float num = hsum256(_mm256_add_ps(
+                        _mm256_fmadd_ps(w0, q0, _mm256_mul_ps(w1, q1)),
+                        _mm256_fmadd_ps(w2, q2, _mm256_mul_ps(w3, q3))));
+                    const float den = hsum256(_mm256_add_ps(
+                        _mm256_fmadd_ps(q0, q0, _mm256_mul_ps(q1, q1)),
+                        _mm256_fmadd_ps(q2, q2, _mm256_mul_ps(q3, q3))));
+                    if (den > 0.0f && num > 0.0f)
+                    {
+                        const std::uint16_t dh_ls = fast_f32_to_f16(num / den);
+                        if (dh_ls != dh)
+                        {
+                            const float df_ls = fast_f16_to_f32(dh_ls);
+                            const float inv_ls = df_ls > 0.0f ? (1.0f / df_ls) : 0.0f;
+                            const __m256 vinv_ls = _mm256_set1_ps(inv_ls);
+                            const __m256 vdf_ls = _mm256_set1_ps(df_ls);
+                            const __m256 ql0 = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(
+                                _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w0, vinv_ls), vmin_f), vmax_f)));
+                            const __m256 ql1 = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(
+                                _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w1, vinv_ls), vmin_f), vmax_f)));
+                            const __m256 ql2 = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(
+                                _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w2, vinv_ls), vmin_f), vmax_f)));
+                            const __m256 ql3 = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(
+                                _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w3, vinv_ls), vmin_f), vmax_f)));
+                            const __m256 dl0 = _mm256_fnmadd_ps(ql0, vdf_ls, w0);
+                            const __m256 dl1 = _mm256_fnmadd_ps(ql1, vdf_ls, w1);
+                            const __m256 dl2 = _mm256_fnmadd_ps(ql2, vdf_ls, w2);
+                            const __m256 dl3 = _mm256_fnmadd_ps(ql3, vdf_ls, w3);
+                            const float e_ls = hsum256(_mm256_add_ps(
+                                _mm256_fmadd_ps(dl0, dl0, _mm256_mul_ps(dl1, dl1)),
+                                _mm256_fmadd_ps(dl2, dl2, _mm256_mul_ps(dl3, dl3))));
+                            if (e_ls < best_blk_err)
+                            {
+                                best_blk_err = e_ls;
+                                best_dh = dh_ls;
+                            }
+                        }
+                    }
+                };
+                for (float alpha : kAlphas)
+                    eval_candidate(d_max * alpha);
+            }
+            out_d_h = best_dh;
+            const float d = fast_f16_to_f32(best_dh);
+            const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+            const __m256 vinv_d = _mm256_set1_ps(inv_d);
+            _mm256_store_si256(reinterpret_cast<__m256i *>(q_arr + 0), _mm256_cvtps_epi32(
+                _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w0, vinv_d), vmin_f), vmax_f)));
+            _mm256_store_si256(reinterpret_cast<__m256i *>(q_arr + 8), _mm256_cvtps_epi32(
+                _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w1, vinv_d), vmin_f), vmax_f)));
+            _mm256_store_si256(reinterpret_cast<__m256i *>(q_arr + 16), _mm256_cvtps_epi32(
+                _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w2, vinv_d), vmin_f), vmax_f)));
+            _mm256_store_si256(reinterpret_cast<__m256i *>(q_arr + 24), _mm256_cvtps_epi32(
+                _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(w3, vinv_d), vmin_f), vmax_f)));
+
+            const double dd = static_cast<double>(d);
+            for (int j = 0; j < 16; ++j)
+            {
+                const int q0 = q_arr[j];
+                const int q1 = q_arr[j + 16];
+                out_qs[j] = static_cast<std::uint8_t>(((q0 + 8) & 0x0Fu) | (((q1 + 8) & 0x0Fu) << 4));
+                const double wv0 = static_cast<double>(w[j]);
+                const double wv1 = static_cast<double>(w[j + 16]);
+                const double dq0 = static_cast<double>(q0) * dd;
+                const double dq1 = static_cast<double>(q1) * dd;
+                const double e0 = wv0 - dq0;
+                const double e1 = wv1 - dq1;
+                err_sq += e0 * e0 + e1 * e1;
+                w_sq += wv0 * wv0 + wv1 * wv1;
+                q_sq += dq0 * dq0 + dq1 * dq1;
+            }
+            return;
+        }
+#endif
+        (void)isa;
+        auto fast_round_q4 = [](float v) noexcept -> int {
+            const float clamped = std::clamp(v, -8.0f, 7.0f);
+            return static_cast<int>(clamped >= 0.0f ? (clamped + 0.5f) : (clamped - 0.5f));
+        };
+        float max_pos = 0.0f;
+        float min_neg = 0.0f;
+        for (int j = 0; j < 32; ++j)
+        {
+            if (w[j] > max_pos)
+                max_pos = w[j];
+            if (w[j] < min_neg)
+                min_neg = w[j];
+        }
+        const float d_max = std::max(max_pos / 7.0f, -min_neg / 8.0f);
+        if (d_max > 0.0f)
+        {
+            float best_blk_err = std::numeric_limits<float>::infinity();
+            auto eval_candidate = [&](float d_cand) noexcept {
+                const std::uint16_t dh = fp32_to_fp16(d_cand);
+                const float df = fp16_to_fp32(dh);
+                const float inv = df > 0.0f ? (1.0f / df) : 0.0f;
+                float e = 0.0f;
+                float num = 0.0f;
+                float den = 0.0f;
+                for (int j = 0; j < 32; ++j)
+                {
+                    const int q = fast_round_q4(w[j] * inv);
+                    const float qf = static_cast<float>(q);
+                    const float diff = w[j] - qf * df;
+                    e += diff * diff;
+                    num += w[j] * qf;
+                    den += qf * qf;
+                }
+                if (e < best_blk_err)
+                {
+                    best_blk_err = e;
+                    best_dh = dh;
+                }
+                if (den > 0.0f && num > 0.0f)
+                {
+                    const std::uint16_t dh_ls = fp32_to_fp16(num / den);
+                    if (dh_ls != dh)
+                    {
+                        const float df_ls = fp16_to_fp32(dh_ls);
+                        const float inv_ls = df_ls > 0.0f ? (1.0f / df_ls) : 0.0f;
+                        float e_ls = 0.0f;
+                        for (int j = 0; j < 32; ++j)
+                        {
+                            const int q = fast_round_q4(w[j] * inv_ls);
+                            const float diff = w[j] - static_cast<float>(q) * df_ls;
+                            e_ls += diff * diff;
+                        }
+                        if (e_ls < best_blk_err)
+                        {
+                            best_blk_err = e_ls;
+                            best_dh = dh_ls;
+                        }
+                    }
+                }
+            };
+            for (float alpha : kAlphas)
+                eval_candidate(d_max * alpha);
+        }
+        out_d_h = best_dh;
+        const float d = fp16_to_fp32(best_dh);
+        const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+        const double dd = static_cast<double>(d);
+        for (int j = 0; j < 16; ++j)
+        {
+            const int q0 = fast_round_q4(w[j] * inv_d);
+            const int q1 = fast_round_q4(w[j + 16] * inv_d);
+            out_qs[j] = static_cast<std::uint8_t>(((q0 + 8) & 0x0Fu) | (((q1 + 8) & 0x0Fu) << 4));
+            const double wv0 = static_cast<double>(w[j]);
+            const double wv1 = static_cast<double>(w[j + 16]);
+            const double dq0 = static_cast<double>(q0) * dd;
+            const double dq1 = static_cast<double>(q1) * dd;
+            const double e0 = wv0 - dq0;
+            const double e1 = wv1 - dq1;
+            err_sq += e0 * e0 + e1 * e1;
+            w_sq += wv0 * wv0 + wv1 * wv1;
+            q_sq += dq0 * dq0 + dq1 * dq1;
+        }
+    }
+
     /** @brief Build a 16-row transposed contiguous linear-stream Q4_0 shadow slab + Track 70 radii in parallel. */
     std::shared_ptr<CPULMHeadShadowSlab> buildShadowSlab(const CPUNativeQuantisedPackedWeights &packed)
     {
@@ -242,6 +604,7 @@ namespace
         const std::size_t tile_stride = slab->tile_stride_bytes;
         std::uint8_t *tiles_base = slab->q4_tiles.data();
         std::uint16_t *rad_base = slab->radii.data();
+        const ISALevel isa = activeISALevel();
 
         auto build_tiles = [&]() {
 #pragma omp for schedule(static)
@@ -259,102 +622,17 @@ namespace
                     double err_sq = 0.0;
                     double w_sq = 0.0;
                     double q_sq = 0.0;
-                    float w[32];
+                    alignas(64) float w[32];
 
                     for (int kb = 0; kb < bpr; ++kb)
                     {
                         dequantizePreparedBlockToFP32(packed, chunk, kb, n_local, w);
 
-                        // L2-optimal Q4_0 scale search over the full asymmetric [-8, +7] range
-                        // plus 1 least-squares step. Cuts Cauchy-Schwarz radii by ~10% and
-                        // reduces exact-refinement survivor counts by ~1.7-2.0x with zero
-                        // extra runtime bytes and exact 0-ULP soundness.
-                        float max_pos = 0.0f;
-                        float min_neg = 0.0f;
-                        for (int j = 0; j < 32; ++j)
-                        {
-                            if (w[j] > max_pos)
-                                max_pos = w[j];
-                            if (w[j] < min_neg)
-                                min_neg = w[j];
-                        }
-                        const float d_max = std::max(max_pos / 7.0f, -min_neg / 8.0f);
-                        std::uint16_t best_dh = 0u;
-                        double best_blk_err = std::numeric_limits<double>::infinity();
-                        if (d_max > 0.0f)
-                        {
-                            auto eval_candidate = [&](float d_cand) noexcept {
-                                const std::uint16_t dh = fp32_to_fp16(d_cand);
-                                const float df = fp16_to_fp32(dh);
-                                const float inv = df > 0.0f ? (1.0f / df) : 0.0f;
-                                double e = 0.0;
-                                double num = 0.0;
-                                double den = 0.0;
-                                for (int j = 0; j < 32; ++j)
-                                {
-                                    const int q = std::clamp(static_cast<int>(std::lround(w[j] * inv)), -8, 7);
-                                    const double wj = static_cast<double>(w[j]);
-                                    const double diff = wj - static_cast<double>(q) * static_cast<double>(df);
-                                    e += diff * diff;
-                                    num += wj * static_cast<double>(q);
-                                    den += static_cast<double>(q * q);
-                                }
-                                if (e < best_blk_err)
-                                {
-                                    best_blk_err = e;
-                                    best_dh = dh;
-                                }
-                                if (den > 0.0 && num > 0.0)
-                                {
-                                    const std::uint16_t dh_ls = fp32_to_fp16(static_cast<float>(num / den));
-                                    if (dh_ls != dh)
-                                    {
-                                        const float df_ls = fp16_to_fp32(dh_ls);
-                                        const float inv_ls = df_ls > 0.0f ? (1.0f / df_ls) : 0.0f;
-                                        double e_ls = 0.0;
-                                        for (int j = 0; j < 32; ++j)
-                                        {
-                                            const int q = std::clamp(static_cast<int>(std::lround(w[j] * inv_ls)), -8, 7);
-                                            const double diff = static_cast<double>(w[j]) -
-                                                                static_cast<double>(q) * static_cast<double>(df_ls);
-                                            e_ls += diff * diff;
-                                        }
-                                        if (e_ls < best_blk_err)
-                                        {
-                                            best_blk_err = e_ls;
-                                            best_dh = dh_ls;
-                                        }
-                                    }
-                                }
-                            };
-                            constexpr float kAlphas[6] = {1.0f, 0.90f, 0.82f, 0.75f, 0.68f, 0.62f};
-                            for (float alpha : kAlphas)
-                                eval_candidate(d_max * alpha);
-                        }
-                        const std::uint16_t d_h = best_dh;
-                        const float d = fp16_to_fp32(d_h);
-                        const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+                        std::uint16_t d_h = 0u;
+                        std::uint8_t blk_qs[16];
+                        quantizeShadowBlockL2Opt(w, isa, d_h, blk_qs, err_sq, w_sq, q_sq);
 
                         std::uint8_t *nib_dst = tile_dst + tileBlockNibblesOffset(kb, bpr);
-                        std::uint8_t blk_qs[16];
-                        for (int j = 0; j < 16; ++j)
-                        {
-                            const int q0 = std::clamp(static_cast<int>(std::lround(w[j] * inv_d)), -8, 7);
-                            const int q1 = std::clamp(static_cast<int>(std::lround(w[j + 16] * inv_d)), -8, 7);
-                            const std::uint8_t u0 = static_cast<std::uint8_t>(q0 + 8);
-                            const std::uint8_t u1 = static_cast<std::uint8_t>(q1 + 8);
-                            blk_qs[j] = static_cast<std::uint8_t>((u0 & 0x0Fu) | ((u1 & 0x0Fu) << 4));
-
-                            const double w0 = static_cast<double>(w[j]);
-                            const double w1 = static_cast<double>(w[j + 16]);
-                            const double dq0 = static_cast<double>(q0) * static_cast<double>(d);
-                            const double dq1 = static_cast<double>(q1) * static_cast<double>(d);
-                            const double e0 = w0 - dq0;
-                            const double e1 = w1 - dq1;
-                            err_sq += e0 * e0 + e1 * e1;
-                            w_sq += w0 * w0 + w1 * w1;
-                            q_sq += dq0 * dq0 + dq1 * dq1;
-                        }
                         for (int j4 = 0; j4 < 4; ++j4)
                         {
                             std::memcpy(nib_dst + static_cast<std::size_t>(j4) * 64u + static_cast<std::size_t>(r_in) * 4u,

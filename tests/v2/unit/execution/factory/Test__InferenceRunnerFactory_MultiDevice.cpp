@@ -1058,6 +1058,36 @@ namespace
             << "the economical grouped-verifier assignment must be validated independently";
     }
 
+    // Regression #7 & #8: createTestableInferenceRunner() (used by RankOrchestrator LocalTP / PP)
+    // must wire initializeCpuExpertStorageCacheIfEnabled() and exclude CPU SSD-cached routed experts
+    // in BOTH PP and non-PP LocalTP branches, and buildSingleDeviceWeightPlan() must check global
+    // layer ownership via cpu_expert_storage_cache->managesLayer(weight_layer) instead of stage-local n_layers.
+    TEST(Test__InferenceRunnerFactory_SourceContract,
+         TestableRunnerWiresCpuSsdStorageCacheAndGlobalLayerExclusion)
+    {
+        const std::string source =
+            readFactorySourceFile("src/v2/execution/factory/InferenceRunnerFactory.cpp");
+        ASSERT_FALSE(source.empty());
+
+        // #8: Global layer exclusion via managesLayer(weight_layer), never stage-local storage_backed_main_layer_count.
+        EXPECT_EQ(source.find("storage_backed_main_layer_count"), std::string::npos);
+        EXPECT_NE(source.find("options.cpu_expert_storage_cache->managesLayer(weight_layer)"), std::string::npos);
+
+        // #7: createTestableInferenceRunner() must call initializeCpuExpertStorageCacheIfEnabled()
+        // and pass .cpu_expert_storage_cache in BOTH its PP and LocalTP branches.
+        const auto testable_pos = source.find("createTestableInferenceRunner(");
+        ASSERT_NE(testable_pos, std::string::npos);
+        const std::string testable_body = source.substr(testable_pos);
+        EXPECT_NE(testable_body.find("initializeCpuExpertStorageCacheIfEnabled("), std::string::npos);
+        const auto first_exclude = testable_body.find(".exclude_cpu_storage_backed_routed_experts = exclude_cpu_storage_routed");
+        ASSERT_NE(first_exclude, std::string::npos);
+        const auto second_exclude = testable_body.find(
+            ".exclude_cpu_storage_backed_routed_experts = exclude_cpu_storage_routed",
+            first_exclude + 1u);
+        EXPECT_NE(second_exclude, std::string::npos)
+            << "Both PP and LocalTP branches of createTestableInferenceRunner must exclude CPU SSD-cached routed experts";
+    }
+
     TEST(Test__InferenceRunnerFactory_MoEOverlayPlanning, PlansMissingPlacementsFromModelMetadata)
     {
         auto model_ctx = makeMoEModelContext();
