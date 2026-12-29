@@ -2264,7 +2264,10 @@ namespace llaminar2
         const bool sparse_overlay_payload =
             overlay_execution_for_load &&
             !overlay_execution_for_load->currentRankPlan().loads_root_weights;
-        if (sparse_overlay_payload)
+        const bool sparse_cpu_ssd_moe_payload =
+            plan_.runtime.moe_expert_storage_policy.enabled() &&
+            planningModelMetadata().memoryProfile().expert_count > 0;
+        if (sparse_overlay_payload || sparse_cpu_ssd_moe_payload)
         {
             weight_config.payload_access_pattern =
                 ModelPayloadAccessPattern::SparseSelection;

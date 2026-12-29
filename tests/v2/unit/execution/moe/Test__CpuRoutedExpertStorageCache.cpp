@@ -125,6 +125,49 @@ std::vector<std::byte> makeDeterministicFP32ExpertTensor(
     return raw;
 }
 
+std::vector<std::byte> makeDeterministicMXFP4ExpertTensor(
+    int num_experts, int rows_n, int cols_k, std::uint32_t seed,
+    bool plant_zero_e0_block = false, bool plant_invalid_e253_block = false)
+{
+    static_assert(sizeof(MXFP4Block) == 17);
+    const std::size_t blocks_per_row = static_cast<std::size_t>(cols_k) / 32u;
+    const std::size_t row_bytes = blocks_per_row * sizeof(MXFP4Block);
+    const std::size_t expert_bytes = static_cast<std::size_t>(rows_n) * row_bytes;
+    std::vector<std::byte> raw(static_cast<std::size_t>(num_experts) * expert_bytes);
+
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> exp_dist(120, 134);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+
+    for (int e = 0; e < num_experts; ++e)
+    {
+        for (int r = 0; r < rows_n; ++r)
+        {
+            std::byte *row_dst = raw.data() + static_cast<std::size_t>(e) * expert_bytes +
+                                 static_cast<std::size_t>(r) * row_bytes;
+            for (std::size_t b = 0; b < blocks_per_row; ++b)
+            {
+                MXFP4Block blk{};
+                blk.e = static_cast<std::uint8_t>(exp_dist(rng));
+                for (int i = 0; i < 16; ++i)
+                    blk.qs[i] = static_cast<std::uint8_t>(byte_dist(rng));
+                if (plant_zero_e0_block && e == 0 && r == 0 && b == 0)
+                {
+                    blk.e = 0u;
+                    std::memset(blk.qs, 0, sizeof(blk.qs));
+                }
+                if (plant_invalid_e253_block && e == 0 && r == 1 && b == 0)
+                {
+                    blk.e = 253u;
+                    blk.qs[0] = 0x31u; // Non-zero nibbles with out-of-range E8M0 exponent
+                }
+                std::memcpy(row_dst + b * sizeof(MXFP4Block), &blk, sizeof(blk));
+            }
+        }
+    }
+    return raw;
+}
+
 /**
  * @brief Self-contained synthetic loader supporting both real file-backed O_DIRECT/pread
  *        coordinates and in-memory `readNativeWeightSourceWindow` fallback.
@@ -173,6 +216,19 @@ public:
         entry.group_elements = 32;
         entry.group_bytes = 34;
         entry.bytes = makeDeterministicQ8_0ExpertTensor(e, n, k, seed);
+        entries_.emplace(name, std::move(entry));
+    }
+
+    void addMXFP4Tensor(const std::string &name, int k, int n, int e, std::uint32_t seed,
+                        bool plant_zero_e0_block = false, bool plant_invalid_e253_block = false)
+    {
+        Entry entry;
+        entry.name = name;
+        entry.type = TensorType::MXFP4;
+        entry.shape = {static_cast<std::size_t>(k), static_cast<std::size_t>(n), static_cast<std::size_t>(e)};
+        entry.group_elements = 32;
+        entry.group_bytes = sizeof(MXFP4Block);
+        entry.bytes = makeDeterministicMXFP4ExpertTensor(e, n, k, seed, plant_zero_e0_block, plant_invalid_e253_block);
         entries_.emplace(name, std::move(entry));
     }
 
@@ -2373,6 +2429,179 @@ TEST(Test__CpuRoutedExpertStorageCache, QFNGeometryTopK10LiveIoEstimateAndBounde
         const auto est = cache->liveStepIoEstimate();
         EXPECT_TRUE(est.valid);
         EXPECT_EQ(est.max_safe_draft_depth, 15);
+    }
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, NonGatedLatentMXFP4StreamingFastRepackAndExponentValidation)
+{
+    initCPUBackend(-1);
+    constexpr int kDLatent = 128;
+    constexpr int kInter = 192;
+    constexpr int kExperts = 8;
+    constexpr int kTopK = 2;
+
+    // Part A: Non-gated 2-matrix (UP + DOWN only, no GATE) MXFP4 experts with an all-zero e=0 block
+    //         and unpadded 32B GGUF alignment under O_DIRECT + SIMD 4x4 transpose repack.
+    {
+        SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+        loader.addMXFP4Tensor("blk.0.ffn_up_exps.weight", kDLatent, kInter, kExperts, 501,
+                              /*plant_zero_e0_block=*/true, /*plant_invalid_e253_block=*/false);
+        loader.addMXFP4Tensor("blk.0.ffn_down_exps.weight", kInter, kDLatent, kExperts, 502,
+                              /*plant_zero_e0_block=*/true, /*plant_invalid_e253_block=*/false);
+        loader.finalizeBackingFile(/*pad_eof_4k=*/false, /*align_bytes=*/32);
+
+        auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+            loader, /*first_layer=*/0, /*num_layers=*/1, kExperts, kDLatent, kInter, kTopK,
+            CPUProjectionNumericalPolicy::BackendNative);
+        ASSERT_EQ(specs.size(), 1u);
+        EXPECT_FALSE(specs[0].has_gate);
+        EXPECT_EQ(specs[0].d_model, kDLatent);
+        EXPECT_EQ(specs[0].expert_intermediate, kInter);
+        EXPECT_EQ(specs[0].gate_prepared_bytes_per_expert, 0u);
+        EXPECT_EQ(specs[0].up_type, TensorType::MXFP4);
+        EXPECT_EQ(specs[0].down_type, TensorType::MXFP4);
+
+        MoERoutedExpertStoragePolicy policy;
+        policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+        policy.use_direct_io = true;
+        policy.io_threads = 2;
+        policy.max_cached_experts = 6;
+        policy.prefetch_mode = MoERoutedExpertPrefetchMode::ExactOnly;
+
+        auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+        ASSERT_EQ(geom.classes().size(), 1u);
+        EXPECT_FALSE(geom.classes()[0].has_gate);
+        EXPECT_EQ(geom.classes()[0].gate_alloc_bytes, 0u);
+        EXPECT_GT(geom.classes()[0].up_alloc_bytes, 0u);
+        EXPECT_GT(geom.classes()[0].down_alloc_bytes, 0u);
+
+        auto pma = makePMAForGeometry(geom);
+        auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+        // Build resident MXFP4 reference kernels from the exact same raw bytes
+        const auto &up_entry = loader.entryAt("blk.0.ffn_up_exps.weight");
+        const auto &dn_entry = loader.entryAt("blk.0.ffn_down_exps.weight");
+        auto buildResidentMXFP4 = [](const SyntheticRoutedMoELoader::Entry &entry, int e, int n, int k) {
+            const std::size_t row_bytes = (static_cast<std::size_t>(k) / 32u) * sizeof(MXFP4Block);
+            const std::size_t exp_bytes = static_cast<std::size_t>(n) * row_bytes;
+            const auto *src = reinterpret_cast<const std::uint8_t *>(
+                entry.bytes.data() + static_cast<std::size_t>(e) * exp_bytes);
+            std::vector<std::uint8_t> raw(src, src + exp_bytes);
+            MXFP4Tensor t({static_cast<std::size_t>(n), static_cast<std::size_t>(k)}, raw);
+            return std::make_unique<CPUNativeQuantisedGemmKernel>(
+                &t, 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+        };
+
+        // Pre-warm experts {0, 1} so split acquisition exercises BOTH ready_hits and pending_misses!
+        {
+            const std::array<int, 2> warm{0, 1};
+            auto bw = cache->acquireLayerExperts(0, warm, CpuRoutedExpertAccessPhase::Decode);
+            ASSERT_EQ(bw.experts().size(), 2u);
+            for (const auto &tr : bw.experts())
+            {
+                EXPECT_EQ(tr.gate, nullptr);
+                EXPECT_NE(tr.up, nullptr);
+                EXPECT_NE(tr.down, nullptr);
+            }
+        }
+
+        const std::array<int, 4> req{0, 1, 2, 7};
+        auto split = cache->acquireLayerExpertsSplit(0, req, CpuRoutedExpertAccessPhase::Decode);
+        EXPECT_EQ(split.ready_hits.experts().size(), 2u);
+        EXPECT_FALSE(split.pending_misses.empty());
+        auto missed = split.pending_misses.wait();
+        EXPECT_EQ(missed.experts().size(), 2u);
+
+        std::vector<float> x_lat(kDLatent);
+        for (int i = 0; i < kDLatent; ++i)
+            x_lat[i] = static_cast<float>((i % 19) - 9) * 0.07f;
+
+        auto verifyTriple = [&](const PinnedRoutedExpertTriple &tr) {
+            EXPECT_EQ(tr.gate, nullptr);
+            ASSERT_NE(tr.up, nullptr);
+            ASSERT_NE(tr.down, nullptr);
+            auto ref_up = buildResidentMXFP4(up_entry, tr.expert_id, kInter, kDLatent);
+            auto ref_dn = buildResidentMXFP4(dn_entry, tr.expert_id, kDLatent, kInter);
+
+            const auto *s_up = tr.up->exportCPUNativeQuantisedPackedWeights();
+            const auto *s_dn = tr.down->exportCPUNativeQuantisedPackedWeights();
+            const auto *r_up = ref_up->exportCPUNativeQuantisedPackedWeights();
+            const auto *r_dn = ref_dn->exportCPUNativeQuantisedPackedWeights();
+            ASSERT_NE(s_up, nullptr);
+            ASSERT_NE(s_dn, nullptr);
+            ASSERT_NE(r_up, nullptr);
+            ASSERT_NE(r_dn, nullptr);
+
+            // Fast SIMD 4x4 transpose repack must match canonical packer byte-for-byte!
+            ASSERT_EQ(s_up->native_interleaved.size(), r_up->native_interleaved.size());
+            EXPECT_EQ(std::memcmp(s_up->interleavedBase(), r_up->interleavedBase(),
+                                  r_up->native_interleaved.size()), 0)
+                << "MXFP4 UP packed bytes mismatch for expert " << tr.expert_id;
+            ASSERT_EQ(s_dn->native_interleaved.size(), r_dn->native_interleaved.size());
+            EXPECT_EQ(std::memcmp(s_dn->interleavedBase(), r_dn->interleavedBase(),
+                                  r_dn->native_interleaved.size()), 0)
+                << "MXFP4 DOWN packed bytes mismatch for expert " << tr.expert_id;
+
+            // And GEMV projection outputs must match 0-ULP!
+            std::vector<float> out_stream(kInter, 0.0f), out_ref(kInter, 0.0f);
+            std::vector<float> dn_stream(kDLatent, 0.0f), dn_ref(kDLatent, 0.0f);
+            const CPUNativeQuantisedPackedWeights *sp_up[1] = {s_up};
+            const CPUNativeQuantisedPackedWeights *rp_up[1] = {r_up};
+            float *so_up[1] = {out_stream.data()};
+            float *ro_up[1] = {out_ref.data()};
+            ASSERT_TRUE(CPUNativeQuantisedGemmKernel::projectRawMulti(
+                x_lat.data(), 1, kDLatent, sp_up, so_up, 1, false, nullptr, {},
+                CPUProjectionNumericalPolicy::BackendNative));
+            ASSERT_TRUE(CPUNativeQuantisedGemmKernel::projectRawMulti(
+                x_lat.data(), 1, kDLatent, rp_up, ro_up, 1, false, nullptr, {},
+                CPUProjectionNumericalPolicy::BackendNative));
+            EXPECT_EQ(std::memcmp(out_stream.data(), out_ref.data(), out_ref.size() * sizeof(float)), 0);
+
+            const CPUNativeQuantisedPackedWeights *sp_dn[1] = {s_dn};
+            const CPUNativeQuantisedPackedWeights *rp_dn[1] = {r_dn};
+            float *so_dn[1] = {dn_stream.data()};
+            float *ro_dn[1] = {dn_ref.data()};
+            ASSERT_TRUE(CPUNativeQuantisedGemmKernel::projectRawMulti(
+                out_stream.data(), 1, kInter, sp_dn, so_dn, 1, false, nullptr, {},
+                CPUProjectionNumericalPolicy::BackendNative));
+            ASSERT_TRUE(CPUNativeQuantisedGemmKernel::projectRawMulti(
+                out_ref.data(), 1, kInter, rp_dn, ro_dn, 1, false, nullptr, {},
+                CPUProjectionNumericalPolicy::BackendNative));
+            EXPECT_EQ(std::memcmp(dn_stream.data(), dn_ref.data(), dn_ref.size() * sizeof(float)), 0);
+        };
+
+        for (const auto &tr : split.ready_hits.experts())
+            verifyTriple(tr);
+        for (const auto &tr : missed.experts())
+            verifyTriple(tr);
+        EXPECT_FALSE(cache->stats().poisoned);
+    }
+
+    // Part B: Invalid MXFP4 E8M0 exponent (e = 253 with non-zero nibbles) must throw and poison the cache cleanly.
+    {
+        SyntheticRoutedMoELoader bad_loader(/*expose_file_coords=*/true);
+        bad_loader.addMXFP4Tensor("blk.0.ffn_up_exps.weight", kDLatent, kInter, 4, 601,
+                                  /*plant_zero_e0_block=*/false, /*plant_invalid_e253_block=*/true);
+        bad_loader.addMXFP4Tensor("blk.0.ffn_down_exps.weight", kInter, kDLatent, 4, 602,
+                                  /*plant_zero_e0_block=*/false, /*plant_invalid_e253_block=*/false);
+        bad_loader.finalizeBackingFile();
+
+        MoERoutedExpertStoragePolicy policy;
+        policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+        policy.io_threads = 1;
+        policy.max_cached_experts = 4;
+        policy.prefetch_mode = MoERoutedExpertPrefetchMode::Off;
+
+        auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+            bad_loader, 0, 1, 4, kDLatent, kInter, kTopK, CPUProjectionNumericalPolicy::BackendNative);
+        auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+        auto pma = makePMAForGeometry(geom);
+        auto cache = CpuRoutedExpertStorageCache::create(bad_loader, std::move(geom), pma, DeviceId::cpu());
+
+        const std::array<int, 1> bad_req{0};
+        EXPECT_THROW((void)cache->acquireLayerExperts(0, bad_req, CpuRoutedExpertAccessPhase::Decode),
+                     std::runtime_error);
+        EXPECT_TRUE(cache->stats().poisoned);
     }
 }
 

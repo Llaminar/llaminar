@@ -5,6 +5,9 @@
  */
 #include "NemoChonkMegakernelStages.h"
 
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
+#include "kernels/IKVCache.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedPackedWeights.h"
 #include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/nemochonk/CUDANemoChonkMegakernels.h"
@@ -118,6 +121,32 @@ namespace llaminar2
             return out;
         }
 
+        cpu::nemochonk::CPUShortcutPrefetchContext resolveCPUShortcutPrefetch(
+            const NemoChonkCPUShortcutPrefetchParams &sp,
+            int layer_idx,
+            PreparedWeightStore *store,
+            DeviceId device)
+        {
+            cpu::nemochonk::CPUShortcutPrefetchContext out{};
+            if (device.is_gpu() || !sp.storage_cache || !sp.handoff ||
+                !sp.storage_cache->managesLayer(layer_idx))
+            {
+                return out;
+            }
+            out.storage_cache = sp.storage_cache.get();
+            out.handoff = sp.handoff.get();
+            out.layer_idx = layer_idx;
+            out.access_phase = sp.access_phase;
+            out.router_w = resolveNemoChonkMatrixDesc(sp.router_w, store, device);
+            out.router_bias = resolveFP32ControlPtr(sp.router_bias, device);
+            out.num_experts = sp.num_experts;
+            out.top_k = sp.top_k;
+            out.expert_scale = sp.expert_scale;
+            out.expert_norm = sp.expert_norm;
+            out.router_bias_on_logits = sp.router_bias_on_logits;
+            return out;
+        }
+
         bool supportedBackendCommon(ComputeBackendType backend)
         {
             if (backend == ComputeBackendType::CPU)
@@ -148,6 +177,11 @@ namespace llaminar2
         ITensorGemm *engine = preparedEngine(ref, store);
         if (!engine)
             return false;
+        if (const auto *cpu_packed = engine->exportCPUNativeQuantisedPackedWeights();
+            cpu_packed && cpu_packed->hasInterleavedData())
+        {
+            return true;
+        }
         DeviceNativeQuantisedMatrixDesc qdesc{};
         if (engine->exportNativeQuantisedMatrixDesc(qdesc) && qdesc.valid())
             return true;
@@ -162,9 +196,21 @@ namespace llaminar2
         if (!ref.tensor && !engine)
             return desc;
 
-        // 1. Prefer prepared NativeQuantised or floating GPU engine (ExpertGemmRegistry or PreparedWeightStore).
+        // 1. Prefer prepared NativeQuantised or floating engine (ExpertGemmRegistry or PreparedWeightStore).
         if (engine)
         {
+            if (!device.is_gpu())
+            {
+                if (const auto *cpu_packed = engine->exportCPUNativeQuantisedPackedWeights();
+                    cpu_packed && cpu_packed->hasInterleavedData())
+                {
+                    desc.encoding = nemochonk::MatrixEncoding::CPUNativeQuantised;
+                    desc.floating_data = cpu_packed;
+                    desc.rows = cpu_packed->N;
+                    desc.cols = cpu_packed->K;
+                    return desc;
+                }
+            }
             DeviceNativeQuantisedMatrixDesc qdesc{};
             if (engine->exportNativeQuantisedMatrixDesc(qdesc) && qdesc.valid())
             {
@@ -300,6 +346,9 @@ namespace llaminar2
         inv_.device_live_rows = params_.device_live_rows;
         inv_.rms_eps = params_.rms_eps;
         inv_.decay_min = params_.decay_min;
+        inv_.verifier_serial_mode = params_.verifier_serial_mode;
+        cpu_shortcut_ctx_ = resolveCPUShortcutPrefetch(
+            params_.cpu_shortcut_prefetch, params_.layer_idx, params_.prepared_store, dev);
         if (!inv_.hc_attn_read || !inv_.attn_norm_w || !inv_.conv_q_w ||
             !inv_.ssm_a || !inv_.ssm_dt_bias || !inv_.ssm_norm_w ||
             (inv_.has_moe_shortcut && (!inv_.hc_moe_read || !inv_.ffn_pre_exp_norm_w)))
@@ -349,6 +398,9 @@ namespace llaminar2
         const std::size_t ssm_elems = static_cast<std::size_t>(params_.h_local) * params_.d_k * params_.d_v;
         if (!device().is_gpu())
         {
+            const int live_rows = inv_.device_live_rows ? *inv_.device_live_rows : inv_.max_rows;
+            if (row == live_rows - 1)
+                return true;
             cpu::nemochonk::restoreGDPSnapshotRow(
                 inv_.conv_state, inv_.conv_snapshot, conv_elems,
                 inv_.ssm_state, inv_.ssm_snapshot, ssm_elems, row);
@@ -377,6 +429,50 @@ namespace llaminar2
         }
 #endif
         return false;
+    }
+
+    bool NemoChonkGDPMegakernelStage::planCPUVerifierStateRestoreRows(
+        const int *rows, int requests, std::vector<CPUVerifierStateRestorePlan> &plans)
+    {
+        if (device().is_gpu() || !params_.save_mtp_snapshot || !rows || requests != 1)
+            return false;
+        if (!bound_)
+            bindInvocation();
+        const int row = rows[0];
+        if (row < 0)
+        {
+            plans.push_back({.status = CPUVerifierStateRestorePlanStatus::NoOp});
+            return true;
+        }
+        const int live_rows = inv_.device_live_rows ? *inv_.device_live_rows : inv_.max_rows;
+        if (!inv_.conv_state || !inv_.conv_snapshot || !inv_.ssm_state || !inv_.ssm_snapshot ||
+            row >= live_rows || row >= params_.snapshot_slots)
+            return false;
+        if (row == live_rows - 1)
+        {
+            plans.push_back({
+                .status = CPUVerifierStateRestorePlanStatus::Ready,
+                .kind = CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit,
+            });
+            return true;
+        }
+        const std::size_t q_dim = static_cast<std::size_t>(params_.h_local) * params_.d_k;
+        const std::size_t v_dim = static_cast<std::size_t>(params_.h_local) * params_.d_v;
+        const std::size_t conv_elems = 3u * (q_dim + 3u * (q_dim + v_dim));
+        const std::size_t ssm_elems = static_cast<std::size_t>(params_.h_local) * params_.d_k * params_.d_v;
+        plans.push_back({
+            .status = CPUVerifierStateRestorePlanStatus::Ready,
+            .destination = inv_.conv_state,
+            .source = inv_.conv_snapshot + static_cast<std::size_t>(row) * conv_elems,
+            .bytes = conv_elems * sizeof(float),
+        });
+        plans.push_back({
+            .status = CPUVerifierStateRestorePlanStatus::Ready,
+            .destination = inv_.ssm_state,
+            .source = inv_.ssm_snapshot + static_cast<std::size_t>(row) * ssm_elems,
+            .bytes = ssm_elems * sizeof(float),
+        });
+        return true;
     }
 
     bool NemoChonkGDPMegakernelStage::restoreVerifierStateCaptureRowFromDeviceIndex(
@@ -435,7 +531,8 @@ namespace llaminar2
             bindInvocation();
         if (ctx->backendType() == ComputeBackendType::CPU)
         {
-            cpu::nemochonk::executeGDP(inv_);
+            const auto *sp = cpu_shortcut_ctx_.storage_cache ? &cpu_shortcut_ctx_ : nullptr;
+            cpu::nemochonk::executeGDP(inv_, sp);
             return true;
         }
 #ifdef HAVE_CUDA
@@ -533,6 +630,9 @@ namespace llaminar2
         inv_.kv_cache_only = params_.kv_cache_only;
         inv_.rms_eps = params_.rms_eps;
         inv_.ln_eps = params_.ln_eps;
+        inv_.verifier_serial_mode = params_.verifier_serial_mode;
+        cpu_shortcut_ctx_ = resolveCPUShortcutPrefetch(
+            params_.cpu_shortcut_prefetch, params_.layer_idx, params_.prepared_store, dev);
         bound_ = true;
     }
 
@@ -579,7 +679,13 @@ namespace llaminar2
             bindInvocation();
         if (ctx->backendType() == ComputeBackendType::CPU)
         {
-            cpu::nemochonk::executeMQADSA(inv_);
+            const auto *sp = cpu_shortcut_ctx_.storage_cache ? &cpu_shortcut_ctx_ : nullptr;
+            cpu::nemochonk::executeMQADSA(inv_, sp);
+            if (params_.cpu_kv_cache)
+            {
+                const int live_rows = inv_.device_live_rows ? *inv_.device_live_rows : inv_.max_rows;
+                params_.cpu_kv_cache->advanceExternalSequenceMetadata(0, live_rows);
+            }
             return true;
         }
 #ifdef HAVE_CUDA
@@ -624,6 +730,7 @@ namespace llaminar2
     {
         const DeviceId dev = params_.device;
         inv_ = nemochonk::FFNMoEMegakernelInvocation{};
+        cpu_storage_ctx_ = cpu::nemochonk::CPUFFNMoEStorageContext{};
         inv_.streams = resolveMutableFloatPtr(params_.streams, dev);
         inv_.attn_out = resolveConstFloatPtr(params_.attn_out, dev);
         inv_.shortcut_in = resolveConstFloatPtr(params_.shortcut_in, dev);
@@ -652,26 +759,42 @@ namespace llaminar2
             inv_.router_bias = resolveFP32ControlPtr(params_.router_bias, dev);
             inv_.latent_down = resolveNemoChonkMatrixDesc(params_.latent_down, params_.prepared_store, dev);
 
-            // Routed-expert descriptor tables are resolved and made resident by
-            // NemoChonkStageResidency at graph build time; the stage only binds them.
-            if (!params_.routed_up_table || !params_.routed_down_table)
-                throw std::invalid_argument("NemoChonkFFNMoEMegakernelStage L" + std::to_string(params_.layer_idx) +
-                                            " has no routed-expert descriptor tables (bind via NemoChonkStageResidency)");
-            inv_.routed_fast_q8_mxfp4 = params_.routed_fast_q8_mxfp4;
-            inv_.routed_fast_cuda_hot = params_.routed_fast_cuda_hot;
-            inv_.expert_intermediate = params_.resolved_expert_intermediate > 0
-                ? params_.resolved_expert_intermediate : params_.expert_intermediate;
-            if (dev.is_gpu())
+            const bool cpu_ssd_backed =
+                !dev.is_gpu() && params_.cpu_expert_storage_cache &&
+                params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx);
+            if (cpu_ssd_backed)
             {
-                if (!params_.routed_up_table->gpu_data_ptr() || !params_.routed_down_table->gpu_data_ptr())
-                    throw std::invalid_argument("NemoChonkFFNMoEMegakernelStage routed-expert tables are not device-resident");
-                inv_.routed_up_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_up_table->gpu_data_ptr());
-                inv_.routed_down_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_down_table->gpu_data_ptr());
+                cpu_storage_ctx_.storage_cache = params_.cpu_expert_storage_cache.get();
+                cpu_storage_ctx_.handoff = params_.cpu_shortcut_handoff.get();
+                cpu_storage_ctx_.layer_idx = params_.layer_idx;
+                cpu_storage_ctx_.next_moe_layer_idx = params_.next_moe_layer_idx;
+                cpu_storage_ctx_.access_phase = params_.cpu_access_phase;
+                inv_.expert_intermediate = params_.resolved_expert_intermediate > 0
+                    ? params_.resolved_expert_intermediate : params_.expert_intermediate;
             }
             else
             {
-                inv_.routed_up_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_up_table->raw_data());
-                inv_.routed_down_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_down_table->raw_data());
+                // Routed-expert descriptor tables are resolved and made resident by
+                // NemoChonkStageResidency at graph build time; the stage only binds them.
+                if (!params_.routed_up_table || !params_.routed_down_table)
+                    throw std::invalid_argument("NemoChonkFFNMoEMegakernelStage L" + std::to_string(params_.layer_idx) +
+                                                " has no routed-expert descriptor tables (bind via NemoChonkStageResidency)");
+                inv_.routed_fast_q8_mxfp4 = params_.routed_fast_q8_mxfp4;
+                inv_.routed_fast_cuda_hot = params_.routed_fast_cuda_hot;
+                inv_.expert_intermediate = params_.resolved_expert_intermediate > 0
+                    ? params_.resolved_expert_intermediate : params_.expert_intermediate;
+                if (dev.is_gpu())
+                {
+                    if (!params_.routed_up_table->gpu_data_ptr() || !params_.routed_down_table->gpu_data_ptr())
+                        throw std::invalid_argument("NemoChonkFFNMoEMegakernelStage routed-expert tables are not device-resident");
+                    inv_.routed_up_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_up_table->gpu_data_ptr());
+                    inv_.routed_down_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_down_table->gpu_data_ptr());
+                }
+                else
+                {
+                    inv_.routed_up_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_up_table->raw_data());
+                    inv_.routed_down_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_down_table->raw_data());
+                }
             }
         }
 
@@ -688,6 +811,7 @@ namespace llaminar2
         inv_.expert_scale = params_.expert_scale;
         inv_.expert_norm = params_.expert_norm;
         inv_.router_bias_on_logits = params_.router_bias_on_logits;
+        inv_.verifier_serial_mode = params_.verifier_serial_mode;
         if (!inv_.ffn_norm_w || (!inv_.is_mtp_plain_residual && (!inv_.hc_attn_mix || !inv_.hc_attn_write || !inv_.hc_ffn_read)))
             throw std::invalid_argument("NemoChonkFFNMoEMegakernelStage L" + std::to_string(params_.layer_idx) +
                                         " missing required FFN/HC weight pointer");
@@ -730,7 +854,8 @@ namespace llaminar2
             bindInvocation();
         if (ctx->backendType() == ComputeBackendType::CPU)
         {
-            cpu::nemochonk::executeFFNMoE(inv_);
+            const auto *sc = cpu_storage_ctx_.storage_cache ? &cpu_storage_ctx_ : nullptr;
+            cpu::nemochonk::executeFFNMoE(inv_, sc);
             return true;
         }
 #ifdef HAVE_CUDA
@@ -848,6 +973,11 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::CPU)
         {
             cpu::nemochonk::executeHeadMTP(inv_);
+            if (params_.cpu_kv_cache)
+            {
+                const int live_rows = inv_.device_live_rows ? *inv_.device_live_rows : inv_.max_rows;
+                params_.cpu_kv_cache->advanceExternalSequenceMetadata(0, live_rows);
+            }
             return true;
         }
 #ifdef HAVE_CUDA

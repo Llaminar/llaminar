@@ -3214,6 +3214,8 @@ namespace llaminar2::cpu::native_quantised
                              _MM_HINT_T1);
             }
 
+            const int next_chunk = (!use_nibble_lut && ci + 1 < chunk_count) ? (chunk + 1) : -1;
+
             if (n_cols < 64)
             {
                 // Tail chunk: kernel writes 64 floats, but only n_cols are valid.
@@ -3222,7 +3224,7 @@ namespace llaminar2::cpu::native_quantised
                 if (use_nibble_lut)
                     gemv_native_quantised_avx512_chunk_native(packed, A_q8, tmp, chunk, 0, K_blocks, decode_lut);
                 else
-                    gemv_native_quantised_avx512_chunk_non_nibble(packed, A_q8, tmp, chunk, 0, K_blocks);
+                    gemv_native_quantised_avx512_chunk_non_nibble(packed, A_q8, tmp, chunk, 0, K_blocks, false, 64, next_chunk);
                 std::memcpy(C + n_start, tmp, n_cols * sizeof(float));
             }
             else
@@ -3230,7 +3232,7 @@ namespace llaminar2::cpu::native_quantised
                 if (use_nibble_lut)
                     gemv_native_quantised_avx512_chunk_native(packed, A_q8, C + n_start, chunk, 0, K_blocks, decode_lut);
                 else
-                    gemv_native_quantised_avx512_chunk_non_nibble(packed, A_q8, C + n_start, chunk, 0, K_blocks);
+                    gemv_native_quantised_avx512_chunk_non_nibble(packed, A_q8, C + n_start, chunk, 0, K_blocks, false, 64, next_chunk);
             }
         }
     }
@@ -3750,30 +3752,37 @@ namespace llaminar2::cpu::native_quantised
                     std::memcpy(local_q8, A_q8, static_cast<size_t>(start) * sizeof(Q8_1Block));
                 a_ptr = local_q8;
             }
-#pragma omp for schedule(static)
-            for (int block_idx = 0; block_idx < total_blocks; ++block_idx)
+            const int tid = omp_get_thread_num();
+            const int b_base = total_blocks / nt;
+            const int b_rem = total_blocks % nt;
+            const int b_begin = tid * b_base + std::min(tid, b_rem);
+            const int b_end = b_begin + b_base + (tid < b_rem ? 1 : 0);
+            if (b_begin < b_end)
             {
-                int chunk_start = block_idx * n_block_chunks;
-                int chunk_count = std::min(n_block_chunks, N_chunks - chunk_start);
-
-                if (use_avx512)
+                const int c_begin = b_begin * n_block_chunks;
+                const int c_end = std::min(N_chunks, b_end * n_block_chunks);
+                const int c_count = c_end - c_begin;
+                if (c_count > 0)
                 {
+                    if (use_avx512)
+                    {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                    gemv_native_quantised_avx512_block(packed, a_ptr, C,
-                                                  chunk_start, chunk_count, K_blocks, N,
-                                                  decode_lut_512);
+                        gemv_native_quantised_avx512_block(packed, a_ptr, C,
+                                                      c_begin, c_count, K_blocks, N,
+                                                      decode_lut_512);
 #endif
-                }
-                else
-                {
-                    gemv_avx2_block(packed, a_ptr, C,
-                                    chunk_start, chunk_count, K_blocks, N,
-                                    decode_lut_256);
+                    }
+                    else
+                    {
+                        gemv_avx2_block(packed, a_ptr, C,
+                                        c_begin, c_count, K_blocks, N,
+                                        decode_lut_256);
+                    }
                 }
             }
         };
 
-        OMP_WORKSHARE_REGION(do_gemv);
+        OMP_WORKSHARE_REGION_SYNC(do_gemv);
     }
 
     // =========================================================================
@@ -9416,6 +9425,30 @@ namespace llaminar2::cpu::native_quantised
                                 }
                                 else
                                 {
+                                    const uint8_t *next_chunk_data = nullptr;
+                                    if (chunk_offset + 1 < chunk_count)
+                                    {
+                                        next_chunk_data = packed.interleavedBase() + packed.blockOffset(chunk + 1, 0);
+                                    }
+                                    else if (plan.rows == 1 && (task + 1u) < total_full_k_tasks &&
+                                             ((task + 1u) % workshare_chunk) != 0u)
+                                    {
+                                        const size_t next_task = task + 1u;
+                                        int np = projection;
+                                        while (np + 1 < num_descs && next_task >= full_k_task_ends[static_cast<size_t>(np)])
+                                            ++np;
+                                        const auto &nplan = plans[static_cast<size_t>(np)];
+                                        const auto *npk = descs[np].packed;
+                                        if (nplan.rows == 1 && npk &&
+                                            npk->interleaved_block_stride == packed.interleaved_block_stride &&
+                                            npk->blocks_per_row == packed.blocks_per_row)
+                                        {
+                                            const size_t nprior = np == 0 ? 0u : full_k_task_ends[static_cast<size_t>(np - 1)];
+                                            const int nchunk = static_cast<int>(next_task - nprior) * nplan.n_block_chunks;
+                                            if (nchunk < nplan.n_chunks)
+                                                next_chunk_data = npk->interleavedBase() + npk->blockOffset(nchunk, 0);
+                                        }
+                                    }
                                     gemv_native_quantised_avx512_chunk_non_nibble(
                                         packed,
                                         row_input[0],
@@ -9423,7 +9456,10 @@ namespace llaminar2::cpu::native_quantised
                                         chunk,
                                         kb_start,
                                         kb_end,
-                                        /*accumulate=*/kb_start > 0);
+                                        /*accumulate=*/kb_start > 0,
+                                        64,
+                                        -1,
+                                        next_chunk_data);
                                 }
 #endif
                             }
@@ -9463,6 +9499,31 @@ namespace llaminar2::cpu::native_quantised
                                         decode_lut,
                                         /*accumulate=*/kb_start > 0);
                                 else
+                                {
+                                    const uint8_t *next_chunk_data = nullptr;
+                                    if (chunk_offset + 1 < chunk_count)
+                                    {
+                                        next_chunk_data = packed.interleavedBase() + packed.blockOffset(chunk + 1, 0);
+                                    }
+                                    else if (plan.rows == 1 && (task + 1u) < total_full_k_tasks &&
+                                             ((task + 1u) % workshare_chunk) != 0u)
+                                    {
+                                        const size_t next_task = task + 1u;
+                                        int np = projection;
+                                        while (np + 1 < num_descs && next_task >= full_k_task_ends[static_cast<size_t>(np)])
+                                            ++np;
+                                        const auto &nplan = plans[static_cast<size_t>(np)];
+                                        const auto *npk = descs[np].packed;
+                                        if (nplan.rows == 1 && npk &&
+                                            npk->interleaved_block_stride == packed.interleaved_block_stride &&
+                                            npk->blocks_per_row == packed.blocks_per_row)
+                                        {
+                                            const size_t nprior = np == 0 ? 0u : full_k_task_ends[static_cast<size_t>(np - 1)];
+                                            const int nchunk = static_cast<int>(next_task - nprior) * nplan.n_block_chunks;
+                                            if (nchunk < nplan.n_chunks)
+                                                next_chunk_data = npk->interleavedBase() + npk->blockOffset(nchunk, 0);
+                                        }
+                                    }
                                     gemv_avx2_chunk_non_nibble(
                                         packed,
                                         row_input[0],
@@ -9470,7 +9531,10 @@ namespace llaminar2::cpu::native_quantised
                                         chunk,
                                         kb_start,
                                         kb_end,
-                                        /*accumulate=*/kb_start > 0);
+                                        /*accumulate=*/kb_start > 0,
+                                        64,
+                                        next_chunk_data);
+                                }
                             }
 
                             if (valid_columns < 64)

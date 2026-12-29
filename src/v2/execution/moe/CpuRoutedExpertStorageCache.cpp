@@ -659,7 +659,8 @@ MoERoutedExpertStorageLayerSpec CpuRoutedExpertStorageCacheGeometry::makeLayerSp
     TensorType gate_type,
     TensorType up_type,
     TensorType down_type,
-    CPUProjectionNumericalPolicy numerical_policy)
+    CPUProjectionNumericalPolicy numerical_policy,
+    bool has_gate)
 {
     if (layer_idx < 0 || num_experts <= 0 || d_model <= 0 || expert_intermediate <= 0 || top_k <= 0)
         throw std::invalid_argument("makeLayerSpec requires valid positive MoE layer geometry");
@@ -670,21 +671,24 @@ MoERoutedExpertStorageLayerSpec CpuRoutedExpertStorageCacheGeometry::makeLayerSp
     spec.d_model = d_model;
     spec.expert_intermediate = expert_intermediate;
     spec.top_k = top_k;
+    spec.has_gate = has_gate;
     spec.numerical_policy = numerical_policy;
 
-    spec.gate_name = prefix + "ffn_gate_exps.weight";
+    spec.gate_name = has_gate ? (prefix + "ffn_gate_exps.weight") : std::string{};
     spec.up_name = prefix + "ffn_up_exps.weight";
     spec.down_name = prefix + "ffn_down_exps.weight";
 
-    spec.gate_type = gate_type;
+    spec.gate_type = has_gate ? gate_type : TensorType::FP32;
     spec.up_type = up_type;
     spec.down_type = down_type;
 
-    spec.gate_raw_bytes_per_expert = rawExpertMatrixBytes(spec.gate_type, expert_intermediate, d_model);
+    spec.gate_raw_bytes_per_expert = has_gate
+        ? rawExpertMatrixBytes(spec.gate_type, expert_intermediate, d_model) : 0u;
     spec.up_raw_bytes_per_expert = rawExpertMatrixBytes(spec.up_type, expert_intermediate, d_model);
     spec.down_raw_bytes_per_expert = rawExpertMatrixBytes(spec.down_type, d_model, expert_intermediate);
 
-    spec.gate_prepared_bytes_per_expert = preparedExpertMatrixBytes(spec.gate_type, expert_intermediate, d_model);
+    spec.gate_prepared_bytes_per_expert = has_gate
+        ? preparedExpertMatrixBytes(spec.gate_type, expert_intermediate, d_model) : 0u;
     spec.up_prepared_bytes_per_expert = preparedExpertMatrixBytes(spec.up_type, expert_intermediate, d_model);
     spec.down_prepared_bytes_per_expert = preparedExpertMatrixBytes(spec.down_type, d_model, expert_intermediate);
     return spec;
@@ -712,25 +716,33 @@ std::vector<MoERoutedExpertStorageLayerSpec> CpuRoutedExpertStorageCacheGeometry
         const std::string gate_name = prefix + "ffn_gate_exps.weight";
         const std::string up_name = prefix + "ffn_up_exps.weight";
         const std::string down_name = prefix + "ffn_down_exps.weight";
-        if (!loader.hasTensor(gate_name) || !loader.hasTensor(up_name) || !loader.hasTensor(down_name))
+        if (!loader.hasTensor(up_name) || !loader.hasTensor(down_name))
             continue;
+        const bool has_gate = loader.hasTensor(gate_name);
 
-        const auto gate_geom = loader.nativeWeightSourceGeometry(gate_name);
         const auto up_geom = loader.nativeWeightSourceGeometry(up_name);
         const auto down_geom = loader.nativeWeightSourceGeometry(down_name);
+        const TensorType gate_type = has_gate
+            ? loader.nativeWeightSourceGeometry(gate_name).original_type
+            : TensorType::FP32;
+        const int layer_d_in = (!up_geom.original_shape.empty() && up_geom.original_shape[0] > 0u)
+            ? static_cast<int>(up_geom.original_shape[0])
+            : d_model;
 
         auto spec = makeLayerSpec(
             layer_idx,
             num_experts,
-            d_model,
+            layer_d_in,
             expert_intermediate,
             top_k,
-            gate_geom.original_type,
+            gate_type,
             up_geom.original_type,
             down_geom.original_type,
-            numerical_policy);
+            numerical_policy,
+            has_gate);
 
-        spec.gate_file = loader.nativeWeightSourceFileLocation(gate_name);
+        if (has_gate)
+            spec.gate_file = loader.nativeWeightSourceFileLocation(gate_name);
         spec.up_file = loader.nativeWeightSourceFileLocation(up_name);
         spec.down_file = loader.nativeWeightSourceFileLocation(down_name);
 
@@ -842,14 +854,22 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolve
         {
             throw std::invalid_argument("Invalid routed-expert layer spec in storage cache geometry");
         }
-        if (layer.gate_raw_bytes_per_expert == 0)
-            layer.gate_raw_bytes_per_expert = rawExpertMatrixBytes(layer.gate_type, layer.expert_intermediate, layer.d_model);
+        if (layer.has_gate)
+        {
+            if (layer.gate_raw_bytes_per_expert == 0)
+                layer.gate_raw_bytes_per_expert = rawExpertMatrixBytes(layer.gate_type, layer.expert_intermediate, layer.d_model);
+            if (layer.gate_prepared_bytes_per_expert == 0)
+                layer.gate_prepared_bytes_per_expert = preparedExpertMatrixBytes(layer.gate_type, layer.expert_intermediate, layer.d_model);
+        }
+        else
+        {
+            layer.gate_raw_bytes_per_expert = 0u;
+            layer.gate_prepared_bytes_per_expert = 0u;
+        }
         if (layer.up_raw_bytes_per_expert == 0)
             layer.up_raw_bytes_per_expert = rawExpertMatrixBytes(layer.up_type, layer.expert_intermediate, layer.d_model);
         if (layer.down_raw_bytes_per_expert == 0)
             layer.down_raw_bytes_per_expert = rawExpertMatrixBytes(layer.down_type, layer.d_model, layer.expert_intermediate);
-        if (layer.gate_prepared_bytes_per_expert == 0)
-            layer.gate_prepared_bytes_per_expert = preparedExpertMatrixBytes(layer.gate_type, layer.expert_intermediate, layer.d_model);
         if (layer.up_prepared_bytes_per_expert == 0)
             layer.up_prepared_bytes_per_expert = preparedExpertMatrixBytes(layer.up_type, layer.expert_intermediate, layer.d_model);
         if (layer.down_prepared_bytes_per_expert == 0)
@@ -861,18 +881,19 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolve
         max_repack_scratch_bytes = std::max(
             max_repack_scratch_bytes,
             std::max({
-                repackScratchBytesForMatrix(layer.gate_type, layer.expert_intermediate, layer.d_model),
+                layer.has_gate ? repackScratchBytesForMatrix(layer.gate_type, layer.expert_intermediate, layer.d_model) : std::size_t{0},
                 repackScratchBytesForMatrix(layer.up_type, layer.expert_intermediate, layer.d_model),
                 repackScratchBytesForMatrix(layer.down_type, layer.d_model, layer.expert_intermediate),
             }));
         total_logical_experts += static_cast<std::size_t>(layer.num_experts);
 
-        // Find or create exact size class for this layer's (gate, up, down, d_model, F, policy).
+        // Find or create exact size class for this layer's (has_gate, gate, up, down, d_model, F, policy).
         std::size_t cls_idx = geom.classes_.size();
         for (std::size_t c = 0; c < geom.classes_.size(); ++c)
         {
             const auto &cls = geom.classes_[c];
-            if (cls.gate_type == layer.gate_type &&
+            if (cls.has_gate == layer.has_gate &&
+                (!layer.has_gate || cls.gate_type == layer.gate_type) &&
                 cls.up_type == layer.up_type &&
                 cls.down_type == layer.down_type &&
                 cls.d_model == layer.d_model &&
@@ -886,13 +907,16 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolve
         if (cls_idx == geom.classes_.size())
         {
             SizeClass cls;
-            cls.gate_type = layer.gate_type;
+            cls.has_gate = layer.has_gate;
+            cls.gate_type = layer.has_gate ? layer.gate_type : TensorType::FP32;
             cls.up_type = layer.up_type;
             cls.down_type = layer.down_type;
             cls.d_model = layer.d_model;
             cls.expert_intermediate = layer.expert_intermediate;
             cls.numerical_policy = layer.numerical_policy;
-            cls.gate_alloc_bytes = placement.physicalBytes<std::uint8_t>(layer.gate_prepared_bytes_per_expert);
+            cls.gate_alloc_bytes = layer.has_gate
+                ? placement.physicalBytes<std::uint8_t>(layer.gate_prepared_bytes_per_expert)
+                : 0u;
             cls.up_alloc_bytes = placement.physicalBytes<std::uint8_t>(layer.up_prepared_bytes_per_expert);
             cls.down_alloc_bytes = placement.physicalBytes<std::uint8_t>(layer.down_prepared_bytes_per_expert);
             cls.slot_alloc_bytes = cls.gate_alloc_bytes + cls.up_alloc_bytes + cls.down_alloc_bytes;
@@ -1172,7 +1196,7 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::bindLoa
     CpuRoutedExpertStorageCacheGeometry bound = *this;
     for (auto &layer : bound.layers_)
     {
-        if (!loader.hasTensor(layer.gate_name) ||
+        if ((layer.has_gate && !loader.hasTensor(layer.gate_name)) ||
             !loader.hasTensor(layer.up_name) ||
             !loader.hasTensor(layer.down_name))
         {
@@ -1180,7 +1204,10 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::bindLoa
                 "Planned CPU SSD storage cache layer " + std::to_string(layer.layer_idx) +
                 " tensors are absent from the open model loader");
         }
-        layer.gate_file = loader.nativeWeightSourceFileLocation(layer.gate_name);
+        if (layer.has_gate)
+            layer.gate_file = loader.nativeWeightSourceFileLocation(layer.gate_name);
+        else
+            layer.gate_file.reset();
         layer.up_file = loader.nativeWeightSourceFileLocation(layer.up_name);
         layer.down_file = loader.nativeWeightSourceFileLocation(layer.down_name);
     }
@@ -1511,8 +1538,11 @@ struct CpuRoutedExpertStorageCache::Impl final
                 auto &slot = slots[next_slot];
                 slot.slot_index = next_slot;
                 slot.class_idx = static_cast<std::uint32_t>(c);
-                slot.gate = allocateMatrixSlot(
-                    cls.gate_type, cls.expert_intermediate, cls.d_model, cls.numerical_policy, slot_placement);
+                if (cls.has_gate)
+                {
+                    slot.gate = allocateMatrixSlot(
+                        cls.gate_type, cls.expert_intermediate, cls.d_model, cls.numerical_policy, slot_placement);
+                }
                 slot.up = allocateMatrixSlot(
                     cls.up_type, cls.expert_intermediate, cls.d_model, cls.numerical_policy, slot_placement);
                 slot.down = allocateMatrixSlot(
@@ -2953,9 +2983,12 @@ struct CpuRoutedExpertStorageCache::Impl final
             const auto &spec = geometry.layers()[compact];
             auto &slot = slots[job->slot_index];
 
-            materializeMatrixIntoSlot(
-                slot.gate, spec.gate_name, spec.gate_file, job->layer_idx, job->expert_id,
-                "gate", spec.gate_raw_bytes_per_expert, scratch, io_ns, repack_ns, bytes_read);
+            if (spec.has_gate)
+            {
+                materializeMatrixIntoSlot(
+                    slot.gate, spec.gate_name, spec.gate_file, job->layer_idx, job->expert_id,
+                    "gate", spec.gate_raw_bytes_per_expert, scratch, io_ns, repack_ns, bytes_read);
+            }
             materializeMatrixIntoSlot(
                 slot.up, spec.up_name, spec.up_file, job->layer_idx, job->expert_id,
                 "up", spec.up_raw_bytes_per_expert, scratch, io_ns, repack_ns, bytes_read);
@@ -3123,7 +3156,8 @@ struct CpuRoutedExpertStorageCache::Impl final
                         ++mats_prepared;
                     };
 
-                    prepOne(slot.gate, spec.gate_name, spec.gate_file, "gate", spec.gate_raw_bytes_per_expert);
+                    if (spec.has_gate)
+                        prepOne(slot.gate, spec.gate_name, spec.gate_file, "gate", spec.gate_raw_bytes_per_expert);
                     prepOne(slot.up, spec.up_name, spec.up_file, "up", spec.up_raw_bytes_per_expert);
                     prepOne(slot.down, spec.down_name, spec.down_file, "down", spec.down_raw_bytes_per_expert);
                 }
@@ -3708,6 +3742,7 @@ struct CpuRoutedExpertStorageCache::Impl final
                 job->slot_index = *victim;
                 job->is_speculative = is_speculative;
                 job->is_exact_prefetch = !is_speculative;
+                job->remaining_mats = geometry.layers()[compact].has_gate ? 3 : 2;
                 job->target_step = candidate_step;
 
                 inflight.emplace(key, job);
@@ -3786,6 +3821,7 @@ struct CpuRoutedExpertStorageCache::Impl final
             job->slot_index = *victim;
             job->is_speculative = true;
             job->is_exact_prefetch = false;
+            job->remaining_mats = spec.has_gate ? 3 : 2;
             job->target_step = cand.step;
 
             inflight.emplace(key, job);
@@ -4284,6 +4320,7 @@ CpuRoutedExpertStorageCache::SplitExpertAcquisition CpuRoutedExpertStorageCache:
             job->is_speculative = false;
             job->is_exact_prefetch = false;
             job->promoted_to_demand = true;
+            job->remaining_mats = impl_->geometry.layers()[compact].has_gate ? 3 : 2;
             job->target_step = impl_->hopt_step;
 
             impl_->inflight.emplace(key, job);
@@ -4587,6 +4624,7 @@ CpuRoutedExpertStorageCache::PinnedExpertBatch CpuRoutedExpertStorageCache::acqu
             job->is_speculative = false;
             job->is_exact_prefetch = false;
             job->promoted_to_demand = true;
+            job->remaining_mats = impl_->geometry.layers()[compact].has_gate ? 3 : 2;
             job->target_step = impl_->hopt_step;
 
             impl_->inflight.emplace(key, job);

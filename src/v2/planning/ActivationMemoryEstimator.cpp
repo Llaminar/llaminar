@@ -23,6 +23,9 @@
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
+#include "models/nemochonk/NemoChonkBufferLayout.h"
+#include "models/nemochonk/NemoChonkSchema.h"
+#include "kernels/nemochonk/NemoChonkMegakernelABI.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
 #include "models/qwen/Qwen2Schema.h"
 #include "config/GDNHeadAssignment.h"
@@ -282,11 +285,84 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
 
     // Admission must start from the same model schema as the participant graph.
     // DeepSeek shares the MoE roles, not the hybrid decoder's attention or GDN roots.
-    const bool hybrid = !profile.deepseek_v4 && (profile.flash_next ||
+    const bool is_nemochonk = (profile.architecture == "nemochonk");
+    const bool hybrid = !profile.deepseek_v4 && !is_nemochonk && (profile.flash_next ||
         hasHybridRecurrentLayer(profile, 0, std::max(0, profile.n_layers - 1)));
     GraphSchema schema = profile.deepseek_v4 ? DeepSeekV4SchemaFactory{}.createSchema()
+        : is_nemochonk ? NemoChonkSchemaFactory{}.createSchema()
         : !hybrid ? Qwen2SchemaFactory{}.createSchema()
         : profile.expert_count > 0 ? Qwen35MoESchemaFactory{}.createSchema() : Qwen35SchemaFactory{}.createSchema();
+    if (is_nemochonk)
+    {
+        for (const auto &decl : nemoChonkBufferDeclarations())
+        {
+            const auto it = std::find_if(schema.layer_buffers.begin(), schema.layer_buffers.end(),
+                                         [&](const BufferSpec &b) { return b.name == decl.spec.name; });
+            if (it == schema.layer_buffers.end())
+                schema.layer_buffers.push_back(decl.spec);
+            resolver.buffer_name_to_id[decl.spec.name] = decl.id;
+        }
+        const int tp = std::max(1, geometry.total_shards);
+        const int H = std::max(1, profile.d_model);
+        const int gdp_heads = profile.gdn_group_count > 0 ? profile.gdn_group_count : 24;
+        const int gdp_dk = profile.gdn_state_size > 0 ? profile.gdn_state_size : 128;
+        const int gdp_dv = (profile.gdn_inner_size > 0 && gdp_heads > 0)
+            ? std::max(1, profile.gdn_inner_size / gdp_heads) : 64;
+        const int h_local = std::max(1, gdp_heads / tp);
+        const int local_ch = h_local * (gdp_dk + 3 * (gdp_dk + gdp_dv));
+        const int qh_local = std::max(1, geometry.local_n_heads > 0 ? geometry.local_n_heads : (profile.n_heads / tp));
+        const int head_dim = profile.head_dim > 0 ? profile.head_dim : 256;
+        const int F_dense = std::max(1, geometry.local_d_ff > 0 ? geometry.local_d_ff : (profile.d_ff / tp));
+        const int F_exp = std::max(1, profile.expert_feed_forward_length);
+        const int F_sh = std::max(1, (profile.expert_shared_feed_forward_length > 0
+            ? profile.expert_shared_feed_forward_length : F_exp) / tp);
+        int d_latent = 768;
+        int idx_heads = 4;
+        int idx_dim = 128;
+        const int idx_top_k = 2048;
+        const int first_l = std::max(0, geometry.first_layer);
+        const int main_layers = std::max(1, profile.mainLayerCount());
+        const int last_l = geometry.last_layer < 0
+            ? (main_layers - 1) : std::min(geometry.last_layer, main_layers - 1);
+        int num_gdp = 0;
+        for (const auto &tensor : profile.tensors)
+        {
+            if (tensor.name.ends_with(".ffn_latent_down.weight") && tensor.K > 0)
+                d_latent = static_cast<int>(tensor.elements / tensor.K);
+            else if (tensor.name.ends_with(".indexer.attn_k.weight") && tensor.K > 0)
+                idx_dim = static_cast<int>(tensor.elements / tensor.K);
+            else if (tensor.name.ends_with(".indexer.proj.weight") && tensor.K > 0)
+                idx_heads = static_cast<int>(tensor.elements / tensor.K);
+            else if (tensor.layer_index >= first_l && tensor.layer_index <= last_l &&
+                     tensor.name.ends_with(".ssm_a.weight"))
+                ++num_gdp;
+        }
+        const int interval_layers = std::max(1, last_l - first_l + 1);
+        const int num_mqa = std::max(0, interval_layers - num_gdp);
+        const int max_ctx = std::max(1, geometry.context_tokens > 0 ? geometry.context_tokens : profile.max_seq_len);
+        const int max_rows = std::max(1, static_cast<int>(rows));
+        std::size_t scratch_bytes = 0;
+        scratch_bytes = std::max(scratch_bytes, nemochonk::gdpScratchBytes(max_rows, H, h_local, gdp_dk, gdp_dv));
+        scratch_bytes = std::max(scratch_bytes, nemochonk::mqaDsaScratchBytes(
+            max_rows, H, qh_local, head_dim, idx_heads, idx_dim, max_ctx, idx_top_k));
+        scratch_bytes = std::max(scratch_bytes, nemochonk::ffnMoeScratchBytes(
+            max_rows, H, true, F_sh, d_latent, std::max(1, profile.expert_count),
+            std::max(1, profile.expert_used_count), F_exp));
+        scratch_bytes = std::max(scratch_bytes, nemochonk::ffnMoeScratchBytes(max_rows, H, false, F_dense, 0, 0, 0, 0));
+        scratch_bytes = std::max(scratch_bytes, nemochonk::headMtpScratchBytes(max_rows, H, d_latent));
+        scratch_bytes = std::max<std::size_t>(scratch_bytes, 4096u);
+        const std::size_t scratch_words = (scratch_bytes + sizeof(std::int32_t) - 1) / sizeof(std::int32_t);
+        const int snapshot_slots = geometry.retained_mtp_candidate_rows > 0
+            ? std::clamp(geometry.mtp_target_query_rows, 2, 16) : 1;
+        formulas["nemochonk_fused_ar_width"] = static_cast<std::size_t>(H + d_latent);
+        formulas["nemochonk_scratch_words"] = scratch_words;
+        formulas["nemochonk_gdp_layers"] = static_cast<std::size_t>(std::max(1, num_gdp));
+        formulas["nemochonk_gdp_snapshot_slots"] = static_cast<std::size_t>(snapshot_slots);
+        formulas["nemochonk_gdp_local_heads"] = static_cast<std::size_t>(h_local);
+        formulas["nemochonk_gdp_local_channels"] = static_cast<std::size_t>(local_ch);
+        formulas["nemochonk_mqa_cache_layers"] = static_cast<std::size_t>(std::max(1, num_mqa + 1));
+        formulas["nemochonk_max_seq_len"] = static_cast<std::size_t>(max_ctx);
+    }
     if (hybrid)
     {
         if (profile.gdn_state_size <= 0 || profile.gdn_group_count <= 0 ||

@@ -247,7 +247,7 @@ namespace llaminar2::cpu::native_quantised::avx2_cache_plan
     {
         const size_t stride = (block_stride >= 256u) ? block_stride : size_t{256u};
         const size_t l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{256u * 1024u};
-        const size_t target_bytes = (l2 >= size_t{1536u * 1024u}) ? size_t{8704u}
+        const size_t target_bytes = (l2 >= size_t{1536u * 1024u}) ? size_t{17408u}
                                   : (l2 >= size_t{512u * 1024u})  ? size_t{4352u}
                                                                   : size_t{3072u};
         const int dist = static_cast<int>((target_bytes + stride / 2u) / stride);

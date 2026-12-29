@@ -6,8 +6,14 @@
  */
 #include <gtest/gtest.h>
 
+#include "backends/BackendManager.h"
+#include "execution/compute_stages/stages/nemochonk/NemoChonkMegakernelStages.h"
+#include "kernels/cpu/CPURingKVCache.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/nemochonk/NemoChonkMegakernelABI.h"
 #include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
+#include "tensors/FP16Utils.h"
+#include "tensors/Tensors.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/nemochonk/CUDANemoChonkMegakernels.h"
 #include "backends/GPUDeviceProcessLifetime.h"
@@ -26,6 +32,9 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#if defined(__F16C__)
+#include <immintrin.h>
+#endif
 
 namespace llaminar2::nemochonk::test
 {
@@ -2033,6 +2042,537 @@ namespace llaminar2::nemochonk::test
                 expectBitwiseEqual(gpu_out1, d_out.download<float>(c.M * H), l_serial.c_str());
             }
 #endif
+        }
+    }
+
+    namespace
+    {
+        using cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+        using cpu::native_quantised::CPUNativeQuantisedPackedWeights;
+
+        struct PackedCPUMatrix
+        {
+            std::unique_ptr<CPUNativeQuantisedGemmKernel> kernel;
+            MatrixDesc desc{};
+        };
+
+        PackedCPUMatrix makePackedQ8Matrix(int N, int K, std::mt19937 &rng)
+        {
+            const std::size_t blocks_per_row = static_cast<std::size_t>(K) / 32u;
+            const std::size_t row_bytes = blocks_per_row * 34u;
+            std::vector<std::uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
+            std::uniform_real_distribution<float> sdist(0.002f, 0.015f);
+            std::uniform_int_distribution<int> qdist(-48, 48);
+            for (int r = 0; r < N; ++r)
+            {
+                std::uint8_t *rp = raw.data() + static_cast<std::size_t>(r) * row_bytes;
+                for (std::size_t b = 0; b < blocks_per_row; ++b)
+                {
+                    const std::uint16_t d = fp32_to_fp16(sdist(rng));
+                    std::memcpy(rp + b * 34u, &d, 2u);
+                    auto *qs = reinterpret_cast<std::int8_t *>(rp + b * 34u + 2u);
+                    for (int i = 0; i < 32; ++i)
+                        qs[i] = static_cast<std::int8_t>(qdist(rng));
+                }
+            }
+            Q8_0Tensor q8({static_cast<std::size_t>(N), static_cast<std::size_t>(K)}, raw);
+            PackedCPUMatrix out;
+            out.kernel = std::make_unique<CPUNativeQuantisedGemmKernel>(
+                &q8, 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+            const auto *packed = out.kernel->exportCPUNativeQuantisedPackedWeights();
+            EXPECT_NE(packed, nullptr);
+            out.desc.encoding = MatrixEncoding::CPUNativeQuantised;
+            out.desc.floating_data = packed;
+            out.desc.rows = N;
+            out.desc.cols = K;
+            return out;
+        }
+
+        PackedCPUMatrix makePackedMXFP4Matrix(int N, int K, std::mt19937 &rng)
+        {
+            const std::size_t blocks_per_row = static_cast<std::size_t>(K) / 32u;
+            const std::size_t row_bytes = blocks_per_row * sizeof(MXFP4Block);
+            std::vector<std::uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
+            std::uniform_int_distribution<int> edist(121, 130);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            for (int r = 0; r < N; ++r)
+            {
+                std::uint8_t *rp = raw.data() + static_cast<std::size_t>(r) * row_bytes;
+                for (std::size_t b = 0; b < blocks_per_row; ++b)
+                {
+                    MXFP4Block blk{};
+                    blk.e = static_cast<std::uint8_t>(edist(rng));
+                    for (int i = 0; i < 16; ++i)
+                        blk.qs[i] = static_cast<std::uint8_t>(bdist(rng));
+                    std::memcpy(rp + b * sizeof(MXFP4Block), &blk, sizeof(blk));
+                }
+            }
+            MXFP4Tensor mxfp4({static_cast<std::size_t>(N), static_cast<std::size_t>(K)}, raw);
+            PackedCPUMatrix out;
+            out.kernel = std::make_unique<CPUNativeQuantisedGemmKernel>(
+                &mxfp4, 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+            const auto *packed = out.kernel->exportCPUNativeQuantisedPackedWeights();
+            EXPECT_NE(packed, nullptr);
+            out.desc.encoding = MatrixEncoding::CPUNativeQuantised;
+            out.desc.floating_data = packed;
+            out.desc.rows = N;
+            out.desc.cols = K;
+            return out;
+        }
+    } // namespace
+
+    TEST(NemoChonkMegakernelReplay, CPU_NativeQuantised_AllFourMegakernels_M4VerifierVsSerialM1_0ULP)
+    {
+        initCPUBackend(-1);
+        std::mt19937 rng(777);
+        constexpr int M = 4;
+        constexpr int H = 256;
+        constexpr int hl = 4;
+        constexpr int dk = 128;
+        constexpr int dv = 64;
+        constexpr int q_dim = hl * dk;
+        constexpr int v_dim = hl * dv;
+        constexpr int local_ch = q_dim + 3 * (q_dim + v_dim);
+        constexpr int D_latent = 128;
+        constexpr int F_sh = 256;
+        constexpr int F_exp = 192;
+        constexpr int E = 12;
+        constexpr int K_top = 4;
+        constexpr int qh = 4;
+        constexpr int hd = 128;
+        constexpr int mqa_q_dim = qh * hd;
+        constexpr int idx_h = 4;
+        constexpr int idx_d = 64;
+        constexpr int max_ctx = 64;
+        constexpr int past = 12;
+
+        std::vector<std::uint8_t> scratch_buf(16u * 1024u * 1024u, 0u);
+
+        // 1. GDP megakernel: mixed Q8_0 (Q/K/V/G/wo) + FP32 (ssm_alpha/ssm_beta) inside retained OMP team
+        {
+            auto embed = randVec(M * H, rng);
+            auto hc_attn_read = randVec(3, rng, 0.5f);
+            auto attn_norm = randVec(H, rng, 1.0f);
+            auto wq = makePackedQ8Matrix(q_dim, H, rng);
+            PackedCPUMatrix wk[3], wv[3];
+            std::vector<float> ssm_beta[3], conv_k[3], conv_v[3];
+            for (int p = 0; p < 3; ++p)
+            {
+                wk[p] = makePackedQ8Matrix(q_dim, H, rng);
+                wv[p] = makePackedQ8Matrix(v_dim, H, rng);
+                ssm_beta[p] = randVec(hl * H, rng, 0.08f);
+                conv_k[p] = randVec(q_dim * 4, rng, 0.2f);
+                conv_v[p] = randVec(v_dim * 4, rng, 0.2f);
+            }
+            auto wg = makePackedQ8Matrix(v_dim, H, rng);
+            auto ssm_alpha = randVec(hl * H, rng, 0.08f);
+            auto wo = makePackedQ8Matrix(H, v_dim, rng);
+            auto conv_q = randVec(q_dim * 4, rng, 0.2f);
+            auto ssm_a = randVec(hl, rng, 0.5f);
+            for (auto &a : ssm_a) a = -std::fabs(a) - 0.1f;
+            auto ssm_dt = randVec(hl, rng, 0.2f);
+            auto ssm_norm = randVec(v_dim, rng, 1.0f);
+            auto init_conv = randVec(3 * local_ch, rng, 0.1f);
+            auto init_ssm = randVec(hl * dk * dv, rng, 0.05f);
+
+            std::vector<float> v_streams(M * 3 * H, 0.0f), v_out(M * H, 0.0f);
+            auto v_conv = init_conv, v_ssm = init_ssm;
+            GDPMegakernelInvocation v_inv{};
+            v_inv.prev_epilogue.kind = PrevEpilogueKind::InitWideResFromEmbed;
+            v_inv.prev_epilogue.prev_ar_buf = embed.data();
+            v_inv.streams = v_streams.data();
+            v_inv.mixer_out = v_out.data();
+            v_inv.scratch = scratch_buf.data();
+            v_inv.scratch_bytes = scratch_buf.size();
+            v_inv.hc_attn_read = hc_attn_read.data();
+            v_inv.attn_norm_w = attn_norm.data();
+            v_inv.wq = wq.desc;
+            v_inv.wg = wg.desc;
+            v_inv.ssm_alpha = fp32Desc(ssm_alpha.data(), hl, H);
+            v_inv.wo = wo.desc;
+            v_inv.conv_q_w = conv_q.data();
+            for (int p = 0; p < 3; ++p)
+            {
+                v_inv.wk[p] = wk[p].desc;
+                v_inv.wv[p] = wv[p].desc;
+                v_inv.ssm_beta[p] = fp32Desc(ssm_beta[p].data(), hl, H);
+                v_inv.conv_k_w[p] = conv_k[p].data();
+                v_inv.conv_v_w[p] = conv_v[p].data();
+            }
+            v_inv.ssm_a = ssm_a.data();
+            v_inv.ssm_dt_bias = ssm_dt.data();
+            v_inv.ssm_norm_w = ssm_norm.data();
+            v_inv.conv_state = v_conv.data();
+            v_inv.ssm_state = v_ssm.data();
+            v_inv.d_model = H; v_inv.h_local = hl; v_inv.d_k = dk; v_inv.d_v = dv;
+            v_inv.max_rows = M; v_inv.rms_eps = 1e-5f; v_inv.decay_min = -100.0f;
+            v_inv.verifier_serial_mode = true;
+            cpu::nemochonk::executeGDP(v_inv);
+
+            std::vector<float> s_streams(M * 3 * H, 0.0f), s_out(M * H, 0.0f);
+            auto s_conv = init_conv, s_ssm = init_ssm;
+            for (int t = 0; t < M; ++t)
+            {
+                GDPMegakernelInvocation s_inv = v_inv;
+                s_inv.max_rows = 1;
+                s_inv.verifier_serial_mode = false;
+                s_inv.prev_epilogue.prev_ar_buf = embed.data() + static_cast<std::size_t>(t) * H;
+                s_inv.streams = s_streams.data() + static_cast<std::size_t>(t) * 3 * H;
+                s_inv.mixer_out = s_out.data() + static_cast<std::size_t>(t) * H;
+                s_inv.conv_state = s_conv.data();
+                s_inv.ssm_state = s_ssm.data();
+                cpu::nemochonk::executeGDP(s_inv);
+            }
+            expectBitwiseEqual(s_out, v_out, "CPU NQ GDP mixer_out M=4 verifier vs 4xM=1");
+            expectBitwiseEqual(s_ssm, v_ssm, "CPU NQ GDP ssm_state M=4 verifier vs 4xM=1");
+            expectBitwiseEqual(s_conv, v_conv, "CPU NQ GDP conv_state M=4 verifier vs 4xM=1");
+        }
+
+        // 2. MQA+DSA megakernel: Q8_0 Q/K/V/idx_k/wo inside retained OMP team
+        {
+            auto embed = randVec(M * H, rng);
+            auto hc_read = randVec(3, rng, 0.5f);
+            auto attn_norm = randVec(H, rng, 1.0f);
+            auto wq = makePackedQ8Matrix(mqa_q_dim, H, rng);
+            auto wk = makePackedQ8Matrix(hd, H, rng);
+            auto wv = makePackedQ8Matrix(hd, H, rng);
+            auto wo = makePackedQ8Matrix(H, mqa_q_dim, rng);
+            auto idx_k = makePackedQ8Matrix(idx_d, H, rng);
+            auto ik_nw = randVec(idx_d, rng, 1.0f);
+            auto ik_nb = randVec(idx_d, rng, 0.1f);
+            auto init_k = randVec(max_ctx * hd, rng, 0.15f);
+            auto init_v = randVec(max_ctx * hd, rng, 0.15f);
+            auto init_ik = randVec(max_ctx * idx_d, rng, 0.15f);
+
+            std::vector<float> v_streams(M * 3 * H, 0.0f), v_out(M * H, 0.0f);
+            auto v_k = init_k, v_v = init_v, v_ik = init_ik;
+            MQADSAMegakernelInvocation v_inv{};
+            v_inv.prev_epilogue.kind = PrevEpilogueKind::InitWideResFromEmbed;
+            v_inv.prev_epilogue.prev_ar_buf = embed.data();
+            v_inv.streams = v_streams.data();
+            v_inv.mixer_out = v_out.data();
+            v_inv.scratch = scratch_buf.data();
+            v_inv.scratch_bytes = scratch_buf.size();
+            v_inv.hc_attn_read = hc_read.data();
+            v_inv.attn_norm_w = attn_norm.data();
+            v_inv.wq = wq.desc; v_inv.wk = wk.desc; v_inv.wv = wv.desc;
+            v_inv.wo = wo.desc; v_inv.idx_k = idx_k.desc;
+            v_inv.idx_k_norm_w = ik_nw.data(); v_inv.idx_k_norm_b = ik_nb.data();
+            v_inv.kv_k_cache = v_k.data(); v_inv.kv_v_cache = v_v.data(); v_inv.idx_k_cache = v_ik.data();
+            v_inv.d_model = H; v_inv.local_q_heads = qh; v_inv.head_dim = hd;
+            v_inv.idx_heads = idx_h; v_inv.idx_dim = idx_d; v_inv.idx_top_k = 2048;
+            v_inv.max_ctx = max_ctx; v_inv.max_rows = M; v_inv.past_len = past;
+            v_inv.rms_eps = 1e-5f; v_inv.ln_eps = 1e-6f; v_inv.verifier_serial_mode = true;
+            cpu::nemochonk::executeMQADSA(v_inv);
+
+            std::vector<float> s_streams(M * 3 * H, 0.0f), s_out(M * H, 0.0f);
+            auto s_k = init_k, s_v = init_v, s_ik = init_ik;
+            for (int t = 0; t < M; ++t)
+            {
+                MQADSAMegakernelInvocation s_inv = v_inv;
+                s_inv.max_rows = 1;
+                s_inv.past_len = past + t;
+                s_inv.verifier_serial_mode = false;
+                s_inv.prev_epilogue.prev_ar_buf = embed.data() + static_cast<std::size_t>(t) * H;
+                s_inv.streams = s_streams.data() + static_cast<std::size_t>(t) * 3 * H;
+                s_inv.mixer_out = s_out.data() + static_cast<std::size_t>(t) * H;
+                s_inv.kv_k_cache = s_k.data(); s_inv.kv_v_cache = s_v.data(); s_inv.idx_k_cache = s_ik.data();
+                cpu::nemochonk::executeMQADSA(s_inv);
+            }
+            expectBitwiseEqual(s_out, v_out, "CPU NQ MQADSA mixer_out M=4 verifier vs 4xM=1");
+            expectBitwiseEqual(s_k, v_k, "CPU NQ MQADSA kv_k_cache M=4 verifier vs 4xM=1");
+            expectBitwiseEqual(s_v, v_v, "CPU NQ MQADSA kv_v_cache M=4 verifier vs 4xM=1");
+        }
+
+        // 3. Latent Shortcut MoE megakernel: Q8_0 shared+latent_down + FP32 router + MXFP4 routed experts!
+        {
+            auto init_streams = randVec(M * 3 * H, rng, 0.3f);
+            auto attn_out = randVec(M * H, rng, 0.2f);
+            auto shortcut_in = randVec(M * H, rng, 0.3f);
+            auto hc_mix = randVec(9, rng, 0.4f);
+            auto hc_write = randVec(3, rng, 0.4f);
+            auto hc_read = randVec(3, rng, 0.4f);
+            auto ffn_norm = randVec(H, rng, 1.0f);
+            auto router_w = randVec(E * H, rng, 0.1f);
+            auto router_b = randVec(E, rng, 0.05f);
+
+            auto sh_up = makePackedQ8Matrix(F_sh, H, rng);
+            auto sh_dn = makePackedQ8Matrix(H, F_sh, rng);
+            auto lat_dn = makePackedQ8Matrix(D_latent, H, rng);
+            std::vector<PackedCPUMatrix> up_exps(E), dn_exps(E);
+            std::vector<MatrixDesc> up_descs(E), dn_descs(E);
+            for (int e = 0; e < E; ++e)
+            {
+                up_exps[e] = makePackedMXFP4Matrix(F_exp, D_latent, rng);
+                dn_exps[e] = makePackedMXFP4Matrix(D_latent, F_exp, rng);
+                up_descs[e] = up_exps[e].desc;
+                dn_descs[e] = dn_exps[e].desc;
+            }
+
+            const int stride = H + D_latent;
+            auto v_streams = init_streams;
+            std::vector<float> v_out(M * stride, 0.0f);
+            FFNMoEMegakernelInvocation v_inv{};
+            v_inv.streams = v_streams.data();
+            v_inv.attn_out = attn_out.data();
+            v_inv.shortcut_in = shortcut_in.data();
+            v_inv.output_buf = v_out.data();
+            v_inv.scratch = scratch_buf.data();
+            v_inv.scratch_bytes = scratch_buf.size();
+            v_inv.hc_attn_mix = hc_mix.data();
+            v_inv.hc_attn_write = hc_write.data();
+            v_inv.hc_ffn_read = hc_read.data();
+            v_inv.ffn_norm_w = ffn_norm.data();
+            v_inv.is_moe = true;
+            v_inv.shared_up = sh_up.desc;
+            v_inv.shared_down = sh_dn.desc;
+            v_inv.router_w = fp32Desc(router_w.data(), E, H);
+            v_inv.router_bias = router_b.data();
+            v_inv.latent_down = lat_dn.desc;
+            v_inv.routed_up_exps = up_descs.data();
+            v_inv.routed_down_exps = dn_descs.data();
+            v_inv.d_model = H; v_inv.d_latent = D_latent;
+            v_inv.num_experts = E; v_inv.top_k = K_top; v_inv.expert_intermediate = F_exp;
+            v_inv.max_rows = M; v_inv.rms_eps = 1e-5f; v_inv.relu_clamp = 16.0f;
+            v_inv.expert_scale = 3.16f; v_inv.expert_norm = true;
+            v_inv.verifier_serial_mode = true;
+            cpu::nemochonk::executeFFNMoE(v_inv);
+
+            auto s_streams = init_streams;
+            std::vector<float> s_out(M * stride, 0.0f);
+            for (int t = 0; t < M; ++t)
+            {
+                FFNMoEMegakernelInvocation s_inv = v_inv;
+                s_inv.max_rows = 1;
+                s_inv.verifier_serial_mode = false;
+                s_inv.streams = s_streams.data() + static_cast<std::size_t>(t) * 3 * H;
+                s_inv.attn_out = attn_out.data() + static_cast<std::size_t>(t) * H;
+                s_inv.shortcut_in = shortcut_in.data() + static_cast<std::size_t>(t) * H;
+                s_inv.output_buf = s_out.data() + static_cast<std::size_t>(t) * stride;
+                cpu::nemochonk::executeFFNMoE(s_inv);
+            }
+            expectBitwiseEqual(s_out, v_out, "CPU NQ LatentMoE output M=4 verifier vs 4xM=1");
+
+            // Also verify M=8 prefill (mixing n_tok<=2 fused slices + n_tok>=3 LPT panels) matches serial M=1 closely
+            constexpr int M_pf = 8;
+            auto pf_streams = randVec(M_pf * 3 * H, rng, 0.3f);
+            auto pf_attn = randVec(M_pf * H, rng, 0.2f);
+            auto pf_sc = randVec(M_pf * H, rng, 0.3f);
+            auto pf_s_streams = pf_streams;
+            std::vector<float> pf_out(M_pf * stride, 0.0f), pf_ref(M_pf * stride, 0.0f);
+            FFNMoEMegakernelInvocation pf_inv = v_inv;
+            pf_inv.max_rows = M_pf;
+            pf_inv.verifier_serial_mode = false;
+            pf_inv.streams = pf_streams.data();
+            pf_inv.attn_out = pf_attn.data();
+            pf_inv.shortcut_in = pf_sc.data();
+            pf_inv.output_buf = pf_out.data();
+            cpu::nemochonk::executeFFNMoE(pf_inv);
+
+            for (int t = 0; t < M_pf; ++t)
+            {
+                FFNMoEMegakernelInvocation s_inv = v_inv;
+                s_inv.max_rows = 1;
+                s_inv.verifier_serial_mode = false;
+                s_inv.streams = pf_s_streams.data() + static_cast<std::size_t>(t) * 3 * H;
+                s_inv.attn_out = pf_attn.data() + static_cast<std::size_t>(t) * H;
+                s_inv.shortcut_in = pf_sc.data() + static_cast<std::size_t>(t) * H;
+                s_inv.output_buf = pf_ref.data() + static_cast<std::size_t>(t) * stride;
+                cpu::nemochonk::executeFFNMoE(s_inv);
+            }
+            EXPECT_LT(maxAbsDiff(pf_ref, pf_out), 1e-3f) << "CPU NQ LatentMoE prefill M=8 vs 8xM=1";
+        }
+    }
+
+    TEST(NemoChonkMegakernelReplay, CPU_MTP_GDPStateRestorePlan_DynamicParams_And_RingKVCacheAdvance)
+    {
+        initCPUBackend(-1);
+        constexpr int M = 4;
+        constexpr int H = 64;
+        constexpr int hl = 2;
+        constexpr int dk = 32;
+        constexpr int dv = 16;
+        constexpr int q_dim = hl * dk;
+        constexpr int v_dim = hl * dv;
+        constexpr std::size_t conv_elems = 3u * (q_dim + 3u * (q_dim + v_dim));
+        constexpr std::size_t ssm_elems = static_cast<std::size_t>(hl) * dk * dv;
+
+        // 1. Verify NemoChonkGDPMegakernelStage::planCPUVerifierStateRestoreRows
+        //    - Last row (row == live_rows - 1): zero-copy NativeAcceptedPrefixCommit
+        //    - Earlier row (row == 1): exact 2-region Copy restoring conv_state and ssm_state bit-identically
+        FP32Tensor conv_state({conv_elems});
+        FP32Tensor ssm_state({ssm_elems});
+        FP32Tensor conv_snap({static_cast<std::size_t>(M) * conv_elems});
+        FP32Tensor ssm_snap({static_cast<std::size_t>(M) * ssm_elems});
+        for (int r = 0; r < M; ++r)
+        {
+            for (std::size_t i = 0; i < conv_elems; ++i)
+                conv_snap.mutable_data()[static_cast<std::size_t>(r) * conv_elems + i] = static_cast<float>(r * 1000 + static_cast<int>(i));
+            for (std::size_t i = 0; i < ssm_elems; ++i)
+                ssm_snap.mutable_data()[static_cast<std::size_t>(r) * ssm_elems + i] = static_cast<float>(r * 5000 + static_cast<int>(i));
+        }
+        std::memset(conv_state.mutable_data(), 0, conv_state.size_bytes());
+        std::memset(ssm_state.mutable_data(), 0, ssm_state.size_bytes());
+
+        FP32Tensor dummy_ctrl({static_cast<std::size_t>(std::max({H, q_dim, v_dim, 16}))});
+        std::fill_n(dummy_ctrl.mutable_data(), dummy_ctrl.numel(), 1.0f);
+        int live_rows = M;
+
+        NemoChonkGDPMegakernelStage::Params gdp_p;
+        gdp_p.layer_idx = 0;
+        gdp_p.gdp_layer_ordinal = 0;
+        gdp_p.device = DeviceId::cpu();
+        gdp_p.hc_attn_read = &dummy_ctrl;
+        gdp_p.attn_norm_w = &dummy_ctrl;
+        gdp_p.conv_q_w = &dummy_ctrl;
+        gdp_p.ssm_a = &dummy_ctrl;
+        gdp_p.ssm_dt_bias = &dummy_ctrl;
+        gdp_p.ssm_norm_w = &dummy_ctrl;
+        for (int p = 0; p < 3; ++p)
+        {
+            gdp_p.conv_k_w[p] = &dummy_ctrl;
+            gdp_p.conv_v_w[p] = &dummy_ctrl;
+        }
+        gdp_p.conv_state = &conv_state;
+        gdp_p.ssm_state = &ssm_state;
+        gdp_p.conv_snapshot = &conv_snap;
+        gdp_p.ssm_snapshot = &ssm_snap;
+        gdp_p.save_mtp_snapshot = true;
+        gdp_p.snapshot_slots = M;
+        gdp_p.d_model = H;
+        gdp_p.h_local = hl;
+        gdp_p.d_k = dk;
+        gdp_p.d_v = dv;
+        gdp_p.max_rows = M;
+        gdp_p.device_live_rows = &live_rows;
+
+        NemoChonkGDPMegakernelStage gdp_stage(std::move(gdp_p));
+
+        // Full-accept fast path: row == live_rows - 1 -> zero-copy NativeAcceptedPrefixCommit
+        {
+            const int last_row = M - 1;
+            std::vector<CPUVerifierStateRestorePlan> plans;
+            ASSERT_TRUE(gdp_stage.planCPUVerifierStateRestoreRows(&last_row, 1, plans));
+            ASSERT_EQ(plans.size(), 1u);
+            EXPECT_EQ(plans[0].status, CPUVerifierStateRestorePlanStatus::Ready);
+            EXPECT_EQ(plans[0].kind, CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit);
+            EXPECT_EQ(plans[0].bytes, 0u);
+        }
+
+        // Dynamic live_rows shrink (live_rows = 3 < max_rows = 4): row 2 is zero-copy, row 3 rejected, row -1 is NoOp
+        {
+            live_rows = 3;
+            const int dyn_last = 2;
+            std::vector<CPUVerifierStateRestorePlan> plans;
+            ASSERT_TRUE(gdp_stage.planCPUVerifierStateRestoreRows(&dyn_last, 1, plans));
+            ASSERT_EQ(plans.size(), 1u);
+            EXPECT_EQ(plans[0].kind, CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit);
+
+            const int oob_row = 3;
+            plans.clear();
+            EXPECT_FALSE(gdp_stage.planCPUVerifierStateRestoreRows(&oob_row, 1, plans));
+
+            const int noop_row = -1;
+            plans.clear();
+            ASSERT_TRUE(gdp_stage.planCPUVerifierStateRestoreRows(&noop_row, 1, plans));
+            ASSERT_EQ(plans.size(), 1u);
+            EXPECT_EQ(plans[0].status, CPUVerifierStateRestorePlanStatus::NoOp);
+            live_rows = M;
+        }
+
+        // Partial-accept rollback path: row == 1 -> exact 2-region memcpy restoring conv_state + ssm_state
+        {
+            const int mid_row = 1;
+            std::vector<CPUVerifierStateRestorePlan> plans;
+            ASSERT_TRUE(gdp_stage.planCPUVerifierStateRestoreRows(&mid_row, 1, plans));
+            ASSERT_EQ(plans.size(), 2u);
+            EXPECT_EQ(plans[0].bytes, conv_elems * sizeof(float));
+            EXPECT_EQ(plans[1].bytes, ssm_elems * sizeof(float));
+            for (const auto &p : plans)
+            {
+                EXPECT_EQ(p.status, CPUVerifierStateRestorePlanStatus::Ready);
+                ASSERT_NE(p.destination, nullptr);
+                ASSERT_NE(p.source, nullptr);
+                std::memcpy(p.destination, p.source, p.bytes);
+            }
+            EXPECT_EQ(std::memcmp(conv_state.data(), conv_snap.data() + mid_row * conv_elems,
+                                  conv_elems * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(ssm_state.data(), ssm_snap.data() + mid_row * ssm_elems,
+                                  ssm_elems * sizeof(float)), 0);
+        }
+
+        // 2. Verify CPURingKVCache::advanceExternalSequenceMetadata + truncateSequence
+        //    (keeps prefix harvest and MTP KV rollback coherent with NemoChonk arena KV banks)
+        MPIContext mpi(0, 1, MPI_COMM_NULL);
+        auto kv = createCPURingKVCache(
+            ActivationPrecision::FP32, mpi, /*n_layers=*/2, /*batch_size=*/1,
+            /*max_seq_len=*/64, /*n_kv_heads=*/1, /*head_dim=*/32, DeviceId::cpu());
+        ASSERT_NE(kv, nullptr);
+        EXPECT_EQ(kv->sequenceState(0, 0).cached_tokens, 0u);
+        ASSERT_TRUE(kv->advanceExternalSequenceMetadata(/*seq_idx=*/0, /*added_tokens=*/19));
+        EXPECT_EQ(kv->sequenceState(0, 0).cached_tokens, 19u);
+        EXPECT_EQ(kv->sequenceState(1, 0).cached_tokens, 19u);
+        ASSERT_TRUE(kv->advanceExternalSequenceMetadata(/*seq_idx=*/0, /*added_tokens=*/4));
+        EXPECT_EQ(kv->sequenceState(0, 0).cached_tokens, 23u);
+        ASSERT_TRUE(kv->truncateSequence(/*seq_idx=*/0, /*new_length=*/20));
+        EXPECT_EQ(kv->sequenceState(0, 0).cached_tokens, 20u);
+        EXPECT_EQ(kv->sequenceState(1, 0).cached_tokens, 20u);
+    }
+
+    TEST(NemoChonkMegakernelReplay, CPU_FP16SubnormalRNE_And_SparseReLUSqrQ8QuantizationParity)
+    {
+        // Exact IEEE-754 binary16 round-to-nearest-even boundaries in the subnormal regime:
+        // sparse ReLU^2 MoE expert activations routinely produce Q8_1 scales d = max_abs / 127
+        // below 2^-14 (6.1035e-5), so software fp32_to_fp16() MUST match hardware F16C 0-ULP!
+        struct Case { std::uint32_t f32_bits; std::uint16_t expected_f16; };
+        const Case cases[] = {
+            {0x00000000u, 0x0000u}, // +0.0
+            {0x80000000u, 0x8000u}, // -0.0
+            {0x33000000u, 0x0000u}, // +2^-25 (exact halfway to 0x0001 -> ties-to-even 0x0000)
+            {0x33000001u, 0x0001u}, // +2^-25 + 1 ULP -> rounds up to min subnormal 0x0001
+            {0xB3000001u, 0x8001u}, // -2^-25 - 1 ULP -> -min subnormal 0x8001
+            {0x33C00000u, 0x0002u}, // +1.5 * 2^-24 (exact halfway between 1 and 2 -> ties-to-even 2)
+            {0x34200000u, 0x0002u}, // +2.5 * 2^-24 (exact halfway between 2 and 3 -> ties-to-even 2)
+            {0x34600000u, 0x0004u}, // +3.5 * 2^-24 (exact halfway between 3 and 4 -> ties-to-even 4)
+            {0x387FA000u, 0x03FEu}, // 0x03FE.5 -> ties-to-even 0x03FE
+            {0x387FE000u, 0x0400u}, // 0x03FF.5 -> ties-to-even carries to min normal 0x0400 (2^-14)
+            {0x387FF000u, 0x0400u}, // 0x03FF.75 -> rounds up to min normal 0x0400
+            {0x477FE000u, 0x7BFFu}, // max finite FP16 65504.0
+            {0x477FF000u, 0x7C00u}, // 65520.0 -> overflows to +Inf
+        };
+        for (const auto &tc : cases)
+        {
+            float f = 0.0f;
+            std::memcpy(&f, &tc.f32_bits, sizeof(float));
+            const std::uint16_t sw = fp32_to_fp16(f);
+            EXPECT_EQ(sw, tc.expected_f16) << "f32_bits=0x" << std::hex << tc.f32_bits;
+#if defined(__F16C__)
+            const std::uint16_t hw = static_cast<std::uint16_t>(
+                _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT)));
+            EXPECT_EQ(sw, hw) << "F16C mismatch for f32_bits=0x" << std::hex << tc.f32_bits;
+#endif
+        }
+
+        // Verify Q8_1 activation quantization across 64 blocks spanning the entire FP16 subnormal
+        // scale regime (d in [5e-7, 6.1e-5], matching sparse ReLU^2 expert outputs): every block's
+        // published `d` must equal exact IEEE-754 RNE `fp32_to_fp16(max_abs / 127.0f)` across all ISAs.
+        constexpr int kBlocks = 64;
+        constexpr int kDim = kBlocks * 32;
+        std::vector<float> act(kDim, 0.0f);
+        for (int b = 0; b < kBlocks; ++b)
+        {
+            const float peak = 1.0e-4f + static_cast<float>(b) * 1.2e-4f; // d = peak/127 in [7.87e-7, 6.03e-5]
+            act[static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(b % 32)] = peak;
+            act[static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>((b + 7) % 32)] = peak * 0.37f;
+        }
+        std::vector<Q8_1Block> q8(kBlocks);
+        cpu::native_quantised::CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(act.data(), q8.data(), 1, kDim);
+        for (int b = 0; b < kBlocks; ++b)
+        {
+            const float peak = 1.0e-4f + static_cast<float>(b) * 1.2e-4f;
+            const std::uint16_t expected_d = fp32_to_fp16(peak / 127.0f);
+            EXPECT_EQ(q8[static_cast<std::size_t>(b)].d, expected_d) << "block=" << b;
+            EXPECT_GT(q8[static_cast<std::size_t>(b)].sum_qs, 0) << "block=" << b;
         }
     }
 

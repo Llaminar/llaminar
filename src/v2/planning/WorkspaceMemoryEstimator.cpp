@@ -272,11 +272,11 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
 {
     if (profile.expert_count == 0)
         return {};
-    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+    if (profile.architecture == "nemochonk")
     {
-        // NemoChonk lowers every GPU FFN/MoE layer (main + blk.40 MTP) into persistent
+        // NemoChonk lowers every FFN/MoE layer (main + blk.40 MTP) into persistent
         // cooperative megakernels backed by BufferArena::NEMOCHONK_MEGAKERNEL_SCRATCH,
-        // never instantiating legacy MoEWorkspaceBuffers::cudaMoE / rocmMoE.
+        // never instantiating legacy MoEWorkspaceBuffers.
         return {};
     }
 
@@ -1231,13 +1231,16 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
         if (WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) &&
             isQuantizedMatrixWeight(tensor) && !(workspaceSourceRole(tensor,profile,geometry)==WeightRole::Embedding))
         {
+            const bool terminal = isTerminalProjectionWeight(tensor.name);
+            if (profile.architecture == "nemochonk" && !terminal)
+                continue;
             if (!sharding)
                 sharding = &schema.get();
             const auto shape = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding,
                 geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
             if (!shape.valid())
                 throw std::runtime_error("CPU Q8 admission requires complete projection geometry");
-            const int ordinary_rows = isTerminalProjectionWeight(tensor.name) ||
+            const int ordinary_rows = terminal ||
                 isRetainedMTPSidecarLayer(tensor, profile, geometry)
                 ? terminalRows : projectionRows;
             const int execution_rows=qwenPredictorProjectionRows(tensor,profile,geometry,ordinary_rows,projectionRows);
@@ -1250,11 +1253,13 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
                      ? (compact_expert_rows > 0 ? compact_expert_rows
                           : std::max(execution_rows, profile.expert_used_count)) : execution_rows,
                  .n = shape.output_columns, .k = shape.input_columns,
-                 .serial_n = isTerminalProjectionWeight(tensor.name) ? serial_shape.output_columns : 0,
+                 .serial_n = terminal ? serial_shape.output_columns : 0,
                  .workers = geometry.device_compute_units, .execution = geometry.cpu_execution,
                  .numerical_policy = isRoutedExpertWeight(tensor.name)
                      ? CPUProjectionNumericalPolicy::GPUAlignedExpert : CPUProjectionNumericalPolicy::BackendNative}));
         }
+        if (profile.architecture == "nemochonk")
+            continue;
         if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) ||
             !(tensor.name.ends_with(".ffn_down.weight") ||
               tensor.name.ends_with(".ffn_down_shexp.weight") ||
@@ -2554,7 +2559,7 @@ size_t exactAttentionWorkspaceBytes(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
-    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+    if (profile.architecture == "nemochonk")
         return 0u;
     WorkspaceRequirements requirements;
     // Match QwenGraphBase's typed main-reader selection. QFN .attn_q sources
@@ -2654,7 +2659,7 @@ size_t exactRoPEWorkspaceBytes(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
-    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+    if (profile.architecture == "nemochonk")
         return 0u;
     if (!hasFullAttentionLayer(
             profile, geometry.first_layer, geometry.last_layer))

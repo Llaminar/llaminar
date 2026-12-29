@@ -79,6 +79,9 @@ namespace llaminar2::cpu::native_quantised
         /// Physical prepared encoding consumed by serial and grouped kernels.
         CPUNativeQuantisedEncoding encoding = CPUNativeQuantisedEncoding::SignedInt8SingleScale;
 
+        /// Conservative flag: true unless sealPublication() proves zero signed Q8 weight bytes equal -128 (0x80).
+        bool has_int8_min_weight = true;
+
         /// Interpretation of the primary scale words, derived from codebook and encoding.
         [[nodiscard]] CPUNativeQuantisedScaleEncoding scaleEncoding() const noexcept
         {
@@ -202,7 +205,44 @@ namespace llaminar2::cpu::native_quantised
          * @details One pass over the metadata plane; see CPUNativeQuantisedMetadataSeal
          * for the per-encoding rules. Producers call this, readers never do.
          */
-        void sealPublication() { native_interleaved.seal(descriptor()); }
+        void sealPublication()
+        {
+            native_interleaved.seal(descriptor());
+            has_int8_min_weight = true;
+            if (usesSignedInt8SingleScale() && !is_asymmetric &&
+                data_stride > 0 && interleaved_block_stride >= data_stride &&
+                native_interleaved.size() == preparedBytes())
+            {
+                const uint8_t *const base = native_interleaved.data();
+                const std::size_t total_blocks =
+                    static_cast<std::size_t>(N_padded / 64) * static_cast<std::size_t>(blocks_per_row);
+                const std::size_t stride = static_cast<std::size_t>(interleaved_block_stride);
+                const std::size_t dbytes = static_cast<std::size_t>(data_stride);
+                bool found = false;
+                for (std::size_t b = 0; b < total_blocks && !found; ++b)
+                {
+                    const uint8_t *const p = base + b * stride;
+                    std::size_t off = 0;
+                    for (; off + 8u <= dbytes; off += 8u)
+                    {
+                        std::uint64_t w = 0;
+                        std::memcpy(&w, p + off, 8u);
+                        const std::uint64_t x = w ^ 0x8080808080808080ULL;
+                        if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0ULL)
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    for (; off < dbytes && !found; ++off)
+                    {
+                        if (p[off] == 0x80u)
+                            found = true;
+                    }
+                }
+                has_int8_min_weight = found;
+            }
+        }
 
         /**
          * @brief Normalize metadata that admission checks in a partial final chunk's padding.

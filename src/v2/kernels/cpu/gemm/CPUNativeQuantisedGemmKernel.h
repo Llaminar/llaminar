@@ -894,6 +894,63 @@ namespace llaminar2::cpu::native_quantised
             const FusedExpertDownDesc *descs, int num_descs,
             int m, int k, DeviceWorkspaceManager *workspace = nullptr) override;
 
+        /** @brief Quantize @p m contiguous FP32 rows of width @p k into Q8_1 blocks. */
+        static void quantizeRowsQ8_1(
+            const float *input_fp32,
+            Q8_1Block *q8_out,
+            int m,
+            int k,
+            CPUProjectionNumericalPolicy act_policy = CPUProjectionNumericalPolicy::BackendNative);
+
+        /**
+         * @brief Execute one or more CPU NativeQuantised projections sharing pre-quantized Q8_1 rows.
+         *
+         * Dispatches M=1 through fused/single GEMV, M>=2 verifier_serial_mode through 0-ULP
+         * decode-equivalent grouped rows, and M>=2 non-verifier through tiled GEMM.
+         */
+        static bool projectPrequantizedMulti(
+            const Q8_1Block *q8_input,
+            int m,
+            int k,
+            const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+            float *const *outputs,
+            int num_projections,
+            bool verifier_serial_mode,
+            std::span<float> partial_scratch);
+
+        /**
+         * @brief Execute M=1 multi-input CPU NativeQuantised projections in one OpenMP team.
+         *
+         * Each projection has its own Q8_1 input row (e.g. MoE routed expert down projections)
+         * sharing one logical width @p k.
+         */
+        static bool projectPrequantizedMultiInputM1(
+            const Q8_1Block *const *q8_inputs,
+            int k,
+            const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+            float *const *outputs,
+            int num_projections,
+            std::span<float> partial_scratch);
+
+        /**
+         * @brief Execute one or more CPU NativeQuantised projections sharing FP32 input rows.
+         *
+         * On M>=3 non-verifier prefill, dispatches through AMX / cache-adaptive AVX-512 / AVX2
+         * multi-projection L1 panels (quantizing A once); on M=1 and verifier_serial_mode,
+         * quantizes A once into @p q8_scratch and delegates to @ref projectPrequantizedMulti.
+         */
+        static bool projectRawMulti(
+            const float *input_fp32,
+            int m,
+            int k,
+            const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+            float *const *outputs,
+            int num_projections,
+            bool verifier_serial_mode,
+            Q8_1Block *q8_scratch,
+            std::span<float> partial_scratch,
+            CPUProjectionNumericalPolicy act_policy = CPUProjectionNumericalPolicy::BackendNative);
+
     private:
         /**
          * @brief Prove shared-bank Down ownership using the router's existing inverse.

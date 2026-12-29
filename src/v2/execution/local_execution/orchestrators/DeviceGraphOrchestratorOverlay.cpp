@@ -5,6 +5,8 @@
 #include "DeviceGraphOrchestratorInternal.h"
 #include <chrono>
 #include <iomanip>
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
+#include "models/nemochonk/NemoChonkConfig.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -1765,6 +1767,50 @@ namespace llaminar2
                 continue;
             }
 
+            if (cfg.nemochonk)
+            {
+                const int source_layer = depth.source_layer_index >= 0
+                                             ? depth.source_layer_index
+                                             : cfg.n_layers + depth.depth_index;
+                if (cfg.moe.cpu_expert_storage_cache &&
+                    cfg.moe.cpu_expert_storage_cache->managesLayer(source_layer))
+                {
+                    ++prepared_depths;
+                    continue;
+                }
+                const auto concrete_manager = std::dynamic_pointer_cast<WeightManager>(weight_manager_);
+                if (!concrete_manager || !prepared_weight_store_->physicalMemoryAuthority())
+                {
+                    LOG_ERROR("[DGO] NemoChonk MTP depth " << depth.depth_index
+                                                          << " has no prepared CPU expert registry");
+                    return false;
+                }
+                const int num_experts = static_cast<int>(cfg.nemochonk->moe().expert_count);
+                const int d_latent = static_cast<int>(cfg.nemochonk->moe().latent_dim);
+                const int tp_size = std::max(1, cfg.tp_ctx ? cfg.tp_ctx->degree() : 1);
+                const int full_inter = static_cast<int>(cfg.nemochonk->moe().expert_intermediate);
+                const int expected_inter =
+                    (tp_size > 1 && (full_inter % tp_size) == 0 && ((full_inter / tp_size) % 256) == 0)
+                        ? (full_inter / tp_size)
+                        : full_inter;
+                const auto &reg = concrete_manager->expertGemmRegistry();
+                for (int e = 0; e < num_experts; ++e)
+                {
+                    auto up = reg.getEngineLifetime(device, source_layer, e, ExpertGemmRegistry::WeightRole::UP);
+                    auto down = reg.getEngineLifetime(device, source_layer, e, ExpertGemmRegistry::WeightRole::DOWN);
+                    if (!up || !up->weights_converted() ||
+                        up->get_n() != expected_inter || up->get_k() != d_latent ||
+                        !down || !down->weights_converted() ||
+                        down->get_n() != d_latent || down->get_k() != expected_inter)
+                    {
+                        throw std::invalid_argument(
+                            "NemoChonk CPU MTP expert registry is missing or replaced an original prepared UP/DOWN projection");
+                    }
+                }
+                ++prepared_depths;
+                continue;
+            }
+
             TensorBase *gate_exps = legacyTensor(depth.fa_block.moe_gate_exps);
             TensorBase *up_exps = legacyTensor(depth.fa_block.moe_up_exps);
             TensorBase *down_exps = legacyTensor(depth.fa_block.moe_down_exps);
@@ -3063,8 +3109,9 @@ namespace llaminar2
         const int maximum_rows =
             mtp_sidecar_capture_layout_.maximumRows();
         const auto &sidecar_weights = bindings.mtp.depths[0].fa_block;
-        if (sidecar_weights.moe_gate || sidecar_weights.moe_gate_exps ||
-            sidecar_weights.moe_up_exps || sidecar_weights.moe_down_exps)
+        if (graph_builder_->usesFragmentedMTPSidecarDiagnosticBuffers() &&
+            (sidecar_weights.moe_gate || sidecar_weights.moe_gate_exps ||
+             sidecar_weights.moe_up_exps || sidecar_weights.moe_down_exps))
             output.moe = MoEActivationBindings::bind(
                 graph_builder_->config().moe.routed_compute_policy, maximum_rows, extension);
         std::vector<int32_t> host_tokens(

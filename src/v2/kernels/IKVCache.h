@@ -696,6 +696,17 @@ namespace llaminar2
         }
 
         /**
+         * @brief Advance host ring metadata across all layers after an externally
+         *        managed megakernel append (e.g., CPU NemoChonk MQA+DSA arena banks).
+         */
+        virtual bool advanceExternalSequenceMetadata(int seq_idx, int added_tokens)
+        {
+            (void)seq_idx;
+            (void)added_tokens;
+            return false;
+        }
+
+        /**
          * @brief Return the bytes required to checkpoint one sequence's live metadata.
          *
          * GPU ring caches use this opaque payload to preserve every canonical

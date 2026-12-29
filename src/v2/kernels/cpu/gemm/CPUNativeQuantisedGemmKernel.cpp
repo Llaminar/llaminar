@@ -30,6 +30,55 @@
 
 namespace llaminar2::cpu::native_quantised
 {
+    namespace
+    {
+        /**
+         * @brief 64-byte-aligned persistent per-thread scratch slab for CPU native-quantised kernels.
+         *
+         * Retains a single monotonically grown 64-byte-aligned allocation per calling thread so
+         * activation sideband and fallback scratch buffers incur zero hot-path reallocations and
+         * release cleanly at thread exit without `std::vector` backing.
+         */
+        template <typename T>
+        class PersistentAlignedScratch final
+        {
+            static_assert(std::is_trivially_destructible_v<T>);
+        public:
+            PersistentAlignedScratch() = default;
+            ~PersistentAlignedScratch() { reset(); }
+            PersistentAlignedScratch(const PersistentAlignedScratch &) = delete;
+            PersistentAlignedScratch &operator=(const PersistentAlignedScratch &) = delete;
+
+            [[nodiscard]] T *ensure(size_t count) noexcept
+            {
+                if (count == 0 || count <= cap_)
+                    return ptr_;
+                const size_t bytes = (count * sizeof(T) + 63u) & ~size_t(63u);
+                void *raw = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
+                if (!raw)
+                    return nullptr;
+                reset();
+                ptr_ = static_cast<T *>(raw);
+                cap_ = bytes / sizeof(T);
+                return ptr_;
+            }
+
+            void reset() noexcept
+            {
+                if (ptr_)
+                {
+                    ::operator delete(ptr_, std::align_val_t{64});
+                    ptr_ = nullptr;
+                    cap_ = 0;
+                }
+            }
+
+        private:
+            T *ptr_ = nullptr;
+            size_t cap_ = 0;
+        };
+    } // namespace
+
 #if defined(__AVX2__) || (defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__))
     namespace
     {
@@ -3194,55 +3243,6 @@ namespace llaminar2::cpu::native_quantised
             }
         }
 
-        /**
-         * @brief 64-byte-aligned persistent per-thread scratch slab for AVX-512 prefill sidebands.
-         *
-         * Retains a single monotonically grown 64-byte-aligned allocation per calling thread so
-         * activation sideband buffers (`u8`, `low_half_sum`, `dr`, and two-term panel pointer
-         * tables) incur zero hot-path reallocations and release cleanly at thread exit without
-         * `std::vector` backing.
-         */
-        template <typename T>
-        class PersistentAlignedScratch final
-        {
-            static_assert(std::is_trivially_destructible_v<T>);
-        public:
-            PersistentAlignedScratch() = default;
-            ~PersistentAlignedScratch() { reset(); }
-            PersistentAlignedScratch(const PersistentAlignedScratch &) = delete;
-            PersistentAlignedScratch &operator=(const PersistentAlignedScratch &) = delete;
-
-            [[nodiscard]] T *ensure(size_t count) noexcept
-            {
-                if (count == 0)
-                    return ptr_;
-                if (count <= cap_)
-                    return ptr_;
-                const size_t bytes = (count * sizeof(T) + 63u) & ~size_t(63u);
-                void *raw = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
-                if (!raw)
-                    return nullptr;
-                reset();
-                ptr_ = static_cast<T *>(raw);
-                cap_ = bytes / sizeof(T);
-                return ptr_;
-            }
-
-            void reset() noexcept
-            {
-                if (ptr_)
-                {
-                    ::operator delete(ptr_, std::align_val_t{64});
-                    ptr_ = nullptr;
-                    cap_ = 0;
-                }
-            }
-
-        private:
-            T *ptr_ = nullptr;
-            size_t cap_ = 0;
-        };
-
         struct PrefillQ8HalfProjMeta
         {
             const CPUNativeQuantisedPackedWeights *packed = nullptr;
@@ -5171,43 +5171,7 @@ namespace llaminar2::cpu::native_quantised
     namespace
     {
         template <typename T>
-        class PersistentAlignedScratchAVX2 final
-        {
-            static_assert(std::is_trivially_destructible_v<T>);
-        public:
-            PersistentAlignedScratchAVX2() = default;
-            ~PersistentAlignedScratchAVX2() { reset(); }
-            PersistentAlignedScratchAVX2(const PersistentAlignedScratchAVX2 &) = delete;
-            PersistentAlignedScratchAVX2 &operator=(const PersistentAlignedScratchAVX2 &) = delete;
-
-            [[nodiscard]] T *ensure(size_t count) noexcept
-            {
-                if (count == 0 || count <= cap_)
-                    return ptr_;
-                const size_t bytes = (count * sizeof(T) + 63u) & ~size_t(63u);
-                void *raw = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
-                if (!raw)
-                    return nullptr;
-                reset();
-                ptr_ = static_cast<T *>(raw);
-                cap_ = bytes / sizeof(T);
-                return ptr_;
-            }
-
-            void reset() noexcept
-            {
-                if (ptr_)
-                {
-                    ::operator delete(ptr_, std::align_val_t{64});
-                    ptr_ = nullptr;
-                    cap_ = 0;
-                }
-            }
-
-        private:
-            T *ptr_ = nullptr;
-            size_t cap_ = 0;
-        };
+        using PersistentAlignedScratchAVX2 = PersistentAlignedScratch<T>;
 
         struct PrefillPanelProjMetaAVX2
         {
@@ -6609,6 +6573,275 @@ namespace llaminar2::cpu::native_quantised
         packed_.normalizePaddingMetadata();
         packed_.sealPublication();
         valid_ = true;
+    }
+
+    void CPUNativeQuantisedGemmKernel::quantizeRowsQ8_1(
+        const float *input_fp32,
+        Q8_1Block *q8_out,
+        int m,
+        int k,
+        CPUProjectionNumericalPolicy act_policy)
+    {
+        if (!input_fp32 || !q8_out || m <= 0 || k <= 0)
+            return;
+        const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        quantize_activations_to_q8_1(input_fp32, q8_out, m, k, k_blocks, act_policy);
+    }
+
+    bool CPUNativeQuantisedGemmKernel::projectPrequantizedMulti(
+        const Q8_1Block *q8_input,
+        int m,
+        int k,
+        const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+        float *const *outputs,
+        int num_projections,
+        bool verifier_serial_mode,
+        std::span<float> partial_scratch)
+    {
+        if (!q8_input || !packed_ptrs || !outputs || m <= 0 || k <= 0 || num_projections <= 0)
+            return false;
+        const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
+        constexpr int kSliceMax = 32;
+
+        thread_local PersistentAlignedScratch<float> fallback_partials;
+        auto ensurePartials = [&](std::size_t needed) -> std::span<float> {
+            if (needed <= partial_scratch.size())
+                return partial_scratch;
+            float *buf = fallback_partials.ensure(needed);
+            return buf ? std::span<float>(buf, needed) : std::span<float>{};
+        };
+
+        if (m == 1)
+        {
+            if (num_projections == 1)
+            {
+                const auto *p = packed_ptrs[0];
+                if (!p || !outputs[0] || p->K != k || p->blocks_per_row != k_blocks)
+                    return false;
+                const auto cfg = serialTileConfigForPackedMatrix(*p, p->N, p->K, workers);
+                const std::size_t needed = nativeQuantisedUsesKPartitions(cfg.k_tiles)
+                    ? (static_cast<std::size_t>(cfg.k_tiles) * static_cast<std::size_t>(p->N))
+                    : 0u;
+                gemv_native_quantised_preq(*p, q8_input, outputs[0], ensurePartials(needed));
+                return true;
+            }
+            for (int base = 0; base < num_projections; base += kSliceMax)
+            {
+                const int cnt = std::min(kSliceMax, num_projections - base);
+                std::array<FusedGemvDesc, kSliceMax> descs{};
+                std::array<FusedVerifierRowsDesc, kSliceMax> plan_descs{};
+                for (int i = 0; i < cnt; ++i)
+                {
+                    const auto *p = packed_ptrs[base + i];
+                    if (!p || !outputs[base + i] || p->K != k || p->blocks_per_row != k_blocks)
+                        return false;
+                    descs[static_cast<std::size_t>(i)] = FusedGemvDesc{
+                        .packed = p, .output = outputs[base + i], .bias = nullptr, .N = p->N, .policy_n = 0};
+                    plan_descs[static_cast<std::size_t>(i)] = FusedVerifierRowsDesc{
+                        .packed = p, .output = outputs[base + i], .bias = nullptr, .N = p->N, .ldc = p->N};
+                }
+                const auto plan = planNativeQuantisedFusedRows(
+                    std::span<const FusedVerifierRowsDesc>(plan_descs.data(), static_cast<std::size_t>(cnt)),
+                    1, workers);
+                gemv_native_quantised_fused_preq(
+                    q8_input, descs.data(), ensurePartials(plan.sharedPartialFloats()), cnt);
+            }
+            return true;
+        }
+
+        if (verifier_serial_mode)
+        {
+            for (int base = 0; base < num_projections; base += kSliceMax)
+            {
+                const int cnt = std::min(kSliceMax, num_projections - base);
+                std::array<FusedVerifierRowsDesc, kSliceMax> descs{};
+                for (int i = 0; i < cnt; ++i)
+                {
+                    const auto *p = packed_ptrs[base + i];
+                    if (!p || !outputs[base + i] || p->K != k || p->blocks_per_row != k_blocks)
+                        return false;
+                    descs[static_cast<std::size_t>(i)] = FusedVerifierRowsDesc{
+                        .packed = p, .output = outputs[base + i], .bias = nullptr, .N = p->N, .ldc = p->N};
+                }
+                const auto plan = planNativeQuantisedFusedRows(
+                    std::span<const FusedVerifierRowsDesc>(descs.data(), static_cast<std::size_t>(cnt)),
+                    m, workers);
+                if (!gemm_native_quantised_fused_verifier_rows_preq(
+                        q8_input, descs.data(), ensurePartials(plan.sharedPartialFloats()),
+                        cnt, m, k_blocks, ISAPath::AUTO))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        for (int i = 0; i < num_projections; ++i)
+        {
+            const auto *p = packed_ptrs[i];
+            if (!p || !outputs[i] || p->K != k || p->blocks_per_row != k_blocks)
+                return false;
+            const auto cfg = serialTileConfigForPackedMatrix(*p, p->N, p->K, workers);
+            const std::size_t k_part_need = nativeQuantisedUsesKPartitions(cfg.k_tiles)
+                ? (static_cast<std::size_t>(m) * static_cast<std::size_t>(cfg.k_tiles) * static_cast<std::size_t>(p->N))
+                : 0u;
+            const std::size_t panel_need = static_cast<std::size_t>(workers) * 65536u;
+            gemm_native_quantised_preq(*p, q8_input, outputs[i],
+                ensurePartials(std::max(k_part_need, panel_need)), m, p->N);
+        }
+        return true;
+    }
+
+    bool CPUNativeQuantisedGemmKernel::projectPrequantizedMultiInputM1(
+        const Q8_1Block *const *q8_inputs,
+        int k,
+        const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+        float *const *outputs,
+        int num_projections,
+        std::span<float> partial_scratch)
+    {
+        if (!q8_inputs || !packed_ptrs || !outputs || k <= 0 || num_projections <= 0)
+            return false;
+        const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
+        constexpr int kSliceMax = 32;
+
+        thread_local PersistentAlignedScratch<float> fallback_partials;
+        auto ensurePartials = [&](std::size_t needed) -> std::span<float> {
+            if (needed <= partial_scratch.size())
+                return partial_scratch;
+            float *buf = fallback_partials.ensure(needed);
+            return buf ? std::span<float>(buf, needed) : std::span<float>{};
+        };
+
+        if (num_projections == 1)
+        {
+            const auto *p = packed_ptrs[0];
+            if (!p || !q8_inputs[0] || !outputs[0] || p->K != k || p->blocks_per_row != k_blocks)
+                return false;
+            const auto cfg = serialTileConfigForPackedMatrix(*p, p->N, p->K, workers);
+            const std::size_t needed = nativeQuantisedUsesKPartitions(cfg.k_tiles)
+                ? (static_cast<std::size_t>(cfg.k_tiles) * static_cast<std::size_t>(p->N))
+                : 0u;
+            gemv_native_quantised_preq(*p, q8_inputs[0], outputs[0], ensurePartials(needed));
+            return true;
+        }
+
+        for (int base = 0; base < num_projections; base += kSliceMax)
+        {
+            const int cnt = std::min(kSliceMax, num_projections - base);
+            std::array<FusedGemvMultiInputDesc, kSliceMax> descs{};
+            std::array<FusedVerifierRowsDesc, kSliceMax> plan_descs{};
+            for (int i = 0; i < cnt; ++i)
+            {
+                const auto *p = packed_ptrs[base + i];
+                if (!p || !q8_inputs[base + i] || !outputs[base + i] || p->K != k || p->blocks_per_row != k_blocks)
+                    return false;
+                descs[static_cast<std::size_t>(i)] = FusedGemvMultiInputDesc{
+                    .A_q8 = q8_inputs[base + i], .packed = p, .output = outputs[base + i], .N = p->N};
+                plan_descs[static_cast<std::size_t>(i)] = FusedVerifierRowsDesc{
+                    .packed = p, .output = outputs[base + i], .bias = nullptr, .N = p->N, .ldc = p->N,
+                    .input = q8_inputs[base + i]};
+            }
+            const auto plan = planNativeQuantisedFusedRows(
+                std::span<const FusedVerifierRowsDesc>(plan_descs.data(), static_cast<std::size_t>(cnt)),
+                1, workers);
+            gemv_fused_multi_input_preq(descs.data(), ensurePartials(plan.sharedPartialFloats()), cnt);
+        }
+        return true;
+    }
+
+    bool CPUNativeQuantisedGemmKernel::projectRawMulti(
+        const float *input_fp32,
+        int m,
+        int k,
+        const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+        float *const *outputs,
+        int num_projections,
+        bool verifier_serial_mode,
+        Q8_1Block *q8_scratch,
+        std::span<float> partial_scratch,
+        CPUProjectionNumericalPolicy act_policy)
+    {
+        if (!input_fp32 || !packed_ptrs || !outputs || m <= 0 || k <= 0 || num_projections <= 0)
+            return false;
+        const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        thread_local PersistentAlignedScratch<Q8_1Block> fallback_q8;
+        Q8_1Block *q8_buf = q8_scratch;
+        if (!q8_buf)
+        {
+            const std::size_t need = static_cast<std::size_t>(m) * static_cast<std::size_t>(k_blocks);
+            q8_buf = fallback_q8.ensure(need);
+            if (!q8_buf)
+                return false;
+        }
+
+        if (!verifier_serial_mode && m >= 3 && num_projections <= 32)
+        {
+            std::array<const float *, 32> zero_biases{};
+            std::array<int, 32> policy_ns{};
+            for (int i = 0; i < num_projections; ++i)
+            {
+                if (!packed_ptrs[i] || !outputs[i])
+                    return false;
+                policy_ns[static_cast<std::size_t>(i)] = packed_ptrs[i]->N;
+            }
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            {
+                const auto &tile_override = debugEnv().cpu_vnni;
+                if (activeISALevel() >= ISALevel::AVX512 &&
+                    tile_override.n_block_chunks <= 0 &&
+                    tile_override.k_tile_blocks <= 0 &&
+                    tile_override.m_unroll <= 0)
+                {
+                    bool all_ok = true;
+                    for (int i = 0; i < num_projections; ++i)
+                        if (!supportsDensePrefillL1AVX512(*packed_ptrs[i]))
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                    if (all_ok &&
+                        tryPrefillNativeL1MultiProjectionAVX512(
+                            input_fp32, q8_buf, m, k, act_policy,
+                            packed_ptrs, outputs, zero_biases.data(), policy_ns.data(), num_projections))
+                    {
+                        return true;
+                    }
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            {
+                const auto &tile_override = debugEnv().cpu_vnni;
+                if (activeISALevel() == ISALevel::AVX2 &&
+                    tile_override.n_block_chunks <= 0 &&
+                    tile_override.k_tile_blocks <= 0 &&
+                    tile_override.m_unroll <= 0)
+                {
+                    bool all_ok = true;
+                    for (int i = 0; i < num_projections; ++i)
+                        if (!supportsDensePrefillL1AVX2(*packed_ptrs[i]))
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                    if (all_ok &&
+                        tryPrefillNativeL1MultiProjectionAVX2(
+                            input_fp32, q8_buf, m, k, act_policy,
+                            packed_ptrs, outputs, zero_biases.data(), policy_ns.data(), num_projections))
+                    {
+                        return true;
+                    }
+                }
+            }
+#endif
+        }
+
+        quantize_activations_to_q8_1(input_fp32, q8_buf, m, k, k_blocks, act_policy);
+        return projectPrequantizedMulti(
+            q8_buf, m, k, packed_ptrs, outputs, num_projections, verifier_serial_mode, partial_scratch);
     }
 
 } // namespace llaminar2::cpu::native_quantised

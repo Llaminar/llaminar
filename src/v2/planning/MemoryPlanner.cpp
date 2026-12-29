@@ -3049,6 +3049,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 std::optional<TensorType> gate;
                 std::optional<TensorType> up;
                 std::optional<TensorType> down;
+                std::size_t up_k = 0;
             };
             std::map<int, RoutedLayerTypes> routed_layers;
             for (const auto &tensor : profile.tensors)
@@ -3061,7 +3062,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 if (tensor.name.ends_with(".ffn_gate_exps.weight"))
                     routed_layers[tensor.layer_index].gate = *parsed_type;
                 else if (tensor.name.ends_with(".ffn_up_exps.weight"))
+                {
                     routed_layers[tensor.layer_index].up = *parsed_type;
+                    routed_layers[tensor.layer_index].up_k = tensor.K;
+                }
                 else if (tensor.name.ends_with(".ffn_down_exps.weight"))
                     routed_layers[tensor.layer_index].down = *parsed_type;
             }
@@ -3072,18 +3076,21 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const int top_k = std::max(1, profile.expert_used_count);
             for (const auto &[layer_idx, types] : routed_layers)
             {
-                if (!types.gate || !types.up || !types.down)
+                if (!types.up || !types.down)
                     continue;
+                const bool has_gate = types.gate.has_value();
+                const int layer_d_in = types.up_k > 0 ? static_cast<int>(types.up_k) : profile.d_model;
                 layer_specs.push_back(CpuRoutedExpertStorageCacheGeometry::makeLayerSpec(
                     layer_idx,
                     profile.expert_count,
-                    profile.d_model,
+                    layer_d_in,
                     expert_inter,
                     top_k,
-                    *types.gate,
+                    has_gate ? *types.gate : TensorType::FP32,
                     *types.up,
                     *types.down,
-                    CPUProjectionNumericalPolicy::GPUAlignedExpert));
+                    CPUProjectionNumericalPolicy::GPUAlignedExpert,
+                    has_gate));
             }
             if (!layer_specs.empty())
             {

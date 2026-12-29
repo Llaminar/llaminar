@@ -402,6 +402,9 @@ namespace llaminar2::cpu::native_quantised
                 static_assert(sizeof(MXFP4Block) == 17 && offsetof(MXFP4Block, e) == 0 && offsetof(MXFP4Block, qs) == 1);
                 const size_t blocks_per_row = static_cast<size_t>(k) / 32u;
                 const size_t src_row_stride = blocks_per_row * sizeof(MXFP4Block);
+                const size_t tile_blocks = std::clamp<size_t>(
+                    (repackL1dBytes() / 4u) / 1088u, size_t{4u}, size_t{8u});
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
                 std::atomic<int> bad_exponent{-1};
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
@@ -410,29 +413,88 @@ namespace llaminar2::cpu::native_quantised
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t tile_buf[8u * 1088u];
 
-                    for (size_t kb0 = 0; kb0 < blocks_per_row; kb0 += 8u)
+                    auto recordBad = [&](uint8_t e) {
+                        int expected = -1;
+                        bad_exponent.compare_exchange_strong(expected, static_cast<int>(e),
+                                                             std::memory_order_relaxed);
+                    };
+
+                    for (size_t kb0 = 0; kb0 < blocks_per_row; kb0 += tile_blocks)
                     {
-                        const size_t kb_end = std::min(blocks_per_row, kb0 + 8u);
-                        for (int col = 0; col < chunk_rows; ++col)
+                        if (bad_exponent.load(std::memory_order_relaxed) >= 0)
+                            return;
+                        const size_t kb_end = std::min(blocks_per_row, kb0 + tile_blocks);
+                        const size_t tb_cnt = kb_end - kb0;
+                        if (chunk_rows < 64)
+                            std::memset(tile_buf, 0, tb_cnt * 1088u);
+
+                        int col = 0;
+#if defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__)
+                        for (; col + 4 <= chunk_rows; col += 4)
+                        {
+                            const uint8_t *p0 = src_bytes + static_cast<size_t>(row0 + col + 0) * src_row_stride + kb0 * 17u;
+                            const uint8_t *p1 = src_bytes + static_cast<size_t>(row0 + col + 1) * src_row_stride + kb0 * 17u;
+                            const uint8_t *p2 = src_bytes + static_cast<size_t>(row0 + col + 2) * src_row_stride + kb0 * 17u;
+                            const uint8_t *p3 = src_bytes + static_cast<size_t>(row0 + col + 3) * src_row_stride + kb0 * 17u;
+                            const size_t col4 = static_cast<size_t>(col) * 4u;
+                            for (size_t t = 0; t < tb_cnt; ++t, p0 += 17u, p1 += 17u, p2 += 17u, p3 += 17u)
+                            {
+                                uint8_t e0 = p0[0], e1 = p1[0], e2 = p2[0], e3 = p3[0];
+                                if (__builtin_expect(
+                                        static_cast<unsigned>(static_cast<uint8_t>(e0 - 2u)) > 250u ||
+                                        static_cast<unsigned>(static_cast<uint8_t>(e1 - 2u)) > 250u ||
+                                        static_cast<unsigned>(static_cast<uint8_t>(e2 - 2u)) > 250u ||
+                                        static_cast<unsigned>(static_cast<uint8_t>(e3 - 2u)) > 250u,
+                                        0))
+                                {
+                                    if (!mxfp4::blockFitsNativeE8M0(e0, p0 + 1u)) { recordBad(e0); return; }
+                                    if (!mxfp4::blockFitsNativeE8M0(e1, p1 + 1u)) { recordBad(e1); return; }
+                                    if (!mxfp4::blockFitsNativeE8M0(e2, p2 + 1u)) { recordBad(e2); return; }
+                                    if (!mxfp4::blockFitsNativeE8M0(e3, p3 + 1u)) { recordBad(e3); return; }
+                                    e0 = mxfp4::preparedNativeE8M0Byte(e0);
+                                    e1 = mxfp4::preparedNativeE8M0Byte(e1);
+                                    e2 = mxfp4::preparedNativeE8M0Byte(e2);
+                                    e3 = mxfp4::preparedNativeE8M0Byte(e3);
+                                }
+                                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 1u));
+                                const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 1u));
+                                const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p2 + 1u));
+                                const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p3 + 1u));
+                                const __m128i t0 = _mm_unpacklo_epi32(v0, v1);
+                                const __m128i t1 = _mm_unpacklo_epi32(v2, v3);
+                                const __m128i t2 = _mm_unpackhi_epi32(v0, v1);
+                                const __m128i t3 = _mm_unpackhi_epi32(v2, v3);
+                                uint8_t *target = tile_buf + t * 1088u;
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(target + 0u + col4), _mm_unpacklo_epi64(t0, t1));
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(target + 256u + col4), _mm_unpackhi_epi64(t0, t1));
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(target + 512u + col4), _mm_unpacklo_epi64(t2, t3));
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(target + 768u + col4), _mm_unpackhi_epi64(t2, t3));
+                                const uint32_t e_pack =
+                                    static_cast<uint32_t>(e0) |
+                                    (static_cast<uint32_t>(e1) << 8) |
+                                    (static_cast<uint32_t>(e2) << 16) |
+                                    (static_cast<uint32_t>(e3) << 24);
+                                std::memcpy(target + 1024u + static_cast<size_t>(col), &e_pack, 4u);
+                            }
+                        }
+#endif
+                        for (; col < chunk_rows; ++col)
                         {
                             const uint8_t *row_ptr =
-                                src_bytes + static_cast<size_t>(row0 + col) * src_row_stride + kb0 * sizeof(MXFP4Block);
+                                src_bytes + static_cast<size_t>(row0 + col) * src_row_stride + kb0 * 17u;
                             const size_t col4 = static_cast<size_t>(col) * 4u;
-                            for (size_t kb = kb0; kb < kb_end; ++kb, row_ptr += sizeof(MXFP4Block))
+                            for (size_t t = 0; t < tb_cnt; ++t, row_ptr += 17u)
                             {
                                 const uint8_t e = row_ptr[0];
                                 const uint8_t *qs = row_ptr + 1u;
                                 if (!mxfp4::blockFitsNativeE8M0(e, qs))
                                 {
-                                    int expected = -1;
-                                    bad_exponent.compare_exchange_strong(expected, static_cast<int>(e),
-                                                                         std::memory_order_relaxed);
-                                    break;
+                                    recordBad(e);
+                                    return;
                                 }
-                                uint8_t *target = chunk_dst + kb * 1088u;
+                                uint8_t *target = tile_buf + t * 1088u;
                                 std::memcpy(target + col4, qs, 4u);
                                 std::memcpy(target + 256u + col4, qs + 4u, 4u);
                                 std::memcpy(target + 512u + col4, qs + 8u, 4u);
@@ -440,7 +502,16 @@ namespace llaminar2::cpu::native_quantised
                                 target[1024u + static_cast<size_t>(col)] = mxfp4::preparedNativeE8M0Byte(e);
                             }
                         }
+
+                        // 1088 = 17 * 64: exact 64B-aligned streaming flush (zero RFO write-allocate!)
+                        for (size_t t = 0; t < tb_cnt; ++t)
+                        {
+                            uint8_t *dst_blk = chunk_dst + (kb0 + t) * 1088u;
+                            const uint8_t *src_blk = tile_buf + t * 1088u;
+                            streamCopyAligned(dst_blk, src_blk, 1088u, use_nt);
+                        }
                     }
+                    repackStoreFence(use_nt);
                 });
                 const int failed_e = bad_exponent.load(std::memory_order_relaxed);
                 if (failed_e >= 0)

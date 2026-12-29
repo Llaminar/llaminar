@@ -31,6 +31,7 @@ namespace llaminar2::nemochonk
         FP32 = 1,            ///< Row-major contiguous FP32 [N, K].
         FP16 = 2,            ///< Row-major contiguous FP16 [N, K].
         BF16 = 3,            ///< Row-major contiguous BF16 [N, K].
+        CPUNativeQuantised = 4, ///< CPU prepared CPUNativeQuantisedPackedWeights* stored in floating_data (CPU only).
     };
 
     /** @brief Unified matrix descriptor (trivially copyable, sealed before graph capture). */
@@ -38,7 +39,7 @@ namespace llaminar2::nemochonk
     {
         MatrixEncoding encoding = MatrixEncoding::NativeQuantised;
         DeviceNativeQuantisedMatrixDesc nq{}; ///< Valid when encoding == NativeQuantised.
-        const void *floating_data = nullptr;  ///< Valid when encoding != NativeQuantised.
+        const void *floating_data = nullptr;  ///< Valid when encoding != NativeQuantised (or CPUNativeQuantisedPackedWeights*).
         int rows = 0;                         ///< Output dimension N.
         int cols = 0;                         ///< Input dimension K.
     };

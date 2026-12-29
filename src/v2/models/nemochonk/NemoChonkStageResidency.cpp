@@ -4,6 +4,7 @@
  */
 #include "NemoChonkStageResidency.h"
 
+#include "../../execution/moe/CpuRoutedExpertStorageCache.h"
 #include "../../tensors/Tensors.h"
 #include "../../transfer/TransferEngine.h"
 
@@ -159,6 +160,11 @@ namespace llaminar2
         }
         for (const auto *ref : {&p.wq, &p.wg, &p.ssm_alpha, &p.wo})
             residentMatrix(*ref, p.prepared_store);
+        if (!device_.is_gpu() && p.cpu_shortcut_prefetch.storage_cache)
+        {
+            p.cpu_shortcut_prefetch.router_bias = fp32Control(p.cpu_shortcut_prefetch.router_bias);
+            residentMatrix(p.cpu_shortcut_prefetch.router_w, p.prepared_store);
+        }
         p.grid_barrier = gridBarrier();
     }
 
@@ -178,6 +184,11 @@ namespace llaminar2
         p.idx_k_norm_b = fp32Control(p.idx_k_norm_b);
         for (const auto *ref : {&p.wq, &p.wk, &p.wv, &p.wo, &p.idx_q_b, &p.idx_k, &p.idx_proj})
             residentMatrix(*ref, p.prepared_store);
+        if (!device_.is_gpu() && p.cpu_shortcut_prefetch.storage_cache)
+        {
+            p.cpu_shortcut_prefetch.router_bias = fp32Control(p.cpu_shortcut_prefetch.router_bias);
+            residentMatrix(p.cpu_shortcut_prefetch.router_w, p.prepared_store);
+        }
         p.grid_barrier = gridBarrier();
     }
 
@@ -199,6 +210,15 @@ namespace llaminar2
         for (const auto *ref : {&p.shared_up, &p.shared_down, &p.router_w, &p.latent_down})
             residentMatrix(*ref, p.prepared_store);
         p.router_bias = fp32Control(p.router_bias);
+
+        // When CPU routed experts are streamed from SSD via CpuRoutedExpertStorageCache,
+        // experts are materialized dynamically per step rather than statically bound here.
+        if (!device_.is_gpu() && p.cpu_expert_storage_cache &&
+            p.cpu_expert_storage_cache->managesLayer(p.layer_idx))
+        {
+            p.resolved_expert_intermediate = p.expert_intermediate;
+            return;
+        }
 
         // Resolve the routed-expert descriptor tables once, before capture.
         const std::size_t experts = static_cast<std::size_t>(std::max(0, p.num_experts));

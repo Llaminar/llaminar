@@ -96,14 +96,21 @@ namespace llaminar2
 
         if (exp <= 0)
         {
-            // Zero or denormal
+            // Zero or subnormal: round-to-nearest-even matching IEEE-754 binary16 and hardware F16C.
             if (exp < -10)
             {
-                return static_cast<uint16_t>(sign); // Underflow to zero
+                return static_cast<uint16_t>(sign); // |f| < 2^-25 < 0.5 * min_subnormal -> ±0.0
             }
-            // Denormal: shift mantissa right and add implicit 1
-            mantissa = (mantissa | 0x00800000u) >> (1 - exp);
-            return static_cast<uint16_t>(sign | (mantissa >> 13));
+            mantissa |= 0x00800000u;
+            const uint32_t shift = static_cast<uint32_t>(14 - exp);
+            uint32_t rounded = mantissa >> shift;
+            const uint32_t remainder = mantissa & ((uint32_t{1} << shift) - 1u);
+            const uint32_t halfway = uint32_t{1} << (shift - 1u);
+            if (remainder > halfway || (remainder == halfway && (rounded & 1u) != 0u))
+            {
+                ++rounded; // Carries 0x03FF -> 0x0400 (minimum normal 2^-14) seamlessly
+            }
+            return static_cast<uint16_t>(sign | rounded);
         }
         else if (exp >= 0x1F)
         {
