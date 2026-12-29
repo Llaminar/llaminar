@@ -14,6 +14,7 @@
 #include "AutomaticPlanningStartup.h"
 #include "PlanningForwardStateWork.h"
 #include "PlanningImmutableLookupWork.h"
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/moe/CanonicalMoERouteRecord.h"
 #include "execution/moe/MoEExpertShardCohort.h"
@@ -409,12 +410,13 @@ namespace llaminar2
     {
         double compute = 0;
         double communication = 0;
-        std::vector<double> stage_seconds;    ///< Per-pipeline-stage compute + intra-stage communication.
+        double ssd_expert_io = 0;             ///< Steady-state CPU SSD routed-expert miss I/O seconds.
+        std::vector<double> stage_seconds;    ///< Per-pipeline-stage compute + intra-stage communication + SSD I/O.
         std::vector<double> boundary_seconds; ///< Inter-stage PP trunk exchanges (size = max(0, K - 1)).
         std::set<std::string> qualifications;
 
-        /** @return Dependent compute and communication; no speculative overlap credit. */
-        double seconds() const { return planningSerialSeconds(std::array{compute, communication}); }
+        /** @return Dependent compute, communication, and SSD expert I/O; no speculative overlap credit. */
+        double seconds() const { return planningSerialSeconds(std::array{compute, communication, ssd_expert_io}); }
 
         /** @return Exact synchronous O(K) chunk-pipelined prefill makespan across K >= 1 stages. */
         static double pipelinedPrefillSeconds(
@@ -765,7 +767,7 @@ namespace llaminar2
         struct ParticipantCost
         {
             double entry = 0, terminal = 0;
-            std::vector<double> ordinary, experts;
+            std::vector<double> ordinary, experts, ssd_io;
             std::vector<const PlanningRoutedExpertWeightWork *> routed;
         };
         std::vector<ParticipantCost> local(work.size());
@@ -777,6 +779,7 @@ namespace llaminar2
             auto &cost = local[index];
             cost.ordinary.resize(layers);
             cost.experts.resize(layers);
+            cost.ssd_io.resize(layers);
             cost.routed.resize(layers);
             // Group same-format GPU layer projections so persistent per-layer
             // megakernels pay one launch amortization per format rather than
@@ -902,6 +905,40 @@ namespace llaminar2
                 cost.ordinary[state.layer] += scalarSeconds(participant.discovery_rank, participant.device, rows,
                     2.0 * rows * profile.d_model, 6.0 * sizeof(float) * rows * profile.d_model);
             }
+            struct SsdLayerPricing
+            {
+                double coverage = 1.0;
+                double raw_bytes_per_expert = 0.0;
+            };
+            std::unordered_map<int, SsdLayerPricing> ssd_layers;
+            if (participant.device.is_cpu())
+            {
+                const auto &rank_plan = candidate.rankPlans().at(static_cast<std::size_t>(participant.execution_rank));
+                for (const auto &entry : rank_plan.runtime.cpu_expert_storage_geometries)
+                {
+                    if (!entry.geometry || entry.device != participant.device)
+                        continue;
+                    const auto &geom = *entry.geometry;
+                    const auto &geom_layers = geom.layers();
+                    const auto &class_indices = geom.layerClassIndices();
+                    const auto &classes = geom.classes();
+                    for (std::size_t li = 0; li < geom_layers.size(); ++li)
+                    {
+                        const auto &spec = geom_layers[li];
+                        const auto &cls = classes.at(class_indices.at(li));
+                        const double coverage = cls.total_logical_experts > 0
+                            ? std::clamp(static_cast<double>(cls.admitted_slots) /
+                                             static_cast<double>(cls.total_logical_experts),
+                                         0.0, 1.0)
+                            : 1.0;
+                        const double raw_bytes = static_cast<double>(
+                            spec.gate_raw_bytes_per_expert +
+                            spec.up_raw_bytes_per_expert +
+                            spec.down_raw_bytes_per_expert);
+                        ssd_layers[spec.layer_idx] = SsdLayerPricing{coverage, raw_bytes};
+                    }
+                }
+            }
             for (const auto &expert : participant.routed)
             {
                 const auto expected = routedExpectation(expert, static_cast<size_t>(rows));
@@ -910,6 +947,28 @@ namespace llaminar2
                         ? weights_.expertSecondsForExpectation(observed_rank, observed, expert, static_cast<size_t>(rows), expected)
                         : weights_.expertSeconds(observed_rank, observed, expert, static_cast<size_t>(rows));
                 });
+                if (const auto ssd_it = ssd_layers.find(expert.layer); ssd_it != ssd_layers.end())
+                {
+                    const double miss_rate = std::clamp(1.0 - ssd_it->second.coverage, 0.0, 1.0);
+                    const double miss_bytes = miss_rate * expected.nonempty_experts * ssd_it->second.raw_bytes_per_expert;
+                    if (miss_bytes > 0.0)
+                    {
+                        if (weights_.hasExpertStorageReadService(participant.discovery_rank))
+                        {
+                            cost.ssd_io.at(expert.layer) += weights_.expertStorageReadSeconds(
+                                participant.discovery_rank, miss_bytes);
+                            result.qualifications.insert(
+                                "CPU SSD routed-expert misses priced with measured cold random-read storage service (uniform miss bound, no prefetch overlap credit)");
+                        }
+                        else
+                        {
+                            cost.ssd_io.at(expert.layer) += weights_.memorySeconds(
+                                participant.discovery_rank, participant.device, miss_bytes) * 10.0;
+                            result.qualifications.insert(
+                                "CPU SSD routed-expert misses priced with conservative unmeasured storage proxy (10x DRAM streaming)");
+                        }
+                    }
+                }
                 cost.routed.at(expert.layer) = &expert;
             }
         }
@@ -1102,12 +1161,13 @@ namespace llaminar2
                 if (!overlay_root) throw std::logic_error("Request overlay root is not a compiled participant");
             }
             std::vector<size_t> continuation, tp;
-            std::vector<double> ordinary, experts;
+            std::vector<double> ordinary, experts, ssd_io;
             for (size_t index = 0; index < work.size(); ++index)
             {
                 if (work[index].first_layer > layer || work[index].last_layer < layer) continue;
                 ordinary.push_back(local[index].ordinary[layer]);
                 experts.push_back(local[index].experts[layer]);
+                ssd_io.push_back(local[index].ssd_io[layer]);
                 if (devices[index].execution_role == DeviceExecutionMemoryRole::ContinuationGraph)
                 {
                     continuation.push_back(index);
@@ -1130,6 +1190,7 @@ namespace llaminar2
             }
             const double layer_compute_before = result.compute;
             const double layer_comm_before = result.communication;
+            const double layer_ssd_io_before = result.ssd_expert_io;
             if (layer == 0)
             {
                 const bool embedding_sharded = std::any_of(continuation.begin(), continuation.end(), [&](size_t i) {
@@ -1184,6 +1245,7 @@ namespace llaminar2
                 result.qualifications.insert("apportioned whole-expert tiers price Dubhashi-Ranjan negative-association barrier makespan E[max_i X_i]");
             }
             result.compute += planningIndependentSeconds(ordinary) + planningIndependentSeconds(experts);
+            result.ssd_expert_io += planningIndependentSeconds(ssd_io);
             result.communication += reduction(tp); // Attention row-parallel join.
             // Recover each original cohort in the reduction order admitted for
             // this layer. A tier's logical quota is repeated across its physical
@@ -1384,7 +1446,9 @@ namespace llaminar2
                 result.qualifications.insert("same-node GPU mapped overlay shares physical-row dispatch once and runs followers concurrently under production wire compaction");
             }
             result.stage_seconds.back() +=
-                (result.compute - layer_compute_before) + (result.communication - layer_comm_before);
+                (result.compute - layer_compute_before) +
+                (result.communication - layer_comm_before) +
+                (result.ssd_expert_io - layer_ssd_io_before);
             ++stage_layers.back();
             if (profile.flash_next && layer == static_cast<int>(profile.flash_next->ple_decoder_layer))
                 ple_stage = result.stage_seconds.size() - 1u;
@@ -1870,18 +1934,87 @@ namespace llaminar2
         InvocationCost prefill = full_chunk;
         prefill.compute *= complete;
         prefill.communication *= complete;
+        prefill.ssd_expert_io *= complete;
         if (tail_chunk)
         {
             prefill.compute += tail_chunk->compute;
             prefill.communication += tail_chunk->communication;
+            prefill.ssd_expert_io += tail_chunk->ssd_expert_io;
             prefill.qualifications.insert(tail_chunk->qualifications.begin(), tail_chunk->qualifications.end());
         }
         double prefill_pipeline_bottleneck = 0.0;
-        const double prefill_seconds = InvocationCost::pipelinedPrefillSeconds(
+        double prefill_seconds = InvocationCost::pipelinedPrefillSeconds(
             full_chunk, complete, tail_chunk ? &*tail_chunk : nullptr, &prefill_pipeline_bottleneck);
         const std::size_t pipeline_stages = full_chunk.stage_seconds.size();
         if (pipeline_stages >= 2u && (complete > 1 || (complete == 1 && tail > 0)))
             prefill.qualifications.insert("multi-stage chunked prefill prices synchronous pipeline overlap");
+
+        // Price one-time per-request cold cache fills across admitted CPU SSD
+        // routed-expert tiers so Resident always beats SSD when Resident fits
+        // (even at 100% cache coverage) and higher cache coverage strictly
+        // reduces total request SSD I/O whenever prompt + gen >= 2.
+        std::size_t ssd_admitted_slots = 0u;
+        std::size_t ssd_logical_experts = 0u;
+        double ssd_cold_fill_io_s = 0.0;
+        const double total_request_tokens =
+            static_cast<double>(workload.promptTokens()) + static_cast<double>(workload.generationTokens());
+        for (const auto &rank_plan : candidate.rankPlans())
+        {
+            if (rank_plan.runtime.cpu_expert_storage_geometries.empty())
+                continue;
+            const int discovery_rank = candidate.membership().discoveryRanks().at(
+                static_cast<std::size_t>(rank_plan.rank));
+            for (const auto &entry : rank_plan.runtime.cpu_expert_storage_geometries)
+            {
+                if (!entry.geometry || !entry.device.is_cpu())
+                    continue;
+                const auto &geom = *entry.geometry;
+                const auto &geom_layers = geom.layers();
+                const auto &class_indices = geom.layerClassIndices();
+                const auto &classes = geom.classes();
+                ssd_admitted_slots += geom.totalSlots();
+                for (const auto &cls : classes)
+                    ssd_logical_experts += cls.total_logical_experts;
+                double cold_fill_bytes = 0.0;
+                for (std::size_t li = 0; li < geom_layers.size(); ++li)
+                {
+                    const auto &spec = geom_layers[li];
+                    const auto &cls = classes.at(class_indices.at(li));
+                    const double coverage = cls.total_logical_experts > 0
+                        ? std::clamp(static_cast<double>(cls.admitted_slots) /
+                                         static_cast<double>(cls.total_logical_experts),
+                                     0.0, 1.0)
+                        : 1.0;
+                    const double e = static_cast<double>(std::max(1, spec.num_experts));
+                    const double k = static_cast<double>(std::clamp(spec.top_k, 1, std::max(1, spec.num_experts)));
+                    const double distinct_in_request = (k >= e)
+                        ? e
+                        : e * (-std::expm1(total_request_tokens * std::log1p(-k / e)));
+                    const double raw_bytes = static_cast<double>(
+                        spec.gate_raw_bytes_per_expert +
+                        spec.up_raw_bytes_per_expert +
+                        spec.down_raw_bytes_per_expert);
+                    cold_fill_bytes += coverage * distinct_in_request * raw_bytes;
+                }
+                if (cold_fill_bytes > 0.0)
+                {
+                    if (weights_.hasExpertStorageReadService(discovery_rank))
+                    {
+                        ssd_cold_fill_io_s += weights_.expertStorageReadSeconds(discovery_rank, cold_fill_bytes);
+                        prefill.qualifications.insert(
+                            "CPU SSD routed-expert misses priced with measured cold random-read storage service (uniform miss bound, no prefetch overlap credit)");
+                    }
+                    else
+                    {
+                        ssd_cold_fill_io_s += weights_.memorySeconds(discovery_rank, entry.device, cold_fill_bytes) * 10.0;
+                        prefill.qualifications.insert(
+                            "CPU SSD routed-expert misses priced with conservative unmeasured storage proxy (10x DRAM streaming)");
+                    }
+                }
+            }
+        }
+        prefill_seconds += ssd_cold_fill_io_s;
+
         const double mean_decode_context =
             workload.promptTokens() + 0.5 * (workload.generationTokens() - 1.0);
         const double draft_hops = candidate.config().mtp.enabled && model_.memoryProfile().mtp_layer_count > 0
@@ -1905,6 +2038,7 @@ namespace llaminar2
                 decode.seconds(), draft_depth, mtp_hop.seconds(), *calibration.mtp_acceptance);
             decode.compute = (decode.compute + static_cast<double>(draft_depth) * mtp_hop.compute) / expected_emissions;
             decode.communication = (decode.communication + static_cast<double>(draft_depth) * mtp_hop.communication) / expected_emissions;
+            decode.ssd_expert_io = (decode.ssd_expert_io + static_cast<double>(draft_depth) * mtp_hop.ssd_expert_io) / expected_emissions;
             decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
             decode.qualifications.insert("acceptance-adjusted MTP decode cost T_D = (V(D+1) + D * d) / E_D");
         }
@@ -1916,6 +2050,7 @@ namespace llaminar2
                 mtp_hop = mtpDraftHopInvocation(candidate, mean_decode_context);
                 decode.compute += draft_hops * mtp_hop.compute;
                 decode.communication += draft_hops * mtp_hop.communication;
+                decode.ssd_expert_io += draft_hops * mtp_hop.ssd_expert_io;
                 decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
                 decode.qualifications.insert("tail MTP draft-hop cost included (no assumed MTP acceptance)");
             }
@@ -1929,6 +2064,16 @@ namespace llaminar2
                  << "prefill_compute_s=" << prefill.compute << "; prefill_interconnect_s=" << prefill.communication
                  << "; mean_decode_compute_s=" << decode.compute << "; mean_decode_interconnect_s=" << decode.communication
                  << "; admitted_prefill_rows=" << capacity;
+        if (ssd_logical_experts > 0u)
+        {
+            const double ssd_coverage = std::clamp(
+                static_cast<double>(ssd_admitted_slots) / static_cast<double>(ssd_logical_experts), 0.0, 1.0);
+            evidence << "; cpu_ssd_expert_slots=" << ssd_admitted_slots << "/" << ssd_logical_experts
+                     << "; cpu_ssd_cache_coverage=" << ssd_coverage
+                     << "; cpu_ssd_cold_fill_io_s=" << ssd_cold_fill_io_s
+                     << "; cpu_ssd_prefill_io_s=" << prefill.ssd_expert_io
+                     << "; cpu_ssd_mean_decode_io_s=" << decode.ssd_expert_io;
+        }
         if (pipeline_stages >= 2u)
             evidence << "; prefill_pipeline_stages=" << pipeline_stages
                      << "; prefill_pipeline_bottleneck_s=" << prefill_pipeline_bottleneck

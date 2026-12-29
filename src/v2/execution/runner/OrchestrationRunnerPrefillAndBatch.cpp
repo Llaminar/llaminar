@@ -121,17 +121,27 @@ namespace llaminar2
          * root-authoritative schedule at the minimum admitted capacity, so the
          * request hot path only reads that typed contract.
          */
-        const auto buckets = overlay_schedule.enabled()
+        auto buckets = overlay_schedule.enabled()
                                  ? overlay_schedule.bucket_rows
                                  : rawPrefillGraphBucketsForResidentCapacity(
                                        exec.prefill_graph_bucket_sizes,
                                        plan_.runtime.resident_graph_rows,
                                        exec.prefill_graph_min_seq);
+        if (plan_.primary_device.isCPU() && buckets.empty() &&
+            plan_.runtime.resident_graph_rows > 0)
+        {
+            buckets = prefillGraphBucketSizes(plan_.runtime.resident_graph_rows);
+        }
         const bool long_bucketed_prefill =
             exec.gpu_graphs &&
             exec.prefill_graph_buckets &&
             !buckets.empty() &&
             token_count > buckets.back();
+        const bool cpu_exceeds_activation_capacity =
+            plan_.primary_device.isCPU() &&
+            plan_.runtime.resident_graph_rows > 0 &&
+            token_count > plan_.runtime.resident_graph_rows &&
+            !buckets.empty();
         const bool overlay_scheduled_prefill =
             exec.gpu_graphs && exec.prefill_graph_buckets &&
             overlay_schedule.enabled() && !buckets.empty() &&
@@ -150,8 +160,8 @@ namespace llaminar2
          * independently choose the same bucket without the immutable
          * materializer binding, so setup executables could never match runtime.
          */
-        if (long_bucketed_prefill || overlay_scheduled_prefill ||
-            native_captured_prefill)
+        if (long_bucketed_prefill || cpu_exceeds_activation_capacity ||
+            overlay_scheduled_prefill || native_captured_prefill)
         {
             if (!runner_->supportsPrefillChunkSchedule(token_count))
             {

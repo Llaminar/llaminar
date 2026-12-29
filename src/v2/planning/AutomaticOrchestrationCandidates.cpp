@@ -612,6 +612,8 @@ namespace llaminar2
             result.planning_mode = OrchestrationPlanningMode::Apply;
             result.automatic_planning = {};
             result.config_file_path.clear();
+            if (result.moe_expert_storage_policy.mode == MoERoutedExpertStorageMode::Automatic)
+                result.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Resident;
             return result;
         }
 
@@ -1185,7 +1187,42 @@ namespace llaminar2
                     config.pp_stage_definitions.push_back({0, domain.name, 0, model.mainLayerCount() - 1});
                 }
             }
-            publish({strategy, std::move(membership), std::move(config)});
+            const bool cpu_single_moe =
+                pool.size() == 1 &&
+                pool.front().address.isCPU() &&
+                model.memoryProfile().expert_count > 0;
+            const auto requested_storage_mode = request.moe_expert_storage_policy.mode;
+            const auto publishSsdVariants = [&](const OrchestrationConfig &base_config,
+                                                const ExecutionRankMembership &base_membership) {
+                auto ssd_config = base_config;
+                ssd_config.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+                publish({strategy, base_membership, ssd_config});
+                constexpr std::size_t kAutoSsdMoEPrefixRamBudgetBytes = 256ULL * 1024ULL * 1024ULL;
+                if (!request.prefix_cache_ram_budget_explicit &&
+                    ssd_config.prefix_cache.enabled &&
+                    ssd_config.prefix_cache.storage_mode != PrefixCacheStorageMode::Disabled &&
+                    ssd_config.prefix_cache.ram_budget_bytes > kAutoSsdMoEPrefixRamBudgetBytes)
+                {
+                    auto trimmed_prefix_ssd = ssd_config;
+                    trimmed_prefix_ssd.prefix_cache.ram_budget_bytes = kAutoSsdMoEPrefixRamBudgetBytes;
+                    publish({strategy, base_membership, std::move(trimmed_prefix_ssd)});
+                }
+            };
+            if (cpu_single_moe && requested_storage_mode == MoERoutedExpertStorageMode::StorageBackedSSD)
+            {
+                publishSsdVariants(config, membership);
+            }
+            else if (cpu_single_moe && requested_storage_mode == MoERoutedExpertStorageMode::Automatic)
+            {
+                auto ssd_base_config = config;
+                auto ssd_base_membership = membership;
+                publish({strategy, std::move(membership), std::move(config)});
+                publishSsdVariants(ssd_base_config, ssd_base_membership);
+            }
+            else
+            {
+                publish({strategy, std::move(membership), std::move(config)});
+            }
         }
         // Pipelines and overlays combine pools, so a whole-model-only backend leaves the search here.
         if (caps.rocm_whole_model_only) std::erase_if(pools, usesROCm);

@@ -519,8 +519,10 @@ namespace llaminar2
         // =========================================================================
 
         PrefixCacheRuntimeConfig prefix_cache; ///< Enabled bounded tiered prefix-state cache settings
+        bool prefix_cache_ram_budget_explicit = false; ///< True when user explicitly set prefix cache RAM budget via CLI/config.
         ImmutableRowTablePolicy ngram_table_policy; ///< Requested native PLE storage preference and bounded mmap windows; resolved only by final PMA admission.
-        MoERoutedExpertStoragePolicy moe_expert_storage_policy; ///< Explicit Issue #76 SSD-backed routed-expert storage tier policy (default resident).
+        MoERoutedExpertStoragePolicy moe_expert_storage_policy{
+            .mode = MoERoutedExpertStorageMode::Automatic}; ///< CPU routed-expert storage policy (auto: planner evaluates resident vs SSD).
         /**
          * @brief GGUF-selected dynamic MTP with an explicit serial opt-out.
          *

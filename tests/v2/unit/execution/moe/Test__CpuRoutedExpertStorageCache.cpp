@@ -32,6 +32,10 @@
 #include "loaders/WeightManager.h"
 #include "loaders/WeightPlan.h"
 #include "memory/CPUStorageRoot.h"
+#include "planning/AutomaticOrchestrationCandidates.h"
+#include "planning/AutomaticOrchestrationPlanner.h"
+#include "planning/AutomaticPlanningStartup.h"
+#include "planning/ClusterInventoryGatherer.h"
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/ModelMemoryProfile.h"
@@ -40,8 +44,11 @@
 #include "tensors/TensorFactory.h"
 #include "tensors/Tensors.h"
 #include "utils/PerfStatsCollector.h"
+#include "../../../utils/PlanningGGUFFixture.h"
+#include "../../../utils/PlanningHostServiceFixture.h"
 
 #include <gtest/gtest.h>
+#include <omp.h>
 
 #include <algorithm>
 #include <array>
@@ -2602,6 +2609,279 @@ TEST(Test__CpuRoutedExpertStorageCache, NonGatedLatentMXFP4StreamingFastRepackAn
         EXPECT_THROW((void)cache->acquireLayerExperts(0, bad_req, CpuRoutedExpertAccessPhase::Decode),
                      std::runtime_error);
         EXPECT_TRUE(cache->stats().poisoned);
+    }
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, AutomaticPlannerCandidatesAndCliAutoMode)
+{
+    // 1. Default CLI mode is Automatic; explicit resident/ssd/auto and prefix RAM flag parse cleanly.
+    {
+        std::vector<std::string> args = {"test", "-m", "dummy.gguf"};
+        std::vector<char *> argv;
+        for (auto &s : args) argv.push_back(s.data());
+        const auto cfg = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        EXPECT_EQ(cfg.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Automatic);
+        EXPECT_FALSE(cfg.prefix_cache_ram_budget_explicit);
+    }
+    {
+        std::vector<std::string> args = {
+            "test", "-m", "dummy.gguf",
+            "--moe-expert-storage", "auto",
+            "--prefix-cache-ram-budget-mb", "1024"};
+        std::vector<char *> argv;
+        for (auto &s : args) argv.push_back(s.data());
+        const auto cfg = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        EXPECT_EQ(cfg.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Automatic);
+        EXPECT_TRUE(cfg.prefix_cache_ram_budget_explicit);
+        EXPECT_EQ(cfg.prefix_cache.ram_budget_bytes, 1024ULL * 1024ULL * 1024ULL);
+    }
+
+    // 2. Automatic candidate enumeration for CPU single-device MoE models.
+    test::PlanningGGUFFixture fixture(/*moe=*/true, /*mtp=*/false, GGUFTensorType::Q4_K, 256);
+    const auto metadata = readPlanningModelMetadata(fixture.path());
+
+    ClusterInventory inventory;
+    inventory.world_size = 1;
+    RankInventory rank0;
+    rank0.rank = 0;
+    rank0.node_id = 0;
+    rank0.local_rank = 0;
+    rank0.hostname = "cpu-host";
+    rank0.cpu.numa_node = 0;
+    rank0.cpu_cores = 4;
+    rank0.cpu_worker_threads = 4;
+    rank0.numa_nodes = 1;
+    rank0.cpu.memory_bytes = 32ULL << 30;
+    rank0.cpu.free_memory_bytes = 30ULL << 30;
+    rank0.cpu_memory_bytes = rank0.cpu.memory_bytes;
+    inventory.ranks.push_back(rank0);
+    inventory.buildNodeAggregations();
+
+    auto collect = [&](const OrchestrationConfig &req) {
+        std::vector<AutomaticOrchestrationCandidate> out;
+        visitAutomaticOrchestrationCandidates(req, metadata, inventory, [&](auto c) {
+            out.push_back(std::move(c));
+        });
+        return out;
+    };
+
+    // Automatic mode + untouched default 4 GiB prefix RAM => Resident + SSD(4 GiB) + SSD(256 MiB).
+    {
+        OrchestrationConfig req;
+        req.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CPU};
+        req.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{OrchestrationStrategy::SingleDevice};
+        const auto proposals = collect(req);
+        ASSERT_EQ(proposals.size(), 3u);
+        EXPECT_EQ(proposals[0].config.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Resident);
+        EXPECT_EQ(proposals[1].config.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::StorageBackedSSD);
+        EXPECT_EQ(proposals[1].config.prefix_cache.ram_budget_bytes, kDefaultPrefixCacheRamBudgetBytes);
+        EXPECT_EQ(proposals[2].config.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::StorageBackedSSD);
+        EXPECT_EQ(proposals[2].config.prefix_cache.ram_budget_bytes, 256ULL * 1024ULL * 1024ULL);
+        for (const auto &p : proposals)
+            EXPECT_NE(p.config.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Automatic);
+    }
+
+    // Explicit Resident mode => strictly 1 Resident candidate (never auto-spills to SSD).
+    {
+        OrchestrationConfig req;
+        req.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CPU};
+        req.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{OrchestrationStrategy::SingleDevice};
+        req.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Resident;
+        const auto proposals = collect(req);
+        ASSERT_EQ(proposals.size(), 1u);
+        EXPECT_EQ(proposals[0].config.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Resident);
+    }
+
+    // Explicit user prefix RAM budget => never emits a trimmed prefix variant.
+    {
+        OrchestrationConfig req;
+        req.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CPU};
+        req.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{OrchestrationStrategy::SingleDevice};
+        req.prefix_cache.ram_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
+        req.prefix_cache_ram_budget_explicit = true;
+        const auto proposals = collect(req);
+        ASSERT_EQ(proposals.size(), 2u);
+        EXPECT_EQ(proposals[0].config.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Resident);
+        EXPECT_EQ(proposals[1].config.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::StorageBackedSSD);
+        EXPECT_EQ(proposals[1].config.prefix_cache.ram_budget_bytes, 2048ULL * 1024ULL * 1024ULL);
+    }
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, NemoChonkWorkspaceOmissionAndBoundedOsHeadroom)
+{
+    // NemoChonk CPU execution lowers every MoE layer into NEMOCHONK_MEGAKERNEL_SCRATCH
+    // (never CPUGroupedMoEStorageLayout). Verify MemoryPlanner does not reserve phantom
+    // grouped workspace, bounds activation rows to prefill bucket size under SSD streaming,
+    // and leaves safe 5% OS headroom on >= 4 GiB hosts when auto-sizing expert RAM cache.
+    ModelMemoryProfile profile;
+    profile.architecture = "nemochonk";
+    profile.n_layers = 4;
+    profile.d_model = 3072;
+    profile.d_ff = 6144;
+    profile.n_heads = 24;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 256;
+    profile.vocab_size = 262144;
+    profile.max_seq_len = 4096;
+    profile.expert_count = 64;
+    profile.expert_used_count = 10;
+    profile.expert_feed_forward_length = 2560;
+    profile.expert_shared_feed_forward_length = 2560;
+    profile.gdn_group_count = 24;
+    profile.gdn_state_size = 128;
+    profile.gdn_inner_size = 1536;
+    profile.gdn_time_step_rank = 24;
+
+    auto addTensor = [&](const std::string &name, int layer, std::size_t elems, std::size_t k,
+                         std::size_t bytes, const std::string &qtype) {
+        TensorSizeInfo info;
+        info.name = name;
+        info.layer_index = layer;
+        info.elements = elems;
+        info.K = k;
+        info.native_bytes = bytes;
+        info.quant_type = qtype;
+        profile.tensors.push_back(std::move(info));
+    };
+    addTensor("token_embd.weight", -1, 262144ULL * 3072ULL, 3072, 262144ULL * 3072ULL * 2ULL, "BF16");
+    addTensor("output.weight", -1, 262144ULL * 3072ULL, 3072, 262144ULL * 3072ULL * 17ULL / 16ULL, "Q8_0");
+    for (int l = 0; l < 4; ++l)
+    {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        addTensor(pfx + "ssm_a.weight", l, 24, 24, 96, "F32");
+        addTensor(pfx + "ffn_latent_down.weight", l, 768ULL * 3072ULL, 3072, 768ULL * 3072ULL * 2ULL, "BF16");
+        addTensor(pfx + "ffn_gate_inp.weight", l, 64ULL * 3072ULL, 3072, 64ULL * 3072ULL * 4ULL, "F32");
+        addTensor(pfx + "ffn_up_exps.weight", l, 64ULL * 2560ULL * 768ULL, 768,
+                  64ULL * 2560ULL * (768ULL / 256ULL) * 144ULL, "Q4_K");
+        addTensor(pfx + "ffn_down_exps.weight", l, 64ULL * 768ULL * 2560ULL, 2560,
+                  64ULL * 768ULL * (2560ULL / 256ULL) * 144ULL, "Q4_K");
+    }
+
+    constexpr std::size_t kHostRam = 16ULL << 30;
+    DevicePlanConfig cfg;
+    cfg.world_rank = 0;
+    cfg.device = DeviceId::cpu();
+    cfg.device_compute_units = 4;
+    cfg.cpu_execution = CPUExecutionGeometry::local();
+    cfg.device_total_bytes = kHostRam;
+    cfg.device_free_bytes = kHostRam;
+    cfg.max_seq_len = 4096;
+    cfg.activation_seq_len = 4096;
+    cfg.first_layer = 0;
+    cfg.last_layer = 3;
+    cfg.prefix_cache.ram_budget_bytes = 256ULL << 20;
+    cfg.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    cfg.moe_expert_storage_policy.cache_budget_bytes = 0;
+    cfg.moe_expert_storage_policy.max_cached_experts = 0;
+
+    const auto selected = MemoryPlanner::planLargestFittingResidentGraphRows(
+        profile, {cfg}, {64, 128, 256, 384, 448, 512});
+    ASSERT_TRUE(selected.memory_plan.fits()) << selected.memory_plan.renderTable();
+    // Bounded CPU prefill rows for SSD MoE streaming (512 instead of 4096).
+    EXPECT_EQ(selected.resident_graph_rows, 512);
+    ASSERT_FALSE(selected.memory_plan.devices.empty());
+    const auto &dev = selected.memory_plan.devices.front();
+    // No phantom 2.71 GiB CPUGroupedMoEStorageLayout workspace!
+    EXPECT_LT(dev.workspace_bytes(), 1ULL << 20);
+    // Safe 5% OS headroom (~819 MiB on 16 GiB host) left unallocated when auto-sizing.
+    const auto *row = selected.memory_plan.physicalPlan().find({0, DeviceId::cpu()});
+    ASSERT_NE(row, nullptr);
+    EXPECT_GE(row->remainingBytes(), 700ULL << 20);
+    EXPECT_GT(row->bytes(PhysicalMemoryOwner::RoutedExpertWeights), 0u);
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, AutomaticPlannerSelectsResidentWhenFitsAndSsdTrimmedPrefixWhenSpilling)
+{
+    // Real sparse GGUF with 4 layers x 64 experts (d_model=512, F_exp=1024, Q4_K):
+    // ~240 MiB routed experts on disk so we can cleanly bracket Resident vs SSD fit
+    // using observed host free RAM.
+    test::PlanningGGUFFixture fixture(
+        /*moe=*/true, /*mtp=*/false, GGUFTensorType::Q4_K, /*expert_width=*/1024,
+        /*gdn_projection=*/std::nullopt, /*attention_heads=*/8,
+        test::PlanningGGUFFixture::Geometry::Directory, /*main_layers=*/4, /*expert_count=*/64);
+
+    const auto real_inv = gatherClusterInventory(nullptr);
+    ASSERT_TRUE(real_inv != nullptr && !real_inv->ranks.empty());
+    auto makeInventory = [&](std::size_t free_ram_bytes) {
+        ClusterInventory inv = *real_inv;
+        inv.world_size = 1;
+        inv.ranks.resize(1);
+        auto &r = inv.ranks.front();
+        r.gpus.clear();
+        r.cpu.memory_bytes = free_ram_bytes;
+        r.cpu.free_memory_bytes = free_ram_bytes;
+        r.cpu_memory_bytes = free_ram_bytes;
+        inv.buildNodeAggregations();
+        return inv;
+    };
+
+    const auto host_services = [](const AutomaticPlanningPreparation &) {
+        return test::planningHostServiceBudgets(1);
+    };
+    const auto native_contexts = [](const AutomaticPlanningPreparation &) {
+        return PlanningNativeContextBudgets{};
+    };
+
+    // Measure exact resident vs SSD footprint on this fixture first.
+    OrchestrationConfig base_req;
+    base_req.model_path = fixture.path();
+    base_req.max_seq_len = 512;
+    base_req.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CPU};
+    base_req.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{OrchestrationStrategy::SingleDevice};
+
+    // Case A: Generous RAM (16 GiB) -> Resident fits and strictly beats SSD.
+    std::size_t resident_total_bytes = 0;
+    {
+        const auto inv = makeInventory(16ULL << 30);
+        const auto res = AutomaticPlanningStartup::run(
+            base_req, inv, nullptr, AutomaticPlanningStartup::preparation(), host_services, native_contexts);
+        ASSERT_TRUE(res.root_selection.has_value());
+        EXPECT_EQ(res.applied.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Resident);
+        const auto *row = res.root_selection->candidate().physicalAdmission().plan().find({0, DeviceId::cpu()});
+        ASSERT_NE(row, nullptr);
+        resident_total_bytes = row->totalBytes();
+    }
+
+    // Case B: Tight CPU memory cap (512 MiB) where Resident (with default 4 GiB prefix
+    // cache) cannot fit, while SSD streaming with auto-trimmed 256 MiB prefix cache fits cleanly!
+    ASSERT_GT(resident_total_bytes, 4ULL << 30);
+    {
+        auto tight_req = base_req;
+        tight_req.max_cpu_memory_mb = 512;
+        const auto inv = makeInventory(16ULL << 30);
+        const auto res = AutomaticPlanningStartup::run(
+            tight_req, inv, nullptr, AutomaticPlanningStartup::preparation(), host_services, native_contexts);
+        ASSERT_TRUE(res.root_selection.has_value());
+        EXPECT_EQ(res.applied.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::StorageBackedSSD);
+        EXPECT_EQ(res.applied.prefix_cache.ram_budget_bytes, 256ULL * 1024ULL * 1024ULL);
+        const auto &evidence = res.root_selection->cost().evidence();
+        EXPECT_NE(evidence.find("cpu_ssd_expert_slots="), std::string::npos) << evidence;
+        EXPECT_NE(evidence.find("cpu_ssd_cache_coverage="), std::string::npos) << evidence;
+        EXPECT_NE(evidence.find("measured cold random-read storage service"), std::string::npos) << evidence;
+    }
+
+    // Case C: Same tight cap with explicit --moe-expert-storage resident -> MUST fail closed!
+    {
+        auto strict_req = base_req;
+        strict_req.max_cpu_memory_mb = 512;
+        strict_req.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Resident;
+        const auto inv = makeInventory(16ULL << 30);
+        EXPECT_THROW(
+            {
+                try
+                {
+                    (void)AutomaticPlanningStartup::run(
+                        strict_req, inv, nullptr, AutomaticPlanningStartup::preparation(), host_services, native_contexts);
+                }
+                catch (const std::runtime_error &err)
+                {
+                    EXPECT_NE(std::string(err.what()).find("Physical memory topology admission failed"),
+                              std::string::npos)
+                        << err.what();
+                    throw;
+                }
+            },
+            std::runtime_error);
     }
 }
 

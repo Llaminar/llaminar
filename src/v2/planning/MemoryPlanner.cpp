@@ -2720,13 +2720,18 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
         }
 
-        else if (!ordinary_cpu_grouped_roots_charged && cfg.device.is_cpu() && cfg.routed_expert_compact_buffer_lifetime ==
+        else if (!ordinary_cpu_grouped_roots_charged && cfg.device.is_cpu() &&
+                 profile.architecture != "nemochonk" &&
+                 cfg.routed_expert_compact_buffer_lifetime ==
                      RoutedExpertCompactBufferLifetime::PerLayerGraphOwned)
         {
             // Serial overlay topology is wholly authored by its endpoint
             // identities above. A dense-only continuation with no endpoint
             // declaration must not acquire an ordinary bundle merely because
             // the global source model includes routed weights.
+            // NemoChonk lowers every FFN/MoE layer into persistent megakernels
+            // backed by BufferArena::NEMOCHONK_MEGAKERNEL_SCRATCH, never
+            // instantiating CPUGroupedMoEStorageLayout or CPURouterQ8StorageLayout.
             // An actual routed parent in this PP interval authors the local
             // stage. Source expert widths are whole-expert CPU widths even
             // when dense projections use TP; selected weight counts never
@@ -2734,8 +2739,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const bool owns_grouped_stage = std::any_of(
                 profile.tensors.begin(), profile.tensors.end(), [&](const auto &tensor)
                 {
-                    if (!tensor.name.ends_with(".ffn_gate_exps.weight") &&
-                        !(profile.architecture == "nemochonk" && tensor.name.ends_with(".ffn_up_exps.weight")))
+                    if (!tensor.name.ends_with(".ffn_gate_exps.weight"))
                         return false;
                     const bool ordinary_main = tensor.layer_index >= cfg.first_layer &&
                         tensor.layer_index <= last_layer && tensor.layer_index < profile.mainLayerCount() &&
@@ -2763,7 +2767,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
         }
 
-        if (cfg.device.is_cpu() && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+        if (cfg.device.is_cpu() && profile.architecture != "nemochonk" &&
+            cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
             !ordinary_cpu_grouped_roots_charged)
         {
             // A continuation may route every row to transported experts and
@@ -2780,8 +2785,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     if (!cfg.weight_residency.selectsRoutedExperts() &&
                         !std::any_of(profile.tensors.begin(), profile.tensors.end(), [&](const auto &parent)
                         { return parent.layer_index == tensor.layer_index &&
-                                 (parent.name.ends_with(".ffn_gate_exps.weight") ||
-                                  (profile.architecture == "nemochonk" && parent.name.ends_with(".ffn_up_exps.weight"))); }))
+                                 parent.name.ends_with(".ffn_gate_exps.weight"); }))
                         return false;
                     const bool ordinary_main = tensor.layer_index >= cfg.first_layer &&
                         tensor.layer_index <= last_layer && tensor.layer_index < profile.mainLayerCount();
@@ -3234,15 +3238,57 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 post_plan_reserve = checkedAdd(post_plan_reserve, it->second, "post-plan extra host reserve");
             const std::size_t net_available =
                 raw_remaining > post_plan_reserve ? (raw_remaining - post_plan_reserve) : 0u;
+            const std::size_t host_available =
+                prov_bom ? prov_bom->resource().admission_available_bytes : 0u;
+            const bool auto_sized_ssd_budget =
+                std::all_of(indices.begin(), indices.end(), [&](std::size_t idx) {
+                    const auto &pol = pending_cpu_ssd_caches[idx].policy;
+                    return pol.cache_budget_bytes == 0u && pol.max_cached_experts == 0u;
+                });
+            constexpr std::size_t kMinHostForOsHeadroom = 4ULL << 30;
+            constexpr std::size_t kMinOsHeadroom = 512ULL << 20;
+            constexpr std::size_t kMaxOsHeadroom = 2ULL << 30;
+            const std::size_t desired_os_headroom =
+                (auto_sized_ssd_budget && host_available >= kMinHostForOsHeadroom)
+                    ? std::clamp(host_available / 20u, kMinOsHeadroom, kMaxOsHeadroom)
+                    : 0u;
 
             if (indices.size() == 1u)
             {
                 auto &entry = pending_cpu_ssd_caches[indices.front()];
-                auto storage_geom = CpuRoutedExpertStorageCacheGeometry::resolve(
-                    std::move(entry.layer_specs),
-                    entry.policy,
-                    net_available,
-                    entry.placement);
+                const std::size_t min_floor = CpuRoutedExpertStorageCacheGeometry::minimumRequiredBytes(
+                    entry.layer_specs, entry.policy, entry.placement);
+                std::size_t effective_available = net_available;
+                if (desired_os_headroom > 0u && effective_available > min_floor)
+                {
+                    effective_available = std::max(
+                        min_floor,
+                        effective_available > desired_os_headroom
+                            ? (effective_available - desired_os_headroom)
+                            : min_floor);
+                }
+                // If physical memory cannot cover the minimum SSD working floor (while the
+                // user's explicit policy budget itself is valid), record the minimum-floor BOM
+                // so result.fits() becomes false, planLargestFittingResidentGraphRows can step
+                // down rows, and PhysicalMemoryPlanAdmissionCertificate rejects cleanly with
+                // PhysicalMemoryCapacityExhausted instead of aborting candidate search.
+                const bool explicit_budget_below_floor =
+                    entry.policy.cache_budget_bytes > 0u && entry.policy.cache_budget_bytes < min_floor;
+                auto storage_geom = (!explicit_budget_below_floor && effective_available < min_floor)
+                    ? [&]() {
+                          MoERoutedExpertStoragePolicy floor_policy = entry.policy;
+                          floor_policy.cache_budget_bytes = 0u;
+                          return CpuRoutedExpertStorageCacheGeometry::resolve(
+                              std::move(entry.layer_specs),
+                              floor_policy,
+                              min_floor,
+                              entry.placement);
+                      }()
+                    : CpuRoutedExpertStorageCacheGeometry::resolve(
+                          std::move(entry.layer_specs),
+                          entry.policy,
+                          effective_available,
+                          entry.placement);
                 const auto storage_plan = storage_geom.bom(entry.resource);
                 for (const auto &row : storage_plan.resources())
                     appendPhysicalPlan(result, DeviceMemoryPlan(row, entry.max_seq, entry.activation_seq));
@@ -3279,6 +3325,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     total_weight += weights[j];
                 }
                 std::size_t remaining_budget = net_available;
+                if (desired_os_headroom > 0u && remaining_budget > total_min_floor)
+                {
+                    remaining_budget = std::max(
+                        total_min_floor,
+                        remaining_budget > desired_os_headroom
+                            ? (remaining_budget - desired_os_headroom)
+                            : total_min_floor);
+                }
                 std::size_t remaining_floors = total_min_floor;
                 for (std::size_t j = 0; j < indices.size(); ++j)
                 {
@@ -3298,11 +3352,23 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     {
                         share_budget = remaining_budget;
                     }
-                    auto storage_geom = CpuRoutedExpertStorageCacheGeometry::resolve(
-                        std::move(entry.layer_specs),
-                        entry.policy,
-                        share_budget,
-                        entry.placement);
+                    const bool explicit_budget_below_floor =
+                        entry.policy.cache_budget_bytes > 0u && entry.policy.cache_budget_bytes < min_floors[j];
+                    auto storage_geom = (!explicit_budget_below_floor && share_budget < min_floors[j])
+                        ? [&]() {
+                              MoERoutedExpertStoragePolicy floor_policy = entry.policy;
+                              floor_policy.cache_budget_bytes = 0u;
+                              return CpuRoutedExpertStorageCacheGeometry::resolve(
+                                  std::move(entry.layer_specs),
+                                  floor_policy,
+                                  min_floors[j],
+                                  entry.placement);
+                          }()
+                        : CpuRoutedExpertStorageCacheGeometry::resolve(
+                              std::move(entry.layer_specs),
+                              entry.policy,
+                              share_budget,
+                              entry.placement);
                     const std::size_t consumed = storage_geom.totalAdmittedBytes();
                     remaining_budget = remaining_budget > consumed ? (remaining_budget - consumed) : 0u;
                     const auto storage_plan = storage_geom.bom(entry.resource);
@@ -3526,7 +3592,8 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
     {
         return config.device.is_gpu() ||
                config.execution_role ==
-                   DeviceExecutionMemoryRole::RoutedExpertParticipant;
+                   DeviceExecutionMemoryRole::RoutedExpertParticipant ||
+               (config.device.is_cpu() && config.moe_expert_storage_policy.enabled());
     };
     const bool has_bucketed_participant = std::any_of(
         device_configs.begin(),

@@ -788,6 +788,7 @@ namespace llaminar2
             else if (key == "ram_budget_mb")
             {
                 config.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(value, "prefix_cache.ram_budget_mb");
+                config.prefix_cache_ram_budget_explicit = true;
             }
             else if (key == "vram_budget_mb" || key == "device_budget_mb")
             {
@@ -2801,18 +2802,20 @@ namespace llaminar2
         spec.add({
             .long_name = "--moe-expert-storage",
             .category = "MoE Configuration",
-            .value_label = "<resident|ssd>",
-            .description = "Explicit routed-expert storage tier mode: resident (default, all routed experts in RAM) or ssd (stream routed experts on demand from original GGUF into a PMA-bounded RAM cache with predictive prefetch; never entered automatically on admission failure)",
-            .valid_values = {"resident", "ssd"},
+            .value_label = "<auto|resident|ssd>",
+            .description = "Routed-expert storage tier mode on CPU: auto (default; automatic planner chooses resident when it fits or ssd streaming when routed experts spill RAM), resident (strictly resident in RAM; never auto-spills), or ssd (stream routed experts from GGUF into a PMA-bounded RAM cache with predictive prefetch)",
+            .valid_values = {"auto", "resident", "ssd"},
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
-                    if (v == "resident")
+                    if (v == "auto")
+                        c.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Automatic;
+                    else if (v == "resident")
                         c.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Resident;
                     else if (v == "ssd")
                         c.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
                     else
-                        throw std::invalid_argument("--moe-expert-storage requires resident or ssd");
+                        throw std::invalid_argument("--moe-expert-storage requires auto, resident, or ssd");
                 }),
         });
         spec.add({
@@ -3275,6 +3278,7 @@ namespace llaminar2
                 [](OrchestrationConfig &c, const std::string &v)
                 {
                     c.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(v, "--prefix-cache-ram-budget-mb");
+                    c.prefix_cache_ram_budget_explicit = true;
                 }),
         });
         spec.add({
