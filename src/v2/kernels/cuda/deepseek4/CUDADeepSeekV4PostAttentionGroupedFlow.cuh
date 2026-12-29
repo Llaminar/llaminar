@@ -466,6 +466,7 @@ namespace
                 auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[slot].bytes)), Layout{});
                 auto fb = thr.make_fragment_B(thr.partition_B(b));
                 float part[4] = {};
+                warpgroup_arrive();
 #pragma unroll 1
                 for (int j = 0; j < 4; ++j)
                 {
@@ -479,13 +480,12 @@ namespace
                     }
 #pragma unroll
                     for (auto &v : part) warpgroup_fence_operand(v);
-                    warpgroup_arrive();
                     Op::fma(w[0], w[1], w[2], w[3], fb(0, 0, j), part[0], part[1], part[2], part[3]);
-                    warpgroup_commit_batch();
-                    warpgroup_wait<0>();
-#pragma unroll
-                    for (auto &v : part) warpgroup_fence_operand(v);
                 }
+                warpgroup_commit_batch();
+                warpgroup_wait<0>();
+#pragma unroll
+                for (auto &v : part) warpgroup_fence_operand(v);
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
                 {
@@ -649,9 +649,11 @@ namespace
             constexpr unsigned lo = 0x03020100u, hi = 0x0c080604u;
             const auto ew = ::llaminar2::mxfp4::powerOfTwoBF16Word(static_cast<std::uint8_t>(exponent));
             const unsigned d0 = unsigned(packed.x), d1 = unsigned(packed.y), d2 = unsigned(packed.z), d3 = unsigned(packed.w);
-            const auto one = [&](unsigned r, float &acc) {
-                if (r >= c) return;
-                int p = 0, n = 0;
+            const auto pair = [&](unsigned r0, float &acc0, float &acc1) {
+                const unsigned r1 = r0 + 1u;
+                if (r0 >= c) return;
+                const bool has1 = r1 < c;
+                int p0 = 0, n0 = 0, p1 = 0, n1 = 0;
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
                 {
@@ -660,16 +662,22 @@ namespace
                     unsigned pos, neg;
                     asm("prmt.b32 %0,%1,%2,%3;" : "=r"(pos) : "r"(lo), "r"(hi), "r"(idx));
                     asm("prmt.b32 %0,%1,%2,%3;" : "=r"(neg) : "r"(lo), "r"(hi), "r"(idx ^ 0x8888u));
-                    const int x = int(input[r][k][j]);
-                    p = __dp4a(x, int(pos), p);
-                    n = __dp4a(x, int(neg), n);
+                    const int x0 = int(input[r0][k][j]);
+                    p0 = __dp4a(x0, int(pos), p0);
+                    n0 = __dp4a(x0, int(neg), n0);
+                    if (has1)
+                    {
+                        const int x1 = int(input[r1][k][j]);
+                        p1 = __dp4a(x1, int(pos), p1);
+                        n1 = __dp4a(x1, int(neg), n1);
+                    }
                 }
-                acc = __fadd_rn(acc, ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kMX>(p - n, 0, scale[r][k], ew, 0, 0u, 0, 0, 0, 0u, 0, 0, 0, 0));
+                acc0 = __fadd_rn(acc0, ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kMX>(p0 - n0, 0, scale[r0][k], ew, 0, 0u, 0, 0, 0, 0u, 0, 0, 0, 0));
+                if (has1)
+                    acc1 = __fadd_rn(acc1, ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kMX>(p1 - n1, 0, scale[r1][k], ew, 0, 0u, 0, 0, 0, 0u, 0, 0, 0, 0));
             };
-            one(rb + 0u, a0);
-            one(rb + 1u, a1);
-            one(rb + 2u, a2);
-            one(rb + 3u, a3);
+            pair(rb + 0u, a0, a1);
+            pair(rb + 2u, a2, a3);
         }
 
         /** @brief Fine-grained 32-col Gate or Up tile: UNROLL=4 streaming MLP, zero SMEM weight bounce, 1x weight load for c<=8 rows. */
@@ -939,9 +947,10 @@ namespace
                 else if (kind < Rows::kCoefficients)
                 {
                     const unsigned packer = kind - Rows::kFirstPacker;
-                    phase.await(Hidden, residual::kWorkers * rows);
+                    const unsigned wave1 = min(rows, streamParallelRows);
+                    phase.await(HiddenWave1, residual::kWorkers * wave1);
 #pragma unroll 1
-                    for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows)
+                    for (unsigned row = baseRow; row < wave1; row += Rows::kMaxRows)
                     {
                         const auto &a = table[row];
                         float gain[4];
@@ -949,6 +958,21 @@ namespace
                         for (unsigned i = 0; i < 4; ++i) gain[i] = a.read.gain[(packer * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
                         packHiddenGrouped(a, banks[row], gain, packer, gs);
                         phase.arrive(Packed);
+                    }
+                    if (wave1 < rows)
+                    {
+                        phase.await(Hidden, residual::kWorkers * rows);
+#pragma unroll 1
+                        for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows)
+                        {
+                            if (row < wave1) continue;
+                            const auto &a = table[row];
+                            float gain[4];
+#pragma unroll
+                            for (unsigned i = 0; i < 4; ++i) gain[i] = a.read.gain[(packer * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
+                            packHiddenGrouped(a, banks[row], gain, packer, gs);
+                            phase.arrive(Packed);
+                        }
                     }
                     if (kind == Rows::kSwiGLU)
                     {
