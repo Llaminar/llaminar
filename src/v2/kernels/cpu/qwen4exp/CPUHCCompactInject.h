@@ -539,6 +539,50 @@ namespace llaminar2::cpu::qwen4exp
     }
 
     /**
+     * @brief Runtime cache-adaptive gate for 1xCPU linear 4-branch HC up streaming.
+     *
+     * Streaming all `4 * branch_chunks` sequentially into an L2-resident `local_up_gate_[4 * hidden]`
+     * buffer eliminates the `branch_chunks` (e.g. 870 KiB) stride jump between every 21.76 KiB chunk
+     * when `4 * hidden * sizeof(float)` fits comfortably inside private L2 (`<= max(64 KiB, l2 / 4)`).
+     */
+    [[nodiscard]] inline bool canUseLinearFull4ZUp1xCPU(int hidden, size_t l2_bytes) noexcept
+    {
+        if (hidden <= 0 || (hidden % 64) != 0)
+            return false;
+        const size_t gate_bytes = static_cast<size_t>(4) * static_cast<size_t>(hidden) * sizeof(float);
+        const size_t budget = std::max<size_t>(size_t{65536u}, l2_bytes / 4u);
+        return gate_bytes <= budget;
+    }
+
+    /**
+     * @brief Parallel L2-hot 1xCPU HC ResidualRead + optional post-quant callback over `local_up_gate_`.
+     *
+     * Expects `local_up_gate_` to have just been published by `cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare`
+     * (whose trailing barrier already synchronized all workers). Runs `#pragma omp for schedule(static)`
+     * across `branch_chunks` 64-column blocks with 0-ULP parity to the fused slice path.
+     */
+    template <typename Quant64Fn>
+    inline void applyHCUpLocalGateRead1xCPUInTeam(
+        const float *local_up_gate,
+        const float *norm_in,
+        float *read_out,
+        int branch_chunks,
+        int hidden,
+        Quant64Fn &&on_block64) noexcept
+    {
+#pragma omp for schedule(static)
+        for (int lc = 0; lc < branch_chunks; ++lc)
+        {
+            alignas(64) float tmp_mixed[64];
+            const int c0 = lc * 64;
+            computeHCResidualReadBlock64FromLocalGate(
+                local_up_gate, norm_in, tmp_mixed, read_out + c0,
+                hidden, hidden, c0, c0);
+            on_block64(c0, tmp_mixed);
+        }
+    }
+
+    /**
      * @brief Computed `(chunk_idx, kb_start, kb_end)` slice for one `hc_down` task (`0..total_down_tasks-1`).
      */
     struct HCDownPrefetchSlice

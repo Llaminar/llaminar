@@ -2305,23 +2305,27 @@ TEST(Test__CpuRoutedExpertStorageCache, QFNGeometryTopK10LiveIoEstimateAndBounde
         const std::array<std::int32_t, 2> horizon{42, 43};
         const std::array<float, 2> confs{1.0f, 0.90f};
         const std::array<int, 10> exps10{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-        const std::array<int, 16> verifier_exps{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const std::array<int, 20> verifier_exps{
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+            4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
 
         cache->publishDraftHorizon(/*step_id=*/1u, /*verify_depth=*/1, horizon, confs);
+        cache->setActiveStepTokens(horizon, CpuRoutedExpertAccessPhase::Verifier);
         {
             auto b0 = cache->acquireLayerExperts(0, exps10, CpuRoutedExpertAccessPhase::Decode);
             EXPECT_EQ(b0.experts().size(), 10u);
             b0.release();
         }
-        cache->observeLayerRouting(0, verifier_exps, /*row_count=*/2);
+        cache->observeLayerRouting(0, verifier_exps.data(), /*rows=*/2, kTopK, CpuRoutedExpertAccessPhase::Verifier);
 
         cache->publishDraftHorizon(/*step_id=*/2u, /*verify_depth=*/1, horizon, confs);
+        cache->setActiveStepTokens(std::span<const std::int32_t>{horizon.data(), 1}, CpuRoutedExpertAccessPhase::Decode);
         {
             auto b1 = cache->acquireLayerExperts(0, exps10, CpuRoutedExpertAccessPhase::Decode);
             EXPECT_EQ(b1.experts().size(), 10u);
             b1.release();
         }
-        cache->observeLayerRouting(0, exps10, /*row_count=*/1);
+        cache->observeLayerRouting(0, exps10.data(), /*rows=*/1, kTopK, CpuRoutedExpertAccessPhase::Decode);
 
         // Verify liveStepIoEstimate() produces valid portable latency, cross-row dedup, and tight safe cap.
         const auto est = cache->liveStepIoEstimate();

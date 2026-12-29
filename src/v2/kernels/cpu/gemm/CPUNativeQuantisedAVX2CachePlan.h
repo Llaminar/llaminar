@@ -221,6 +221,45 @@ namespace llaminar2::cpu::native_quantised::avx2_cache_plan
         return decodePrefetchBlocksAVX2(block_stride, detectedCacheSizesAVX2());
     }
 
+    /**
+     * @brief Whether M=1/M=2 cold-DRAM weight streaming on AVX2 should target private L2
+     *        (`_MM_HINT_T1`) rather than L1d (`_MM_HINT_T0`), gated by detected private L2 (`>= 1.5 MiB`).
+     */
+    [[nodiscard]] inline constexpr bool decodeStreamPrefetchT1AVX2(
+        const DetectedCacheSizesAVX2 &cache) noexcept
+    {
+        return cache.l2_bytes >= size_t{1536u * 1024u};
+    }
+
+    /** @brief Host-cached overload of decodeStreamPrefetchT1AVX2(cache). */
+    [[nodiscard]] inline bool decodeStreamPrefetchT1AVX2() noexcept
+    {
+        return decodeStreamPrefetchT1AVX2(detectedCacheSizesAVX2());
+    }
+
+    /**
+     * @brief Compute cache-adaptive streaming prefetch lookahead (in K-blocks) for wide
+     *        contiguous M=1/M=2 signed-Q8 AVX2 weight streams from detected private L2 capacity.
+     */
+    [[nodiscard]] inline constexpr int decodeStreamPrefetchBlocksAVX2(
+        size_t block_stride,
+        const DetectedCacheSizesAVX2 &cache) noexcept
+    {
+        const size_t stride = (block_stride >= 256u) ? block_stride : size_t{256u};
+        const size_t l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{256u * 1024u};
+        const size_t target_bytes = (l2 >= size_t{1536u * 1024u}) ? size_t{8704u}
+                                  : (l2 >= size_t{512u * 1024u})  ? size_t{4352u}
+                                                                  : size_t{3072u};
+        const int dist = static_cast<int>((target_bytes + stride / 2u) / stride);
+        return std::clamp(dist, 1, 8);
+    }
+
+    /** @brief Host-cached overload of decodeStreamPrefetchBlocksAVX2(block_stride, cache). */
+    [[nodiscard]] inline int decodeStreamPrefetchBlocksAVX2(size_t block_stride) noexcept
+    {
+        return decodeStreamPrefetchBlocksAVX2(block_stride, detectedCacheSizesAVX2());
+    }
+
     /** @brief Measured host gather capabilities for 32-bit (`vpgatherdd`) and 64-bit (`vpgatherdq`). */
     struct FastGatherCapsAVX2
     {

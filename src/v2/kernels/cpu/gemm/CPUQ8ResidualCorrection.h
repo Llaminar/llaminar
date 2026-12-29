@@ -2966,7 +2966,8 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
  int branch_chunks,
  int chunk_offset,
  int local_chunks_per_branch,
- bool already_private) noexcept
+ bool already_private,
+ bool use_avx512 = true) noexcept
 {
  const int bpr = packed.blocks_per_row;
  const int team_nt = std::max(1, omp_get_num_threads());
@@ -2989,7 +2990,7 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
   primary_base = local_primary;
   residual_base = local_residual;
  }
-#if !defined(__aarch64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#if !defined(__aarch64__) && (defined(__AVX512F__) || defined(__AVX2__))
  const int total_chunks = 4 * local_chunks_per_branch;
  const int full_per_thread = total_chunks / team_nt;
  const int f_begin = tid * full_per_thread;
@@ -3006,10 +3007,28 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
    const int nlc = (g + 1) % local_chunks_per_branch;
    next_c = nb * branch_chunks + chunk_offset + nlc;
   }
-  gemm_2row_non_nibble_chunk<true>(
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+  if (use_avx512)
+  {
+   gemm_2row_non_nibble_chunk<true>(
+       packed, primary_base, residual_base,
+       local_up_out + static_cast<size_t>(g) * 64u, nullptr,
+       chunk, 0, bpr, false, 64, next_c);
+   continue;
+  }
+#endif
+#if defined(__AVX2__)
+  const uint8_t *const next_data = (next_c >= 0)
+      ? (packed.interleavedBase() + packed.blockOffset(next_c, 0))
+      : nullptr;
+  gemm_2row_non_nibble_chunk_avx2<true>(
       packed, primary_base, residual_base,
       local_up_out + static_cast<size_t>(g) * 64u, nullptr,
-      chunk, 0, bpr, false, 64, next_c);
+      chunk, 0, bpr, false, 64, next_data);
+#else
+  (void)next_c;
+  (void)use_avx512;
+#endif
  }
  const int rem_chunks = total_chunks - full_per_thread * team_nt;
  if (rem_chunks > 0)
@@ -3036,14 +3055,31 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
     const int nlc = ng % local_chunks_per_branch;
     next_c = nb * branch_chunks + chunk_offset + nlc;
    }
-   gemm_2row_q8_halfchunk_avx512<true>(
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+   if (use_avx512)
+   {
+    gemm_2row_q8_halfchunk_avx512<true>(
+        packed, primary_base, residual_base,
+        local_up_out + static_cast<size_t>(g) * 64u, nullptr,
+        chunk, half, 0, bpr, false, next_c);
+    continue;
+   }
+#endif
+#if defined(__AVX2__)
+   (void)next_c;
+   gemm_2row_q8_subchunk_avx2<true>(
        packed, primary_base, residual_base,
        local_up_out + static_cast<size_t>(g) * 64u, nullptr,
-       chunk, half, 0, bpr, false, next_c);
+       chunk, half * 2 + 0, 0, bpr, false);
+   gemm_2row_q8_subchunk_avx2<true>(
+       packed, primary_base, residual_base,
+       local_up_out + static_cast<size_t>(g) * 64u, nullptr,
+       chunk, half * 2 + 1, 0, bpr, false);
+#endif
   }
  }
 #else
- (void)local_up_out; (void)branch_chunks; (void)chunk_offset; (void)local_chunks_per_branch;
+ (void)local_up_out; (void)branch_chunks; (void)chunk_offset; (void)local_chunks_per_branch; (void)use_avx512;
 #endif
  ::llaminar2::cpu::retainedTeamBarrier();
 }
