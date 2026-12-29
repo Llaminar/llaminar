@@ -88,7 +88,8 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
                 .anchor = static_cast<const std::int32_t *>(input.token_ids_device),
                 .seat = binding.seats,
                 .proposals = input.serving_block_drafter.sampled,
-                .rings = std::move(rings)};
+                .rings = std::move(rings),
+                .requests = input.batch_size};
             ComputeGraph graph = deepseek4::DSparkCUDADraftGraph::buildServingGreedy(
                 dspark_cuda_sidecar_, *frozen, *arena_, input.serving_block_drafter.proposals, split, serving);
             return GraphBuildResult(std::move(graph), ForwardOutput{});
@@ -227,7 +228,9 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::uni
             owned.push_back(std::make_unique<ComputeGraph>(std::move(result.graph())));
             return true;
         };
-        if (!declare(Kind::Predictor, 1, 1, false)) return false;
+        const int most_draft = static_cast<int>(serving_step::mostDrafting(gpu_serving_->bodyLimits()));
+        for (int requests = 1; requests <= most_draft; ++requests)
+            if (!declare(Kind::Predictor, requests, 1, false)) return false;
         const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); };
         for (int width = 1; width <= widest; ++width)
             for (int requests = 1; requests <= most(width); ++requests)

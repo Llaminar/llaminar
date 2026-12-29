@@ -3194,7 +3194,7 @@ namespace llaminar2
         const auto &loader = model.concreteLoader();
         // One whole continuation, or one equal member of a local tensor-parallel domain.
         const bool sharded = paired->members() > 1;
-        if (!device.is_gpu() || paired->participant().device != device || worldSize < 1 || (worldSize != 1 && !sharded) ||
+        if (!device.is_gpu() || !config.gpu_serving || paired->participant().device != device || worldSize < 1 || (worldSize != 1 && !sharded) ||
             config.batch_size != 1 || config.pp_stage_config || static_cast<bool>(config.tp_ctx) != sharded ||
             (sharded && (!config.tp_ctx->isLocal() || config.tp_ctx->degree() != paired->members())) ||
             static_cast<bool>(config.moe_routed_expert_plan) != sharded || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||

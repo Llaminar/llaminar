@@ -54,7 +54,6 @@
 
 #pragma once
 
-#include "ISpeculativeCUDAContinuation.h"
 #include "execution/moe/MoEOverlayParticipantGraphRunner.h"
 #include "execution/local_execution/graph/IRetainedGraphStorageBoundary.h"
 #include "../../factory/TestableInferenceRunnerOverrides.h"
@@ -163,7 +162,7 @@ namespace llaminar2
      * Thread safety: All public methods are thread-safe. Internal synchronization
      * ensures correct ordering of collective operations.
      */
-    class RankOrchestrator : public IRankOrchestrator, public ISpeculativeCUDAContinuation
+    class RankOrchestrator : public IRankOrchestrator
     {
     public:
         // =====================================================================
@@ -1470,13 +1469,6 @@ namespace llaminar2
          */
         int get_position() const override;
 
-        /** @brief DeepSeek-V4 speculation over every member of the local tensor-parallel domain. */
-        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept override;
-        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept override;
-        [[nodiscard]] int committedDSparkCUDAFrontier() const override { return get_position(); }
-        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request) override;
-        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget) override;
-
         /**
          * @brief Get execution path type
          */
@@ -2448,14 +2440,6 @@ namespace llaminar2
 
         /// Current position in KV cache
         int current_position_ = 0;
-        /**
-         * @brief Run @p work for every member at once and return after the last one retired.
-         * @param operation Name for diagnostics.
-         * @param work Called with the member index and its continuation on that member's worker.
-         * @throws The first member failure; a member that never returns aborts the process.
-         */
-        void runSpeculativeMembers(const char *operation,
-            const std::function<void(std::size_t, ISpeculativeCUDAContinuation &)> &work);
 
         /// Current batch size
         int current_batch_size_ = 1;

@@ -11728,16 +11728,6 @@ add_v2_test(V2_Integration_DeepSeekV4SpeculativeTicketReplay
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4SpeculativeTicketReplay)
 
-add_executable(v2_test_deepseek4_speculative_domain
-    unit/models/deepseek4/Test__DeepSeekV4SpeculativeDomain.cpp)
-target_include_directories(v2_test_deepseek4_speculative_domain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(v2_test_deepseek4_speculative_domain PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Integration_DeepSeekV4SpeculativeDomainReplay
-    COMMAND $<TARGET_FILE:v2_test_deepseek4_speculative_domain>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MTP;LocalTP;Replay;Lifecycle;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4SpeculativeDomainReplay)
-
 set(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY "" CACHE PATH
     "Generated tiny DeepSeek-V4 fixture: target.gguf, dspark.gguf, nextn.gguf, mmproj.gguf and context.json (DEEPSEEK_V4_SPECULATIVE.md)")
 if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
@@ -11871,50 +11861,6 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
             V2_Integration_CUDA_DeepSeekV4DSparkDraftQKVReplay
             V2_Integration_CUDA_DeepSeekV4DSparkDraftPostReplay)
     endif()
-endif()
-
-# Real-model lane, like the MTP sidecar admission tests: these load generated GGUF
-# files, so they require V2_Models and their REQUIRED_FILES and are never preflight.
-# A missing file makes CTest refuse the test (Not Run, exit 8); a wrong one fails its
-# own SHA-256 check. Model-free CUDA component replays stay in ProductionTestPreflight.
-if(HAVE_CUDA)
-    add_executable(v2_test_cuda_deepseek4_speculation
-        integration/models/deepseek4/Test__CUDADeepSeekV4Speculation.cpp
-        e2e/parity/gtest_mpi_main.cpp)
-    target_link_libraries(v2_test_cuda_deepseek4_speculation PRIVATE llaminar2_core CUDA::cudart GTest::gtest)
-    set(_drafter_cuda_dir "${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}")
-    if(NOT _drafter_cuda_dir)
-        set(_drafter_cuda_dir "/opt/llaminar-models/DeepSeek-V4-Speculative-Tiny")
-    endif()
-    set(_drafter_cuda_env "LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=${_drafter_cuda_dir};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    # One process owns one physical authority: every runner is its own test, checked
-    # against the pinned serial chain.
-    add_v2_test(V2_Integration_CUDA_DeepSeekV4Speculation_SerialGreedyReference
-        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_speculation>
-            --gtest_filter=CUDADeepSeekV4SpeculationReplay.SerialGreedyReference
-        LABELS "V2;Integration;RealModel;FullModel;DeepSeekV4;CUDA;MTP"
-        ENVIRONMENT "${_drafter_cuda_env}"
-        REQUIRED_FILES "${_drafter_cuda_dir}/target.gguf"
-        MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
-    foreach(method IN ITEMS dspark nextn)
-        foreach(case IN ITEMS GreedyFixedDepthMatchesSerial ShortPrefillChunkMatchesSerial NarrowPrefillChunksMatchSerial GreedyAdaptiveDepthMatchesSerial TopOneLawMatchesSerial SampledRequestReplays
-                CompleteVocabularyWithOneTokenMatchesSerial CompleteVocabularyReplays NeutralPenaltiesMatchSerial)
-            add_v2_test(V2_Integration_CUDA_DeepSeekV4Speculation_${method}_${case}
-                COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_speculation>
-                    --gtest_filter=Method/CUDADeepSeekV4Speculation.${case}/${method}
-                LABELS "V2;Integration;RealModel;FullModel;DeepSeekV4;CUDA;MTP;ByteExact"
-                ENVIRONMENT "${_drafter_cuda_env}"
-                REQUIRED_FILES "${_drafter_cuda_dir}/target.gguf" "${_drafter_cuda_dir}/${method}-q8.gguf"
-                MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
-        endforeach()
-        add_v2_test(V2_Integration_CUDA_DeepSeekV4Speculation_${method}_Q8DrafterOnBF16TargetReplays
-            COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_speculation>
-                --gtest_filter=Method/CUDADeepSeekV4Speculation.Q8DrafterOnBF16TargetReplays/${method}
-            LABELS "V2;Integration;RealModel;FullModel;DeepSeekV4;CUDA;MTP;Lifecycle;Regression"
-            ENVIRONMENT "${_drafter_cuda_env}"
-            REQUIRED_FILES "${_drafter_cuda_dir}/bf16/target.gguf" "${_drafter_cuda_dir}/bf16/${method}-q8.gguf"
-            MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
-    endforeach()
 endif()
 
 set(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY "" CACHE PATH

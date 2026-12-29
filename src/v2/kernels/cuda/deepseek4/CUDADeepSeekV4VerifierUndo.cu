@@ -15,6 +15,7 @@
 
 namespace llaminar2::deepseek4::cuda
 {
+static_assert(decode_flow::kMaxServingBodyRows == serving_step::kMaxBodyRows, "serving row cap drift");
 namespace
 {
     /** @brief One block per layer and row keeps what that row will replace. A descriptor that nobody stored stops the device. */
@@ -114,7 +115,7 @@ VerifierSaveProgram VerifierSaveProgram::prepare(DeviceId device, const Verifier
 {
     const unsigned width = perSeatRows ? perSeatRows : rows;
     if (!device.is_cuda() || !table || reinterpret_cast<std::uintptr_t>(table) % 8u || !layers || !positions || !rows ||
-        rows > decode_flow::PreAttentionRowsSchedule::kMaxRows || !seatCount || (!seats && (seatCount != 1u || width != rows)) ||
+        rows > serving_step::kMaxBodyRows || !seatCount || (!seats && (seatCount != 1u || width != rows)) ||
         width == 0u || width > rows || rows % width != 0u)
         throw std::invalid_argument("DeepSeek-V4 verifier save: no descriptors, no position words, wrong seats or a wrong number of rows");
     return VerifierSaveProgram(std::make_shared<const Impl>(Impl{table, positions, seats, static_cast<unsigned>(layers), rows, seatCount, width}));

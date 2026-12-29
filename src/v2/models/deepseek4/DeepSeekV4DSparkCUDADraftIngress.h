@@ -36,13 +36,14 @@ public:
      * @return Position, token ID, gathered vector and HC trunk roots in declaration order.
      */
     [[nodiscard]] static std::array<GraphArenaStorageEntry, 4> declareOutputs(
-        const DeepSeekV4DrafterManifest &manifest, DeviceId device);
+        const DeepSeekV4DrafterManifest &manifest, DeviceId device, int maxRequests = 1);
 
     /** @brief Device frontier and anchor words owned by a paged GPU serving window. */
     struct ServingSource
     {
         const std::int32_t *frontier = nullptr;
         const std::int32_t *anchor = nullptr;
+        int requests = 1;
     };
 
     /**

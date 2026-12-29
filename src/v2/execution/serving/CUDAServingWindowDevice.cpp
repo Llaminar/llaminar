@@ -31,6 +31,10 @@
 #include <stdexcept>
 #include <utility>
 
+extern "C" void llaminarDumpPostProf(int ordinal);
+extern "C" void llaminarDumpPreProf(int ordinal);
+extern "C" void llaminarProfDump(int ordinal);
+
 namespace llaminar2
 {
 namespace
@@ -95,6 +99,9 @@ struct CUDAServingWindowDevice::Impl
     }
     ~Impl()
     {
+        llaminarDumpPostProf(ordinal);
+        llaminarDumpPreProf(ordinal);
+        llaminarProfDump(ordinal);
         // The graphs hold addresses of everything below.
         graph.reset();
         captures.clear();
@@ -176,6 +183,7 @@ struct CUDAServingWindowDevice::Impl
         state.away_pages = g.staging_pages ? g.away_pages : 0u;
         state.most_drafts = g.most_drafts;
         state.block_drafts = g.block_drafts;
+        state.batched_block_drafts = g.batched_block_drafts;
         if (g.most_drafts) state.depth_policies = at<std::int32_t>("depth_policies");
         if (g.buckets())
         {

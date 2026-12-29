@@ -45,7 +45,6 @@
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
 #include "DeepSeekV4NextNCPUGraph.h"
 #include "DeepSeekV4NextNCUDAGraph.h"
-#include "DeepSeekV4DSparkCUDACommittedContext.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include "loaders/ModelContext.h"
 #include "execution/local_execution/graph/DeviceRequestQueryBinding.h"
@@ -688,24 +687,6 @@ bool DeepSeekV4Graph::capturesCUDATape() const noexcept
     return cuda_prefill_tape_ && cuda_prefill_tape_->manifest().method() == DrafterMethod::DSparkBlock;
 }
 
-void DeepSeekV4Graph::sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar,
-    const FrozenModelWeightSet *target)
-{
-    if (!sidecar || !core_.arena() || !core_.arena()->isAllocated() || !core_.modelContext())
-        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs an original admitted model and arena");
-    const auto ring = deepseek4::DSparkCUDACommittedContext::declareRing(sidecar->manifest(), sidecar->device());
-    const auto source = core_.modelContext()->nativeContextPreparation();
-    const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(ring.id));
-    if (!source || !root || root->native_type() != TensorType::INT32 || root->shape() != ring.descriptor.shape)
-        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs its exact original packed ring root");
-    TransferEngine::instance().requireGPUActivationRoot(*root, *source->memory(), sidecar->device());
-    if (sidecar->manifest().method() == DrafterMethod::LearnedNextN && !target)
-        throw std::invalid_argument("DeepSeek-V4 NextN prefill needs the target's frozen embedding");
-    cuda_prefill_target_ = target;
-    sealCUDAPrefillHCTape(std::move(sidecar));
-    cuda_prefill_publication_ = CUDAPrefillPublication::JoinedContext;
-}
-
 void DeepSeekV4Graph::retireCPUPairedPrefill() noexcept
 {
     if (!cpu_prefill_sidecar_) return;
@@ -1020,10 +1001,6 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
              NativeIntInput{input.device, input.position_ids, static_cast<std::size_t>(input.seq_len)},
              {root(B::DSPARK_RING), B::DSPARK_RING}});
     }
-    if (cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
-        input.execution_phase == ForwardExecutionPhase::Prefill &&
-        input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
-        appendCUDAPairedPrefill(graph, input);
     return graph;
 }
 
@@ -1053,39 +1030,6 @@ ComputeGraph DeepSeekV4Graph::buildLayerGraph(const LayerContext &ctx)
 {
     layer_frontiers_.erase(ctx.layer_idx);
     return core_.buildLayerGraph(ctx, makeForwardHooks());
-}
-
-void DeepSeekV4Graph::appendCUDAPairedPrefill(ComputeGraph &graph, const ForwardInput &input) const
-{
-    const auto predecessor = graph.terminalNode();
-    const auto *edge = graph.getNode(predecessor);
-    if (!edge || edge->device != input.device || !input.kv_cache || !input.kv_cache->auxiliaryState() ||
-        input.kv_cache->first_layer_index() != 0 || input.kv_cache->n_layers() != core_.config().n_layers)
-        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill cannot replace its original target/cache authority");
-    auto context = capturesCUDATape()
-        ? deepseek4::DSparkCUDACommittedContext::makeStage(cuda_prefill_tape_, *core_.arena(), input.seq_len)
-        : deepseek4::NextNCUDAGraph::makeContextStage(cuda_prefill_tape_, *cuda_prefill_target_, *core_.arena(), input.seq_len,
-              deepseek4::NextNCUDAGraph::Source::CountedPrefill);
-    const auto contextName = context->name();
-    // The frontier becomes the graph's only leaf, so the context waits for every branch and not just the terminal.
-    const auto leaves = graph.getLeafNodes(GraphLeafScope::MainExecution);
-    graph.addNode(contextName, std::move(context), input.device);
-    graph.addDependency(contextName, predecessor);
-    for (const auto &leaf : leaves)
-        if (leaf != predecessor) graph.addDependency(contextName, leaf);
-
-    // Every selected HC store precedes the original terminal. The paired
-    // context store must complete before the sole cache frontier is visible.
-    using B = BufferId;
-    using Stage = DeepSeekV4PrimitiveStage;
-    const auto bind = [&](B id) { return IntInput{IntBinding{
-        dynamic_cast<TensorBase &>(*core_.arena()->getTensor(id)), id}}; };
-    const auto terminal = "layer" + std::to_string(core_.config().n_layers - 1) + "_sequence_frontier";
-    graph.addNode(terminal, std::make_unique<Stage>(Stage::Params{.device_id = input.device,
-        .rows = {input.seq_len, bind(B::PREFILL_CHUNK_GEOMETRY)},
-        .operation = Stage::AdvanceSequenceFrontier{input.kv_cache, core_.config().n_layers - 1, bind(B::PREFILL_CHUNK_POSITION_IDS)}}), input.device);
-    graph.addDependency(terminal, contextName);
-    graph.advanceTerminal(predecessor, terminal);
 }
 
 void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
@@ -1379,7 +1323,6 @@ bool DeepSeekV4Graph::headReadsOneRow(int layer, DeviceId device) const
     if (!input || !device.is_cuda() || !core_.arena() || cfg.pp_layer_offset || cfg.n_layers != cfg.deepseek_v4->layers() ||
         layer + 1 != cfg.n_layers || !hasDenseAttentionTP() || cfg.compute_all_position_logits || cfg.grouped_mtp_verifier ||
         cfg.live_mtp_request_batch_condition || retainsMTPGraphCapacity(cfg.mtp) || capturesCUDATape() ||
-        cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext ||
         (cfg.moe.routed_expert_plan && deepseek4::MappedShardDomain::bind(*cfg.moe.routed_expert_plan).has_value()))
         return false;
     return prefillRowsOwner(*input) && input->execution_phase == ForwardExecutionPhase::Prefill && input->batch_size == 1 &&
@@ -1629,14 +1572,11 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
     const auto carry_policy = deepseek4::compressedStateCarryPolicy(decode_row);
     const int terminal_layer = core_.config().pp_layer_offset + core_.config().n_layers - 1;
-    const bool pairedFrontier = cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
-        core_.activeForwardInputConstruction() && core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
-        core_.modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration;
     // The programs and the arithmetic of the last layer follow its place alone. A drafter only moves the cache frontier behind its
     // own context; if it also changed this layer's sum, the same prompt would get other logits with a drafter than without.
     // For the same reason it does not follow the cache: a serving session has none, and its window counts the rows itself.
     const bool terminalLayer = (kv_cache || serving_body_) && device.is_gpu() && layer_idx == terminal_layer;
-    const bool standaloneFrontier = kv_cache && terminalLayer && !pairedFrontier;
+    const bool standaloneFrontier = kv_cache && terminalLayer;
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
     const GraphComposer composer(graph);
     std::optional<deepseek4::DecodeIngressRegion> ingress;

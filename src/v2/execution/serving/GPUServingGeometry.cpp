@@ -57,7 +57,7 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
         {"decode", sizeof(paged_attention::DecodeWork)}, {"piece", sizeof(paged_attention::PrefillWork)},
         {"summary_sum", parts * queries * width * sizeof(float)}, {"summary_highest", parts * queries * sizeof(float)},
         {"summary_total", parts * queries * sizeof(float)},
-        {"sampled", decoded * sizeof(std::int32_t)}, {"settings", seats * sizeof(SeatSampling)},
+        {"sampled", std::max(decoded, seats * g.most_drafts) * sizeof(std::int32_t)}, {"settings", seats * sizeof(SeatSampling)},
         {"candidates", decoded * shards * kSampledCandidates * sizeof(float)}, {"candidate_tokens", decoded * shards * kSampledCandidates * sizeof(int)},
         {"mass", decoded * shards * sizeof(float)},
         {"history", seats * vocabulary * sizeof(std::int32_t)}, {"penalties", seats * vocabulary * sizeof(std::uint32_t)},

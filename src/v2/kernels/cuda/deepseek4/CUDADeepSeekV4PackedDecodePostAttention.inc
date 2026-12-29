@@ -32,6 +32,9 @@ namespace
 {
     namespace pa = post_attention;
     namespace rank_experts = ::llaminar2::cuda::moe;
+    namespace native_projection = ::llaminar2::cuda::retained_projection;
+    using Boundary = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
+    using cuda_detail::kThreads;
 
     struct PackedSharedDecodeOperands { shared_fp8::ExactWeight gate, up, down; };
 

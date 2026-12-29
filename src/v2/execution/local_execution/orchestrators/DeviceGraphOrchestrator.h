@@ -29,7 +29,6 @@
  */
 
 #pragma once
-#include "ISpeculativeCUDAContinuation.h"
 #include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/serving/ServingBodySource.h"
@@ -124,11 +123,7 @@ namespace llaminar2
         struct DSparkCPUWindowResult;
         enum class DSparkCPUForcedOutput;
         class DeepSeekV4DSparkCUDAColdRequirements;
-        class DeepSeekV4DSparkCUDAGeneration;
         class DeepSeekV4PreparedDrafter;
-        class ISpeculativeTargetHost;
-        struct DSparkCUDAGenerationRequest;
-        struct DSparkCUDAWindowResult;
     }
     class PipelineForwardGraphEdges;
     class PipelineMaintenanceAdmission;
@@ -745,8 +740,7 @@ namespace llaminar2
                                     public IMoEOverlayDeviceInitialRuntimePublisher,
                                     public IPrefixRestoreSourceRetirement,
                                     public IServingMTPExecutor,
-                                    public IServingBodySource,
-                                    public ISpeculativeCUDAContinuation
+                                    public IServingBodySource
     {
         // Pipeline composition borrows participant-local recordings and the
         // existing event handoff; it never owns a second sampler/controller.
@@ -1567,17 +1561,6 @@ namespace llaminar2
         /** @brief The same for all that the serving bodies of DeepSeek-V4 use in the arena. No other graph runs before them that would do it. */
         void materializeDeepSeekV4ServingRoots(void *stream);
         std::vector<BufferId> graph_roots_; ///< Of the arena, as the memory plan has priced them.
-        /** @brief Capture the paired parent once the native serving family sealed its serial workspace. */
-        void captureDSparkCUDAProgram();
-        /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */
-        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept override;
-        /** @return Whether the program borrows the current request's immutable stop and sample policy. */
-        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept override;
-        [[nodiscard]] int committedDSparkCUDAFrontier() const override { return get_position(); }
-        /** @brief Bind the current request after its original prefill has retired. */
-        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request) override;
-        /** @brief Retire a bounded window on the original CUDA executor and canonical device frontier. */
-        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget) override;
 
         /**
          * @brief Prepare CPU MoE expert slabs used only by MTP/nextn sidecars.
@@ -3914,7 +3897,6 @@ namespace llaminar2
                 }
             }
             resetDSparkCPURequest();
-            resetDSparkCUDARequest();
             const char *reset_reason = request.reason ? request.reason : "request-boundary";
             const bool preserve_replay_safe_graphs = request.preserve_replay_safe_graphs;
             void *const reset_stream =
@@ -10149,18 +10131,9 @@ namespace llaminar2
         std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu_cold_; ///< Quoted by this exact runner's rank plan.
         std::unique_ptr<deepseek4::DSparkCPUGeneration> dspark_cpu_program_; ///< Retires before the ordinary graph, workspace and arena.
         std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_cold_; ///< Quoted by this exact runner's rank plan.
-        std::unique_ptr<deepseek4::DeepSeekV4DSparkCUDAGeneration> dspark_cuda_program_; ///< Retires before the ordinary graph, workspace and arena.
         std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> dspark_cuda_sidecar_; ///< GPU serving block drafter; retires before the arena.
-        class DSparkCUDATargetHost;
-        std::shared_ptr<deepseek4::ISpeculativeTargetHost> dspark_cuda_target_host_; ///< Tensor-parallel member only; retires before the program.
-        /** @return Host that records, arms and launches the target forwards of this tensor-parallel member. */
-        [[nodiscard]] std::shared_ptr<deepseek4::ISpeculativeTargetHost> makeDSparkCUDATargetHost();
-        /** @brief Reset only paired request data on the original controller timeline. */
-        void resetDSparkCUDARequest() noexcept;
         /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */
         void retireDSparkCUDAProgram() noexcept;
-        /** @return The sealed continuation with one live CUDA request position and stable workspace. */
-        deepseek4::DeepSeekV4DSparkCUDAGeneration &requireDSparkCUDAContinuation() const;
         /** @brief Reset only paired request data on the original controller timeline. */
         void resetDSparkCPURequest() noexcept;
         /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */

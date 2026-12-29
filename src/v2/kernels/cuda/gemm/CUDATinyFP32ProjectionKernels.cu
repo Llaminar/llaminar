@@ -620,11 +620,11 @@ namespace
         float (*parts)[TINY_FP32_BLOCK],
         int n_base, int N, int K, uint32_t active_mask)
     {
-        // MaxRows == 16 (128-reg budget at 2 CTAs/SM, covering f15 & dyn15) runs full
+        // MaxRows >= 16 (128-reg budget at 2 CTAs/SM, covering f15 & dyn15) runs full
         // ColsPerCta (6x8 = 48 accs, single pass over both A and B!) across all 8
-        // branchless prefix widths. MaxRows == 8 (80-reg budget at 3 CTAs/SM) splits
+        // branchless prefix widths. Smaller MaxRows (80-reg budget at 3 CTAs/SM) splits
         // 6 cols into 2x3 (24 accs) to stay strictly spill-free with branchless prefixes.
-        constexpr int kSubCols = (MaxRows == 16) ? ColsPerCta : ((ColsPerCta == 6) ? 3 : ColsPerCta);
+        constexpr int kSubCols = (MaxRows >= 16) ? ColsPerCta : ((ColsPerCta == 6) ? 3 : ColsPerCta);
         static_assert((ColsPerCta % kSubCols) == 0);
         const int tid = static_cast<int>(threadIdx.x);
         const int warp = tid >> 5;
@@ -729,7 +729,7 @@ namespace
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     __global__ __launch_bounds__(TINY_FP32_BLOCK, MaxRows == 8 ? 2 : 1)
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
-    __global__ __launch_bounds__(TINY_FP32_BLOCK, 2)
+    __global__ __launch_bounds__(TINY_FP32_BLOCK, MaxRows >= 24 ? 1 : 2)
 #else
     __global__ __launch_bounds__(TINY_FP32_BLOCK, MaxRows == 8 ? 3 : 2)
 #endif
@@ -737,38 +737,46 @@ namespace
         const __grid_constant__ Fp32BatchedProjectionPointers operands, int M, int N, int K,
         const __grid_constant__ Rows row_range)
     {
-        static_assert(MaxRows == 8 || MaxRows == 16);
+        static_assert(MaxRows == 8 || MaxRows == 12 || MaxRows == 16 || MaxRows == 24);
         static_assert(ColsPerCta == 4 || ColsPerCta == 6);
         const int n_base = static_cast<int>(blockIdx.x) * ColsPerCta;
+        const int row_offset = static_cast<int>(blockIdx.y) * MaxRows;
         const int batch = static_cast<int>(blockIdx.z);
-        if (n_base >= N) return;
+        if (n_base >= N || row_offset >= M) return;
 
         uint32_t active_mask = 0u;
-        const int clamped_m = M < MaxRows ? M : MaxRows;
+        const int rem_m = M - row_offset;
+        const int clamped_m = rem_m < MaxRows ? rem_m : MaxRows;
         #pragma unroll
         for (int rb = 0; rb < MaxRows; rb += 8)
         {
             if (rb < clamped_m)
             {
-                const auto tile = row_range.template nativeTile<8>(rb, clamped_m);
+                const auto tile = row_range.template nativeTile<8>(row_offset + rb, row_offset + clamped_m);
                 if (!tile.empty())
                 {
+                    const int lim = (rb + 8 <= clamped_m) ? 8 : (clamped_m - rb);
                     #pragma unroll
                     for (int r = 0; r < 8; ++r)
-                        if (tile.contains(r)) active_mask |= (1u << (rb + r));
+                        if (r < lim && tile.contains(r)) active_mask |= (1u << (rb + r));
                 }
             }
         }
         if (active_mask == 0u) return;
 
-        const float *__restrict__ a = operands.A[batch];
+        const float *__restrict__ a_base = operands.A[batch];
         const float *__restrict__ b = operands.B[batch];
-        float *__restrict__ c = operands.C[batch];
-        if (!a || !b || !c) return;
+        float *__restrict__ c_base = operands.C[batch];
+        if (!a_base || !b || !c_base) return;
+
+        const float *__restrict__ a = a_base + (HalfActivation
+            ? (static_cast<size_t>(row_offset) * static_cast<size_t>(K)) / 2u
+            : static_cast<size_t>(row_offset) * static_cast<size_t>(K));
+        float *__restrict__ c = c_base + static_cast<size_t>(row_offset) * static_cast<size_t>(N);
 
         __shared__ float parts[8][TINY_FP32_BLOCK];
 
-        constexpr uint32_t kFullMask = (MaxRows == 16) ? 0xFFFFu : 0xFFu;
+        constexpr uint32_t kFullMask = (1u << MaxRows) - 1u;
         if constexpr (std::is_same_v<Rows, llaminar2::FloatingProjectionRows>)
         {
             run_multirow_partial_mask<WeightDtype, HalfActivation, MaxRows, ColsPerCta>(
@@ -828,13 +836,18 @@ namespace
             #pragma unroll
             for (int rb = 0; rb < MaxRows; rb += 8)
             {
+                constexpr int rEnd = 8;
+                const int live = (rb + rEnd <= MaxRows) ? rEnd : (MaxRows - rb);
                 #pragma unroll
-                for (int r = 0; r < 8; ++r)
-                    parts[r][tid] = sums[ci][rb + r];
+                for (int r = 0; r < rEnd; ++r)
+                    if (r < live) parts[r][tid] = sums[ci][rb + r];
                 __syncthreads();
-                const float result = reduce_tiny_block_256_warp(parts[warp], lane);
-                if (lane == 0)
-                    c[static_cast<size_t>(rb + warp) * static_cast<size_t>(N) + col] = result;
+                if (warp < live)
+                {
+                    const float result = reduce_tiny_block_256_warp(parts[warp], lane);
+                    if (lane == 0)
+                        c[static_cast<size_t>(rb + warp) * static_cast<size_t>(N) + col] = result;
+                }
                 if (ci + 1 < ColsPerCta || rb + 8 < MaxRows)
                     __syncthreads();
             }
@@ -1184,16 +1197,35 @@ namespace
                 if (held.template operator()<2>() || held.template operator()<3>() || held.template operator()<4>() ||
                     held.template operator()<5>() || held.template operator()<6>()) return;
             }
-            if (m > 1 && m <= 16 && n >= 64)
+            if (m > 1 && n >= 64)
             {
                 constexpr int kCols = std::is_same_v<Rows, llaminar2::FloatingProjectionRows> ? 4 : 6;
                 const int grid_cols = (n + kCols - 1) / kCols;
+                if constexpr (WeightDtype == TINY_PROJECTION_WEIGHT_BF16 && !HalfActivation &&
+                              std::is_same_v<Rows, llaminar2::FloatingProjectionPrefixRows>)
+                {
+                    if (m == 12)
+                    {
+                        floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 12, Rows, kCols>
+                            <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
+                        return;
+                    }
+                    if (m == 24)
+                    {
+                        floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 24, Rows, 4>
+                            <<<dim3((n + 3) / 4, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
+                        return;
+                    }
+                }
                 if (m <= 8)
                     floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 8, Rows, kCols>
                         <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
-                else
+                else if (m <= 16)
                     floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 16, Rows, kCols>
                         <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
+                else
+                    floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 16, Rows, kCols>
+                        <<<dim3(grid_cols, (m + 15) / 16, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
             }
             else if (m == 1 && n >= 256)
             {
@@ -1220,6 +1252,14 @@ namespace
                 floating_tiny_block_projection_kernel<WeightDtype, HalfActivation, Rows>
                     <<<dim3(n, m, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
             }
+        }
+        else if (m >= TINY_PROJECTION_PREFILL_MIN_ROWS &&
+                 m < TINY_PROJECTION_SHARED_MIN_ROWS &&
+                 n >= 64)
+        {
+            constexpr int kCols = std::is_same_v<Rows, llaminar2::FloatingProjectionRows> ? 4 : 6;
+            floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 16, Rows, kCols>
+                <<<dim3((n + kCols - 1) / kCols, (m + 15) / 16, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
         }
         else if (m >= TINY_PROJECTION_SHARED_MIN_ROWS &&
                  n >= TINY_PROJECTION_SHARED_MIN_COLUMNS &&

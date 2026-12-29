@@ -315,7 +315,7 @@ namespace llaminar2
          * window executes the same complete retained production graph and
          * preserves its device-owned continuation for the following window.
          */
-        static constexpr int kStreamingPublicationWindowTokens = 16;
+        static constexpr int kStreamingPublicationWindowTokens = 64;
 
         /**
          * @brief Maximum bounded server-side self-repair retries when a model

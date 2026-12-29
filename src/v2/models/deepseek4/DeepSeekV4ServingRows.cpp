@@ -4,6 +4,7 @@
  */
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 
+#include "kernels/common/ServingStepRules.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 
@@ -18,7 +19,7 @@ std::shared_ptr<const DeepSeekV4ServingRows> DeepSeekV4ServingRows::declare(cons
         if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 serving rows: ") + why);
     };
     require(request.device.is_cuda() && request.context > 0 && request.vocabulary > 0, "they need a CUDA card, a context and a vocabulary");
-    require(request.rows > 0 && request.rows <= static_cast<int>(decode_flow::PreAttentionRowsSchedule::kMaxRows), "one launch does not take that many rows");
+    require(request.rows > 0 && request.rows <= static_cast<int>(serving_step::kMaxBodyRows), "one launch does not take that many rows");
     require(request.cards > 1 && request.vocabulary % request.cards == 0, "they need equal shards on several cards");
     require(requiresGroupedRoutedPrefillWorkspace(request.arithmetic), "they need the arithmetic of the decode dataflow");
     const auto partition = DeepSeekV4TensorParallelGeometry::partition(model, request.cards);

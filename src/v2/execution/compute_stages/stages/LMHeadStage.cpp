@@ -36,6 +36,8 @@
 #include <cstdint>
 #include <vector>
 
+extern "C" void llaminarProfStamp(int tag, int rows, void *stream);
+
 namespace llaminar2
 {
 
@@ -1387,6 +1389,7 @@ namespace llaminar2
         // CPU NativeQuantised uses its runtime-row grouped path here for verifier rows;
         // parity tests compare these rows against serial one-token decode.
         bool success = false;
+        if (params_.device_id.is_gpu() && params_.device_id.ordinal == 0) llaminarProfStamp(4, lm_m, gpuStream());
         if (params_.force_decode_equivalent_verifier_prefill &&
             params_.compute_all_positions &&
             lm_m > 1)
@@ -1413,6 +1416,7 @@ namespace llaminar2
                 bound_workspace_,
                 lm_activation_offset);
         }
+        if (params_.device_id.is_gpu() && params_.device_id.ordinal == 0) llaminarProfStamp(5, lm_m, gpuStream());
 
         if (!success)
         {

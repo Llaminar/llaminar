@@ -35,7 +35,7 @@ public:
      * @return Shared serial layer roots consumed by attention, not additional persistent rings.
      */
     [[nodiscard]] static std::array<GraphArenaStorageEntry, 3> declareActivations(
-        const DeepSeekV4DrafterManifest &manifest, DeviceId device);
+        const DeepSeekV4DrafterManifest &manifest, DeviceId device, int maxRequests = 1, int shardDivisor = 1);
 
     /**
      * @brief Seal the original packed ring interval and immutable sink for this layer.

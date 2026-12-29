@@ -126,6 +126,7 @@ struct State
     std::int32_t *prompt_keys;
     std::uint32_t counted_pieces;           ///< As in BodyLimits.
     std::uint32_t block_drafts;             ///< As in BodyLimits.
+    std::uint32_t batched_block_drafts;     ///< Non-zero when a block drafter (DSpark) batches up to mostRequests(l, 1) requests in one graph.
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -813,7 +814,7 @@ SERVING_PAGE_RULE bool apply(State &s, const Command &c)
 }
 
 /** Rows that no body for several requests exceeds. More would need more kernels than a graph may have. */
-inline constexpr std::uint32_t kMaxBodyRows = 16;
+inline constexpr std::uint32_t kMaxBodyRows = 32;
 /** @brief What decides which bodies a session has. */
 struct BodyLimits
 {
@@ -825,11 +826,12 @@ struct BodyLimits
      * Else the bodies read their number of rows. This is the size of the smallest one, a power of two, and a chunk is one piece.
      */
     std::uint32_t counted_pieces;
-    /** Zero: a body of the predictor gives one draft for each of its requests. Else it gives all drafts of one request together. */
+    /** Zero: a body of the predictor gives one draft for each of its requests. Else it gives all drafts of one request together (or all requests when batched_block_drafts != 0). */
     std::uint32_t block_drafts;
+    std::uint32_t batched_block_drafts = 0u;
     SERVING_PAGE_RULE std::uint32_t leastPiece() const { return counted_pieces ? counted_pieces : 2u; }
 };
-SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s) { return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts}; }
+SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s) { return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts, s.batched_block_drafts}; }
 /** @return Requests of the largest body with @p width rows for each. */
 SERVING_PAGE_RULE std::uint32_t mostRequests(const BodyLimits &l, std::uint32_t width) { return l.seats < l.most_rows / width ? l.seats : l.most_rows / width; }
 /**
@@ -883,7 +885,13 @@ SERVING_PAGE_RULE std::uint32_t modelBodyCount(const BodyLimits &l, std::uint32_
     return count;
 }
 /** @return Requests of the largest body that drafts. */
-SERVING_PAGE_RULE std::uint32_t mostDrafting(const BodyLimits &l) { return l.block_drafts ? 1u : mostRequests(l, 1u); }
+SERVING_PAGE_RULE std::uint32_t mostDrafting(const BodyLimits &l)
+{
+    if (!l.block_drafts) return mostRequests(l, 1u);
+    if (!l.batched_block_drafts) return 1u;
+    const std::uint32_t r = mostRequests(l, 1u);
+    return r < 4u ? r : 4u; // 4 * 5 = 20 rows (fits 1M-context VRAM headroom); raised to 8 once PreAttentionBank::extraKept/limbs leave SerialGraphFamily.
+}
 /** @return Bodies of a session: those of the model, then the predictor for 1 to mostDrafting() requests, and its KV for the rows of each body of the model. */
 SERVING_PAGE_RULE std::uint32_t bodyCount(const BodyLimits &l, std::uint32_t drafts)
 {
@@ -996,7 +1004,7 @@ SERVING_PAGE_RULE void takeResults(State &s, Window &w, const std::int32_t *samp
                 // Behind the known tokens, where the model reads them.
                 if (s.block_drafts)
                 {
-                    for (std::uint32_t draft = 0; draft < w.step.drafts[i]; ++draft) tokenAt(s, seat, w.position[first] + 1u + draft) = sampled[draft];
+                    for (std::uint32_t draft = 0; draft < w.step.drafts[i]; ++draft) tokenAt(s, seat, w.position[first] + 1u + draft) = sampled[request * s.most_drafts + draft];
                     continue; // No draft follows, so there is no hidden row to keep.
                 }
                 tokenAt(s, seat, w.position[first] + 1u) = sampled[first];

@@ -33,7 +33,7 @@ public:
      * @return Original attention output and static route/shared/combined publication banks.
      */
     [[nodiscard]] static std::array<GraphArenaStorageEntry, 9> declareActivations(
-        const DeepSeekV4DrafterManifest &manifest, DeviceId device);
+        const DeepSeekV4DrafterManifest &manifest, DeviceId device, int maxRequests = 1, int shardDivisor = 1);
 
     /**
      * @brief Quote serial post scratch and the exact immutable descriptor table for this layer.

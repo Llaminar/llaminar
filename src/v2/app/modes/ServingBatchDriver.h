@@ -676,12 +676,18 @@ namespace llaminar2
             }
             max_tokens = std::max(1, max_tokens);
             std::unique_lock lock(mailbox_->mutex);
-            if (mailbox_->tokens.empty() && outstanding_ == 0 &&
-                mailbox_->finish == ServingFinishReason::None)
+            // Keep streaming pacing credits topped up ahead of multi-step GPU
+            // windows so active concurrent requests never hit permitted==0 and
+            // split into desynchronized sub-batches. Single-token budgets keep
+            // strict one-token pacing for forceDecodeToken() handoffs.
+            if (mailbox_->finish == ServingFinishReason::None &&
+                (max_tokens > 1 ? outstanding_ < max_tokens
+                                : (mailbox_->tokens.empty() && outstanding_ == 0)))
             {
+                const int top_up = max_tokens - outstanding_;
                 outstanding_ = max_tokens;
                 lock.unlock();
-                driver_.grant(id_, max_tokens);
+                driver_.grant(id_, top_up);
                 lock.lock();
             }
             waitForOutput(lock);

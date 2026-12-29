@@ -739,7 +739,7 @@ TEST(Test__ServingStepRulesReplay, EveryShapeHasItsOwnBody)
     for (const auto &[body, rows] : model) EXPECT_TRUE(rows_of.emplace(followingBody(s, body), 0).second) << "the KV of the predictor behind body " << body;
     EXPECT_EQ(rows_of.size(), bodyCount(limits, 2));
     EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(limits, 2)) << "no gap";
-    EXPECT_EQ(caseCount(s), 58u); // 16 rows are at most five requests with two drafts.
+    EXPECT_EQ(caseCount(s), 60u); // 32 rows fit all 6 seats with two drafts.
     // A predictor that gives all drafts of a request at once has one body for that, in the same place.
     s.block_drafts = 1;
     auto blocks = model;
@@ -747,7 +747,7 @@ TEST(Test__ServingStepRulesReplay, EveryShapeHasItsOwnBody)
     for (const auto &[body, rows] : model) EXPECT_TRUE(blocks.emplace(followingBody(s, body), 0).second);
     EXPECT_EQ(blocks.size(), caseCount(s));
     EXPECT_EQ(blocks.rbegin()->first + 1, caseCount(s)) << "no gap";
-    EXPECT_EQ(caseCount(s), 58u - (kSeats - 1u));
+    EXPECT_EQ(caseCount(s), 60u - (kSeats - 1u));
 }
 
 TEST(Test__ServingStepRulesReplay, LongWindowsGiveTheSameAsShortOnes)

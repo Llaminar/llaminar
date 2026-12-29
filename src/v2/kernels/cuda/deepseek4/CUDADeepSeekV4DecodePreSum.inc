@@ -420,11 +420,6 @@ namespace llaminar2::deepseek4::cuda
  * The grid has at least 64 Wo owners. The 16-column waves have 256 tiles;
  * the wider Q-B wave uses all admitted CTAs. Sparse regions stride the live query tiles, never the capacity.
  */
-        struct PreSumArguments
-        {
-            DecodeIngressArgs ingress;
-            DecodeOutputArgs output;
-        };
 
         void validatePreSumBanks(const NativeAttentionBinding &, const AttentionOutputPartialBinding &, int poolRows);
 

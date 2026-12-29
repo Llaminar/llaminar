@@ -503,7 +503,16 @@ if(HAVE_CUDA)
         kernels/cuda/gdn/CUDAGatedDeltaNetKernels.cu  # GDN recurrence, conv1d, GatedRMSNorm, OutputGate
         kernels/cuda/gemm/CUDAQ8ResidualCorrection.cu # Explicit two-term native Q8 activation projection
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
-        kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
+        kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 primitives, HC, DecodeOutput, DSpark suffix, NextN context
+        kernels/cuda/deepseek4/CUDADeepSeekV4PreAttentionRowsFlow.cu # SM90 multi-row pre-attention dataflow
+        kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.cu # Counted/decode attention, pre-sum, 1-row pre-attention flow
+        kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.cu # Dense TP prefill grid-control selectors
+        kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.cu # Fixed-row cooperative decode ingress
+        kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.cu # Counted/draft/verifier prefill ingress
+        kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.cu # Verifier first-half persistent pre-sum
+        kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttentionProgram.cu # Prefill post-attention & partial projection programs
+        kernels/cuda/deepseek4/CUDADeepSeekV4DraftPostAttention.cu # Static DSpark draft post-attention
+        kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.cu # Decode post-attention & multi-row post host binder
         kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input
         kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence
         kernels/cuda/deepseek4/CUDADeepSeekV4CountedLaunches.cu # One control launch for a chain of counted kernels
@@ -2084,7 +2093,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCPU.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCUDA.cpp
-    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkTargetHost.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp
@@ -2119,7 +2127,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/RankOrchestrator.cpp
     execution/local_execution/orchestrators/RankOrchestratorForward.cpp
     execution/local_execution/orchestrators/RankOrchestratorMTP.cpp
-    execution/local_execution/orchestrators/RankOrchestratorSpeculation.cpp
     execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp
     execution/local_execution/orchestrators/RankOrchestratorMovement.cpp
     execution/local_execution/orchestrators/RankOrchestratorConfig.cpp
@@ -2442,7 +2449,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4SpeculativeAdmission.cpp
     models/deepseek4/DeepSeekV4DSparkCPUGeneration.cpp
     models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.cpp
-    models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp
     models/deepseek4/DeepSeekV4NextNCUDAGraph.cpp
     models/deepseek4/DeepSeekV4DSparkCPUWorkspace.cpp
     models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
@@ -2904,7 +2910,7 @@ if(HAVE_CUDA)
     if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND
         CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90(-real)?(;|$)")
         set(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED ON)
-        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.cu APPEND PROPERTY
             COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE=1)
     endif()
 
@@ -2972,7 +2978,9 @@ if(HAVE_CUDA)
         if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
             # The decoded member replaces its three-term Q/P policy; there is
             # no runtime knob. The same build fact is visible to prefix lookup.
-            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+            set_property(SOURCE
+                kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.cu
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
             set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
                 kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu APPEND PROPERTY

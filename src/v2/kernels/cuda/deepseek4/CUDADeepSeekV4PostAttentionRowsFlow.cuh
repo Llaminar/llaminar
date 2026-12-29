@@ -168,14 +168,14 @@ namespace
          * @param table One argument image per row. @param banks One bank per row; the counters and the launch number of the first serve all.
          * @param rows Rows of this launch, 1 to Rows::kMaxRows.
          */
-        template <class Experts, bool Hosted = false>
+        template <class Experts, bool Hosted = false, bool Wide = false>
         __device__ __forceinline__ void execute(const PackedDecodePostArguments *table, Bank *banks, unsigned rows, Scratch &rs,
             pa::HostedTicketScratch<decode_flow::kThreads> *hostedScratch = nullptr)
         {
             Slab &s = rs.slab;
             const unsigned t = threadIdx.x, b = decode_flow::logicalBlock(blockIdx.x, Rows::kGrid);
             flow::require([&] {
-                return rows && rows <= Rows::kMaxRows && admitsPostAttentionArguments(table[0], gridDim.x) && (Experts::kPlaced || !table[0].routes.selection.hashTable);
+                return rows && rows <= (Wide ? 32u : Rows::kMaxRows) && admitsPostAttentionArguments(table[0], gridDim.x) && (Experts::kPlaced || !table[0].routes.selection.hashTable);
             });
             const unsigned tag = flow::launchTag(banks[0].signals);
             const flow::Phase phase{banks[0].signals, tag};
@@ -193,15 +193,31 @@ namespace
             // ---- weights that this block needs whatever the routers decide. A block that updates streams first has no room for them yet.
             if (stripeBlock && !streamBlock) holdShared(table[0], stripe, s);
             else if (routerBlock) holdRouterRows(table[0].routerGate, (b - Rows::kFirstRouter) * kRowsPerRouter, s);
-            // ---- residual streams, 32 blocks per row
+            // ---- residual streams, 32 blocks per row (wave-looped when rows > kMaxRows)
             if (streamBlock)
             {
-                const unsigned row = stripe / residual::kWorkers, worker = stripe % residual::kWorkers;
-                const auto &a = table[row];
-                residual::update(a.output.hc, static_cast<const float *>(a.mix.floatingWeights), worker, s.residual, residual::Arriving{a.output.sum, a.output.hc.block});
-                residual::mix(banks[row].residual, tag, worker, s.residual);
-                residual::collapse(a.read, banks[row].residual, tag, worker, s.residual);
-                phase.arrive(Hidden);
+                if constexpr (!Wide)
+                {
+                    const unsigned row = stripe / residual::kWorkers, worker = stripe % residual::kWorkers;
+                    const auto &a = table[row];
+                    residual::update(a.output.hc, static_cast<const float *>(a.mix.floatingWeights), worker, s.residual, residual::Arriving{a.output.sum, a.output.hc.block});
+                    residual::mix(banks[row].residual, tag, worker, s.residual);
+                    residual::collapse(a.read, banks[row].residual, tag, worker, s.residual);
+                    phase.arrive(Hidden);
+                }
+                else
+                {
+#pragma unroll 1
+                    for (unsigned row = (parked(s, 0) - Rows::kFirstStripe) / residual::kWorkers; row < rows; row += Rows::kMaxRows)
+                    {
+                        const unsigned worker = (parked(s, 0) - Rows::kFirstStripe) % residual::kWorkers;
+                        const auto &a = table[row];
+                        residual::update(a.output.hc, static_cast<const float *>(a.mix.floatingWeights), worker, s.residual, residual::Arriving{a.output.sum, a.output.hc.block});
+                        residual::mix(banks[row].residual, tag, worker, s.residual);
+                        residual::collapse(a.read, banks[row].residual, tag, worker, s.residual);
+                        phase.arrive(Hidden);
+                    }
+                }
                 holdShared(table[0], parked(s, 0) - Rows::kFirstStripe, s);
             }
             // ---- router: the held rows score one row after the other
@@ -215,18 +231,16 @@ namespace
                 for (unsigned row = 0; row < rows; ++row)
                     scoreRows(table[row].read, gain, (b - Rows::kFirstRouter) * kRowsPerRouter, banks[row], tag, s);
             }
-            // ---- single jobs that somebody waits for
+            // ---- single jobs that somebody waits for (wave-looped when rows > kMaxRows)
             if (b >= Rows::kFirstSingle)
             {
-                const unsigned single = b - Rows::kFirstSingle, kind = single / Rows::kMaxRows, row = single % Rows::kMaxRows;
-                if (kind < Rows::kKinds && row < rows)
-                {
+                const unsigned single = b - Rows::kFirstSingle, kind = single / Rows::kMaxRows, baseRow = single % Rows::kMaxRows;
+                const auto runEarlySingle = [&](unsigned row) {
                     const auto &a = table[row];
                     if (kind == Rows::kRanker)
                     {
                         if (!Experts::kPlaced || !a.routes.selection.hashTable) rank<Experts>(a, banks[row], tag, s);
                         else if constexpr (Experts::kPlaced) rankGeneral(a, banks[row], tag, s);
-                        // All checks of the bank, now that nobody waits for them.
                         if constexpr (Experts::kPlaced)
                             if (!threadIdx.x && reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(a.experts.routes).source) != s.bank) __trap();
                         phase.arrive(Ranked);
@@ -240,6 +254,18 @@ namespace
                         phase.await(Hidden, residual::kWorkers * rows);
                         packHidden(a, banks[row], gain, packer, s);
                         phase.arrive(Packed);
+                    }
+                };
+                if (kind < Rows::kKinds)
+                {
+                    if constexpr (!Wide)
+                    {
+                        if (baseRow < rows) runEarlySingle(baseRow);
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows) runEarlySingle(row);
                     }
                 }
             }
@@ -342,7 +368,7 @@ const auto request = [&](unsigned row) {
                             rank_experts::publishExpertDecodeSwiGLUK32(gate[0], own, routed.codes + offset, routed.scales + offset / 32u, int(t), routed.operandLimit);
                         }
                     }
-                    if (which) flow::Phase{banks[0].signals, tag}.arrive(RowGates + row);
+                    if (which) flow::Phase{banks[0].signals, tag}.arrive(Wide ? RowGates : (RowGates + row));
                     else __syncthreads();
                     if (!t)
                     {
@@ -375,18 +401,17 @@ const auto request = [&](unsigned row) {
             // ---- single jobs complete before Down so all 396 blocks (not just 342) run Routed Down jobs
             if (parked(s, 0) >= Rows::kFirstSingle)
             {
-                const unsigned single = parked(s, 0) - Rows::kFirstSingle, kind = single / Rows::kMaxRows, row = single % Rows::kMaxRows, tag = parked(s, 1);
+                const unsigned single = parked(s, 0) - Rows::kFirstSingle, kind = single / Rows::kMaxRows, baseRow = single % Rows::kMaxRows, tag = parked(s, 1);
                 const flow::Phase phase{banks[0].signals, tag};
                 __syncthreads();
-                if (kind < Rows::kKinds && row < rows)
-                {
+                const auto runLateSingle = [&](unsigned row) {
                     const auto &a = table[row];
                     if (kind == Rows::kSwiGLU)
                     {
                         phase.await(SharedGates, kStripes);
-                        const auto wave = waveOf(a, banks[row]);
-                        const shared_fp8::SharedDownInput live(wave.gate);
-                        packSharedRow(wave, live);
+                        const auto waveCtx = waveOf(a, banks[row]);
+                        const shared_fp8::SharedDownInput live(waveCtx.gate);
+                        packSharedRow(waveCtx, live);
                         phase.arrive(SharedRow);
                     }
                     if (kind == Rows::kCoefficients)
@@ -394,16 +419,27 @@ const auto request = [&](unsigned row) {
                         residual::finish(a.read, banks[row].residual, tag, a.mix.output, s.fold);
                         if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
                         phase.arrive(Coefficients);
-                        phase.await(Hidden, residual::kWorkers * rows); // The readers normalize the row themselves; the declared output follows here.
+                        phase.await(Hidden, residual::kWorkers * rows);
                         residual::publishHidden(a.read, banks[row].residual, s.fold[0]);
                     }
                     if constexpr (Experts::kPlaced)
                     if (kind == Rows::kClerk)
                     {
-                        // Checks and records of the choice, beside the expert math. A failed check traps before this kernel ends, so its output is never used.
                         phase.await(Ranked, rows);
                         const auto held = rank_experts::plan_body::acquire(a.experts.routes);
                         rank_experts::plan_body::publishWarps(a.experts.routes, held, s.selected, [](int, const void *, const auto &) {});
+                    }
+                };
+                if (kind < Rows::kKinds)
+                {
+                    if constexpr (!Wide)
+                    {
+                        if (baseRow < rows) runLateSingle(baseRow);
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows) runLateSingle(row);
                     }
                 }
                 if (single == Rows::kRanker * Rows::kMaxRows) // the ranker of the first row
@@ -419,10 +455,13 @@ const auto request = [&](unsigned row) {
                 const auto exists = [&](unsigned ahead) { return job(ahead) < rows * Rows::kDownJobsPerRow; };
                 const auto deal = [&] { return atomicAdd(flow::Phase{banks[0].signals, parked(s, 1)}.counter(DownDealt), 1u); };
                 __syncthreads();
-                if (const unsigned row = t / (4u * kRoutes), word = t % (4u * kRoutes); row < rows)
-                    reinterpret_cast<unsigned *>(downRows(s).routed[row])[word] = flow::collectWord(banks[row].where[word >> 2][2] + (word & 3u), parked(s, 1));
-                if (const unsigned row = t / (2u * kRoutes), word = t % (2u * kRoutes); row < rows)
-                    downRows(s).order[row][word] = flow::collectWord(banks[row].order + word, parked(s, 1)); // Sent long ago.
+                if constexpr (!Wide)
+                {
+                    if (const unsigned row = t / (4u * kRoutes), word = t % (4u * kRoutes); row < rows)
+                        reinterpret_cast<unsigned *>(downRows(s).routed[row])[word] = flow::collectWord(banks[row].where[word >> 2][2] + (word & 3u), parked(s, 1));
+                    if (const unsigned row = t / (2u * kRoutes), word = t % (2u * kRoutes); row < rows)
+                        downRows(s).order[row][word] = flow::collectWord(banks[row].order + word, parked(s, 1)); // Sent long ago.
+                }
                 if (!t)
                 {
                     rs.job = deal();
@@ -431,9 +470,12 @@ const auto request = [&](unsigned row) {
                 __syncthreads();
                 // The sums of the attention outputs use the same communicators. Their retirement, which precedes Coefficients, opens the exchanges of these sums.
                 flow::Phase{banks[0].signals, parked(s, 1)}.awaitBoth(SharedOut, kStripes, Coefficients, rows);
+                if constexpr (Wide)
+                    flow::Phase{banks[0].signals, parked(s, 1)}.await(RowGates, rows * kTiles);
                 if (exists(0u))
                 {
-                    flow::Phase{banks[0].signals, parked(s, 1)}.await(RowGates + Rows::downRow(job(0u)), kTiles);
+                    if constexpr (!Wide)
+                        flow::Phase{banks[0].signals, parked(s, 1)}.await(RowGates + Rows::downRow(job(0u)), kTiles);
                     storeRouted(requestRouted(table[Rows::downRow(job(0u))]), activationsOf(s, 0u));
                 }
 #pragma unroll 1
@@ -442,19 +484,34 @@ const auto request = [&](unsigned row) {
                     if (!t) rs.row = deal();
                     __syncthreads();
                     const auto turns = [&] { return exists(1u) && Rows::downRow(job(1u)) != Rows::downRow(job(0u)); };
-                    if (turns()) flow::Phase{banks[0].signals, parked(s, 1)}.await(RowGates + Rows::downRow(job(1u)), kTiles);
+                    if constexpr (!Wide)
+                        if (turns()) flow::Phase{banks[0].signals, parked(s, 1)}.await(RowGates + Rows::downRow(job(1u)), kTiles);
                     {
-                        RoutedPart next = requestRouted(table[Rows::downRow(job(turns() ? 1u : 0u))]);
                         const unsigned curRow = Rows::downRow(job(0u)), curStripe = Rows::downColumn(job(0u)) / 16u;
                         const float shared = t < 16u ? table[curRow].sharedFloating.output[curStripe * 16u + t] : 0.f;
                         if (t < 16u) rs.sharedOut[t] = shared;
+                        if constexpr (!Wide)
+                        {
 #pragma unroll 1
-                        for (unsigned r = 0; r < kRoutes; ++r)
-                            downPartialDirect(activationsOf(s, side(0u)), r, downRows(s).routed[curRow][r], curStripe, s.down.part[r]);
-                        if (turns()) storeRouted(next, activationsOf(s, side(1u)));
+                            for (unsigned r = 0; r < kRoutes; ++r)
+                                downPartialDirect(activationsOf(s, side(0u)), r, downRows(s).routed[curRow][r], curStripe, s.down.part[r]);
+                        }
+                        else
+                        {
+                            const unsigned curTag = parked(s, 1);
+                            if (t < 4u * kRoutes)
+                                reinterpret_cast<unsigned *>(downRows(s).routed[0])[t] = flow::collectWord(banks[curRow].where[t >> 2][2] + (t & 3u), curTag);
+                            if (t < 2u * kRoutes)
+                                downRows(s).order[0][t] = flow::collectWord(banks[curRow].order + t, curTag);
+                            __syncthreads();
+#pragma unroll 1
+                            for (unsigned r = 0; r < kRoutes; ++r)
+                                downPartialDirect(activationsOf(s, side(0u)), r, downRows(s).routed[0][r], curStripe, s.down.part[r]);
+                        }
+                        if (turns()) storeRouted(requestRouted(table[Rows::downRow(job(1u))]), activationsOf(s, side(1u)));
                     }
                     __syncthreads(); // foldRoutes() reads the partials of all warps.
-                    const float routed = foldRoutes(s.down, downRows(s).order[Rows::downRow(job(0u))]);
+                    const float routed = foldRoutes(s.down, downRows(s).order[Wide ? 0u : Rows::downRow(job(0u))]);
                     const auto &a = table[Rows::downRow(job(0u))];
                     const unsigned epoch = pa::openDecodeFFNSum(a.experts.ffnSum, Rows::downColumn(job(0u)));
                     if (t < 16u)
@@ -504,6 +561,14 @@ const auto request = [&](unsigned row) {
         visitGrid<GridRegion::Post>(table.row[0].visit, rows);
         __shared__ post_attention_rows::Scratch scratch;
         post_attention_rows::execute<post_attention_flow::PlacedExperts, false>(table.row, banks, rows, scratch);
+    }
+    /** @brief postAttentionFlowKernel() for 9..32 rows with global-memory table pointer (no 32 KB param cap), single persistent launch. */
+    __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionWideRowsFlowKernel(
+        const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, unsigned rows)
+    {
+        visitGrid<GridRegion::Post>(table[0].visit, rows);
+        __shared__ post_attention_rows::Scratch scratch;
+        post_attention_rows::execute<post_attention_flow::PlacedExperts, false, true>(table, banks, rows, scratch);
     }
     /** @brief The same for the rows of a DSpark draft block, whose whole experts lie in a static table. */
     __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionDraftRowsFlowKernel(const __grid_constant__ PackedDecodePostRowTable table,

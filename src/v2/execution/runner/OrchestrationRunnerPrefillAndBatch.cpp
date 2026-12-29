@@ -10,7 +10,6 @@
 #include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
-#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -465,11 +464,8 @@ namespace llaminar2
         }
         if (plan_.speculation)
         {
-            const auto *cuda = primaryDeviceId().is_gpu() ? dynamic_cast<const ISpeculativeCUDAContinuation *>(runner_.get()) : nullptr;
             const auto *native = primaryDeviceId().is_cpu() ? dynamic_cast<const DeviceGraphOrchestrator *>(runner_.get()) : nullptr;
-            if ((!cuda && !native) ||
-                !(cuda ? cuda->hasPreparedDSparkCUDAProgram() : native->hasPreparedDSparkCPUProgram()) ||
-                (cuda ? cuda->hasAdmittedDSparkCUDARequest() : native->hasAdmittedDSparkCPURequest()))
+            if (!native || !native->hasPreparedDSparkCPUProgram() || native->hasAdmittedDSparkCPURequest())
                 return setError("DeepSeek-V4 DSpark prefill requires a fresh original paired request");
             try { requireDSparkRequestSampling(active_sampling_params_); }
             catch (const std::exception &error) { return setError(error.what()); }
@@ -708,17 +704,7 @@ namespace llaminar2
                     }
                     else
                     {
-                        deepseek4::DSparkCUDAGenerationRequest request{.sampling = deepseek4::DSparkCUDAGreedyRequest{},
-                            .comparisons = block->comparisons(),
-                            .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
-                            .stops = stop_tokens_};
-                        if (block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost)
-                            request.price = deepseek4::speculativeTransactionPrice(block->method(), block->costCurve());
-                        const bool penalties = sampling.has_penalties();
-                        if (sampling.is_greedy()) request.sampling = deepseek4::DSparkCUDAGreedyRequest{penalties};
-                        else request.sampling = deepseek4::DSparkCUDACompactRequest{
-                            sampling.top_k, sampling.top_p, sampling.temperature, penalties};
-                        dynamic_cast<ISpeculativeCUDAContinuation &>(*runner_).admitDSparkCUDARequest(request);
+                        throw std::logic_error("DeepSeek-V4 GPU DSpark requires the paged serving path");
                     }
                 }
                 catch (const std::exception &error)

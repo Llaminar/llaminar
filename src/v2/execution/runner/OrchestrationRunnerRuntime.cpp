@@ -2443,6 +2443,11 @@ namespace llaminar2
 
     std::string OrchestrationRunner::oneAtATimeServingRefusal() const
     {
+        if (architecture() == kDeepSeekV4Architecture && primaryDeviceId().is_gpu())
+        {
+            return "DeepSeek-V4 on a GPU is served by the paged KV serving session only, and this placement has none: " +
+                (no_paged_pool_reason_.empty() ? std::string("the session was not admitted") : no_paged_pool_reason_);
+        }
         return oneAtATimeGPUDrafterRefusal(plan_.speculation &&
                                            (plan_.speculation->method() == DrafterMethod::DSparkBlock ||
                                             plan_.speculation->method() == DrafterMethod::LearnedNextN) &&

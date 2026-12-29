@@ -151,16 +151,17 @@ private:
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 3> DSparkCUDABlockAttention::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 3> DSparkCUDABlockAttention::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device, int maxRequests, int shardDivisor)
 {
-    verify(device.is_cuda() && device.is_valid(), "activation declaration requires an admitted CUDA participant");
-    const auto rows = static_cast<std::size_t>(m.blockSize());
+    verify(device.is_cuda() && device.is_valid() && maxRequests > 0 && shardDivisor > 0, "activation declaration requires an admitted CUDA participant");
+    const auto rows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests);
     const auto root = [&](B id, int width) -> GraphArenaStorageEntry {
         return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::SCRATCH,
             .shape = {rows, static_cast<std::size_t>(width)}, .tensor_type = BufferTensorType::FP32, .device = device}};
     };
-    return {root(B::DSPARK_QUERY, m.block().queryWidth), root(B::DSPARK_KV, m.kvFormat().headDim),
-        root(B::DSPARK_ATTN, m.block().queryWidth)};
+    const int queryCols = m.block().queryWidth / shardDivisor;
+    return {root(B::DSPARK_QUERY, queryCols), root(B::DSPARK_KV, m.kvFormat().headDim),
+        root(B::DSPARK_ATTN, queryCols)};
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
@@ -194,9 +195,9 @@ std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_p
     auto q = root(operands[0]), kv = root(operands[1]), out = root(operands[2]);
     auto pos = root(positions);
     std::shared_ptr<TensorBase> ring;
-    if (!seats) ring = root(DSparkCUDACommittedContext::declareRing(m, device));
+    verify(seats != nullptr, "DeepSeek-V4 draft block attention requires paged per-seat rings");
     return std::make_unique<DraftBlockAttention>(std::move(owner), layer, std::move(q), std::move(kv), std::move(out),
-        std::move(pos), std::move(ring), seats ? std::optional(*seats) : std::nullopt);
+        std::move(pos), std::move(ring), std::optional(*seats));
 #else
     (void)owner; (void)arena; (void)layer; (void)seats;
     throw std::invalid_argument("DeepSeek-V4 draft block attention requires the native CUDA backend");

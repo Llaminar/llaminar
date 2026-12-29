@@ -15,6 +15,8 @@ namespace llaminar2::deepseek4::cuda
 {
 namespace
 {
+    namespace post = post_attention;
+    namespace moe = ::llaminar2::cuda::moe;
     using DraftBoundary = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
     struct NativeDraftPost
     {

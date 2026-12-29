@@ -331,19 +331,22 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 9> DSparkCUDADraftPost::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 9> DSparkCUDADraftPost::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device, int maxRequests, int shardDivisor)
 {
-    require(device.is_cuda() && device.is_valid(), "activation declaration needs an admitted CUDA participant");
+    require(device.is_cuda() && device.is_valid() && maxRequests > 0 && shardDivisor > 0, "activation declaration needs an admitted CUDA participant");
     const auto &g = m.block();
-    const auto root = [&](B id, int width) -> GraphArenaStorageEntry {
+    const auto root = [&](B id, int width, std::size_t rowOverride = 0u) -> GraphArenaStorageEntry {
+        const auto rows = rowOverride ? rowOverride : static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests);
         return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::SCRATCH,
-            .shape = {static_cast<std::size_t>(m.blockSize()), static_cast<std::size_t>(width)},
+            .shape = {rows, static_cast<std::size_t>(width)},
             .tensor_type = BufferTensorType::FP32, .device = device}};
     };
-    return {root(B::DSPARK_OUT_RANK, g.outputWidth), root(B::DSPARK_OUT, m.hidden()),
+    const int sharedCols = shardDivisor > 1 ? 1 : g.sharedWidth;
+    const std::size_t sharedRows = shardDivisor > 1 ? 1u : 0u;
+    return {root(B::DSPARK_OUT_RANK, g.outputWidth / shardDivisor), root(B::DSPARK_OUT, m.hidden()),
         root(B::DSPARK_ROUTE_IDS, g.selectedExperts), root(B::DSPARK_ROUTE_WEIGHTS, g.selectedExperts),
         root(B::DSPARK_ROUTED, m.hidden()), root(B::DSPARK_SHARED, m.hidden()), root(B::DSPARK_COMBINED, m.hidden()),
-        root(B::DSPARK_SHARED_GATE, g.sharedWidth), root(B::DSPARK_SHARED_UP, g.sharedWidth)};
+        root(B::DSPARK_SHARED_GATE, sharedCols, sharedRows), root(B::DSPARK_SHARED_UP, sharedCols, sharedRows)};
 }
 
 WorkspaceRequirements DSparkCUDADraftPost::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool splitExperts)

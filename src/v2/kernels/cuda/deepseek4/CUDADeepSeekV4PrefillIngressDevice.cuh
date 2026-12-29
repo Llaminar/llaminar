@@ -411,4 +411,57 @@ namespace llaminar2::deepseek4::cuda::ingress
             }
         }
     }
+
+    /** @brief Every CTA reuses its native scratch only after all previous byte readers have joined. */
+    union PrefillIngressScratch
+    {
+        wave::ResidentProjectionScratch projection;
+        cuda_detail::HCReadScratch hc;
+        hc_warp::Scratch hcWarp;
+        cuda_detail::HeadNormRopeTileScratch head;
+        float grouped[16][256]; ///< Matches kProjectionRowTile x kProjectionColumns.
+    };
+
+    /** @brief Admit only the original normalized BF16 roles to row-vector staging.
+     * @details Exact verifier ingress retains its leading q_a ownership. Counted
+     * prefill also stages raw KV and the roles of admitted compact owners: ratio
+     * 4 or 128 main compressor and ratio 4 indexer. Binding validated those
+     * geometries against the corresponding projection widths and destinations.
+     * Neither a particular SM nor an aligned/full global tile is required.
+     * Other encodings and the separate query (including counted FP64) are not
+     * selected by this slot mask.
+     */
+    __device__ __forceinline__ wave::ResidentRowVectorSlots normalizedVectorSlots(const PrefillIngressArgs &a)
+    {
+        const auto bit = [](NormalizedRole role) { return 1u << static_cast<unsigned>(role); };
+        auto mask = bit(NormalizedRole::QueryA);
+        if (a.queryOwner == QueryFinishOwner::CountedWarp)
+        {
+            mask |= bit(NormalizedRole::RawKV);
+            if (a.compressedAttention.pool.pool)
+                mask |= bit(NormalizedRole::CompressorKV) | bit(NormalizedRole::CompressorGate);
+            if (a.compressedIndexer.pool.pool)
+                mask |= bit(NormalizedRole::IndexKV) | bit(NormalizedRole::IndexGate) | bit(NormalizedRole::IndexWeight);
+        }
+        return {mask};
+    }
+
+    /** @brief Non-owning view of a grid-constant projection roster. */
+    struct PortableWave
+    {
+        static constexpr unsigned capacity = 7;
+        const wave::ResidentProjection *projections;
+        const float *input;
+        unsigned count, reduction;
+        bool packs;
+        static constexpr bool fixedKDouble = false;
+
+        template<unsigned N>
+        __device__ __forceinline__ explicit PortableWave(const wave::ResidentProjectionWave<N> &w)
+            : projections(w.projections), input(w.input), count(w.count), reduction(w.reduction), packs(w.packs)
+        {
+            static_assert(N <= capacity);
+        }
+    };
+
 } // namespace llaminar2::deepseek4::cuda::ingress

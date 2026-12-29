@@ -57,16 +57,16 @@ private:
 } // namespace
 
 std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
-    const DeepSeekV4DrafterManifest &m, DeviceId device, int supportStride)
+    const DeepSeekV4DrafterManifest &m, DeviceId device, int supportStride, int maxRequests, int vocabParticipants, int maxProposals)
 {
-    verify(device.is_valid() && device.is_cuda(), "requires an admitted CUDA participant");
+    verify(device.is_valid() && device.is_cuda() && maxRequests > 0, "requires an admitted CUDA participant");
     std::vector<GraphArenaStorageEntry> entries;
     const auto include = [&](const auto &part) { entries.insert(entries.end(), part.begin(), part.end()); };
-    include(DSparkCUDADraftIngress::declareOutputs(m, device));
-    include(DSparkCUDAQKVWave::declareActivations(m, device));
-    include(DSparkCUDABlockAttention::declareActivations(m, device));
-    include(DSparkCUDADraftPost::declareActivations(m, device));
-    include(DSparkCUDAMarkovStage::declareActivations(m, device, supportStride));
+    include(DSparkCUDADraftIngress::declareOutputs(m, device, maxRequests));
+    include(DSparkCUDAQKVWave::declareActivations(m, device, maxRequests));
+    include(DSparkCUDABlockAttention::declareActivations(m, device, maxRequests, vocabParticipants));
+    include(DSparkCUDADraftPost::declareActivations(m, device, maxRequests, vocabParticipants));
+    include(DSparkCUDAMarkovStage::declareActivations(m, device, supportStride, maxRequests, vocabParticipants, maxProposals));
     return entries;
 }
 
@@ -84,12 +84,20 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
     if (serving)
         verify(serving->frontier && serving->anchor && serving->seat && serving->proposals && serving->rings.size() == m.stages(),
             "serving draft binding requires frontier, anchor, seat, proposals and one ring per stage");
+    const int requests = serving ? serving->requests : 1;
+    verify(requests > 0 && requests <= 8, "invalid draft request count");
+    const bool halves = owner->halves() && owner->halves()->hasDensePlanes();
+    const bool splitExperts = owner->halves() && !owner->halves()->hasDensePlanes();
     const auto stride = arena.getCols(B::DSPARK_SUPPORT);
     verify(stride > 0 && stride <= static_cast<std::size_t>(g.vocab), "invalid support stride");
-    for (const auto &[id, desc] : DSparkCUDADraftGraph::declareActivations(m, device, static_cast<int>(stride)))
+    const int vocabParticipants = (serving && halves) ? 2 : 1;
+    for (const auto &[id, desc] : DSparkCUDADraftGraph::declareActivations(m, device, static_cast<int>(stride), requests, vocabParticipants, serving ? proposals : 0))
     {
         const auto t = arena.getSharedTensor(id);
-        verify(t && t->shape() == desc.shape && t->size_bytes() == desc.sizeBytes() &&
+        const bool shapeOk = serving
+            ? (t && t->shape().size() == desc.shape.size() && t->shape()[0] >= desc.shape[0] && t->shape()[1] == desc.shape[1] && t->size_bytes() >= desc.sizeBytes())
+            : (t && t->shape() == desc.shape && t->size_bytes() == desc.sizeBytes());
+        verify(shapeOk &&
             t->native_type() == (desc.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32),
             "graph activation does not match the admitted declaration");
         TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), device);
@@ -116,12 +124,11 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         previous = name;
     };
     if (serving)
-        append("dspark.draft.ingress", DSparkCUDADraftIngress::makeServingStage(owner, target, arena, {serving->frontier, serving->anchor}));
+        append("dspark.draft.ingress", DSparkCUDADraftIngress::makeServingStage(owner, target, arena, {serving->frontier, serving->anchor, requests}));
     else
         append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, *cache));
-    const bool halves = owner->halves() && owner->halves()->hasDensePlanes();
-    const bool splitExperts = owner->halves() && !owner->halves()->hasDensePlanes();
     verify(!(halves || splitExperts) || split.communicator, "a split drafter needs the communicator of its participants");
+    verify(requests == 1 || halves, "batched serving drafting requires split FP8 halves");
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
@@ -129,7 +136,13 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         if (serving) seats.emplace(PreAttentionSeats{.seat = serving->seat, .ring = serving->rings[layer]});
         if (halves)
         {
-            append(prefix, DSparkCUDADraftLayer::makeStage(owner, arena, layer, InlineSum::between(*split.communicator, split.participant), seats));
+            if (requests > 1)
+            {
+                for (auto &[name, stage] : DSparkCUDADraftLayer::makeBatchedStages(owner, arena, layer, split, *seats, requests, prefix))
+                    append(name, std::move(stage));
+            }
+            else
+                append(prefix, DSparkCUDADraftLayer::makeStage(owner, arena, layer, InlineSum::between(*split.communicator, split.participant), seats));
             continue;
         }
         append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer));
@@ -140,10 +153,10 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
     const auto w = [&](G role) -> TensorBase & { return *owner->global(role).tensor; };
     const auto gain = [&](G role) { return ImmutableWeightBinding(w(role)); };
-    const int rows = m.blockSize(), hidden = m.hidden();
+    const int rows = m.blockSize() * requests, hidden = m.hidden();
     const auto trunk = f(B::DSPARK_TRUNK);
     if (halves)
-        for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(owner, arena, split, "dspark.draft")) append(name, std::move(stage));
+        for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(owner, arena, split, "dspark.draft", requests)) append(name, std::move(stage));
     const auto norm = f(B::DSPARK_NORMALIZED);
     if (!halves) // makeCompletion() has the head read of a split drafter.
     {
@@ -161,7 +174,7 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
                 .mixed = f(B::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
     }
     std::optional<DSparkCUDAMarkovStage::ServingEndpoints> endpoints;
-    if (serving) endpoints.emplace(DSparkCUDAMarkovStage::ServingEndpoints{serving->anchor, serving->proposals});
+    if (serving) endpoints.emplace(DSparkCUDAMarkovStage::ServingEndpoints{serving->anchor, serving->proposals, requests});
     if (auto *const matrix = store.gemmKernel(*head->prepared); halves && DSparkCUDAMarkovStage::sharesVocabulary(*owner, *matrix))
     {
         append("dspark.head.markov", DSparkCUDAMarkovStage::makeSharedGreedy(owner, arena, proposals, *matrix, InlineSum::between(*split.communicator, split.participant), endpoints));

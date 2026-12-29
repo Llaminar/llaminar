@@ -728,7 +728,8 @@ std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile) { return p
 /** @return Decode rows that the GPU kernels of the model take in one launch. */
 std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
 {
-    return profile.deepseek_v4 ? deepseek4::decode_flow::PreAttentionRowsSchedule::kMaxRows : serving_step::kMaxBodyRows;
+    (void)profile;
+    return serving_step::kMaxBodyRows;
 }
 /** @return Rows of the largest body of a GPU serving session for several requests. */
 std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const GPUServingRequest &request)
@@ -1762,8 +1763,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const auto serving_bodies = [&](auto count) -> std::size_t {
                 const auto &request = *cfg.gpu_serving_request;
                 const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts) ? static_cast<std::uint32_t>(request.drafts) : 0u;
+                const std::uint32_t batched_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
                 return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
-                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile), block_drafts},
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile), block_drafts, batched_block},
                     static_cast<std::uint32_t>(request.drafts));
             };
             const std::size_t executable_count = cfg.gpu_serving_request
@@ -3195,9 +3197,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     : 0u)
             .add(
                 PhysicalMemoryOwner::NativeGraphExecutable,
-                checkedAdd(checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes, "native lookup terminal close executable"),
-                    // A paged serving window captures the drafter inside its own priced bodies; it does not keep the standalone ring graphs.
-                    (cfg.dspark_cuda && !cfg.gpu_serving_request) ? cfg.dspark_cuda->driverReserveBytes() : 0u, "DeepSeek-V4 speculation driver reserve"))
+                checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes, "native lookup terminal close executable"))
             .add(
                 PhysicalMemoryOwner::GraphSnapshotArena,
                 graph_snapshot_bytes)
@@ -3733,6 +3733,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             session.hidden_width = 0u;
             session.block_drafts = (cfg.dspark_cuda && request.drafts)
                 ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().proposalLimit()) : 0u;
+            session.batched_block_drafts = (session.block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
             session.counted_pieces = servingCountedPieces(profile);
             if (profile.deepseek_v4->image_bank_rows)
             {

@@ -145,7 +145,7 @@ public:
         ptr(b.committedFrontier); ptr(b.anchor); ptr(bound_.embeddingSource);
         ptr(b.positions); ptr(b.tokens); ptr(bound_.embedding); ptr(bound_.trunk);
         ptr(t.iq3s); ptr(t.iq3xxs); ptr(t.iq2s); ptr(t.iq2xs); ptr(t.iq2xxs); ptr(t.iq1s);
-        mix(device().ordinal); mix(b.blockRows); mix(b.contextLimit); mix(b.vocab); mix(b.noiseToken);
+        mix(device().ordinal); mix(b.blockRows); mix(b.requests); mix(b.contextLimit); mix(b.vocab); mix(b.noiseToken);
         mix(bound_.hidden); mix(bound_.hc); mix(static_cast<std::uint64_t>(bound_.sourceType));
         mix(bound_.packedLayout.row_stride_bytes); mix(bound_.packedLayout.byte_size);
         if (source_.ref) mix(source_.ref->binding_id);
@@ -170,7 +170,7 @@ private:
     {
         const auto &m = owner_->manifest();
         const auto type = source_.tensor->native_type();
-        CUDADSparkDraftInput args{.inputs = {.blockRows = m.blockSize(), .contextLimit = m.contextLimit(),
+        CUDADSparkDraftInput args{.inputs = {.blockRows = m.blockSize(), .requests = serving_ ? serving_->requests : 1, .contextLimit = m.contextLimit(),
                 .vocab = m.block().vocab, .noiseToken = m.noiseToken(),
                 .committedFrontier = serving_ ? serving_->frontier : cache_->deviceSequenceCachedTokenCountPtr(),
                 .anchor = serving_ ? serving_->anchor : static_cast<const std::int32_t *>(roots_[4]->gpu_data_ptr()),
@@ -228,10 +228,10 @@ private:
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 4> DSparkCUDADraftIngress::declareOutputs(const DeepSeekV4DrafterManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 4> DSparkCUDADraftIngress::declareOutputs(const DeepSeekV4DrafterManifest &m, DeviceId device, int maxRequests)
 {
-    verify(device.is_cuda() && device.is_valid(), "output roots require an admitted CUDA participant");
-    const auto rows = static_cast<std::size_t>(m.blockSize());
+    verify(device.is_cuda() && device.is_valid() && maxRequests > 0, "output roots require an admitted CUDA participant");
+    const auto rows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests);
     const auto root = [&](B id, std::size_t cols, BufferTensorType type) -> GraphArenaStorageEntry {
         return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::OUTPUT, .shape = {rows, cols},
             .tensor_type = type, .device = device}};
@@ -282,19 +282,20 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftIngress::makeServingStage(std::sha
     const FrozenModelWeightSet &target, BufferArena &arena, ServingSource source)
 {
 #ifdef HAVE_CUDA
-    verify(owner && owner->device().is_cuda() && arena.isAllocated() && source.frontier && source.anchor && source.frontier != source.anchor,
+    verify(owner && owner->device().is_cuda() && arena.isAllocated() && source.frontier && source.anchor && source.frontier != source.anchor && source.requests > 0,
         "expected the original admitted CUDA pair, arena and serving window controls");
     const auto device = owner->device();
     const auto native = owner->target_->nativeContextPreparation();
     verify(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "expected original target arena authority");
     Roots roots;
-    const auto declared = declareOutputs(owner->manifest(), device);
+    const auto declared = declareOutputs(owner->manifest(), device, source.requests);
     for (std::size_t i = 0; i < declared.size(); ++i)
     {
         auto t = arena.getSharedTensor(declared[i].id);
         verify(t && t->transferStorageOwner() == t.get() && !t->is_view(), "expected one stable canonical root per output");
         const auto &d = declared[i].descriptor;
-        verify(t->shape() == d.shape && t->size_bytes() == d.sizeBytes() && t->native_type() ==
+        verify(t->shape().size() == d.shape.size() && t->shape()[0] >= d.shape[0] && t->shape()[1] == d.shape[1] &&
+            t->size_bytes() >= d.sizeBytes() && t->native_type() ==
             (d.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32), "original draft output geometry changed");
         TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), device);
         for (std::size_t j = 0; j < i; ++j)

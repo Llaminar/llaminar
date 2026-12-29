@@ -12,6 +12,8 @@ namespace llaminar2::deepseek4::cuda
 {
 namespace
 {
+    namespace post = post_attention;
+    using namespace ingress;
     /** @brief Exact original sizing arguments, passed by value in CUDA's graph node parameter image. */
     struct DensePrefillGridImage
     {

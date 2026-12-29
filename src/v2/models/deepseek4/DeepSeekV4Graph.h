@@ -116,8 +116,6 @@ public:
     [[nodiscard]] static GraphArenaStorageEntry declareCUDAPrefillHCTape(
         const deepseek4::DeepSeekV4DrafterManifest &manifest, DeviceId device);
     void sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar);
-    void sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar,
-        const FrozenModelWeightSet *target = nullptr);
 
     ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
     /**
@@ -251,7 +249,6 @@ private:
     [[nodiscard]] bool headReadsOneRow(int layer, DeviceId device) const;
     const std::int32_t *cudaAcceptedCounts() const;
     void requireOriginalCUDAPrefillTapeInput(const ForwardInput &input) const;
-    void appendCUDAPairedPrefill(ComputeGraph &graph, const ForwardInput &input) const;
     void retireCPUPairedPrefill() noexcept;
 
     friend class deepseek4::DSparkCPUExactTargetFamily;
@@ -281,8 +278,5 @@ private:
     std::unique_ptr<DeepSeekV4Graph> serving_rows_builder_; ///< Of the decode bodies of a serving session; made for the first one.
     const PagedBodyBinding *serving_body_ = nullptr; ///< While a body of a serving session is built: the state of its requests.
     std::shared_ptr<deepseek4::VerifierUndoRegistry> verifier_undo_; ///< Committed state that the layers of a decode-rows verifier report.
-    const FrozenModelWeightSet *cuda_prefill_target_ = nullptr; ///< Owner of the embedding NextN joins; outlives this graph.
-    enum class CUDAPrefillPublication { TapeOnly, JoinedContext };
-    CUDAPrefillPublication cuda_prefill_publication_ = CUDAPrefillPublication::TapeOnly;
 };
 } // namespace llaminar2

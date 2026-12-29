@@ -402,7 +402,7 @@ namespace llaminar2
             // Prefix capacity and live archive I/O share the same packed draft
             // geometry as the sealed execution roots, not another cache bank.
             // The CUDA parent is captured after this admission; its materialized roots are all the archive needs.
-            if (!arena_ || !(dspark_cpu_cold_ ? hasPreparedDSparkCPUProgram() : dspark_cuda_program_ != nullptr))
+            if (!arena_ || !(dspark_cpu_cold_ ? hasPreparedDSparkCPUProgram() : dspark_cuda_sidecar_ != nullptr))
                 throw std::logic_error("DSpark prefix admission lost its original paired program");
             const auto &manifest = dspark_cpu_cold_ ? dspark_cpu_cold_->weights().manifest() : dspark_cuda_cold_->weights().manifest();
             prefix_layout_.drafter_endpoint.emplace(manifest.contextLayout(),
