@@ -308,17 +308,19 @@ namespace llaminar2::cpu::native_quantised
      * @tparam Rows Number of independently accumulated output rows (1..4).
      * @tparam SumPairs Publish pairwise row sums (row0+row1 into c[0], and for Rows==4 row2+row3 into c[2]).
      */
-    template <std::size_t Rows, bool SumPairs = false, CPUProjectionNumericalPolicy Policy>
+    template <std::size_t Rows, bool SumPairs, CPUProjectionNumericalPolicy Policy>
     inline void projectSignedQ8PolicyAVX2(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &a, const std::array<float *, Rows> &c,
-        int chunk, int kb_start, int kb_end, bool accumulate)
+        int chunk, int kb_start, int kb_end, bool accumulate,
+        const uint8_t *next_chunk_data = nullptr)
     {
         static_assert(Rows >= 1 && Rows <= 4);
         static_assert(!SumPairs || Rows == 2 || Rows == 4);
         const std::size_t block_stride = static_cast<std::size_t>(packed.interleaved_block_stride);
         const std::size_t data_stride = static_cast<std::size_t>(packed.data_stride);
+        const int bpr = packed.blocks_per_row;
         const uint8_t *const chunk_base = packed.interleavedBase() +
-            static_cast<std::size_t>(chunk) * static_cast<std::size_t>(packed.blocks_per_row) * block_stride;
+            static_cast<std::size_t>(chunk) * static_cast<std::size_t>(bpr) * block_stride;
         const __m256i ones = _mm256_set1_epi16(1);
 
         if constexpr (Rows == 1)
@@ -326,76 +328,94 @@ namespace llaminar2::cpu::native_quantised
             // Single-linear-pass block-outer streaming for Q8_0/Q8_1/Q8_K M=1:
             // walks every 256B weight plane sequentially ONCE per block (no 2-pass strided DRAM re-walk),
             // checks q8BlockHasInt8MinAVX2 and converts FP16 activation scale ONCE per block,
-            // keeps acc_buf[8][8] (256B) in L1d, and prefetches cache-adaptive lookahead blocks.
+            // keeps acc_buf[8][8] (256B) in L1d, and prefetches cache-adaptive lookahead blocks
+            // seamlessly across chunk boundaries into L2 (_MM_HINT_T1 on large L2) or L1d (_MM_HINT_T0).
             alignas(32) float acc_buf[8][8];
 #pragma GCC unroll 8
             for (int s = 0; s < 8; ++s)
                 _mm256_store_ps(acc_buf[s], accumulate ? _mm256_loadu_ps(c[0] + s * 8) : _mm256_setzero_ps());
-            const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(block_stride);
-            const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
-            for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
-            {
-                const Q8_1Block &ab = a[0][kb];
-                const int pf_kb = std::min(kb + pf_dist, kb_end - 1);
-                const char *const pf = reinterpret_cast<const char *>(
-                    chunk_base + static_cast<std::size_t>(pf_kb) * block_stride);
-                const bool has_min = q8BlockHasInt8MinAVX2(ab);
-                const float as = nativeQuantisedFP16ScaleToFP32(ab.d);
-                const uint16_t *const sp_base = reinterpret_cast<const uint16_t *>(unit + data_stride);
-                for (int half = 0; half < 2; ++half)
+            const int pf_dist = avx2_cache_plan::decodeStreamPrefetchBlocksAVX2(block_stride);
+            const bool use_t1 = avx2_cache_plan::decodeStreamPrefetchT1AVX2();
+            auto run_m1 = [&]<bool UseT1>() noexcept {
+                const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
+                for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
                 {
-                    const int s0 = half * 4;
-                    const int col = half * 32;
-                    __m256i d0, d1, d2, d3;
-                    if (__builtin_expect(has_min, 0))
+                    const Q8_1Block &ab = a[0][kb];
+                    const int next_kb = kb + pf_dist - kb_end;
+                    const char *const pf = (kb + pf_dist < kb_end)
+                        ? reinterpret_cast<const char *>(unit + static_cast<std::size_t>(pf_dist) * block_stride)
+                        : ((next_chunk_data != nullptr && next_kb < bpr)
+                               ? reinterpret_cast<const char *>(next_chunk_data + static_cast<std::size_t>(next_kb) * block_stride)
+                               : nullptr);
+                    const bool has_min = q8BlockHasInt8MinAVX2(ab);
+                    const float as = nativeQuantisedFP16ScaleToFP32(ab.d);
+                    const uint16_t *const sp_base = reinterpret_cast<const uint16_t *>(unit + data_stride);
+                    for (int half = 0; half < 2; ++half)
                     {
-                        const std::array<const Q8_1Block *, 1> blk{&ab};
-                        d0 = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk).values[0];
-                        d1 = dotSignedQ8BlockAVX2(unit + (col + 8) * 4, blk).values[0];
-                        d2 = dotSignedQ8BlockAVX2(unit + (col + 16) * 4, blk).values[0];
-                        d3 = dotSignedQ8BlockAVX2(unit + (col + 24) * 4, blk).values[0];
-                    }
-                    else
-                    {
-                        d0 = _mm256_setzero_si256();
-                        d1 = _mm256_setzero_si256();
-                        d2 = _mm256_setzero_si256();
-                        d3 = _mm256_setzero_si256();
-                        const uint8_t *gp = unit + col * 4;
-                        const char *pfg = pf + col * 4;
+                        const int s0 = half * 4;
+                        const int col = half * 32;
+                        __m256i d0, d1, d2, d3;
+                        if (__builtin_expect(has_min, 0))
+                        {
+                            const std::array<const Q8_1Block *, 1> blk{&ab};
+                            d0 = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk).values[0];
+                            d1 = dotSignedQ8BlockAVX2(unit + (col + 8) * 4, blk).values[0];
+                            d2 = dotSignedQ8BlockAVX2(unit + (col + 16) * 4, blk).values[0];
+                            d3 = dotSignedQ8BlockAVX2(unit + (col + 24) * 4, blk).values[0];
+                        }
+                        else
+                        {
+                            d0 = _mm256_setzero_si256();
+                            d1 = _mm256_setzero_si256();
+                            d2 = _mm256_setzero_si256();
+                            d3 = _mm256_setzero_si256();
+                            const uint8_t *gp = unit + col * 4;
+                            const char *pfg = pf ? (pf + col * 4) : nullptr;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                        for (int g = 0; g < 8; ++g, gp += 256, pfg += 256)
-                        {
-                            _mm_prefetch(pfg + 0, _MM_HINT_T0);
-                            _mm_prefetch(pfg + 64, _MM_HINT_T0);
-                            const __m256i va = _mm256_set1_epi32(nativeActivationWord(ab, g * 4));
-                            auto step = [&](const uint8_t *p, __m256i &acc) noexcept {
-                                const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(p));
-                                const __m256i p16 = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(va, w));
-                                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p16, ones));
-                            };
-                            step(gp + 0, d0);
-                            step(gp + 32, d1);
-                            step(gp + 64, d2);
-                            step(gp + 96, d3);
+                            for (int g = 0; g < 8; ++g, gp += 256)
+                            {
+                                if (pfg != nullptr)
+                                {
+                                    constexpr auto kHint = UseT1 ? _MM_HINT_T1 : _MM_HINT_T0;
+                                    _mm_prefetch(pfg + 0, kHint);
+                                    _mm_prefetch(pfg + 64, kHint);
+                                    pfg += 256;
+                                }
+                                const __m256i va = _mm256_set1_epi32(nativeActivationWord(ab, g * 4));
+                                auto step = [&](const uint8_t *p, __m256i &acc) noexcept {
+                                    const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(p));
+                                    const __m256i p16 = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(va, w));
+                                    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p16, ones));
+                                };
+                                step(gp + 0, d0);
+                                step(gp + 32, d1);
+                                step(gp + 64, d2);
+                                step(gp + 96, d3);
+                            }
                         }
+                        if (pf != nullptr)
+                            _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u,
+                                         UseT1 ? _MM_HINT_T1 : _MM_HINT_T0);
+                        const uint16_t *const sp = sp_base + col;
+                        _mm256_store_ps(acc_buf[s0 + 0], accumulateSingleScaleBlockAVX2Static<Policy>(
+                            _mm256_load_ps(acc_buf[s0 + 0]), d0, loadScales256(packed, sp + 0), as));
+                        _mm256_store_ps(acc_buf[s0 + 1], accumulateSingleScaleBlockAVX2Static<Policy>(
+                            _mm256_load_ps(acc_buf[s0 + 1]), d1, loadScales256(packed, sp + 8), as));
+                        _mm256_store_ps(acc_buf[s0 + 2], accumulateSingleScaleBlockAVX2Static<Policy>(
+                            _mm256_load_ps(acc_buf[s0 + 2]), d2, loadScales256(packed, sp + 16), as));
+                        _mm256_store_ps(acc_buf[s0 + 3], accumulateSingleScaleBlockAVX2Static<Policy>(
+                            _mm256_load_ps(acc_buf[s0 + 3]), d3, loadScales256(packed, sp + 24), as));
                     }
-                    _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u, _MM_HINT_T0);
-                    const uint16_t *const sp = sp_base + col;
-                    _mm256_store_ps(acc_buf[s0 + 0], accumulateSingleScaleBlockAVX2Static<Policy>(
-                        _mm256_load_ps(acc_buf[s0 + 0]), d0, loadScales256(packed, sp + 0), as));
-                    _mm256_store_ps(acc_buf[s0 + 1], accumulateSingleScaleBlockAVX2Static<Policy>(
-                        _mm256_load_ps(acc_buf[s0 + 1]), d1, loadScales256(packed, sp + 8), as));
-                    _mm256_store_ps(acc_buf[s0 + 2], accumulateSingleScaleBlockAVX2Static<Policy>(
-                        _mm256_load_ps(acc_buf[s0 + 2]), d2, loadScales256(packed, sp + 16), as));
-                    _mm256_store_ps(acc_buf[s0 + 3], accumulateSingleScaleBlockAVX2Static<Policy>(
-                        _mm256_load_ps(acc_buf[s0 + 3]), d3, loadScales256(packed, sp + 24), as));
                 }
-            }
+            };
+            if (use_t1)
+                run_m1.template operator()<true>();
+            else
+                run_m1.template operator()<false>();
 #pragma GCC unroll 8
             for (int s = 0; s < 8; ++s)
                 _mm256_storeu_ps(c[0] + s * 8, _mm256_load_ps(acc_buf[s]));
@@ -403,84 +423,113 @@ namespace llaminar2::cpu::native_quantised
         }
         if constexpr (Rows == 2)
         {
-            // 16-column (1 full 64B cache line = 2 YMMs/row) streaming per pass:
-            // keeping fp_buf in L1d across the inner g-loop holds live YMMs <= 12 (zero hot-loop spills).
-            for (int z = 0; z < 4; ++z)
+            // Single-linear-pass block-outer streaming for Q8_0/Q8_1/Q8_K M=2 (including HC TwoTermQ8):
+            // reads each 2,176B weight block ONCE into L1d instead of 4 strided passes across the chunk,
+            // hoists q8BlockHasInt8MinAVX2 and FP16 scale conversions ONCE per K-block, keeps fp_buf[2][8][8]
+            // (512B) L1d-hot with <=12 live YMMs inside the inner g-loop (zero spills), and streams
+            // cache-adaptive lookahead prefetches seamlessly across chunk boundaries (0-ULP bit-exact).
+            alignas(32) float fp_buf[2][8][8];
+#pragma GCC unroll 8
+            for (int s = 0; s < 8; ++s)
             {
-                const int col = z * 16;
-                alignas(32) float fp_buf[2][2][8];
-                _mm256_store_ps(fp_buf[0][0], accumulate ? _mm256_loadu_ps(c[0] + col + 0) : _mm256_setzero_ps());
-                _mm256_store_ps(fp_buf[0][1], accumulate ? _mm256_loadu_ps(c[0] + col + 8) : _mm256_setzero_ps());
-                _mm256_store_ps(fp_buf[1][0], (accumulate && !SumPairs) ? _mm256_loadu_ps(c[1] + col + 0) : _mm256_setzero_ps());
-                _mm256_store_ps(fp_buf[1][1], (accumulate && !SumPairs) ? _mm256_loadu_ps(c[1] + col + 8) : _mm256_setzero_ps());
+                _mm256_store_ps(fp_buf[0][s], accumulate ? _mm256_loadu_ps(c[0] + s * 8) : _mm256_setzero_ps());
+                _mm256_store_ps(fp_buf[1][s], (accumulate && !SumPairs) ? _mm256_loadu_ps(c[1] + s * 8) : _mm256_setzero_ps());
+            }
+            const int pf_dist = avx2_cache_plan::decodeStreamPrefetchBlocksAVX2(block_stride);
+            const bool use_t1 = avx2_cache_plan::decodeStreamPrefetchT1AVX2();
+            auto run_m2 = [&]<bool UseT1>() noexcept {
                 const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
                 for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
                 {
                     const Q8_1Block &a0 = a[0][kb];
                     const Q8_1Block &a1 = a[1][kb];
-                    const char *const pf = reinterpret_cast<const char *>(
-                        unit + ((kb + 1 < kb_end) ? block_stride : 0u));
-                    __m256i d00, d01, d10, d11;
-                    if (__builtin_expect(q8BlockHasInt8MinAVX2(a0) || q8BlockHasInt8MinAVX2(a1), 0))
+                    const int next_kb = kb + pf_dist - kb_end;
+                    const char *const pf = (kb + pf_dist < kb_end)
+                        ? reinterpret_cast<const char *>(unit + static_cast<std::size_t>(pf_dist) * block_stride)
+                        : ((next_chunk_data != nullptr && next_kb < bpr)
+                               ? reinterpret_cast<const char *>(next_chunk_data + static_cast<std::size_t>(next_kb) * block_stride)
+                               : nullptr);
+                    const bool has_min = q8BlockHasInt8MinAVX2(a0) || q8BlockHasInt8MinAVX2(a1);
+                    const float as0 = nativeQuantisedFP16ScaleToFP32(a0.d);
+                    const float as1 = nativeQuantisedFP16ScaleToFP32(a1.d);
+                    const uint16_t *const sp_base = reinterpret_cast<const uint16_t *>(unit + data_stride);
+                    for (int z = 0; z < 4; ++z)
                     {
-                        const std::array<const Q8_1Block *, 2> blk{&a0, &a1};
-                        const auto lo = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk);
-                        const auto hi = dotSignedQ8BlockAVX2(unit + (col + 8) * 4, blk);
-                        d00 = lo.values[0]; d10 = lo.values[1];
-                        d01 = hi.values[0]; d11 = hi.values[1];
-                    }
-                    else
-                    {
-                        d00 = _mm256_setzero_si256(); d01 = _mm256_setzero_si256();
-                        d10 = _mm256_setzero_si256(); d11 = _mm256_setzero_si256();
-                        const uint8_t *gp = unit + col * 4;
-                        const char *pfg = pf + col * 4;
+                        const int col = z * 16;
+                        const int s0 = z * 2;
+                        __m256i d00, d01, d10, d11;
+                        if (__builtin_expect(has_min, 0))
+                        {
+                            const std::array<const Q8_1Block *, 2> blk{&a0, &a1};
+                            const auto lo = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk);
+                            const auto hi = dotSignedQ8BlockAVX2(unit + (col + 8) * 4, blk);
+                            d00 = lo.values[0]; d10 = lo.values[1];
+                            d01 = hi.values[0]; d11 = hi.values[1];
+                        }
+                        else
+                        {
+                            d00 = _mm256_setzero_si256(); d01 = _mm256_setzero_si256();
+                            d10 = _mm256_setzero_si256(); d11 = _mm256_setzero_si256();
+                            const uint8_t *gp = unit + col * 4;
+                            const char *pfg = pf ? (pf + col * 4) : nullptr;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                        for (int g = 0; g < 8; ++g, gp += 256, pfg += 256)
-                        {
-                            _mm_prefetch(pfg, _MM_HINT_T0);
-                            const __m256i va0 = _mm256_set1_epi32(nativeActivationWord(a0, g * 4));
-                            const __m256i va1 = _mm256_set1_epi32(nativeActivationWord(a1, g * 4));
+                            for (int g = 0; g < 8; ++g, gp += 256)
                             {
-                                const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(gp + 0));
-                                const __m256i aw = _mm256_abs_epi8(w);
-                                d00 = _mm256_add_epi32(d00, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(va0, w)), ones));
-                                d10 = _mm256_add_epi32(d10, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(va1, w)), ones));
-                            }
-                            {
-                                const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(gp + 32));
-                                const __m256i aw = _mm256_abs_epi8(w);
-                                d01 = _mm256_add_epi32(d01, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(va0, w)), ones));
-                                d11 = _mm256_add_epi32(d11, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(va1, w)), ones));
+                                if (pfg != nullptr)
+                                {
+                                    _mm_prefetch(pfg, UseT1 ? _MM_HINT_T1 : _MM_HINT_T0);
+                                    pfg += 256;
+                                }
+                                const __m256i va0 = _mm256_set1_epi32(nativeActivationWord(a0, g * 4));
+                                const __m256i va1 = _mm256_set1_epi32(nativeActivationWord(a1, g * 4));
+                                {
+                                    const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(gp + 0));
+                                    const __m256i aw = _mm256_abs_epi8(w);
+                                    d00 = _mm256_add_epi32(d00, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(va0, w)), ones));
+                                    d10 = _mm256_add_epi32(d10, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(va1, w)), ones));
+                                }
+                                {
+                                    const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(gp + 32));
+                                    const __m256i aw = _mm256_abs_epi8(w);
+                                    d01 = _mm256_add_epi32(d01, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(va0, w)), ones));
+                                    d11 = _mm256_add_epi32(d11, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(va1, w)), ones));
+                                }
                             }
                         }
+                        if (pf != nullptr && (z & 1) == 0)
+                            _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u,
+                                         UseT1 ? _MM_HINT_T1 : _MM_HINT_T0);
+                        const uint16_t *const sp = sp_base + col;
+                        const __m256 sc0 = loadScales256(packed, sp + 0);
+                        const __m256 sc1 = loadScales256(packed, sp + 8);
+                        _mm256_store_ps(fp_buf[0][s0 + 0], accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[0][s0 + 0]), d00, sc0, as0));
+                        _mm256_store_ps(fp_buf[0][s0 + 1], accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[0][s0 + 1]), d01, sc1, as0));
+                        _mm256_store_ps(fp_buf[1][s0 + 0], accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[1][s0 + 0]), d10, sc0, as1));
+                        _mm256_store_ps(fp_buf[1][s0 + 1], accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[1][s0 + 1]), d11, sc1, as1));
                     }
-                    _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u, _MM_HINT_T0);
-                    const uint16_t *const sp = reinterpret_cast<const uint16_t *>(unit + data_stride) + col;
-                    const __m256 s0 = loadScales256(packed, sp + 0);
-                    const __m256 s1 = loadScales256(packed, sp + 8);
-                    const float as0 = nativeQuantisedFP16ScaleToFP32(a0.d);
-                    const float as1 = nativeQuantisedFP16ScaleToFP32(a1.d);
-                    _mm256_store_ps(fp_buf[0][0], accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[0][0]), d00, s0, as0));
-                    _mm256_store_ps(fp_buf[0][1], accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[0][1]), d01, s1, as0));
-                    _mm256_store_ps(fp_buf[1][0], accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[1][0]), d10, s0, as1));
-                    _mm256_store_ps(fp_buf[1][1], accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[1][1]), d11, s1, as1));
                 }
-                if constexpr (SumPairs)
+            };
+            if (use_t1)
+                run_m2.template operator()<true>();
+            else
+                run_m2.template operator()<false>();
+            if constexpr (SumPairs)
+            {
+#pragma GCC unroll 8
+                for (int s = 0; s < 8; ++s)
+                    _mm256_storeu_ps(c[0] + s * 8, _mm256_add_ps(_mm256_load_ps(fp_buf[0][s]), _mm256_load_ps(fp_buf[1][s])));
+            }
+            else
+            {
+#pragma GCC unroll 8
+                for (int s = 0; s < 8; ++s)
                 {
-                    _mm256_storeu_ps(c[0] + col + 0, _mm256_add_ps(_mm256_load_ps(fp_buf[0][0]), _mm256_load_ps(fp_buf[1][0])));
-                    _mm256_storeu_ps(c[0] + col + 8, _mm256_add_ps(_mm256_load_ps(fp_buf[0][1]), _mm256_load_ps(fp_buf[1][1])));
-                }
-                else
-                {
-                    _mm256_storeu_ps(c[0] + col + 0, _mm256_load_ps(fp_buf[0][0]));
-                    _mm256_storeu_ps(c[0] + col + 8, _mm256_load_ps(fp_buf[0][1]));
-                    _mm256_storeu_ps(c[1] + col + 0, _mm256_load_ps(fp_buf[1][0]));
-                    _mm256_storeu_ps(c[1] + col + 8, _mm256_load_ps(fp_buf[1][1]));
+                    _mm256_storeu_ps(c[0] + s * 8, _mm256_load_ps(fp_buf[0][s]));
+                    _mm256_storeu_ps(c[1] + s * 8, _mm256_load_ps(fp_buf[1][s]));
                 }
             }
             return;
@@ -596,14 +645,15 @@ namespace llaminar2::cpu::native_quantised
     template <std::size_t Rows, bool SumPairs = false>
     inline void projectSignedQ8AVX2(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &a, const std::array<float *, Rows> &c,
-        int chunk, int kb_start, int kb_end, bool accumulate)
+        int chunk, int kb_start, int kb_end, bool accumulate,
+        const uint8_t *next_chunk_data = nullptr)
     {
         if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             projectSignedQ8PolicyAVX2<Rows, SumPairs, CPUProjectionNumericalPolicy::GPUAlignedExpert>(
-                packed, a, c, chunk, kb_start, kb_end, accumulate);
+                packed, a, c, chunk, kb_start, kb_end, accumulate, next_chunk_data);
         else
             projectSignedQ8PolicyAVX2<Rows, SumPairs, CPUProjectionNumericalPolicy::BackendNative>(
-                packed, a, c, chunk, kb_start, kb_end, accumulate);
+                packed, a, c, chunk, kb_start, kb_end, accumulate, next_chunk_data);
     }
 
     /** @brief L1d K-tiled 4-row x 8-col AVX2 Q8_0 prefill chunk projection over an arbitrary RowGrid.
@@ -1139,7 +1189,8 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         bool accumulate = false,
-        int columns = 64)
+        int columns = 64,
+        const uint8_t *next_chunk_data = nullptr)
     {
         if constexpr (Bounded)
         {
@@ -1149,7 +1200,7 @@ namespace llaminar2::cpu::native_quantised
                 if (accumulate)
                     std::memcpy(tmp, C, static_cast<size_t>(columns) * sizeof(float));
                 gemv_avx2_chunk_non_nibble<false>(
-                    packed, A_q8, tmp, chunk, kb_start, kb_end, accumulate, 64);
+                    packed, A_q8, tmp, chunk, kb_start, kb_end, accumulate, 64, next_chunk_data);
                 std::memcpy(C, tmp, static_cast<size_t>(columns) * sizeof(float));
                 return;
             }
@@ -1174,7 +1225,7 @@ namespace llaminar2::cpu::native_quantised
             throw std::invalid_argument(
                 "AVX2 non-nibble GEMV received an unsupported packed encoding");
         if (!packed.is_asymmetric)
-            return projectSignedQ8AVX2(packed, std::array{A_q8}, std::array{C}, chunk, kb_start, kb_end, accumulate);
+            return projectSignedQ8AVX2(packed, std::array{A_q8}, std::array{C}, chunk, kb_start, kb_end, accumulate, next_chunk_data);
         for (int segment = 0; segment < 8; ++segment)
         {
             const int z = segment / 2;
@@ -1507,7 +1558,8 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         bool accumulate,
-        int columns = 64)
+        int columns = 64,
+        const uint8_t *next_chunk_data = nullptr)
     {
         (void)columns;
         // A paired publication (row0 + row1 into C_row0, C_row1 untouched)
@@ -1546,7 +1598,7 @@ namespace llaminar2::cpu::native_quantised
                 "AVX2 non-nibble two-row kernel received an unsupported packed encoding");
         if (!packed.is_asymmetric)
             return projectSignedQ8AVX2<2, SumPairs>(packed, std::array{A_q8_row0, A_q8_row1},
-                std::array{C_row0, C_row1}, chunk, kb_start, kb_end, accumulate);
+                std::array{C_row0, C_row1}, chunk, kb_start, kb_end, accumulate, next_chunk_data);
         for (int segment = 0; segment < 8; ++segment)
         {
             const int z = segment / 2;
@@ -1621,54 +1673,69 @@ namespace llaminar2::cpu::native_quantised
         const int col = z * 16;
         const std::size_t block_stride = static_cast<std::size_t>(packed.interleaved_block_stride);
         const std::size_t data_stride = static_cast<std::size_t>(packed.data_stride);
-        const uint8_t *unit = packed.interleavedBase() +
-            (static_cast<std::size_t>(chunk) * static_cast<std::size_t>(packed.blocks_per_row) +
-             static_cast<std::size_t>(kb_start)) * block_stride;
+        const uint8_t *const chunk_base = packed.interleavedBase() +
+            static_cast<std::size_t>(chunk) * static_cast<std::size_t>(packed.blocks_per_row) * block_stride;
+        const int pf_dist = avx2_cache_plan::decodeStreamPrefetchBlocksAVX2(block_stride);
+        const bool use_t1 = avx2_cache_plan::decodeStreamPrefetchT1AVX2();
         const __m256i ones = _mm256_set1_epi16(1);
         __m256 fp0 = _mm256_setzero_ps(), fp1 = _mm256_setzero_ps();
-        for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
-        {
-            const Q8_1Block &a = A_q8[kb];
-            const char *const pf = reinterpret_cast<const char *>(
-                unit + ((kb + 1 < kb_end) ? block_stride : 0u));
-            __m256i d0, d1;
-            if (__builtin_expect(q8BlockHasInt8MinAVX2(a), 0))
+        auto run_sub = [&]<bool UseT1>() noexcept {
+            const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
+            for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
             {
-                const std::array<const Q8_1Block *, 1> blk{&a};
-                d0 = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk).values[0];
-                d1 = dotSignedQ8BlockAVX2(unit + (col + 8) * 4, blk).values[0];
-            }
-            else
-            {
-                d0 = _mm256_setzero_si256();
-                d1 = _mm256_setzero_si256();
-                const uint8_t *gp = unit + col * 4;
-                const char *pfg = pf + col * 4;
+                const Q8_1Block &a = A_q8[kb];
+                const char *const pf = (kb + pf_dist < kb_end)
+                    ? reinterpret_cast<const char *>(unit + static_cast<std::size_t>(pf_dist) * block_stride)
+                    : nullptr;
+                __m256i d0, d1;
+                if (__builtin_expect(q8BlockHasInt8MinAVX2(a), 0))
+                {
+                    const std::array<const Q8_1Block *, 1> blk{&a};
+                    d0 = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk).values[0];
+                    d1 = dotSignedQ8BlockAVX2(unit + (col + 8) * 4, blk).values[0];
+                }
+                else
+                {
+                    d0 = _mm256_setzero_si256();
+                    d1 = _mm256_setzero_si256();
+                    const uint8_t *gp = unit + col * 4;
+                    const char *pfg = pf ? (pf + col * 4) : nullptr;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                for (int g = 0; g < 8; ++g, gp += 256, pfg += 256)
-                {
-                    _mm_prefetch(pfg, _MM_HINT_T0);
-                    const __m256i va = _mm256_set1_epi32(nativeActivationWord(a, g * 4));
+                    for (int g = 0; g < 8; ++g, gp += 256)
                     {
-                        const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(gp + 0));
-                        d0 = _mm256_add_epi32(d0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(va, w)), ones));
-                    }
-                    {
-                        const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(gp + 32));
-                        d1 = _mm256_add_epi32(d1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(va, w)), ones));
+                        if (pfg != nullptr)
+                        {
+                            _mm_prefetch(pfg, UseT1 ? _MM_HINT_T1 : _MM_HINT_T0);
+                            pfg += 256;
+                        }
+                        const __m256i va = _mm256_set1_epi32(nativeActivationWord(a, g * 4));
+                        {
+                            const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(gp + 0));
+                            d0 = _mm256_add_epi32(d0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(va, w)), ones));
+                        }
+                        {
+                            const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(gp + 32));
+                            d1 = _mm256_add_epi32(d1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(va, w)), ones));
+                        }
                     }
                 }
+                if (pf != nullptr)
+                    _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u,
+                                 UseT1 ? _MM_HINT_T1 : _MM_HINT_T0);
+                const uint16_t *const sp = reinterpret_cast<const uint16_t *>(unit + data_stride) + col;
+                const float as = nativeQuantisedFP16ScaleToFP32(a.d);
+                fp0 = accumulateSingleScaleBlockAVX2Static<Policy>(fp0, d0, loadScales256(packed, sp + 0), as);
+                fp1 = accumulateSingleScaleBlockAVX2Static<Policy>(fp1, d1, loadScales256(packed, sp + 8), as);
             }
-            _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u, _MM_HINT_T0);
-            const uint16_t *const sp = reinterpret_cast<const uint16_t *>(unit + data_stride) + col;
-            const float as = nativeQuantisedFP16ScaleToFP32(a.d);
-            fp0 = accumulateSingleScaleBlockAVX2Static<Policy>(fp0, d0, loadScales256(packed, sp + 0), as);
-            fp1 = accumulateSingleScaleBlockAVX2Static<Policy>(fp1, d1, loadScales256(packed, sp + 8), as);
-        }
+        };
+        if (use_t1)
+            run_sub.template operator()<true>();
+        else
+            run_sub.template operator()<false>();
         storeNativeQuantisedLiveAVX2(C, chunk_cols, col + 0, fp0);
         storeNativeQuantisedLiveAVX2(C, chunk_cols, col + 8, fp1);
     }
@@ -1707,59 +1774,74 @@ namespace llaminar2::cpu::native_quantised
         const std::size_t data_stride = static_cast<std::size_t>(packed.data_stride);
         const uint8_t *const chunk_base = packed.interleavedBase() +
             static_cast<std::size_t>(chunk) * static_cast<std::size_t>(packed.blocks_per_row) * block_stride;
-        const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
-        const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(block_stride);
+        const int pf_dist = avx2_cache_plan::decodeStreamPrefetchBlocksAVX2(block_stride);
+        const bool use_t1 = avx2_cache_plan::decodeStreamPrefetchT1AVX2();
         const __m256i ones = _mm256_set1_epi16(1);
         __m256 fp0 = _mm256_setzero_ps(), fp1 = _mm256_setzero_ps();
         __m256 fp2 = _mm256_setzero_ps(), fp3 = _mm256_setzero_ps();
-        for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
-        {
-            const Q8_1Block &a = A_q8[kb];
-            const char *const pf = reinterpret_cast<const char *>(
-                chunk_base + static_cast<std::size_t>(std::min(kb + pf_dist, kb_end - 1)) * block_stride);
-            __m256i d0, d1, d2, d3;
-            if (__builtin_expect(q8BlockHasInt8MinAVX2(a), 0))
+        auto run_half = [&]<bool UseT1>() noexcept {
+            const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
+            for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
             {
-                const std::array<const Q8_1Block *, 1> blk{&a};
-                d0 = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk).values[0];
-                d1 = dotSignedQ8BlockAVX2(unit + (col + 8) * 4, blk).values[0];
-                d2 = dotSignedQ8BlockAVX2(unit + (col + 16) * 4, blk).values[0];
-                d3 = dotSignedQ8BlockAVX2(unit + (col + 24) * 4, blk).values[0];
-            }
-            else
-            {
-                d0 = _mm256_setzero_si256(); d1 = _mm256_setzero_si256();
-                d2 = _mm256_setzero_si256(); d3 = _mm256_setzero_si256();
-                const uint8_t *gp = unit + col * 4;
-                const char *pfg = pf + col * 4;
+                const Q8_1Block &a = A_q8[kb];
+                const char *const pf = (kb + pf_dist < kb_end)
+                    ? reinterpret_cast<const char *>(unit + static_cast<std::size_t>(pf_dist) * block_stride)
+                    : nullptr;
+                __m256i d0, d1, d2, d3;
+                if (__builtin_expect(q8BlockHasInt8MinAVX2(a), 0))
+                {
+                    const std::array<const Q8_1Block *, 1> blk{&a};
+                    d0 = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk).values[0];
+                    d1 = dotSignedQ8BlockAVX2(unit + (col + 8) * 4, blk).values[0];
+                    d2 = dotSignedQ8BlockAVX2(unit + (col + 16) * 4, blk).values[0];
+                    d3 = dotSignedQ8BlockAVX2(unit + (col + 24) * 4, blk).values[0];
+                }
+                else
+                {
+                    d0 = _mm256_setzero_si256(); d1 = _mm256_setzero_si256();
+                    d2 = _mm256_setzero_si256(); d3 = _mm256_setzero_si256();
+                    const uint8_t *gp = unit + col * 4;
+                    const char *pfg = pf ? (pf + col * 4) : nullptr;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                for (int g = 0; g < 8; ++g, gp += 256, pfg += 256)
-                {
-                    _mm_prefetch(pfg + 0, _MM_HINT_T0);
-                    _mm_prefetch(pfg + 64, _MM_HINT_T0);
-                    const __m256i va = _mm256_set1_epi32(nativeActivationWord(a, g * 4));
-                    auto step = [&](const uint8_t *p, __m256i &acc) noexcept {
-                        const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(p));
-                        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(va, w)), ones));
-                    };
-                    step(gp + 0, d0);
-                    step(gp + 32, d1);
-                    step(gp + 64, d2);
-                    step(gp + 96, d3);
+                    for (int g = 0; g < 8; ++g, gp += 256)
+                    {
+                        if (pfg != nullptr)
+                        {
+                            constexpr auto kHint = UseT1 ? _MM_HINT_T1 : _MM_HINT_T0;
+                            _mm_prefetch(pfg + 0, kHint);
+                            _mm_prefetch(pfg + 64, kHint);
+                            pfg += 256;
+                        }
+                        const __m256i va = _mm256_set1_epi32(nativeActivationWord(a, g * 4));
+                        auto step = [&](const uint8_t *p, __m256i &acc) noexcept {
+                            const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(p));
+                            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(va, w)), ones));
+                        };
+                        step(gp + 0, d0);
+                        step(gp + 32, d1);
+                        step(gp + 64, d2);
+                        step(gp + 96, d3);
+                    }
                 }
+                if (pf != nullptr)
+                    _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u,
+                                 UseT1 ? _MM_HINT_T1 : _MM_HINT_T0);
+                const uint16_t *const sp = reinterpret_cast<const uint16_t *>(unit + data_stride) + col;
+                const float as = nativeQuantisedFP16ScaleToFP32(a.d);
+                fp0 = accumulateSingleScaleBlockAVX2Static<Policy>(fp0, d0, loadScales256(packed, sp + 0), as);
+                fp1 = accumulateSingleScaleBlockAVX2Static<Policy>(fp1, d1, loadScales256(packed, sp + 8), as);
+                fp2 = accumulateSingleScaleBlockAVX2Static<Policy>(fp2, d2, loadScales256(packed, sp + 16), as);
+                fp3 = accumulateSingleScaleBlockAVX2Static<Policy>(fp3, d3, loadScales256(packed, sp + 24), as);
             }
-            _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u, _MM_HINT_T0);
-            const uint16_t *const sp = reinterpret_cast<const uint16_t *>(unit + data_stride) + col;
-            const float as = nativeQuantisedFP16ScaleToFP32(a.d);
-            fp0 = accumulateSingleScaleBlockAVX2Static<Policy>(fp0, d0, loadScales256(packed, sp + 0), as);
-            fp1 = accumulateSingleScaleBlockAVX2Static<Policy>(fp1, d1, loadScales256(packed, sp + 8), as);
-            fp2 = accumulateSingleScaleBlockAVX2Static<Policy>(fp2, d2, loadScales256(packed, sp + 16), as);
-            fp3 = accumulateSingleScaleBlockAVX2Static<Policy>(fp3, d3, loadScales256(packed, sp + 24), as);
-        }
+        };
+        if (use_t1)
+            run_half.template operator()<true>();
+        else
+            run_half.template operator()<false>();
         storeNativeQuantisedLiveAVX2(C, chunk_cols, col + 0, fp0);
         storeNativeQuantisedLiveAVX2(C, chunk_cols, col + 8, fp1);
         storeNativeQuantisedLiveAVX2(C, chunk_cols, col + 16, fp2);

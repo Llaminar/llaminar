@@ -1599,6 +1599,9 @@ namespace
                     local_up_gate_.resize(static_cast<size_t>(4 * (read_op_.hidden / tp_degree_)));
                 }
             }
+            if (!tp_sharded_up_ && up_.n == 4 * read_op_.hidden &&
+                cpu::qwen4exp::canUseLinearFull4ZUp1xCPU(read_op_.hidden, CPUExecutionGeometry::local().cache.private_l2_bytes))
+                local_up_gate_.resize(static_cast<size_t>(4 * read_op_.hidden));
         }
 
         void appendMemberNames(std::vector<std::string> &members, const CPUHCRegionNodes &r)
@@ -2083,15 +2086,17 @@ namespace
                                 for (int i = 0; i < full_per_t; ++i)
                                 {
                                     const int lc = tid * full_per_t + i;
+                                    const int next_c = (i + 1 < full_per_t) ? (down_chunk_start + lc + 1) : -1;
                                     float *dest = down_partials + static_cast<size_t>(lc) * 64u;
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
                                     if (use_avx512)
                                         cpu::native_quantised::gemv_native_quantised_avx512_chunk_non_nibble<false>(
-                                            down_packed, a_q8, dest, down_chunk_start + lc, 0, down_k_blocks);
+                                            down_packed, a_q8, dest, down_chunk_start + lc, 0, down_k_blocks, false, 64, next_c);
                                     else
 #endif
                                         cpu::native_quantised::gemv_avx2_chunk_non_nibble(
-                                            down_packed, a_q8, dest, down_chunk_start + lc, 0, down_k_blocks);
+                                            down_packed, a_q8, dest, down_chunk_start + lc, 0, down_k_blocks, false, 64,
+                                            (next_c >= 0) ? (down_packed.interleavedBase() + down_packed.blockOffset(next_c, 0)) : nullptr);
                                 }
                                 if (rem_c > 0)
                                 {
@@ -2392,6 +2397,25 @@ namespace
                                             src32, post_quant->router_q8_dst[global_kb], 32);
                                     }
                                 };
+                                const auto quantize_post64 = [&](int global_c0, const float *tmp_mixed) noexcept {
+                                    if (!post_quant)
+                                        return;
+                                    const int global_kb = global_c0 / 32;
+                                    if (post_quant->two_term_primary_dst && post_quant->two_term_residual_dst)
+                                    {
+                                        quantize_post32(global_kb, tmp_mixed);
+                                        quantize_post32(global_kb + 1, tmp_mixed + 32);
+                                        return;
+                                    }
+                                    if (post_quant->single_q8_dst)
+                                        cpu::native_quantised::quantizeTwoActivationBlocks(
+                                            tmp_mixed, post_quant->single_q8_dst[global_kb],
+                                            post_quant->single_q8_dst[global_kb + 1], post_quant->single_q8_policy);
+                                    if (post_quant->router_q8_dst)
+                                        quantizeTwoRouterQ8Blocks(
+                                            tmp_mixed, post_quant->router_q8_dst[global_kb],
+                                            post_quant->router_q8_dst[global_kb + 1], isa);
+                                };
                                 const auto consume_slice = [&](int global_c0, int local_c0, int width,
                                                                const float (&gate4)[4][64], int gate_off,
                                                                bool do_quant) noexcept {
@@ -2401,39 +2425,14 @@ namespace
                                         global_c0, width, hidden, vectorWidth);
                                     if (do_quant && post_quant)
                                     {
-                                        const int global_kb = global_c0 / 32;
                                         if (width == 64)
-                                        {
-                                            if (post_quant->two_term_primary_dst && post_quant->two_term_residual_dst)
-                                            {
-                                                quantize_post32(global_kb, tmp_mixed);
-                                                quantize_post32(global_kb + 1, tmp_mixed + 32);
-                                            }
-                                            else
-                                            {
-                                                if (post_quant->single_q8_dst)
-                                                {
-                                                    cpu::native_quantised::quantizeTwoActivationBlocks(
-                                                        tmp_mixed,
-                                                        post_quant->single_q8_dst[global_kb],
-                                                        post_quant->single_q8_dst[global_kb + 1],
-                                                        post_quant->single_q8_policy);
-                                                }
-                                                if (post_quant->router_q8_dst)
-                                                    quantizeTwoRouterQ8Blocks(
-                                                        tmp_mixed,
-                                                        post_quant->router_q8_dst[global_kb],
-                                                        post_quant->router_q8_dst[global_kb + 1], isa);
-                                            }
-                                        }
+                                            quantize_post64(global_c0, tmp_mixed);
                                         else
-                                        {
-                                            quantize_post32(global_kb, tmp_mixed);
-                                        }
+                                            quantize_post32(global_c0 / 32, tmp_mixed);
                                     }
                                 };
                                 const bool use_full4z_branch_slice =
-                                    tp_sharded_up_ && use_avx512 &&
+                                    (use_avx512 || !tp_sharded_up_) &&
                                     up_packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
                                     !up_packed.is_superblock && !up_packed.is_asymmetric &&
                                     up_packed.usesSignedInt8SingleScale() &&
@@ -2447,41 +2446,43 @@ namespace
                                         std::span<const Q8_1Block>(up_r_ptr, static_cast<size_t>(up_bpr)),
                                         local_up_gate_.data(),
                                         branch_chunks, chunk_offset, local_chunks_per_branch,
-                                        up_q8_private);
-                                    const int local_hidden = local_chunks_per_branch * 64;
-                                    float *const direct_mixed_slice =
-                                        ptrs.read_output + static_cast<size_t>(chunk_offset) * 64u;
-                                    // Zero-barrier master ResidualRead across all 80 HC blocks:
-                                    // Thread 0 computes the 1024-float local slice (~0.6 us)
-                                    // directly into its recv slot before allgatherFloats (-80 full
-                                    // barriers/tok + zero cross-core L2 HitM on router/QKV!).
-                                    if (omp_get_thread_num() == 0)
+                                        up_q8_private, use_avx512);
+                                    if (tp_sharded_up_)
                                     {
-                                        alignas(64) float tmp_mixed[64];
-                                        for (int lc = 0; lc < local_chunks_per_branch; ++lc)
+                                        const int local_hidden = local_chunks_per_branch * 64;
+                                        float *const direct_mixed_slice =
+                                            ptrs.read_output + static_cast<size_t>(chunk_offset) * 64u;
+                                        if (omp_get_thread_num() == 0)
                                         {
-                                            const int local_c0 = lc * 64;
-                                            const int global_c0 = (chunk_offset + lc) * 64;
-                                            cpu::qwen4exp::computeHCResidualReadBlock64FromLocalGate(
-                                                local_up_gate_.data(), norm_in, tmp_mixed,
-                                                direct_mixed_slice + local_c0,
-                                                local_hidden, hidden, local_c0, global_c0);
+                                            alignas(64) float tmp_mixed[64];
+                                            for (int lc = 0; lc < local_chunks_per_branch; ++lc)
+                                            {
+                                                const int local_c0 = lc * 64;
+                                                const int global_c0 = (chunk_offset + lc) * 64;
+                                                cpu::qwen4exp::computeHCResidualReadBlock64FromLocalGate(
+                                                    local_up_gate_.data(), norm_in, tmp_mixed,
+                                                    direct_mixed_slice + local_c0,
+                                                    local_hidden, hidden, local_c0, global_c0);
+                                            }
                                         }
+                                        else if (idle_post_up_prefetch != nullptr)
+                                        {
+                                            idle_post_up_prefetch(
+                                                omp_get_thread_num(), std::max(1, omp_get_num_threads()),
+                                                idle_post_up_ctx);
+                                        }
+                                        const int local_b32 = local_chunks_per_branch * 2;
+                                        fused_deferred_local_mask = (local_b32 >= 64)
+                                            ? ~std::uint64_t{0}
+                                            : ((std::uint64_t{1} << local_b32) - 1u);
+                                        used_direct_mixed_allgather = true;
                                     }
-                                    else if (idle_post_up_prefetch != nullptr)
+                                    else
                                     {
-                                        // Warm the next consumer's first <=16 KiB weights in private L2
-                                        // while Thread 0 runs ResidualRead + 4 KiB allgatherFloats (~4.5 us
-                                        // of otherwise idle DDR4 channels across all 80 HC sites/tok!).
-                                        idle_post_up_prefetch(
-                                            omp_get_thread_num(), std::max(1, omp_get_num_threads()),
-                                            idle_post_up_ctx);
+                                        cpu::qwen4exp::applyHCUpLocalGateRead1xCPUInTeam(
+                                            local_up_gate_.data(), norm_in, ptrs.read_output,
+                                            branch_chunks, hidden, quantize_post64);
                                     }
-                                    const int local_b32 = local_chunks_per_branch * 2;
-                                    fused_deferred_local_mask = (local_b32 >= 64)
-                                        ? ~std::uint64_t{0}
-                                        : ((std::uint64_t{1} << local_b32) - 1u);
-                                    used_direct_mixed_allgather = true;
                                 }
                                 else
                                 {
@@ -5489,13 +5490,16 @@ namespace
                         if (isa >= ISALevel::AVX512 && (d_model % 256) == 0)
                         {
                             for (; le + 4 <= le_end; le += 4)
-                            {
-                                const int e0 = expert_base + le;
                                 gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
-                                    act_ptr, router_gate_data,
-                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(d_model),
-                                    d_model, logits_dst + le);
-                            }
+                                    act_ptr, router_gate_data, static_cast<std::size_t>(expert_base + le) * static_cast<std::size_t>(d_model), d_model, logits_dst + le);
+                        }
+#endif
+#if defined(__AVX2__)
+                        if (isa == ISALevel::AVX2 && (d_model % 256) == 0)
+                        {
+                            for (; le + 4 <= le_end; le += 4)
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::FP16, false, false>(
+                                    act_ptr, router_gate_data, static_cast<std::size_t>(expert_base + le) * static_cast<std::size_t>(d_model), d_model, logits_dst + le);
                         }
 #endif
                         for (; le < le_end; ++le)
@@ -5522,13 +5526,16 @@ namespace
                         if (isa >= ISALevel::AVX512 && (d_model % 256) == 0)
                         {
                             for (; le + 4 <= le_end; le += 4)
-                            {
-                                const int e0 = expert_base + le;
                                 gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
-                                    act_ptr, router_gate_data,
-                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(d_model),
-                                    d_model, logits_dst + le);
-                            }
+                                    act_ptr, router_gate_data, static_cast<std::size_t>(expert_base + le) * static_cast<std::size_t>(d_model), d_model, logits_dst + le);
+                        }
+#endif
+#if defined(__AVX2__)
+                        if (isa == ISALevel::AVX2 && (d_model % 256) == 0)
+                        {
+                            for (; le + 4 <= le_end; le += 4)
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
+                                    act_ptr, router_gate_data, static_cast<std::size_t>(expert_base + le) * static_cast<std::size_t>(d_model), d_model, logits_dst + le);
                         }
 #endif
                         for (; le < le_end; ++le)

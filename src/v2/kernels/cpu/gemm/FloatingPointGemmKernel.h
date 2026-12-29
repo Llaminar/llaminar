@@ -1953,52 +1953,78 @@ namespace llaminar2
             constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
             const std::size_t stride = static_cast<std::size_t>(k);
             const std::size_t elem_bytes = (WeightType == TensorType::FP32) ? 4u : 2u;
+            const char *const wb = static_cast<const char *>(weights);
             alignas(32) float partials[4][kLanes];
             const std::size_t w0_row = first_weight_row;
             const std::size_t w1_row = first_weight_row + stride;
             const std::size_t w2_row = first_weight_row + stride * 2u;
             const std::size_t w3_row = first_weight_row + stride * 3u;
 
-            for (int base = 0; base < k; base += kLanes)
+            auto emit_pf = [&](int target_base, int lane) __attribute__((always_inline)) {
+                const std::size_t pfo = static_cast<std::size_t>(target_base + lane);
+                _mm_prefetch(wb + (w0_row + pfo) * elem_bytes, _MM_HINT_T0);
+                _mm_prefetch(wb + (w1_row + pfo) * elem_bytes, _MM_HINT_T0);
+                _mm_prefetch(wb + (w2_row + pfo) * elem_bytes, _MM_HINT_T0);
+                _mm_prefetch(wb + (w3_row + pfo) * elem_bytes, _MM_HINT_T0);
+            };
+
+            auto load_act_pair = [&](std::size_t k_off, __m256 &a0, __m256 &a1) __attribute__((always_inline)) {
+                if constexpr (HalfStorage)
+                {
+                    a0 = load_gpu_aligned_expert_weight_avx2<TensorType::FP16>(activations, k_off + 0, 8);
+                    a1 = load_gpu_aligned_expert_weight_avx2<TensorType::FP16>(activations, k_off + 8, 8);
+                }
+                else
+                {
+                    a0 = _mm256_loadu_ps(activations + k_off + 0);
+                    a1 = _mm256_loadu_ps(activations + k_off + 8);
+                    if constexpr (HalfRNE)
+                    {
+                        a0 = _mm256_cvtph_ps(_mm256_cvtps_ph(a0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                        a1 = _mm256_cvtph_ps(_mm256_cvtps_ph(a1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                    }
+                }
+            };
+
+            constexpr int kPfMask = (WeightType == TensorType::FP32) ? 15 : 31;
+
+            // base == 0: branch-free initial product store
+            for (int lane = 0; lane < kLanes; lane += 16)
             {
-                const bool first_base = (base == 0);
-                const bool has_next = (base + kLanes < k);
-                const std::size_t next_off = static_cast<std::size_t>(base + kLanes);
+                if (kLanes < k && (lane & kPfMask) == 0)
+                    emit_pf(kLanes, lane);
+                const std::size_t k_off = static_cast<std::size_t>(lane);
+                __m256 a0, a1;
+                load_act_pair(k_off, a0, a1);
+                auto init_col = [&](int c, std::size_t wr) noexcept {
+                    _mm256_store_ps(partials[c] + lane + 0,
+                        _mm256_mul_ps(a0, load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + k_off + 0, 8)));
+                    _mm256_store_ps(partials[c] + lane + 8,
+                        _mm256_mul_ps(a1, load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + k_off + 8, 8)));
+                };
+                init_col(0, w0_row);
+                init_col(1, w1_row);
+                init_col(2, w2_row);
+                init_col(3, w3_row);
+            }
+
+            // base >= kLanes: branch-free FMA streaming
+            for (int base = kLanes; base < k; base += kLanes)
+            {
+                const int next_base = base + kLanes;
+                const bool has_next = (next_base < k);
                 for (int lane = 0; lane < kLanes; lane += 16)
                 {
-                    if (has_next)
-                    {
-                        const std::size_t pfo = next_off + static_cast<std::size_t>(lane);
-                        const char *wb = static_cast<const char *>(weights);
-                        _mm_prefetch(wb + (w0_row + pfo) * elem_bytes, _MM_HINT_T0);
-                        _mm_prefetch(wb + (w1_row + pfo) * elem_bytes, _MM_HINT_T0);
-                        _mm_prefetch(wb + (w2_row + pfo) * elem_bytes, _MM_HINT_T0);
-                        _mm_prefetch(wb + (w3_row + pfo) * elem_bytes, _MM_HINT_T0);
-                    }
+                    if (has_next && (lane & kPfMask) == 0)
+                        emit_pf(next_base, lane);
                     const std::size_t k_off = static_cast<std::size_t>(base + lane);
                     __m256 a0, a1;
-                    if constexpr (HalfStorage)
-                    {
-                        a0 = load_gpu_aligned_expert_weight_avx2<TensorType::FP16>(activations, k_off + 0, 8);
-                        a1 = load_gpu_aligned_expert_weight_avx2<TensorType::FP16>(activations, k_off + 8, 8);
-                    }
-                    else
-                    {
-                        a0 = _mm256_loadu_ps(activations + k_off + 0);
-                        a1 = _mm256_loadu_ps(activations + k_off + 8);
-                        if constexpr (HalfRNE)
-                        {
-                            a0 = _mm256_cvtph_ps(_mm256_cvtps_ph(a0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                            a1 = _mm256_cvtph_ps(_mm256_cvtps_ph(a1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                        }
-                    }
+                    load_act_pair(k_off, a0, a1);
                     auto step_col = [&](int c, std::size_t wr) noexcept {
                         const __m256 w0 = load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + k_off + 0, 8);
                         const __m256 w1 = load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + k_off + 8, 8);
-                        const __m256 p0 = first_base ? _mm256_setzero_ps() : _mm256_load_ps(partials[c] + lane + 0);
-                        const __m256 p1 = first_base ? _mm256_setzero_ps() : _mm256_load_ps(partials[c] + lane + 8);
-                        _mm256_store_ps(partials[c] + lane + 0, _mm256_fmadd_ps(a0, w0, p0));
-                        _mm256_store_ps(partials[c] + lane + 8, _mm256_fmadd_ps(a1, w1, p1));
+                        _mm256_store_ps(partials[c] + lane + 0, _mm256_fmadd_ps(a0, w0, _mm256_load_ps(partials[c] + lane + 0)));
+                        _mm256_store_ps(partials[c] + lane + 8, _mm256_fmadd_ps(a1, w1, _mm256_load_ps(partials[c] + lane + 8)));
                     };
                     step_col(0, w0_row);
                     step_col(1, w1_row);

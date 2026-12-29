@@ -24,6 +24,7 @@
 #include "CPUGatedDeltaNet.h"
 #include "../CPURetainedTeamBarrier.h"
 #include "CPUFixedEpochGDN.h"
+#include "../../../backends/CPUExecutionGeometry.h"
 #include "../../../utils/CPUFeatures.h"
 #include "../../../utils/OpenMPUtils.h"
 #include "../../../utils/PerfStatsCollector.h"
@@ -2098,11 +2099,13 @@ namespace llaminar2
         }
 
         /**
-         * @brief Prefetched 0-ULP-identical AVX-512 single-row projection over key-major `mat`.
+         * @brief Runtime cache-adaptive prefetched 0-ULP-identical AVX-512 single-row projection
+         *        over key-major `mat` (`Vectors` in `{1, 2, 4, 8}`).
          *
-         * Matches `cpu_gdn_epoch::projectPrecomputedTile<SIMD512, 1, Vectors>` bit-for-bit while
-         * issuing 128B-pair `j + 4` prefetches so 512B-strided state reads cross every 4 KiB page
-         * boundary cleanly without hardware-streamer drops (~2x faster non-flush GDN streaming).
+         * Matches `cpu_gdn_epoch::projectPrecomputedTile<SIMD512, 1, Vectors>` bit-for-bit.
+         * Using `Vectors == 8` (128 floats = 8 ZMMs, zero spills) streams an entire `d_v == 128`
+         * GDN head in ONE linear contiguous pass across all 64 KiB with cache-adaptive L2 (`T1`)
+         * or L1 (`T0`) 64B prefetching across 4 KiB page boundaries.
          */
         template <int Vectors>
         inline void projectPrecomputedTilePrefetchedAVX512(
@@ -2116,24 +2119,43 @@ namespace llaminar2
             int first,
             float *output) noexcept
         {
+            static const std::size_t kL2Bytes = CPUExecutionGeometry::local().cache.private_l2_bytes;
+            const bool use_t1 = (kL2Bytes >= std::size_t{1536u * 1024u});
+            const std::size_t target_bytes = use_t1 ? std::size_t{8192u}
+                                           : (kL2Bytes >= std::size_t{768u * 1024u}) ? std::size_t{4096u}
+                                                                                     : std::size_t{2048u};
+            const std::size_t row_bytes = std::max<std::size_t>(std::size_t{64u},
+                static_cast<std::size_t>(slice_cols) * sizeof(float));
+            const int pf_rows = std::clamp(
+                static_cast<int>((target_bytes + row_bytes / 2u) / row_bytes), 4, 24);
+
             __m512 sums[Vectors];
-#pragma GCC unroll 4
+#pragma GCC unroll 8
             for (int z = 0; z < Vectors; ++z)
                 sums[z] = _mm512_setzero_ps();
             for (int j = 0; j < kw; ++j)
             {
-                if (j + 4 < kw)
+                if (j + pf_rows < kw)
                 {
                     const char *pf_r = reinterpret_cast<const char *>(
-                        slice_matrix + static_cast<std::size_t>(j + 4) * static_cast<std::size_t>(slice_cols) + first);
-                    _mm_prefetch(pf_r, _MM_HINT_T0);
-                    if constexpr (Vectors >= 4)
-                        _mm_prefetch(pf_r + 128, _MM_HINT_T0);
+                        slice_matrix + static_cast<std::size_t>(j + pf_rows) * static_cast<std::size_t>(slice_cols) + first);
+                    if (use_t1)
+                    {
+#pragma GCC unroll 8
+                        for (int z = 0; z < Vectors; ++z)
+                            _mm_prefetch(pf_r + static_cast<std::size_t>(z) * 64u, _MM_HINT_T1);
+                    }
+                    else
+                    {
+#pragma GCC unroll 8
+                        for (int z = 0; z < Vectors; z += 2)
+                            _mm_prefetch(pf_r + static_cast<std::size_t>(z) * 64u, _MM_HINT_T0);
+                    }
                 }
                 const float *m_row =
                     slice_matrix + static_cast<std::size_t>(j) * static_cast<std::size_t>(slice_cols) + first;
                 const __m512 xj = _mm512_set1_ps(x[j]);
-#pragma GCC unroll 4
+#pragma GCC unroll 8
                 for (int z = 0; z < Vectors; ++z)
                     sums[z] = _mm512_fmadd_ps(_mm512_loadu_ps(m_row + z * 16), xj, sums[z]);
             }
@@ -2141,11 +2163,11 @@ namespace llaminar2
             {
                 const __m512 coeff = _mm512_set1_ps(c[p]);
                 const float *vp = v_rows[p] + first;
-#pragma GCC unroll 4
+#pragma GCC unroll 8
                 for (int z = 0; z < Vectors; ++z)
                     sums[z] = _mm512_fmadd_ps(coeff, _mm512_loadu_ps(vp + z * 16), sums[z]);
             }
-#pragma GCC unroll 4
+#pragma GCC unroll 8
             for (int z = 0; z < Vectors; ++z)
                 _mm512_storeu_ps(output + first + z * 16, sums[z]);
         }
@@ -2326,6 +2348,85 @@ namespace llaminar2
     } // namespace
 #endif
 
+#if defined(__AVX2__)
+    namespace
+    {
+        /**
+         * @brief Runtime cache-adaptive prefetched 0-ULP-identical AVX2 single-row projection
+         *        over key-major `mat` (`Vectors` in `{1, 4, 8}`).
+         *
+         * Matches `cpu_gdn_epoch::projectPrecomputedTile<SIMD256, 1, Vectors>` bit-for-bit.
+         * Using `Vectors == 8` (64 floats = 8 YMMs, zero spills) cuts passes over a `d_v == 128`
+         * GDN head from 4 strided passes down to 2 with cache-adaptive L2 (`T1`) / L1 (`T0`)
+         * 64B prefetching across 4 KiB page boundaries.
+         */
+        template <int Vectors>
+        inline void projectPrecomputedTilePrefetchedAVX2(
+            int kw,
+            int slice_cols,
+            const float *slice_matrix,
+            const float *const *v_rows,
+            const float *x,
+            const float *c,
+            int phase,
+            int first,
+            float *output) noexcept
+        {
+            static const std::size_t kL2Bytes = CPUExecutionGeometry::local().cache.private_l2_bytes;
+            const bool use_t1 = (kL2Bytes >= std::size_t{1536u * 1024u});
+            const std::size_t target_bytes = use_t1 ? std::size_t{8192u}
+                                           : (kL2Bytes >= std::size_t{512u * 1024u}) ? std::size_t{4096u}
+                                                                                     : std::size_t{2048u};
+            const std::size_t row_bytes = std::max<std::size_t>(std::size_t{64u},
+                static_cast<std::size_t>(slice_cols) * sizeof(float));
+            const int pf_rows = std::clamp(
+                static_cast<int>((target_bytes + row_bytes / 2u) / row_bytes), 4, 24);
+
+            __m256 sums[Vectors];
+#pragma GCC unroll 8
+            for (int z = 0; z < Vectors; ++z)
+                sums[z] = _mm256_setzero_ps();
+            for (int j = 0; j < kw; ++j)
+            {
+                if (j + pf_rows < kw)
+                {
+                    const char *pf_r = reinterpret_cast<const char *>(
+                        slice_matrix + static_cast<std::size_t>(j + pf_rows) * static_cast<std::size_t>(slice_cols) + first);
+                    if (use_t1)
+                    {
+#pragma GCC unroll 8
+                        for (int z = 0; z < Vectors; z += 2)
+                            _mm_prefetch(pf_r + static_cast<std::size_t>(z) * 32u, _MM_HINT_T1);
+                    }
+                    else
+                    {
+#pragma GCC unroll 8
+                        for (int z = 0; z < Vectors; z += 2)
+                            _mm_prefetch(pf_r + static_cast<std::size_t>(z) * 32u, _MM_HINT_T0);
+                    }
+                }
+                const float *m_row =
+                    slice_matrix + static_cast<std::size_t>(j) * static_cast<std::size_t>(slice_cols) + first;
+                const __m256 xj = _mm256_set1_ps(x[j]);
+#pragma GCC unroll 8
+                for (int z = 0; z < Vectors; ++z)
+                    sums[z] = _mm256_fmadd_ps(_mm256_loadu_ps(m_row + z * 8), xj, sums[z]);
+            }
+            for (int p = 0; p <= phase; ++p)
+            {
+                const __m256 coeff = _mm256_set1_ps(c[p]);
+                const float *vp = v_rows[p] + first;
+#pragma GCC unroll 8
+                for (int z = 0; z < Vectors; ++z)
+                    sums[z] = _mm256_fmadd_ps(coeff, _mm256_loadu_ps(vp + z * 8), sums[z]);
+            }
+#pragma GCC unroll 8
+            for (int z = 0; z < Vectors; ++z)
+                _mm256_storeu_ps(output + first + z * 8, sums[z]);
+        }
+    } // namespace
+#endif
+
     bool CPUGatedDeltaNet::executeMergedDecodeInTeam(
         const float *merged_qkv, int qkv_stride,
         const float *alpha, const float *beta_raw,
@@ -2426,6 +2527,7 @@ namespace llaminar2
                     const bool use_lpt_flush =
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
                         can_subnormal_avx512 && exp_cache_valid &&
+                        (nt >= 8 || nt > n_heads / 2) &&
                         (latched_phase + 1 == CPUGDNStateLayout::kPeriod) &&
                         (d_v == 128) && (d_k <= 128) && (n_heads <= kMaxMergedDecodeAtomicHeads);
 #else
@@ -2886,11 +2988,38 @@ namespace llaminar2
 #endif
                         if (!handled_subnormal_safe)
                         {
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                        if (is_flush && can_subnormal_avx512 && stripe_exp_cache_usable && d_k <= 128 &&
+                            ((v_end - v_begin) % 32) == 0 && (v_begin % 16) == 0)
+                        {
+                            float *const mat = initial + 1;
+                            for (int fi = v_begin; fi < v_end; fi += 32)
+                            {
+                                const std::uint32_t tile_min32 = projectAndFlushCleanTileAVX512<2, false>(
+                                    d_k, d_v, phase, fi, mat, k_rows, v_rows, decays, betas,
+                                    q_contracted, coeffs, out_head, false);
+                                if (stripe_exp_cache_usable)
+                                {
+                                    const std::int8_t enc = encode_stripe_exp(
+                                        cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFromAbs32(tile_min32));
+                                    for (int s8 = fi / 8; s8 < (fi + 32) / 8; ++s8)
+                                        merged_decode_strip8_min_exp_[head][s8] = enc;
+                                }
+                            }
+                            handled_subnormal_safe = true;
+                        }
+#endif
+                        }
+                        if (!handled_subnormal_safe)
+                        {
                         // Project disjoint [v_begin, v_end) directly on key-major `initial + 1` (row stride d_v).
                         int vi = v_begin;
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
                         if (isa == ISALevel::AVX512)
                         {
+                            for (; vi + 128 <= v_end; vi += 128)
+                                projectPrecomputedTilePrefetchedAVX512<8>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
                             for (; vi + 64 <= v_end; vi += 64)
                                 projectPrecomputedTilePrefetchedAVX512<4>(
                                     d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
@@ -2918,12 +3047,15 @@ namespace llaminar2
 #if defined(__AVX2__)
                         if (isa >= ISALevel::AVX2)
                         {
+                            for (; vi + 64 <= v_end; vi += 64)
+                                projectPrecomputedTilePrefetchedAVX2<8>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
                             for (; vi + 32 <= v_end; vi += 32)
-                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD256, 1, 4>(
-                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                                projectPrecomputedTilePrefetchedAVX2<4>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
                             for (; vi + 8 <= v_end; vi += 8)
-                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD256, 1, 1>(
-                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                                projectPrecomputedTilePrefetchedAVX2<1>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
                         }
 #endif
 #if LLAMINAR_COMPILED_WITH_NEON

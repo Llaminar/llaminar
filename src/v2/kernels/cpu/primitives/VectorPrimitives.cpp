@@ -252,8 +252,16 @@ namespace llaminar2::primitives
         const float *r2 = r1 + row_stride;
         const float *r3 = r2 + row_stride;
         int i = 0;
-        for (; i < (n & ~15); i += 16)
+        const int n16 = n & ~15;
+        for (; i < n16; i += 16)
         {
+            if (i + 128 < n16)
+            {
+                _mm_prefetch(reinterpret_cast<const char *>(rows + i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(r1 + i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(r2 + i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(r3 + i + 128), _MM_HINT_T0);
+            }
             const __m256 w0 = _mm256_loadu_ps(weights + i);
             const __m256 w1 = _mm256_loadu_ps(weights + i + 8);
             a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(rows + i), a0);
