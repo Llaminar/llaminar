@@ -83,7 +83,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
         deepSeekV4ArchiveGeometry(model, contextLimit),
         DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, heads, model.headDim(),
             model.indexerTopK(), rows == DeepSeekV4VerifierRows::DecodeRows});
-    const int maxDraftRequests = (!nextn && splitLayer) ? 4 : 1;
+    const int maxDraftRequests = (!nextn && splitLayer) ? 8 : 1;
     const int maxDraftProposals = std::clamp(targetRows - 1, 1, manifest.blockSize());
     // In paged GPU serving, DeepSeekV4ServingRows owns the decode verifier workspace & local logits,
     // GPUServingRegionBank owns per-seat drafter rings, and the serving window owns anchor/proposals.

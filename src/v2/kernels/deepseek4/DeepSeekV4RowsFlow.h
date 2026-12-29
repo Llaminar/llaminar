@@ -206,6 +206,7 @@ namespace llaminar2::deepseek4::decode_flow
     {
         alignas(128) std::uint8_t limbs[PreAttentionRowInputs::kBlocks][PreAttentionRowInputs::kBytes]; ///< In the order of rows_panel::storeWide().
         alignas(128) float query[1024];                                                                   ///< Query A, normalized for the readers of query B.
+        alignas(128) float extraKept[64][6u * decode_flow::kThreads]; ///< Overflow KeptValues slot for a block's 4th value job when kMaxRows > 6.
     };
     /** @brief Memory of one row. An allocation for R rows has R banks and then the inputs of R rows; narrower launches use the same places. */
     inline constexpr std::size_t kPreRowBytes = sizeof(PreAttentionBank) + sizeof(PreAttentionRowInputs);

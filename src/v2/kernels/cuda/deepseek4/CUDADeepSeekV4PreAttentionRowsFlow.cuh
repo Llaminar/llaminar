@@ -142,8 +142,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     };
     constexpr unsigned kKept = 3, kKeptAt = sizeof(ValueBank);
     static_assert(kKeptAt + kKept * sizeof(KeptValues) + 64u <= decode_flow::kSharedBytes); // The last 64 bytes hold the slots of a key tile.
-    static_assert(kMaxRows * kValueBlocks <= (kKept + 1u) * (Schedule::kMinimumGrid - kOutputBlocks)); // A block's 4th value job spills to Bank::extraKept.
-    static_assert(sizeof(KeptValues) == sizeof(Bank::extraKept[0]) && kValueBlocks == 64u);
+    static_assert(kMaxRows * kValueBlocks <= (kKept + 1u) * (Schedule::kMinimumGrid - kOutputBlocks)); // A block's 4th value job spills to RowScratch::extraKept.
+    static_assert(sizeof(KeptValues) == sizeof(decode_flow::PreAttentionRowScratch::extraKept[0]) && kValueBlocks == 64u);
 
     /** @brief The rows of this launch, their banks and their launch numbers. */
     template <bool Wide = false>
@@ -1251,7 +1251,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         const unsigned keptSlot = parked(frame.kept);
                         auto &kept = keptSlot < kKept
                             ? reinterpret_cast<KeptValues *>(storage + kKeptAt)[keptSlot]
-                            : *reinterpret_cast<KeptValues *>(banks[now()].extraKept[task()]);
+                            : *reinterpret_cast<KeptValues *>(table.scratch[now()].extraKept[task()]);
                         float m = 0.f, l = 0.f, o[4] = {};
                         awaitRows(plan(), now(), 0, plan().strip.live);
                         if (Selected) awaitEntries(now()); // A value task reads one slice of every row.

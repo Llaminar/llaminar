@@ -379,10 +379,11 @@ SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat, std::uint
             if (drafts > load_cap) drafts = load_cap;
             if (drafts > 0u)
             {
-                // 2x H100 NVL measured curve (us): target(r) = 3700 + 1800*r, draft_block = 1150 per request.
-                constexpr double kBaseUs = 3700.0;
-                constexpr double kPerRowUs = 1800.0;
-                constexpr double kDraftUs = 1150.0;
+                // 2x H100 NVL post-grouped-flow curve (us): target(r) = 6000 + 970*r, batched draft = 1200 + 300*n.
+                constexpr double kBaseUs = 6000.0;
+                constexpr double kPerRowUs = 970.0;
+                constexpr double kDraftBaseUs = 1200.0;
+                constexpr double kDraftPerReqUs = 300.0;
                 const double n = static_cast<double>(live_decoders);
                 const double base_cost = kBaseUs + kPerRowUs * n;
                 const double base_rate = n / base_cost;
@@ -396,7 +397,7 @@ SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat, std::uint
                 {
                     surv *= p;
                     progress += surv;
-                    const double k_cost = kBaseUs + kPerRowUs * n * static_cast<double>(k + 1u) + n * kDraftUs;
+                    const double k_cost = kBaseUs + kPerRowUs * n * static_cast<double>(k + 1u) + kDraftBaseUs + n * kDraftPerReqUs;
                     const double k_rate = (n * progress) / k_cost;
                     if (k_rate > best_rate)
                     {
@@ -890,7 +891,7 @@ SERVING_PAGE_RULE std::uint32_t mostDrafting(const BodyLimits &l)
     if (!l.block_drafts) return mostRequests(l, 1u);
     if (!l.batched_block_drafts) return 1u;
     const std::uint32_t r = mostRequests(l, 1u);
-    return r < 4u ? r : 4u; // 4 * 5 = 20 rows (fits 1M-context VRAM headroom); raised to 8 once PreAttentionBank::extraKept/limbs leave SerialGraphFamily.
+    return r < 8u ? r : 8u; // 8 * 5 = 40 rows; PreAttentionRowScratch (limbs + extraKept) lives in ParticipantExecution.
 }
 /** @return Bodies of a session: those of the model, then the predictor for 1 to mostDrafting() requests, and its KV for the rows of each body of the model. */
 SERVING_PAGE_RULE std::uint32_t bodyCount(const BodyLimits &l, std::uint32_t drafts)

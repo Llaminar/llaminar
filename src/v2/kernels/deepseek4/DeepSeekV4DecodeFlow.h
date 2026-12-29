@@ -74,7 +74,6 @@ namespace llaminar2::deepseek4::decode_flow
         Packet shortlist[kShortlist];         ///< Selected identifiers in ascending order.
         float folded[kFoldChannels];          ///< Fold of an interval of 128 positions, before its normalization.
         std::uint64_t discarded[kThreads];    ///< Results of rehearsals. Written by any block, read by none.
-        float extraKept[64][6u * kThreads];   ///< Overflow KeptValues slot for a block's 4th value job when kMaxRows > 6.
     };
     /** @brief Persistent memory of the post-attention flow. */
     struct PostAttentionBank

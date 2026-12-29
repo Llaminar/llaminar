@@ -1230,16 +1230,16 @@ TEST(Test__ServingStepRulesReplay, DynamicPolicyCapsDraftsByLiveDecodersToFitOne
         session.state.seats[seat].forced_until = 4;
     };
 
-    // n=1: cost-optimal depth > 0 (prior ~0.67 picks k=2 -> 1 * 3 <= 8).
+    // n=1: calibrated batched-draft curve with Beta(4,2) prior (~0.67) picks k=3 (1 * 4 <= 8).
     makeReady(0);
-    EXPECT_EQ(draftsOf(session.state, 0, 1u), 2u);
-    // n=2: prior ~0.67 does not repay extra rows + 2 draft passes -> k=0.
+    EXPECT_EQ(draftsOf(session.state, 0, 1u), 3u);
+    // n=2: picks k=2 (2 * 3 <= 8).
     makeReady(1);
-    EXPECT_EQ(draftsOf(session.state, 0, 2u), 0u);
-    // n=4: k=0 beats k=1 on 2x H100 cost curve -> 0 drafts.
+    EXPECT_EQ(draftsOf(session.state, 0, 2u), 2u);
+    // n=4: picks k=1 (4 * 2 <= 8).
     makeReady(2);
     makeReady(3);
-    EXPECT_EQ(draftsOf(session.state, 0, 4u), 0u);
+    EXPECT_EQ(draftsOf(session.state, 0, 4u), 1u);
     // n=8: capped to 0 (8 * 1 = 8 <= 8, zero wasted draft forwards).
     for (std::uint32_t i = 4; i < 8; ++i) makeReady(i);
     Step step{};
