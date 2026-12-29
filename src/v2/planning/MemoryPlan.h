@@ -11,6 +11,7 @@
 
 #pragma once
 #include "backends/DeviceId.h"
+#include "execution/moe/CpuRoutedExpertStoragePolicy.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include <vector>
 #include <string>
@@ -267,6 +268,8 @@ class MemoryPlan final
 public:
     std::vector<DeviceMemoryPlan> devices;
     std::vector<std::string> diagnostics;  // Warnings/errors
+    /// Planner-admitted CPU SSD routed-expert storage cache geometries (exact per-owner PMA budgets & NUMA placement).
+    std::vector<AdmittedCpuRoutedExpertStorageGeometry> cpu_expert_storage_geometries;
 
     /** @return Whether this plan was sealed and every allocator admits it. */
     [[nodiscard]] bool fits() const

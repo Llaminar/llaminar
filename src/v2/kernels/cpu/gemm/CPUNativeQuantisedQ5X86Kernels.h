@@ -19,6 +19,8 @@
 
 #include <stdexcept>
 
+#include "CPUNativeQuantisedAVX2CachePlan.h"
+#include "CPUNativeQuantisedAVX512CachePlan.h"
 #include "CPUNativeQuantisedContributionContract.h"
 #include "CPUNativeQuantisedMultiScaleKernels.h"
 #include "backends/CPUExecutionGeometry.h"
@@ -270,8 +272,108 @@ namespace llaminar2::cpu::native_quantised::q5
         constexpr std::size_t stride =
             preparedInterleavedBlockStride(CPUNativeQuantisedEncoding::Q5NativeSingleScale, Asymmetric, codebook);
         const std::uint8_t *const chunk_base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        if constexpr (Lanes == 8 && Rows == 1 && !SingleSubchunk)
+        {
+            // Single-linear-pass block-outer Q5_0/Q5_1 M=1 AVX2 kernel: walks the 64-col
+            // chunk monotonically once (100% sequential DRAM stream), keeps acc_buf[8][8]
+            // (256B) in L1d, computes Q5_0 sumQ8 once per block (8x fewer calls), accumulates
+            // 4 low-nibble groups and 4 high-nibble groups directly in 4 INT16 YMMs per
+            // 16-col cache line (4*2*31*128 = 31744 <= 32767 -> zero saturation, zero spills),
+            // and streams cache-adaptive lookahead prefetches derived from detected private L2.
+            alignas(32) float acc_buf[8][8];
+#pragma GCC unroll 8
+            for (int s = 0; s < 8; ++s)
+                _mm256_store_ps(acc_buf[s], accumulate ? _mm256_loadu_ps(output[0] + s * 8) : _mm256_setzero_ps());
+            const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(stride);
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            const std::uint8_t *unit = chunk_base + static_cast<std::size_t>(first) * stride;
+            for (int kb = first; kb < last; ++kb, unit += stride)
+            {
+                const int pf_kb = std::min(kb + pf_dist, last - 1);
+                const char *const pf = reinterpret_cast<const char *>(chunk_base + static_cast<std::size_t>(pf_kb) * stride);
+                const Q8_1Block &a = input[0][kb];
+                const float a_scale = nativeQuantisedFP16ScaleToFP32(a.d);
+                [[maybe_unused]] __m256i center_vec{};
+                if constexpr (!Asymmetric)
+                    center_vec = _mm256_set1_epi32(16 * sumQ8(a.qs));
+                const auto *d_base = reinterpret_cast<const std::uint16_t *>(unit + Q5NativePayload::bytes);
+                for (int z = 0; z < 4; ++z)
+                {
+                    const int s0 = z * 2;
+                    const int col0 = z * 16;
+                    _mm_prefetch(pf + z * 64 + 0, _MM_HINT_T0);
+                    _mm_prefetch(pf + z * 64 + 256, _MM_HINT_T0);
+                    _mm_prefetch(pf + z * 64 + 512, _MM_HINT_T0);
+                    _mm_prefetch(pf + z * 64 + 768, _MM_HINT_T0);
+                    _mm_prefetch(pf + 1024 + z * 64, _MM_HINT_T0);
+                    if (z == 0)
+                    {
+                        _mm_prefetch(pf + Q5NativePayload::bytes + 0, _MM_HINT_T0);
+                        _mm_prefetch(pf + Q5NativePayload::bytes + 64, _MM_HINT_T0);
+                        if constexpr (Asymmetric)
+                        {
+                            _mm_prefetch(pf + Q5NativePayload::bytes + 128, _MM_HINT_T0);
+                            _mm_prefetch(pf + Q5NativePayload::bytes + 192, _MM_HINT_T0);
+                        }
+                    }
+                    const __m256i fifth0 = multi_scale::load<__m256i>(unit + Q5NativePayload::fifthOffset(0, col0));
+                    const __m256i fifth1 = multi_scale::load<__m256i>(unit + Q5NativePayload::fifthOffset(0, col0 + 8));
+                    __m256i s0_lo = _mm256_setzero_si256(), s0_hi = _mm256_setzero_si256();
+                    __m256i s1_lo = _mm256_setzero_si256(), s1_hi = _mm256_setzero_si256();
+                    auto step = [&]<int Group>() noexcept {
+                        const __m256i a_lo = _mm256_set1_epi32(multi_scale::load<int>(a.qs + Group * 4));
+                        const __m256i a_hi = _mm256_set1_epi32(multi_scale::load<int>(a.qs + (Group + 4) * 4));
+                        {
+                            const auto [lo0, hi0] = decodeGroup8<Group, true>(unit, col0, fifth0);
+                            s0_lo = _mm256_add_epi16(s0_lo, _mm256_maddubs_epi16(lo0, a_lo));
+                            s0_hi = _mm256_add_epi16(s0_hi, _mm256_maddubs_epi16(hi0, a_hi));
+                        }
+                        {
+                            const auto [lo1, hi1] = decodeGroup8<Group, true>(unit, col0 + 8, fifth1);
+                            s1_lo = _mm256_add_epi16(s1_lo, _mm256_maddubs_epi16(lo1, a_lo));
+                            s1_hi = _mm256_add_epi16(s1_hi, _mm256_maddubs_epi16(hi1, a_hi));
+                        }
+                    };
+                    step.template operator()<0>();
+                    step.template operator()<1>();
+                    step.template operator()<2>();
+                    step.template operator()<3>();
+                    __m256i dot0 = _mm256_add_epi32(_mm256_madd_epi16(s0_lo, ones16), _mm256_madd_epi16(s0_hi, ones16));
+                    __m256i dot1 = _mm256_add_epi32(_mm256_madd_epi16(s1_lo, ones16), _mm256_madd_epi16(s1_hi, ones16));
+                    const auto *sw0 = d_base + col0;
+                    const auto *sw1 = d_base + col0 + 8;
+                    const __m256 sc0 = _mm256_cvtph_ps(multi_scale::load<__m128i>(sw0));
+                    const __m256 sc1 = _mm256_cvtph_ps(multi_scale::load<__m128i>(sw1));
+                    if constexpr (Asymmetric)
+                    {
+                        const __m256 mn0 = _mm256_cvtph_ps(multi_scale::load<__m128i>(sw0 + 64));
+                        const __m256 mn1 = _mm256_cvtph_ps(multi_scale::load<__m128i>(sw1 + 64));
+                        _mm256_store_ps(acc_buf[s0 + 0], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                            _mm256_load_ps(acc_buf[s0 + 0]), dot0, sc0, a.sum_qs, mn0, a_scale));
+                        _mm256_store_ps(acc_buf[s0 + 1], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                            _mm256_load_ps(acc_buf[s0 + 1]), dot1, sc1, a.sum_qs, mn1, a_scale));
+                    }
+                    else
+                    {
+                        dot0 = _mm256_sub_epi32(dot0, center_vec);
+                        dot1 = _mm256_sub_epi32(dot1, center_vec);
+                        _mm256_store_ps(acc_buf[s0 + 0], accumulateSingleScaleBlockAVX2Static<Policy>(
+                            _mm256_load_ps(acc_buf[s0 + 0]), dot0, sc0, a_scale));
+                        _mm256_store_ps(acc_buf[s0 + 1], accumulateSingleScaleBlockAVX2Static<Policy>(
+                            _mm256_load_ps(acc_buf[s0 + 1]), dot1, sc1, a_scale));
+                    }
+                }
+            }
+#pragma GCC unroll 8
+            for (int s = 0; s < 8; ++s)
+                _mm256_storeu_ps(output[0] + s * 8, _mm256_load_ps(acc_buf[s]));
+            return;
+        }
         const int pass_begin = SingleSubchunk ? (subchunk * Lanes) : 0;
         const int pass_end = SingleSubchunk ? ((subchunk + 1) * Lanes) : 64;
+        const int pf_dist = (Lanes == 16)
+            ? avx512_cache_plan::decodePrefetchBlocksAVX512(stride)
+            : avx2_cache_plan::decodePrefetchBlocksAVX2(stride);
         for (int pass = pass_begin; pass < pass_end; pass += Lanes * strips)
         {
             F partial[Rows][strips]{};
@@ -290,6 +392,8 @@ namespace llaminar2::cpu::native_quantised::q5
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
                 if constexpr (Lanes == 16)
                 {
+                    const char *const pf = reinterpret_cast<const char *>(
+                        chunk_base + static_cast<std::size_t>(std::min(kb + pf_dist, last - 1)) * stride);
                     float a_scales[Rows];
                     [[maybe_unused]] int centers[Rows];
 #pragma GCC unroll 12
@@ -304,6 +408,20 @@ namespace llaminar2::cpu::native_quantised::q5
                     for (int strip = 0; strip < strips; ++strip)
                     {
                         const int column = pass + strip * 16;
+                        if constexpr (Rows <= 2)
+                        {
+                            _mm_prefetch(pf + column * 4 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + column * 4 + 256, _MM_HINT_T0);
+                            _mm_prefetch(pf + column * 4 + 512, _MM_HINT_T0);
+                            _mm_prefetch(pf + column * 4 + 768, _MM_HINT_T0);
+                            _mm_prefetch(pf + 1024 + column * 4, _MM_HINT_T0);
+                            if (strip == 0)
+                            {
+                                _mm_prefetch(pf + Q5NativePayload::bytes + pass * 2, _MM_HINT_T0);
+                                if constexpr (Asymmetric)
+                                    _mm_prefetch(pf + Q5NativePayload::bytes + 128 + pass * 2, _MM_HINT_T0);
+                            }
+                        }
                         const __m512i fifth_vec =
                             multi_scale::load<__m512i>(unit + Q5NativePayload::fifthOffset(0, column));
                         I dots[Rows]{};
@@ -496,11 +614,6 @@ namespace llaminar2::cpu::native_quantised::q5
         {
             if (tile_blocks <= 0)
                 throw std::invalid_argument("AVX2 Q5 K tiles require a positive block count");
-            for (int begin = first; begin < last; begin += tile_blocks)
-                projectRange<Lanes, Asymmetric, SumPairs, Policy>(packed, input, output, chunk, begin,
-                    std::min(last, begin + tile_blocks), accumulate || begin != first);
-            if (first < last)
-                return;
         }
         projectRange<Lanes, Asymmetric, SumPairs, Policy>(packed, input, output, chunk, first, last, accumulate);
     }

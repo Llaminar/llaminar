@@ -35,6 +35,7 @@
 #include "../mtp/MTPConditionForwardPurpose.h"
 #include "../mtp/MTPVerifierGraphFamily.h"
 #include "../moe/DeviceMoERebalanceDefaults.h"
+#include "../moe/CpuRoutedExpertStoragePolicy.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
 #include <algorithm>
 #include <bit>
@@ -2357,6 +2358,11 @@ struct ServingGeometry
         std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
         /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy (sealed before certificate minting). */
         LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
+
+        /// Explicit Issue #76 SSD-backed routed-expert storage tier policy (default resident).
+        MoERoutedExpertStoragePolicy moe_expert_storage_policy;
+        /// Planner-admitted CPU SSD routed-expert cache geometries (exact per-owner PMA budgets & NUMA placement).
+        std::vector<AdmittedCpuRoutedExpertStorageGeometry> cpu_expert_storage_geometries;
 
         /// Multi-token prediction speculative decode configuration.
         MTPRuntimeConfig mtp;

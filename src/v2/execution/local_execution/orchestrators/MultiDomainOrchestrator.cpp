@@ -166,6 +166,15 @@ namespace llaminar2
             generation_id);
     }
 
+    std::shared_ptr<CpuRoutedExpertStorageCache> MultiDomainOrchestrator::cpuExpertStorageCache() const noexcept
+    {
+        if (!initialized_ || !inner_runner_)
+        {
+            return nullptr;
+        }
+        return inner_runner_->cpuExpertStorageCache();
+    }
+
     const float *MultiDomainOrchestrator::logits() const
     {
         if (!initialized_ || !inner_runner_)

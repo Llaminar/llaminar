@@ -1239,77 +1239,77 @@
  },
  "deepseek4-neon-split-k-ranges": {
   "compact": {
-   "file_sha256": "8e095db9672dab1438df0e815456c7fec379f5e65d2a235a4c5b75507885d5a9",
+   "source": "src/v2/kernels/cpu/gemm/CPUNativeQuantisedMultiScaleKernels.h",
+   "file_sha256": "82655f8c2f8cb53b5afbf8d838bda64940e7add687656d1fef8eb82017946f8d",
    "kernel_functions": [
     {
      "signature": "inline void rowsProgram("
     }
    ],
    "loops": {
-    "1095": {
-     "definitions": {},
-     "header": "int column = 0; column < columns; column += Lanes",
+    "1104": {
      "role": "column",
+     "variable": "column",
      "trip": "ceil(C / W)",
-     "variable": "column"
+     "header": "int column = 0; column < columns; column += Lanes",
+     "definitions": {}
     },
-    "1099": {
+    "1108": {
+     "role": "partition",
+     "variable": "partition",
+     "trip": "P if T == 1 else 1",
+     "header": "int partition = 0; partition < partition_count; ++partition",
      "definitions": {
       "partition_count": "Tree == Reduction::OrderedPartitions ? partitions : 1"
-     },
-     "header": "int partition = 0; partition < partition_count; ++partition",
-     "role": "partition",
-     "trip": "P if T == 1 else 1",
-     "variable": "partition"
+     }
     },
-    "1103": {
-     "definitions": {},
-     "header": "size_t row = 0; row < Rows; ++row",
+    "1112": {
      "role": "row",
+     "variable": "row",
      "trip": "R",
-     "unrolled": "True",
-     "variable": "row"
+     "header": "size_t row = 0; row < Rows; ++row",
+     "definitions": {},
+     "unrolled": "True"
     },
-    "1119": {
+    "1128": {
+     "role": "block",
+     "variable": "kb",
+     "trip": "K / P if T == 1 else K",
+     "header": "int kb = first; kb < last; ++kb",
      "definitions": {
       "first": "Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin",
       "last": "Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end"
-     },
-     "header": "int kb = first; kb < last; ++kb",
-     "role": "block",
-     "trip": "K / P if T == 1 else K",
-     "variable": "kb"
+     }
     },
-    "1187": {
-     "definitions": {},
-     "header": "size_t row = 0; row < Rows; ++row",
+    "1196": {
      "role": "row",
+     "variable": "row",
      "trip": "R",
-     "unrolled": "True",
-     "variable": "row"
+     "header": "size_t row = 0; row < Rows; ++row",
+     "definitions": {},
+     "unrolled": "True"
     },
-    "1317": {
-     "definitions": {},
-     "header": "size_t row = 0; row < Rows; ++row",
+    "1326": {
      "role": "row",
+     "variable": "row",
      "trip": "R",
-     "unrolled": "True",
-     "variable": "row"
+     "header": "size_t row = 0; row < Rows; ++row",
+     "definitions": {},
+     "unrolled": "True"
     },
-    "1351": {
-     "definitions": {},
-     "header": "size_t row = 0; row < Rows; ++row",
+    "1360": {
      "role": "row",
+     "variable": "row",
      "trip": "R",
-     "unrolled": "True",
-     "variable": "row"
+     "header": "size_t row = 0; row < Rows; ++row",
+     "definitions": {},
+     "unrolled": "True"
     }
    },
    "reduction": {
     "Contiguous": 0,
     "OrderedPartitions": 1
-   },
-   "source": "src/v2/kernels/cpu/gemm/CPUNativeQuantisedMultiScaleKernels.h"
+   }
   },
   "file_sha256": "e09b93fe459ff2145626f8b47eb202ffef3b5d367a2124e1b9c69626369883f1",
   "kernel_functions": [

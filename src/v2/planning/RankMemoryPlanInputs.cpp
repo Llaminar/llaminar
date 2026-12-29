@@ -836,6 +836,8 @@ namespace llaminar2
         }
         // PP overrides final layer ranges after makeConfigForDevice; resolve only now.
         for (auto &input : device_configs){
+            if (input.device.is_cpu())
+                input.moe_expert_storage_policy = request.plan.runtime.moe_expert_storage_policy;
             if (request.native_source_placement) input.native_source_placement=*request.native_source_placement;
             input.native_context_preparation=request.plan.runtime.native_context_preparation;
             input.rank_ordered_resources=rankOrderedResourcesForDevice(request.plan.runtime.rank_ordered_resources,input.device);

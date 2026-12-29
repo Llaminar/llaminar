@@ -1179,6 +1179,8 @@ namespace llaminar2
 
                 b.workers = std::max(1, nativeQuantisedInvocationWorkerCount());
                 const auto &dp = down_native_->packedWeights();
+                cpu::native_quantised::requireAdmittedNativeQuantisedWeights(dp);
+                cpu::native_quantised::requireAdmittedNativeQuantisedWeights(up_native_->packedWeights());
                 const auto dcfg = serialTileConfigForPackedMatrix(
                     dp, cpuNativeQuantisedSerialEquivalentPolicyN(dp.N), dp.K, b.workers);
                 b.down_k_tiles = nativeQuantisedUsesKPartitions(dcfg.k_tiles) ? dcfg.k_tiles : 1;
@@ -1186,6 +1188,7 @@ namespace llaminar2
                 if (inject_native_)
                 {
                     const auto &ip = inject_native_->packedWeights();
+                    cpu::native_quantised::requireAdmittedNativeQuantisedWeights(ip);
                     const auto icfg = serialTileConfigForPackedMatrix(
                         ip, cpuNativeQuantisedSerialEquivalentPolicyN(ip.N), ip.K, b.workers);
                     b.inject_k_tiles = nativeQuantisedUsesKPartitions(icfg.k_tiles) ? icfg.k_tiles : 1;

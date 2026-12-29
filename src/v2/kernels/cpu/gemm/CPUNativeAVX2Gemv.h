@@ -24,6 +24,7 @@
 #include <cstring>
 #include <algorithm>
 
+#include "CPUNativeQuantisedAVX2CachePlan.h"
 #include "CPUNativeQuantisedWeightPacker.h"
 #include "CPUNativeQuantisedContributionContract.h"
 #include "CPUNativeQuantisedFP16.h"
@@ -322,24 +323,31 @@ namespace llaminar2::cpu::native_quantised
 
         if constexpr (Rows == 1)
         {
-            // 32-column (2 full 64B cache lines = 4 YMMs) streaming per pass:
-            // reads every weight & scale cache line exactly once, shares activation
-            // broadcasts across 4 vectors, and fits in 14/16 YMMs with zero spills.
-            for (int half = 0; half < 2; ++half)
+            // Single-linear-pass block-outer streaming for Q8_0/Q8_1/Q8_K M=1:
+            // walks every 256B weight plane sequentially ONCE per block (no 2-pass strided DRAM re-walk),
+            // checks q8BlockHasInt8MinAVX2 and converts FP16 activation scale ONCE per block,
+            // keeps acc_buf[8][8] (256B) in L1d, and prefetches cache-adaptive lookahead blocks.
+            alignas(32) float acc_buf[8][8];
+#pragma GCC unroll 8
+            for (int s = 0; s < 8; ++s)
+                _mm256_store_ps(acc_buf[s], accumulate ? _mm256_loadu_ps(c[0] + s * 8) : _mm256_setzero_ps());
+            const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(block_stride);
+            const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
+            for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
             {
-                const int col = half * 32;
-                __m256 fp0 = accumulate ? _mm256_loadu_ps(c[0] + col + 0) : _mm256_setzero_ps();
-                __m256 fp1 = accumulate ? _mm256_loadu_ps(c[0] + col + 8) : _mm256_setzero_ps();
-                __m256 fp2 = accumulate ? _mm256_loadu_ps(c[0] + col + 16) : _mm256_setzero_ps();
-                __m256 fp3 = accumulate ? _mm256_loadu_ps(c[0] + col + 24) : _mm256_setzero_ps();
-                const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
-                for (int kb = kb_start; kb < kb_end; ++kb, unit += block_stride)
+                const Q8_1Block &ab = a[0][kb];
+                const int pf_kb = std::min(kb + pf_dist, kb_end - 1);
+                const char *const pf = reinterpret_cast<const char *>(
+                    chunk_base + static_cast<std::size_t>(pf_kb) * block_stride);
+                const bool has_min = q8BlockHasInt8MinAVX2(ab);
+                const float as = nativeQuantisedFP16ScaleToFP32(ab.d);
+                const uint16_t *const sp_base = reinterpret_cast<const uint16_t *>(unit + data_stride);
+                for (int half = 0; half < 2; ++half)
                 {
-                    const Q8_1Block &ab = a[0][kb];
-                    const char *const pf = reinterpret_cast<const char *>(
-                        unit + ((kb + 1 < kb_end) ? block_stride : 0u));
+                    const int s0 = half * 4;
+                    const int col = half * 32;
                     __m256i d0, d1, d2, d3;
-                    if (__builtin_expect(q8BlockHasInt8MinAVX2(ab), 0))
+                    if (__builtin_expect(has_min, 0))
                     {
                         const std::array<const Q8_1Block *, 1> blk{&ab};
                         d0 = dotSignedQ8BlockAVX2(unit + (col + 0) * 4, blk).values[0];
@@ -377,18 +385,20 @@ namespace llaminar2::cpu::native_quantised
                         }
                     }
                     _mm_prefetch(pf + data_stride + static_cast<std::size_t>(col) * 2u, _MM_HINT_T0);
-                    const uint16_t *const sp = reinterpret_cast<const uint16_t *>(unit + data_stride) + col;
-                    const float as = nativeQuantisedFP16ScaleToFP32(ab.d);
-                    fp0 = accumulateSingleScaleBlockAVX2Static<Policy>(fp0, d0, loadScales256(packed, sp + 0), as);
-                    fp1 = accumulateSingleScaleBlockAVX2Static<Policy>(fp1, d1, loadScales256(packed, sp + 8), as);
-                    fp2 = accumulateSingleScaleBlockAVX2Static<Policy>(fp2, d2, loadScales256(packed, sp + 16), as);
-                    fp3 = accumulateSingleScaleBlockAVX2Static<Policy>(fp3, d3, loadScales256(packed, sp + 24), as);
+                    const uint16_t *const sp = sp_base + col;
+                    _mm256_store_ps(acc_buf[s0 + 0], accumulateSingleScaleBlockAVX2Static<Policy>(
+                        _mm256_load_ps(acc_buf[s0 + 0]), d0, loadScales256(packed, sp + 0), as));
+                    _mm256_store_ps(acc_buf[s0 + 1], accumulateSingleScaleBlockAVX2Static<Policy>(
+                        _mm256_load_ps(acc_buf[s0 + 1]), d1, loadScales256(packed, sp + 8), as));
+                    _mm256_store_ps(acc_buf[s0 + 2], accumulateSingleScaleBlockAVX2Static<Policy>(
+                        _mm256_load_ps(acc_buf[s0 + 2]), d2, loadScales256(packed, sp + 16), as));
+                    _mm256_store_ps(acc_buf[s0 + 3], accumulateSingleScaleBlockAVX2Static<Policy>(
+                        _mm256_load_ps(acc_buf[s0 + 3]), d3, loadScales256(packed, sp + 24), as));
                 }
-                _mm256_storeu_ps(c[0] + col + 0, fp0);
-                _mm256_storeu_ps(c[0] + col + 8, fp1);
-                _mm256_storeu_ps(c[0] + col + 16, fp2);
-                _mm256_storeu_ps(c[0] + col + 24, fp3);
             }
+#pragma GCC unroll 8
+            for (int s = 0; s < 8; ++s)
+                _mm256_storeu_ps(c[0] + s * 8, _mm256_load_ps(acc_buf[s]));
             return;
         }
         if constexpr (Rows == 2)
@@ -1695,9 +1705,10 @@ namespace llaminar2::cpu::native_quantised
         const int col = half * 32;
         const std::size_t block_stride = static_cast<std::size_t>(packed.interleaved_block_stride);
         const std::size_t data_stride = static_cast<std::size_t>(packed.data_stride);
-        const uint8_t *unit = packed.interleavedBase() +
-            (static_cast<std::size_t>(chunk) * static_cast<std::size_t>(packed.blocks_per_row) +
-             static_cast<std::size_t>(kb_start)) * block_stride;
+        const uint8_t *const chunk_base = packed.interleavedBase() +
+            static_cast<std::size_t>(chunk) * static_cast<std::size_t>(packed.blocks_per_row) * block_stride;
+        const uint8_t *unit = chunk_base + static_cast<std::size_t>(kb_start) * block_stride;
+        const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(block_stride);
         const __m256i ones = _mm256_set1_epi16(1);
         __m256 fp0 = _mm256_setzero_ps(), fp1 = _mm256_setzero_ps();
         __m256 fp2 = _mm256_setzero_ps(), fp3 = _mm256_setzero_ps();
@@ -1705,7 +1716,7 @@ namespace llaminar2::cpu::native_quantised
         {
             const Q8_1Block &a = A_q8[kb];
             const char *const pf = reinterpret_cast<const char *>(
-                unit + ((kb + 1 < kb_end) ? block_stride : 0u));
+                chunk_base + static_cast<std::size_t>(std::min(kb + pf_dist, kb_end - 1)) * block_stride);
             __m256i d0, d1, d2, d3;
             if (__builtin_expect(q8BlockHasInt8MinAVX2(a), 0))
             {

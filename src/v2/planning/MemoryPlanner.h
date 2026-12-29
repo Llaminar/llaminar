@@ -551,6 +551,9 @@ struct DevicePlanConfig
         disabled.enabled = false;
         return disabled;
     }();
+    MoERoutedExpertStoragePolicy moe_expert_storage_policy; ///< Explicit Issue #76 SSD-backed routed-expert storage tier policy.
+    /// Explicit mandatory post-plan host admissions (e.g. VisionHostTower) reserved before auto-sizing CPU SSD cache.
+    std::size_t post_plan_host_admission_reserve_bytes = 0;
 
     // Runtime parameters
     int batch_size = 1;

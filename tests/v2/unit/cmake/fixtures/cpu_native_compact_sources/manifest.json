@@ -9,6 +9,11 @@
   "git_blob": "dbc4c517ee1c69b1383408353c390ab4b891fa15",
   "path": "src/v2/kernels/cpu/gemm/CPUNativeQuantisedMultiScaleKernels.h"
  },
+ "8e095db9672dab1438df0e815456c7fec379f5e65d2a235a4c5b75507885d5a9": {
+  "commit": "eaac8def417462682591c17f3a0bb067a2021e5c",
+  "git_blob": "4c128d22ec0f0d6591463776e04ef39b4bb2180f",
+  "path": "src/v2/kernels/cpu/gemm/CPUNativeQuantisedMultiScaleKernels.h"
+ },
  "de93dc51f371a407931bca1d95e18ad1ce076b8c8f0cdaf5dd3de3aec64a6929": {
   "commit": "63b0534010e1253e4194438e28164440fb6e8e24",
   "git_blob": "447e3bc7977b8970b2423df026363e8fc26ee704",

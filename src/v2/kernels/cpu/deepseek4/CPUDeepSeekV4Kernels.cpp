@@ -285,10 +285,9 @@ void projectGroups(const GroupedProjectionArgs &a)
         const int group = task / tiles, first = (task % tiles) * lanes;
         const auto output = static_cast<std::size_t>(group) * a.rank + first;
         const auto *weights = static_cast<const std::uint8_t *>(a.weight) + output * stride;
-        for (int r = 0; r < rows; r += columns::kMaxRows)
-            columns::dot<Format, columns::Step::Separate>(isa, a.input + (static_cast<std::size_t>(r) * a.groups + group) * a.groupWidth,
-                static_cast<std::size_t>(a.groups) * a.groupWidth, std::min(columns::kMaxRows, rows - r), weights, stride,
-                std::min(lanes, a.rank - first), a.groupWidth, a.output + r * outputs + output, outputs);
+        columns::dot<Format, columns::Step::Separate>(isa, a.input + static_cast<std::size_t>(group) * a.groupWidth,
+            static_cast<std::size_t>(a.groups) * a.groupWidth, rows, weights, stride,
+            std::min(lanes, a.rank - first), a.groupWidth, a.output + output, outputs);
     });
 }
 

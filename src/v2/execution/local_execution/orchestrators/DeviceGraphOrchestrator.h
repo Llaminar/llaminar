@@ -2145,6 +2145,11 @@ namespace llaminar2
 
         DeviceId primaryDeviceId() const override { return state_.device_id; }
 
+        std::shared_ptr<CpuRoutedExpertStorageCache> cpuExpertStorageCache() const noexcept override
+        {
+            return graph_builder_ ? graph_builder_->config().moe.cpu_expert_storage_cache : nullptr;
+        }
+
         bool hasLogitsLocal() const override { return activeMainLogitsAreColumnParallel(); }
 
         LogitsLocalInfo getLogitsLocalInfo() const override

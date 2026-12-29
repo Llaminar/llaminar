@@ -259,4 +259,34 @@ TEST(ImmutableRowTablePlacementPlanner, AdaptiveFullRAMDeclaresSourceOnceAndReje
         redundant=policy;redundant.gpu_adaptive.source_backing=static_cast<AdaptiveImmutableRowBacking>(99);EXPECT_THROW(redundant.validate(),std::invalid_argument);
     }
 }
+/** @test Automatic n-gram placement prefers mmap ONLY when CPU routed experts explicitly stream from SSD; RAM-resident CPU ExpertOverlay stays in RAM. */
+TEST(ImmutableRowTablePlacementPlanner, CPUSSDRoutedExpertCachePrefersMmapUnderAutomaticButAllowsExplicitRAM)
+{
+    const std::array consumers{resource(DeviceId::cpu())};
+    PhysicalMemoryPlanBuilder builder;
+    builder.add(consumers.front(), PhysicalMemoryOwner::PrimaryModelWeights, 1u << 20);
+    builder.add(consumers.front(), PhysicalMemoryOwner::RoutedExpertWeights, 64u << 20);
+    builder.add(consumers.front(), PhysicalMemoryOwner::ExpertMigrationStaging, 4u << 20);
+    const auto frozen = builder.build();
+
+    // Regression #22: RAM-resident CPU ExpertOverlay also charges both RoutedExpertWeights and
+    // ExpertMigrationStaging on CPU, so Automatic must NOT downgrade to MemoryMapped when SSD
+    // streaming is not explicitly enabled.
+    const auto overlay_resident = ImmutableRowTablePlacementPlanner::select(
+        request(ImmutableRowStoragePreference::Automatic),
+        input(consumers).withCpuRoutedExpertsStreamingFromSsd(false),
+        frozen,
+        eligible());
+    EXPECT_EQ(overlay_resident.placement->storage(), ImmutableRowStorage::RAM);
+
+    // Explicit CPU SSD routed-expert streaming prefers MemoryMapped under Automatic.
+    const auto ssd_input = input(consumers).withCpuRoutedExpertsStreamingFromSsd(true);
+    const auto auto_selected = ImmutableRowTablePlacementPlanner::select(
+        request(ImmutableRowStoragePreference::Automatic), ssd_input, frozen, eligible());
+    EXPECT_EQ(auto_selected.placement->storage(), ImmutableRowStorage::MemoryMapped);
+
+    const auto ram_selected = ImmutableRowTablePlacementPlanner::select(
+        request(ImmutableRowStoragePreference::RAM), ssd_input, frozen, eligible());
+    EXPECT_EQ(ram_selected.placement->storage(), ImmutableRowStorage::RAM);
+}
 }

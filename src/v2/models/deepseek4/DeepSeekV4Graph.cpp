@@ -77,6 +77,7 @@
 #endif
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "../../execution/moe/CpuRoutedExpertStorageCache.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
 #include "../../execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "../../memory/BufferArena.h"
@@ -93,6 +94,59 @@
 
 namespace llaminar2
 {
+namespace
+{
+class DeepSeekV4HashPrefetchStage final : public IComputeStage
+{
+public:
+    DeepSeekV4HashPrefetchStage(
+        DeviceId device,
+        std::shared_ptr<CpuRoutedExpertStorageCache> cache,
+        const int *token_ids,
+        int seq_len)
+        : IComputeStage(device), cache_(std::move(cache)), token_ids_(token_ids), seq_len_(seq_len)
+    {
+    }
+
+    bool execute(IDeviceContext * /*ctx*/) override
+    {
+        if (cache_ && token_ids_ && seq_len_ > 0)
+        {
+            const std::span<const std::int32_t> tok_span(
+                reinterpret_cast<const std::int32_t *>(token_ids_),
+                static_cast<std::size_t>(seq_len_));
+            if (seq_len_ > 16)
+            {
+                cache_->setActiveStepTokens(tok_span, CpuRoutedExpertAccessPhase::Prefill);
+            }
+            cache_->prefetchHashRoutedLayers(tok_span);
+        }
+        return true;
+    }
+
+    ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_ROUTE; }
+
+    std::string name() const override { return "dsv4_hash_expert_prefetch"; }
+
+    bool supportsBackend(ComputeBackendType backend) const override
+    {
+        return backend == ComputeBackendType::CPU;
+    }
+
+protected:
+    StageDumpInfo buildDumpInfoImpl() const override
+    {
+        StageDumpInfo info;
+        info.addScalarInt("seq_len", seq_len_);
+        return info;
+    }
+
+private:
+    std::shared_ptr<CpuRoutedExpertStorageCache> cache_;
+    const int *token_ids_ = nullptr;
+    int seq_len_ = 0;
+};
+} // namespace
 #ifdef HAVE_CUDA
 namespace
 {
@@ -125,6 +179,28 @@ MoERoutedModelPolicy DeepSeekV4Graph::makeMoEPolicy()
         const auto recorded = layer_frontiers_.find(layer_idx);
         if (recorded != layer_frontiers_.end() && recorded->second.terminal_row && route.scoring_token_ids)
             route.scoring_token_ids = recorded->second.terminalCount() + 1; // The token moves with its row.
+        if (route.device_id.is_cpu() && core_.config().moe.cpu_expert_storage_cache &&
+            core_.config().moe.cpu_expert_storage_cache->managesLayer(layer_idx))
+        {
+            auto &cache = *core_.config().moe.cpu_expert_storage_cache;
+            if (core_.config().deepseek_v4->layer(layer_idx).hashRouted && layer.deepseek_v4.hash_table)
+            {
+                cache.registerHashRoutedLayer(
+                    layer_idx,
+                    static_cast<const std::int32_t *>(layer.deepseek_v4.hash_table->raw_data()),
+                    static_cast<int>(layer.deepseek_v4.hash_table->rows()),
+                    route.top_k);
+            }
+            else if (layer.moe_gate)
+            {
+                cache.registerScoreRoutedLayer(
+                    layer_idx,
+                    layer.moe_gate,
+                    layer.deepseek_v4.router_bias,
+                    route.top_k,
+                    /*use_sigmoid=*/true);
+            }
+        }
     };
     policy.routed_swiglu_activation = [this](int layer_idx) {
         return core_.config().deepseek_v4->layer(layer_idx).routedSwiGLU;
@@ -203,8 +279,53 @@ ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
             if (core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
                 prefill_images = std::move(bank);
         }
-        return addDeepSeekV4EmbeddingTrunkExpansion(
+        std::string terminal = addDeepSeekV4EmbeddingTrunkExpansion(
             core_, graph, embedding, trunk, dependency, rows, device, std::move(prefill_images));
+        if (device.is_cpu() && core_.config().moe.cpu_expert_storage_cache &&
+            core_.config().moe.cpu_expert_storage_cache->geometry().policy().exactPrefetchEnabled() &&
+            core_.modelForwardInput().token_ids != nullptr && rows > 0)
+        {
+            auto &cache = *core_.config().moe.cpu_expert_storage_cache;
+            if (core_.weightBindings().get_layer_weights)
+            {
+                const int n_layers = core_.config().deepseek_v4->layers();
+                const int top_k = std::max(1, core_.config().moe.top_k);
+                for (int l = 0; l < n_layers; ++l)
+                {
+                    if (!cache.managesLayer(l))
+                        continue;
+                    const auto lw = core_.weightBindings().get_layer_weights(l);
+                    if (core_.config().deepseek_v4->layer(l).hashRouted)
+                    {
+                        if (TensorBase *ht = legacyTensor(lw.deepseek_v4.hash_table))
+                        {
+                            cache.registerHashRoutedLayer(
+                                l,
+                                static_cast<const std::int32_t *>(ht->raw_data()),
+                                static_cast<int>(ht->rows()),
+                                top_k);
+                        }
+                    }
+                    else if (TensorBase *gate = legacyTensor(lw.moe_gate))
+                    {
+                        cache.registerScoreRoutedLayer(
+                            l, gate, legacyTensor(lw.deepseek_v4.router_bias), top_k, /*use_sigmoid=*/true);
+                    }
+                }
+            }
+            const std::string prefetch_node = "dsv4_hash_expert_prefetch";
+            graph.addNode(
+                prefetch_node,
+                std::make_unique<DeepSeekV4HashPrefetchStage>(
+                    device,
+                    core_.config().moe.cpu_expert_storage_cache,
+                    core_.modelForwardInput().token_ids,
+                    rows),
+                device);
+            graph.addDependency(prefetch_node, terminal);
+            terminal = prefetch_node;
+        }
+        return terminal;
     };
     hooks.add_final_norm = [this](
         ComputeGraph &graph, TensorBase *hidden, TensorBase *normalized_out,

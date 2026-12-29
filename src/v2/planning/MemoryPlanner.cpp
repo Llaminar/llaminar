@@ -17,6 +17,7 @@
 
 #include "ImmutableRowTableHostAuthority.h"
 #include "execution/local_execution/graph/RetainedHostServiceDeclarations.h"
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "execution/moe/MoEOverlayHostServiceContract.h"
 #include "backends/NativeOrderingEventGroup.h"
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
@@ -1178,6 +1179,23 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
     int gpu_seat_state_layers = 0;
     auto &accounted_prefix_archives = shared.prefix_archives;
 
+    struct PendingCpuSsdCache
+    {
+        int world_rank = 0;
+        DeviceId device = DeviceId::cpu();
+        int first_layer = 0;
+        int last_layer = -1;
+        PhysicalMemoryResource resource;
+        MoERoutedExpertStoragePolicy policy;
+        CPUStoragePlacement placement = CPUStoragePlacement::local();
+        int max_seq = 0;
+        int activation_seq = 0;
+        std::vector<MoERoutedExpertStorageLayerSpec> layer_specs;
+    };
+    std::vector<PendingCpuSsdCache> pending_cpu_ssd_caches;
+    std::map<std::pair<int, std::string>, std::size_t> post_plan_ngram_host_reserve;
+    std::map<std::pair<int, std::string>, std::size_t> post_plan_extra_host_reserve;
+
     /*
      * openShared() retains one archive object, lock domain, and scratch buffer
      * for a model archive on each MPI rank.  Several local GPU participants
@@ -1970,6 +1988,25 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         weight_source_policy.observed_cuda = cfg.observed_cuda;
         weight_source_policy.source_tensor_index = cfg.source_tensor_index
             ? cfg.source_tensor_index : PlanningMemoryQuoteReuse::sourceIndex(profile);
+        const bool cpu_ssd_routed_experts =
+            cfg.device.is_cpu() &&
+            cfg.moe_expert_storage_policy.enabled() &&
+            profile.expert_count > 0;
+        DeviceWeightResidency effective_weight_residency = cfg.weight_residency;
+        if (cpu_ssd_routed_experts)
+        {
+            std::vector<int> selected_routed(
+                static_cast<std::size_t>(profile.totalLayerCount()), 0);
+            if (cfg.mtp_enabled && owns_terminal_main_layer && profile.mtp_layer_count > 0)
+            {
+                for (int layer = main_layer_count; layer < profile.totalLayerCount(); ++layer)
+                    selected_routed[static_cast<std::size_t>(layer)] = profile.expert_count;
+            }
+            effective_weight_residency =
+                DeviceWeightResidency::continuationWithSelectedRoutedExperts(
+                    profile.expert_count, std::move(selected_routed));
+        }
+
         // Weight estimation
         // Only the declared replicated set needs a cross-use compilation.
         // Ordinary single-view planning keeps its existing canonical pricing.
@@ -1979,9 +2016,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         auto weight_est = physical_weight_uses
             ? WeightMemoryEstimator::estimatePhysical(*physical_weight_uses, PreparedWeightUseIntent::PublishCreator,
                 profile, cfg.device, cfg.shard_index, cfg.total_shards, cfg.first_layer, weight_last_layer,
-                cfg.weight_residency, cfg.tensor_parallel_assignment, weight_components, cfg.native_source_placement, weight_source_policy)
+                effective_weight_residency, cfg.tensor_parallel_assignment, weight_components, cfg.native_source_placement, weight_source_policy)
             : WeightMemoryEstimator::estimate(profile, cfg.device, cfg.shard_index, cfg.total_shards,
-                cfg.first_layer, weight_last_layer, cfg.weight_residency, cfg.tensor_parallel_assignment, weight_components, cfg.native_source_placement, weight_source_policy);
+                cfg.first_layer, weight_last_layer, effective_weight_residency, cfg.tensor_parallel_assignment, weight_components, cfg.native_source_placement, weight_source_policy);
         primary_weight_bytes = weight_est.device_bytes;
 
         // Both mirrored components use the identical pure quote. Their distinct
@@ -3196,6 +3233,119 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
             owned_bom = *admitted.find(paired->participant());
         }
+        if (cfg.post_plan_host_admission_reserve_bytes > 0u)
+        {
+            const DeviceId host_dev =
+                cfg.device.is_cpu()
+                    ? cfg.device
+                    : (cfg.associated_host_memory ? cfg.associated_host_memory->device : DeviceId::cpu());
+            const auto host_key = std::pair{cfg.world_rank, host_dev.toString()};
+            auto &extra = post_plan_extra_host_reserve[host_key];
+            extra = checkedAdd(
+                extra,
+                cfg.post_plan_host_admission_reserve_bytes,
+                "post-plan host admission reserve");
+        }
+        if (ownsNgramLookup(profile, cfg) && !cfg.ngram_table_placement)
+        {
+            const ImmutableRowTablePolicy ngram_pol =
+                cfg.ngram_execution_policy.value_or(ImmutableRowTablePolicy{});
+            std::optional<ImmutableRowStorage> host_storage;
+            switch (ngram_pol.storage)
+            {
+            case ImmutableRowStoragePreference::Automatic:
+            case ImmutableRowStoragePreference::MemoryMapped:
+                host_storage = ImmutableRowStorage::MemoryMapped;
+                break;
+            case ImmutableRowStoragePreference::RAM:
+                host_storage = ImmutableRowStorage::RAM;
+                break;
+            case ImmutableRowStoragePreference::VRAM:
+            case ImmutableRowStoragePreference::HostAdaptiveRAMSSD:
+            case ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD:
+                break;
+            }
+            if (host_storage)
+            {
+                const DeviceId host_dev =
+                    cfg.device.is_cpu()
+                        ? cfg.device
+                        : (cfg.associated_host_memory ? cfg.associated_host_memory->device : DeviceId::cpu());
+                const auto host_key = std::pair{cfg.world_rank, host_dev.toString()};
+                const auto concrete = ImmutableRowTableStoragePolicy::forStorage(
+                    *host_storage, ngram_pol.window_bytes, ngram_pol.window_count);
+                std::size_t ngram_host_bytes =
+                    ImmutableRowTable::physicalBytesForNativeExtent(ngramExtent(profile).nativeBytes(), concrete);
+                if (!cfg.ngram_execution_policy)
+                {
+                    const auto costs = ngramModeMemory(profile, cfg, immutableRowLookupExecution(*host_storage));
+                    if (cfg.device.is_cpu())
+                        ngram_host_bytes = checkedAdd(ngram_host_bytes, costs.arena, "unresolved CPU ngram lookup arena");
+                    ngram_host_bytes = checkedAdd(ngram_host_bytes, costs.mapped, "unresolved ngram lookup staging");
+                }
+                auto &slot = post_plan_ngram_host_reserve[host_key];
+                slot = std::max(slot, ngram_host_bytes);
+            }
+        }
+        if (cpu_ssd_routed_experts)
+        {
+            struct RoutedLayerTypes
+            {
+                std::optional<TensorType> gate;
+                std::optional<TensorType> up;
+                std::optional<TensorType> down;
+            };
+            std::map<int, RoutedLayerTypes> routed_layers;
+            for (const auto &tensor : profile.tensors)
+            {
+                if (tensor.layer_index < cfg.first_layer || tensor.layer_index > last_layer)
+                    continue;
+                const auto parsed_type = tensorTypeFromName(tensor.quant_type);
+                if (!parsed_type)
+                    continue;
+                if (tensor.name.ends_with(".ffn_gate_exps.weight"))
+                    routed_layers[tensor.layer_index].gate = *parsed_type;
+                else if (tensor.name.ends_with(".ffn_up_exps.weight"))
+                    routed_layers[tensor.layer_index].up = *parsed_type;
+                else if (tensor.name.ends_with(".ffn_down_exps.weight"))
+                    routed_layers[tensor.layer_index].down = *parsed_type;
+            }
+            std::vector<MoERoutedExpertStorageLayerSpec> layer_specs;
+            layer_specs.reserve(routed_layers.size());
+            const int expert_inter =
+                profile.expert_feed_forward_length > 0 ? profile.expert_feed_forward_length : profile.d_ff;
+            const int top_k = std::max(1, profile.expert_used_count);
+            for (const auto &[layer_idx, types] : routed_layers)
+            {
+                if (!types.gate || !types.up || !types.down)
+                    continue;
+                layer_specs.push_back(CpuRoutedExpertStorageCacheGeometry::makeLayerSpec(
+                    layer_idx,
+                    profile.expert_count,
+                    profile.d_model,
+                    expert_inter,
+                    top_k,
+                    *types.gate,
+                    *types.up,
+                    *types.down,
+                    CPUProjectionNumericalPolicy::GPUAlignedExpert));
+            }
+            if (!layer_specs.empty())
+            {
+                pending_cpu_ssd_caches.push_back(PendingCpuSsdCache{
+                    .world_rank = cfg.world_rank,
+                    .device = cfg.device,
+                    .first_layer = cfg.first_layer,
+                    .last_layer = last_layer,
+                    .resource = owned_bom.resource(),
+                    .policy = cfg.moe_expert_storage_policy,
+                    .placement = cfg.native_source_placement,
+                    .max_seq = max_seq,
+                    .activation_seq = activation_seq,
+                    .layer_specs = std::move(layer_specs),
+                });
+            }
+        }
         std::optional<PhysicalMemoryBOM> dspark_cuda_host_bom;
         if (const auto &paired = cfg.dspark_cuda)
         {
@@ -3294,6 +3444,123 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 result,
                 DeviceMemoryPlan(
                     host_builder.build(), max_seq, activation_seq));
+        }
+    }
+
+    // Resolve deferred CPU SSD routed-expert caches AFTER every device in this group has
+    // contributed its fixed BOMs (including GPU host upload rings, prefix host tiers, DSpark
+    // host staging, and sibling CPU stages), while reserving mandatory post-plan host
+    // admissions (n-gram/PLE tables and VisionHostTower).
+    if (!pending_cpu_ssd_caches.empty())
+    {
+        PhysicalMemoryPlanBuilder provisional_builder;
+        for (const auto &device_plan : result.devices)
+            provisional_builder.add(device_plan.bom());
+        const auto provisional_plan = provisional_builder.build();
+
+        std::map<std::pair<int, std::string>, std::vector<std::size_t>> grouped_caches;
+        for (std::size_t idx = 0; idx < pending_cpu_ssd_caches.size(); ++idx)
+        {
+            const auto &entry = pending_cpu_ssd_caches[idx];
+            grouped_caches[{entry.world_rank, entry.device.toString()}].push_back(idx);
+        }
+
+        for (const auto &[alloc_key, indices] : grouped_caches)
+        {
+            const auto &first_entry = pending_cpu_ssd_caches[indices.front()];
+            const PhysicalMemoryAllocatorIdentity alloc_id{first_entry.world_rank, first_entry.device};
+            const auto *prov_bom = provisional_plan.find(alloc_id);
+            const std::size_t raw_remaining = prov_bom ? prov_bom->remainingBytes() : 0u;
+            std::size_t post_plan_reserve = 0u;
+            if (const auto it = post_plan_ngram_host_reserve.find(alloc_key); it != post_plan_ngram_host_reserve.end())
+                post_plan_reserve = checkedAdd(post_plan_reserve, it->second, "post-plan ngram host reserve");
+            if (const auto it = post_plan_extra_host_reserve.find(alloc_key); it != post_plan_extra_host_reserve.end())
+                post_plan_reserve = checkedAdd(post_plan_reserve, it->second, "post-plan extra host reserve");
+            const std::size_t net_available =
+                raw_remaining > post_plan_reserve ? (raw_remaining - post_plan_reserve) : 0u;
+
+            if (indices.size() == 1u)
+            {
+                auto &entry = pending_cpu_ssd_caches[indices.front()];
+                auto storage_geom = CpuRoutedExpertStorageCacheGeometry::resolve(
+                    std::move(entry.layer_specs),
+                    entry.policy,
+                    net_available,
+                    entry.placement);
+                const auto storage_plan = storage_geom.bom(entry.resource);
+                for (const auto &row : storage_plan.resources())
+                    appendPhysicalPlan(result, DeviceMemoryPlan(row, entry.max_seq, entry.activation_seq));
+                result.cpu_expert_storage_geometries.push_back(AdmittedCpuRoutedExpertStorageGeometry{
+                    .world_rank = entry.world_rank,
+                    .device = entry.device,
+                    .first_layer = entry.first_layer,
+                    .last_layer = entry.last_layer,
+                    .geometry = std::make_shared<const CpuRoutedExpertStorageCacheGeometry>(std::move(storage_geom)),
+                });
+            }
+            else
+            {
+                std::vector<std::size_t> min_floors(indices.size(), 0u);
+                std::vector<double> weights(indices.size(), 0.0);
+                std::size_t total_min_floor = 0u;
+                double total_weight = 0.0;
+                for (std::size_t j = 0; j < indices.size(); ++j)
+                {
+                    const auto &entry = pending_cpu_ssd_caches[indices[j]];
+                    min_floors[j] = CpuRoutedExpertStorageCacheGeometry::minimumRequiredBytes(
+                        entry.layer_specs, entry.policy, entry.placement);
+                    total_min_floor = checkedAdd(total_min_floor, min_floors[j], "multi-stage CPU SSD cache floor");
+                    double w = 0.0;
+                    for (const auto &spec : entry.layer_specs)
+                    {
+                        const double experts = static_cast<double>(std::max(1, spec.num_experts));
+                        w += experts * static_cast<double>(
+                                           spec.gate_prepared_bytes_per_expert +
+                                           spec.up_prepared_bytes_per_expert +
+                                           spec.down_prepared_bytes_per_expert);
+                    }
+                    weights[j] = std::max(1.0, w);
+                    total_weight += weights[j];
+                }
+                std::size_t remaining_budget = net_available;
+                std::size_t remaining_floors = total_min_floor;
+                for (std::size_t j = 0; j < indices.size(); ++j)
+                {
+                    auto &entry = pending_cpu_ssd_caches[indices[j]];
+                    remaining_floors -= min_floors[j];
+                    std::size_t share_budget = 0u;
+                    if (remaining_budget >= min_floors[j] + remaining_floors)
+                    {
+                        const std::size_t surplus = remaining_budget - min_floors[j] - remaining_floors;
+                        const std::size_t surplus_share =
+                            (j + 1u == indices.size())
+                                ? surplus
+                                : static_cast<std::size_t>((weights[j] / total_weight) * static_cast<double>(surplus));
+                        share_budget = min_floors[j] + surplus_share;
+                    }
+                    else
+                    {
+                        share_budget = remaining_budget;
+                    }
+                    auto storage_geom = CpuRoutedExpertStorageCacheGeometry::resolve(
+                        std::move(entry.layer_specs),
+                        entry.policy,
+                        share_budget,
+                        entry.placement);
+                    const std::size_t consumed = storage_geom.totalAdmittedBytes();
+                    remaining_budget = remaining_budget > consumed ? (remaining_budget - consumed) : 0u;
+                    const auto storage_plan = storage_geom.bom(entry.resource);
+                    for (const auto &row : storage_plan.resources())
+                        appendPhysicalPlan(result, DeviceMemoryPlan(row, entry.max_seq, entry.activation_seq));
+                    result.cpu_expert_storage_geometries.push_back(AdmittedCpuRoutedExpertStorageGeometry{
+                        .world_rank = entry.world_rank,
+                        .device = entry.device,
+                        .first_layer = entry.first_layer,
+                        .last_layer = entry.last_layer,
+                        .geometry = std::make_shared<const CpuRoutedExpertStorageCacheGeometry>(std::move(storage_geom)),
+                    });
+                }
+            }
         }
     }
 
@@ -3950,7 +4217,23 @@ std::optional<ImmutableRowTablePlacementInput> MemoryPlanner::immutableRowTableP
     if(policy)input=input.withGPUCacheResources(*policy,originals);
     if (peerAccess) input = input.withGPUCachePeerAccess(*peerAccess);
     if (!readerPeerAccess.empty()) input = input.withReaderPeerAccess(readerPeerAccess);
-    return input.withGraphObjects(ownerGraphObjects(groups, input.gpuResources()));
+    bool cpu_ssd_streaming = false;
+    for (const auto &group : groups)
+    {
+        for (const auto &cfg : group)
+        {
+            if (cfg.device.is_cpu() && cfg.moe_expert_storage_policy.enabled() && profile.expert_count > 0)
+            {
+                cpu_ssd_streaming = true;
+                break;
+            }
+        }
+        if (cpu_ssd_streaming)
+            break;
+    }
+    return input
+        .withCpuRoutedExpertsStreamingFromSsd(cpu_ssd_streaming)
+        .withGraphObjects(ownerGraphObjects(groups, input.gpuResources()));
 }
 std::vector<ImmutableRowTableUploadBinding> MemoryPlanner::immutableRowTableUploadBindings(
     const ModelMemoryProfile &profile,std::span<const std::vector<DevicePlanConfig>> groups)

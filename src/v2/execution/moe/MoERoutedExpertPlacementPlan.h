@@ -16,6 +16,7 @@
 
 #include "config/ExecutionDomainDefinition.h"
 #include "execution/config/RuntimeConfig.h"
+#include "execution/moe/CpuRoutedExpertStoragePolicy.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "execution/moe/MoEOverlayAuthorityExecution.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteTransport.h"
@@ -267,6 +268,7 @@ namespace llaminar2
     {
         std::string name;
         std::string domain;
+        RoutedExpertTierKind kind = RoutedExpertTierKind::Compute;
         int priority = 0;
         int max_experts_per_layer = 0;
         size_t memory_budget_bytes = 0;
@@ -281,6 +283,11 @@ namespace llaminar2
          * order or tier priority.
          */
         std::vector<int> resolved_live_experts_per_layer;
+
+        [[nodiscard]] bool isStorageTier() const noexcept
+        {
+            return kind == RoutedExpertTierKind::Storage;
+        }
     };
 
     /** @brief Configuration provenance, resolved before execution plan admission. */
@@ -645,9 +652,16 @@ namespace llaminar2
             return MoEOverlayAuthorityExecutionKind::Unresolved;
 
         bool observed_participant = false;
+        bool observed_storage_tier = false;
         bool all_gpu = true;
         for (const RoutedExpertTier &tier : plan.routed_tiers)
         {
+            if (tier.isStorageTier())
+            {
+                observed_storage_tier = true;
+                all_gpu = false;
+                continue;
+            }
             const auto domain_it = std::find_if(
                 plan.domains.begin(),
                 plan.domains.end(),
@@ -674,7 +688,7 @@ namespace llaminar2
                 all_gpu = all_gpu && participant.isGPU();
             }
         }
-        if (!observed_participant)
+        if (!observed_participant && !observed_storage_tier)
         {
             throw std::invalid_argument(
                 "ExpertOverlay authority execution requires at least one routed participant");
@@ -1401,7 +1415,25 @@ namespace llaminar2
                 }
             }
 
-            if (tier.domain.empty())
+            if (tier.isStorageTier())
+            {
+                if (!tier.domain.empty())
+                {
+                    addError("storage routed tier '" + tier.name +
+                             "' holds no compute participants and must not reference a compute domain");
+                }
+                if (!tier.fallback)
+                {
+                    addError("storage routed tier '" + tier.name +
+                             "' must be declared as a fallback tier");
+                }
+                if (tier.priority <= 0)
+                {
+                    addError("storage routed tier '" + tier.name +
+                             "' must have positive numeric priority (> 0)");
+                }
+            }
+            else if (tier.domain.empty())
             {
                 addError("routed tier '" + tier.name + "' domain must not be empty");
             }
@@ -1419,6 +1451,33 @@ namespace llaminar2
             {
                 ++fallback_count;
                 fallback_priority = tier.priority;
+            }
+        }
+
+        int storage_tier_count = 0;
+        int storage_tier_priority = 0;
+        for (const auto &tier : plan.routed_tiers)
+        {
+            if (tier.isStorageTier())
+            {
+                ++storage_tier_count;
+                storage_tier_priority = tier.priority;
+            }
+        }
+        if (storage_tier_count > 1)
+        {
+            addError("enabled routed-expert placement plan must declare at most one storage tier");
+        }
+        if (storage_tier_count == 1)
+        {
+            for (const auto &tier : plan.routed_tiers)
+            {
+                if (!tier.isStorageTier() && tier.priority >= storage_tier_priority)
+                {
+                    addError(
+                        "storage tier can only be the final-coverage tier with the strictly greatest numeric priority");
+                    break;
+                }
             }
         }
 

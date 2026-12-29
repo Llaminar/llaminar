@@ -5027,6 +5027,19 @@ namespace llaminar2
                 orderMappedDecodeSharedFFN(graph, prefix + "shared_expert_ffn",
                     shared_decode_cpu_packet, shared_decode_ticket_cutpoint);
             }
+            if (!shared_ffn_serialized_after_ffn_terminal &&
+                device.is_cpu() && shared_device.is_cpu() &&
+                core_.config().moe.cpu_expert_storage_cache &&
+                core_.config().moe.cpu_expert_storage_cache->managesLayer(layer_idx) &&
+                core_.config().moe.cpu_expert_storage_cache->geometry().policy().exactPrefetchEnabled() &&
+                graph.getNode(prefix + "moe_routing") &&
+                graph.getNode(prefix + "moe_expert_ffn"))
+            {
+                // Run routing before the always-active shared expert so Tier 2
+                // async SSD reads/repacks overlap completely with shared_expert_ffn.
+                graph.addDependency(prefix + "shared_expert_ffn", prefix + "moe_routing");
+                graph.addDependency(prefix + "moe_expert_ffn", prefix + "shared_expert_ffn");
+            }
             shared_ffn_last = prefix + "shared_expert_ffn";
             if (mapped_post)
                 policy_.on_mapped_post_producer(layer_idx, MappedPostProducer::SharedPartial, shared_ffn_last);

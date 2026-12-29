@@ -989,6 +989,9 @@ namespace llaminar2
             /// continuation-root graphs can avoid unrelated world collectives.
             std::shared_ptr<IMPIContext> overlay_mpi_ctx = nullptr;
 
+            /// Optional PMA-admitted CPU SSD-backed routed-expert cache (Issue #76).
+            std::shared_ptr<class CpuRoutedExpertStorageCache> cpu_expert_storage_cache = nullptr;
+
             /**
              * Setup-owned node-local activation channels after bilateral NUMA
              * first-touch. Captured graph builders resolve these immutable

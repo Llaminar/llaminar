@@ -61,6 +61,7 @@ namespace llaminar2
     class MoERebalanceController;
     class MoEOverlayInferenceInterferenceProbe;
     class MoEOverlayInferenceTransactionCoordinator;
+    class CpuRoutedExpertStorageCache;
 
     /** @brief Whether a direct output still needs its one durable-history publication. */
     enum class MTPDirectTokenHistoryDisposition : uint8_t
@@ -5374,6 +5375,14 @@ namespace llaminar2
          * @return DeviceId of the primary compute device (CPU by default)
          */
         virtual DeviceId primaryDeviceId() const { return DeviceId::cpu(); }
+
+        /**
+         * @brief Return the CPU SSD routed-expert storage cache when active on this runner.
+         */
+        virtual std::shared_ptr<CpuRoutedExpertStorageCache> cpuExpertStorageCache() const noexcept
+        {
+            return nullptr;
+        }
 
         /**
          * @brief Check if this runner has column-parallel local logits

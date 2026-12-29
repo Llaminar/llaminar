@@ -35,6 +35,7 @@
 #include "execution/compute_stages/stages/KVCacheAppendStage.h"
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "execution/compute_stages/stages/QGateSplitStage.h"
 #include "execution/compute_stages/stages/QKNormStage.h"
 #include "execution/compute_stages/stages/RoPEStage.h"
@@ -5794,6 +5795,13 @@ namespace
                             selected_weights[static_cast<size_t>(k)] = w;
                             out_idx_ptr[k] = static_cast<float>(eid);
                             out_wt_ptr[k] = w;
+                        }
+                        if (!decl_.routed.has_value() && rt.cpu_expert_storage_cache &&
+                            rt.layer_idx >= 0 && rt.cpu_expert_storage_cache->managesLayer(rt.layer_idx) &&
+                            rt.cpu_expert_storage_cache->geometry().policy().exactPrefetchEnabled())
+                        {
+                            rt.cpu_expert_storage_cache->prefetchExact(
+                                rt.layer_idx, std::span<const int>(selected_experts.data(), static_cast<size_t>(top_k)));
                         }
                         if (parallel_router_q8)
                         {

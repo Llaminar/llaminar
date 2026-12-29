@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -268,6 +269,51 @@ namespace llaminar2::cpu::native_quantised
         bool isValid() const { return valid_; }
 
         const CPUNativeQuantisedPackedWeights &packedWeights() const { return packed_; }
+
+        /**
+         * @brief Retain an auxiliary CPU LM-head shadow slab for the exact lifetime of this weight.
+         *
+         * Keeps a shadow slab pre-warmed during eager graph-family materialization alive after
+         * temporary workspace-declaration graphs retire, while releasing it automatically when
+         * the model unloads or `releaseWeights()` runs.
+         */
+        void retainLMHeadShadowSlab(std::shared_ptr<const void> slab) const
+        {
+            if (slab)
+            {
+                std::lock_guard<std::mutex> lock(retained_lm_head_shadow_slab_mutex_);
+                retained_lm_head_shadow_slab_ = std::move(slab);
+            }
+        }
+
+        /**
+         * @brief Allocate and seal a zero-initialized preallocated PMA-leased slot for in-place repacking.
+         *
+         * Keeps publication generation ownership (`beginRewrite()` / `sealPublication()`) strictly inside
+         * the allowlisted `CPUNativeQuantisedGemmKernel` producer boundary.
+         */
+        static std::unique_ptr<CPUNativeQuantisedGemmKernel> createPreallocatedSlot(
+            const NativeQuantisedFormatInfo &fmt,
+            int n,
+            int k,
+            CPUWeightStoragePlacement placement,
+            CPUProjectionNumericalPolicy numerical_policy);
+
+        /**
+         * @brief Repack raw GGUF weight bytes in-place into this preallocated PMA-leased slot.
+         *
+         * Opens a new publication generation (`beginRewrite`), repacks directly across all 23 native
+         * quantised codebooks (or via the canonical `appendNativeWeightGroups` fallback), normalizes
+         * padding metadata, and reseals the publication. Performs zero heap allocations when
+         * @p repack_scratch is sized for 64 rows of @p original_type.
+         */
+        void repackInPlaceFromRawNative(
+            TensorType original_type,
+            int n,
+            int k,
+            std::span<const std::byte> raw_native_bytes,
+            std::span<std::byte> repack_scratch,
+            bool allow_omp = false);
 
         uint8_t codebookId() const { return packed_.codebook_id; }
 
@@ -948,6 +994,8 @@ namespace llaminar2::cpu::native_quantised
 
         CPUNativeQuantisedPackedWeights packed_;
         bool valid_ = false;
+        mutable std::mutex retained_lm_head_shadow_slab_mutex_;
+        mutable std::shared_ptr<const void> retained_lm_head_shadow_slab_;
 
         /** Arithmetic identity retained across detach/attach lifecycle events. */
         CPUProjectionNumericalPolicy numerical_policy_ =

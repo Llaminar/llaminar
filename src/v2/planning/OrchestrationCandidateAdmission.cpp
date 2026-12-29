@@ -358,7 +358,16 @@ namespace llaminar2
                     profile, memory.device_inputs, rank.rank);
             if (memory.resident_graph_rows <= 0)
                 throw std::logic_error("Candidate admission returned no executable graph rows");
-            for (auto &rank : ranks) rank.runtime.resident_graph_rows = memory.resident_graph_rows;
+            for (auto &rank : ranks)
+            {
+                rank.runtime.resident_graph_rows = memory.resident_graph_rows;
+                rank.runtime.cpu_expert_storage_geometries.clear();
+                for (const auto &entry : memory.memory_plan.cpu_expert_storage_geometries)
+                {
+                    if (entry.world_rank == rank.rank)
+                        rank.runtime.cpu_expert_storage_geometries.push_back(entry);
+                }
+            }
             // The memory selector preserves ordinary CPU continuation capacity
             // even when a GPU peer uses a smaller bucket. Return its exact
             // evaluated inputs instead of repeating that policy here.

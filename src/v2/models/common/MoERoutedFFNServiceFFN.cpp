@@ -2735,8 +2735,26 @@ namespace llaminar2
                 device.is_gpu() && batch_size == 1
                     ? routed_live_rows
                     : nullptr;
+            route_params.cpu_expert_storage_cache =
+                device.is_cpu()
+                    ? core_.config().moe.cpu_expert_storage_cache
+                    : nullptr;
             if (policy_.configure_router)
                 policy_.configure_router(route_params, layer_idx, layer);
+            if (route_params.cpu_expert_storage_cache &&
+                route_params.cpu_expert_storage_cache->managesLayer(layer_idx) &&
+                layer.moe_gate &&
+                !route_params.scoring_token_ids &&
+                !route_params.scoring_selection_bias &&
+                route_params.scoring_function == MoERouterScoringPolicy::Function::Softmax)
+            {
+                route_params.cpu_expert_storage_cache->registerScoreRoutedLayer(
+                    layer_idx,
+                    layer.moe_gate,
+                    nullptr,
+                    route_params.top_k,
+                    /*use_sigmoid=*/false);
+            }
             route_params.output_indices = routing_indices;
             route_params.output_weights = routing_weights;
             route_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
@@ -3182,6 +3200,10 @@ namespace llaminar2
                 // GPU scratch buffers
                 expert_params.gate_scratch = buffers.get(buffers.idFor(BufferId::MOE_GATE_SCRATCH));
                 expert_params.up_scratch = buffers.get(buffers.idFor(BufferId::MOE_UP_SCRATCH));
+                expert_params.cpu_expert_storage_cache =
+                    stage_device.is_cpu()
+                        ? core_.config().moe.cpu_expert_storage_cache
+                        : nullptr;
 
                 return expert_params;
             };
@@ -3202,6 +3224,18 @@ namespace llaminar2
                                            const std::string &registry_domain_name = {},
                                            const MoEExpertOwnerParticipant *registry_participant = nullptr)
             {
+                if (stage_device.is_cpu() &&
+                    expert_params.cpu_expert_storage_cache &&
+                    expert_params.cpu_expert_storage_cache->managesLayer(layer_idx))
+                {
+                    expert_params.gate_exps = nullptr;
+                    expert_params.up_exps = nullptr;
+                    expert_params.down_exps = nullptr;
+                    expert_params.expert_gate_views.clear();
+                    expert_params.expert_up_views.clear();
+                    expert_params.expert_down_views.clear();
+                    return true;
+                }
                 auto withPlacementContext = [&](const std::string &reason)
                 {
                     if (placement_context.empty())

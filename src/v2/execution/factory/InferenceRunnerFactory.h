@@ -169,6 +169,12 @@ namespace llaminar2
         std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
         std::shared_ptr<const class Qwen4ExpReplicatedPLECohort> ngram_replicated_ple_cohort; ///< Borrowed actual Rank source/cohort declaration. ///< Exact PMA-selected rank placement.
         LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
+        /// Explicit Issue #76 SSD-backed routed-expert storage tier policy (default resident).
+        MoERoutedExpertStoragePolicy moe_expert_storage_policy;
+        /// Planner-admitted CPU SSD routed-expert cache geometries (exact per-owner PMA budgets & NUMA placement).
+        std::vector<AdmittedCpuRoutedExpertStorageGeometry> cpu_expert_storage_geometries;
+        /// Optional pre-created PMA-admitted CPU SSD-backed routed-expert cache shared across graphs.
+        std::shared_ptr<class CpuRoutedExpertStorageCache> cpu_expert_storage_cache;
 
         /// Multi-token prediction feature gates and verification mode.
         MTPRuntimeConfig mtp;
@@ -382,6 +388,8 @@ namespace llaminar2
             config.ngram_table_placement = runtime.ngram_table_placement;
             config.retained_host_services = runtime.retained_host_services;
             config.lm_head_shadow_screen_policy = runtime.lm_head_shadow_screen_policy;
+            config.moe_expert_storage_policy = runtime.moe_expert_storage_policy;
+            config.cpu_expert_storage_geometries = runtime.cpu_expert_storage_geometries;
             config.mtp = runtime.mtp;
             return config;
         }

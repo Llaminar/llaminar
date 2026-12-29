@@ -47,10 +47,11 @@ public:
      * @param count Final element capacity.
      * @return Physical payload bytes, excluding inaccessible virtual guards.
      */
-    template <typename T> [[nodiscard]] size_t physicalBytes(size_t count) const
+    template <typename T> [[nodiscard]] size_t physicalBytes(size_t count,
+        size_t minimum_alignment = AlignedVector<T>::ALIGNMENT) const
     {
         using Storage = AlignedVector<T>;
-        return Storage::requiredAllocationBytes(count, Storage::ALIGNMENT,
+        return Storage::requiredAllocationBytes(count, minimum_alignment,
             node_ < 0 ? Storage::StorageKind::Heap : Storage::StorageKind::ExactNodePageMapping);
     }
     /**
@@ -58,6 +59,7 @@ public:
      * @tparam T Native trivially copyable storage element.
      * @param count Required final capacity.
      * @param initialization Producer initialization contract.
+     * @param minimum_alignment Required power-of-two byte alignment (at least AlignedVector<T>::ALIGNMENT).
      * @return Native storage for setup infrastructure or device-free fixtures.
      *
      * Production admitted roots use CPUStorageRoot::allocate instead. This
@@ -65,9 +67,11 @@ public:
      * it is never selected after an admission or materialization failure.
      */
     template <typename T> [[nodiscard]] AlignedVector<T> allocateUnadmitted(size_t count,
-        CPUStorageInitialization initialization = CPUStorageInitialization::Uninitialized) const
+        CPUStorageInitialization initialization = CPUStorageInitialization::Uninitialized,
+        size_t minimum_alignment = AlignedVector<T>::ALIGNMENT) const
     {
-        return materialize<T>(count, initialization, nullptr, DeviceId::invalid(), PhysicalMemoryOwner::Count);
+        return materialize<T>(count, initialization, nullptr, DeviceId::invalid(), PhysicalMemoryOwner::Count,
+            minimum_alignment);
     }
 private:
     template <typename T> friend class CPUStorageRoot;
@@ -81,21 +85,29 @@ private:
      * @param authority Sole PMA issuer, absent only for named low-level allocation.
      * @param allocator Exact admitted CPU allocator identity.
      * @param owner Explicit physical owner.
+     * @param minimum_alignment Required power-of-two byte alignment (at least AlignedVector<T>::ALIGNMENT).
      * @return Backing vector owning its physical bytes and any admission lease.
      */
     template <typename T> [[nodiscard]] AlignedVector<T> materialize(size_t count,
         CPUStorageInitialization initialization, std::shared_ptr<PhysicalMemoryAuthority> authority,
-        DeviceId allocator, PhysicalMemoryOwner owner) const
+        DeviceId allocator, PhysicalMemoryOwner owner,
+        size_t minimum_alignment = AlignedVector<T>::ALIGNMENT) const
     {
         static_assert(std::is_trivially_copyable_v<T>);
         if (initialization != CPUStorageInitialization::Zero && initialization != CPUStorageInitialization::Uninitialized)
             throw std::invalid_argument("CPU storage initialization policy is invalid");
-        const size_t bytes = physicalBytes<T>(count);
+        const size_t bytes = physicalBytes<T>(count, minimum_alignment);
         std::shared_ptr<PhysicalMemoryAllocationLease> lease;
         if (authority && bytes)
             lease = std::make_shared<PhysicalMemoryAllocationLease>(authority->claimNewAllocation(allocator, owner, bytes));
         AlignedVector<T> storage;
-        if (node_ < 0) storage.resize_uninitialized(count);
+        if (node_ < 0)
+        {
+            if (minimum_alignment > AlignedVector<T>::ALIGNMENT)
+                storage.resize_uninitialized_aligned(count, minimum_alignment);
+            else
+                storage.resize_uninitialized(count);
+        }
         else storage = AlignedVector<T>::mappedUninitialized(count, AlignedVector<T>::StorageKind::ExactNodePageMapping);
         if (storage.allocationBytes() != bytes)
             throw std::logic_error("CPU root storage differs from preclaimed allocator geometry");
@@ -121,11 +133,14 @@ public:
      * @param allocator Exact CPU DeviceId carried by the declaring schema.
      * @param placement Native heap or exact-node page-mapping policy.
      * @param initialization Tensor zero values or producer-overwritten bytes.
+     * @param minimum_alignment Required power-of-two byte alignment (at least AlignedVector<T>::ALIGNMENT).
      */
     CPUStorageRoot(size_t capacity, PhysicalMemoryOwner owner, DeviceId allocator,
         CPUStoragePlacement placement = CPUStoragePlacement::local(),
-        CPUStorageInitialization initialization = CPUStorageInitialization::Zero)
-        : capacity_(capacity), owner_(owner), allocator_(allocator), placement_(placement), initialization_(initialization)
+        CPUStorageInitialization initialization = CPUStorageInitialization::Zero,
+        size_t minimum_alignment = AlignedVector<T>::ALIGNMENT)
+        : capacity_(capacity), owner_(owner), allocator_(allocator), placement_(placement),
+          initialization_(initialization), minimum_alignment_(minimum_alignment)
     {
         static_assert(std::is_trivially_copyable_v<T>);
         if (!allocator.is_valid() || !allocator.is_cpu() || owner >= PhysicalMemoryOwner::Count ||
@@ -146,7 +161,7 @@ public:
     /** @return Immutable initialization contract. */
     [[nodiscard]] CPUStorageInitialization initialization() const noexcept { return initialization_; }
     /** @return Exact physical bytes produced by the common allocator. */
-    [[nodiscard]] size_t physicalBytes() const { return placement_.physicalBytes<T>(capacity_); }
+    [[nodiscard]] size_t physicalBytes() const { return placement_.physicalBytes<T>(capacity_, minimum_alignment_); }
     /**
      * @brief Preclaim and materialize exactly the declared physical root.
      * @param authority Mandatory immutable-admission/live-allocation authority.
@@ -157,7 +172,8 @@ public:
     {
         if (!authority || !authority->contains(allocator_))
             throw std::invalid_argument("CPU storage root requires its admitted allocator authority");
-        return placement_.materialize<T>(capacity_, initialization_, std::move(authority), allocator_, owner_);
+        return placement_.materialize<T>(capacity_, initialization_, std::move(authority), allocator_, owner_,
+            minimum_alignment_);
     }
 private:
     const size_t capacity_; ///< Final immutable element capacity.
@@ -165,5 +181,6 @@ private:
     const DeviceId allocator_; ///< Exact admitted physical allocator.
     const CPUStoragePlacement placement_; ///< NUMA policy independent of allocator identity.
     const CPUStorageInitialization initialization_; ///< First producer's write contract.
+    const size_t minimum_alignment_ = AlignedVector<T>::ALIGNMENT; ///< Required byte alignment.
 };
 }

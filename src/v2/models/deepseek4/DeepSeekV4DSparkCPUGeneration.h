@@ -11,7 +11,13 @@
 #include "DeepSeekV4DSparkCPUCanonicalStorage.h"
 #include "execution/config/DecodeStepBudget.h"
 
+#include <array>
 #include <optional>
+
+namespace llaminar2
+{
+class CpuRoutedExpertStorageCache;
+}
 
 namespace llaminar2::deepseek4
 {
@@ -33,6 +39,7 @@ struct DSparkCPUGenerationRequest
     std::span<const std::int32_t> stops; ///< Same borrowed immutable stop IDs as the owning request.
     DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed; ///< Cap itself, or confidence-priced within it.
     DSparkVerificationPrice price{};     ///< Measured transaction costs with static lifetime; required by ConfidenceCost.
+    bool calibrateRuntimePrice = false;  ///< When true (non-deterministic runtime), measure portable T(K) once per loaded model.
 };
 
 /** @brief Retired work for one native CPU publication, excluding future retained capacity. */
@@ -112,6 +119,24 @@ private:
         std::span<const std::int32_t> stops;
         DSparkVerificationDepthMode depth;
         DSparkVerificationPrice price;
+        bool calibrateRuntimePrice = false;
+    };
+    /** @brief Portable once-per-loaded-model runtime calibrator for ConfidenceCost transaction prices. */
+    struct RuntimePriceCalibrator
+    {
+        static constexpr int kEntries = 16;
+        enum class Phase : std::uint8_t { Warmup1, Warmup2, ProbeLow, ProbeHigh, Calibrated };
+        Phase phase = Phase::Warmup1;
+        int kHigh = 0;
+        int kLow = 0;
+        std::uint64_t draftHighNs = 0u;
+        std::uint64_t targetHighNs = 0u;
+        std::uint64_t draftLowNs = 0u;
+        std::uint64_t targetLowNs = 0u;
+        std::array<std::uint64_t, kEntries> table{};
+
+        [[nodiscard]] bool calibrated() const noexcept { return phase == Phase::Calibrated; }
+        [[nodiscard]] DSparkVerificationPrice price() const noexcept { return {table.data(), kEntries}; }
     };
     /** @return True only from the cleared not-yet-started canonical request. */
     [[nodiscard]] bool fresh() const noexcept;
@@ -126,7 +151,11 @@ private:
      *         drafting at the first proposal its price rejects.
      */
     [[nodiscard]] DSparkVerificationDepth propose(DeviceGraphExecutor &executor, IDeviceContext &context,
-        DSparkVerificationDepthInput live, int capacity);
+        DSparkVerificationDepthInput live, int capacity, int forcedDepth = -1);
+    /** @return Active transaction price table (frozen runtime calibration if available, else request fallback). */
+    [[nodiscard]] DSparkVerificationPrice activePrice(const Active &request) const noexcept;
+    /** @brief Record one completed calibration probe and finalize the frozen portable curve once both endpoints land. */
+    void recordCalibrationSample(int probedK, std::uint64_t draftNs, std::uint64_t targetNs);
     /** @brief Publish an optional fresh stop token without entering a target model row. */
     void publishFreshStop(int token);
     /**
@@ -146,5 +175,8 @@ private:
     DSparkCPUAcceptedState state_;
     ComputeGraph greedyDraft_, compactDraft_;
     std::optional<Active> active_;
+    RuntimePriceCalibrator priceCalibrator_;
+    std::shared_ptr<CpuRoutedExpertStorageCache> storageCache_;
+    std::uint64_t horizonStep_ = 0u;
 };
 } // namespace llaminar2::deepseek4

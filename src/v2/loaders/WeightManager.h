@@ -1236,6 +1236,20 @@ namespace llaminar2
             CPUStoragePlacement placement, std::optional<size_t> budget);
 
         /**
+         * @brief Populate a homogeneous batch of independent CPU expert sources under one hoisted OpenMP team.
+         *
+         * Shares a single PMA-admitted `WeightLoadStaging` arena across worker threads (strictly bounded
+         * by `plannedBytes(device, WeightLoadStaging)` and @p budget), overlaps lock-free POSIX `pread()`
+         * reads with per-thread repacking (`allow_omp=false`), and commits final bindings in exact
+         * deterministic caller order (Issue #141).
+         */
+        void prepareCPUWeightSourceBatch(
+            std::vector<WeightBinding> originals, const std::string &name,
+            std::vector<CPUPreparedWeightSource> sources, PhysicalMemoryOwner memory_owner,
+            CPUStoragePlacement placement, std::optional<size_t> budget,
+            const std::function<void(size_t, WeightBinding &&)> &on_committed);
+
+        /**
          * @brief Bind implicit dense CPU source windows to their original TP assignment.
          * @param requirement Immutable graph plan requirement, possibly already explicitly sliced.
          * @param tp_config Same original assignment snapshot retained by materialization.

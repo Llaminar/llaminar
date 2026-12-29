@@ -682,7 +682,16 @@ ImmutableRowTablePlacementSelection ImmutableRowTablePlacementPlanner::selectImp
     if(contributions.vram)validateContribution(*contributions.vram,ImmutableRowStorage::VRAM,input);
     validateContribution(contributions.ram,ImmutableRowStorage::RAM,input);
     validateContribution(contributions.mmap,ImmutableRowStorage::MemoryMapped,input);
-    const std::array order{ImmutableRowStorage::VRAM, ImmutableRowStorage::RAM, ImmutableRowStorage::MemoryMapped};
+    // When CPU routed experts are streaming from SSD (CpuRoutedExpertStorageCache),
+    // the latency/bandwidth penalty of spilling routed experts to SSD is orders of
+    // magnitude larger than mmap'ing sparse n-gram rows (~2-3 ms/tok vs seconds of NVMe).
+    // Under Automatic selection, keep n-grams mmap-backed rather than spending gigabytes
+    // of host RAM and startup load time on them while MoE experts stream from SSD.
+    const bool cpu_routed_experts_streaming_from_ssd =
+        !input.permitsVRAM() && input.cpuRoutedExpertsStreamingFromSsd();
+    const std::array order = cpu_routed_experts_streaming_from_ssd
+        ? std::array{ImmutableRowStorage::VRAM, ImmutableRowStorage::MemoryMapped, ImmutableRowStorage::RAM}
+        : std::array{ImmutableRowStorage::VRAM, ImmutableRowStorage::RAM, ImmutableRowStorage::MemoryMapped};
     std::vector<PhysicalMemoryAllocatorIdentity> consumers;
     for (const auto &r : input.consumers()) consumers.push_back(identity(r));
     for (const auto storage : order)

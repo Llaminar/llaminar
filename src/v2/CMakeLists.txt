@@ -221,8 +221,8 @@ endif()
 set(LLAMINAR_NVCC_THREADS 0)
 if(CMAKE_GENERATOR MATCHES "Ninja")
     if(NOT HAVE_CUDA)
-    set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
-endif()
+        set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
+    endif()
     include(ProcessorCount)
     include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CUDABuildParallelism.cmake")
     ProcessorCount(_build_processors)
@@ -1781,6 +1781,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/cpu/gemm/CPUNativeQuantisedDecodePolicyLookup.cpp
     kernels/cpu/gemm/CPUNativeQuantisedVerifierPolicyLookup.cpp
     kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedFastRepack.cpp
     kernels/cpu/gemm/CPUNativeQuantisedStandaloneMoE.cpp
     kernels/cpu/gemm/CPUNativeQuantisedGroupedMoE.cpp
     kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.cpp
@@ -1942,6 +1943,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayHostAuthorityDeviceBankPublisher.cpp
     execution/moe/MoEOverlayDeviceControllerGraphService.cpp
     execution/moe/MoEOverlayResidencyAuthority.cpp
+    execution/moe/CpuRoutedExpertStorageCache.cpp
     execution/moe/MoEOverlayResidencyAuthorityPlanning.cpp
     execution/moe/MoEOverlayCPUHostMaintenance.cpp
     execution/moe/MoEOverlayResidencySetup.cpp
