@@ -242,7 +242,8 @@ void applyQwen4ExpBufferLayout(GraphSchema &schema, const Qwen4ExpMemoryGeometry
         ? (static_cast<std::size_t>(dimensions.context_tokens) / geometry.compression_ratio +
            (static_cast<std::size_t>(dimensions.context_tokens) % geometry.compression_ratio != 0))
         : 0;
-    const bool sparse_q8 = owns_sparse && qwen4exp::usesQwenSparseQ8Screening(dimensions.device.type, pools);
+    const bool sparse_q8 = owns_sparse && !dimensions.paged_serving_state &&
+        qwen4exp::usesQwenSparseQ8Screening(dimensions.device.type, pools);
     const bool host_storage = dimensions.ngram_lookup && *dimensions.ngram_lookup == ImmutableRowLookupExecution::HostProvider;
     const bool fixed_storage = dimensions.ngram_lookup==ImmutableRowLookupExecution::FixedHeadShardGPU;
     const auto selected = [owns_ple, owns_sparse, gpu, sparse_q8, host_storage, fixed_storage,

@@ -35,10 +35,16 @@ Codec codecOf(const KVNativeStorageLayout &layout)
 GPUServingPages GPUServingPages::of(const GPUServingAttention &a, int page_tokens, DeviceId device)
 {
     if (!device.is_gpu()) throw std::invalid_argument("these pages belong to a GPU");
-    if (a.layers <= 0 || a.kv_heads <= 0 || a.head_dim <= 0 || a.query_heads <= 0 || a.query_heads % a.kv_heads)
+    if (a.layers <= 0 || a.predictor_layers < 0 || a.predictor_layers >= a.layers || a.kv_heads <= 0 || a.head_dim <= 0 || a.query_heads <= 0 || a.query_heads % a.kv_heads)
         throw std::invalid_argument("pages need attention layers whose KV heads each serve the same number of query heads");
     if (page_tokens <= 0 || page_tokens % 16)
         throw std::invalid_argument("the page size on a GPU must be a multiple of 16 tokens, it is " + std::to_string(page_tokens));
+    if (a.sparse_index)
+    {
+        const auto &idx = *a.sparse_index;
+        if (!idx.row_bytes || idx.row_tokens <= 0 || idx.lead_bytes != 0 || page_tokens % idx.row_tokens)
+            throw std::invalid_argument("sparse index section does not align cleanly with GPU page_tokens=" + std::to_string(page_tokens));
+    }
     const auto storage = KVNativeStorageLayout::resolve(a.family, a.kv_heads, a.head_dim, a.format, device);
     const auto page = storage.page();
     const Codec codec = codecOf(storage);
@@ -46,6 +52,7 @@ GPUServingPages GPUServingPages::of(const GPUServingAttention &a, int page_token
     if (page.key_bytes % a.kv_heads || page.value_bytes % a.kv_heads || (codec == Codec::Q8_1 && a.head_dim % 32))
         throw std::invalid_argument("a KV head of " + std::to_string(a.head_dim) + " values does not end with a block of this codec");
 
+    const int main_layers = a.layers - a.predictor_layers;
     GPUServingPages result;
     for (int i = 0; i < a.layers; ++i)
     {
@@ -62,9 +69,20 @@ GPUServingPages GPUServingPages::of(const GPUServingAttention &a, int page_token
         layer.section.page_rows = static_cast<std::uint32_t>(page_tokens);
         layer.heads = {a.query_heads, a.kv_heads, a.head_dim, a.query_heads / a.kv_heads};
         layer.scale = 1.0f / std::sqrt(static_cast<float>(a.head_dim));
-        result.layers.push_back(layer);
         const std::uint64_t bytes = page.section().bytes(page_tokens);
         result.frame_bytes += (bytes + kSectionAlignment - 1) / kSectionAlignment * kSectionAlignment;
+        if (a.sparse_index && i < main_layers)
+        {
+            const auto &idx = *a.sparse_index;
+            const std::uint64_t idx_offset = result.frame_bytes;
+            result.sections.push_back({idx_offset, static_cast<std::uint32_t>(idx.lead_bytes), static_cast<std::uint32_t>(idx.row_bytes), static_cast<std::uint32_t>(idx.row_tokens)});
+            layer.section.index_offset = idx_offset;
+            layer.section.index_row_bytes = static_cast<std::uint32_t>(idx.row_bytes);
+            layer.section.index_row_tokens = static_cast<std::uint32_t>(idx.row_tokens);
+            const std::uint64_t idx_bytes = idx.bytes(page_tokens);
+            result.frame_bytes += (idx_bytes + kSectionAlignment - 1) / kSectionAlignment * kSectionAlignment;
+        }
+        result.layers.push_back(layer);
     }
     return result;
 }

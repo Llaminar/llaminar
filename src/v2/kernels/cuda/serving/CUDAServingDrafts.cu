@@ -54,6 +54,62 @@ __device__ __forceinline__ void applyConvolution(const TracedState &s, float *st
     }
 }
 
+/** @brief Rolling row-major history [history, channels] (e.g. PLE token & conv histories), bit-exact 32-bit copy, 0-stack. */
+__device__ __forceinline__ void applyRowHistory(const TracedState &s, float *state, std::uint64_t first_row, std::uint32_t rows, std::uint32_t block)
+{
+    if (!rows) return;
+    const std::uint32_t of_block = static_cast<std::uint32_t>(kStateElements) / static_cast<std::uint32_t>(s.history);
+    auto *dst = reinterpret_cast<std::uint32_t *>(state);
+    const auto *src = reinterpret_cast<const std::uint32_t *>(s.trace);
+    const std::uint64_t channels = static_cast<std::uint64_t>(s.channels);
+    for (std::uint32_t channel = block * of_block + threadIdx.x;
+         channel < (block + 1u) * of_block && channel < static_cast<std::uint32_t>(s.channels);
+         channel += blockDim.x)
+    {
+        for (int i = 0; i < s.history; ++i)
+        {
+            const int src_row = static_cast<int>(rows) - s.history + i; // With rows >= 1, s.history + src_row = i + rows > i.
+            dst[static_cast<std::uint64_t>(i) * channels + channel] = src_row >= 0
+                ? src[(first_row + static_cast<std::uint64_t>(src_row)) * channels + channel]
+                : dst[static_cast<std::uint64_t>(s.history + src_row) * channels + channel];
+        }
+    }
+}
+
+/** @brief Modular group tail [history, channels] (e.g. QSA incomplete pool raw keys), zeroing trailing slots, 0-stack. */
+__device__ __forceinline__ void applyGroupedRowHistory(const TracedState &s, float *state, std::uint64_t first_row, std::uint32_t rows,
+    std::uint32_t first_position, std::uint32_t block)
+{
+    if (!rows) return;
+    const std::uint32_t of_block = static_cast<std::uint32_t>(kStateElements) / static_cast<std::uint32_t>(s.history);
+    auto *dst = reinterpret_cast<std::uint32_t *>(state);
+    const auto *src = reinterpret_cast<const std::uint32_t *>(s.trace);
+    const std::uint64_t channels = static_cast<std::uint64_t>(s.channels);
+    const int old_count = static_cast<int>(first_position % static_cast<std::uint32_t>(s.history));
+    const int total = old_count + static_cast<int>(rows);
+    const int keep_from = (total / s.history) * s.history;
+    const int new_count = total - keep_from;
+    for (std::uint32_t channel = block * of_block + threadIdx.x;
+         channel < (block + 1u) * of_block && channel < static_cast<std::uint32_t>(s.channels);
+         channel += blockDim.x)
+    {
+        for (int i = 0; i < s.history; ++i)
+        {
+            if (i < new_count)
+            {
+                const int idx = keep_from + i;
+                if (idx >= old_count)
+                    dst[static_cast<std::uint64_t>(i) * channels + channel] =
+                        src[(first_row + static_cast<std::uint64_t>(idx - old_count)) * channels + channel];
+            }
+            else
+            {
+                dst[static_cast<std::uint64_t>(i) * channels + channel] = 0u;
+            }
+        }
+    }
+}
+
 constexpr int kKeptLanes = 256;
 __global__ void keepRowsKernel(const serving_step::Window *window, serving_drafts::KeptRows k, int rows)
 {
@@ -95,8 +151,16 @@ __global__ void applySettledRows(const serving_step::Window *window, DraftBindin
     }
     const TracedState &s = d.states[low];
     float *state = s.bank + static_cast<std::uint64_t>(seat) * s.floats;
-    if (s.heads) applyRecurrence(s, state, first_row, last - first_row + 1u, block - s.first_block);
-    else applyConvolution(s, state, first_row, last - first_row + 1u, block - s.first_block);
+    const std::uint32_t count = last - first_row + 1u;
+    const std::uint32_t rel_block = block - s.first_block;
+    if (s.kind == serving_drafts::TracedStateKind::Recurrence || s.heads > 0)
+        applyRecurrence(s, state, first_row, count, rel_block);
+    else if (s.kind == serving_drafts::TracedStateKind::RowHistory)
+        applyRowHistory(s, state, first_row, count, rel_block);
+    else if (s.kind == serving_drafts::TracedStateKind::GroupedRowHistory)
+        applyGroupedRowHistory(s, state, first_row, count, window->position[first_row], rel_block);
+    else
+        applyConvolution(s, state, first_row, count, rel_block);
 }
 } // namespace
 

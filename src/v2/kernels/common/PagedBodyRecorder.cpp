@@ -62,6 +62,7 @@ public:
     const PagedBodyBinding &binding() const noexcept override { return b_; }
     std::string append(int, const float *, const float *, void *) override { return "a declared body cannot be recorded"; }
     std::string attend(int, const float *, float *, void *) override { return "a declared body cannot be recorded"; }
+    std::string markSparseAttended(int) override { return "a declared body cannot be recorded"; }
     bool complete() const noexcept override { return false; }
 
 private:

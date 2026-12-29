@@ -1061,7 +1061,8 @@ namespace llaminar2
         int first_seq_idx,
         const Qwen4ExpPredictorProjectionLayout *predictor_layout)
     {
-        if (predictor_layout && (device!=predictor_layout->device() || (constructsPooledKV() ?
+        const bool paged_serving = forward_input_construction_ && forward_input_construction_->paged_body != nullptr;
+        if (predictor_layout && (device!=predictor_layout->device() || ((constructsPooledKV() || paged_serving) ?
             predictor_layout->kvHeadStart()!=0 || predictor_layout->kvHeads()!=config_.n_kv_heads :
             !kv_cache || kv_cache->local_n_kv_heads()!=predictor_layout->kvHeads() ||
             kv_cache->kv_head_start()!=predictor_layout->kvHeadStart())))

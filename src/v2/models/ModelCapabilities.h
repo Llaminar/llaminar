@@ -200,7 +200,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
     if (architecture == "qwen35" || architecture == "qwen35moe")
         return {.packed_cpu_kv = true, .paged_gpu_kv = true, .paged_gpu_predictor = true};
     if (architecture == "qwen4exp")
-        return {.packed_cpu_kv = true};
+        return {.packed_cpu_kv = true, .paged_gpu_kv = true, .paged_gpu_predictor = true};
     if (architecture == kDeepSeekV4Architecture)
     {
         ModelCapabilities caps;

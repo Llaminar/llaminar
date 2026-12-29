@@ -622,6 +622,20 @@ namespace
             inv.A_log = fptr(decl_.rec.A_log);
             inv.dt_bias = fptr(decl_.rec.dt_bias);
             inv.recurrence_state = rec_state_;
+            inv.serving_seats = decl_.conv.serving_seats;
+            inv.conv_seat_stride = static_cast<std::size_t>(conv_state_size_);
+            inv.rec_seat_stride = static_cast<std::size_t>(rec_state_size);
+            inv.serving_request_count = decl_.conv.serving_seats ? std::max(1, decl_.conv.request_count) : 1;
+            inv.serving_width = decl_.conv.serving_seats
+                ? (decl_.conv.request_seq_len > 0 ? decl_.conv.request_seq_len : decl_.row_capacity / inv.serving_request_count)
+                : 0;
+            if (decl_.conv.serving_drafts)
+            {
+                inv.serving_conv_trace = conv_kernel ? conv_kernel->borrowedDraftTrace() : nullptr;
+                inv.serving_rec_trace = rec_kernel ? rec_kernel->borrowedDraftTrace() : nullptr;
+                require(inv.serving_conv_trace && inv.serving_rec_trace,
+                    "RetainedCUDAGroupedVerifierGDN serving drafts require bound conv and recurrence traces");
+            }
             inv.state_layout = decl_.rec.kernel->recurrenceStateLayout();
             inv.recurrence_state_snapshots = nullptr;
             inv.recurrence_compact_deltas = rec_snap_ ? static_cast<float *>(rec_snap_->data()) : nullptr;
@@ -700,6 +714,15 @@ namespace
                 mix(admission_->grid);
                 mix(reinterpret_cast<std::uintptr_t>(inv.live_rows));
                 mix(reinterpret_cast<std::uintptr_t>(inv.scratch));
+                mix(reinterpret_cast<std::uintptr_t>(inv.conv_state));
+                mix(reinterpret_cast<std::uintptr_t>(inv.recurrence_state));
+                mix(reinterpret_cast<std::uintptr_t>(inv.serving_seats));
+                mix(static_cast<std::uint64_t>(inv.conv_seat_stride));
+                mix(static_cast<std::uint64_t>(inv.rec_seat_stride));
+                mix(static_cast<std::uint64_t>(inv.serving_request_count));
+                mix(static_cast<std::uint64_t>(inv.serving_width));
+                mix(reinterpret_cast<std::uintptr_t>(inv.serving_conv_trace));
+                mix(reinterpret_cast<std::uintptr_t>(inv.serving_rec_trace));
                 mix(reinterpret_cast<std::uintptr_t>(inv.conv_state_snapshots));
                 mix(reinterpret_cast<std::uintptr_t>(inv.recurrence_compact_deltas));
                 mix(static_cast<std::uint64_t>(inv.hc_down.encoding));
@@ -1031,13 +1054,25 @@ bool lowerRetainedCUDAGroupedVerifierGDN(
     const auto &cp = conv_stage->getParams();
     const auto &rp = rec_stage->getParams();
     const auto &op = out_stage->getParams();
+    const bool is_serving = (cp.serving_seats != nullptr);
+    const int req_cnt = std::max(1, cp.request_count);
+    const int req_w = cp.request_seq_len > 0 ? cp.request_seq_len : (pp.m / req_cnt);
     if (cp.device_id != pp.device_id || rp.device_id != pp.device_id ||
         gn.device_id != pp.device_id || op.device_id != pp.device_id ||
-        cp.seq_len != pp.m || cp.request_count != 1 || cp.kernel_size != 4 ||
+        cp.seq_len != pp.m || cp.request_count != rp.request_count ||
+        (!is_serving && cp.request_count != 1) ||
+        (is_serving && (cp.request_count < 1 || req_cnt * req_w != pp.m || cp.request_seq_len != rp.request_seq_len)) ||
+        cp.kernel_size != 4 ||
         cp.channels != pp.n_qkv || (pp.n_qkv & 7) != 0 ||
         cp.input != pp.output_qkv || !cp.output || !cp.output_buffer_id || !cp.weight ||
+        cp.serving_seats != rp.serving_seats || cp.serving_drafts != rp.serving_drafts ||
+        (!is_serving && (cp.serving_drafts || rp.serving_drafts)) ||
+        (is_serving &&
+         (cp.verifier_state_capture_rows != 0 || rp.verifier_state_capture_rows != 0 ||
+          cp.speculative_state_slot_rows != 0 || rp.speculative_state_slot_rows != 0 ||
+          rp.gpu_retained_workspace.has_value())) ||
         dynamic_cast<const CUDAShortConvolution *>(cp.kernel) == nullptr ||
-        rp.seq_len != pp.m || rp.request_count != 1 || rp.d_k != 128 || rp.d_v != 128 ||
+        rp.seq_len != pp.m || rp.d_k != 128 || rp.d_v != 128 ||
         rp.n_heads != pp.n_a || rp.n_heads != pp.n_b || rp.n_heads <= 0 ||
         rp.n_heads * 128 != pp.n_z || (pp.n_z & 7) != 0 ||
         rp.n_k_heads <= 0 || 2 * rp.n_k_heads * 128 + rp.n_heads * 128 != pp.n_qkv ||

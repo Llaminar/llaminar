@@ -1973,6 +1973,15 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
         inv.hc_up_float.floating_weights != nullptr;
     const bool hc_up_is_quant = !hc_up_is_float &&
         inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * inv.hidden && inv.hc_up_weights.k == inv.low_rank;
+    const bool has_ring_kv = (inv.d_ring_head != nullptr);
+    const bool ring_kv_ok = has_ring_kv
+        ? (inv.d_cached_tokens != nullptr && inv.kv_token_capacity > 0 &&
+           inv.kv_keys_data != nullptr && inv.kv_values_data != nullptr &&
+           (static_cast<bool>(inv.replay_out) == static_cast<bool>(inv.row_params_out)))
+        : (inv.d_cached_tokens == nullptr && inv.kv_keys_data == nullptr &&
+           inv.kv_values_data == nullptr && inv.replay_out == nullptr &&
+           inv.row_params_out == nullptr && inv.transaction_prior_out == nullptr &&
+           !inv.qsa_query_ranking_only);
     if (inv.row_capacity <= 0 || inv.row_capacity > kMaxVerifierRows ||
         inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
@@ -1985,9 +1994,7 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
         !validProj(inv.wk, inv.local_kv_heads * 256, inv.hidden) ||
         !validProj(inv.wv, inv.local_kv_heads * 256, inv.hidden) ||
         !inv.Q || !inv.fa_gate || !inv.position_ids_device ||
-        !inv.d_ring_head || !inv.d_cached_tokens || inv.kv_token_capacity <= 0 ||
-        !inv.kv_keys_data || !inv.kv_values_data ||
-        (static_cast<bool>(inv.replay_out) != static_cast<bool>(inv.row_params_out)) ||
+        !ring_kv_ok ||
         !inv.scratch || inv.scratch_bytes < req_scratch)
     {
         throw std::invalid_argument("CUDAGroupedVerifierQSAPre received invalid operands or scratch");
@@ -2039,7 +2046,7 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
             isFloatOrQ8Proj(inv.hc_down) && hc_up_q8_or_float && inj_q8_or_float &&
             isFloatOrQ8Proj(inv.wq) && isFloatOrQ8Proj(inv.wk) && isFloatOrQ8Proj(inv.wv) &&
             key_q8_or_float && qry_q8_or_float;
-        if (float_q8_only)
+        if (float_q8_only && has_ring_kv)
         {
             mode = VerifierQSACodebookMode::FloatMixed;
             entry = detail::lookupVerifierQSAPreShardFloatEntry();
@@ -2075,6 +2082,7 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
         (inv.qsa_query_float.encoding == WeightEncoding::Absent &&
          inv.qsa_query_quant.weights.valid() && inv.qsa_query_quant.weights.codebook_id == 19u);
     const bool dense_fa_m1_base =
+        has_ring_kv &&
         (inv.row_capacity == 1) &&
         (inv.low_rank == 256 || inv.low_rank == 320) &&
         (static_cast<unsigned>(inv.hidden) <= kMaxM1Hidden) &&

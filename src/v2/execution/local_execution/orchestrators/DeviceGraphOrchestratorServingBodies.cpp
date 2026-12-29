@@ -200,7 +200,9 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
     return GraphBuildResult(std::move(graph), result);
 }
 
-bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::unique_ptr<ComputeGraph>> &owned)
+bool DeviceGraphOrchestrator::declareServingPredictorBodies(
+    std::vector<std::unique_ptr<ComputeGraph>> &owned,
+    std::vector<WorkspaceGraphParticipantRole> &roles)
 {
     if (!gpu_serving_->most_drafts) return true;
     void *const stream = explicitGPUStreamForOperation("serving_predictor_manifest");
@@ -226,6 +228,7 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::uni
             }
             declared_serving_bodies_.push_back(std::move(body));
             owned.push_back(std::make_unique<ComputeGraph>(std::move(result.graph())));
+            roles.push_back(piece ? WorkspaceGraphParticipantRole::Prefill : WorkspaceGraphParticipantRole::Decode);
             return true;
         };
         const int most_draft = static_cast<int>(serving_step::mostDrafting(gpu_serving_->bodyLimits()));
@@ -252,6 +255,7 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::uni
         }
         declared_serving_bodies_.push_back(std::move(body));
         owned.push_back(std::make_unique<ComputeGraph>(std::move(result.graph())));
+        roles.push_back(piece ? WorkspaceGraphParticipantRole::Prefill : WorkspaceGraphParticipantRole::Decode);
         return true;
     };
     const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); };
@@ -422,9 +426,17 @@ bool DeviceGraphOrchestrator::openGPUServingWindow()
     const auto started = std::chrono::steady_clock::now();
     try
     {
+        prepareRetainedStorageBinding();
+        ServingStorageBoundary storage{};
+        if (retained_storage_boundary_ && device_generation_storage_.control_device)
+        {
+            storage.boundary = retained_storage_boundary_;
+            storage.healthy = device_generation_storage_.control_device + sampling_math::kDeviceGenerationControlOk;
+            storage.error = device_generation_storage_.control_device + sampling_math::kDeviceGenerationControlErrorCode;
+        }
         auto window = std::make_unique<CUDAServingWindowDevice>(*gpu_serving_, GPUDeviceContextPool::instance().getNvidiaContext(state_.device_id.cuda_ordinal()),
             physical_memory_authority_, servingCodecParameters(),
-            *this, gpu_serving_recurrent_bank_.get());
+            *this, gpu_serving_recurrent_bank_.get(), PeerPushBinding{}, std::move(storage));
         reportGPUServingWindow(*window, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         gpu_serving_window_ = std::move(window);
         return true;

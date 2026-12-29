@@ -728,8 +728,7 @@ std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile) { return p
 /** @return Decode rows that the GPU kernels of the model take in one launch. */
 std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
 {
-    (void)profile;
-    return serving_step::kMaxBodyRows;
+    return profile.flash_next ? 16u : serving_step::kMaxBodyRows;
 }
 /** @return Rows of the largest body of a GPU serving session for several requests. */
 std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const GPUServingRequest &request)
@@ -848,7 +847,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .batch_size = cfg.batch_size,
             .resident_graph_rows = ngramActivationRows(profile, cfg),
             .context_tokens = cfg.max_seq_len > 0 ? cfg.max_seq_len : profile.max_seq_len,
-            .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && profile.deepseek_v4),
+            .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (profile.deepseek_v4 || profile.flash_next)),
             .local_d_ff = dff,
             .local_n_heads = heads,
             .local_n_kv_heads = kv,
@@ -1125,7 +1124,41 @@ PagedKVInstancePlan MemoryPlanner::planGPUServingLowerTier(const ModelMemoryProf
     const auto before = mandatory.build();
 
     auto limits = *request.lower_tier;
-    const std::size_t remaining = before.remainingBytes(), budget = limits.pool_cap_bytes ? std::min(limits.pool_cap_bytes, remaining) : remaining;
+    const auto host_ngram_reserve = [&]() -> std::size_t {
+        std::size_t reserve = cfg.post_plan_host_admission_reserve_bytes;
+        if (ownsNgramLookup(profile, cfg) && !cfg.ngram_table_placement)
+        {
+            const ImmutableRowTablePolicy ngram_pol =
+                cfg.ngram_execution_policy.value_or(ImmutableRowTablePolicy{});
+            std::optional<ImmutableRowStorage> host_storage;
+            switch (ngram_pol.storage)
+            {
+            case ImmutableRowStoragePreference::Automatic:
+            case ImmutableRowStoragePreference::MemoryMapped:
+                host_storage = ImmutableRowStorage::MemoryMapped;
+                break;
+            case ImmutableRowStoragePreference::RAM:
+                host_storage = ImmutableRowStorage::RAM;
+                break;
+            case ImmutableRowStoragePreference::VRAM:
+            case ImmutableRowStoragePreference::HostAdaptiveRAMSSD:
+            case ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD:
+                break;
+            }
+            if (host_storage)
+            {
+                const auto concrete = ImmutableRowTableStoragePolicy::forStorage(
+                    *host_storage, ngram_pol.window_bytes, ngram_pol.window_count);
+                reserve = checkedAdd(reserve,
+                    ImmutableRowTable::physicalBytesForNativeExtent(ngramExtent(profile).nativeBytes(), concrete),
+                    "GPU serving lower-tier host ngram reserve");
+            }
+        }
+        return reserve;
+    }();
+    const std::size_t raw_remaining = before.remainingBytes();
+    const std::size_t remaining = raw_remaining > host_ngram_reserve ? (raw_remaining - host_ngram_reserve) : 0u;
+    const std::size_t budget = limits.pool_cap_bytes ? std::min(limits.pool_cap_bytes, remaining) : remaining;
     const std::size_t seats = session.seats, records = seats + limits.idle_prefixes;
     const bool terminal = cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On;
     const std::size_t terminal_rows = terminal ? std::min(records, seats + budget / 64 / logits) : 0u;
@@ -1141,7 +1174,7 @@ PagedKVInstancePlan MemoryPlanner::planGPUServingLowerTier(const ModelMemoryProf
     if (kept >= budget)
         throw PhysicalMemoryCapacityExhausted("The RAM of the prefix cache (" + std::to_string(budget >> 20) + " MiB) cannot hold the recurrent states and logits of " +
             std::to_string(seats) + " requests (" + std::to_string(kept >> 20) + " MiB); raise --prefix-cache-ram-budget-mb, lower --parallel, or use --prefix-cache-storage device");
-    if (limits.pool_cap_bytes) limits.pool_cap_bytes = budget - kept;
+    if (limits.pool_cap_bytes || host_ngram_reserve) limits.pool_cap_bytes = budget - kept;
     PhysicalMemoryBOMBuilder with_states(before);
     if (kept) with_states.add(PhysicalMemoryOwner::PrefixHostTier, kept);
 
@@ -1175,6 +1208,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
     int packed_kv_heads = 0, packed_mtp_kv_heads = 0; ///< Heads whose K and V the pages of a packed serving participant hold.
     std::optional<GPUServingAttention> gpu_serving_attention; ///< What the pages of a serving session on a GPU hold.
     std::optional<ModelServingState> gpu_serving_own_state;   ///< Instead of it, for a model that keeps its attention state itself.
+    GPUServingSparseSeatState gpu_sparse_seat_state{};        ///< Sparse QSA/PLE per-seat state (Qwen4Exp) alongside GDN.
     int gpu_serving_cards = 0;                                ///< Participants of the session; each has the same share of every layer.
     std::size_t gpu_seat_state_bytes = 0;                     ///< Recurrent state of one of its seats, in one image.
     int gpu_seat_state_layers = 0;
@@ -1821,7 +1855,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 .cuda_arrival_owners = std::move(arrival),
             };
             if (cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels &&
-                profile.flash_next.has_value() && cfg.total_shards == 1)
+                profile.flash_next.has_value() && cfg.total_shards == 1 && !cfg.gpu_serving_request)
             {
                 // Single-GPU CUDA QFN executes all main forwards in persistent
                 // megakernels (capture-enforced as BoundedMegakernel by
@@ -2332,23 +2366,41 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 gpu_serving_attention = {
                     .family = persistent_state.live_recurrent_state_bytes ? KVCacheFamily::Hybrid : KVCacheFamily::AttentionOnly,
                     .format = parseKVStorageFormat(cfg.kv_precision), .layers = persistent_state.main_full_attention_layers,
-                    .query_heads = local_query_heads, .kv_heads = local_kv_heads, .head_dim = profile.head_dim};
+                    .query_heads = local_query_heads, .kv_heads = local_kv_heads, .head_dim = profile.head_dim,
+                    .predictor_layers = serving->drafts ? 1 : 0,
+                    .sparse_index = profile.sparseServingState() ? std::optional{profile.sparseServingState()->index} : std::nullopt};
                 kv_cache_bytes = 0;
                 sequence_metadata_bytes = 0;
                 gpu_seat_state_layers = persistent_state.main_gdn_layers;
                 gpu_seat_state_bytes = gpu_seat_state_layers ? persistent_state.prefix_hybrid_device_state_bytes : 0u;
                 live_recurrent_state_bytes = checkedMultiply(live_recurrent_state_bytes, static_cast<std::size_t>(serving->seats),
                     "recurrent state of the serving seats");
+                gpu_sparse_seat_state = {};
+                if (profile.flash_next)
+                {
+                    const auto &fn = *profile.flash_next;
+                    gpu_sparse_seat_state.sparse_layers = static_cast<int>(std::ranges::count_if(
+                        fn.sparse_decoder_layers,
+                        [&](auto layer) { return static_cast<int>(layer) < profile.mainLayerCount(); }));
+                    gpu_sparse_seat_state.pool_size = static_cast<int>(fn.compression_ratio);
+                    gpu_sparse_seat_state.index_dim = 128;
+                    gpu_sparse_seat_state.residual_width = static_cast<int>(fn.residual_width);
+                    gpu_sparse_seat_state.ple_conv_history = static_cast<int>(fn.ple_convolution_history);
+                    gpu_sparse_seat_state.ple_token_history = static_cast<int>(fn.ple_hash_history_tokens);
+                    gpu_seat_state_bytes += gpu_sparse_seat_state.seatBytes();
+                    live_recurrent_state_bytes += GPUServingRecurrentStateBank::sparseBytes(serving->seats, gpu_sparse_seat_state);
+                }
                 if (serving->drafts)
                 {
                     if (!gpu_seat_state_layers) throw std::invalid_argument("The predictor of a model without recurrent state has no serving bodies on a GPU");
                     // The predictor has one attention layer. Its rows are one more section of each page, and the hidden row before the next token belongs to the state of a seat.
+                    const int hidden_w = profile.flash_next ? static_cast<int>(profile.flash_next->residual_width) : profile.d_model;
                     gpu_serving_attention->layers += 1;
-                    gpu_seat_state_bytes += static_cast<std::size_t>(profile.d_model) * sizeof(float);
+                    gpu_seat_state_bytes += static_cast<std::size_t>(hidden_w) * sizeof(float);
                     const auto geometry = HybridGDNStateGeometry::resolve(profile.n_heads, 0, local_query_heads, profile.gdn_group_count, profile.gdn_time_step_rank,
                         profile.gdn_state_size, profile.gdn_inner_size, profile.gdn_conv_kernel_size);
                     live_recurrent_state_bytes += GPUServingRecurrentStateBank::draftBytes(geometry, gpu_seat_state_layers, profile.gdn_conv_kernel_size, serving->seats,
-                        {.hidden_width = profile.d_model, .rows = static_cast<int>(servingBodyRows(profile, *serving))});
+                        {.hidden_width = hidden_w, .rows = static_cast<int>(servingBodyRows(profile, *serving))}, gpu_sparse_seat_state);
                 }
                 }
             }
@@ -2816,7 +2868,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         cfg.mtp_enabled
                             ? cfg.mtp_target_query_rows
                             : 0,
-                    .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && profile.deepseek_v4),
+                    .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (profile.deepseek_v4 || profile.flash_next)),
                     .seat_recurrent_state = cfg.gpu_serving_request.has_value(),
                     .generation_request_capacity = cfg.generation_request_capacity,
                     .gpu_gdn_retention = gdn_retained,
@@ -3708,7 +3760,15 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 other.lower_tier.has_value() != request.lower_tier.has_value() || card.prefix_cache.enabled != cfg.prefix_cache.enabled ||
                 card.prefix_cache.device_budget_bytes != cfg.prefix_cache.device_budget_bytes || rowOf(card).max_seq_len() != rowOf(cfg).max_seq_len())
                 throw std::invalid_argument("The cards of a GPU serving session have different requests");
-            left = std::min(left, rowOf(card).bom().remainingBytes());
+            std::size_t card_left = rowOf(card).bom().remainingBytes();
+            if (ownsNgramLookup(profile, card) && !card.ngram_table_placement &&
+                card.ngram_execution_policy && !card.ngram_execution_policy->isFixedHeadSharded() &&
+                card.ngram_execution_policy->storage == ImmutableRowStoragePreference::VRAM)
+            {
+                const std::size_t ngram_vram = ngramExtent(profile).nativeBytes();
+                card_left = card_left > ngram_vram ? (card_left - ngram_vram) : 0u;
+            }
+            left = std::min(left, card_left);
         }
         const int context = rowOf(cfg).max_seq_len();
         GPUServingGeometry session;
@@ -3723,9 +3783,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.records_logits = request.records_logits;
         session.reuses_prefixes = cfg.prefix_cache.enabled;
         session.state_bytes = gpu_seat_state_bytes;
-        session.state_spans = static_cast<std::uint32_t>(gpu_seat_state_layers) * (profile.gdn_conv_kernel_size > 1 ? 2u : 1u);
+        session.state_spans = static_cast<std::uint32_t>(gpu_seat_state_layers) * (profile.gdn_conv_kernel_size > 1 ? 2u : 1u)
+            + static_cast<std::uint32_t>(gpu_sparse_seat_state.spanCount());
         session.most_drafts = static_cast<std::uint32_t>(request.drafts);
-        session.hidden_width = request.drafts ? static_cast<std::uint32_t>(profile.d_model) : 0u;
+        session.hidden_width = request.drafts ? static_cast<std::uint32_t>(profile.flash_next ? profile.flash_next->residual_width : profile.d_model) : 0u;
         session.state_spans += request.drafts != 0;
         if (gpu_serving_own_state)
         {

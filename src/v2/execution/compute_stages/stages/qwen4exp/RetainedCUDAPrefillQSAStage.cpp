@@ -194,15 +194,24 @@ namespace
         Qwen4ExpPrimitiveStage::ResidualRead read;
 
         FusedQKVGEMMStage::Params qkv;
-        QGateSplitStage::Params split;
+        std::optional<QGateSplitStage::Params> split;
         std::optional<QKNormStage::Params> q_norm;
         std::optional<QKNormStage::Params> k_norm;
         RoPEStage::Params rope;
-        QwenSparseAttentionStage::Params replay_stage;
-        KVCacheAppendStage::Params kv_append;
+        std::optional<QwenSparseAttentionStage::Params> replay_stage;
+        std::optional<KVCacheAppendStage::Params> kv_append;
         GEMMStage::Params key_proj;
         std::optional<GEMMStage::Params> query_proj;
         bool terminal_row_only = false;
+        int local_q_heads = 0;
+        int local_kv_heads = 0;
+        TensorBase *q_out = nullptr;
+        BufferId q_out_id = BufferId::Q_PROJ;
+        TensorBase *gate_out = nullptr;
+        BufferId gate_out_id = BufferId::FA_GATE;
+        const ITensor *q_norm_gamma = nullptr;
+        const ITensor *k_norm_gamma = nullptr;
+        float qk_norm_eps = 1e-6f;
     };
 
     class RetainedCUDAPrefillQSAPreStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
@@ -249,8 +258,8 @@ namespace
             const std::size_t uM = static_cast<std::size_t>(decl_.row_capacity);
             const std::size_t uH = static_cast<std::size_t>(decl_.hidden);
             const std::size_t uR = static_cast<std::size_t>(decl_.low_rank);
-            const std::size_t q_elems = static_cast<std::size_t>(decl_.split.n_heads) * kHeadDim;
-            const std::size_t kv_elems = static_cast<std::size_t>(decl_.kv_append.kv_cache->local_n_kv_heads()) * kHeadDim;
+            const std::size_t q_elems = static_cast<std::size_t>(decl_.local_q_heads) * kHeadDim;
+            const std::size_t kv_elems = static_cast<std::size_t>(decl_.local_kv_heads) * kHeadDim;
 
             auto addIn = [&](TensorBase *t, BufferId id, std::size_t off, std::size_t bytes) {
                 require(t != nullptr, "RetainedCUDAPrefillQSAPre input tensor missing");
@@ -282,11 +291,14 @@ namespace
                 if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&decl_.hc_rows.liveRows->value))
                     addIn(b->tensor, b->buffer, b->byteOffset, sizeof(std::int32_t));
             }
-            const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage.operation);
-            if (const auto *pos_in = std::get_if<Qwen4ExpIntInput>(&prep.positionIds))
+            if (decl_.replay_stage)
             {
-                if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&pos_in->value))
-                    addIn(b->tensor, b->buffer, b->byteOffset, uM * sizeof(std::int32_t));
+                const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage->operation);
+                if (const auto *pos_in = std::get_if<Qwen4ExpIntInput>(&prep.positionIds))
+                {
+                    if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&pos_in->value))
+                        addIn(b->tensor, b->buffer, b->byteOffset, uM * sizeof(std::int32_t));
+                }
             }
 
             if (!skip_hc_prefix_)
@@ -304,19 +316,23 @@ namespace
             }
 
             idx_q_ = outputs_.size();
-            addOut(dynamic_cast<TensorBase *>(decl_.split.output_q), *decl_.split.output_q_buffer_id, 0, uM * q_elems * sizeof(float));
+            addOut(decl_.q_out, decl_.q_out_id, 0, uM * q_elems * sizeof(float));
             idx_gate_ = outputs_.size();
-            addOut(dynamic_cast<TensorBase *>(decl_.split.output_gate), *decl_.split.output_gate_buffer_id, 0, uM * q_elems * sizeof(float));
+            addOut(decl_.gate_out, decl_.gate_out_id, 0, uM * q_elems * sizeof(float));
             idx_k_ = outputs_.size();
             addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_k), *decl_.qkv.output_k_buffer_id, 0, uM * kv_elems * sizeof(float));
             idx_v_ = outputs_.size();
             addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_v), *decl_.qkv.output_v_buffer_id, 0, uM * kv_elems * sizeof(float));
-            idx_replay_ = outputs_.size();
-            addOut(decl_.replay_stage.replay.tensor, decl_.replay_stage.replay.buffer,
-                decl_.replay_stage.replay.byteOffset, sizeof(llaminar2::qwen4exp::QwenSparseReplay));
-            idx_row_params_ = outputs_.size();
-            addOut(prep.rowParameters->tensor, prep.rowParameters->buffer,
-                prep.rowParameters->byteOffset, uM * sizeof(llaminar2::attention::AttentionDeviceParams));
+            if (decl_.replay_stage)
+            {
+                const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage->operation);
+                idx_replay_ = outputs_.size();
+                addOut(decl_.replay_stage->replay.tensor, decl_.replay_stage->replay.buffer,
+                    decl_.replay_stage->replay.byteOffset, sizeof(llaminar2::qwen4exp::QwenSparseReplay));
+                idx_row_params_ = outputs_.size();
+                addOut(prep.rowParameters->tensor, prep.rowParameters->buffer,
+                    prep.rowParameters->byteOffset, uM * sizeof(llaminar2::attention::AttentionDeviceParams));
+            }
             idx_key_ = outputs_.size();
             addOut(dynamic_cast<TensorBase *>(decl_.key_proj.C), *decl_.key_proj.c_buffer_id, 0, uM * 128u * sizeof(float));
             if (decl_.query_proj)
@@ -326,10 +342,10 @@ namespace
             }
 
             weights_.push_back(const_cast<TensorBase *>(decl_.branch_norm.gain.tensor));
-            if (decl_.q_norm && decl_.q_norm->gamma)
-                weights_.push_back(const_cast<TensorBase *>(dynamic_cast<const TensorBase *>(decl_.q_norm->gamma)));
-            if (decl_.k_norm && decl_.k_norm->gamma)
-                weights_.push_back(const_cast<TensorBase *>(dynamic_cast<const TensorBase *>(decl_.k_norm->gamma)));
+            if (decl_.q_norm_gamma)
+                weights_.push_back(const_cast<TensorBase *>(dynamic_cast<const TensorBase *>(decl_.q_norm_gamma)));
+            if (decl_.k_norm_gamma)
+                weights_.push_back(const_cast<TensorBase *>(dynamic_cast<const TensorBase *>(decl_.k_norm_gamma)));
         }
 
         ComputeStageType type() const override { return ComputeStageType::GEMM_FUSED_QKV; }
@@ -452,37 +468,60 @@ namespace
                 return tb ? static_cast<const float *>(tb->gpu_data_ptr()) : nullptr;
             };
 
-            const auto &kva = decl_.kv_append;
-            const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
-            const attention::AttentionKeyCachePolicy kv_key_policy{
-                .encoding = decl_.rope.skip_k
-                                ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
-                                : attention::AttentionKeyCacheEncoding::PostRotary,
-                .rope_theta = decl_.rope.theta_base,
-                .partial_rotary_factor = decl_.rope.partial_rotary_factor,
-            };
-            if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
-                kva.kv_cache->configureQ81KeyCachePolicy(kv_key_policy);
-            const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
-                kva.layer_idx, kva.seq_idx, row_params_ptr, kv_key_policy, stream);
-            const bool is_q8_1_kv =
-                (kv_view.keys.codec == TensorType::Q8_1 && kv_view.values.codec == TensorType::Q8_1);
-            require(((kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16) ||
-                     is_q8_1_kv) &&
-                    kv_view.keys.data && kv_view.values.data &&
-                    kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
-                    kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
-                "RetainedCUDAPrefillQSAPre requires native FP16 or Q8_1 ring KV banks");
-
-            int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
-            int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
-            require(ring_head && cached_tokens, "RetainedCUDAPrefillQSAPre missing canonical KV ring cursors");
+            void *kv_keys_data = nullptr;
+            void *kv_values_data = nullptr;
+            std::size_t kv_token_stride_bytes = 0;
+            std::size_t kv_head_stride_bytes = 0;
+            bool is_q8_1_kv = false;
+            llaminar2::kv_hadamard::KVHadamardBasis kv_k_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
+            llaminar2::kv_hadamard::KVHadamardBasis kv_v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
+            int *ring_head = nullptr;
+            int *cached_tokens = nullptr;
+            int kv_token_capacity = 0;
+            const std::int32_t *kv_live_rows_fallback = nullptr;
+            if (decl_.kv_append)
+            {
+                const auto &kva = *decl_.kv_append;
+                kv_live_rows_fallback = kva.request_sequence_lengths_device;
+                const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
+                const attention::AttentionKeyCachePolicy kv_key_policy{
+                    .encoding = decl_.rope.skip_k
+                                    ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                                    : attention::AttentionKeyCacheEncoding::PostRotary,
+                    .rope_theta = decl_.rope.theta_base,
+                    .partial_rotary_factor = decl_.rope.partial_rotary_factor,
+                };
+                if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+                    kva.kv_cache->configureQ81KeyCachePolicy(kv_key_policy);
+                const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
+                    kva.layer_idx, kva.seq_idx, row_params_ptr, kv_key_policy, stream);
+                is_q8_1_kv = (kv_view.keys.codec == TensorType::Q8_1 && kv_view.values.codec == TensorType::Q8_1);
+                require(((kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16) ||
+                         is_q8_1_kv) &&
+                        kv_view.keys.data && kv_view.values.data &&
+                        kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
+                        kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
+                    "RetainedCUDAPrefillQSAPre requires native FP16 or Q8_1 ring KV banks");
+                kv_keys_data = const_cast<void *>(kv_view.keys.data);
+                kv_values_data = const_cast<void *>(kv_view.values.data);
+                kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
+                kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+                if (is_q8_1_kv)
+                {
+                    kv_k_hadamard_basis = kv_view.keys.q81_hadamard_basis;
+                    kv_v_hadamard_basis = kv_view.values.q81_hadamard_basis;
+                }
+                ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
+                cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
+                require(ring_head && cached_tokens, "RetainedCUDAPrefillQSAPre missing canonical KV ring cursors");
+                kv_token_capacity = kva.kv_cache->max_seq_len();
+            }
 
             const int H = decl_.hidden;
             const int R = decl_.low_rank;
             native::PrefillQSAPreInvocation inv{};
             inv.row_capacity = decl_.row_capacity;
-            inv.live_rows = resolveLiveRowsDevicePtr(decl_.hc_rows.liveRows, kva.request_sequence_lengths_device, device());
+            inv.live_rows = resolveLiveRowsDevicePtr(decl_.hc_rows.liveRows, kv_live_rows_fallback, device());
             inv.hidden = H;
             inv.low_rank = R;
             inv.hc_eps = decl_.hc_eps;
@@ -547,42 +586,46 @@ namespace
             inv.K = static_cast<float *>(outPtr(idx_k_));
             inv.V = static_cast<float *>(outPtr(idx_v_));
             inv.qsa_key_out = static_cast<float *>(outPtr(idx_key_));
-            inv.q_norm_gamma = decl_.q_norm ? weightPtr(decl_.q_norm->gamma) : nullptr;
-            inv.k_norm_gamma = decl_.k_norm ? weightPtr(decl_.k_norm->gamma) : nullptr;
-            inv.qk_norm_eps = decl_.q_norm ? decl_.q_norm->eps : (decl_.k_norm ? decl_.k_norm->eps : 1e-6f);
-            inv.local_q_heads = decl_.split.n_heads;
-            inv.local_kv_heads = kva.kv_cache->local_n_kv_heads();
+            inv.q_norm_gamma = decl_.q_norm_gamma ? weightPtr(decl_.q_norm_gamma) : nullptr;
+            inv.k_norm_gamma = decl_.k_norm_gamma ? weightPtr(decl_.k_norm_gamma) : nullptr;
+            inv.qk_norm_eps = decl_.qk_norm_eps;
+            inv.local_q_heads = decl_.local_q_heads;
+            inv.local_kv_heads = decl_.local_kv_heads;
             inv.rotary_dim = std::max(8, static_cast<int>(std::lround(
                 static_cast<double>(kHeadDim) * static_cast<double>(decl_.rope.partial_rotary_factor))));
             inv.rope_neg_log_theta = -std::log(decl_.rope.theta_base);
             inv.skip_k_rope = decl_.rope.skip_k;
 
-            const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage.operation);
             if (decl_.rope.position_ids_device)
                 inv.position_ids_device = static_cast<const std::int32_t *>(decl_.rope.position_ids_device);
-            else if (const auto *pos_in = std::get_if<Qwen4ExpIntInput>(&prep.positionIds))
-                inv.position_ids_device = resolveLiveRowsDevicePtr(*pos_in, nullptr, device());
-            else if (const auto *contig = std::get_if<QwenSparseAttentionStage::PrepareReplay::ContiguousPositions>(&prep.positionIds))
-                inv.first_position = contig->first;
+            else if (decl_.replay_stage)
+            {
+                const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage->operation);
+                if (const auto *pos_in = std::get_if<Qwen4ExpIntInput>(&prep.positionIds))
+                    inv.position_ids_device = resolveLiveRowsDevicePtr(*pos_in, nullptr, device());
+                else if (const auto *contig = std::get_if<QwenSparseAttentionStage::PrepareReplay::ContiguousPositions>(&prep.positionIds))
+                    inv.first_position = contig->first;
+                else
+                    inv.first_position = decl_.rope.pos_offset;
+            }
             else
                 inv.first_position = decl_.rope.pos_offset;
 
             inv.d_ring_head = ring_head;
             inv.d_cached_tokens = cached_tokens;
-            inv.kv_token_capacity = kva.kv_cache->max_seq_len();
-            inv.kv_keys_data = const_cast<void *>(kv_view.keys.data);
-            inv.kv_values_data = const_cast<void *>(kv_view.values.data);
-            inv.kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
-            inv.kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+            inv.kv_token_capacity = kv_token_capacity;
+            inv.kv_keys_data = kv_keys_data;
+            inv.kv_values_data = kv_values_data;
+            inv.kv_token_stride_bytes = kv_token_stride_bytes;
+            inv.kv_head_stride_bytes = kv_head_stride_bytes;
             inv.kv_is_q8_1 = is_q8_1_kv;
-            inv.kv_k_hadamard_basis = is_q8_1_kv
-                ? kv_view.keys.q81_hadamard_basis
-                : llaminar2::kv_hadamard::KVHadamardBasis::None;
-            inv.kv_v_hadamard_basis = is_q8_1_kv
-                ? kv_view.values.q81_hadamard_basis
-                : llaminar2::kv_hadamard::KVHadamardBasis::None;
-            inv.replay_out = static_cast<llaminar2::qwen4exp::QwenSparseReplay *>(outPtr(idx_replay_));
-            inv.row_params_out = static_cast<llaminar2::attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
+            inv.kv_k_hadamard_basis = kv_k_hadamard_basis;
+            inv.kv_v_hadamard_basis = kv_v_hadamard_basis;
+            if (decl_.replay_stage)
+            {
+                inv.replay_out = static_cast<llaminar2::qwen4exp::QwenSparseReplay *>(outPtr(idx_replay_));
+                inv.row_params_out = static_cast<llaminar2::attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
+            }
             inv.terminal_row_only = decl_.terminal_row_only;
             inv.scratch = scratch_->data();
             inv.scratch_bytes = scratch_bytes;
@@ -947,41 +990,87 @@ bool lowerRetainedCUDAPrefillQSA(
     const auto *q_norm_stage = q_norm_node ? dynamic_cast<const QKNormStage *>(q_norm_node->stage.get()) : nullptr;
     const auto *k_norm_stage = k_norm_node ? dynamic_cast<const QKNormStage *>(k_norm_node->stage.get()) : nullptr;
 
-    if (!qkv_stage || !split_stage || !rope_stage || !replay_stage || !kva_stage || !key_stage)
+    if (!qkv_stage || !rope_stage || !key_stage)
         return false;
 
     const auto &qkv = qkv_stage->getParams();
-    const auto &sp = split_stage->getParams();
     const auto &rp = rope_stage->getParams();
-    const auto &rprep = replay_stage->getParams();
-    const auto *prep = std::get_if<QwenSparseAttentionStage::PrepareReplay>(&rprep.operation);
-    const auto &kva = kva_stage->getParams();
     const auto &kp = key_stage->getParams();
+    const bool paged_serving = (!kva_stage && !split_stage && !replay_stage && rp.attention_input.has_value());
+    if (!paged_serving && (!split_stage || !replay_stage || !kva_stage))
+        return false;
 
     const int M = qkv.m;
     const int H = qkv.k;
+    int local_q_heads = 0;
+    int local_kv_heads = 0;
+    TensorBase *q_out = nullptr;
+    BufferId q_out_id = BufferId::Q_PROJ;
+    TensorBase *gate_out = nullptr;
+    BufferId gate_out_id = BufferId::FA_GATE;
+    const ITensor *q_norm_gamma = nullptr;
+    const ITensor *k_norm_gamma = nullptr;
+    float qk_norm_eps = 1e-6f;
+    if (paged_serving)
+    {
+        const auto &ai = *rp.attention_input;
+        if (rp.seq_len != M || rp.head_dim != kHeadDim || rp.n_heads <= 0 || rp.n_kv_heads <= 0 ||
+            !rp.Q || !rp.q_buffer_id || !ai.gate || !ai.gate_buffer_id || !rp.position_ids_device ||
+            qkv.n_q != rp.n_heads * 2 * kHeadDim ||
+            qkv.n_k != rp.n_kv_heads * kHeadDim ||
+            qkv.n_v != rp.n_kv_heads * kHeadDim)
+            return false;
+        local_q_heads = rp.n_heads;
+        local_kv_heads = rp.n_kv_heads;
+        q_out = dynamic_cast<TensorBase *>(rp.Q);
+        q_out_id = *rp.q_buffer_id;
+        gate_out = dynamic_cast<TensorBase *>(ai.gate);
+        gate_out_id = *ai.gate_buffer_id;
+        q_norm_gamma = ai.q_gamma;
+        k_norm_gamma = ai.k_gamma;
+        qk_norm_eps = ai.eps;
+    }
+    else
+    {
+        const auto &sp = split_stage->getParams();
+        const auto &rprep = replay_stage->getParams();
+        const auto *prep = std::get_if<QwenSparseAttentionStage::PrepareReplay>(&rprep.operation);
+        const auto &kva = kva_stage->getParams();
+        if (sp.seq_len != M || sp.head_dim != kHeadDim || sp.n_heads <= 0 ||
+            qkv.n_q != sp.n_heads * 2 * kHeadDim ||
+            !sp.output_q || !sp.output_q_buffer_id || !sp.output_gate || !sp.output_gate_buffer_id ||
+            !prep || !prep->rowParameters || rprep.rowCapacity != M ||
+            !kva.kv_cache || !kva.kv_cache->isGraphCaptureReady() ||
+            !((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+               kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
+              (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
+               kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
+            kva.num_tokens != M || kva.batch_size != 1 ||
+            kva.append_semantics != KVCacheAppendSemantics::Standard ||
+            qkv.n_k != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
+            qkv.n_v != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
+            !kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx) ||
+            !kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx))
+            return false;
+        local_q_heads = sp.n_heads;
+        local_kv_heads = kva.kv_cache->local_n_kv_heads();
+        q_out = dynamic_cast<TensorBase *>(sp.output_q);
+        q_out_id = *sp.output_q_buffer_id;
+        gate_out = dynamic_cast<TensorBase *>(sp.output_gate);
+        gate_out_id = *sp.output_gate_buffer_id;
+        q_norm_gamma = q_norm_stage ? q_norm_stage->getParams().gamma : nullptr;
+        k_norm_gamma = k_norm_stage ? k_norm_stage->getParams().gamma : nullptr;
+        qk_norm_eps = q_norm_stage ? q_norm_stage->getParams().eps
+                                   : (k_norm_stage ? k_norm_stage->getParams().eps : 1e-6f);
+    }
     if (!qkv.device_id.is_cuda() || M <= 1 || H <= 0 || (H % 64) != 0 ||
         qkv.projection_set != AttentionProjectionSet::QueryKeyValue ||
         qkv.bias_q || qkv.bias_k || qkv.bias_v ||
         !qkv.prepared_store || !qkv.prepared_ref_q || !qkv.prepared_ref_k || !qkv.prepared_ref_v ||
         !qkv.input || !qkv.input_buffer_id || !qkv.output_k || !qkv.output_k_buffer_id ||
         !qkv.output_v || !qkv.output_v_buffer_id ||
-        sp.seq_len != M || sp.head_dim != kHeadDim || sp.n_heads <= 0 ||
-        qkv.n_q != sp.n_heads * 2 * kHeadDim ||
-        !sp.output_q || !sp.output_q_buffer_id || !sp.output_gate || !sp.output_gate_buffer_id ||
+        !q_out || !gate_out ||
         rp.Q_out || rp.K_out || rp.operand_set != RoPEOperandSet::QueryAndOptionalKey ||
-        !prep || !prep->rowParameters || rprep.rowCapacity != M ||
-        !kva.kv_cache || !kva.kv_cache->isGraphCaptureReady() ||
-        !((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
-           kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
-          (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
-           kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
-        kva.num_tokens != M || kva.batch_size != 1 ||
-        kva.append_semantics != KVCacheAppendSemantics::Standard ||
-        qkv.n_k != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
-        qkv.n_v != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
-        !kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx) ||
-        !kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx) ||
         kp.m != M || kp.n != 128 || kp.k != H || kp.bias || kp.bias_tensor ||
         !kp.prepared_store || !kp.prepared_ref || !kp.C || !kp.c_buffer_id || kp.A != qkv.input)
         return false;
@@ -1181,9 +1270,9 @@ bool lowerRetainedCUDAPrefillQSA(
         }
     }
 
-    if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+    if (!paged_serving && kva_stage->getParams().kv_cache->k_precision() == ActivationPrecision::Q8_1)
     {
-        kva.kv_cache->configureQ81KeyCachePolicy({
+        kva_stage->getParams().kv_cache->configureQ81KeyCachePolicy({
             .encoding = rp.skip_k
                             ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
                             : attention::AttentionKeyCacheEncoding::PostRotary,
@@ -1192,9 +1281,10 @@ bool lowerRetainedCUDAPrefillQSA(
         });
     }
 
+    const std::string pre_terminal_name = paged_serving ? rope_name : kv_append_name;
     PrefillQSAPreDecl pre_decl{
         .device = dev,
-        .terminal_name = kv_append_name,
+        .terminal_name = pre_terminal_name,
         .row_capacity = M,
         .hidden = H,
         .low_rank = dp.n,
@@ -1208,19 +1298,28 @@ bool lowerRetainedCUDAPrefillQSA(
         .hc_up = up,
         .read = *read_op,
         .qkv = qkv,
-        .split = sp,
+        .split = split_stage ? std::optional{split_stage->getParams()} : std::nullopt,
         .q_norm = q_norm_stage ? std::optional{q_norm_stage->getParams()} : std::nullopt,
         .k_norm = k_norm_stage ? std::optional{k_norm_stage->getParams()} : std::nullopt,
         .rope = rp,
-        .replay_stage = rprep,
-        .kv_append = kva,
+        .replay_stage = replay_stage ? std::optional{replay_stage->getParams()} : std::nullopt,
+        .kv_append = kva_stage ? std::optional{kva_stage->getParams()} : std::nullopt,
         .key_proj = kp,
         .query_proj = query_stage ? std::optional{query_stage->getParams()} : std::nullopt,
         .terminal_row_only = use_terminal_row_only,
+        .local_q_heads = local_q_heads,
+        .local_kv_heads = local_kv_heads,
+        .q_out = q_out,
+        .q_out_id = q_out_id,
+        .gate_out = gate_out,
+        .gate_out_id = gate_out_id,
+        .q_norm_gamma = q_norm_gamma,
+        .k_norm_gamma = k_norm_gamma,
+        .qk_norm_eps = qk_norm_eps,
     };
 
     const auto post_live_rows_input = pre_decl.hc_rows.liveRows;
-    const std::int32_t *post_live_rows_fallback = kva.request_sequence_lengths_device;
+    const std::int32_t *post_live_rows_fallback = kva_stage ? kva_stage->getParams().request_sequence_lengths_device : nullptr;
 
     bool pre_lowered = false;
     {
@@ -1234,14 +1333,14 @@ bool lowerRetainedCUDAPrefillQSA(
         members.push_back(composer.ref(region.read));
         if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
         members.push_back(composer.ref(qkv_name));
-        members.push_back(composer.ref(split_name));
+        if (split_stage) members.push_back(composer.ref(split_name));
         if (q_norm_stage) members.push_back(composer.ref(q_norm_name));
         if (k_norm_stage) members.push_back(composer.ref(k_norm_name));
-        members.push_back(composer.ref(rope_name));
-        members.push_back(composer.ref(replay_name));
+        if (!paged_serving) members.push_back(composer.ref(rope_name));
+        if (replay_stage) members.push_back(composer.ref(replay_name));
         members.push_back(composer.ref(key_proj_name));
         if (query_stage) members.push_back(composer.ref(query_proj_name));
-        GraphNodeRef pre_terminal = composer.ref(kv_append_name);
+        GraphNodeRef pre_terminal = composer.ref(pre_terminal_name);
         members.push_back(pre_terminal);
         try
         {

@@ -17,6 +17,9 @@
 #include "../qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.h"
 #endif
+#ifdef HAVE_CUDA
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.h"
+#endif
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../tensors/NativeQuantisedFormatInfo.h"
 #include "../../utils/DebugEnv.h"
@@ -403,6 +406,15 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
           (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
            forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition))) &&
         lowerRetainedROCmGroupedVerifierHCHead(graph, "hc_head_", "final_norm", dependency))
+    {
+        return terminal;
+    }
+#endif
+#ifdef HAVE_CUDA
+    if (device.is_cuda() && forward_input_construction_ &&
+        forward_input_construction_->paged_body != nullptr &&
+        rows <= 16 &&
+        lowerRetainedCUDAGroupedVerifierHCHead(graph, "hc_head_", "final_norm", dependency))
     {
         return terminal;
     }

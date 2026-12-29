@@ -56,11 +56,16 @@
 #include "execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCStage.h"
 #endif
 #ifdef HAVE_CUDA
+#include "execution/compute_stages/stages/qwen4exp/CUDAPagedSparseAttentionStage.h"
+#include "execution/compute_stages/stages/qwen4exp/CUDAServingPLEStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillQSAStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "kernels/common/PagedBodyRecorder.h"
+#include "kernels/common/SeatStateScope.h"
 #endif
 #include <algorithm>
 #include <bit>
@@ -97,6 +102,36 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
 {
     if(!forward_input_construction_)return;
     const auto &input=*forward_input_construction_;
+#ifdef HAVE_CUDA
+    if (input.paged_body && composition.device.is_cuda())
+    {
+        const int total_rows = input.batch_size * input.seq_len;
+        const bool piece = input.paged_body->binding().piece != nullptr;
+        const bool decode_equiv = !piece || total_rows <= kServingDecodeRows;
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        bool lowered_pre = false;
+        if (isGDNLayer(composition.layer))
+        {
+            lowered_pre = decode_equiv
+                ? lowerRetainedCUDAGroupedVerifierGDN(graph, layer_prefix + "gdn_proj", composition.input_boundary)
+                : lowerRetainedCUDAPrefillGDN(graph, layer_prefix + "gdn_proj", composition.input_boundary);
+        }
+        else
+        {
+            lowered_pre = decode_equiv
+                ? lowerRetainedCUDAGroupedVerifierQSA(graph, layer_prefix, composition.input_boundary)
+                : lowerRetainedCUDAPrefillQSA(graph, layer_prefix, composition.input_boundary, false, nullptr);
+        }
+        const bool lowered_post = decode_equiv
+            ? lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal)
+            : lowerCUDARetainedPrefillHCFFN(graph, composition.attention_terminal);
+        if (!lowered_pre)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        if (!lowered_post)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        return;
+    }
+#endif
     if (composition.device.is_gpu() &&
         input.execution_phase == ForwardExecutionPhase::Prefill &&
         (input.execution_role == ForwardExecutionRole::MainInference ||
@@ -1161,6 +1196,7 @@ Qwen4ExpEarlyCurrentHistory resolveQwen4ExpEarlyCurrentHistory(
 std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInvocationPrefix(
     ComputeGraph& graph,const ForwardInput& input,DeviceId device,ModelInvocationShape shape)
 {
+    if(input.paged_body)return std::make_unique<ModelInvocationPrefix>();
     const auto selected=resolveImmutableLookupInvocationSchedule(config_.ngram_lookup_schedule,input.execution_phase);
     if(!ownsPLE())return std::make_unique<ModelInvocationPrefix>();
     // Workspace sizing declares the original consumer geometry without borrowing
@@ -1338,6 +1374,7 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
 {
     const auto &ngram=config_.flash_next->ngrams();
     if(layer!=static_cast<int>(ngram.decoder_layer))return dependency;
+    if(input.paged_body)return addGPUServingLayerInput(graph,input,device,dependency);
     auto* early=dynamic_cast<EarlyPrefix*>(&invocationPrefix);
     auto* pooledEarly=dynamic_cast<PooledPrefix*>(&invocationPrefix);
     auto* residentEarly=dynamic_cast<ResidentPrefix*>(&invocationPrefix);
@@ -1549,6 +1586,167 @@ std::string Qwen4ExpGraph::addServingAttention(ComputeGraph &graph,const Attenti
     }
     return ready_state;
 }
+std::string Qwen4ExpGraph::addGPUServingLayerInput(ComputeGraph &graph,const ForwardInput &input,DeviceId device,
+    const std::string &dependency)
+{
+#ifdef HAVE_CUDA
+    auto *body=input.paged_body;
+    auto *bank=dynamic_cast<GPUServingRecurrentStateBank *>(input.gdn_live_state);
+    const auto *tokens=static_cast<const std::int32_t *>(input.token_ids_device);
+    if(!device.is_cuda() || !body || !bank || !tokens || !bank->pleTokenHistoryBank() || !bank->pleConvHistoryBank())
+        throw std::invalid_argument("GPU serving PLE requires CUDA, a paged body, device tokens, and per-seat PLE history banks");
+    const int layer=static_cast<int>(config_.flash_next->ngrams().decoder_layer);
+    const std::string prefix="layer"+std::to_string(layer)+"_ple_";
+    const auto &ngram=config_.flash_next->ngrams();
+    const int rows=input.batch_size*input.seq_len;
+    if(body->binding().rows!=rows)
+        throw std::invalid_argument("GPU serving PLE row count differs from paged body binding");
+    qwen4exp::NgramHashPolicy hash_policy;
+    std::copy(ngram.multipliers.begin(),ngram.multipliers.end(),hash_policy.multipliers.begin());
+    std::copy(ngram.head_vocab_sizes.begin(),ngram.head_vocab_sizes.end(),hash_policy.moduli.begin());
+    std::copy(ngram.head_offsets.begin(),ngram.head_offsets.end(),hash_policy.offsets.begin());
+    hash_policy.eosToken=ngram.hash_reset_token;
+    const Qwen4ExpStageRows stage_rows{rows,std::nullopt};
+    const auto &weights=layerWeightBindingsForGraph(layer).flash_next.ple;
+    const auto trunk=qwen4ExpTrunkBinding(buffers_.layer_buffers);
+    const auto ids=integer(BufferId::QFN_NGRAM_ROW_IDS);
+    const auto embedding=fp32(BufferId::QFN_PLE_EMBEDDING);
+    const auto key_buf=fp32(BufferId::QFN_PLE_KEY);
+    const auto value_buf=fp32(BufferId::QFN_PLE_VALUE);
+    const auto query_buf=fp32(BufferId::QFN_PLE_QUERY);
+    const auto gated_buf=fp32(BufferId::QFN_PLE_GATED);
+    const auto norm_buf=fp32(BufferId::QFN_PLE_NORMALIZED);
+    const bool decode_equiv=config_.usesMTPGroupedDecodeEquivalentRows() && rows>1;
+
+    const auto hash_node=prefix+"hash";
+    graph.addNode(hash_node,std::make_unique<CUDAServingPLEStage>(CUDAServingPLEStage::Params{
+        .device_id=device,.mpi_ctx=mpi_ctx_.get(),.body=body,
+        .operation=CUDAServingPLEStage::Hash{tokens,bank->pleTokenHistoryBank(),ids.tensor,ids.buffer,hash_policy}}),device);
+    if(!dependency.empty())graph.addDependency(hash_node,dependency);
+
+    auto lookup_storage=pleLookupStorage(input,device,stage_rows,nullptr);
+    auto *whole=std::get_if<ImmutableLookupStage::Storage>(&lookup_storage);
+    if(!whole)throw std::invalid_argument("Single-GPU serving PLE supports ResidentGPU or HostProvider ngram storage");
+    if(auto *gpu=std::get_if<ImmutableLookupStage::GPUStorage>(whole))
+        graph.setRetainedStorageBoundary(gpu->boundary);
+    const auto gather_node=prefix+"gather";
+    graph.addNode(gather_node,std::make_unique<ImmutableLookupStage>(ImmutableLookupStage::Params{
+        .device_id=device,.mpi_ctx=mpi_ctx_.get(),.rows=stage_rows,.ids=ids,.output=embedding,
+        .format=ggufToTensorType(ngram.table.type),.rowElements=static_cast<int>(ngram.row_elements),
+        .rowBytes=static_cast<std::size_t>(ngram.row_bytes),.storage=std::move(*whole)}),device);
+    graph.addDependency(gather_node,hash_node);
+
+    const auto add_proj=[&](const std::string &name,const WeightBinding *weight,Qwen4ExpFloatBinding out_buf,int width) {
+        const auto prepared=projection(weight,device);
+        prepared.requireGeometry(width,config_.d_model);
+        graph.addNode(name,ComputeStageFactory::createGEMM({
+            .device_id=device,.mpi_ctx=mpi_ctx_.get(),.A=embedding.tensor,.B=prepared.tensor(),.C=out_buf.tensor,
+            .m=rows,.n=width,.k=config_.d_model,.alpha=1.0f,.beta=0.0f,.transpose_B=false,
+            .a_buffer_id=embedding.buffer,.c_buffer_id=out_buf.buffer,
+            .force_decode_equivalent_verifier_prefill=decode_equiv,
+            .prepared_ref=prepared.ref(),.prepared_store=&prepared.store()}),device);
+        graph.addDependency(name,gather_node);
+    };
+    const auto key_node=prefix+"key",value_node=prefix+"value";
+    add_proj(key_node,weights.key,key_buf,4*config_.d_model);
+    add_proj(value_node,weights.value,value_buf,config_.d_model);
+
+    using Prim=Qwen4ExpPrimitiveStage;
+    const auto add_norm=[&](const std::string &name,Qwen4ExpFloatBinding in_b,const WeightBinding *g,Qwen4ExpFloatBinding out_b,const std::string &dep) {
+        graph.addNode(name,std::make_unique<Prim>(Prim::Params{
+            .device_id=device,.mpi_ctx=mpi_ctx_.get(),.rows=stage_rows,
+            .operation=Prim::BranchRMSNorm{config_.d_model,config_.rms_norm_eps,in_b,gain(g),out_b}}),device);
+        if(!dep.empty())graph.addDependency(name,dep);
+    };
+    const auto key_norm_node=prefix+"key_norm",query_norm_node=prefix+"query_norm",gate_node=prefix+"gate",conv_norm_node=prefix+"conv_norm";
+    add_norm(key_norm_node,key_buf,weights.key_norm,key_buf,key_node);
+    add_norm(query_norm_node,trunk,weights.query_norm,query_buf,dependency);
+
+    graph.addNode(gate_node,std::make_unique<Prim>(Prim::Params{
+        .device_id=device,.mpi_ctx=mpi_ctx_.get(),.rows=stage_rows,
+        .operation=Prim::PLEGate{config_.d_model,key_buf,query_buf,value_buf,gated_buf}}),device);
+    graph.addDependency(gate_node,key_norm_node);
+    graph.addDependency(gate_node,query_norm_node);
+    graph.addDependency(gate_node,value_node);
+
+    add_norm(conv_norm_node,gated_buf,weights.convolution_norm,norm_buf,gate_node);
+
+    const auto conv_node=prefix+"convolution";
+    graph.addNode(conv_node,std::make_unique<CUDAServingPLEStage>(CUDAServingPLEStage::Params{
+        .device_id=device,.mpi_ctx=mpi_ctx_.get(),.body=body,
+        .operation=CUDAServingPLEStage::Conv{config_.residualWidth(),norm_buf.tensor,bank->pleConvHistoryBank(),
+            gain(weights.convolution).tensor,gated_buf.tensor,trunk.tensor,trunk.tensor,
+            norm_buf.buffer,gated_buf.buffer,trunk.buffer,trunk.buffer}}),device);
+    graph.addDependency(conv_node,conv_norm_node);
+
+    const bool traced=body->binding().decode && body->binding().width>1;
+    const auto history_node=prefix+"history";
+    graph.addNode(history_node,std::make_unique<CUDAServingPLEStage>(CUDAServingPLEStage::Params{
+        .device_id=device,.mpi_ctx=mpi_ctx_.get(),.body=body,
+        .operation=CUDAServingPLEStage::History{config_.residualWidth(),tokens,norm_buf.tensor,norm_buf.buffer,
+            bank->pleTokenHistoryBank(),bank->pleConvHistoryBank(),
+            traced?bank->pleTokenHistoryTrace():nullptr,traced?bank->pleConvHistoryTrace():nullptr}}),device);
+    graph.addDependency(history_node,conv_node);
+    return history_node;
+#else
+    (void)graph;(void)input;(void)device;(void)dependency;
+    throw std::runtime_error("GPU serving PLE requires a CUDA build");
+#endif
+}
+std::string Qwen4ExpGraph::addGPUServingAttention(ComputeGraph &graph,const AttentionConsumerBinding &binding)
+{
+#ifdef HAVE_CUDA
+    const auto &input=modelForwardInput();
+    auto *body=input.paged_body;
+    auto *bank=dynamic_cast<GPUServingRecurrentStateBank *>(input.gdn_live_state);
+    if(!binding.device.is_cuda() || !body || !bank)
+        throw std::invalid_argument("GPU serving QSA requires CUDA, a paged body, and per-seat state bank");
+    const auto &weights=layerWeightBindingsForGraph(binding.modelLayer).flash_next.indexer;
+    const auto &mixers=config_.flash_next->mixers();
+    const auto sparse=static_cast<int>(std::count(mixers.begin(),mixers.begin()+binding.modelLayer,Qwen4ExpMixer::SparseAttention));
+    const int paged_layer=pooledKVLayer(binding.cacheLayer);
+    const bool decode_equiv=config_.usesMTPGroupedDecodeEquivalentRows() && binding.queryRows>1;
+    std::vector<std::string> ready{binding.preparedQueryReady,binding.nativeCacheReady};
+    const auto project=[&](const char *name,const WeightBinding *weight,BufferId output,int width) {
+        const auto prepared=projection(weight,binding.device);
+        prepared.requireGeometry(width,config_.d_model);
+        const auto node=binding.prefix+name;
+        graph.addNode(node,ComputeStageFactory::createGEMM({
+            .device_id=binding.device,.mpi_ctx=mpi_ctx_.get(),.A=&binding.projectionInput.tensor,.B=prepared.tensor(),.C=&tensor(output),
+            .m=binding.queryRows,.n=width,.k=config_.d_model,.alpha=1.0f,.beta=0.0f,.transpose_B=false,
+            .a_buffer_id=binding.projectionInput.buffer,.c_buffer_id=output,
+            .force_decode_equivalent_verifier_prefill=decode_equiv,
+            .prepared_ref=prepared.ref(),.prepared_store=&prepared.store()}),binding.device);
+        graph.addDependency(node,binding.projectionInputReady);
+        ready.push_back(node);
+    };
+    project("qsa_query_proj",weights.query,BufferId::QFN_QSA_QUERY,512);
+    project("qsa_key_proj",weights.key,BufferId::QFN_QSA_RAW_KEY,128);
+
+    const bool traced=body->binding().decode && body->binding().width>1;
+    const auto node=binding.prefix+"attention";
+    graph.addNode(node,std::make_unique<CUDAPagedSparseAttentionStage>(CUDAPagedSparseAttentionStage::Params{
+        .device_id=binding.device,.mpi_ctx=mpi_ctx_.get(),.body=body,.layer=paged_layer,
+        .block_capacity=static_cast<int>(tensor(BufferId::QFN_QSA_SCORES).cols()),
+        .Q=&binding.preparedQuery.tensor,.index_query=&tensor(BufferId::QFN_QSA_QUERY),
+        .raw_keys=&tensor(BufferId::QFN_QSA_RAW_KEY),.query_norm=gain(weights.query_norm).tensor,
+        .key_norm=gain(weights.key_norm).tensor,.norm_epsilon=config_.rms_norm_eps,.rope_theta=config_.rope_theta,
+        .partial_keys_bank=bank->qsaPartialKeysBank(sparse),
+        .partial_keys_trace=traced?bank->qsaPartialKeysTrace(sparse):nullptr,
+        .prepared_query=&tensor(BufferId::QFN_QSA_PREPARED_QUERY),.scores=&tensor(BufferId::QFN_QSA_SCORES),
+        .selected=&tensor(BufferId::QFN_QSA_SELECTED),.selected_count=&tensor(BufferId::QFN_QSA_SELECTED_COUNT),
+        .output=&binding.output.tensor,
+        .q_buffer_id=binding.preparedQuery.buffer,.index_query_buffer_id=BufferId::QFN_QSA_QUERY,
+        .raw_keys_buffer_id=BufferId::QFN_QSA_RAW_KEY,.prepared_query_buffer_id=BufferId::QFN_QSA_PREPARED_QUERY,
+        .scores_buffer_id=BufferId::QFN_QSA_SCORES,.selected_buffer_id=BufferId::QFN_QSA_SELECTED,
+        .selected_count_buffer_id=BufferId::QFN_QSA_SELECTED_COUNT,.output_buffer_id=binding.output.buffer}),binding.device);
+    for(const auto &dependency:ready)graph.addDependency(node,dependency);
+    return node;
+#else
+    (void)graph;(void)binding;
+    throw std::runtime_error("GPU serving QSA requires a CUDA build");
+#endif
+}
 std::string Qwen4ExpGraph::addModelAttentionPreparation(ComputeGraph &graph,const AttentionConsumerBinding &binding)
 {
     binding.requireLayerIdentity();
@@ -1556,7 +1754,7 @@ std::string Qwen4ExpGraph::addModelAttentionPreparation(ComputeGraph &graph,cons
         return {};
     binding.layerIdentity.requireSelectedConsumer();
     const auto &input=modelForwardInput();
-    if(!input.servingSeats().empty())return {}; // The position of a seat is the prefix of its step.
+    if(input.paged_body || !input.servingSeats().empty())return {}; // The position of a seat is the prefix of its step.
     if(!binding.cache || binding.requests!=1)
         throw std::invalid_argument("Flash Next sparse preparation requires an exact single-request native cache binding");
     (void)state(*binding.cache,input.device_state_publication_stream);
@@ -1583,6 +1781,7 @@ std::optional<std::string> Qwen4ExpGraph::addModelAttentionConsumer(ComputeGraph
         return {};
     binding.layerIdentity.requireSelectedConsumer();
     const auto &input=modelForwardInput();
+    if(input.paged_body)return addGPUServingAttention(graph,binding);
     if(!input.servingSeats().empty())return addServingAttention(graph,binding);
     if(!binding.cache || binding.requests!=1 || input.batch_size!=1)
         throw std::invalid_argument("Flash Next sparse consumer requires the supported canonical single-request lane");

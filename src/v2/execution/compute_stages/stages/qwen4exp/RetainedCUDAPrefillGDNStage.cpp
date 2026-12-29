@@ -491,6 +491,9 @@ namespace
             inv.A_log = fptr(decl_.rec.A_log);
             inv.dt_bias = fptr(decl_.rec.dt_bias);
             inv.recurrence_state = rec_state_;
+            inv.serving_seats = decl_.conv.serving_seats;
+            inv.conv_seat_stride = static_cast<std::size_t>(conv_state_size);
+            inv.rec_seat_stride = static_cast<std::size_t>(rec_state_size);
             inv.state_layout = decl_.rec.kernel->recurrenceStateLayout();
             inv.attn_output = mptr(decl_.rec.output);
             inv.ssm_norm_gamma = fptr(decl_.norm.gamma);
@@ -572,6 +575,9 @@ namespace
                 mix(workspace_id_);
                 mix(reinterpret_cast<std::uintptr_t>(inv.conv_state));
                 mix(reinterpret_cast<std::uintptr_t>(inv.recurrence_state));
+                mix(reinterpret_cast<std::uintptr_t>(inv.serving_seats));
+                mix(static_cast<std::uint64_t>(inv.conv_seat_stride));
+                mix(static_cast<std::uint64_t>(inv.rec_seat_stride));
                 mix(static_cast<std::uint64_t>(inv.hc_down.encoding));
                 mix(reinterpret_cast<std::uintptr_t>(inv.hc_down.quantised.payload));
                 mix(reinterpret_cast<std::uintptr_t>(inv.hc_down.floating_weights));
@@ -893,6 +899,7 @@ bool lowerRetainedCUDAPrefillGDN(
         cp.channels != pp.n_qkv || (pp.n_qkv & 7) != 0 ||
         cp.input != pp.output_qkv || !cp.output || !cp.output_buffer_id || !cp.weight ||
         cp.verifier_state_capture_rows != 0 || cp.speculative_state_slot_rows != 0 ||
+        cp.serving_drafts || rp.serving_drafts || cp.serving_seats != rp.serving_seats ||
         dynamic_cast<const CUDAShortConvolution *>(cp.kernel) == nullptr ||
         rp.seq_len != pp.m || rp.request_count != 1 || rp.d_k != 128 || rp.d_v != 128 ||
         rp.n_heads != pp.n_a || rp.n_heads != pp.n_b || rp.n_heads <= 0 ||

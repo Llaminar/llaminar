@@ -5,6 +5,7 @@
 #include "execution/config/GPUServingSelection.h"
 #include "execution/serving/GPUServingCodecTables.h"
 #include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
 
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
 #include "kernels/deepseek4/DeepSeekV4PagedEntries.h"
@@ -315,6 +316,11 @@ TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
     auto drafts = good;
     drafts.mtp = true;
     EXPECT_EQ(gpuServingRefusal(drafts), "") << "this predictor has serving bodies";
+    const GPUServingFacts qwen4{.serving = true, .cuda_cards = 1, .mtp = false, .architecture = "qwen4exp"};
+    EXPECT_EQ(gpuServingRefusal(qwen4), "");
+    auto qwen4_mtp = qwen4;
+    qwen4_mtp.mtp = true;
+    EXPECT_EQ(gpuServingRefusal(qwen4_mtp), "") << "qwen4exp predictor has serving bodies";
     refused([](auto &f) { f.architecture = "deepseek4"; }, "a single GPU");
     const GPUServingFacts cards{.serving = true, .cuda_cards = 2, .architecture = "deepseek4"};
     EXPECT_EQ(gpuServingRefusal(cards), "");
@@ -360,5 +366,89 @@ TEST(Test__GPUServingPages, BlockDrafterGeometryHasKeptRowsAndNoTracedStates)
     auto bad = g;
     bad.most_drafts = 0;
     EXPECT_NE(bad.refusal(), "");
+}
+
+/** @test Sparse QSA index sections sit beside main layers only, 256B-aligned without overlapping KV or predictor layers. */
+TEST(Test__GPUServingPages, SparseIndexSectionsSitBesideMainLayersOnly)
+{
+    for (const auto format : {KVStorageFormat::FP32, KVStorageFormat::FP16, KVStorageFormat::BF16, KVStorageFormat::Q8_1})
+    {
+        const GPUServingAttention a{
+            .family = KVCacheFamily::Hybrid, .format = format,
+            .layers = 5, .query_heads = 24, .kv_heads = 2, .head_dim = 256, .predictor_layers = 1,
+            .sparse_index = KVPageSection{.row_bytes = 128u * sizeof(float), .row_tokens = 4u}};
+        constexpr int kTokens = 64;
+        const auto pages = GPUServingPages::of(a, kTokens, DeviceId::cuda(0));
+        ASSERT_EQ(pages.layers.size(), 5u);
+        ASSERT_EQ(pages.sections.size(), 9u); // 5 KV sections + 4 main sparse index sections.
+        std::uint64_t end = 0;
+        for (const auto &s : pages.sections)
+        {
+            EXPECT_EQ(s.offset % 256, 0u);
+            EXPECT_GE(s.offset, end) << "sections overlap";
+            end = s.offset + s.lead_bytes + std::uint64_t(kTokens / s.row_tokens) * s.row_bytes;
+        }
+        EXPECT_LE(end, pages.frame_bytes);
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto &l = pages.layers[i];
+            const auto &idx = pages.sections[static_cast<std::size_t>(2 * i + 1)];
+            EXPECT_EQ(l.section.index_offset, idx.offset);
+            EXPECT_EQ(l.section.index_row_bytes, 512u);
+            EXPECT_EQ(l.section.index_row_tokens, 4u);
+            EXPECT_EQ(idx.lead_bytes, 0u);
+            EXPECT_EQ(idx.row_bytes, 512u);
+            EXPECT_EQ(idx.row_tokens, 4u);
+            auto sec = l.section;
+            auto *const base = reinterpret_cast<std::uint8_t *>(std::uintptr_t(1) << 40);
+            const serving_pages::PageEntry entries[2]{
+                serving_pages::PageEntry::make(serving_pages::PagePlace::Resident, 3),
+                serving_pages::PageEntry::make(serving_pages::PagePlace::Resident, 7)};
+            sec.pool = base;
+            sec.table = entries;
+            sec.frame_bytes = pages.frame_bytes;
+            sec.pages_per_request = 2;
+            EXPECT_EQ(reinterpret_cast<std::uint8_t *>(sec.indexRowOf(entries[0], 5)) - base,
+                      std::ptrdiff_t(3u * pages.frame_bytes + idx.offset + 5u * 512u));
+            EXPECT_EQ(reinterpret_cast<std::uint8_t *>(sec.indexRow(0, 16 + 2)) - base,
+                      std::ptrdiff_t(7u * pages.frame_bytes + idx.offset + 2u * 512u));
+        }
+        // Predictor layer has KV storage only, no sparse index.
+        EXPECT_EQ(pages.layers[4].section.index_offset, 0u);
+        EXPECT_EQ(pages.layers[4].section.index_row_bytes, 0u);
+        EXPECT_EQ(pages.layers[4].section.index_row_tokens, 0u);
+    }
+
+    // Invalid sparse index or predictor counts are refused.
+    GPUServingAttention bad{
+        .family = KVCacheFamily::Hybrid, .format = KVStorageFormat::FP16,
+        .layers = 2, .query_heads = 24, .kv_heads = 2, .head_dim = 256, .predictor_layers = 2,
+        .sparse_index = KVPageSection{.row_bytes = 512u, .row_tokens = 4u}};
+    EXPECT_THROW((void)GPUServingPages::of(bad, 64, DeviceId::cuda(0)), std::invalid_argument);
+    bad.predictor_layers = -1;
+    EXPECT_THROW((void)GPUServingPages::of(bad, 64, DeviceId::cuda(0)), std::invalid_argument);
+    bad.predictor_layers = 0;
+    bad.sparse_index->row_tokens = 3u; // 64 not divisible by 3
+    EXPECT_THROW((void)GPUServingPages::of(bad, 64, DeviceId::cuda(0)), std::invalid_argument);
+}
+
+/** @test Sparse QSA + PLE seat state extents and span counts match the bank geometry. */
+TEST(Test__GPUServingPages, SparseSeatStateExtentsAndSpans)
+{
+    GPUServingSparseSeatState empty{};
+    EXPECT_FALSE(empty.enabled());
+    EXPECT_EQ(empty.seatBytes(), 0u);
+    EXPECT_EQ(empty.spanCount(), 0u);
+    EXPECT_EQ(GPUServingRecurrentStateBank::sparseBytes(8, empty), 0u);
+
+    GPUServingSparseSeatState qfn{
+        .sparse_layers = 12, .pool_size = 4, .index_dim = 128,
+        .residual_width = 10240, .ple_conv_history = 9, .ple_token_history = 2, .ple_eos = 248044};
+    EXPECT_TRUE(qfn.enabled());
+    EXPECT_EQ(qfn.partialKeyFloatsPerLayer(), 512u);
+    const std::size_t want_seat = 12u * 512u * sizeof(float) + 2u * sizeof(std::int32_t) + 9u * 10240u * sizeof(float);
+    EXPECT_EQ(qfn.seatBytes(), want_seat);
+    EXPECT_EQ(qfn.spanCount(), 14u); // 12 QSA layers + 1 PLE tokens + 1 PLE conv.
+    EXPECT_GT(GPUServingRecurrentStateBank::sparseBytes(8, qfn), 8u * want_seat);
 }
 } // namespace

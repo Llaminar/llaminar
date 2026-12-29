@@ -29,8 +29,17 @@ namespace llaminar2
 {
 class GPUServingSeatStates;
 class IGPUGraphCapture;
+class IRetainedGraphStorageBoundary;
 class IWorkerGPUContext;
 class PhysicalMemoryAuthority;
+
+/** @brief Optional retained-storage boundary (e.g. Qwen4Exp off-GPU n-gram service) bound to a serving window. */
+struct ServingStorageBoundary
+{
+    std::shared_ptr<IRetainedGraphStorageBoundary> boundary; ///< Armed before window launch; closed in terminal fragment; awaited in finish().
+    std::int32_t *healthy = nullptr;                         ///< Device healthy flag (reset to 1 on openWindow; 0 aborts window).
+    std::int32_t *error = nullptr;                           ///< Device error code (reset to 0 on openWindow).
+};
 
 /** @brief What the report of a card in a group says besides the result. */
 struct ServingGroupReport
@@ -48,11 +57,12 @@ public:
      * @param codec What anchored KV codecs need from the model.
      * @param source Outlives the window. @param recurrent State of the seats besides their pages, or null; outlives the window.
      * @param exchange Between the cards of a group, if GPUServingGeometry::cards is more than one; its storage outlives the window.
+     * @param storage Optional retained-storage boundary (off-GPU n-gram table) and device health/error slots.
      * @throws std::exception with the reason if the session cannot be built.
      */
     CUDAServingWindowDevice(GPUServingGeometry geometry, IWorkerGPUContext &context, std::shared_ptr<PhysicalMemoryAuthority> authority,
                             const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingSeatStates *recurrent,
-                            const PeerPushBinding &exchange = {});
+                            const PeerPushBinding &exchange = {}, ServingStorageBoundary storage = {});
     ~CUDAServingWindowDevice() override;
 
     int seats() const override;

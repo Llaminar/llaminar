@@ -147,7 +147,7 @@ namespace llaminar2
             (architecture == "qwen35moe" || architecture == "qwen4exp") && graph_config.moe.num_experts > 0;
         if (orchestrator.hasPreparedDSparkCPUProgram()) return true;
         // Its state lies in the serving seats, so opening the first session declares its graphs.
-        if (graph_config.flash_next && graph_config.paged_serving_state) return true;
+        if (graph_config.flash_next && graph_config.paged_serving_state && !config.gpu_serving) return true;
         // The bodies of several cards read the expert services, which their rank installs later. It declares them with the window.
         if (config.gpu_serving && config.gpu_serving->cards > 1) return true;
         if (!cpu_expert_family && !graph_config.requiresEagerWorkspaceFamilyManifest() && !config.gpu_serving)
@@ -3519,7 +3519,7 @@ namespace llaminar2
 
         // Execution-specific settings
         graph_config.max_seq_len = config.max_seq_len;
-        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && graph_config.deepseek_v4);
+        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (graph_config.deepseek_v4 || graph_config.flash_next));
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(
             config,
@@ -4590,7 +4590,7 @@ namespace llaminar2
 
         // Execution-specific settings
         graph_config.max_seq_len = config.max_seq_len;
-        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && graph_config.deepseek_v4);
+        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (graph_config.deepseek_v4 || graph_config.flash_next));
         graph_config.default_device = device;
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(

@@ -2132,7 +2132,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         };
 
         // Phase 0: Pre-append replay, optional absorbed qsa_snapshot_prior, & row_params_out[0..live_rows-1]
-        if (cta_id == 0)
+        if (cta_id == 0 && inv.d_ring_head != nullptr)
         {
             const int prefix = *inv.d_cached_tokens;
             const int cursor = *inv.d_ring_head;
@@ -2834,8 +2834,8 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 }
             }
             // Hoist read-only KV ring scalars BEFORE Phase 2 grid.sync() to eliminate Phase 3's extra grid.sync()!
-            prefix = *inv.d_cached_tokens;
-            cursor = *inv.d_ring_head;
+            prefix = inv.d_cached_tokens ? *inv.d_cached_tokens : 0;
+            cursor = inv.d_ring_head ? *inv.d_ring_head : 0;
             cap = inv.kv_token_capacity;
             base_pos = inv.position_ids_device[0];
             grid.sync();
@@ -2857,7 +2857,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             const int rotary_dim = inv.rotary_dim;
             const int half_rotary = rotary_dim >> 1;
 
-            if (cta3 == 0 && tid3 == 0u)
+            if (cta3 == 0 && tid3 == 0u && inv.d_ring_head != nullptr)
             {
                 *inv.d_ring_head = (cursor + lr3) % cap;
                 const int next_cached = prefix + lr3;
@@ -2926,6 +2926,8 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                         __syncthreads();
                     }
                     k_head[tid3] = kval;
+                    if (inv.kv_keys_data != nullptr)
+                    {
                     const int phys = (cursor + r) % cap;
                     const std::size_t byte_off =
                         static_cast<std::size_t>(phys) * inv.kv_token_stride_bytes +
@@ -2952,6 +2954,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                         auto *v_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
                         k_dst[tid3] = __float2half_rn(kval);
                         v_dst[tid3] = __float2half_rn(vval);
+                    }
                     }
                 }
             }

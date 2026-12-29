@@ -131,7 +131,58 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         const float *A_log = nullptr;
         const float *dt_bias = nullptr;
         float *recurrence_state = nullptr;
+        const std::uint32_t *serving_seats = nullptr;
+        std::size_t conv_seat_stride = 0;
+        std::size_t rec_seat_stride = 0;
+        int serving_request_count = 1; ///< Number of requests in a paged serving body (>= 1).
+        int serving_width = 0;         ///< Rows per serving request (0 => single sequence of live_rows).
+        float *serving_conv_trace = nullptr; ///< Non-null iff serving drafts: [row_capacity, n_qkv].
+        float *serving_rec_trace = nullptr;  ///< Non-null iff serving drafts: [row_capacity, n_v_heads, 257].
         GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous;
+#if defined(__CUDACC__)
+        [[nodiscard]] __host__ __device__ __forceinline__ bool isMultiOrDraftServing() const noexcept
+        {
+            return serving_seats != nullptr &&
+                   (serving_request_count > 1 || serving_conv_trace != nullptr || serving_rec_trace != nullptr);
+        }
+        __device__ __forceinline__ float *convStatePtr() const noexcept
+        {
+#if defined(__CUDA_ARCH__)
+            const std::uint32_t *seats = serving_seats;
+            float *base = conv_state;
+            // Prevent LLVM LICM/GVN from hoisting or CSE-ing seat pointers across
+            // register-tight IMMA K-loops (0B spills across all GDN verifier shards).
+            asm volatile("" : "+l"(seats), "+l"(base));
+            if (seats != nullptr)
+            {
+                std::size_t stride = conv_seat_stride;
+                asm volatile("" : "+l"(stride));
+                base += static_cast<std::size_t>(*seats) * stride;
+            }
+            return base;
+#else
+            return serving_seats ? conv_state + static_cast<std::size_t>(serving_seats[0]) * conv_seat_stride : conv_state;
+#endif
+        }
+        __device__ __forceinline__ float *recurrenceStatePtr() const noexcept
+        {
+#if defined(__CUDA_ARCH__)
+            const std::uint32_t *seats = serving_seats;
+            float *base = recurrence_state;
+            // Keep seat-offset address recomputation phase-local across 16-row recurrence loops.
+            asm volatile("" : "+l"(seats), "+l"(base));
+            if (seats != nullptr)
+            {
+                std::size_t stride = rec_seat_stride;
+                asm volatile("" : "+l"(stride));
+                base += static_cast<std::size_t>(*seats) * stride;
+            }
+            return base;
+#else
+            return serving_seats ? recurrence_state + static_cast<std::size_t>(serving_seats[0]) * rec_seat_stride : recurrence_state;
+#endif
+        }
+#endif
         float *recurrence_state_snapshots = nullptr;
         /// Compact per-(row, head) exact recurrence deltas [row_capacity, n_v_heads, 260]:
         ///   [0..127] = normalized k_local, [128..255] = delta[0..127], [256] = decay.

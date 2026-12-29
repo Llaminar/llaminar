@@ -47,6 +47,8 @@ __global__ void openWindowKernel(WindowBinding b)
     order.late = 0u;
     for (std::uint32_t i = 0; i < order.commands; ++i) order.late += !serving_step::apply(*b.state, order.command[i]);
     serving_step::openWindow(*b.window, order.steps);
+    if (b.storage_ok) *b.storage_ok = 1;
+    if (b.storage_error) *b.storage_error = 0;
     if (b.group.words) serving_group::open(*b.group.words);
 }
 
@@ -227,8 +229,9 @@ __global__ void bodyInputKernel(WindowBinding b, BodyInput in, int rows, bool pi
 /** @brief Commit the outputs, then size the search for repetitions to the requests that got one, and the kernel that keeps what counts to those that ran. */
 __device__ void afterBody(cudaGraphDeviceNode_t repeats, const cudaGraphDeviceNode_t *save, WindowBinding &b, const cudaGraphDeviceNode_t *settle = nullptr, const DraftBinding *drafts = nullptr)
 {
-    if (b.group.words && !serving_group::counts(*b.window, b.group))
+    if ((b.storage_ok && !*b.storage_ok) || (b.group.words && !serving_group::counts(*b.window, b.group)))
     {
+        if (b.storage_ok && !*b.storage_ok) failWindow(b);
         // Nothing of this turn may count, and nothing follows it.
         bool off = sizeLaunch(repeats, dim3(1), false) == cudaSuccess;
         if (save) off &= sizeLaunch(*save, dim3(1), false) == cudaSuccess;
@@ -327,7 +330,7 @@ __global__ void closeWindowKernel(WindowBinding b, ReportBinding r)
     known.id = request.id;
     known.tokens = request.tokens;
     if (seat) return;
-    r.report->healthy = b.window->healthy;
+    r.report->healthy = (b.storage_ok && !*b.storage_ok) ? 0 : b.window->healthy;
     r.report->refused = b.state->pages.refused;
     r.report->late = b.order->late;
     if (!b.group.words) return;

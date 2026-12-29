@@ -1944,12 +1944,13 @@ namespace llaminar2
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
             // The serving seat of the predictor's history is one participant with all heads.
-            if (constructsPooledKV() ? predictor->layout().kvHeadStart()!=0 :
+            const bool paged_serving = forward_input_construction_ && forward_input_construction_->paged_body != nullptr;
+            if ((constructsPooledKV() || paged_serving) ? predictor->layout().kvHeadStart()!=0 :
                 !kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
-            if (identity.consumer()!=GraphAttentionConsumer::Dense || batch_size!=1 || first_seq_idx!=0 ||
-                predictor->rows().device()!=device || predictor->rows().tokens().physicalRows()!=seq_len ||
+            if (identity.consumer()!=GraphAttentionConsumer::Dense || (!paged_serving && batch_size!=1) || first_seq_idx!=0 ||
+                predictor->rows().device()!=device || predictor->rows().tokens().physicalRows()!=batch_size*seq_len ||
                 (device.is_gpu() && predictor->rows().tokens().countOwner()!=sequence_lengths_device))
                 throw std::invalid_argument("Dense0 KV-only requires exact original rows/count and cache0/slot0");
         }
@@ -2121,13 +2122,14 @@ namespace llaminar2
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
             // The serving seat of the predictor's history is one participant with all heads.
-            if (constructsPooledKV() ? predictor->layout().kvHeadStart()!=0 :
+            const bool paged_serving = forward_input_construction_ && forward_input_construction_->paged_body != nullptr;
+            if ((constructsPooledKV() || paged_serving) ? predictor->layout().kvHeadStart()!=0 :
                 !kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
-            if (identity.consumer() != GraphAttentionConsumer::Dense || batch_size != 1 ||
-                predictor->rows().tokens().physicalRows() != seq_len || predictor->rows().device() != device ||
-                predictor->rows().tokens().countOwner() != sequence_lengths_device && device.is_gpu())
+            if (identity.consumer() != GraphAttentionConsumer::Dense || (!paged_serving && batch_size != 1) ||
+                predictor->rows().tokens().physicalRows() != batch_size * seq_len || predictor->rows().device() != device ||
+                (predictor->rows().tokens().countOwner() != sequence_lengths_device && device.is_gpu()))
                 throw std::invalid_argument("Dense0 FA must retain the exact original rows/count/device and dense cache0 reader");
         }
         ComputeGraph graph;

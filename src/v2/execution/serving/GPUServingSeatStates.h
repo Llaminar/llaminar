@@ -35,8 +35,8 @@ public:
     int seats() const noexcept { return seats_; }
     /** @return Bytes of the state of one seat, all spans without gaps. */
     std::size_t seatBytes() const noexcept { return seat_bytes_; }
-    /** @brief One state, with a place for every seat. */
-    struct Span { float *bank; std::size_t bytes; };
+    /** @brief One state, with a place for every seat. Optional device template replaces zero-fill on resetSeat(). */
+    struct Span { float *bank; std::size_t bytes; const void *reset_source = nullptr; };
     /** @return All states in the order of an image. */
     const std::vector<Span> &spans() const noexcept { return spans_; }
     /** @return The hidden row of each seat for a predictor, or null. */
