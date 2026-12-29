@@ -82,18 +82,33 @@ namespace llaminar2
          * @brief Allocate and certify unpublished storage before its producer writes.
          * @tparam T Trivially copyable native element type.
          * @param count Number of elements the final owner requires.
-         * @param minimum_alignment Required power-of-two byte alignment (at least AlignedVector<T>::ALIGNMENT).
          * @return Final storage ready for the producer to overwrite every element.
          * @throws std::runtime_error If requested first-touch placement fails.
          */
         template <typename T>
-        [[nodiscard]] AlignedVector<T> allocate(size_t count,
-            size_t minimum_alignment = AlignedVector<T>::ALIGNMENT) const
+        [[nodiscard]] AlignedVector<T> allocate(size_t count) const
         {
             if (authority_)
                 return CPUStorageRoot<T>(count, owner_, allocator_, placement_,
-                    CPUStorageInitialization::Uninitialized, minimum_alignment).allocate(authority_);
-            return placement_.allocateUnadmitted<T>(count, CPUStorageInitialization::Uninitialized, minimum_alignment);
+                    CPUStorageInitialization::Uninitialized).allocate(authority_);
+            return placement_.allocateUnadmitted<T>(count, CPUStorageInitialization::Uninitialized);
+        }
+
+        /**
+         * @brief Allocate PMA-accounted unpublished storage with an explicit power-of-two alignment floor.
+         * @tparam T Trivially copyable native element type.
+         * @param count Number of elements the final owner requires.
+         * @param minimum_alignment Required power-of-two byte alignment (at least AlignedVector<T>::ALIGNMENT).
+         * @return Final storage ready for the producer to overwrite every element.
+         * @throws std::runtime_error If placement is not PMA-accounted or first-touch placement fails.
+         */
+        template <typename T>
+        [[nodiscard]] AlignedVector<T> allocateAligned(size_t count, size_t minimum_alignment) const
+        {
+            if (!authority_)
+                throw std::runtime_error("CPUWeightStoragePlacement::allocateAligned requires PhysicalMemoryAuthority");
+            return CPUStorageRoot<T>(count, owner_, allocator_, placement_,
+                CPUStorageInitialization::Uninitialized, minimum_alignment).allocate(authority_);
         }
 
         /** @return Original CPU allocator identity retained by this final allocation policy. */

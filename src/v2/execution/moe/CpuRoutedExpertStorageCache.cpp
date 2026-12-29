@@ -1519,7 +1519,7 @@ struct CpuRoutedExpertStorageCache::Impl final
         for (std::size_t w = 0; w < n_workers; ++w)
         {
             worker_scratches[w].read_buf =
-                staging_placement.allocate<std::uint8_t>(geometry.perWorkerReadBufferBytes(), kDirectIOAlignment);
+                staging_placement.allocateAligned<std::uint8_t>(geometry.perWorkerReadBufferBytes(), kDirectIOAlignment);
             worker_scratches[w].repack_buf =
                 staging_placement.allocate<std::uint8_t>(geometry.perWorkerRepackScratchBytes());
         }
@@ -1529,7 +1529,7 @@ struct CpuRoutedExpertStorageCache::Impl final
         for (std::size_t i = 0; i < extra_ring_slots; ++i)
         {
             extra_ring_read_bufs[i] =
-                staging_placement.allocate<std::uint8_t>(geometry.perWorkerReadBufferBytes(), kDirectIOAlignment);
+                staging_placement.allocateAligned<std::uint8_t>(geometry.perWorkerReadBufferBytes(), kDirectIOAlignment);
         }
         const std::size_t total_repack_slots = std::max(n_workers, geometry.repackScratchSlots());
         const std::size_t extra_repack_slots = total_repack_slots - n_workers;

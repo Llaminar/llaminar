@@ -1655,18 +1655,24 @@ TEST(Test__CpuRoutedExpertStorageCache, DirectIOReadBuffersGuarantee4KiBAlignmen
     constexpr std::size_t kSmallDirectIOSize = 20480u; // < 64 KiB
     constexpr std::size_t kDirectAlign = 4096u;
     const auto placement = CPUStoragePlacement::local();
-    auto buf = CPUWeightStoragePlacement::local().allocate<std::uint8_t>(kSmallDirectIOSize, kDirectAlign);
-    EXPECT_EQ(buf.size(), kSmallDirectIOSize);
-    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(buf.data()) % kDirectAlign, 0u);
-
     const std::size_t phys = placement.physicalBytes<std::uint8_t>(kSmallDirectIOSize, kDirectAlign);
     EXPECT_GE(phys, kSmallDirectIOSize);
 
-    PhysicalMemoryResource res{0, DeviceId::cpu(), phys, phys};
+    EXPECT_THROW(
+        (void)CPUWeightStoragePlacement::local().allocateAligned<std::uint8_t>(kSmallDirectIOSize, kDirectAlign),
+        std::runtime_error);
+
+    PhysicalMemoryResource res{0, DeviceId::cpu(), phys * 2u, phys * 2u};
     PhysicalMemoryPlanBuilder bom;
-    bom.add(res, PhysicalMemoryOwner::ExpertMigrationStaging, phys);
+    bom.add(res, PhysicalMemoryOwner::ExpertMigrationStaging, phys * 2u);
     auto pma = std::make_shared<PhysicalMemoryAuthority>(
         std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(bom.build()), 0);
+    const auto accounted = CPUWeightStoragePlacement::accounted(
+        pma, DeviceId::cpu(), PhysicalMemoryOwner::ExpertMigrationStaging, CPUWeightStoragePlacement::local());
+    auto buf = accounted.allocateAligned<std::uint8_t>(kSmallDirectIOSize, kDirectAlign);
+    EXPECT_EQ(buf.size(), kSmallDirectIOSize);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(buf.data()) % kDirectAlign, 0u);
+
     const CPUStorageRoot<std::uint8_t> root(
         kSmallDirectIOSize, PhysicalMemoryOwner::ExpertMigrationStaging, DeviceId::cpu(),
         placement, CPUStorageInitialization::Uninitialized, kDirectAlign);

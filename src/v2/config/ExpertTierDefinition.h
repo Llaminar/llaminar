@@ -89,7 +89,7 @@ namespace llaminar2
                 tier.fallback = true;
                 return {std::move(empty_domain), std::move(tier)};
             }
-            return {parseDomain(hardware), parsePlacement(placement)};
+            return {parseDomain(hardware), parsePlacement(placement, /*allow_storage_keyword=*/false)};
         }
 
         /**
@@ -108,10 +108,14 @@ namespace llaminar2
 
         /**
          * @brief Parse `tier@domain;priority=N` for compact and expanded surfaces.
+         * @param allow_storage_keyword When true (expanded `--moe-routed-expert-tier` surface),
+         *        `@storage` resolves to `RoutedExpertTierKind::Storage` with empty domain; when false
+         *        (compact `--expert-tier name=dev0,dev1`), a user-chosen domain named `"storage"`
+         *        with explicit compute devices remains a regular compute tier.
          * @return Tier whose zero budget/cap is resolved by physical admission.
          * @throws std::invalid_argument for unknown fields, overflow or duplicates.
          */
-        static RoutedExpertTier parsePlacement(const std::string &declaration)
+        static RoutedExpertTier parsePlacement(const std::string &declaration, bool allow_storage_keyword = true)
         {
             std::istringstream input(declaration);
             std::string head;
@@ -124,7 +128,7 @@ namespace llaminar2
             tier.domain = trim(head.substr(at + 1));
             if (tier.name.empty() || tier.domain.empty())
                 throw std::invalid_argument("Expert tier requires a nonempty name and domain");
-            const bool is_storage_placement = (normalizedKey(tier.domain) == "storage");
+            const bool is_storage_placement = allow_storage_keyword && (normalizedKey(tier.domain) == "storage");
             if (is_storage_placement)
             {
                 tier.kind = RoutedExpertTierKind::Storage;

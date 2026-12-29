@@ -2093,22 +2093,22 @@ namespace llaminar2
         return store->finishCPUPreparation(std::move(preparation));
     }
 
-    std::vector<WeightBinding> WeightManager::prepareCPUWeightSourceBatch(
+    void WeightManager::prepareCPUWeightSourceBatch(
         std::vector<WeightBinding> originals, const std::string &name,
         std::vector<CPUPreparedWeightSource> sources, PhysicalMemoryOwner memory_owner,
-        CPUStoragePlacement placement, std::optional<size_t> budget)
+        CPUStoragePlacement placement, std::optional<size_t> budget,
+        const std::function<void(size_t, WeightBinding &&)> &on_committed)
     {
         const size_t count = originals.size();
         if (count != sources.size())
             throw std::invalid_argument("CPU batch weight population requires matching original/source counts");
         if (count == 0u)
-            return {};
+            return;
         if (count == 1u)
         {
-            std::vector<WeightBinding> out;
-            out.push_back(prepareCPUWeightSource(
+            on_committed(0u, prepareCPUWeightSource(
                 std::move(originals[0]), name, std::move(sources[0]), memory_owner, placement, budget));
-            return out;
+            return;
         }
 
         const auto memory = physicalMemoryAuthority();
@@ -2178,14 +2178,12 @@ namespace llaminar2
         // keep the exact single-source path so CPU never claims bytes reserved for sibling GPU upload rings.
         if (hw_threads < 2u || has_sibling_gpu)
         {
-            std::vector<WeightBinding> out;
-            out.reserve(count);
             for (size_t i = 0; i < count; ++i)
             {
-                out.push_back(prepareCPUWeightSource(
+                on_committed(i, prepareCPUWeightSource(
                     std::move(originals[i]), name, std::move(sources[i]), memory_owner, placement, budget));
             }
-            return out;
+            return;
         }
 
         // Hold ONE shared CPU weight-source transaction for the entire homogeneous expert batch,
@@ -2433,12 +2431,21 @@ namespace llaminar2
 
                 for (const size_t idx : fresh_indices)
                     results[idx] = store->finishCPUPreparation(std::move(preps[idx]));
+                for (size_t i = 0; i < count; ++i)
+                    on_committed(i, std::move(*results[i]));
             }
             else
             {
-                // Tight PMA staging cap or direct-read path: reuse the single source_scope serially.
-                for (const size_t idx : fresh_indices)
+                // Tight PMA staging cap or direct-read path: reuse the single source_scope serially
+                // and invoke on_committed immediately per projection so mid-tensor failures preserve
+                // exact per-projection publication/registry semantics.
+                for (size_t idx = 0; idx < count; ++idx)
                 {
+                    if (results[idx].has_value())
+                    {
+                        on_committed(idx, std::move(*results[idx]));
+                        continue;
+                    }
                     if (!preps[idx])
                         preps[idx] = store->beginCPUPreparation(originals[idx], sources[idx], memory_owner, placement);
                     auto &prep = preps[idx];
@@ -2492,16 +2499,14 @@ namespace llaminar2
                                 });
                         }
                     }
-                    results[idx] = store->finishCPUPreparation(std::move(prep));
+                    on_committed(idx, store->finishCPUPreparation(std::move(prep)));
                 }
             }
+            return;
         }
 
-        std::vector<WeightBinding> out;
-        out.reserve(count);
         for (size_t i = 0; i < count; ++i)
-            out.push_back(std::move(*results[i]));
-        return out;
+            on_committed(i, std::move(*results[i]));
     }
 
     void WeightManager::materializeCPURequirement(const WeightRequirement &requirement,
@@ -2728,10 +2733,11 @@ namespace llaminar2
             std::vector<CPUPreparedWeightSource> consumers(projections.size());
             for (size_t i = 0; i < projections.size(); ++i)
                 buildOriginalAndConsumer(projections[i], originals[i], consumers[i]);
-            auto batch = prepareCPUWeightSourceBatch(
-                std::move(originals), name, std::move(consumers), memory_owner, placement, budget);
-            for (size_t i = 0; i < projections.size(); ++i)
-                finalizeCommitted(projections[i], std::move(batch[i]));
+            prepareCPUWeightSourceBatch(
+                std::move(originals), name, std::move(consumers), memory_owner, placement, budget,
+                [&](size_t i, WeightBinding &&committed) {
+                    finalizeCommitted(projections[i], std::move(committed));
+                });
             return;
         }
 

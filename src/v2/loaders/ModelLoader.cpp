@@ -30,6 +30,7 @@
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "models/deepseek4/DeepSeekV4DrafterManifest.h"
 #include "../models/nemochonk/NemoChonkSidecarManifest.h"
+#include "utils/HostPageSize.h"
 #include "utils/Sha256.h"
 #include "../tensors/Tensors.h"
 #include "../tensors/TensorFactory.h"
@@ -3048,9 +3049,9 @@ namespace llaminar2
 #if defined(POSIX_FADV_DONTNEED)
             // Release raw GGUF page-cache copies once transferred to caller staging/final buffers
             // so loading tens of GiB into packed RAM never triggers kernel reclaim storms against
-            // our own process RSS. Round strictly inward to 4 KiB pages to leave adjacent tensors intact.
+            // our own process RSS. Round strictly inward to host pages to leave adjacent tensors intact.
             if (!skip_mmap_cache_eviction_ && destination.size() >= 262144u) {
-                constexpr uint64_t kPage = 4096u;
+                const uint64_t kPage = static_cast<uint64_t>(hostPageBytes());
                 const uint64_t drop_begin = (file_offset + kPage - 1u) & ~(kPage - 1u);
                 const uint64_t drop_end = (file_offset + destination.size()) & ~(kPage - 1u);
                 if (drop_end > drop_begin) {

@@ -1243,10 +1243,11 @@ namespace llaminar2
          * reads with per-thread repacking (`allow_omp=false`), and commits final bindings in exact
          * deterministic caller order (Issue #141).
          */
-        std::vector<WeightBinding> prepareCPUWeightSourceBatch(
+        void prepareCPUWeightSourceBatch(
             std::vector<WeightBinding> originals, const std::string &name,
             std::vector<CPUPreparedWeightSource> sources, PhysicalMemoryOwner memory_owner,
-            CPUStoragePlacement placement, std::optional<size_t> budget);
+            CPUStoragePlacement placement, std::optional<size_t> budget,
+            const std::function<void(size_t, WeightBinding &&)> &on_committed);
 
         /**
          * @brief Bind implicit dense CPU source windows to their original TP assignment.
