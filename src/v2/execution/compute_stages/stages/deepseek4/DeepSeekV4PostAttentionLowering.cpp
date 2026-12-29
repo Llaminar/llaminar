@@ -44,8 +44,6 @@
 #include <limits>
 #include <stdexcept>
 
-extern "C" void llaminarProfStamp(int tag, int rows, void *stream);
-
 namespace llaminar2::deepseek4
 {
 namespace
@@ -1004,12 +1002,7 @@ namespace
             if (const auto *p = prefill(); p && p->denseGrid)
                 p->denseGrid->record(backend::DenseTPPrefillGridControl::Role::Post, execution.nativeStream(), generation_);
             else
-            {
-                const int profRows = verifier() ? verifier()->rows : 1;
-                if (device().ordinal == 0) llaminarProfStamp(2, profRows, execution.nativeStream());
                 std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
-                if (device().ordinal == 0) llaminarProfStamp(3, profRows, execution.nativeStream());
-            }
             if (visit_) execution.publish(visit_->owner());
             for (auto *p : outputs_) execution.publish(p);
             return true;

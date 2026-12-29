@@ -43,69 +43,12 @@ __device__ void failWindow(const WindowBinding &b)
     else b.window->healthy = 0;
 }
 
-__device__ unsigned long long g_profTurnStart = 0ull;
-__device__ unsigned g_profTurnBody = 0u, g_profTurnRows = 0u, g_profTurnDraft = 0u, g_profTurnVal = 0u, g_profCount[64] = {};
-__device__ unsigned long long g_profNs[64] = {};
-__device__ unsigned g_profMeta[64][3] = {};
-__device__ __forceinline__ unsigned long long readGlobalTimerNs()
-{
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-}
-__device__ __forceinline__ void profBeginTurn(const serving_step::Window &w)
-{
-    g_profTurnStart = readGlobalTimerNs();
-    g_profTurnBody = w.body;
-    g_profTurnRows = w.rows;
-    g_profTurnDraft = w.drafting ? 1u : 0u;
-    g_profTurnVal = w.turn;
-}
-__device__ __forceinline__ void profEndTurn(bool card0)
-{
-    const unsigned long long dt = readGlobalTimerNs() - g_profTurnStart;
-    const unsigned b = g_profTurnBody < 64u ? g_profTurnBody : 63u;
-    g_profCount[b] += 1u;
-    g_profNs[b] += dt;
-    g_profMeta[b][0] = g_profTurnRows;
-    g_profMeta[b][1] = g_profTurnDraft;
-    g_profMeta[b][2] = g_profTurnVal;
-    if (card0 && (g_profCount[b] == 64u || (g_profTurnDraft && g_profCount[b] == 256u)))
-    {
-        printf("[SERVING_PROF] body=%u rows=%u draft=%u turn=%u cnt=%u avg_us=%.1f\n",
-               b, g_profMeta[b][0], g_profMeta[b][1], g_profMeta[b][2], g_profCount[b],
-               static_cast<double>(g_profNs[b]) / (1000.0 * static_cast<double>(g_profCount[b])));
-    }
-}
-
-__device__ unsigned long long g_stagePrevT = 0ull;
-__device__ int g_stagePrevTag = -1;
-__device__ unsigned long long g_stageNs[33][8] = {};
-__device__ unsigned long long g_stageCnt[33][8] = {};
-__global__ void stageProfStampKernel(int tag, int rows)
-{
-    const unsigned long long now = readGlobalTimerNs();
-    const int prev = g_stagePrevTag;
-    const unsigned long long dt = now - g_stagePrevT;
-    const int r = (rows >= 0 && rows <= 32) ? rows : 0;
-    if (prev == 0 && tag == 1) { g_stageNs[r][0] += dt; g_stageCnt[r][0] += 1ull; }       // Pre-Attention
-    else if (prev == 1 && tag == 2) { g_stageNs[r][1] += dt; g_stageCnt[r][1] += 1ull; }  // Attn AllReduce
-    else if (prev == 2 && tag == 3) { g_stageNs[r][2] += dt; g_stageCnt[r][2] += 1ull; }  // Post-Attention
-    else if (prev == 3 && tag == 0) { g_stageNs[r][3] += dt; g_stageCnt[r][3] += 1ull; }  // FFN AllReduce
-    else if (prev == 3 && tag == 4) { g_stageNs[r][4] += dt; g_stageCnt[r][4] += 1ull; }  // Last FFN AR + HeadNorm
-    else if (prev == 4 && tag == 5) { g_stageNs[r][5] += dt; g_stageCnt[r][5] += 1ull; }  // LM Head
-    else if (prev == 5 && tag == 6) { g_stageNs[r][6] += dt; g_stageCnt[r][6] += 1ull; }  // AllGather + Sampler
-    g_stagePrevT = now;
-    g_stagePrevTag = tag;
-}
-
 /** @brief Plan. A saved state is copied to a seat in the turn that opens its step. */
-__global__ void nextBodyKernel(WindowBinding b) { serving_step::next(*b.state, *b.window); profBeginTurn(*b.window); }
+__global__ void nextBodyKernel(WindowBinding b) { serving_step::next(*b.state, *b.window); }
 __global__ void nextBodyWithStateKernel(cudaGraphDeviceNode_t restore, WindowBinding b)
 {
     const bool opens = !b.window->in_step;
     serving_step::next(*b.state, *b.window);
-    profBeginTurn(*b.window);
     // A copy that cannot be sized must not run with an old size: the window ends as failed.
     if (sizeLaunch(restore, dim3(stateBlocks(b)), opens && b.window->in_step && b.window->step.restore) == cudaSuccess) return;
     b.window->healthy = 0;
@@ -115,11 +58,10 @@ __global__ void nextBodyWithStateKernel(cudaGraphDeviceNode_t restore, WindowBin
 /** @brief The same for a card in a group: plan and say what is planned. The exchange of the digests follows. */
 __global__ void proposeBodyKernel(WindowBinding b) { serving_group::propose(*b.state, *b.window, b.group); }
 /** @brief Behind that exchange. If a copy cannot be sized the body still runs, because it runs on the other cards. */
-__global__ void agreeBodyKernel(WindowBinding b) { (void)serving_group::agree(*b.state, *b.window, b.group); profBeginTurn(*b.window); }
+__global__ void agreeBodyKernel(WindowBinding b) { (void)serving_group::agree(*b.state, *b.window, b.group); }
 __global__ void agreeBodyWithStateKernel(cudaGraphDeviceNode_t restore, WindowBinding b)
 {
     const bool runs = serving_group::agree(*b.state, *b.window, b.group);
-    profBeginTurn(*b.window);
     if (sizeLaunch(restore, dim3(stateBlocks(b)), runs && b.group.words->opens && b.window->step.restore) != cudaSuccess) failWindow(b);
 }
 
@@ -271,15 +213,6 @@ __device__ void afterBody(cudaGraphDeviceNode_t repeats, const cudaGraphDeviceNo
         return;
     }
     const bool ran = b.window->in_step;
-    profEndTurn(true);
-    if (g_stagePrevTag == 5)
-    {
-        const unsigned long long now = readGlobalTimerNs();
-        const int r = (g_profTurnRows <= 32u) ? static_cast<int>(g_profTurnRows) : 0;
-        g_stageNs[r][6] += now - g_stagePrevT;
-        g_stageCnt[r][6] += 1ull;
-        g_stagePrevTag = 6;
-    }
     serving_step::after(*b.state, *b.window, b.sampled);
     cudaError_t status = sizeLaunch(repeats, dim3(b.window->repeats), b.window->repeats != 0u);
     if (status == cudaSuccess && save) status = sizeLaunch(*save, dim3(stateBlocks(b)), ran && !b.window->in_step && b.window->step.save);
@@ -601,32 +534,3 @@ cudaError_t resetSeatPenalties(const WindowBinding &binding, std::int32_t *histo
     return cudaGetLastError();
 }
 } // namespace llaminar2::cuda::serving
-
-extern "C" void llaminarProfStamp(int tag, int rows, void *stream)
-{
-    if (rows != 8 && rows != 12 && rows != 24) return;
-    llaminar2::cuda::serving::stageProfStampKernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(tag, rows);
-}
-
-extern "C" void llaminarProfDump(int ordinal)
-{
-    if (ordinal != 0) return;
-    int prev = -1;
-    (void)cudaGetDevice(&prev);
-    (void)cudaSetDevice(ordinal);
-    unsigned long long ns[33][8] = {}, cnt[33][8] = {};
-    if (cudaMemcpyFromSymbol(ns, llaminar2::cuda::serving::g_stageNs, sizeof(ns)) == cudaSuccess &&
-        cudaMemcpyFromSymbol(cnt, llaminar2::cuda::serving::g_stageCnt, sizeof(cnt)) == cudaSuccess)
-    {
-        for (int r : {8, 12, 24})
-        {
-            if (!cnt[r][0]) continue;
-            const auto ms = [&](int idx, double mult) { return cnt[r][idx] ? (static_cast<double>(ns[r][idx]) / (1e6 * static_cast<double>(cnt[r][idx]))) * mult : 0.0; };
-            std::fprintf(stderr,
-                "[DSV4_STAGE_PROF] rows=%d pre43=%.2fms attnAR43=%.2fms post43=%.2fms ffnAR42=%.2fms headNorm=%.2fms lmHead=%.2fms agSamp=%.2fms (preCnt=%llu lmCnt=%llu)\n",
-                r, ms(0, 43.0), ms(1, 43.0), ms(2, 43.0), ms(3, 42.0), ms(4, 1.0), ms(5, 1.0), ms(6, 1.0), cnt[r][0], cnt[r][5]);
-        }
-        std::fflush(stderr);
-    }
-    if (prev >= 0 && prev != ordinal) (void)cudaSetDevice(prev);
-}

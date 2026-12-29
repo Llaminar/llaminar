@@ -66,14 +66,6 @@ namespace
         constexpr unsigned HiddenWave1 = EventCount + 7u; ///< Exact arrival for wave-1 residual rows (0..streamParallelRows-1).
         static_assert(HiddenWave1 < flow::Signals::kEvents);
 
-        __device__ unsigned long long g_postProf[33][8] = {};
-        __device__ __forceinline__ unsigned long long postTimerNs()
-        {
-            unsigned long long t;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-            return t;
-        }
-
         /** @brief Compact <= 46 KB block scratch so 4 CTAs/SM fit cleanly in standard static SMEM on Hopper. */
         struct GroupedScratch
         {
@@ -143,7 +135,6 @@ namespace
             unsigned ticket[2]; ///< Parked [blockIdx, tag].
             unsigned job;       ///< Parked current job index.
             unsigned lastChunk; ///< Cached chunk index whose activations are resident in SMEM.
-            unsigned long long profT[5];
         };
         static_assert(sizeof(GroupedScratch) <= kGroupedSharedBytes, "GroupedScratch must fit 4 CTAs/SM on H100");
 
@@ -841,7 +832,6 @@ namespace
             {
                 gs.ticket[0] = b;
                 gs.ticket[1] = tag;
-                if (b == gridDim.x - 1u) gs.profT[0] = postTimerNs();
             }
             phase.arrive(Opened);
 
@@ -993,7 +983,6 @@ namespace
             {
                 phase.await(Ranked, rows);
                 buildGroupPlan<Experts>(table, rows, plan, gs);
-                if (!t) gs.profT[1] = postTimerNs();
                 phase.arrive(Grouped);
                 phase.await(Opened, G);
                 phase.close();
@@ -1034,7 +1023,6 @@ namespace
             {
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
                 p.awaitBoth(Grouped, 1u, Packed, kPackers * rows);
-                const unsigned totalJobs = plan->numChunks * 32u;
                 if (!t) gs.lastChunk = ~0u;
                 __syncthreads();
 #pragma unroll 1
@@ -1043,7 +1031,7 @@ namespace
                     if (!t) gs.job = atomicAdd(p.counter(Dealt), 1u);
                     __syncthreads();
                     const unsigned j = parkedU32(gs.job);
-                    if (j >= totalJobs) break;
+                    if (j >= plan->numChunks * 32u) break;
                     const unsigned chunk = j >> 5;
                     if (parkedU32(gs.lastChunk) != chunk)
                     {
@@ -1084,8 +1072,6 @@ namespace
             {
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
                 p.await(GateUpDone, G);
-                if (!t && parkedU32(gs.ticket[0]) == G - 1u) gs.profT[2] = postTimerNs();
-                const unsigned totalDown = plan->numChunks * 16u;
                 if (!t) gs.lastChunk = ~0u;
                 __syncthreads();
 #pragma unroll 1
@@ -1094,7 +1080,7 @@ namespace
                     if (!t) gs.job = atomicAdd(p.counter(DownDealt), 1u);
                     __syncthreads();
                     const unsigned j = parkedU32(gs.job);
-                    if (j >= totalDown) break;
+                    if (j >= plan->numChunks * 16u) break;
                     const unsigned chunk = j >> 4;
                     if (parkedU32(gs.lastChunk) != chunk)
                     {
@@ -1131,7 +1117,6 @@ namespace
             {
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
                 p.await(DownDone, G);
-                if (!t && parkedU32(gs.ticket[0]) == G - 1u) gs.profT[3] = postTimerNs();
                 p.awaitBoth(SharedOut, kStripes, Coefficients, rows);
                 const unsigned totalFold = rows * 16u;
 #pragma unroll 1
@@ -1159,41 +1144,9 @@ namespace
                     }
                     __syncthreads();
                 }
-                if (!t && parkedU32(gs.ticket[0]) == G - 1u && rows <= 32u)
-                {
-                    const unsigned long long t4 = postTimerNs();
-                    auto &acc = g_postProf[rows];
-                    acc[0] += 1ull;
-                    acc[1] += gs.profT[1] - gs.profT[0];
-                    acc[2] += gs.profT[2] - gs.profT[1];
-                    acc[3] += gs.profT[3] - gs.profT[2];
-                    acc[4] += t4 - gs.profT[3];
-                    acc[5] += t4 - gs.profT[0];
-                    acc[6] += plan->numUnique;
-                    acc[7] += plan->numChunks;
-                }
             }
         }
     } // namespace post_attention_grouped
-
-    extern "C" void llaminarDumpPostProf(int ordinal)
-    {
-        unsigned long long host[33][8] = {};
-        if (cudaMemcpyFromSymbol(host, post_attention_grouped::g_postProf, sizeof(host)) != cudaSuccess) return;
-        for (unsigned r = 0; r <= 32u; ++r)
-        {
-            if (!host[r][0]) continue;
-            const double inv = 1.0 / (1000.0 * static_cast<double>(host[r][0]));
-            std::fprintf(stderr, "[DSV4_POST_PROF] dev=%d rows=%u cnt=%llu uniq=%.1f ch=%.1f pre=%.1f gu=%.1f dn=%.1f fold=%.1f tot=%.1f us (x43=%.2f ms)\n",
-                ordinal, r, host[r][0],
-                static_cast<double>(host[r][6]) / static_cast<double>(host[r][0]),
-                static_cast<double>(host[r][7]) / static_cast<double>(host[r][0]),
-                static_cast<double>(host[r][1]) * inv, static_cast<double>(host[r][2]) * inv,
-                static_cast<double>(host[r][3]) * inv, static_cast<double>(host[r][4]) * inv,
-                static_cast<double>(host[r][5]) * inv, static_cast<double>(host[r][5]) * inv * 43.0 / 1000.0);
-        }
-        std::fflush(stderr);
-    }
 
     /** @brief 4-CTA/SM grouped unique-expert post-attention megakernel for 4..32 target rows. */
     __global__ __launch_bounds__(decode_flow::kThreads, post_attention_grouped::kGroupedResidents) void postAttentionGroupedRowsFlowKernel(

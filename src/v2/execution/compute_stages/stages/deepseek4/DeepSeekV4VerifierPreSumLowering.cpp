@@ -28,8 +28,6 @@
 #include <string>
 #include <vector>
 
-extern "C" void llaminarProfStamp(int tag, int rows, void *stream);
-
 namespace llaminar2::deepseek4
 {
 namespace
@@ -155,11 +153,7 @@ namespace
                 for (const auto &[id, tensor] : decodeRows_->savedRoots) execution.requirePreparedOutput(tensor);
                 if (save_) save_->record(execution.nativeStream());
                 if (!seatRows_.empty())
-                {
-                    if (device().ordinal == 0) llaminarProfStamp(0, width_, execution.nativeStream());
                     for (const auto &wave : seatRows_) wave.record(execution.nativeStream(), generation_);
-                    if (device().ordinal == 0) llaminarProfStamp(1, width_, execution.nativeStream());
-                }
                 else rows_->record(execution.nativeStream(), generation_);
                 // The first grid of a row has completed the streams of the previous layer. DSpark observes them here.
                 if (tape_) cuda::recordVerifierRowsTape(tapeStreams_, tape_->retainedRows, tapeHC_, tapeHidden_, tape_->bank, tape_->layers,

@@ -64,7 +64,6 @@ namespace llaminar2::deepseek4::cuda
         unsigned width = 1;                           ///< Rows of each request, one behind the other.
     };
     inline constexpr unsigned kPreAttentionWideMaxRows = 40u;
-    inline __device__ unsigned long long g_preProf[41][6] = {};
     namespace pre_attention_flow
     {
         /** @return Whether a grid with the schedule @p roles computes @p rows rows with these operands. See admitsOperands() for who tests it. */
@@ -94,12 +93,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     constexpr unsigned kWideMaxRows = kPreAttentionWideMaxRows;
     constexpr unsigned Carry = EventCount, Opened = EventCount + 1u, Normalized = EventCount + 2u;
     static_assert(Normalized < flow::Signals::kEvents);
-    __device__ __forceinline__ unsigned long long preTimerNs()
-    {
-        unsigned long long t;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-        return t;
-    }
 
     /**
      * @brief Numbers that every thread of a block needs again and again, behind the slab of the block. The attention needs every register for
@@ -120,7 +113,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         unsigned values;         ///< Number of the first value job, counted alike.
         unsigned kept;           ///< Value jobs of this block before the current one.
         unsigned seat[kCap], position[kCap]; ///< Of every row of a serving body.
-        unsigned long long profT[4];
     };
     __device__ __forceinline__ unsigned parked(const unsigned &word)
     {
@@ -792,7 +784,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             frame.block = decode_flow::logicalBlock(blockIdx.x, gridDim.x);
             frame.start = unsigned(*table.row[0].position);
             frame.grid = gridDim.x;
-            if (!frame.block) frame.profT[0] = preTimerNs();
             if constexpr (Block && !Seats) frame.seat[0] = table.seats.seat ? table.seats.seat[0] : 0u;
         }
         const Forward<Wide> all{table, banks, frame, rows};
@@ -1018,7 +1009,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
             }
         }
-        if (!b() && !threadIdx.x) frame.profT[1] = preTimerNs();
         if (holder() < heads * rows)
         {
             all.common().await(QueryB, Schedule::kQueryPanels);
@@ -1293,7 +1283,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
             }
         }
-        if (!b() && !threadIdx.x) frame.profT[2] = preTimerNs();
         if (b() >= roles().attention)
         {
             __syncthreads();
@@ -1382,7 +1371,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 __syncthreads();
             }
         // ---- output projection
-        if (!b() && !threadIdx.x) frame.profT[3] = preTimerNs();
         const auto own = [&] { return roles().outputColumns(b()); }; // Computed anew like the numbers above.
         if (own().count)
         {
@@ -1427,17 +1415,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             all.phase(0).await(Opened, parked(frame.grid)); // Every block has read the launch numbers.
 #pragma unroll 1
             for (unsigned r = 0; r < rows; ++r) all.phase(r).close();
-            if (!threadIdx.x && rows <= 40u)
-            {
-                const unsigned long long t4 = preTimerNs();
-                auto &acc = g_preProf[rows];
-                acc[0] += 1ull;
-                acc[1] += frame.profT[1] - frame.profT[0];
-                acc[2] += frame.profT[2] - frame.profT[1];
-                acc[3] += frame.profT[3] - frame.profT[2];
-                acc[4] += t4 - frame.profT[3];
-                acc[5] += t4 - frame.profT[0];
-            }
         }
     }
 }

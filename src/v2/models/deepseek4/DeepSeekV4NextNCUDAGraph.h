@@ -56,18 +56,6 @@ public:
     [[nodiscard]] static WorkspaceRequirements quoteContextWorkspace(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 
     /**
-     * @brief Build the append that joins newly committed tokens with the residuals before them.
-     * @param owner Prepared drafter. Its joint and KV projections are Q8_0 or BF16.
-     * @param target Frozen target weights owning the token embedding.
-     * @param arena Materialized paired arena.
-     * @param capacity Admitted target rows of the source chunk or transaction.
-     * @param source Prefill chunk or accepted verifier rows.
-     * @return Stage that writes ring records and the carry; the caller moves the frontier afterwards.
-     */
-    [[nodiscard]] static std::unique_ptr<IComputeStage> makeContextStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-        const FrozenModelWeightSet &target, BufferArena &arena, int capacity, Source source);
-
-    /**
      * @brief Build a serving prompt-piece context append operating on one seat's ring + carry in @p rings.
      * @param count Device pointer to live rows in this prompt piece.
      * @param tokens Device pointer to input tokens [capacity].
@@ -105,14 +93,6 @@ public:
         std::uint8_t *rings = nullptr;
         std::uint32_t seatCount = 0;
     };
-
-    /**
-     * @brief Build the captured graph of `proposals` consecutive steps.
-     * @param cache Target cache whose device frontier positions the first step.
-     * @param split Required when @p owner has halves: the layer of every step then is one DSparkCUDADraftLayer. Unused otherwise.
-     */
-    [[nodiscard]] static ComputeGraph buildProposals(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals, DraftTensorParallel split = {});
 
     /** @brief Build the captured proposal graph over paged GPU serving seat rings and window controls. */
     [[nodiscard]] static ComputeGraph buildServingGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,

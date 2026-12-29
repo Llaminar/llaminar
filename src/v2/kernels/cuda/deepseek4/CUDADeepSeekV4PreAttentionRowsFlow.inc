@@ -130,23 +130,6 @@ namespace llaminar2::deepseek4::cuda
         backend::invalidDeviceState();
 #endif
     }
-
-    extern "C" void llaminarDumpPreProf(int ordinal)
-    {
-        unsigned long long host[41][6] = {};
-        if (cudaMemcpyFromSymbol(host, g_preProf, sizeof(host)) != cudaSuccess) return;
-        for (unsigned r = 0; r <= 40u; ++r)
-        {
-            if (!host[r][0]) continue;
-            const double inv = 1.0 / (1000.0 * static_cast<double>(host[r][0]));
-            std::fprintf(stderr, "[DSV4_PRE_PROF] dev=%d rows=%u cnt=%llu qAB=%.1f attn=%.1f outA=%.1f outB=%.1f tot=%.1f us (x43=%.2f ms)\n",
-                ordinal, r, host[r][0],
-                static_cast<double>(host[r][1]) * inv, static_cast<double>(host[r][2]) * inv,
-                static_cast<double>(host[r][3]) * inv, static_cast<double>(host[r][4]) * inv,
-                static_cast<double>(host[r][5]) * inv, static_cast<double>(host[r][5]) * inv * 43.0 / 1000.0);
-        }
-        std::fflush(stderr);
-    }
 }
 
 namespace llaminar2::deepseek4::cuda

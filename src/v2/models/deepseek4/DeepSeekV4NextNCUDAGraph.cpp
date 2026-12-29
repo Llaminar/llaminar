@@ -604,96 +604,6 @@ WorkspaceRequirements NextNCUDAGraph::quoteContextWorkspace(const DeepSeekV4Draf
 #endif
 }
 
-std::unique_ptr<IComputeStage> NextNCUDAGraph::makeContextStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    const FrozenModelWeightSet &target, BufferArena &arena, int capacity, Source source)
-{
-#ifdef HAVE_CUDA
-    require(owner && capacity > 0, "append needs its prepared drafter and a positive capacity");
-    const auto &m = owner->manifest();
-    const auto &g = m.block();
-    const auto device = owner->device();
-    const auto footprint = quoteContext(m, device);
-    const auto native = owner->target_->nativeContextPreparation();
-    require(native != nullptr, "target has no CUDA memory owner");
-    const Arena roots(*owner, arena, native->memory());
-    const bool verifier = source == Source::AcceptedVerifier;
-    require(!verifier || capacity <= m.window(), "accepted rows exceed the context window");
-    const auto countId = verifier ? B::DSPARK_VERIFY_ACCEPTED_COUNTS : B::PREFILL_CHUNK_GEOMETRY;
-    const auto tokenId = verifier ? B::MTP_VERIFIER_INPUT_TOKENS : B::PREFILL_CHUNK_TOKEN_IDS;
-    const auto positionId = verifier ? B::MTP_VERIFIER_POSITION_IDS : B::PREFILL_CHUNK_POSITION_IDS;
-    const auto count = roots.i(countId), tokens = roots.i(tokenId), positions = roots.i(positionId);
-    const auto trunk = roots.f(B::HIDDEN_STATE), ring = roots.i(B::DSPARK_RING);
-    const auto layout = m.contextLayout();
-    require(tokens->size_bytes() >= capacity * sizeof(std::int32_t) && positions->size_bytes() >= capacity * sizeof(std::int32_t) &&
-        trunk->size_bytes() >= static_cast<std::size_t>(capacity) * g.hcWidth * sizeof(float) &&
-        ring->size_bytes() == layout.ringBytes(), "append source does not cover its admitted rows");
-    const auto words = roots.i(B::NEXTN_ROW_TOKENS), rowPositions = roots.i(B::NEXTN_ROW_POSITIONS);
-    const auto joint = roots.f(B::NEXTN_JOINT), input = roots.f(B::NEXTN_CONTEXT_TRUNK), mix = roots.f(B::NEXTN_CONTEXT_MIX),
-        norm = roots.f(B::NEXTN_CONTEXT_NORM);
-    const auto embedding = targetEmbedding(*owner, target);
-    const auto raw = [&](S role) -> TensorBase & { return *owner->stage(0, role).tensor; };
-    auto &mixer = raw(S::HCAttnFn), &scale = raw(S::HCAttnScale), &base = raw(S::HCAttnBase), &gain = raw(S::AttentionNorm),
-         &kvGain = raw(S::KVNorm);
-
-    Sealed sealed{.inputs = {count, tokens, positions, trunk, ring}, .outputs = {words, rowPositions, joint, input, mix, norm, ring},
-        .weights = {&mixer, &scale, &base, &gain, &kvGain, owner->global(G::EmbeddingNorm).tensor, owner->global(G::HiddenNorm).tensor},
-        .contract = StageBufferContract::build().addInput(countId, "INT32").addInput(tokenId, "INT32").addInput(positionId, "INT32")
-            .addInput(B::HIDDEN_STATE, "FP32").addInOut(B::DSPARK_RING, "INT32").addOutput(B::NEXTN_ROW_TOKENS, "INT32")
-            .addOutput(B::NEXTN_ROW_POSITIONS, "INT32").addOutput(B::NEXTN_JOINT, "FP32").addOutput(B::NEXTN_CONTEXT_TRUNK, "FP32")
-            .addOutput(B::NEXTN_CONTEXT_MIX, "FP32").addOutput(B::NEXTN_CONTEXT_NORM, "FP32"),
-        .identity = {static_cast<std::uint64_t>(capacity), static_cast<std::uint64_t>(source), footprint.sites(),
-            reinterpret_cast<std::uintptr_t>(embedding.tensor), reinterpret_cast<std::uintptr_t>(embedding.packed.get())}};
-    if (!embedding.packed) sealed.weights.push_back(embedding.tensor);
-
-    auto *const ringBytes = cells<std::uint8_t>(*ring);
-    auto *const carry = reinterpret_cast<float *>(ringBytes + layout.carryOffset());
-    const auto rows = rowViews(*words, cells<std::int32_t>(*rowPositions), m.window());
-    const auto *const liveRows = cells<const std::int32_t>(*count) + (verifier ? 1 : 0);
-    const CUDANextNCommittedSource committed{.count = liveRows, .tokens = cells<const std::int32_t>(*tokens),
-        .positions = cells<const std::int32_t>(*positions), .capacity = capacity, .window = m.window(),
-        .contextLimit = m.contextLimit(), .vocab = g.vocab};
-    const auto join = joinOperands(*owner, embedding, rows, m.window(), true, carry, cells<const float>(*trunk), cells<float>(*joint));
-    const RowExtent extent{m.window(), rows.counts};
-    const GroupedProjectionArgs mixing{.extent = extent, .groups = 1, .rank = g.hc, .groupWidth = g.hcWidth,
-        .format = weightFormat(mixer), .weight = mixer.gpu_data_ptr(), .input = cells<const float>(*input), .output = cells<float>(*mix)};
-    const HCReadArgs read{.extent = extent, .hc = g.hc, .hidden = m.hidden(), .head = true, .normEps = m.normEps(), .hcEps = g.hcEps,
-        .sinkhornIters = g.sinkhornIterations, .trunk = cells<const float>(*input), .mixes = cells<const float>(*mix),
-        .scale = cells<const float>(scale), .base = cells<const float>(base), .gain = cells<const float>(gain),
-        .outputEps = m.normEps(), .output = cells<float>(*norm)};
-    const std::span<const float> kvGains{cells<const float>(kvGain), static_cast<std::size_t>(m.kvFormat().headDim)};
-    const std::span<std::uint8_t> records{ringBytes, layout.stageBytes()};
-    auto scratch = std::make_shared<ContextStage::Native>();
-    auto record = [=, format = m.kvFormat(), rope = m.rope(), eps = m.normEps(), hidden = m.hidden(), window = m.window(),
-                   contextLimit = m.contextLimit(), width = static_cast<std::size_t>(g.hcWidth), hc = g.hc, ordinal = device.ordinal,
-                   jointInput = cells<const float>(*joint), jointOutput = cells<float>(*input), kvInput = cells<const float>(*norm)](void *stream) {
-        const auto &n = *scratch;
-        recordCUDANextNCommittedRows(committed, rows, hc, stream);
-        // Without a Q8_0 matrix everything below is one chain with one control launch: all its counts are final now.
-        CUDACountedLaunches launches;
-        auto *const chain = n.joint->quantized() || n.kv->quantized() ? nullptr : &launches;
-        recordCUDANextNJoin(join, stream, chain);
-        // The join puts one embedding in front of all residual streams of a row.
-        const CommittedProjectionRows streams{rows.counts + 1, footprint.streams, footprint.streams, hc == kDSparkForkedRows && hidden % 2048 == 0 ? hidden : 0};
-        const CommittedProjectionRows keys{rows.counts, window, window};
-        if (n.joint->quantized()) n.joint->recordPack(streams, jointInput, n.scratch, ordinal, stream);
-        n.joint->recordRows(streams, jointInput, n.scratch, jointOutput, ordinal, stream, chain);
-        recordCUDADeepSeekV4NextNContextRead(mixing, read, stream, chain);
-        if (n.kv->quantized()) n.kv->recordPack(keys, kvInput, n.scratch, ordinal, stream);
-        const auto tiles = n.kv->recordTiles(keys, kvInput, n.scratch, static_cast<float *>(n.latent->data()), ordinal, stream, chain);
-        const DSparkCommittedSuffixKVArgs publication{{rows.counts, rows.positions, window, window, contextLimit}, format, rope, eps, kvGains,
-            {tiles.data, static_cast<std::size_t>(window) * n.kv->columns() * tiles.planes}, tiles.planes, records};
-        recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span{&publication, 1u}, stream, chain);
-        // The join above consumed the previous carry; only now may it be replaced.
-        recordCUDANextNCarry(liveRows, capacity, join.residuals, carry, width, stream, chain);
-        if (chain) chain->record(stream);
-    };
-    return std::make_unique<ContextStage>(std::move(owner), std::move(sealed), footprint, std::move(scratch), std::move(record));
-#else
-    (void)owner; (void)target; (void)arena; (void)capacity; (void)source;
-    throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
-#endif
-}
-
 std::unique_ptr<IComputeStage> NextNCUDAGraph::makeServingPieceStage(
     std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const FrozenModelWeightSet &target, BufferArena &arena,
     int capacity, const std::int32_t *count, const std::int32_t *tokens, const std::int32_t *positions,
@@ -983,12 +893,6 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeServingDecodeStage(
     (void)owner; (void)target; (void)arena; (void)maxRows; (void)width; (void)window; (void)windowTokens; (void)seatCount; (void)rings;
     throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
 #endif
-}
-
-ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals, DraftTensorParallel split)
-{
-    return buildProposalsImpl(std::move(owner), target, arena, &cache, proposals, split, nullptr);
 }
 
 ComputeGraph NextNCUDAGraph::buildServingGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,

@@ -31,10 +31,6 @@
 #include <stdexcept>
 #include <utility>
 
-extern "C" void llaminarDumpPostProf(int ordinal);
-extern "C" void llaminarDumpPreProf(int ordinal);
-extern "C" void llaminarProfDump(int ordinal);
-
 namespace llaminar2
 {
 namespace
@@ -99,9 +95,6 @@ struct CUDAServingWindowDevice::Impl
     }
     ~Impl()
     {
-        llaminarDumpPostProf(ordinal);
-        llaminarDumpPreProf(ordinal);
-        llaminarProfDump(ordinal);
         // The graphs hold addresses of everything below.
         graph.reset();
         captures.clear();
