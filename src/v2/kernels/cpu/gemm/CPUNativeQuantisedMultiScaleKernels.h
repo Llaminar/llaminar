@@ -36,6 +36,11 @@
 #include "VNNIEmulation.h"
 #endif
 
+namespace llaminar2::cpu::native_quantised::avx2_cache_plan
+{
+    struct Activation4BitLutAVX2;
+}
+
 namespace llaminar2::cpu::native_quantised::multi_scale
 {
     /** @brief Arithmetic ownership of a complete column tile's K traversal. */
@@ -57,6 +62,116 @@ namespace llaminar2::cpu::native_quantised::multi_scale
     static_assert(gridFitsSignedDot(iq2s_grid) && gridFitsSignedDot(iq2xs_grid) &&
                   gridFitsSignedDot(iq1s_grid) && gridFitsSignedDot(iq3xxs_grid64),
                   "Native grids must exclude the non-negatable INT8 minimum");
+
+    /**
+     * @brief Compress an 8-byte IQ2 grid ({8, 25, 43} = {0x08, 0x19, 0x2B}) into 4 bytes.
+     *
+     * Each source byte has a unique high nibble `b >> 4` in `{0, 1, 2}` mapping back to
+     * `{8, 25, 43}` via a 1-cycle `vpshufb`. Packing bytes 0..3 into bits `[1:0]` and
+     * bytes 4..7 into bits `[5:4]` of each output byte halves L1d footprint and halves
+     * gather counts on both AVX-512 (`1x vpgatherdd`, zero `vpermt2d`) and AVX2
+     * (`1x vpgatherdd`, zero `vphaddd`/`vpermq`), with bit 7 guaranteed zero so both
+     * `vpshufb(lut, p)` and `vpshufb(lut, vpsrlw(p, 4))` need zero masking.
+     */
+    template <size_t N>
+    consteval std::array<std::uint32_t, N> makeIQ2Pack32(const std::uint64_t (&table)[N]) noexcept
+    {
+        std::array<std::uint32_t, N> out{};
+        for (size_t i = 0; i < N; ++i)
+        {
+            const std::uint64_t g = table[i];
+            std::uint32_t packed = 0;
+            for (int b = 0; b < 4; ++b)
+            {
+                const std::uint8_t lo = static_cast<std::uint8_t>((g >> (b * 8)) & 0xFFu);
+                const std::uint8_t hi = static_cast<std::uint8_t>((g >> ((b + 4) * 8)) & 0xFFu);
+                const std::uint8_t lo_c = static_cast<std::uint8_t>(lo >> 4);
+                const std::uint8_t hi_c = static_cast<std::uint8_t>(hi >> 4);
+                packed |= static_cast<std::uint32_t>(lo_c | (hi_c << 4)) << (b * 8);
+            }
+            out[i] = packed;
+        }
+        return out;
+    }
+
+    template <size_t N>
+    consteval bool verifyIQ2Pack32(const std::uint64_t (&src)[N],
+                                   const std::array<std::uint32_t, N> &packed) noexcept
+    {
+        constexpr std::uint8_t kLut[3] = {8u, 25u, 43u};
+        for (size_t i = 0; i < N; ++i)
+        {
+            const std::uint64_t g = src[i];
+            const std::uint32_t p = packed[i];
+            for (int b = 0; b < 4; ++b)
+            {
+                const std::uint8_t pb = static_cast<std::uint8_t>((p >> (b * 8)) & 0xFFu);
+                const std::uint8_t lc = pb & 0x0Fu;
+                const std::uint8_t hc = (pb >> 4) & 0x0Fu;
+                if (lc > 2u || hc > 2u)
+                    return false;
+                if (kLut[lc] != static_cast<std::uint8_t>((g >> (b * 8)) & 0xFFu))
+                    return false;
+                if (kLut[hc] != static_cast<std::uint8_t>((g >> ((b + 4) * 8)) & 0xFFu))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @brief Compress the 8-byte IQ1_S/IQ1_M grid ({-1, 0, +1} -> +1 biased {0, 1, 2}) into 4 bytes.
+     *
+     * Unpacks directly via `p & 0x03030303` and `(p >> 4) & 0x03030303` with zero `vpshufb`,
+     * zero `vpxor(sign80)`, 2x fewer gathers, and 2x smaller L1d footprint (8 KiB vs 16 KiB).
+     */
+    consteval std::array<std::uint32_t, 2048> makeIQ1SPack32() noexcept
+    {
+        std::array<std::uint32_t, 2048> out{};
+        for (size_t i = 0; i < 2048; ++i)
+        {
+            const std::uint64_t g = iq1s_grid[i];
+            std::uint32_t packed = 0;
+            for (int b = 0; b < 4; ++b)
+            {
+                const std::uint8_t lo = static_cast<std::uint8_t>(((g >> (b * 8)) & 0xFFu) + 1u);
+                const std::uint8_t hi = static_cast<std::uint8_t>(((g >> ((b + 4) * 8)) & 0xFFu) + 1u);
+                packed |= static_cast<std::uint32_t>((lo & 0x03u) | ((hi & 0x03u) << 4)) << (b * 8);
+            }
+            out[i] = packed;
+        }
+        return out;
+    }
+
+    consteval bool verifyIQ1SPack32(const std::array<std::uint32_t, 2048> &packed) noexcept
+    {
+        for (size_t i = 0; i < 2048; ++i)
+        {
+            const std::uint64_t g = iq1s_grid[i];
+            const std::uint32_t p = packed[i];
+            for (int b = 0; b < 4; ++b)
+            {
+                const std::uint8_t pb = static_cast<std::uint8_t>((p >> (b * 8)) & 0xFFu);
+                const std::uint8_t lo_exp = static_cast<std::uint8_t>(((g >> (b * 8)) & 0xFFu) + 1u);
+                const std::uint8_t hi_exp = static_cast<std::uint8_t>(((g >> ((b + 4) * 8)) & 0xFFu) + 1u);
+                if (lo_exp > 2u || hi_exp > 2u)
+                    return false;
+                if ((pb & 0x03u) != lo_exp || ((pb >> 4) & 0x03u) != hi_exp)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    alignas(64) inline constexpr std::array<std::uint32_t, 256> kIQ2XXSPack32 = makeIQ2Pack32(iq2xxs_grid);
+    alignas(64) inline constexpr std::array<std::uint32_t, 512> kIQ2XSPack32 = makeIQ2Pack32(iq2xs_grid);
+    alignas(64) inline constexpr std::array<std::uint32_t, 1024> kIQ2SPack32 = makeIQ2Pack32(iq2s_grid);
+    alignas(64) inline constexpr std::array<std::uint32_t, 2048> kIQ1SPack32 = makeIQ1SPack32();
+
+    static_assert(verifyIQ2Pack32(iq2xxs_grid, kIQ2XXSPack32), "kIQ2XXSPack32 exactness proof failed");
+    static_assert(verifyIQ2Pack32(iq2xs_grid, kIQ2XSPack32), "kIQ2XSPack32 exactness proof failed");
+    static_assert(verifyIQ2Pack32(iq2s_grid, kIQ2SPack32), "kIQ2SPack32 exactness proof failed");
+    static_assert(verifyIQ1SPack32(kIQ1SPack32), "kIQ1SPack32 exactness proof failed");
 
 #if defined(__GNUC__) && !defined(__clang__)
 #define LLAMINAR_MULTISCALE_EXACT __attribute__((optimize("fp-contract=off", "no-associative-math")))
@@ -1401,7 +1516,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale
         template <int Codebook, int Lanes, std::size_t Rows, Reduction Tree, typename Packed>
         inline void singleScaleRows(const Packed &packed, const std::array<const Q8_1Block *, Rows> &activation,
                                     const std::array<float *, Rows> &output, int chunk, int begin, int end,
-                                    bool accumulate, int partitions, int blocks_per_partition);
+                                    bool accumulate, int partitions, int blocks_per_partition,
+                                    const std::uint8_t *next_chunk_data = nullptr,
+                                    const avx2_cache_plan::Activation4BitLutAVX2 *act_lut = nullptr);
     }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
@@ -1410,7 +1527,8 @@ namespace llaminar2::cpu::native_quantised::multi_scale
         template <Reduction Tree, typename Packed>
         inline bool dispatchCompactM1AVX512(
             const Packed &packed, const Q8_1Block *activation, float *output,
-            int chunk, int begin, int end, bool accumulate, int partitions, int blocks_per_partition);
+            int chunk, int begin, int end, bool accumulate, int partitions, int blocks_per_partition,
+            const std::uint8_t *next_chunk_data = nullptr);
     }
 #endif
 
@@ -1429,7 +1547,8 @@ namespace llaminar2::cpu::native_quantised::multi_scale
     inline void dispatch(const Packed &packed,
                          const std::array<const Q8_1Block *, Rows> &activation,
                          const std::array<float *, Rows> &output, int chunk, int begin, int end,
-                         bool accumulate, int columns = 64)
+                         bool accumulate, int columns = 64,
+                         const std::uint8_t *next_chunk_data = nullptr)
     {
         if (!packed.usesCompactMultiScale())
             throw std::invalid_argument("Compact multi-scale kernel requires its native encoding");
@@ -1439,7 +1558,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale
             if (columns == 64 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
             {
                 if (avx512_compact::dispatchCompactM1AVX512<Reduction::Contiguous>(
-                        packed, activation[0], output[0], chunk, begin, end, accumulate, 1, 0))
+                        packed, activation[0], output[0], chunk, begin, end, accumulate, 1, 0, next_chunk_data))
                     return;
             }
         }
@@ -1457,11 +1576,12 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                     throw std::invalid_argument("x86 single-scale compact tiles require complete 64-column chunks");
                 if (packed.codebook_id == 7)
                     return x86::singleScaleRows<7, Lanes, Rows, Reduction::Contiguous>(
-                        packed, activation, output, chunk, begin, end, accumulate, 1, 0);
+                        packed, activation, output, chunk, begin, end, accumulate, 1, 0, next_chunk_data);
                 return x86::singleScaleRows<11, Lanes, Rows, Reduction::Contiguous>(
-                    packed, activation, output, chunk, begin, end, accumulate, 1, 0);
+                    packed, activation, output, chunk, begin, end, accumulate, 1, 0, next_chunk_data);
             }
 #endif
+        (void)next_chunk_data;
         switch (packed.codebook_id)
         {
 #define LLAMINAR_MULTISCALE_CASE(C) case C: return rows<C, Lanes, Rows, Reduction::Contiguous, Packed, Ops>(packed, activation, output, chunk, begin, end, accumulate, 1, 0, columns)
@@ -1502,7 +1622,8 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                                 const std::array<const Q8_1Block *, Rows> &activation,
                                 const std::array<float *, Rows> &output,
                                 int chunk, int blocks, int partitions,
-                                int blocks_per_partition, int columns = 64)
+                                int blocks_per_partition, int columns = 64,
+                                const std::uint8_t *next_chunk_data = nullptr)
     {
         if (!packed.usesCompactMultiScale() || blocks <= 0 ||
             blocks != packed.blocks_per_row || partitions <= 0 ||
@@ -1516,7 +1637,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale
             if (columns == 64 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
             {
                 if (avx512_compact::dispatchCompactM1AVX512<Reduction::OrderedPartitions>(
-                        packed, activation[0], output[0], chunk, 0, blocks, false, partitions, blocks_per_partition))
+                        packed, activation[0], output[0], chunk, 0, blocks, false, partitions, blocks_per_partition, next_chunk_data))
                     return;
             }
         }
@@ -1531,11 +1652,12 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                     throw std::invalid_argument("x86 single-scale compact tiles require complete 64-column chunks");
                 if (packed.codebook_id == 7)
                     return x86::singleScaleRows<7, Lanes, Rows, Reduction::OrderedPartitions>(
-                        packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition);
+                        packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition, next_chunk_data);
                 return x86::singleScaleRows<11, Lanes, Rows, Reduction::OrderedPartitions>(
-                    packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition);
+                    packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition, next_chunk_data);
             }
 #endif
+        (void)next_chunk_data;
         switch (packed.codebook_id)
         {
 #define LLAMINAR_MULTISCALE_ORDERED_CASE(C) case C: return rows<C, Lanes, Rows, Reduction::OrderedPartitions, Packed, Ops>(packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition, columns)

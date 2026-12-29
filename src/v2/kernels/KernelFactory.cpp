@@ -21,6 +21,7 @@
 #include "qwen4exp/QwenSparseAttention.h"
 #include "../transfer/TransferEngine.h"
 #include <cstring>
+#include <typeinfo>
 #include "../backends/BackendManager.h"
 #include "../backends/GPUDeviceContextPool.h"
 #include "../planning/KVCacheMemoryEstimator.h"
@@ -3831,6 +3832,28 @@ namespace llaminar
                                projection_count);
                 }
 
+                static bool compatibleFusedPair(llaminar2::ITensorGemm *lhs, llaminar2::ITensorGemm *rhs)
+                {
+                    if (!lhs || !rhs || typeid(*lhs) != typeid(*rhs) ||
+                        lhs->floatingActivationOperandPrecision() != rhs->floatingActivationOperandPrecision())
+                        return false;
+                    llaminar2::DeviceNativeQuantisedMatrixDesc lhs_nq, rhs_nq;
+                    const bool lhs_is_nq = lhs->exportNativeQuantisedMatrixDesc(lhs_nq) && lhs_nq.valid();
+                    const bool rhs_is_nq = rhs->exportNativeQuantisedMatrixDesc(rhs_nq) && rhs_nq.valid();
+                    if (lhs_is_nq != rhs_is_nq)
+                        return false;
+                    if (lhs_is_nq)
+                        return true;
+                    llaminar2::ContiguousFloatingPointWeightDescriptor lhs_fp, rhs_fp;
+                    const bool lhs_is_fp = lhs->exportContiguousFloatingPointWeights(lhs_fp) && lhs_fp.valid();
+                    const bool rhs_is_fp = rhs->exportContiguousFloatingPointWeights(rhs_fp) && rhs_fp.valid();
+                    if (lhs_is_fp != rhs_is_fp)
+                        return false;
+                    if (lhs_is_fp)
+                        return lhs_fp.type == rhs_fp.type;
+                    return true;
+                }
+
                 bool execute(
                     const llaminar2::TensorBase *input,
                     llaminar2::TensorBase *output_gate,
@@ -3848,12 +3871,22 @@ namespace llaminar
                         return false;
                     }
 
-                    // Standard per-projection path (shares activation quantization)
-                    std::vector<llaminar2::ITensorGemm::TensorProjectionDesc> projections = {
-                        {gemm_gate_, output_gate, n_gate, nullptr, "gate"},
-                        {gemm_up_, output_up, n_up, nullptr, "up"}};
+                    if (compatibleFusedPair(gemm_gate_, gemm_up_))
+                    {
+                        // Standard per-projection path (shares activation quantization)
+                        std::vector<llaminar2::ITensorGemm::TensorProjectionDesc> projections = {
+                            {gemm_gate_, output_gate, n_gate, nullptr, "gate"},
+                            {gemm_up_, output_up, n_up, nullptr, "up"}};
 
-                    return gemm_gate_->multiply_fused_tensor(input, projections, m, k, nullptr, bound_workspace_);
+                        return gemm_gate_->multiply_fused_tensor(input, projections, m, k, nullptr, bound_workspace_);
+                    }
+
+                    std::vector<llaminar2::ITensorGemm::TensorProjectionDesc> gate_proj = {
+                        {gemm_gate_, output_gate, n_gate, nullptr, "gate"}};
+                    std::vector<llaminar2::ITensorGemm::TensorProjectionDesc> up_proj = {
+                        {gemm_up_, output_up, n_up, nullptr, "up"}};
+                    return gemm_gate_->multiply_fused_tensor(input, gate_proj, m, k, nullptr, bound_workspace_) &&
+                           gemm_up_->multiply_fused_tensor(input, up_proj, m, k, nullptr, bound_workspace_);
                 }
 
                 bool execute_with_bias(
@@ -3867,6 +3900,7 @@ namespace llaminar
                     int device_idx) override
                 {
                     (void)ctx;
+                    (void)device_idx;
 
                     // For bias support, use the tensor-aware fused path
                     if (!gemm_gate_ || !gemm_up_)
@@ -3875,7 +3909,7 @@ namespace llaminar
                         return false;
                     }
 
-                    // Use tensor-aware fused API
+                    if (compatibleFusedPair(gemm_gate_, gemm_up_))
                     {
                         // Build tensor projection descriptors
                         std::vector<llaminar2::ITensorGemm::TensorProjectionDesc> projections = {
@@ -3884,6 +3918,13 @@ namespace llaminar
 
                         return gemm_gate_->multiply_fused_tensor(input, projections, m, k, nullptr, bound_workspace_);
                     }
+
+                    std::vector<llaminar2::ITensorGemm::TensorProjectionDesc> gate_proj = {
+                        {gemm_gate_, output_gate, n_gate, bias_gate, "gate"}};
+                    std::vector<llaminar2::ITensorGemm::TensorProjectionDesc> up_proj = {
+                        {gemm_up_, output_up, n_up, bias_up, "up"}};
+                    return gemm_gate_->multiply_fused_tensor(input, gate_proj, m, k, nullptr, bound_workspace_) &&
+                           gemm_up_->multiply_fused_tensor(input, up_proj, m, k, nullptr, bound_workspace_);
                 }
 
                 bool supports_device(int device_idx) const override

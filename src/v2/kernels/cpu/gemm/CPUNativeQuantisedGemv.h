@@ -1531,6 +1531,13 @@ namespace llaminar2::cpu::native_quantised
             return _mm512_shuffle_epi8(decode_lut, hi);
     }
 
+    /** @brief Primary and secondary 16-lane AVX-512 nibble scale factors. */
+    struct NibbleFactors512
+    {
+        __m512 primary{};
+        __m512 secondary{};
+    };
+
     /** @brief Decode nibble factors in the caller's registers, without a hidden result buffer.
      * @param packed Prepared nibble matrix owning the source factor representation.
      * @param chunk Physical 64-column chunk.
@@ -1538,11 +1545,15 @@ namespace llaminar2::cpu::native_quantised
      * @param column First of sixteen SIMD columns.
      * @return Exact primary and secondary factor lanes from the admitted representation.
      */
-    [[gnu::always_inline]] inline coded_metadata::Factors<__m512> loadNibbleFactors512(
+    [[gnu::always_inline]] inline NibbleFactors512 loadNibbleFactors512(
         const CPUNativeQuantisedPackedWeights &packed, int chunk, int block, int column)
     {
         if (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded)
-            return loadQ4KCodedFactors<16>(packed, chunk, block, column);
+        {
+            const auto f = loadQ4KCodedFactors<16>(packed, chunk, block, column);
+            return {.primary = std::bit_cast<__m512>(f.primary),
+                    .secondary = std::bit_cast<__m512>(f.secondary)};
+        }
         if (packed.scaleEncoding() == CPUNativeQuantisedScaleEncoding::E8M0)
         {
             const auto e = _mm_loadu_si128(reinterpret_cast<const __m128i *>(
@@ -1786,7 +1797,8 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         const __m512i decode_lut,
-        bool accumulate) noexcept
+        bool accumulate,
+        const uint8_t *next_chunk_data = nullptr) noexcept
     {
         __m512 fp_acc0 = accumulate ? _mm512_loadu_ps(C) : _mm512_setzero_ps();
         __m512 fp_acc1 = accumulate ? _mm512_loadu_ps(C + 16) : _mm512_setzero_ps();
@@ -1800,35 +1812,32 @@ namespace llaminar2::cpu::native_quantised
             0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t data_off = static_cast<size_t>(packed.data_stride);
-        const int pf_dist = avx512_cache_plan::decodePrefetchBlocksAVX512(block_stride);
+        const int bpr = packed.blocks_per_row;
+        const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+        const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
+        const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         const uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
+        auto emit_pf = [&](const char *p1, const char *p0, size_t off) noexcept {
+            if (use_t1)
+            {
+                if (p1 != nullptr) _mm_prefetch(p1 + off, _MM_HINT_T1);
+                if (p0 != nullptr) _mm_prefetch(p0 + off, _MM_HINT_T0);
+            }
+            else if (p1 != nullptr)
+            {
+                _mm_prefetch(p1 + off, _MM_HINT_T0);
+            }
+        };
 
         for (int kb = kb_start; kb < kb_end; ++kb)
         {
             const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
-            const int pf_kb = std::min(kb + pf_dist, kb_end - 1);
-            const char *const pf_unit = reinterpret_cast<const char *>(
-                chunk_base + static_cast<size_t>(pf_kb) * block_stride);
-            if constexpr (DecodeKind == NibbleDecodeKind::Q2_0)
-            {
-                for (size_t off = 0; off < 512u; off += 64u)
-                    _mm_prefetch(pf_unit + off, _MM_HINT_T0);
-                _mm_prefetch(pf_unit + data_off, _MM_HINT_T0);
-                _mm_prefetch(pf_unit + data_off + 64u, _MM_HINT_T0);
-            }
-            else
-            {
-                for (size_t off = 0; off < 1024u; off += 64u)
-                    _mm_prefetch(pf_unit + off, _MM_HINT_T0);
-                _mm_prefetch(pf_unit + data_off, _MM_HINT_T0);
-                if constexpr (!IsE8M0)
-                    _mm_prefetch(pf_unit + data_off + 64u, _MM_HINT_T0);
-                if constexpr (IsAsymmetric)
-                {
-                    _mm_prefetch(pf_unit + data_off + 128u, _MM_HINT_T0);
-                    _mm_prefetch(pf_unit + data_off + 192u, _MM_HINT_T0);
-                }
-            }
+            const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                unit, next_chunk_data, kb, kb_end, bpr, pf_dist, block_stride);
+            const char *const pf_t0 = use_t1
+                ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                      unit, next_chunk_data, kb, kb_end, bpr, pf_l1, block_stride)
+                : nullptr;
 
             const Q8_1Block &a_blk = A_q8[kb];
             const float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
@@ -1851,6 +1860,9 @@ namespace llaminar2::cpu::native_quantised
                 const __m512i b0_2 = _mm512_set1_epi32(ta0[2]), b1_2 = _mm512_set1_epi32(ta1[2]);
                 const __m512i b0_3 = _mm512_set1_epi32(ta0[3]), b1_3 = _mm512_set1_epi32(ta1[3]);
                 auto q2_sub = [&](int z, __m512i &acc) noexcept {
+                    const size_t zoff = static_cast<size_t>(z) * 64u;
+                    emit_pf(pf_t1, pf_t0, zoff);
+                    emit_pf(pf_t1, pf_t0, 256u + zoff);
                     const __m512i r0 = _mm512_loadu_si512(unit + 0 * 256 + z * 64);
                     const __m512i r1 = _mm512_loadu_si512(unit + 1 * 256 + z * 64);
                     acc = _mm512_dpbusd_epi32(acc, _mm512_and_si512(r0, mask_03), b0_0);
@@ -1866,6 +1878,8 @@ namespace llaminar2::cpu::native_quantised
                 q2_sub(1, int_acc1);
                 q2_sub(2, int_acc2);
                 q2_sub(3, int_acc3);
+                emit_pf(pf_t1, pf_t0, data_off);
+                emit_pf(pf_t1, pf_t0, data_off + 64u);
             }
             else
             {
@@ -1876,6 +1890,11 @@ namespace llaminar2::cpu::native_quantised
 #endif
                 for (int group = 0; group < 4; ++group)
                 {
+                    const size_t goff = static_cast<size_t>(group) * 256u;
+                    emit_pf(pf_t1, pf_t0, goff + 0u);
+                    emit_pf(pf_t1, pf_t0, goff + 64u);
+                    emit_pf(pf_t1, pf_t0, goff + 128u);
+                    emit_pf(pf_t1, pf_t0, goff + 192u);
                     const __m512i a_low = _mm512_set1_epi32(
                         nativeActivationWord(a_blk, group * 4));
                     const __m512i a_high = _mm512_set1_epi32(
@@ -1898,6 +1917,14 @@ namespace llaminar2::cpu::native_quantised
                     NIBBLE_UNIFORM_SUBCHUNK(2, int_acc2)
                     NIBBLE_UNIFORM_SUBCHUNK(3, int_acc3)
 #undef NIBBLE_UNIFORM_SUBCHUNK
+                }
+                emit_pf(pf_t1, pf_t0, data_off);
+                if constexpr (!IsE8M0)
+                    emit_pf(pf_t1, pf_t0, data_off + 64u);
+                if constexpr (IsAsymmetric)
+                {
+                    emit_pf(pf_t1, pf_t0, data_off + 128u);
+                    emit_pf(pf_t1, pf_t0, data_off + 192u);
                 }
             }
 
@@ -1967,7 +1994,8 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         const __m512i decode_lut,
-        bool accumulate = false)
+        bool accumulate = false,
+        const uint8_t *next_chunk_data = nullptr)
     {
         const bool is_uniform = (packed.encoding != CPUNativeQuantisedEncoding::Q4KSuperblockCoded &&
                                  packed.encoding != CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
@@ -1978,12 +2006,12 @@ namespace llaminar2::cpu::native_quantised
                 if (packed.scaleEncoding() == CPUNativeQuantisedScaleEncoding::E8M0)
                 {
                     gemv_native_quantised_avx512_chunk_uniform<DecodeKind, Policy, false, true>(
-                        packed, A_q8, C, chunk, kb_start, kb_end, decode_lut, accumulate);
+                        packed, A_q8, C, chunk, kb_start, kb_end, decode_lut, accumulate, next_chunk_data);
                     return;
                 }
             }
             gemv_native_quantised_avx512_chunk_uniform<DecodeKind, Policy, IsAsymmetric, false>(
-                packed, A_q8, C, chunk, kb_start, kb_end, decode_lut, accumulate);
+                packed, A_q8, C, chunk, kb_start, kb_end, decode_lut, accumulate, next_chunk_data);
             return;
         }
 
@@ -2068,14 +2096,14 @@ namespace llaminar2::cpu::native_quantised
     inline bool projectCodedNibbleAVX512(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &activation, const std::array<float *, Rows> &output,
         int chunk, int kb_start, int kb_end, __m512i decode_lut, bool accumulate, int partitions = 1,
-        int blocks_per_partition = 0)
+        int blocks_per_partition = 0, const uint8_t *next_chunk_data = nullptr)
     {
         if (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded)
             multi_scale::x86::nibbleSingleScaleRows<5, Rows, Tree>(packed, activation, output, chunk, kb_start, kb_end,
-                accumulate, decode_lut, nibbleWeightBias(packed.codebook_id), partitions, blocks_per_partition);
+                accumulate, decode_lut, nibbleWeightBias(packed.codebook_id), partitions, blocks_per_partition, next_chunk_data);
         else if (packed.encoding == CPUNativeQuantisedEncoding::NibbleLUTSourceScale)
             multi_scale::x86::nibbleSingleScaleRows<4, Rows, Tree>(packed, activation, output, chunk, kb_start, kb_end,
-                accumulate, decode_lut, nibbleWeightBias(packed.codebook_id), partitions, blocks_per_partition);
+                accumulate, decode_lut, nibbleWeightBias(packed.codebook_id), partitions, blocks_per_partition, next_chunk_data);
         else
             return false;
         return true;
@@ -2131,7 +2159,8 @@ namespace llaminar2::cpu::native_quantised
         int K_blocks,
         int k_tiles,
         int k_blocks_per_tile,
-        const __m512i decode_lut)
+        const __m512i decode_lut,
+        const uint8_t *next_chunk_data = nullptr)
     {
         __m512 reduced0 = _mm512_setzero_ps();
         __m512 reduced1 = _mm512_setzero_ps();
@@ -2139,10 +2168,24 @@ namespace llaminar2::cpu::native_quantised
         __m512 reduced3 = _mm512_setzero_ps();
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t data_off = static_cast<size_t>(packed.data_stride);
-        const int pf_dist = avx512_cache_plan::decodePrefetchBlocksAVX512(block_stride);
+        const int bpr = packed.blocks_per_row;
+        const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+        const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
+        const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         const bool is_uniform = (packed.encoding != CPUNativeQuantisedEncoding::Q4KSuperblockCoded &&
                                  packed.encoding != CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
         const uint8_t *const chunk_base = is_uniform ? (packed.interleavedBase() + packed.blockOffset(chunk, 0)) : nullptr;
+        auto emit_pf = [&](const char *p1, const char *p0, size_t off) noexcept {
+            if (use_t1)
+            {
+                if (p1 != nullptr) _mm_prefetch(p1 + off, _MM_HINT_T1);
+                if (p0 != nullptr) _mm_prefetch(p0 + off, _MM_HINT_T0);
+            }
+            else if (p1 != nullptr)
+            {
+                _mm_prefetch(p1 + off, _MM_HINT_T0);
+            }
+        };
 
         for (int k_tile = 0; k_tile < k_tiles; ++k_tile)
         {
@@ -2155,19 +2198,33 @@ namespace llaminar2::cpu::native_quantised
                 kb_start + k_blocks_per_tile, K_blocks);
             for (int kb = kb_start; kb < kb_end; ++kb)
             {
-                const int pf_kb = std::min(kb + pf_dist, K_blocks - 1);
-                const char *const pf_unit = reinterpret_cast<const char *>(
-                    is_uniform ? (chunk_base + static_cast<size_t>(pf_kb) * block_stride)
-                               : packed.admittedBlockUnit(chunk, pf_kb));
+                const char *pf_t1 = nullptr;
+                const char *pf_t0 = nullptr;
+                if (is_uniform)
+                {
+                    const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
+                    pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                        unit, next_chunk_data, kb, K_blocks, bpr, pf_dist, block_stride);
+                    if (use_t1)
+                        pf_t0 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                            unit, next_chunk_data, kb, K_blocks, bpr, pf_l1, block_stride);
+                }
+                else
+                {
+                    if (kb + pf_dist < K_blocks)
+                        pf_t1 = reinterpret_cast<const char *>(packed.admittedBlockUnit(chunk, kb + pf_dist));
+                    if (use_t1 && kb + pf_l1 < K_blocks)
+                        pf_t0 = reinterpret_cast<const char *>(packed.admittedBlockUnit(chunk, kb + pf_l1));
+                }
                 constexpr size_t pf_span = (DecodeKind == NibbleDecodeKind::Q2_0) ? 512u : 1024u;
                 for (size_t off = 0; off < pf_span; off += 64u)
-                    _mm_prefetch(pf_unit + off, _MM_HINT_T0);
-                _mm_prefetch(pf_unit + data_off, _MM_HINT_T0);
-                _mm_prefetch(pf_unit + data_off + 64u, _MM_HINT_T0);
+                    emit_pf(pf_t1, pf_t0, off);
+                emit_pf(pf_t1, pf_t0, data_off);
+                emit_pf(pf_t1, pf_t0, data_off + 64u);
                 if constexpr (IsAsymmetric)
                 {
-                    _mm_prefetch(pf_unit + data_off + 128u, _MM_HINT_T0);
-                    _mm_prefetch(pf_unit + data_off + 192u, _MM_HINT_T0);
+                    emit_pf(pf_t1, pf_t0, data_off + 128u);
+                    emit_pf(pf_t1, pf_t0, data_off + 192u);
                 }
                 accumulate_native_avx512_nibble_block<
                     DecodeKind,
@@ -2848,7 +2905,8 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         const __m512i decode_lut,
-        bool accumulate)
+        bool accumulate,
+        const uint8_t *next_chunk_data = nullptr)
     {
         if (packed.is_asymmetric)
         {
@@ -2861,7 +2919,8 @@ namespace llaminar2::cpu::native_quantised
                 kb_start,
                 kb_end,
                 decode_lut,
-                accumulate);
+                accumulate,
+                next_chunk_data);
         }
         return gemv_native_quantised_avx512_chunk_native<
             DecodeKind, Policy, false>(
@@ -2872,7 +2931,8 @@ namespace llaminar2::cpu::native_quantised
             kb_start,
             kb_end,
             decode_lut,
-            accumulate);
+            accumulate,
+            next_chunk_data);
     }
 
     /**
@@ -2888,7 +2948,8 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         const __m512i decode_lut,
-        bool accumulate)
+        bool accumulate,
+        const uint8_t *next_chunk_data = nullptr)
     {
         switch (packed.numerical_policy)
         {
@@ -2902,7 +2963,8 @@ namespace llaminar2::cpu::native_quantised
                 kb_start,
                 kb_end,
                 decode_lut,
-                accumulate);
+                accumulate,
+                next_chunk_data);
         case CPUProjectionNumericalPolicy::GPUAlignedExpert:
             return dispatch_native_avx512_chunk_layout<
                 DecodeKind, CPUProjectionNumericalPolicy::GPUAlignedExpert>(
@@ -2913,7 +2975,8 @@ namespace llaminar2::cpu::native_quantised
                 kb_start,
                 kb_end,
                 decode_lut,
-                accumulate);
+                accumulate,
+                next_chunk_data);
         }
         throw std::logic_error("Unknown CPU projection numerical policy");
     }
@@ -2937,7 +3000,8 @@ namespace llaminar2::cpu::native_quantised
         int kb_end,
         const __m512i decode_lut,
         bool accumulate = false,
-        int columns = 64)
+        int columns = 64,
+        const uint8_t *next_chunk_data = nullptr)
     {
         if constexpr (Bounded)
         {
@@ -2947,14 +3011,14 @@ namespace llaminar2::cpu::native_quantised
                 if (accumulate)
                     std::memcpy(tmp, C, static_cast<std::size_t>(columns) * sizeof(float));
                 gemv_native_quantised_avx512_chunk_native<false>(
-                    packed, A_q8, tmp, chunk, kb_start, kb_end, decode_lut, accumulate, 64);
+                    packed, A_q8, tmp, chunk, kb_start, kb_end, decode_lut, accumulate, 64, next_chunk_data);
                 std::memcpy(C, tmp, static_cast<std::size_t>(columns) * sizeof(float));
                 return;
             }
         }
         (void)columns;
         if (projectCodedNibbleAVX512(packed, std::array{A_q8}, std::array{C}, chunk, kb_start, kb_end,
-                                     decode_lut, accumulate))
+                                     decode_lut, accumulate, 1, 0, next_chunk_data))
             return;
         switch (nibbleDecodeKind(packed.codebook_id))
         {
@@ -2968,7 +3032,8 @@ namespace llaminar2::cpu::native_quantised
                 kb_start,
                 kb_end,
                 decode_lut,
-                accumulate);
+                accumulate,
+                next_chunk_data);
         case NibbleDecodeKind::Q4_0_LINEAR:
             return dispatch_native_avx512_chunk_policy<
                 NibbleDecodeKind::Q4_0_LINEAR>(
@@ -2979,7 +3044,8 @@ namespace llaminar2::cpu::native_quantised
                 kb_start,
                 kb_end,
                 decode_lut,
-                accumulate);
+                accumulate,
+                next_chunk_data);
         case NibbleDecodeKind::Q4_1_IDENTITY:
             return dispatch_native_avx512_chunk_policy<
                 NibbleDecodeKind::Q4_1_IDENTITY>(
@@ -2990,7 +3056,8 @@ namespace llaminar2::cpu::native_quantised
                 kb_start,
                 kb_end,
                 decode_lut,
-                accumulate);
+                accumulate,
+                next_chunk_data);
         case NibbleDecodeKind::Q2_0:
             return dispatch_native_avx512_chunk_policy<
                 NibbleDecodeKind::Q2_0>(
@@ -3001,7 +3068,8 @@ namespace llaminar2::cpu::native_quantised
                 kb_start,
                 kb_end,
                 decode_lut,
-                accumulate);
+                accumulate,
+                next_chunk_data);
         }
         throw std::logic_error("Unknown NativeQuantised nibble decode kind");
     }
@@ -3046,19 +3114,22 @@ namespace llaminar2::cpu::native_quantised
             }
         }
         (void)columns;
+        const uint8_t *const next_chunk_base = (next_chunk_data != nullptr)
+            ? next_chunk_data
+            : ((next_chunk >= 0) ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0)) : nullptr);
         if (packed.usesCompactMultiScale())
         {
             multi_scale::dispatch<16>(packed, std::array{A_q8}, std::array{C},
-                                      chunk, kb_start, kb_end, accumulate);
+                                      chunk, kb_start, kb_end, accumulate, 64, next_chunk_base);
             return;
         }
         if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale)
             return q5::dispatch<16>(packed, std::array{A_q8},
-                std::array{C}, chunk, kb_start, kb_end, accumulate);
+                std::array{C}, chunk, kb_start, kb_end, accumulate, 0, next_chunk_base);
         if (packed.usesQ6KNativeDualScale())
         {
             gemvQ6KNativeAVX512Chunk(
-                packed, A_q8, C, chunk, kb_start, kb_end, accumulate);
+                packed, A_q8, C, chunk, kb_start, kb_end, accumulate, next_chunk_base);
             return;
         }
         if (!packed.usesSignedInt8SingleScale())
@@ -3066,12 +3137,10 @@ namespace llaminar2::cpu::native_quantised
                 "AVX-512 non-nibble GEMV received an unsupported packed encoding");
 
         const uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
-        const uint8_t *const next_chunk_base = (next_chunk_data != nullptr)
-            ? next_chunk_data
-            : ((next_chunk >= 0) ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0)) : nullptr);
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t scale_off = static_cast<size_t>(packed.data_stride);
         const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+        const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
         const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         const int bpr = packed.blocks_per_row;
         const __m512i sign_bit = _mm512_set1_epi8(-128);
@@ -3087,13 +3156,12 @@ namespace llaminar2::cpu::native_quantised
                 const Q8_1Block &a_blk = A_q8[kb];
                 const float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
                 const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
-                const int next_kb = kb + pf_dist - kb_end;
-                const uint8_t *const pf_unit =
-                    (kb + pf_dist < kb_end)
-                        ? (unit + static_cast<size_t>(pf_dist) * block_stride)
-                        : ((next_chunk_base != nullptr && next_kb < bpr)
-                               ? (next_chunk_base + static_cast<size_t>(next_kb) * block_stride)
-                               : nullptr);
+                const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                    unit, next_chunk_base, kb, kb_end, bpr, pf_dist, block_stride);
+                const char *const pf_t0 = UseT1
+                    ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                          unit, next_chunk_base, kb, kb_end, bpr, pf_l1, block_stride)
+                    : nullptr;
 
                 __m512i int_acc0 = _mm512_setzero_si512();
                 __m512i int_acc1 = _mm512_setzero_si512();
@@ -3102,27 +3170,35 @@ namespace llaminar2::cpu::native_quantised
 
                 // 8 groups × 4 K-elements each = 32 K-elements per block.
                 // Each group loads pre-decoded signed INT8 in VNNI-interleaved order.
-                // On large-L2 cores (>= 1.5 MiB), issue 64B-stride _MM_HINT_T1 prefetches ~8.5 KiB
-                // ahead to eliminate 4 KiB page-crossing stalls without L1d fill-buffer saturation;
+                // On large-L2 cores (>= 1.5 MiB), dual-level T1 (~34 KiB ahead into L2) +
+                // T0 (~4 KiB ahead into L1d) eliminates 4 KiB page-crossing and L2->L1 latency;
                 // on smaller L2 cores, issue 256B-stride _MM_HINT_T0 prefetches.
                 for (int group = 0; group < 8; ++group)
                 {
-                    const uint8_t *const gp = unit + static_cast<size_t>(group) * 256u;
-                    if (pf_unit != nullptr)
+                    const size_t goff = static_cast<size_t>(group) * 256u;
+                    const uint8_t *const gp = unit + goff;
+                    if constexpr (UseT1)
                     {
-                        const char *const pfg =
-                            reinterpret_cast<const char *>(pf_unit + static_cast<size_t>(group) * 256u);
-                        if constexpr (UseT1)
+                        if (pf_t1 != nullptr)
                         {
+                            const char *const pfg = pf_t1 + goff;
                             _mm_prefetch(pfg + 0, _MM_HINT_T1);
                             _mm_prefetch(pfg + 64, _MM_HINT_T1);
                             _mm_prefetch(pfg + 128, _MM_HINT_T1);
                             _mm_prefetch(pfg + 192, _MM_HINT_T1);
                         }
-                        else
+                        if (pf_t0 != nullptr)
                         {
-                            _mm_prefetch(pfg, _MM_HINT_T0);
+                            const char *const pfg0 = pf_t0 + goff;
+                            _mm_prefetch(pfg0 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pfg0 + 64, _MM_HINT_T0);
+                            _mm_prefetch(pfg0 + 128, _MM_HINT_T0);
+                            _mm_prefetch(pfg0 + 192, _MM_HINT_T0);
                         }
+                    }
+                    else if (pf_t1 != nullptr)
+                    {
+                        _mm_prefetch(pf_t1 + goff, _MM_HINT_T0);
                     }
                     const __m512i a_bcast = _mm512_set1_epi32(nativeActivationWord(a_blk, group * 4));
                     int_acc0 = _mm512_dpbusd_epi32(int_acc0, _mm512_xor_si512(_mm512_load_si512(gp + 0), sign_bit), a_bcast);
@@ -3130,18 +3206,22 @@ namespace llaminar2::cpu::native_quantised
                     int_acc2 = _mm512_dpbusd_epi32(int_acc2, _mm512_xor_si512(_mm512_load_si512(gp + 128), sign_bit), a_bcast);
                     int_acc3 = _mm512_dpbusd_epi32(int_acc3, _mm512_xor_si512(_mm512_load_si512(gp + 192), sign_bit), a_bcast);
                 }
-                if (pf_unit != nullptr)
+                if constexpr (UseT1)
                 {
-                    const char *const pfs = reinterpret_cast<const char *>(pf_unit + scale_off);
-                    if constexpr (UseT1)
+                    if (pf_t1 != nullptr)
                     {
-                        _mm_prefetch(pfs, _MM_HINT_T1);
-                        _mm_prefetch(pfs + 64, _MM_HINT_T1);
+                        _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T1);
+                        _mm_prefetch(pf_t1 + scale_off + 64, _MM_HINT_T1);
                     }
-                    else
+                    if (pf_t0 != nullptr)
                     {
-                        _mm_prefetch(pfs, _MM_HINT_T0);
+                        _mm_prefetch(pf_t0 + scale_off, _MM_HINT_T0);
+                        _mm_prefetch(pf_t0 + scale_off + 64, _MM_HINT_T0);
                     }
+                }
+                else if (pf_t1 != nullptr)
+                {
+                    _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T0);
                 }
 
                 const __m512i bias = q8WeightBias512(a_blk);
@@ -3205,16 +3285,19 @@ namespace llaminar2::cpu::native_quantised
             int n_start = chunk * 64;
             int n_cols = std::min(64, N - n_start);
 
+            const int next_chunk = (ci + 1 < chunk_count) ? (chunk + 1) : -1;
+            const uint8_t *const next_chunk_data = (next_chunk >= 0)
+                ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0))
+                : nullptr;
+
             // Prefetch next chunk's first group data into L2
-            if (ci + 1 < chunk_count)
+            if (next_chunk >= 0)
             {
-                _mm_prefetch(reinterpret_cast<const char *>(packed.interleavedB(chunk + 1, 0, 0, 0)),
+                _mm_prefetch(reinterpret_cast<const char *>(packed.interleavedB(next_chunk, 0, 0, 0)),
                              _MM_HINT_T1);
-                _mm_prefetch(reinterpret_cast<const char *>(packed.blockUnit(chunk + 1, 0) + packed.data_stride),
+                _mm_prefetch(reinterpret_cast<const char *>(packed.blockUnit(next_chunk, 0) + packed.data_stride),
                              _MM_HINT_T1);
             }
-
-            const int next_chunk = (!use_nibble_lut && ci + 1 < chunk_count) ? (chunk + 1) : -1;
 
             if (n_cols < 64)
             {
@@ -3222,17 +3305,17 @@ namespace llaminar2::cpu::native_quantised
                 // Use a temp buffer to avoid overflowing the caller's C buffer.
                 alignas(64) float tmp[64];
                 if (use_nibble_lut)
-                    gemv_native_quantised_avx512_chunk_native(packed, A_q8, tmp, chunk, 0, K_blocks, decode_lut);
+                    gemv_native_quantised_avx512_chunk_native(packed, A_q8, tmp, chunk, 0, K_blocks, decode_lut, false, 64, next_chunk_data);
                 else
-                    gemv_native_quantised_avx512_chunk_non_nibble(packed, A_q8, tmp, chunk, 0, K_blocks, false, 64, next_chunk);
+                    gemv_native_quantised_avx512_chunk_non_nibble(packed, A_q8, tmp, chunk, 0, K_blocks, false, 64, next_chunk, next_chunk_data);
                 std::memcpy(C + n_start, tmp, n_cols * sizeof(float));
             }
             else
             {
                 if (use_nibble_lut)
-                    gemv_native_quantised_avx512_chunk_native(packed, A_q8, C + n_start, chunk, 0, K_blocks, decode_lut);
+                    gemv_native_quantised_avx512_chunk_native(packed, A_q8, C + n_start, chunk, 0, K_blocks, decode_lut, false, 64, next_chunk_data);
                 else
-                    gemv_native_quantised_avx512_chunk_non_nibble(packed, A_q8, C + n_start, chunk, 0, K_blocks, false, 64, next_chunk);
+                    gemv_native_quantised_avx512_chunk_non_nibble(packed, A_q8, C + n_start, chunk, 0, K_blocks, false, 64, next_chunk, next_chunk_data);
             }
         }
     }
@@ -4303,38 +4386,68 @@ namespace llaminar2::cpu::native_quantised
         int z,
         int kb_start,
         int kb_end,
-        int next_chunk = -1) noexcept
+        int next_chunk = -1,
+        const uint8_t *next_chunk_data = nullptr,
+        int next_z = 0) noexcept
     {
         const int chunk_cols = std::min(64, packed.N - chunk * 64);
         const int col_offset = z * 16;
         const size_t z_byte_off = static_cast<size_t>(z) * 64u;
+        const size_t nz_byte_off = static_cast<size_t>(next_z) * 64u;
+        const size_t nz_col_off = static_cast<size_t>(next_z) * 16u;
         const uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
-        const uint8_t *const next_chunk_base = (next_chunk >= 0)
-            ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0)) : nullptr;
+        const uint8_t *const next_chunk_base = (next_chunk_data != nullptr)
+            ? next_chunk_data
+            : ((next_chunk >= 0) ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0)) : nullptr);
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t scale_off = static_cast<size_t>(packed.data_stride);
+        const int bpr = packed.blocks_per_row;
+        const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+        const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
+        const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         const __m512i sign_bit = _mm512_set1_epi8(-128);
 
-        auto run_loop = [&]<bool GPUAligned>() noexcept {
+        auto run_loop = [&]<bool GPUAligned, bool UseT1>() noexcept {
             __m512 fp = _mm512_setzero_ps();
             for (int kb = kb_start; kb < kb_end; ++kb)
             {
                 const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
-                const uint8_t *pf_unit = unit;
-                if (kb + 2 < kb_end)
-                    pf_unit = unit + 2u * block_stride;
-                else if (next_chunk_base != nullptr)
-                    pf_unit = next_chunk_base + static_cast<size_t>(std::min(kb + 2 - kb_end, packed.blocks_per_row - 1)) * block_stride;
-                else if (kb + 1 < kb_end)
-                    pf_unit = unit + block_stride;
-                _mm_prefetch(reinterpret_cast<const char *>(pf_unit + scale_off + static_cast<size_t>(col_offset) * 2u), _MM_HINT_T0);
+                const bool t1_in = (kb + pf_dist < kb_end);
+                const bool t0_in = (kb + pf_l1 < kb_end);
+                const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                    unit, next_chunk_base, kb, kb_end, bpr, pf_dist, block_stride);
+                const char *const pf_t0 = UseT1
+                    ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                          unit, next_chunk_base, kb, kb_end, bpr, pf_l1, block_stride)
+                    : nullptr;
+                const size_t t1_zoff = t1_in ? z_byte_off : nz_byte_off;
+                const size_t t0_zoff = t0_in ? z_byte_off : nz_byte_off;
+                const size_t t1_soff = scale_off + (t1_in ? static_cast<size_t>(col_offset) : nz_col_off) * 2u;
+                const size_t t0_soff = scale_off + (t0_in ? static_cast<size_t>(col_offset) : nz_col_off) * 2u;
+                if constexpr (UseT1)
+                {
+                    if (pf_t1 != nullptr) _mm_prefetch(pf_t1 + t1_soff, _MM_HINT_T1);
+                    if (pf_t0 != nullptr) _mm_prefetch(pf_t0 + t0_soff, _MM_HINT_T0);
+                }
+                else if (pf_t1 != nullptr)
+                {
+                    _mm_prefetch(pf_t1 + t1_soff, _MM_HINT_T0);
+                }
                 const Q8_1Block &a = A_q8[kb];
                 __m512i ia = _mm512_setzero_si512();
                 for (int group = 0; group < 8; ++group)
                 {
-                    const size_t goff = static_cast<size_t>(group) * 256u + z_byte_off;
-                    _mm_prefetch(reinterpret_cast<const char *>(pf_unit + goff), _MM_HINT_T0);
-                    const __m512i w = _mm512_xor_si512(_mm512_load_si512(unit + goff), sign_bit);
+                    const size_t gbase = static_cast<size_t>(group) * 256u;
+                    if constexpr (UseT1)
+                    {
+                        if (pf_t1 != nullptr) _mm_prefetch(pf_t1 + gbase + t1_zoff, _MM_HINT_T1);
+                        if (pf_t0 != nullptr) _mm_prefetch(pf_t0 + gbase + t0_zoff, _MM_HINT_T0);
+                    }
+                    else if (pf_t1 != nullptr)
+                    {
+                        _mm_prefetch(pf_t1 + gbase + t1_zoff, _MM_HINT_T0);
+                    }
+                    const __m512i w = _mm512_xor_si512(_mm512_load_si512(unit + gbase + z_byte_off), sign_bit);
                     ia = _mm512_dpbusd_epi32(ia, w, _mm512_set1_epi32(nativeActivationWord(a, group * 4)));
                 }
                 const __m512i c = _mm512_sub_epi32(ia, q8WeightBias512(a));
@@ -4345,9 +4458,19 @@ namespace llaminar2::cpu::native_quantised
             storeNativeQuantisedLiveAVX512(C, chunk_cols, col_offset, fp);
         };
         if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-            run_loop.template operator()<true>();
+        {
+            if (use_t1)
+                run_loop.template operator()<true, true>();
+            else
+                run_loop.template operator()<true, false>();
+        }
         else
-            run_loop.template operator()<false>();
+        {
+            if (use_t1)
+                run_loop.template operator()<false, true>();
+            else
+                run_loop.template operator()<false, false>();
+        }
     }
 
     /** @brief Execute one contiguous 32-column half-chunk (`half` in `{0, 1}`) of a two-row Q8_0 tile on AVX-512. */
@@ -4726,6 +4849,7 @@ namespace llaminar2::cpu::native_quantised
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t scale_off = static_cast<size_t>(packed.data_stride);
         const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+        const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
         const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         const int bpr = packed.blocks_per_row;
         const __m512i sign_bit = _mm512_set1_epi8(-128);
@@ -4747,13 +4871,12 @@ namespace llaminar2::cpu::native_quantised
                 const float a0_scale = nativeQuantisedFP16ScaleToFP32(a0.d);
                 const float a1_scale = nativeQuantisedFP16ScaleToFP32(a1.d);
                 const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
-                const int next_kb = kb + pf_dist - kb_end;
-                const uint8_t *const pf_unit =
-                    (kb + pf_dist < kb_end)
-                        ? (unit + static_cast<size_t>(pf_dist) * block_stride)
-                        : ((next_chunk_base != nullptr && next_kb < bpr)
-                               ? (next_chunk_base + static_cast<size_t>(next_kb) * block_stride)
-                               : nullptr);
+                const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                    unit, next_chunk_base, kb, kb_end, bpr, pf_dist, block_stride);
+                const char *const pf_t0 = UseT1
+                    ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                          unit, next_chunk_base, kb, kb_end, bpr, pf_l1, block_stride)
+                    : nullptr;
 
                 __m512i ia0_0 = _mm512_setzero_si512(), ia0_1 = _mm512_setzero_si512();
                 __m512i ia0_2 = _mm512_setzero_si512(), ia0_3 = _mm512_setzero_si512();
@@ -4762,22 +4885,30 @@ namespace llaminar2::cpu::native_quantised
 
                 for (int group = 0; group < 8; ++group)
                 {
-                    const uint8_t *const gp = unit + static_cast<size_t>(group) * 256u;
-                    if (pf_unit != nullptr)
+                    const size_t goff = static_cast<size_t>(group) * 256u;
+                    const uint8_t *const gp = unit + goff;
+                    if constexpr (UseT1)
                     {
-                        const char *const pfg =
-                            reinterpret_cast<const char *>(pf_unit + static_cast<size_t>(group) * 256u);
-                        if constexpr (UseT1)
+                        if (pf_t1 != nullptr)
                         {
+                            const char *const pfg = pf_t1 + goff;
                             _mm_prefetch(pfg + 0, _MM_HINT_T1);
                             _mm_prefetch(pfg + 64, _MM_HINT_T1);
                             _mm_prefetch(pfg + 128, _MM_HINT_T1);
                             _mm_prefetch(pfg + 192, _MM_HINT_T1);
                         }
-                        else
+                        if (pf_t0 != nullptr)
                         {
-                            _mm_prefetch(pfg, _MM_HINT_T0);
+                            const char *const pfg0 = pf_t0 + goff;
+                            _mm_prefetch(pfg0 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pfg0 + 64, _MM_HINT_T0);
+                            _mm_prefetch(pfg0 + 128, _MM_HINT_T0);
+                            _mm_prefetch(pfg0 + 192, _MM_HINT_T0);
                         }
+                    }
+                    else if (pf_t1 != nullptr)
+                    {
+                        _mm_prefetch(pf_t1 + goff, _MM_HINT_T0);
                     }
                     const __m512i a0_bc =
                         _mm512_set1_epi32(nativeActivationWord(a0, group * 4));
@@ -4800,18 +4931,22 @@ namespace llaminar2::cpu::native_quantised
                     INT8_SUBCHUNK(3, ia0_3, ia1_3)
 #undef INT8_SUBCHUNK
                 }
-                if (pf_unit != nullptr)
+                if constexpr (UseT1)
                 {
-                    const char *const pfs = reinterpret_cast<const char *>(pf_unit + scale_off);
-                    if constexpr (UseT1)
+                    if (pf_t1 != nullptr)
                     {
-                        _mm_prefetch(pfs, _MM_HINT_T1);
-                        _mm_prefetch(pfs + 64, _MM_HINT_T1);
+                        _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T1);
+                        _mm_prefetch(pf_t1 + scale_off + 64, _MM_HINT_T1);
                     }
-                    else
+                    if (pf_t0 != nullptr)
                     {
-                        _mm_prefetch(pfs, _MM_HINT_T0);
+                        _mm_prefetch(pf_t0 + scale_off, _MM_HINT_T0);
+                        _mm_prefetch(pf_t0 + scale_off + 64, _MM_HINT_T0);
                     }
+                }
+                else if (pf_t1 != nullptr)
+                {
+                    _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T0);
                 }
 
                 const __m512i bias0 = q8WeightBias512(a0);
@@ -5219,18 +5354,22 @@ namespace llaminar2::cpu::native_quantised
         if (packed.usesCompactMultiScale())
             return multi_scale::dispatchOrdered<16, 1>(
                 packed, {row}, {output}, chunk,
-                K_blocks, k_tiles, k_blocks_per_tile);
+                K_blocks, k_tiles, k_blocks_per_tile, 64, next_chunk_data);
         // Register-resident continuous-prefetch fast path for Q8_0 ordered partitions:
         // keeps all 4 ZMM partition accumulators in registers across k_tiles (zero stack
-        // partial/output roundtrips) and prefetches continuously across k_tile boundaries
-        // (eliminating the every-8-block stall on MoE Gate/Up!). Bitwise 0-ULP identical.
+        // partial/output roundtrips) and streams cache-adaptive dual-level T1+T0 prefetches
+        // continuously across k_tile and chunk boundaries. Bitwise 0-ULP identical.
         if (packed.usesSignedInt8SingleScale() && !packed.is_superblock && !packed.is_asymmetric)
         {
             const uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
             const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
             const size_t scale_off = static_cast<size_t>(packed.data_stride);
+            const int bpr = packed.blocks_per_row;
+            const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+            const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
+            const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
             const __m512i sign_bit = _mm512_set1_epi8(-128);
-            auto run_ordered = [&]<bool GPUAligned>() noexcept {
+            auto run_ordered = [&]<bool GPUAligned, bool UseT1>() noexcept {
                 __m512 tot0 = _mm512_setzero_ps();
                 __m512 tot1 = _mm512_setzero_ps();
                 __m512 tot2 = _mm512_setzero_ps();
@@ -5248,25 +5387,66 @@ namespace llaminar2::cpu::native_quantised
                         const Q8_1Block &a_blk = row[kb];
                         const float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
                         const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
-                        const uint8_t *const pf_unit = (kb + 1 < K_blocks)
-                            ? (unit + block_stride)
-                            : (next_chunk_data != nullptr ? next_chunk_data : unit);
+                        const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                            unit, next_chunk_data, kb, K_blocks, bpr, pf_dist, block_stride);
+                        const char *const pf_t0 = UseT1
+                            ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                                  unit, next_chunk_data, kb, K_blocks, bpr, pf_l1, block_stride)
+                            : nullptr;
                         __m512i ia0 = _mm512_setzero_si512();
                         __m512i ia1 = _mm512_setzero_si512();
                         __m512i ia2 = _mm512_setzero_si512();
                         __m512i ia3 = _mm512_setzero_si512();
                         for (int group = 0; group < 8; ++group)
                         {
-                            const uint8_t *const gp = unit + static_cast<size_t>(group) * 256u;
-                            if ((group & 1) == 0)
-                                _mm_prefetch(reinterpret_cast<const char *>(pf_unit + static_cast<size_t>(group) * 256u), _MM_HINT_T0);
+                            const size_t goff = static_cast<size_t>(group) * 256u;
+                            const uint8_t *const gp = unit + goff;
+                            if constexpr (UseT1)
+                            {
+                                if (pf_t1 != nullptr)
+                                {
+                                    const char *const pfg = pf_t1 + goff;
+                                    _mm_prefetch(pfg + 0, _MM_HINT_T1);
+                                    _mm_prefetch(pfg + 64, _MM_HINT_T1);
+                                    _mm_prefetch(pfg + 128, _MM_HINT_T1);
+                                    _mm_prefetch(pfg + 192, _MM_HINT_T1);
+                                }
+                                if (pf_t0 != nullptr)
+                                {
+                                    const char *const pfg0 = pf_t0 + goff;
+                                    _mm_prefetch(pfg0 + 0, _MM_HINT_T0);
+                                    _mm_prefetch(pfg0 + 64, _MM_HINT_T0);
+                                    _mm_prefetch(pfg0 + 128, _MM_HINT_T0);
+                                    _mm_prefetch(pfg0 + 192, _MM_HINT_T0);
+                                }
+                            }
+                            else if (pf_t1 != nullptr)
+                            {
+                                _mm_prefetch(pf_t1 + goff, _MM_HINT_T0);
+                            }
                             const __m512i a_bcast = _mm512_set1_epi32(nativeActivationWord(a_blk, group * 4));
                             ia0 = _mm512_dpbusd_epi32(ia0, _mm512_xor_si512(_mm512_load_si512(gp + 0), sign_bit), a_bcast);
                             ia1 = _mm512_dpbusd_epi32(ia1, _mm512_xor_si512(_mm512_load_si512(gp + 64), sign_bit), a_bcast);
                             ia2 = _mm512_dpbusd_epi32(ia2, _mm512_xor_si512(_mm512_load_si512(gp + 128), sign_bit), a_bcast);
                             ia3 = _mm512_dpbusd_epi32(ia3, _mm512_xor_si512(_mm512_load_si512(gp + 192), sign_bit), a_bcast);
                         }
-                        _mm_prefetch(reinterpret_cast<const char *>(pf_unit + scale_off), _MM_HINT_T0);
+                        if constexpr (UseT1)
+                        {
+                            if (pf_t1 != nullptr)
+                            {
+                                _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T1);
+                                _mm_prefetch(pf_t1 + scale_off + 64, _MM_HINT_T1);
+                            }
+                            if (pf_t0 != nullptr)
+                            {
+                                _mm_prefetch(pf_t0 + scale_off, _MM_HINT_T0);
+                                _mm_prefetch(pf_t0 + scale_off + 64, _MM_HINT_T0);
+                            }
+                        }
+                        else if (pf_t1 != nullptr)
+                        {
+                            _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T0);
+                        }
                         const __m512i bias = q8WeightBias512(a_blk);
                         const uint16_t *const b_scales = reinterpret_cast<const uint16_t *>(unit + scale_off);
                         fp0 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp0, _mm512_sub_epi32(ia0, bias), loadScales512(packed, b_scales), a_scale);
@@ -5299,9 +5479,15 @@ namespace llaminar2::cpu::native_quantised
                 _mm512_storeu_ps(output + 48, tot3);
             };
             if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-                run_ordered.template operator()<true>();
+            {
+                if (use_t1) run_ordered.template operator()<true, true>();
+                else run_ordered.template operator()<true, false>();
+            }
             else
-                run_ordered.template operator()<false>();
+            {
+                if (use_t1) run_ordered.template operator()<false, true>();
+                else run_ordered.template operator()<false, false>();
+            }
             return;
         }
         alignas(64) float partial[64];
@@ -5317,7 +5503,10 @@ namespace llaminar2::cpu::native_quantised
                 chunk,
                 kb_start,
                 kb_end,
-                /*accumulate=*/false);
+                /*accumulate=*/false,
+                64,
+                -1,
+                (k_tile + 1 == k_tiles) ? next_chunk_data : nullptr);
             foldOrderedAVX512Partition(
                 output, partial, k_tile == 0);
         }
@@ -5337,14 +5526,19 @@ namespace llaminar2::cpu::native_quantised
         int blocks,
         int p_start,
         int p_end,
-        int bpt)
+        int bpt,
+        const uint8_t *next_chunk_data = nullptr)
     {
         const uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t scale_off = static_cast<size_t>(packed.data_stride);
+        const int bpr = packed.blocks_per_row;
+        const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+        const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
+        const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         const __m512i sign_bit = _mm512_set1_epi8(-128);
         const int kb_limit = std::min(p_end * bpt, blocks);
-        auto run_unfolded = [&]<bool GPUAligned>() noexcept {
+        auto run_unfolded = [&]<bool GPUAligned, bool UseT1>() noexcept {
             for (int p = p_start; p < p_end; ++p)
             {
                 const int kb_start = p * bpt;
@@ -5364,22 +5558,66 @@ namespace llaminar2::cpu::native_quantised
                     const Q8_1Block &a_blk = row[kb];
                     const float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
                     const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
-                    const uint8_t *const pf_unit = (kb + 1 < kb_limit) ? (unit + block_stride) : unit;
+                    const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                        unit, next_chunk_data, kb, kb_limit, bpr, pf_dist, block_stride);
+                    const char *const pf_t0 = UseT1
+                        ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                              unit, next_chunk_data, kb, kb_limit, bpr, pf_l1, block_stride)
+                        : nullptr;
                     __m512i ia0 = _mm512_setzero_si512();
                     __m512i ia1 = _mm512_setzero_si512();
                     __m512i ia2 = _mm512_setzero_si512();
                     __m512i ia3 = _mm512_setzero_si512();
                     for (int group = 0; group < 8; ++group)
                     {
-                        const uint8_t *const gp = unit + static_cast<size_t>(group) * 256u;
-                        _mm_prefetch(reinterpret_cast<const char *>(pf_unit + static_cast<size_t>(group) * 256u), _MM_HINT_T0);
+                        const size_t goff = static_cast<size_t>(group) * 256u;
+                        const uint8_t *const gp = unit + goff;
+                        if constexpr (UseT1)
+                        {
+                            if (pf_t1 != nullptr)
+                            {
+                                const char *const pfg = pf_t1 + goff;
+                                _mm_prefetch(pfg + 0, _MM_HINT_T1);
+                                _mm_prefetch(pfg + 64, _MM_HINT_T1);
+                                _mm_prefetch(pfg + 128, _MM_HINT_T1);
+                                _mm_prefetch(pfg + 192, _MM_HINT_T1);
+                            }
+                            if (pf_t0 != nullptr)
+                            {
+                                const char *const pfg0 = pf_t0 + goff;
+                                _mm_prefetch(pfg0 + 0, _MM_HINT_T0);
+                                _mm_prefetch(pfg0 + 64, _MM_HINT_T0);
+                                _mm_prefetch(pfg0 + 128, _MM_HINT_T0);
+                                _mm_prefetch(pfg0 + 192, _MM_HINT_T0);
+                            }
+                        }
+                        else if (pf_t1 != nullptr)
+                        {
+                            _mm_prefetch(pf_t1 + goff, _MM_HINT_T0);
+                        }
                         const __m512i a_bcast = _mm512_set1_epi32(nativeActivationWord(a_blk, group * 4));
                         ia0 = _mm512_dpbusd_epi32(ia0, _mm512_xor_si512(_mm512_load_si512(gp + 0), sign_bit), a_bcast);
                         ia1 = _mm512_dpbusd_epi32(ia1, _mm512_xor_si512(_mm512_load_si512(gp + 64), sign_bit), a_bcast);
                         ia2 = _mm512_dpbusd_epi32(ia2, _mm512_xor_si512(_mm512_load_si512(gp + 128), sign_bit), a_bcast);
                         ia3 = _mm512_dpbusd_epi32(ia3, _mm512_xor_si512(_mm512_load_si512(gp + 192), sign_bit), a_bcast);
                     }
-                    _mm_prefetch(reinterpret_cast<const char *>(pf_unit + scale_off), _MM_HINT_T0);
+                    if constexpr (UseT1)
+                    {
+                        if (pf_t1 != nullptr)
+                        {
+                            _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T1);
+                            _mm_prefetch(pf_t1 + scale_off + 64, _MM_HINT_T1);
+                        }
+                        if (pf_t0 != nullptr)
+                        {
+                            _mm_prefetch(pf_t0 + scale_off, _MM_HINT_T0);
+                            _mm_prefetch(pf_t0 + scale_off + 64, _MM_HINT_T0);
+                        }
+                    }
+                    else if (pf_t1 != nullptr)
+                    {
+                        _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T0);
+                    }
                     const __m512i bias = q8WeightBias512(a_blk);
                     const uint16_t *const b_scales = reinterpret_cast<const uint16_t *>(unit + scale_off);
                     fp0 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp0, _mm512_sub_epi32(ia0, bias), loadScales512(packed, b_scales), a_scale);
@@ -5394,9 +5632,15 @@ namespace llaminar2::cpu::native_quantised
             }
         };
         if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-            run_unfolded.template operator()<true>();
+        {
+            if (use_t1) run_unfolded.template operator()<true, true>();
+            else run_unfolded.template operator()<true, false>();
+        }
         else
-            run_unfolded.template operator()<false>();
+        {
+            if (use_t1) run_unfolded.template operator()<false, true>();
+            else run_unfolded.template operator()<false, false>();
+        }
     }
 
     /**
@@ -9080,6 +9324,20 @@ namespace llaminar2::cpu::native_quantised
          */
         // Every live prefix entry is assigned below and every search ends at
         // num_descs. The inactive fixed-capacity tail is deliberately untouched.
+        // When a multi-projection full-K M=1 bundle uses Auto decode schedules,
+        // flatten every projection to 1-chunk tasks so the contiguous static
+        // workshare divides total 64-col chunks evenly across threads instead of
+        // mixing Nbc1 (1-chunk) and Nbc16 (16-chunk) task weights in one loop.
+        bool flatten_auto_m1_full_k = all_full_k && num_descs > 1;
+        for (int projection = 0; projection < num_descs && flatten_auto_m1_full_k; ++projection)
+        {
+            const auto &plan = plans[static_cast<size_t>(projection)];
+            if (plan.rows != 1 || plan.packed_panel ||
+                descs[projection].decode_schedule != DecodeSchedulePolicy::Auto)
+            {
+                flatten_auto_m1_full_k = false;
+            }
+        }
         size_t total_full_k_tasks = 0;
         size_t total_output_rows = 0;
         size_t shared_weight_task_run = std::numeric_limits<size_t>::max();
@@ -9111,7 +9369,7 @@ namespace llaminar2::cpu::native_quantised
                 shared_weight_task_run = std::min(shared_weight_task_run, adjacent_weight_users);
             total_full_k_tasks += plan.packed_panel ? 0u : static_cast<size_t>(
                 plan.rows == 1
-                    ? plan.total_blocks
+                    ? (flatten_auto_m1_full_k ? plan.n_chunks : plan.total_blocks)
                     : plan.verifier_resolution.producer_tasks);
             full_k_task_ends[static_cast<size_t>(projection)] =
                 total_full_k_tasks;
@@ -9257,6 +9515,36 @@ namespace llaminar2::cpu::native_quantised
                             packed.codebook_id);
                 }
             }
+
+            avx2_cache_plan::Activation4BitLutAVX2 shared_lut;
+            const avx2_cache_plan::Activation4BitLutAVX2 *shared_lut_ptr = nullptr;
+#if defined(__AVX2__)
+            const Q8_1Block *const lut_src = A_q8_all ? A_q8_all : (num_descs > 0 ? descs[0].input : nullptr);
+            if (!use_avx512 && lut_src != nullptr && K_blocks > 0 &&
+                K_blocks <= avx2_cache_plan::Activation4BitLutAVX2::kMaxBlocks)
+            {
+                bool any_q6 = false, any_q5k = false;
+                for (int p_idx = 0; p_idx < num_descs; ++p_idx)
+                {
+                    if (plans[static_cast<size_t>(p_idx)].rows != 1)
+                        continue;
+                    const auto *pk = descs[p_idx].packed;
+                    if (!pk)
+                        continue;
+                    if (pk->usesQ6KNativeDualScale())
+                        any_q6 = true;
+                    else if (pk->usesCompactMultiScale() && (pk->codebook_id == 7 || pk->codebook_id == 9))
+                        any_q5k = true;
+                }
+                if (any_q6 || any_q5k)
+                {
+                    avx2_cache_plan::buildActivation4BitLutAVX2(
+                        lut_src, K_blocks, any_q6, shared_lut,
+                        [](uint16_t d) noexcept { return nativeQuantisedFP16ScaleToFP32(d); });
+                    shared_lut_ptr = &shared_lut;
+                }
+            }
+#endif
 
             auto execute_layer_full_k = [&]()
             {
@@ -9411,18 +9699,6 @@ namespace llaminar2::cpu::native_quantised
                                             chunk, kb_start, kb_end,
                                             /*accumulate=*/kb_start > 0);
                                 }
-                                else if (packed.usesNibbleLUT())
-                                {
-                                    gemv_native_quantised_avx512_chunk_native(
-                                        packed,
-                                        row_input[0],
-                                        destination[0],
-                                        chunk,
-                                        kb_start,
-                                        kb_end,
-                                        decode_lut,
-                                        /*accumulate=*/kb_start > 0);
-                                }
                                 else
                                 {
                                     const uint8_t *next_chunk_data = nullptr;
@@ -9440,26 +9716,42 @@ namespace llaminar2::cpu::native_quantised
                                         const auto &nplan = plans[static_cast<size_t>(np)];
                                         const auto *npk = descs[np].packed;
                                         if (nplan.rows == 1 && npk &&
+                                            npk->encoding == packed.encoding &&
+                                            npk->codebook_id == packed.codebook_id &&
                                             npk->interleaved_block_stride == packed.interleaved_block_stride &&
                                             npk->blocks_per_row == packed.blocks_per_row)
                                         {
                                             const size_t nprior = np == 0 ? 0u : full_k_task_ends[static_cast<size_t>(np - 1)];
-                                            const int nchunk = static_cast<int>(next_task - nprior) * nplan.n_block_chunks;
+                                            const int nstride = flatten_auto_m1_full_k ? 1 : nplan.n_block_chunks;
+                                            const int nchunk = static_cast<int>(next_task - nprior) * nstride;
                                             if (nchunk < nplan.n_chunks)
                                                 next_chunk_data = npk->interleavedBase() + npk->blockOffset(nchunk, 0);
                                         }
                                     }
-                                    gemv_native_quantised_avx512_chunk_non_nibble(
-                                        packed,
-                                        row_input[0],
-                                        destination[0],
-                                        chunk,
-                                        kb_start,
-                                        kb_end,
-                                        /*accumulate=*/kb_start > 0,
-                                        64,
-                                        -1,
-                                        next_chunk_data);
+                                    if (packed.usesNibbleLUT())
+                                        gemv_native_quantised_avx512_chunk_native(
+                                            packed,
+                                            row_input[0],
+                                            destination[0],
+                                            chunk,
+                                            kb_start,
+                                            kb_end,
+                                            decode_lut,
+                                            /*accumulate=*/kb_start > 0,
+                                            64,
+                                            next_chunk_data);
+                                    else
+                                        gemv_native_quantised_avx512_chunk_non_nibble(
+                                            packed,
+                                            row_input[0],
+                                            destination[0],
+                                            chunk,
+                                            kb_start,
+                                            kb_end,
+                                            /*accumulate=*/kb_start > 0,
+                                            64,
+                                            -1,
+                                            next_chunk_data);
                                 }
 #endif
                             }
@@ -9488,6 +9780,33 @@ namespace llaminar2::cpu::native_quantised
                                 const __m256i decode_lut =
                                     decode_luts_256[
                                         static_cast<size_t>(projection)].value;
+                                const uint8_t *next_chunk_data = nullptr;
+                                if (chunk_offset + 1 < chunk_count)
+                                {
+                                    next_chunk_data = packed.interleavedBase() + packed.blockOffset(chunk + 1, 0);
+                                }
+                                else if (plan.rows == 1 && (task + 1u) < total_full_k_tasks &&
+                                         ((task + 1u) % workshare_chunk) != 0u)
+                                {
+                                    const size_t next_task = task + 1u;
+                                    int np = projection;
+                                    while (np + 1 < num_descs && next_task >= full_k_task_ends[static_cast<size_t>(np)])
+                                        ++np;
+                                    const auto &nplan = plans[static_cast<size_t>(np)];
+                                    const auto *npk = descs[np].packed;
+                                    if (nplan.rows == 1 && npk &&
+                                        npk->encoding == packed.encoding &&
+                                        npk->codebook_id == packed.codebook_id &&
+                                        npk->interleaved_block_stride == packed.interleaved_block_stride &&
+                                        npk->blocks_per_row == packed.blocks_per_row)
+                                    {
+                                        const size_t nprior = np == 0 ? 0u : full_k_task_ends[static_cast<size_t>(np - 1)];
+                                        const int nstride = flatten_auto_m1_full_k ? 1 : nplan.n_block_chunks;
+                                        const int nchunk = static_cast<int>(next_task - nprior) * nstride;
+                                        if (nchunk < nplan.n_chunks)
+                                            next_chunk_data = npk->interleavedBase() + npk->blockOffset(nchunk, 0);
+                                    }
+                                }
                                 if (packed.usesNibbleLUT())
                                     gemv_avx2_chunk_native(
                                         packed,
@@ -9497,33 +9816,10 @@ namespace llaminar2::cpu::native_quantised
                                         kb_start,
                                         kb_end,
                                         decode_lut,
-                                        /*accumulate=*/kb_start > 0);
+                                        /*accumulate=*/kb_start > 0,
+                                        64,
+                                        next_chunk_data);
                                 else
-                                {
-                                    const uint8_t *next_chunk_data = nullptr;
-                                    if (chunk_offset + 1 < chunk_count)
-                                    {
-                                        next_chunk_data = packed.interleavedBase() + packed.blockOffset(chunk + 1, 0);
-                                    }
-                                    else if (plan.rows == 1 && (task + 1u) < total_full_k_tasks &&
-                                             ((task + 1u) % workshare_chunk) != 0u)
-                                    {
-                                        const size_t next_task = task + 1u;
-                                        int np = projection;
-                                        while (np + 1 < num_descs && next_task >= full_k_task_ends[static_cast<size_t>(np)])
-                                            ++np;
-                                        const auto &nplan = plans[static_cast<size_t>(np)];
-                                        const auto *npk = descs[np].packed;
-                                        if (nplan.rows == 1 && npk &&
-                                            npk->interleaved_block_stride == packed.interleaved_block_stride &&
-                                            npk->blocks_per_row == packed.blocks_per_row)
-                                        {
-                                            const size_t nprior = np == 0 ? 0u : full_k_task_ends[static_cast<size_t>(np - 1)];
-                                            const int nchunk = static_cast<int>(next_task - nprior) * nplan.n_block_chunks;
-                                            if (nchunk < nplan.n_chunks)
-                                                next_chunk_data = npk->interleavedBase() + npk->blockOffset(nchunk, 0);
-                                        }
-                                    }
                                     gemv_avx2_chunk_non_nibble(
                                         packed,
                                         row_input[0],
@@ -9533,8 +9829,8 @@ namespace llaminar2::cpu::native_quantised
                                         kb_end,
                                         /*accumulate=*/kb_start > 0,
                                         64,
-                                        next_chunk_data);
-                                }
+                                        next_chunk_data,
+                                        (shared_lut_ptr && row_input[0] == shared_lut_ptr->source) ? shared_lut_ptr : nullptr);
                             }
 
                             if (valid_columns < 64)
@@ -9557,14 +9853,16 @@ namespace llaminar2::cpu::native_quantised
                     {
                         const int block_idx =
                             static_cast<int>(local_task);
+                        const int eff_nbc =
+                            flatten_auto_m1_full_k ? 1 : plan.n_block_chunks;
                         const int chunk_start =
-                            block_idx * plan.n_block_chunks;
+                            block_idx * eff_nbc;
                         execute_row_tile(
                             0,
                             1,
                             chunk_start,
                             std::min(
-                                plan.n_block_chunks,
+                                eff_nbc,
                                 plan.n_chunks - chunk_start),
                             0, K_blocks);
                         continue;
@@ -11777,6 +12075,27 @@ namespace llaminar2::cpu::native_quantised
         const int c_rem = total_chunks % nt;
         const int c_begin = tid * c_base + std::min(tid, c_rem);
         const int c_end = c_begin + c_base + (tid < c_rem ? 1 : 0);
+        bool any_q6 = false, any_q5k = false;
+        if (c_end - c_begin >= 2 && k_blocks <= avx2_cache_plan::Activation4BitLutAVX2::kMaxBlocks)
+        {
+            for (int q = 0; q < num_descs; ++q)
+            {
+                const auto *pk = descs[q].packed;
+                if (pk->usesQ6KNativeDualScale())
+                    any_q6 = true;
+                else if (pk->usesCompactMultiScale() && (pk->codebook_id == 7 || pk->codebook_id == 9))
+                    any_q5k = true;
+            }
+        }
+        avx2_cache_plan::Activation4BitLutAVX2 local_lut;
+        const avx2_cache_plan::Activation4BitLutAVX2 *act_lut_ptr = nullptr;
+        if (any_q6 || any_q5k)
+        {
+            avx2_cache_plan::buildActivation4BitLutAVX2(
+                active_q8, k_blocks, any_q6, local_lut,
+                [](uint16_t d) noexcept { return nativeQuantisedFP16ScaleToFP32(d); });
+            act_lut_ptr = &local_lut;
+        }
         int p = 0;
         for (int gc = c_begin; gc < c_end; ++gc)
         {
@@ -11795,14 +12114,21 @@ namespace llaminar2::cpu::native_quantised
                     ++np;
                 const int nprev = (np > 0) ? chunk_ends[static_cast<size_t>(np - 1)] : 0;
                 const auto *npk = descs[np].packed;
-                next_chunk_data = npk->interleavedBase() + npk->blockOffset((gc + 1) - nprev, 0);
+                if (np == p ||
+                    (npk->encoding == d.packed->encoding &&
+                     npk->codebook_id == d.packed->codebook_id &&
+                     npk->interleaved_block_stride == d.packed->interleaved_block_stride &&
+                     npk->blocks_per_row == d.packed->blocks_per_row))
+                {
+                    next_chunk_data = npk->interleavedBase() + npk->blockOffset((gc + 1) - nprev, 0);
+                }
             }
             alignas(32) float tail[64];
             float *dst = (valid == 64) ? (d.output + col_start) : tail;
             if (d.packed->usesNibbleLUT())
-                gemv_avx2_chunk_native(*d.packed, active_q8, dst, local_chunk, 0, k_blocks, luts[static_cast<size_t>(p)], false);
+                gemv_avx2_chunk_native(*d.packed, active_q8, dst, local_chunk, 0, k_blocks, luts[static_cast<size_t>(p)], false, 64, next_chunk_data);
             else
-                gemv_avx2_chunk_non_nibble(*d.packed, active_q8, dst, local_chunk, 0, k_blocks, false, 64, next_chunk_data);
+                gemv_avx2_chunk_non_nibble(*d.packed, active_q8, dst, local_chunk, 0, k_blocks, false, 64, next_chunk_data, act_lut_ptr);
             if (valid < 64)
                 std::memcpy(d.output + col_start, tail, static_cast<size_t>(valid) * sizeof(float));
             if (p == on_cols_desc_idx && on_cols_written != nullptr)

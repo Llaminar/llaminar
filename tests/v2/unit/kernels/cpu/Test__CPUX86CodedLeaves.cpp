@@ -1746,6 +1746,19 @@ namespace llaminar2::test
         EXPECT_EQ(decodePrefetchBlocksAVX2(384u, kEmeraldRapids), 5);  // IQ1_S/IQ1_M (384 B) clamped to 5
         EXPECT_GE(decodePrefetchBlocksAVX2(1152u, kEmeraldRapids), 4); // Q4_0/Q4_K (~1152 B)
 
+        // Dual-level streaming T1 (L2) + T0 (L1d) lookahead scales across cache tiers and codebooks.
+        EXPECT_FALSE(decodeStreamPrefetchT1AVX2(kHaswell));
+        EXPECT_TRUE(decodeStreamPrefetchT1AVX2(kEmeraldRapids));
+        EXPECT_EQ(decodeStreamPrefetchBlocksAVX2(2176u, kEmeraldRapids), 16); // Q8_0: 34816 B / 2176 B
+        EXPECT_EQ(decodeStreamPrefetchBlocksAVX2(1664u, kEmeraldRapids), 21); // Q6_K: 34816 B / 1664 B
+        EXPECT_EQ(decodeStreamPrefetchBlocksAVX2(1152u, kEmeraldRapids), 30); // Q4_K: 34816 B / 1152 B
+        EXPECT_EQ(decodeStreamPrefetchBlocksAVX2(384u, kEmeraldRapids), 32);  // IQ1_S clamped to 32
+        EXPECT_LT(decodeStreamPrefetchBlocksAVX2(2176u, kHaswell), decodeStreamPrefetchBlocksAVX2(2176u, kZen2));
+        EXPECT_LT(decodeStreamPrefetchBlocksAVX2(2176u, kZen2), decodeStreamPrefetchBlocksAVX2(2176u, kEmeraldRapids));
+        EXPECT_EQ(decodeStreamL1PrefetchBlocksAVX2(2176u, kEmeraldRapids), 2);
+        EXPECT_LE(decodeStreamL1PrefetchBlocksAVX2(2176u, kHaswell), decodeStreamL1PrefetchBlocksAVX2(2176u, kEmeraldRapids));
+        EXPECT_EQ(decodeStreamL1PrefetchBlocksAVX2(384u, kEmeraldRapids), 4);
+
         // Live host detection always yields valid non-zero capacities.
         const auto &host = detectedCacheSizesAVX2();
         EXPECT_GE(host.l1d_bytes, 16u * 1024u);
@@ -1812,12 +1825,96 @@ namespace llaminar2::test
         EXPECT_EQ(decodePrefetchBlocksAVX512(384u, kEmeraldRapids), 5);
         EXPECT_GE(decodePrefetchBlocksAVX512(1152u, kEmeraldRapids), 4);
 
+        // Dual-level streaming T1 (L2) + T0 (L1d) lookahead matches AVX2 across cache tiers and codebooks.
+        EXPECT_FALSE(decodeStreamPrefetchT1AVX512(kSkylakeX));
+        EXPECT_FALSE(decodeStreamPrefetchT1AVX512(kIceLake));
+        EXPECT_TRUE(decodeStreamPrefetchT1AVX512(kEmeraldRapids));
+        EXPECT_TRUE(decodeStreamPrefetchT1AVX512(kGraniteRapids));
+        EXPECT_EQ(decodeStreamPrefetchBlocksAVX512(2176u, kEmeraldRapids), 16);
+        EXPECT_EQ(decodeStreamPrefetchBlocksAVX512(1664u, kEmeraldRapids), 21);
+        EXPECT_EQ(decodeStreamPrefetchBlocksAVX512(1152u, kEmeraldRapids), 30);
+        EXPECT_EQ(decodeStreamPrefetchBlocksAVX512(384u, kEmeraldRapids), 32);
+        EXPECT_LT(decodeStreamPrefetchBlocksAVX512(2176u, kSkylakeX), decodeStreamPrefetchBlocksAVX512(2176u, kEmeraldRapids));
+        EXPECT_EQ(decodeStreamL1PrefetchBlocksAVX512(2176u, kEmeraldRapids), 2);
+        EXPECT_LE(decodeStreamL1PrefetchBlocksAVX512(2176u, kSkylakeX), decodeStreamL1PrefetchBlocksAVX512(2176u, kGraniteRapids));
+        EXPECT_EQ(decodeStreamL1PrefetchBlocksAVX512(384u, kEmeraldRapids), 4);
+
         // Live host detection always yields valid non-zero capacities.
         const auto &host = detectedCacheSizesAVX512();
         EXPECT_GE(host.l1d_bytes, 16u * 1024u);
         EXPECT_GE(host.l2_bytes, 128u * 1024u);
         EXPECT_GE(host.l3_bytes, 1024u * 1024u);
         EXPECT_GE(host.smt_threads, 1u);
+    }
+
+    /** @test 16-column Q6_K and Q8_0 subchunk refine leaves match full-chunk leaves bit-for-bit across cross-chunk prefetch. */
+    TEST(CPUX86CodedLeaves, SubchunkQ6KAndQ8MatchFullChunkBitExact)
+    {
+        constexpr int kChunks = 2;
+        constexpr int kBlocks = 21; // Spans 3 Q6_K superblocks with ragged tail (5 blocks).
+        const auto act = makeActivations(1, kBlocks, 0x51C0u);
+
+        // 1. Q6_K AVX2 16-col subchunk vs full-chunk across both numerical policies and cross-chunk prefetch.
+        for (const Policy policy : kPolicies)
+        {
+            CPUNativeQuantisedPackedWeights packed;
+            makeWeights(packed, kQ6K, kChunks * 64, kBlocks, policy, Scales::OneNonFinite, 0x6A01u);
+            const std::uint8_t *const next_chunk = packed.interleavedBase() + packed.blockOffset(1, 0);
+
+            std::vector<std::array<float, 64>> expected(1);
+            std::vector<std::array<float, 64>> actual(1);
+            gemvQ6KNativeAVX2Chunk(packed, act.data(), expected[0].data(), 0, 0, kBlocks, false, next_chunk);
+            for (int z = 0; z < 4; ++z)
+            {
+                alignas(32) float sub[16]{};
+                gemvQ6KNativeAVX2Subchunk(
+                    packed, act.data(), sub, 0, z, 0, kBlocks, false,
+                    (z == 3) ? next_chunk : nullptr, (z + 1) & 3);
+                std::memcpy(actual[0].data() + z * 16, sub, sizeof(sub));
+            }
+            EXPECT_TRUE(sameRows(actual, expected)) << "Q6_K AVX2 subchunk mismatch";
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+            std::vector<std::array<float, 64>> expected512(1);
+            gemvQ6KNativeAVX512Chunk(packed, act.data(), expected512[0].data(), 0, 0, kBlocks, false, next_chunk);
+            EXPECT_TRUE(sameRows(expected512, expected)) << "Q6_K AVX-512 vs AVX2 mismatch";
+#endif
+        }
+
+        // 2. Signed Q8_0 16-col subchunk vs full-chunk on AVX2 and AVX-512 with cross-survivor next_chunk_data / next_z.
+        constexpr Layout kQ80{"Q8_0", Encoding::SignedInt8SingleScale, 19, false, false, 32};
+        for (const Policy policy : kPolicies)
+        {
+            CPUNativeQuantisedPackedWeights packed;
+            makeWeights(packed, kQ80, kChunks * 64, kBlocks, policy, Scales::OneNonFinite, 0x8A01u);
+            const std::uint8_t *const next_chunk = packed.interleavedBase() + packed.blockOffset(1, 0);
+
+            std::vector<std::array<float, 64>> expected(1);
+            std::vector<std::array<float, 64>> actual(1);
+            gemv_avx2_chunk_non_nibble(packed, act.data(), expected[0].data(), 0, 0, kBlocks, false, 64, next_chunk);
+            for (int z = 0; z < 4; ++z)
+            {
+                gemv_avx2_subchunk_q8(
+                    packed, act.data(), actual[0].data(), 0, z, 0, kBlocks,
+                    (z == 3) ? next_chunk : nullptr, (z + 1) & 3);
+            }
+            EXPECT_TRUE(sameRows(actual, expected)) << "Q8_0 AVX2 subchunk mismatch";
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+            std::vector<std::array<float, 64>> expected512(1);
+            std::vector<std::array<float, 64>> actual512(1);
+            gemv_native_quantised_avx512_chunk_non_nibble(
+                packed, act.data(), expected512[0].data(), 0, 0, kBlocks, false, 64, -1, next_chunk);
+            for (int z = 0; z < 4; ++z)
+            {
+                gemv_native_quantised_avx512_subchunk_q8(
+                    packed, act.data(), actual512[0].data(), 0, z, 0, kBlocks, -1,
+                    (z == 3) ? next_chunk : nullptr, (z + 1) & 3);
+            }
+            EXPECT_TRUE(sameRows(actual512, expected512)) << "Q8_0 AVX-512 subchunk mismatch";
+            EXPECT_TRUE(sameRows(expected512, expected)) << "Q8_0 AVX-512 vs AVX2 mismatch";
+#endif
+        }
     }
 } // namespace llaminar2::test
 #endif // __AVX2__

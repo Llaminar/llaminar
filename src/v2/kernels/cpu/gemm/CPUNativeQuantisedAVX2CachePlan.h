@@ -238,8 +238,12 @@ namespace llaminar2::cpu::native_quantised::avx2_cache_plan
     }
 
     /**
-     * @brief Compute cache-adaptive streaming prefetch lookahead (in K-blocks) for wide
-     *        contiguous M=1/M=2 signed-Q8 AVX2 weight streams from detected private L2 capacity.
+     * @brief Compute cache-adaptive L2 streaming prefetch lookahead (in K-blocks) for wide
+     *        contiguous M=1/M=2 AVX2 weight streams across all codebooks from detected private L2.
+     *
+     * On large-L2 server cores (>= 1.5 MiB L2), targets ~34 KiB (16 Q8_0 blocks / 24-32 4-bit
+     * blocks) via `_MM_HINT_T1` to saturate L2 MSHRs while staying < 2% of L2 capacity.
+     * Medium-L2 (512 KiB - 1 MiB) targets ~8.5 KiB; small-L2 (<= 256 KiB) targets ~3 KiB.
      */
     [[nodiscard]] inline constexpr int decodeStreamPrefetchBlocksAVX2(
         size_t block_stride,
@@ -247,17 +251,136 @@ namespace llaminar2::cpu::native_quantised::avx2_cache_plan
     {
         const size_t stride = (block_stride >= 256u) ? block_stride : size_t{256u};
         const size_t l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{256u * 1024u};
-        const size_t target_bytes = (l2 >= size_t{1536u * 1024u}) ? size_t{17408u}
-                                  : (l2 >= size_t{512u * 1024u})  ? size_t{4352u}
+        const size_t target_bytes = (l2 >= size_t{1536u * 1024u}) ? size_t{34816u}
+                                  : (l2 >= size_t{512u * 1024u})  ? size_t{8704u}
                                                                   : size_t{3072u};
         const int dist = static_cast<int>((target_bytes + stride / 2u) / stride);
-        return std::clamp(dist, 1, 8);
+        return std::clamp(dist, 1, 32);
     }
 
     /** @brief Host-cached overload of decodeStreamPrefetchBlocksAVX2(block_stride, cache). */
     [[nodiscard]] inline int decodeStreamPrefetchBlocksAVX2(size_t block_stride) noexcept
     {
         return decodeStreamPrefetchBlocksAVX2(block_stride, detectedCacheSizesAVX2());
+    }
+
+    /**
+     * @brief Compute cache-adaptive near-horizon L1d (`_MM_HINT_T0`) prefetch lookahead (in K-blocks)
+     *        paired with L2 (`_MM_HINT_T1`) streaming on large-L2 cores.
+     *
+     * Targets ~9% of detected private L1d (clamped to [2176, 6528] bytes -> 1-2 Q8_0 blocks or
+     * 2-4 nibble/compact blocks) so lines staged in L2 by `T1` arrive in L1d immediately ahead
+     * of consumption without evicting hot activations or output accumulators.
+     */
+    [[nodiscard]] inline constexpr int decodeStreamL1PrefetchBlocksAVX2(
+        size_t block_stride,
+        const DetectedCacheSizesAVX2 &cache) noexcept
+    {
+        const size_t stride = (block_stride >= 256u) ? block_stride : size_t{256u};
+        const size_t l1 = cache.l1d_bytes > 0 ? cache.l1d_bytes : size_t{32u * 1024u};
+        const size_t target_bytes = std::clamp<size_t>(l1 / 11u, size_t{2176u}, size_t{6528u});
+        const int dist = static_cast<int>((target_bytes + stride / 2u) / stride);
+        return std::clamp(dist, 1, 4);
+    }
+
+    /** @brief Host-cached overload of decodeStreamL1PrefetchBlocksAVX2(block_stride, cache). */
+    [[nodiscard]] inline int decodeStreamL1PrefetchBlocksAVX2(size_t block_stride) noexcept
+    {
+        return decodeStreamL1PrefetchBlocksAVX2(block_stride, detectedCacheSizesAVX2());
+    }
+
+    /**
+     * @brief Compute cache-adaptive L2 streaming prefetch lookahead (in K-blocks) for
+     *        superblock-header codebooks (Q4_K, Q5_K, Q6_K) on AVX2.
+     *
+     * Targets ~19 KiB on large-L2 cores (>= 1.5 MiB, ~1.5-2 superblocks ahead), ~8.5 KiB on
+     * medium-L2 (512 KiB - 1 MiB), and ~3 KiB on small-L2 (<= 256 KiB), keeping the active
+     * lookahead window tight across superblock header boundaries.
+     */
+    [[nodiscard]] inline constexpr int decodeStreamSuperblockPrefetchBlocksAVX2(
+        size_t block_stride,
+        const DetectedCacheSizesAVX2 &cache) noexcept
+    {
+        const size_t stride = (block_stride >= 256u) ? block_stride : size_t{256u};
+        const size_t l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{256u * 1024u};
+        const size_t target_bytes = (l2 >= size_t{1536u * 1024u}) ? size_t{19456u}
+                                  : (l2 >= size_t{512u * 1024u})  ? size_t{8704u}
+                                                                  : size_t{3072u};
+        const int dist = static_cast<int>((target_bytes + stride / 2u) / stride);
+        return std::clamp(dist, 1, 20);
+    }
+
+    /** @brief Host-cached overload of decodeStreamSuperblockPrefetchBlocksAVX2(block_stride, cache). */
+    [[nodiscard]] inline int decodeStreamSuperblockPrefetchBlocksAVX2(size_t block_stride) noexcept
+    {
+        return decodeStreamSuperblockPrefetchBlocksAVX2(block_stride, detectedCacheSizesAVX2());
+    }
+
+    /**
+     * @brief Compute cache-adaptive near-horizon L1d (`_MM_HINT_T0`) lookahead for
+     *        superblock-header codebooks (Q4_K, Q5_K, Q6_K) on AVX2.
+     *
+     * Targets ~6% of detected private L1d (`l1 / 16`, clamped to [1536, 3584] bytes -> ~2 blocks
+     * on 48 KiB L1d) to account for superblock header, accumulator, and 4-bit LUT L1d residency.
+     */
+    [[nodiscard]] inline constexpr int decodeStreamSuperblockL1PrefetchBlocksAVX2(
+        size_t block_stride,
+        const DetectedCacheSizesAVX2 &cache) noexcept
+    {
+        const size_t stride = (block_stride >= 256u) ? block_stride : size_t{256u};
+        const size_t l1 = cache.l1d_bytes > 0 ? cache.l1d_bytes : size_t{32u * 1024u};
+        const size_t target_bytes = std::clamp<size_t>(l1 / 16u, size_t{1536u}, size_t{3584u});
+        const int dist = static_cast<int>((target_bytes + stride / 2u) / stride);
+        return std::clamp(dist, 1, 3);
+    }
+
+    /** @brief Host-cached overload of decodeStreamSuperblockL1PrefetchBlocksAVX2(block_stride, cache). */
+    [[nodiscard]] inline int decodeStreamSuperblockL1PrefetchBlocksAVX2(size_t block_stride) noexcept
+    {
+        return decodeStreamSuperblockL1PrefetchBlocksAVX2(block_stride, detectedCacheSizesAVX2());
+    }
+
+    /**
+     * @brief Resolve a fixed-stride lookahead block pointer, crossing cleanly into `next_chunk_data`
+     *        when the lookahead horizon passes `kb_end` and `next_chunk_data != nullptr`.
+     */
+    [[nodiscard, gnu::always_inline]] inline const char *resolveFixedStreamPrefetchPtrAVX2(
+        const uint8_t *unit,
+        const uint8_t *next_chunk_data,
+        int kb,
+        int kb_end,
+        int bpr,
+        int dist,
+        size_t block_stride) noexcept
+    {
+        if (kb + dist < kb_end)
+            return reinterpret_cast<const char *>(unit + static_cast<size_t>(dist) * block_stride);
+        const int next_kb = kb + dist - kb_end;
+        if (next_chunk_data != nullptr && next_kb < bpr)
+            return reinterpret_cast<const char *>(next_chunk_data + static_cast<size_t>(next_kb) * block_stride);
+        return nullptr;
+    }
+
+    /**
+     * @brief Resolve a superblock-geometry lookahead block pointer, crossing cleanly into
+     *        `next_chunk_data` (chunk base offset 0) when `kb + dist >= kb_end`.
+     */
+    template <typename Geometry>
+    [[nodiscard, gnu::always_inline]] inline const char *resolveSuperblockStreamPrefetchPtrAVX2(
+        const uint8_t *chunk_base,
+        const uint8_t *next_chunk_data,
+        const Geometry &geometry,
+        int kb,
+        int kb_end,
+        int bpr,
+        int dist) noexcept
+    {
+        if (kb + dist < kb_end)
+            return reinterpret_cast<const char *>(chunk_base + geometry.blockOffset(0, kb + dist));
+        const int next_kb = kb + dist - kb_end;
+        if (next_chunk_data != nullptr && next_kb < bpr)
+            return reinterpret_cast<const char *>(next_chunk_data + geometry.blockOffset(0, next_kb));
+        return nullptr;
     }
 
     /** @brief Measured host gather capabilities for 32-bit (`vpgatherdd`) and 64-bit (`vpgatherdq`). */
@@ -413,6 +536,103 @@ namespace llaminar2::cpu::native_quantised::avx2_cache_plan
     {
         static constexpr FastGatherCapsAVX2 caps{false, false};
         return caps;
+    }
+#endif
+
+    /**
+     * @brief Stack-resident per-activation 4-bit sum LUT for AVX2 M=1 Q5_K and Q6_K decode.
+     *
+     * Built once per worker before streaming multiple 64-column chunks (16-96+ chunks),
+     * amortizing the 4-bit high-bitplane activation-sum LUT construction and Q6_K
+     * activation-half-sum / FP16 scale conversions to < 0.5 ns/block with zero heap
+     * allocation and zero cross-core cache-line contention.
+     */
+    struct alignas(64) Activation4BitLutAVX2
+    {
+        static constexpr int kMaxBlocks = 512;
+        alignas(64) std::uint8_t lo[kMaxBlocks][8][16];
+        alignas(64) std::uint8_t hi[kMaxBlocks][8][16];
+        alignas(64) float act_scale[kMaxBlocks];
+        alignas(64) std::int32_t low_shift[kMaxBlocks];
+        alignas(64) std::int32_t high_shift[kMaxBlocks];
+        const void *source = nullptr;
+        int num_blocks = 0;
+        bool has_q6_meta = false;
+    };
+
+#if defined(__AVX2__) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    /**
+     * @brief Build exact 16-entry signed INT16 activation-sum LUTs (split into lo/hi bytes)
+     *        for all 8 4-element groups of one 32-value Q8_1 block using pure AVX2
+     *        `vpmaddubsw + vphaddw + vpshufb` (10 vector ops/group, exact even for qs=-128).
+     */
+    [[gnu::always_inline]] inline void buildActivation4BitLutBlockAVX2(
+        const std::int8_t *__restrict qs,
+        std::uint8_t lo_out[8][16],
+        std::uint8_t hi_out[8][16]) noexcept
+    {
+        // Lane 0: masks 0..3 (K_LO) & 4..7 (K_HI); Lane 1: masks 8..11 (K_LO) & 12..15 (K_HI).
+        const __m256i k_lo = _mm256_setr_epi8(
+            0, 0, 0, 0,  1, 0, 0, 0,  0, 1, 0, 0,  1, 1, 0, 0,
+            0, 0, 0, 1,  1, 0, 0, 1,  0, 1, 0, 1,  1, 1, 0, 1);
+        const __m256i k_hi = _mm256_setr_epi8(
+            0, 0, 1, 0,  1, 0, 1, 0,  0, 1, 1, 0,  1, 1, 1, 0,
+            0, 0, 1, 1,  1, 0, 1, 1,  0, 1, 1, 1,  1, 1, 1, 1);
+        const __m256i deint = _mm256_setr_epi8(
+            0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+            0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        std::int32_t words[8];
+        std::memcpy(words, qs, 32);
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (int g = 0; g < 8; ++g)
+        {
+            const __m256i act = _mm256_set1_epi32(words[g]);
+            const __m256i h = _mm256_hadd_epi16(
+                _mm256_maddubs_epi16(k_lo, act),
+                _mm256_maddubs_epi16(k_hi, act));
+            const __m256i s = _mm256_shuffle_epi8(h, deint);
+            const __m128i s0 = _mm256_castsi256_si128(s);
+            const __m128i s1 = _mm256_extracti128_si256(s, 1);
+            _mm_store_si128(reinterpret_cast<__m128i *>(lo_out[g]), _mm_unpacklo_epi64(s0, s1));
+            _mm_store_si128(reinterpret_cast<__m128i *>(hi_out[g]), _mm_unpackhi_epi64(s0, s1));
+        }
+    }
+
+    /** @brief Precompute per-block 4-bit LUTs (and optional Q6_K activation metadata) for a chunk stream. */
+    template <typename BlockT, typename Fp16ToFp32Fn>
+    inline void buildActivation4BitLutAVX2(
+        const BlockT *__restrict blocks,
+        int num_blocks,
+        bool with_q6_meta,
+        Activation4BitLutAVX2 &out,
+        Fp16ToFp32Fn &&fp16_to_fp32) noexcept
+    {
+        const int n = std::min(num_blocks, Activation4BitLutAVX2::kMaxBlocks);
+        out.source = blocks;
+        out.num_blocks = n;
+        out.has_q6_meta = with_q6_meta;
+        const __m128i ones8 = _mm_set1_epi8(1);
+        const __m128i ones16 = _mm_set1_epi16(1);
+        for (int kb = 0; kb < n; ++kb)
+        {
+            const BlockT &a = blocks[kb];
+            buildActivation4BitLutBlockAVX2(a.qs, out.lo[kb], out.hi[kb]);
+            out.act_scale[kb] = fp16_to_fp32(a.d);
+            if (with_q6_meta)
+            {
+                const __m128i low16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a.qs));
+                const __m128i p16 = _mm_maddubs_epi16(ones8, low16);
+                const __m128i p32 = _mm_madd_epi16(p16, ones16);
+                const __m128i s1 = _mm_hadd_epi32(p32, p32);
+                const int ls = _mm_cvtsi128_si32(_mm_hadd_epi32(s1, s1));
+                out.low_shift[kb] = ls << 5;
+                out.high_shift[kb] = (static_cast<int>(a.sum_qs) - ls) << 5;
+            }
+        }
     }
 #endif
 } // namespace llaminar2::cpu::native_quantised::avx2_cache_plan

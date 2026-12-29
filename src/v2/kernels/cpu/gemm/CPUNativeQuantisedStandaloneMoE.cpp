@@ -1098,6 +1098,33 @@ namespace
                 return;
             }
         }
+#endif
+#if defined(__AVX2__)
+        (void)next_chunk_header;
+        if (next_chunk_data != nullptr && row.isa == ISALevel::AVX2 && row.weights != nullptr)
+        {
+            const auto &w = *row.weights;
+            const int blocks = row.blocks;
+            const int partitions = row.partitions;
+            float *const output = row.output + chunk * 64;
+            const bool is_nibble = w.usesNibbleLUT();
+            const __m256i lut256 = is_nibble
+                ? _mm256_load_si256(reinterpret_cast<const __m256i *>(row.lut.data()))
+                : _mm256_setzero_si256();
+            if (partitions <= 1)
+            {
+                if (is_nibble)
+                    gemv_avx2_chunk_native(w, row.input, output, chunk, 0, blocks, lut256, false, 64, next_chunk_data);
+                else
+                    gemv_avx2_chunk_non_nibble(w, row.input, output, chunk, 0, blocks, false, 64, next_chunk_data);
+            }
+            else
+            {
+                const int bpt = (blocks + partitions - 1) / partitions;
+                gemvAVX2OrderedPartitions(w, row.input, output, chunk, blocks, partitions, bpt, lut256, next_chunk_data);
+            }
+            return;
+        }
 #else
         (void)next_chunk_data;
         (void)next_chunk_header;

@@ -241,7 +241,8 @@ namespace llaminar2::cpu::nemochonk
         }
 
         // 4-row blocked 16-lane FP32 dot product: reads input vector `x` ONCE per 4 weight rows
-        // while preserving the exact 16-lane reduction tree of dot16LaneFP32 (0-ULP identical!).
+        // while preserving the exact 16-lane reduction tree of dot16LaneFP32 (0-ULP identical!),
+        // with dual-level L2 (T1) + L1d (T0) prefetching for wide FP32 router streams (176 MB/tok).
         inline void dot16LaneFP32_x4(
             const float *x,
             const float *w0, const float *w1, const float *w2, const float *w3,
@@ -260,6 +261,20 @@ namespace llaminar2::cpu::nemochonk
             int i = 0;
             for (; i + 16 <= n; i += 16)
             {
+                if (i + 512 < n)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(w0 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w1 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w2 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w3 + i + 512), _MM_HINT_T1);
+                }
+                if (i + 64 < n)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(w0 + i + 64), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w1 + i + 64), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w2 + i + 64), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w3 + i + 64), _MM_HINT_T0);
+                }
                 const __m512 vx = _mm512_loadu_ps(x + i);
                 a0 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(w0 + i), a0);
                 a1 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(w1 + i), a1);
@@ -287,6 +302,20 @@ namespace llaminar2::cpu::nemochonk
             int i = 0;
             for (; i + 16 <= n; i += 16)
             {
+                if (i + 512 < n)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(w0 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w1 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w2 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w3 + i + 512), _MM_HINT_T1);
+                }
+                if (i + 64 < n)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(w0 + i + 64), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w1 + i + 64), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w2 + i + 64), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w3 + i + 64), _MM_HINT_T0);
+                }
                 const __m256 vx0 = _mm256_loadu_ps(x + i);
                 const __m256 vx1 = _mm256_loadu_ps(x + i + 8);
                 a00 = _mm256_fmadd_ps(vx0, _mm256_loadu_ps(w0 + i), a00);
@@ -311,6 +340,190 @@ namespace llaminar2::cpu::nemochonk
             o1 = dot16LaneFP32(x, w1, n);
             o2 = dot16LaneFP32(x, w2, n);
             o3 = dot16LaneFP32(x, w3, n);
+#endif
+        }
+
+        // Fixed 16-lane FP32 dot product for FP16/BF16 weights (0-ULP identical across AVX-512, AVX2+F16C, and scalar).
+        template <bool IsBF16>
+        inline float dot16LaneHalf(const float *x, const std::uint16_t *w, int n) noexcept
+        {
+#if defined(__AVX512F__)
+            auto load16 = [](const std::uint16_t *p) noexcept -> __m512 {
+                const __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+                if constexpr (IsBF16)
+                    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16));
+                else
+                    return _mm512_cvtph_ps(u16);
+            };
+            __m512 acc = _mm512_setzero_ps();
+            int i = 0;
+            for (; i + 16 <= n; i += 16)
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + i), load16(w + i), acc);
+            const __m256 s8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1));
+            const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+            const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+            for (; i < n; ++i)
+                sum += x[i] * (IsBF16 ? bf16ToFloat(w[i]) : fp16ToFloat(w[i]));
+            return sum;
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+            auto load8 = [](const std::uint16_t *p) noexcept -> __m256 {
+                const __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+                if constexpr (IsBF16)
+                    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16));
+                else
+                    return _mm256_cvtph_ps(u16);
+            };
+            __m256 lo = _mm256_setzero_ps(), hi = _mm256_setzero_ps();
+            int i = 0;
+            for (; i + 16 <= n; i += 16)
+            {
+                lo = _mm256_fmadd_ps(_mm256_loadu_ps(x + i), load8(w + i), lo);
+                hi = _mm256_fmadd_ps(_mm256_loadu_ps(x + i + 8), load8(w + i + 8), hi);
+            }
+            const __m256 s8 = _mm256_add_ps(lo, hi);
+            const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+            const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+            for (; i < n; ++i)
+                sum += x[i] * (IsBF16 ? bf16ToFloat(w[i]) : fp16ToFloat(w[i]));
+            return sum;
+#else
+            float acc[16] = {};
+            int i = 0;
+            for (; i + 16 <= n; i += 16)
+                for (int l = 0; l < 16; ++l)
+                    acc[l] = std::fma(x[i + l], IsBF16 ? bf16ToFloat(w[i + l]) : fp16ToFloat(w[i + l]), acc[l]);
+            float s8[8], s4[4], s2[2];
+            for (int l = 0; l < 8; ++l) s8[l] = acc[l] + acc[l + 8];
+            for (int l = 0; l < 4; ++l) s4[l] = s8[l] + s8[l + 4];
+            for (int l = 0; l < 2; ++l) s2[l] = s4[l] + s4[l + 2];
+            float sum = s2[0] + s2[1];
+            for (; i < n; ++i)
+                sum += x[i] * (IsBF16 ? bf16ToFloat(w[i]) : fp16ToFloat(w[i]));
+            return sum;
+#endif
+        }
+
+        template <bool IsBF16>
+        inline void dot16LaneHalf_x4(
+            const float *x,
+            const std::uint16_t *w0, const std::uint16_t *w1,
+            const std::uint16_t *w2, const std::uint16_t *w3,
+            int n,
+            float &o0, float &o1, float &o2, float &o3) noexcept
+        {
+#if defined(__AVX512F__)
+            auto load16 = [](const std::uint16_t *p) noexcept -> __m512 {
+                const __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+                if constexpr (IsBF16)
+                    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16));
+                else
+                    return _mm512_cvtph_ps(u16);
+            };
+            auto reduce16 = [](__m512 acc) noexcept -> float {
+                const __m256 s8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1));
+                const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+                const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                return _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+            };
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            int i = 0;
+            for (; i + 16 <= n; i += 16)
+            {
+                if (i + 512 < n)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(w0 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w1 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w2 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w3 + i + 512), _MM_HINT_T1);
+                }
+                if (i + 128 < n)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(w0 + i + 128), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w1 + i + 128), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w2 + i + 128), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w3 + i + 128), _MM_HINT_T0);
+                }
+                const __m512 vx = _mm512_loadu_ps(x + i);
+                a0 = _mm512_fmadd_ps(vx, load16(w0 + i), a0);
+                a1 = _mm512_fmadd_ps(vx, load16(w1 + i), a1);
+                a2 = _mm512_fmadd_ps(vx, load16(w2 + i), a2);
+                a3 = _mm512_fmadd_ps(vx, load16(w3 + i), a3);
+            }
+            float s0 = reduce16(a0), s1 = reduce16(a1), s2 = reduce16(a2), s3 = reduce16(a3);
+            for (; i < n; ++i)
+            {
+                const float xi = x[i];
+                s0 += xi * (IsBF16 ? bf16ToFloat(w0[i]) : fp16ToFloat(w0[i]));
+                s1 += xi * (IsBF16 ? bf16ToFloat(w1[i]) : fp16ToFloat(w1[i]));
+                s2 += xi * (IsBF16 ? bf16ToFloat(w2[i]) : fp16ToFloat(w2[i]));
+                s3 += xi * (IsBF16 ? bf16ToFloat(w3[i]) : fp16ToFloat(w3[i]));
+            }
+            o0 = s0; o1 = s1; o2 = s2; o3 = s3;
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+            auto load8 = [](const std::uint16_t *p) noexcept -> __m256 {
+                const __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+                if constexpr (IsBF16)
+                    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16));
+                else
+                    return _mm256_cvtph_ps(u16);
+            };
+            auto reduce8x2 = [](__m256 lo, __m256 hi) noexcept -> float {
+                const __m256 s8 = _mm256_add_ps(lo, hi);
+                const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+                const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                return _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+            };
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+            __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+            __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+            int i = 0;
+            for (; i + 16 <= n; i += 16)
+            {
+                if (i + 512 < n)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(w0 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w1 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w2 + i + 512), _MM_HINT_T1);
+                    _mm_prefetch(reinterpret_cast<const char *>(w3 + i + 512), _MM_HINT_T1);
+                }
+                if (i + 128 < n)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(w0 + i + 128), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w1 + i + 128), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w2 + i + 128), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(w3 + i + 128), _MM_HINT_T0);
+                }
+                const __m256 vx0 = _mm256_loadu_ps(x + i);
+                const __m256 vx1 = _mm256_loadu_ps(x + i + 8);
+                a00 = _mm256_fmadd_ps(vx0, load8(w0 + i), a00);
+                a01 = _mm256_fmadd_ps(vx1, load8(w0 + i + 8), a01);
+                a10 = _mm256_fmadd_ps(vx0, load8(w1 + i), a10);
+                a11 = _mm256_fmadd_ps(vx1, load8(w1 + i + 8), a11);
+                a20 = _mm256_fmadd_ps(vx0, load8(w2 + i), a20);
+                a21 = _mm256_fmadd_ps(vx1, load8(w2 + i + 8), a21);
+                a30 = _mm256_fmadd_ps(vx0, load8(w3 + i), a30);
+                a31 = _mm256_fmadd_ps(vx1, load8(w3 + i + 8), a31);
+            }
+            float s0 = reduce8x2(a00, a01), s1 = reduce8x2(a10, a11);
+            float s2 = reduce8x2(a20, a21), s3 = reduce8x2(a30, a31);
+            for (; i < n; ++i)
+            {
+                const float xi = x[i];
+                s0 += xi * (IsBF16 ? bf16ToFloat(w0[i]) : fp16ToFloat(w0[i]));
+                s1 += xi * (IsBF16 ? bf16ToFloat(w1[i]) : fp16ToFloat(w1[i]));
+                s2 += xi * (IsBF16 ? bf16ToFloat(w2[i]) : fp16ToFloat(w2[i]));
+                s3 += xi * (IsBF16 ? bf16ToFloat(w3[i]) : fp16ToFloat(w3[i]));
+            }
+            o0 = s0; o1 = s1; o2 = s2; o3 = s3;
+#else
+            o0 = dot16LaneHalf<IsBF16>(x, w0, n);
+            o1 = dot16LaneHalf<IsBF16>(x, w1, n);
+            o2 = dot16LaneHalf<IsBF16>(x, w2, n);
+            o3 = dot16LaneHalf<IsBF16>(x, w3, n);
 #endif
         }
 
@@ -580,25 +793,68 @@ namespace llaminar2::cpu::nemochonk
             {
                 const auto *wh = static_cast<const std::uint16_t *>(w.floating_data);
                 const bool is_bf16 = (w.encoding == MatrixEncoding::BF16);
-                const std::size_t total_tasks = static_cast<std::size_t>(M) * static_cast<std::size_t>(N);
-                auto do_fp16 = [&]() {
-                    #pragma omp for schedule(static)
-                    for (std::size_t idx = 0; idx < total_tasks; ++idx)
-                    {
-                        const int m = static_cast<int>(idx / static_cast<std::size_t>(N));
-                        const int n = static_cast<int>(idx % static_cast<std::size_t>(N));
+                const int n_blocks = (N + 3) / 4;
+                const std::size_t total_blocks = static_cast<std::size_t>(M) * static_cast<std::size_t>(n_blocks);
+                auto run_half = [&]<bool IsBF16>() {
+                    auto eval_block = [&](int m, int nb) noexcept {
+                        const int n0 = nb * 4;
                         const float *xm = x + static_cast<std::size_t>(m) * static_cast<std::size_t>(K);
-                        const std::uint16_t *wn = wh + static_cast<std::size_t>(n) * static_cast<std::size_t>(K);
-                        double acc = 0.0;
-                        for (int k = 0; k < K; ++k)
-                            acc += static_cast<double>(xm[k]) *
-                                   static_cast<double>(is_bf16 ? bf16ToFloat(wn[k]) : fp16ToFloat(wn[k]));
-                        const float val = static_cast<float>(acc) * alpha;
-                        float &dst = y[static_cast<std::size_t>(m) * static_cast<std::size_t>(N) + static_cast<std::size_t>(n)];
-                        dst = accumulate ? (dst + val) : val;
+                        float *ym = y + static_cast<std::size_t>(m) * static_cast<std::size_t>(N) + n0;
+                        if (n0 + 4 <= N)
+                        {
+                            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                            dot16LaneHalf_x4<IsBF16>(
+                                xm,
+                                wh + static_cast<std::size_t>(n0 + 0) * static_cast<std::size_t>(K),
+                                wh + static_cast<std::size_t>(n0 + 1) * static_cast<std::size_t>(K),
+                                wh + static_cast<std::size_t>(n0 + 2) * static_cast<std::size_t>(K),
+                                wh + static_cast<std::size_t>(n0 + 3) * static_cast<std::size_t>(K),
+                                K, v0, v1, v2, v3);
+                            v0 *= alpha; v1 *= alpha; v2 *= alpha; v3 *= alpha;
+                            if (accumulate)
+                            {
+                                ym[0] += v0; ym[1] += v1; ym[2] += v2; ym[3] += v3;
+                            }
+                            else
+                            {
+                                ym[0] = v0; ym[1] = v1; ym[2] = v2; ym[3] = v3;
+                            }
+                        }
+                        else
+                        {
+                            for (int n = n0; n < N; ++n)
+                            {
+                                const std::uint16_t *wn = wh + static_cast<std::size_t>(n) * static_cast<std::size_t>(K);
+                                const float val = dot16LaneHalf<IsBF16>(xm, wn, K) * alpha;
+                                ym[n - n0] = accumulate ? (ym[n - n0] + val) : val;
+                            }
+                        }
+                    };
+                    if (::llaminar::v2::inLexicalWorkshare() ||
+                        static_cast<std::size_t>(M) * static_cast<std::size_t>(N) >= 64u)
+                    {
+                        auto do_half = [&]() {
+                            #pragma omp for schedule(static)
+                            for (std::size_t idx = 0; idx < total_blocks; ++idx)
+                            {
+                                const int m = static_cast<int>(idx / static_cast<std::size_t>(n_blocks));
+                                const int nb = static_cast<int>(idx % static_cast<std::size_t>(n_blocks));
+                                eval_block(m, nb);
+                            }
+                        };
+                        OMP_WORKSHARE_REGION(do_half);
+                    }
+                    else
+                    {
+                        for (int m = 0; m < M; ++m)
+                            for (int nb = 0; nb < n_blocks; ++nb)
+                                eval_block(m, nb);
                     }
                 };
-                OMP_WORKSHARE_REGION(do_fp16);
+                if (is_bf16)
+                    run_half.template operator()<true>();
+                else
+                    run_half.template operator()<false>();
                 return;
             }
 
@@ -1383,214 +1639,181 @@ namespace llaminar2::cpu::nemochonk
                 float *ot = gdp_out + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
 
 #if defined(__AVX512F__)
-                const __m512 vdecay = _mm512_set1_ps(decay);
+                alignas(64) float kt_all[3][256];
+                const float *vt_all[3];
+                float bt_all[3];
                 for (int step = 0; step < 3; ++step)
                 {
                     const float *kt_src = k_ptrs[step] + static_cast<std::size_t>(t) * static_cast<std::size_t>(q_dim) + head * dk;
-                    std::memcpy(kt_buf, kt_src, static_cast<std::size_t>(dk) * sizeof(float));
-                    l2NormRow(kt_buf, dk, 1e-6f);
-                    const float *vt = v_ptrs[step] + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
-                    const float bt = 1.0f / (1.0f + std::exp(-b_ptrs[step][static_cast<std::size_t>(t) * static_cast<std::size_t>(hl) + head]));
-                    const __m512 vbt = _mm512_set1_ps(bt);
-
-                    __m512 p0 = _mm512_setzero_ps(), p1 = _mm512_setzero_ps();
-                    __m512 p2 = _mm512_setzero_ps(), p3 = _mm512_setzero_ps();
-                    if (step == 0)
-                    {
-                        // Fuse S *= decay with step-0 proj = S^T k (saves 1 full 32 KiB L1d pass, 0-ULP identical)
-                        for (int d = 0; d < dk; ++d)
-                        {
-                            const __m512 vkd = _mm512_set1_ps(kt_buf[d]);
-                            float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            const __m512 s0 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 0), vdecay);
-                            const __m512 s1 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 16), vdecay);
-                            const __m512 s2 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 32), vdecay);
-                            const __m512 s3 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 48), vdecay);
-                            _mm512_storeu_ps(Sd + 0, s0);
-                            _mm512_storeu_ps(Sd + 16, s1);
-                            _mm512_storeu_ps(Sd + 32, s2);
-                            _mm512_storeu_ps(Sd + 48, s3);
-                            p0 = _mm512_fmadd_ps(s0, vkd, p0);
-                            p1 = _mm512_fmadd_ps(s1, vkd, p1);
-                            p2 = _mm512_fmadd_ps(s2, vkd, p2);
-                            p3 = _mm512_fmadd_ps(s3, vkd, p3);
-                        }
-                    }
-                    else
-                    {
-                        for (int d = 0; d < dk; ++d)
-                        {
-                            const __m512 vkd = _mm512_set1_ps(kt_buf[d]);
-                            const float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            p0 = _mm512_fmadd_ps(_mm512_loadu_ps(Sd + 0), vkd, p0);
-                            p1 = _mm512_fmadd_ps(_mm512_loadu_ps(Sd + 16), vkd, p1);
-                            p2 = _mm512_fmadd_ps(_mm512_loadu_ps(Sd + 32), vkd, p2);
-                            p3 = _mm512_fmadd_ps(_mm512_loadu_ps(Sd + 48), vkd, p3);
-                        }
-                    }
+                    std::memcpy(kt_all[step], kt_src, static_cast<std::size_t>(dk) * sizeof(float));
+                    l2NormRow(kt_all[step], dk, 1e-6f);
+                    vt_all[step] = v_ptrs[step] + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
+                    bt_all[step] = 1.0f / (1.0f + std::exp(-b_ptrs[step][static_cast<std::size_t>(t) * static_cast<std::size_t>(hl) + head]));
+                }
+                const __m512 vdecay = _mm512_set1_ps(decay);
+                // Pass 1: fuse S *= decay with step-0 proj0 = S^T k0 (0-ULP identical)
+                __m512 p0 = _mm512_setzero_ps(), p1 = _mm512_setzero_ps();
+                __m512 p2 = _mm512_setzero_ps(), p3 = _mm512_setzero_ps();
+                for (int d = 0; d < dk; ++d)
+                {
+                    const __m512 vkd = _mm512_set1_ps(kt_all[0][d]);
+                    float *Sd = S + static_cast<std::size_t>(d) * dv;
+                    const __m512 s0 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 0), vdecay);
+                    const __m512 s1 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 16), vdecay);
+                    const __m512 s2 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 32), vdecay);
+                    const __m512 s3 = _mm512_mul_ps(_mm512_loadu_ps(Sd + 48), vdecay);
+                    _mm512_storeu_ps(Sd + 0, s0); _mm512_storeu_ps(Sd + 16, s1);
+                    _mm512_storeu_ps(Sd + 32, s2); _mm512_storeu_ps(Sd + 48, s3);
+                    p0 = _mm512_fmadd_ps(s0, vkd, p0); p1 = _mm512_fmadd_ps(s1, vkd, p1);
+                    p2 = _mm512_fmadd_ps(s2, vkd, p2); p3 = _mm512_fmadd_ps(s3, vkd, p3);
+                }
+                for (int step = 0; step < 3; ++step)
+                {
+                    const __m512 vbt = _mm512_set1_ps(bt_all[step]);
+                    const float *vt = vt_all[step];
                     p0 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + 0), p0), vbt);
                     p1 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + 16), p1), vbt);
                     p2 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + 32), p2), vbt);
                     p3 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + 48), p3), vbt);
-
                     if (step < 2)
                     {
+                        // Passes 2 & 3: fuse rank-1 S += k_step p^T with next step's proj = S^T k_{step+1} (saves 2 full 32 KiB passes!)
+                        __m512 n0 = _mm512_setzero_ps(), n1 = _mm512_setzero_ps();
+                        __m512 n2 = _mm512_setzero_ps(), n3 = _mm512_setzero_ps();
+                        const float *k_cur = kt_all[step];
+                        const float *k_nxt = kt_all[step + 1];
                         for (int d = 0; d < dk; ++d)
                         {
-                            const __m512 vkd = _mm512_set1_ps(kt_buf[d]);
+                            const __m512 vkd = _mm512_set1_ps(k_cur[d]);
+                            const __m512 vkn = _mm512_set1_ps(k_nxt[d]);
                             float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            _mm512_storeu_ps(Sd + 0, _mm512_fmadd_ps(vkd, p0, _mm512_loadu_ps(Sd + 0)));
-                            _mm512_storeu_ps(Sd + 16, _mm512_fmadd_ps(vkd, p1, _mm512_loadu_ps(Sd + 16)));
-                            _mm512_storeu_ps(Sd + 32, _mm512_fmadd_ps(vkd, p2, _mm512_loadu_ps(Sd + 32)));
-                            _mm512_storeu_ps(Sd + 48, _mm512_fmadd_ps(vkd, p3, _mm512_loadu_ps(Sd + 48)));
+                            const __m512 s0 = _mm512_fmadd_ps(vkd, p0, _mm512_loadu_ps(Sd + 0));
+                            const __m512 s1 = _mm512_fmadd_ps(vkd, p1, _mm512_loadu_ps(Sd + 16));
+                            const __m512 s2 = _mm512_fmadd_ps(vkd, p2, _mm512_loadu_ps(Sd + 32));
+                            const __m512 s3 = _mm512_fmadd_ps(vkd, p3, _mm512_loadu_ps(Sd + 48));
+                            _mm512_storeu_ps(Sd + 0, s0); _mm512_storeu_ps(Sd + 16, s1);
+                            _mm512_storeu_ps(Sd + 32, s2); _mm512_storeu_ps(Sd + 48, s3);
+                            n0 = _mm512_fmadd_ps(s0, vkn, n0); n1 = _mm512_fmadd_ps(s1, vkn, n1);
+                            n2 = _mm512_fmadd_ps(s2, vkn, n2); n3 = _mm512_fmadd_ps(s3, vkn, n3);
                         }
+                        p0 = n0; p1 = n1; p2 = n2; p3 = n3;
                     }
                     else
                     {
-                        // Fuse step-2 rank-1 S update with final readout ot = S^T (qt * q_scale) (saves another 32 KiB pass!)
+                        // Pass 4: fuse step-2 rank-1 S update with final readout ot = S^T (qt * q_scale)
                         __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
                         __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+                        const float *k_cur = kt_all[2];
                         for (int d = 0; d < dk; ++d)
                         {
-                            const __m512 vkd = _mm512_set1_ps(kt_buf[d]);
+                            const __m512 vkd = _mm512_set1_ps(k_cur[d]);
                             const __m512 vqd = _mm512_set1_ps(qt_buf[d] * q_scale);
                             float *Sd = S + static_cast<std::size_t>(d) * dv;
                             const __m512 s0 = _mm512_fmadd_ps(vkd, p0, _mm512_loadu_ps(Sd + 0));
                             const __m512 s1 = _mm512_fmadd_ps(vkd, p1, _mm512_loadu_ps(Sd + 16));
                             const __m512 s2 = _mm512_fmadd_ps(vkd, p2, _mm512_loadu_ps(Sd + 32));
                             const __m512 s3 = _mm512_fmadd_ps(vkd, p3, _mm512_loadu_ps(Sd + 48));
-                            _mm512_storeu_ps(Sd + 0, s0);
-                            _mm512_storeu_ps(Sd + 16, s1);
-                            _mm512_storeu_ps(Sd + 32, s2);
-                            _mm512_storeu_ps(Sd + 48, s3);
-                            o0 = _mm512_fmadd_ps(s0, vqd, o0);
-                            o1 = _mm512_fmadd_ps(s1, vqd, o1);
-                            o2 = _mm512_fmadd_ps(s2, vqd, o2);
-                            o3 = _mm512_fmadd_ps(s3, vqd, o3);
+                            _mm512_storeu_ps(Sd + 0, s0); _mm512_storeu_ps(Sd + 16, s1);
+                            _mm512_storeu_ps(Sd + 32, s2); _mm512_storeu_ps(Sd + 48, s3);
+                            o0 = _mm512_fmadd_ps(s0, vqd, o0); o1 = _mm512_fmadd_ps(s1, vqd, o1);
+                            o2 = _mm512_fmadd_ps(s2, vqd, o2); o3 = _mm512_fmadd_ps(s3, vqd, o3);
                         }
-                        _mm512_storeu_ps(ot + 0, o0);
-                        _mm512_storeu_ps(ot + 16, o1);
-                        _mm512_storeu_ps(ot + 32, o2);
-                        _mm512_storeu_ps(ot + 48, o3);
+                        _mm512_storeu_ps(ot + 0, o0); _mm512_storeu_ps(ot + 16, o1);
+                        _mm512_storeu_ps(ot + 32, o2); _mm512_storeu_ps(ot + 48, o3);
                     }
                 }
 #elif defined(__AVX2__) && defined(__FMA__)
-                const __m256 vdecay = _mm256_set1_ps(decay);
+                alignas(64) float kt_all[3][256];
+                const float *vt_all[3];
+                float bt_all[3];
                 for (int step = 0; step < 3; ++step)
                 {
                     const float *kt_src = k_ptrs[step] + static_cast<std::size_t>(t) * static_cast<std::size_t>(q_dim) + head * dk;
-                    std::memcpy(kt_buf, kt_src, static_cast<std::size_t>(dk) * sizeof(float));
-                    l2NormRow(kt_buf, dk, 1e-6f);
-                    const float *vt = v_ptrs[step] + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
-                    const float bt = 1.0f / (1.0f + std::exp(-b_ptrs[step][static_cast<std::size_t>(t) * static_cast<std::size_t>(hl) + head]));
-                    const __m256 vbt = _mm256_set1_ps(bt);
+                    std::memcpy(kt_all[step], kt_src, static_cast<std::size_t>(dk) * sizeof(float));
+                    l2NormRow(kt_all[step], dk, 1e-6f);
+                    vt_all[step] = v_ptrs[step] + static_cast<std::size_t>(t) * static_cast<std::size_t>(v_dim) + head * dv;
+                    bt_all[step] = 1.0f / (1.0f + std::exp(-b_ptrs[step][static_cast<std::size_t>(t) * static_cast<std::size_t>(hl) + head]));
+                }
+                const __m256 vdecay = _mm256_set1_ps(decay);
+                __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
+                __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
+                __m256 p4 = _mm256_setzero_ps(), p5 = _mm256_setzero_ps();
+                __m256 p6 = _mm256_setzero_ps(), p7 = _mm256_setzero_ps();
+                for (int d = 0; d < dk; ++d)
+                {
+                    const __m256 vkd = _mm256_set1_ps(kt_all[0][d]);
+                    float *Sd = S + static_cast<std::size_t>(d) * dv;
+                    const __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 0), vdecay);
+                    const __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 8), vdecay);
+                    const __m256 s2 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 16), vdecay);
+                    const __m256 s3 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 24), vdecay);
+                    const __m256 s4 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 32), vdecay);
+                    const __m256 s5 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 40), vdecay);
+                    const __m256 s6 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 48), vdecay);
+                    const __m256 s7 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 56), vdecay);
+                    _mm256_storeu_ps(Sd + 0, s0); _mm256_storeu_ps(Sd + 8, s1);
+                    _mm256_storeu_ps(Sd + 16, s2); _mm256_storeu_ps(Sd + 24, s3);
+                    _mm256_storeu_ps(Sd + 32, s4); _mm256_storeu_ps(Sd + 40, s5);
+                    _mm256_storeu_ps(Sd + 48, s6); _mm256_storeu_ps(Sd + 56, s7);
+                    p0 = _mm256_fmadd_ps(s0, vkd, p0); p1 = _mm256_fmadd_ps(s1, vkd, p1);
+                    p2 = _mm256_fmadd_ps(s2, vkd, p2); p3 = _mm256_fmadd_ps(s3, vkd, p3);
+                    p4 = _mm256_fmadd_ps(s4, vkd, p4); p5 = _mm256_fmadd_ps(s5, vkd, p5);
+                    p6 = _mm256_fmadd_ps(s6, vkd, p6); p7 = _mm256_fmadd_ps(s7, vkd, p7);
+                }
+                alignas(64) float p_mem[dv];
+                for (int step = 0; step < 3; ++step)
+                {
+                    const __m256 vbt = _mm256_set1_ps(bt_all[step]);
+                    const float *vt = vt_all[step];
+                    _mm256_store_ps(p_mem + 0, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 0), p0), vbt));
+                    _mm256_store_ps(p_mem + 8, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 8), p1), vbt));
+                    _mm256_store_ps(p_mem + 16, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 16), p2), vbt));
+                    _mm256_store_ps(p_mem + 24, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 24), p3), vbt));
+                    _mm256_store_ps(p_mem + 32, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 32), p4), vbt));
+                    _mm256_store_ps(p_mem + 40, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 40), p5), vbt));
+                    _mm256_store_ps(p_mem + 48, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 48), p6), vbt));
+                    _mm256_store_ps(p_mem + 56, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 56), p7), vbt));
 
-                    __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
-                    __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
-                    __m256 p4 = _mm256_setzero_ps(), p5 = _mm256_setzero_ps();
-                    __m256 p6 = _mm256_setzero_ps(), p7 = _mm256_setzero_ps();
-                    if (step == 0)
+                    __m256 n0 = _mm256_setzero_ps(), n1 = _mm256_setzero_ps();
+                    __m256 n2 = _mm256_setzero_ps(), n3 = _mm256_setzero_ps();
+                    __m256 n4 = _mm256_setzero_ps(), n5 = _mm256_setzero_ps();
+                    __m256 n6 = _mm256_setzero_ps(), n7 = _mm256_setzero_ps();
+                    const float *k_cur = kt_all[step];
+                    const float *k_nxt = (step < 2) ? kt_all[step + 1] : qt_buf;
+                    const float nxt_scale = (step < 2) ? 1.0f : q_scale;
+                    for (int d = 0; d < dk; ++d)
                     {
-                        for (int d = 0; d < dk; ++d)
-                        {
-                            const __m256 vkd = _mm256_set1_ps(kt_buf[d]);
-                            float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            const __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 0), vdecay);
-                            const __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 8), vdecay);
-                            const __m256 s2 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 16), vdecay);
-                            const __m256 s3 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 24), vdecay);
-                            const __m256 s4 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 32), vdecay);
-                            const __m256 s5 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 40), vdecay);
-                            const __m256 s6 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 48), vdecay);
-                            const __m256 s7 = _mm256_mul_ps(_mm256_loadu_ps(Sd + 56), vdecay);
-                            _mm256_storeu_ps(Sd + 0, s0); _mm256_storeu_ps(Sd + 8, s1);
-                            _mm256_storeu_ps(Sd + 16, s2); _mm256_storeu_ps(Sd + 24, s3);
-                            _mm256_storeu_ps(Sd + 32, s4); _mm256_storeu_ps(Sd + 40, s5);
-                            _mm256_storeu_ps(Sd + 48, s6); _mm256_storeu_ps(Sd + 56, s7);
-                            p0 = _mm256_fmadd_ps(s0, vkd, p0); p1 = _mm256_fmadd_ps(s1, vkd, p1);
-                            p2 = _mm256_fmadd_ps(s2, vkd, p2); p3 = _mm256_fmadd_ps(s3, vkd, p3);
-                            p4 = _mm256_fmadd_ps(s4, vkd, p4); p5 = _mm256_fmadd_ps(s5, vkd, p5);
-                            p6 = _mm256_fmadd_ps(s6, vkd, p6); p7 = _mm256_fmadd_ps(s7, vkd, p7);
-                        }
+                        const __m256 vkd = _mm256_set1_ps(k_cur[d]);
+                        const __m256 vkn = _mm256_set1_ps(step < 2 ? k_nxt[d] : (k_nxt[d] * nxt_scale));
+                        float *Sd = S + static_cast<std::size_t>(d) * dv;
+                        const __m256 s0 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 0), _mm256_loadu_ps(Sd + 0));
+                        const __m256 s1 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 8), _mm256_loadu_ps(Sd + 8));
+                        const __m256 s2 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 16), _mm256_loadu_ps(Sd + 16));
+                        const __m256 s3 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 24), _mm256_loadu_ps(Sd + 24));
+                        const __m256 s4 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 32), _mm256_loadu_ps(Sd + 32));
+                        const __m256 s5 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 40), _mm256_loadu_ps(Sd + 40));
+                        const __m256 s6 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 48), _mm256_loadu_ps(Sd + 48));
+                        const __m256 s7 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 56), _mm256_loadu_ps(Sd + 56));
+                        _mm256_storeu_ps(Sd + 0, s0); _mm256_storeu_ps(Sd + 8, s1);
+                        _mm256_storeu_ps(Sd + 16, s2); _mm256_storeu_ps(Sd + 24, s3);
+                        _mm256_storeu_ps(Sd + 32, s4); _mm256_storeu_ps(Sd + 40, s5);
+                        _mm256_storeu_ps(Sd + 48, s6); _mm256_storeu_ps(Sd + 56, s7);
+                        n0 = _mm256_fmadd_ps(s0, vkn, n0); n1 = _mm256_fmadd_ps(s1, vkn, n1);
+                        n2 = _mm256_fmadd_ps(s2, vkn, n2); n3 = _mm256_fmadd_ps(s3, vkn, n3);
+                        n4 = _mm256_fmadd_ps(s4, vkn, n4); n5 = _mm256_fmadd_ps(s5, vkn, n5);
+                        n6 = _mm256_fmadd_ps(s6, vkn, n6); n7 = _mm256_fmadd_ps(s7, vkn, n7);
                     }
-                    else
-                    {
-                        for (int d = 0; d < dk; ++d)
-                        {
-                            const __m256 vkd = _mm256_set1_ps(kt_buf[d]);
-                            const float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            p0 = _mm256_fmadd_ps(_mm256_loadu_ps(Sd + 0), vkd, p0);
-                            p1 = _mm256_fmadd_ps(_mm256_loadu_ps(Sd + 8), vkd, p1);
-                            p2 = _mm256_fmadd_ps(_mm256_loadu_ps(Sd + 16), vkd, p2);
-                            p3 = _mm256_fmadd_ps(_mm256_loadu_ps(Sd + 24), vkd, p3);
-                            p4 = _mm256_fmadd_ps(_mm256_loadu_ps(Sd + 32), vkd, p4);
-                            p5 = _mm256_fmadd_ps(_mm256_loadu_ps(Sd + 40), vkd, p5);
-                            p6 = _mm256_fmadd_ps(_mm256_loadu_ps(Sd + 48), vkd, p6);
-                            p7 = _mm256_fmadd_ps(_mm256_loadu_ps(Sd + 56), vkd, p7);
-                        }
-                    }
-                    p0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 0), p0), vbt);
-                    p1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 8), p1), vbt);
-                    p2 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 16), p2), vbt);
-                    p3 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 24), p3), vbt);
-                    p4 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 32), p4), vbt);
-                    p5 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 40), p5), vbt);
-                    p6 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 48), p6), vbt);
-                    p7 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + 56), p7), vbt);
-
                     if (step < 2)
                     {
-                        for (int d = 0; d < dk; ++d)
-                        {
-                            const __m256 vkd = _mm256_set1_ps(kt_buf[d]);
-                            float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            _mm256_storeu_ps(Sd + 0, _mm256_fmadd_ps(vkd, p0, _mm256_loadu_ps(Sd + 0)));
-                            _mm256_storeu_ps(Sd + 8, _mm256_fmadd_ps(vkd, p1, _mm256_loadu_ps(Sd + 8)));
-                            _mm256_storeu_ps(Sd + 16, _mm256_fmadd_ps(vkd, p2, _mm256_loadu_ps(Sd + 16)));
-                            _mm256_storeu_ps(Sd + 24, _mm256_fmadd_ps(vkd, p3, _mm256_loadu_ps(Sd + 24)));
-                            _mm256_storeu_ps(Sd + 32, _mm256_fmadd_ps(vkd, p4, _mm256_loadu_ps(Sd + 32)));
-                            _mm256_storeu_ps(Sd + 40, _mm256_fmadd_ps(vkd, p5, _mm256_loadu_ps(Sd + 40)));
-                            _mm256_storeu_ps(Sd + 48, _mm256_fmadd_ps(vkd, p6, _mm256_loadu_ps(Sd + 48)));
-                            _mm256_storeu_ps(Sd + 56, _mm256_fmadd_ps(vkd, p7, _mm256_loadu_ps(Sd + 56)));
-                        }
+                        p0 = n0; p1 = n1; p2 = n2; p3 = n3;
+                        p4 = n4; p5 = n5; p6 = n6; p7 = n7;
                     }
                     else
                     {
-                        alignas(64) float p_mem[dv];
-                        _mm256_store_ps(p_mem + 0, p0); _mm256_store_ps(p_mem + 8, p1);
-                        _mm256_store_ps(p_mem + 16, p2); _mm256_store_ps(p_mem + 24, p3);
-                        _mm256_store_ps(p_mem + 32, p4); _mm256_store_ps(p_mem + 40, p5);
-                        _mm256_store_ps(p_mem + 48, p6); _mm256_store_ps(p_mem + 56, p7);
-                        __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
-                        __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
-                        __m256 o4 = _mm256_setzero_ps(), o5 = _mm256_setzero_ps();
-                        __m256 o6 = _mm256_setzero_ps(), o7 = _mm256_setzero_ps();
-                        for (int d = 0; d < dk; ++d)
-                        {
-                            const __m256 vkd = _mm256_set1_ps(kt_buf[d]);
-                            const __m256 vqd = _mm256_set1_ps(qt_buf[d] * q_scale);
-                            float *Sd = S + static_cast<std::size_t>(d) * dv;
-                            const __m256 s0 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 0), _mm256_loadu_ps(Sd + 0));
-                            const __m256 s1 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 8), _mm256_loadu_ps(Sd + 8));
-                            const __m256 s2 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 16), _mm256_loadu_ps(Sd + 16));
-                            const __m256 s3 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 24), _mm256_loadu_ps(Sd + 24));
-                            const __m256 s4 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 32), _mm256_loadu_ps(Sd + 32));
-                            const __m256 s5 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 40), _mm256_loadu_ps(Sd + 40));
-                            const __m256 s6 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 48), _mm256_loadu_ps(Sd + 48));
-                            const __m256 s7 = _mm256_fmadd_ps(vkd, _mm256_load_ps(p_mem + 56), _mm256_loadu_ps(Sd + 56));
-                            _mm256_storeu_ps(Sd + 0, s0); _mm256_storeu_ps(Sd + 8, s1);
-                            _mm256_storeu_ps(Sd + 16, s2); _mm256_storeu_ps(Sd + 24, s3);
-                            _mm256_storeu_ps(Sd + 32, s4); _mm256_storeu_ps(Sd + 40, s5);
-                            _mm256_storeu_ps(Sd + 48, s6); _mm256_storeu_ps(Sd + 56, s7);
-                            o0 = _mm256_fmadd_ps(s0, vqd, o0); o1 = _mm256_fmadd_ps(s1, vqd, o1);
-                            o2 = _mm256_fmadd_ps(s2, vqd, o2); o3 = _mm256_fmadd_ps(s3, vqd, o3);
-                            o4 = _mm256_fmadd_ps(s4, vqd, o4); o5 = _mm256_fmadd_ps(s5, vqd, o5);
-                            o6 = _mm256_fmadd_ps(s6, vqd, o6); o7 = _mm256_fmadd_ps(s7, vqd, o7);
-                        }
-                        _mm256_storeu_ps(ot + 0, o0); _mm256_storeu_ps(ot + 8, o1);
-                        _mm256_storeu_ps(ot + 16, o2); _mm256_storeu_ps(ot + 24, o3);
-                        _mm256_storeu_ps(ot + 32, o4); _mm256_storeu_ps(ot + 40, o5);
-                        _mm256_storeu_ps(ot + 48, o6); _mm256_storeu_ps(ot + 56, o7);
+                        _mm256_storeu_ps(ot + 0, n0); _mm256_storeu_ps(ot + 8, n1);
+                        _mm256_storeu_ps(ot + 16, n2); _mm256_storeu_ps(ot + 24, n3);
+                        _mm256_storeu_ps(ot + 32, n4); _mm256_storeu_ps(ot + 40, n5);
+                        _mm256_storeu_ps(ot + 48, n6); _mm256_storeu_ps(ot + 56, n7);
                     }
                 }
 #else
@@ -1912,12 +2135,17 @@ namespace llaminar2::cpu::nemochonk
                 all_gdp_supported = false;
             }
         }
+        const bool sp_router_floating =
+            sp_active &&
+            (shortcut_prefetch->router_w.encoding == MatrixEncoding::FP32 ||
+             shortcut_prefetch->router_w.encoding == MatrixEncoding::FP16 ||
+             shortcut_prefetch->router_w.encoding == MatrixEncoding::BF16) &&
+            shortcut_prefetch->router_w.cols == H;
         const bool can_fuse_team =
             (M == 1 || inv.verifier_serial_mode) &&
             all_gdp_supported &&
             (!ep_needs_latent_up || isValidCPUNativeQuantised(inv.prev_epilogue.latent_up, 768)) &&
-            (!sp_active || (shortcut_prefetch->router_w.encoding == MatrixEncoding::FP32 &&
-                            shortcut_prefetch->router_w.cols == H));
+            (!sp_active || sp_router_floating);
 
         if (can_fuse_team)
         {
@@ -2171,16 +2399,25 @@ namespace llaminar2::cpu::nemochonk
             isValidCPUNativeQuantised(inv.wv, H) &&
             isValidCPUNativeQuantised(inv.idx_k, H) &&
             (inv.kv_cache_only || (isValidCPUNativeQuantised(inv.wq, H) && isValidCPUNativeQuantised(inv.wo, q_dim)));
+        const bool idx_proj_floating =
+            (inv.idx_proj.encoding == MatrixEncoding::FP32 ||
+             inv.idx_proj.encoding == MatrixEncoding::FP16 ||
+             inv.idx_proj.encoding == MatrixEncoding::BF16) &&
+            inv.idx_proj.cols == H;
         const bool sparse_cpunq =
             !use_sparse ||
-            (isValidCPUNativeQuantised(inv.idx_q_b, H) &&
-             inv.idx_proj.encoding == MatrixEncoding::FP32 && inv.idx_proj.cols == H);
+            (isValidCPUNativeQuantised(inv.idx_q_b, H) && idx_proj_floating);
+        const bool sp_router_floating =
+            sp_active &&
+            (shortcut_prefetch->router_w.encoding == MatrixEncoding::FP32 ||
+             shortcut_prefetch->router_w.encoding == MatrixEncoding::FP16 ||
+             shortcut_prefetch->router_w.encoding == MatrixEncoding::BF16) &&
+            shortcut_prefetch->router_w.cols == H;
         const bool can_fuse_team =
             (M == 1 || inv.verifier_serial_mode) &&
             qkv_cpunq && sparse_cpunq &&
             (!ep_needs_latent_up || isValidCPUNativeQuantised(inv.prev_epilogue.latent_up, 768)) &&
-            (!sp_active || (shortcut_prefetch->router_w.encoding == MatrixEncoding::FP32 &&
-                            shortcut_prefetch->router_w.cols == H));
+            (!sp_active || sp_router_floating);
 
         if (can_fuse_team)
         {
