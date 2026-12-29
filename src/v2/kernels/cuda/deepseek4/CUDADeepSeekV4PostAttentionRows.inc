@@ -22,18 +22,11 @@ static_assert(sizeof(PackedDecodePostRowTable) + sizeof(void *) + sizeof(std::ui
 
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
 #include "CUDADeepSeekV4PostAttentionRowsFlow.cuh"
+#if defined(LLAMINAR_DSV4_GROUPED_POST_TU)
 #include "CUDADeepSeekV4PostAttentionGroupedFlow.cuh"
 namespace llaminar2::deepseek4::cuda
 {
 static_assert(sizeof(WideGroupScratch) <= PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes);
-extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept
-{
-    return reinterpret_cast<const void *>(&postAttentionRowsFlowKernel);
-}
-extern "C" const void *llaminarPostAttentionWideRowsFlowEntry() noexcept
-{
-    return reinterpret_cast<const void *>(&postAttentionWideRowsFlowKernel);
-}
 extern "C" const void *llaminarPostAttentionGroupedRowsFlowEntry() noexcept
 {
     return reinterpret_cast<const void *>(&postAttentionGroupedRowsFlowKernel);
@@ -41,6 +34,18 @@ extern "C" const void *llaminarPostAttentionGroupedRowsFlowEntry() noexcept
 extern "C" const void *llaminarPostAttentionGroupedDraftRowsFlowEntry() noexcept
 {
     return reinterpret_cast<const void *>(&postAttentionGroupedDraftRowsFlowKernel);
+}
+} // namespace llaminar2::deepseek4::cuda
+#else
+namespace llaminar2::deepseek4::cuda
+{
+extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionRowsFlowKernel);
+}
+extern "C" const void *llaminarPostAttentionWideRowsFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionWideRowsFlowKernel);
 }
 extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept
 {
@@ -51,6 +56,7 @@ extern "C" const void *llaminarPostAttentionHostedRowsFlowEntry() noexcept
     return reinterpret_cast<const void *>(&postAttentionHostedRowsFlowKernel);
 }
 } // namespace llaminar2::deepseek4::cuda
+#endif
 #else
 #include <algorithm>
 #include <vector>

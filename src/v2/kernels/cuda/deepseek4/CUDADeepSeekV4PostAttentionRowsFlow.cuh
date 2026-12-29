@@ -554,6 +554,7 @@ const auto request = [&](unsigned row) {
         }
     }
 
+#if !defined(LLAMINAR_DSV4_GROUPED_POST_TU)
     /** @brief postAttentionFlowKernel() for the rows of one grouped target forward, three blocks per SM. */
     __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionRowsFlowKernel(const __grid_constant__ PackedDecodePostRowTable table,
         decode_flow::PostAttentionBank *banks, unsigned rows)
@@ -589,5 +590,6 @@ const auto request = [&](unsigned row) {
         auto *hostedScratch = reinterpret_cast<pa::HostedTicketScratch<decode_flow::kThreads> *>(&scratch.slab.ring);
         post_attention_rows::execute<post_attention_flow::PlacedExperts, true>(table.row, banks, rows, scratch, hostedScratch);
     }
+#endif
 }
 }

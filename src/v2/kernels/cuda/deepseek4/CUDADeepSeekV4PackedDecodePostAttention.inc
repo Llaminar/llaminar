@@ -402,20 +402,24 @@ namespace
 
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
 }
+#if !defined(LLAMINAR_DSV4_GROUPED_POST_TU)
 extern "C" const void *llaminarSharedFP8DecodeHopperEntry() noexcept
 {
     return reinterpret_cast<const void *>(&packedDecodePostAttentionKernel<Program::F32, false, false,
         pa::AttentionHCProducer::Reduced>);
 }
+#endif
 }
 #include "CUDADeepSeekV4PostAttentionFlow.cuh"
 namespace llaminar2::deepseek4::cuda
 {
+#if !defined(LLAMINAR_DSV4_GROUPED_POST_TU)
 /** @return The same program as a dataflow, for the shapes that admitsPostAttentionFlow() accepts. */
 extern "C" const void *llaminarPostAttentionFlowEntry() noexcept
 {
     return reinterpret_cast<const void *>(&postAttentionFlowKernel);
 }
+#endif
 #else
     /** @brief Select original output arithmetic without introducing a second administrative launch. */
     template<bool Hosted, bool FloatingRoutes>

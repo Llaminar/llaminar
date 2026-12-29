@@ -2953,6 +2953,20 @@ if(HAVE_CUDA)
             "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
         target_compile_definitions(cuda_deepseek4_hopper_shared_fp8 PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
         target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_shared_fp8>)
+
+        # Non-RDC owner for grouped post-attention megakernels (zero extern device calls -> no C7509 wgmma serialization).
+        add_library(cuda_deepseek4_hopper_grouped_post OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PostAttentionGroupedHopper.cu)
+        set_target_properties(cuda_deepseek4_hopper_grouped_post PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_grouped_post PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_grouped_post PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(cuda_deepseek4_hopper_grouped_post PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_grouped_post>)
         set(_dsv4_link "${REPO_ROOT}/cmake/LinkHopperFP8.py")
         set_property(TARGET cuda_backend PROPERTY RULE_LAUNCH_LINK "\"${Python3_EXECUTABLE}\" \"${_dsv4_link}\"")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_dsv4_link}")
