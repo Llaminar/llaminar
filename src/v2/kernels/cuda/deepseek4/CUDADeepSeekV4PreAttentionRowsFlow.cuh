@@ -50,7 +50,7 @@ namespace llaminar2::deepseek4::cuda
     {
         PreAttentionRow row[decode_flow::PreAttentionRowsSchedule::kMaxRows];
         decode_flow::PreAttentionRowArrivals *inputs; ///< One per row (9.7 KB/row, SerialGraphFamily).
-        decode_flow::PreAttentionRowScratch *scratch; ///< One per row (626 KB/row, ParticipantExecution).
+        decode_flow::PreAttentionRowScratch *scratch; ///< One per row (~1.02 MB/row incl. extraKept, ParticipantExecution).
         PreAttentionSeats seats;                      ///< Of a serving body only.
         unsigned width = 1;                           ///< Of a serving body: rows of each request, one behind the other.
     };
@@ -59,9 +59,11 @@ namespace llaminar2::deepseek4::cuda
     {
         const PreAttentionRow *row;                   ///< Device array of `rows` entries (up to 40).
         decode_flow::PreAttentionRowArrivals *inputs; ///< One per row (9.7 KB/row, SerialGraphFamily).
-        decode_flow::PreAttentionRowScratch *scratch; ///< One per row (626 KB/row, ParticipantExecution).
+        decode_flow::PreAttentionRowScratch *scratch; ///< One per row (~1.02 MB/row incl. extraKept, ParticipantExecution).
         PreAttentionSeats seats;                      ///< Of a serving body or batched draft block.
-        unsigned width = 1;                           ///< Rows of each request, one behind the other.
+        unsigned width = 1;                           ///< Rows of each request when reqFirst/reqWidth are null.
+        const std::uint8_t *reqFirst = nullptr;       ///< Optional per-row first index of its request (null = uniform width).
+        const std::uint8_t *reqWidth = nullptr;       ///< Optional per-row width of its request (null = uniform width).
     };
     inline constexpr unsigned kPreAttentionWideMaxRows = 40u;
     namespace pre_attention_flow
@@ -113,6 +115,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         unsigned values;         ///< Number of the first value job, counted alike.
         unsigned kept;           ///< Value jobs of this block before the current one.
         unsigned seat[kCap], position[kCap]; ///< Of every row of a serving body.
+        std::uint8_t reqFirst[kCap], reqWidth[kCap]; ///< Per-row request span when Wide uses heterogeneous widths.
     };
     __device__ __forceinline__ unsigned parked(const unsigned &word)
     {
@@ -353,14 +356,25 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
      * @brief foldRows() for a serving body: the rows of each request are a forward of its own.
      * @param at Position of a row. @param banks Its seatBanksOf(). @param from What they are banks of.
      */
+    template <bool Wide>
+    __device__ __forceinline__ unsigned rowWidthOf(const Forward<Wide> &all, unsigned r)
+    {
+        if constexpr (Wide) return all.table.reqWidth ? unsigned(all.frame.reqWidth[r]) : all.table.width;
+        else return all.table.width;
+    }
+
     template <int Dim, CompressedStream Kind, IndexerStorage Storage, bool Wide, class At, class Banks, class Completes, class Await, class Ready>
     __device__ __forceinline__ void foldSeats(const Forward<Wide> &all, const PreAttentionSeats::Compressor &from, const At &at, const Banks &banks, const Completes &completes, const Await &await, const Ready &ready,
                                               cuda_detail::CompressorIntervalScratch &bank)
     {
 #pragma unroll 1
-        for (unsigned first = 0; first < all.rows; first += all.table.width)
-            foldRows<Dim, Kind, Storage>(all.table.width, int(at(first)), [&](unsigned r) { return banks(first + r); }, [&](unsigned r) { return completes(first + r); },
+        for (unsigned first = 0; first < all.rows;)
+        {
+            const unsigned w = rowWidthOf(all, first);
+            foldRows<Dim, Kind, Storage>(w, int(at(first)), [&](unsigned r) { return banks(first + r); }, [&](unsigned r) { return completes(first + r); },
                                          [&](unsigned r) { await(first + r); }, [&](unsigned r) { ready(first + r); }, false, nullptr, bank, SeatHome<Wide>{all, from, first});
+            first += w;
+        }
     }
     /** @brief commitRows() for rows of different requests. @param of seatStateOf() of a row. */
     template <int Dim, CompressedStream Kind, IndexerStorage Storage, bool Wide, class At, class Banks, class Of, class Completes, class Await, class Ready>
@@ -682,7 +696,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const int slice = task & 7, chunk = task / (8 * p.strip.groups);
         const int first = chunk * p.strip.per + base, count = min(10, min(p.strip.per - base, p.strip.tiles - first));
         const int i = threadIdx.x / 16, j = threadIdx.x & 15, d = slice * 64 + 4 * j;
-        fetchRowSlots<Selected, Block>(p.strip, Block ? (Seats ? all.table.width : all.rows) : r, Block ? (Seats ? r - before : 0u) : before, p.position, first * 16, count * 16, all.banks[r].shortlist, all.tag(r), s.slot[0]);
+        fetchRowSlots<Selected, Block>(p.strip, Block ? (Seats ? rowWidthOf(all, r) : all.rows) : r, Block ? (Seats ? r - before : 0u) : before, p.position, first * 16, count * 16, all.banks[r].shortlist, all.tag(r), s.slot[0]);
 #pragma unroll 1
         for (int from = 0; from < count; from += 5)
         {
@@ -776,7 +790,19 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         if constexpr (Seats)
             if (threadIdx.x < rows)
             {
-                frame.seat[threadIdx.x] = table.seats.seat[threadIdx.x / table.width];
+                if constexpr (Wide)
+                {
+                    const bool heterog = table.reqFirst && table.reqWidth;
+                    const unsigned rf = heterog ? unsigned(table.reqFirst[threadIdx.x]) : (threadIdx.x / table.width) * table.width;
+                    const unsigned rw = heterog ? unsigned(table.reqWidth[threadIdx.x]) : table.width;
+                    frame.reqFirst[threadIdx.x] = static_cast<std::uint8_t>(rf);
+                    frame.reqWidth[threadIdx.x] = static_cast<std::uint8_t>(rw);
+                    frame.seat[threadIdx.x] = heterog ? table.seats.seat[threadIdx.x] : table.seats.seat[threadIdx.x / table.width];
+                }
+                else
+                {
+                    frame.seat[threadIdx.x] = table.seats.seat[threadIdx.x / table.width];
+                }
                 frame.position[threadIdx.x] = unsigned(*table.row[threadIdx.x].position);
             }
         if (!threadIdx.x)
@@ -791,8 +817,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto start = [&] { return parked(frame.start); };
         const auto at = [&](unsigned r) { return Seats ? parked(frame.position[r]) : start() + r; };
         // Rows of the same request in front of row r, and the first one of that request.
-        const auto before = [&](unsigned r) { return Seats ? r % table.width : r; };
-        const auto first = [&](unsigned r) { return r - before(r); };
+        const auto rowWidth = [&](unsigned r) { return rowWidthOf(all, r); };
+        const auto first = [&](unsigned r) {
+            if constexpr (Seats)
+            {
+                if constexpr (Wide) return table.reqFirst ? unsigned(frame.reqFirst[r]) : (r / table.width) * table.width;
+                else return (r / table.width) * table.width;
+            }
+            return 0u;
+        };
+        const auto before = [&](unsigned r) { return r - first(r); };
         __syncthreads();
         all.phase(0).arrive(Opened);
         // One block tests the positions, too: for all others the loads would be a second trip to memory before their first request.
@@ -1161,8 +1195,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             const auto awaitRows = [&](const AttentionPlan &plan, unsigned r, int from, int count) {
                 const int last = from + count - 1, raw = plan.strip.raw;
                 const unsigned bFirst = Block ? (Seats ? first(r) : 0u) : first(r);
-                const unsigned bEnd = Block ? (Seats ? first(r) + table.width : rows) : r + 1u;
-                if (from < raw && last >= raw - (Block ? int(Seats ? table.width : rows) : 1 + int(before(r))))
+                const unsigned bEnd = Block ? (Seats ? first(r) + rowWidth(r) : rows) : r + 1u;
+                if (from < raw && last >= raw - (Block ? int(Seats ? rowWidth(r) : rows) : 1 + int(before(r))))
 #pragma unroll 1
                     for (unsigned j = bFirst; j < bEnd; ++j) all.phase(j).await(RawReady, 1u);
                 if (Selected && last >= raw) all.phase(r).await(Picking, 1u);
@@ -1178,7 +1212,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             };
             const auto plan = [&] { // Eight numbers, cheaper to compute than to keep.
                 AttentionPlan p(sparseArgs.attention, int(at(now())), sparseArgs.groups);
-                if constexpr (Block) planBlock(p, Seats ? at(first(now())) : start(), Seats ? table.width : rows);
+                if constexpr (Block) planBlock(p, Seats ? at(first(now())) : start(), Seats ? rowWidth(now()) : rows);
                 return p;
             };
             // Jobs are dealt out over all attention blocks in this order: for every wave the key tasks of all rows, then their value tasks; the merges come last.
@@ -1223,7 +1257,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             const unsigned task = plan().task(job, 10 * wave());
                             const int tile = task / plan().strip.groups;
                             awaitRows(plan(), now(), tile * 16, 16);
-                            fetchRowSlots<Selected, Block>(plan().strip, Block ? (Seats ? table.width : rows) : now(), Block ? (Seats ? first(now()) : 0u) : before(now()), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
+                            fetchRowSlots<Selected, Block>(plan().strip, Block ? (Seats ? rowWidth(now()) : rows) : now(), Block ? (Seats ? first(now()) : 0u) : before(now()), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
                             // Entries from there on are completed by this forward. All other key tasks go on without them.
                             if (Selected && __syncthreads_or(slots[threadIdx.x & 15u] >= int((Seats ? at(first(now())) : start()) / 4u))) awaitEntries(now());
                             stageKeys<Seats, Block>(sparseArgs.attention, all, now(), slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
@@ -1275,7 +1309,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     const unsigned r = m / halves, half = m % halves;
                     const auto op = attentionOf(sparseArgs.attention, all[r]);
                     AttentionPlan p(sparseArgs.attention, int(at(r)), sparseArgs.groups);
-                    if constexpr (Block) planBlock(p, Seats ? at(first(r)) : start(), Seats ? table.width : rows);
+                    if constexpr (Block) planBlock(p, Seats ? at(first(r)) : start(), Seats ? rowWidth(r) : rows);
                     const float2 rotation = outputRotation(op, p.position, half);
                     all.phase(r).await(Values, unsigned(p.waves()) * p.strip.pv);
                     mergeHalf(op, p.chunks, half, rotation);
