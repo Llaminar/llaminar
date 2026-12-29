@@ -6,6 +6,7 @@
 
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/SamplingMath.h"
+#include "kernels/common/ServingDraftScheduler.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -16,6 +17,29 @@ namespace llaminar2::cuda::serving
 namespace
 {
 constexpr int kCopyLanes = 256, kRepeatLanes = 256;
+
+/** @brief Price candidate drafts across live requests via DSpark confidence logits (or Beta prior fallback). */
+[[maybe_unused]] __device__ bool scheduleDraftVerification(const serving_step::State &state, const float *confidence,
+    std::uint32_t requests, const std::uint32_t *capacities, const std::uint32_t *seats,
+    serving_draft::CrossRequestDraftSchedule &out)
+{
+    serving_draft::CrossRequestDraftInput in{};
+    in.requests = requests;
+    in.max_total_rows = state.most_body_rows;
+    const std::uint32_t stride = state.most_drafts ? state.most_drafts : 1u;
+    for (std::uint32_t i = 0; i < requests && i < serving_step::kMaxSeats; ++i)
+    {
+        const std::uint32_t cap = capacities[i] < serving_step::kMaxDrafts ? capacities[i] : serving_step::kMaxDrafts;
+        in.capacity[i] = cap;
+        const std::uint32_t seat = seats[i];
+        const float *row_conf = confidence ? confidence + static_cast<std::size_t>(i) * stride : nullptr;
+        if (!row_conf || !serving_draft::dsparkConfidenceSurvival(row_conf, cap, in.survival[i]))
+            serving_draft::nextnSurvivalEstimate(state.seats[seat].accepted, state.seats[seat].drafted, cap, in.survival[i], 4.0, 2.0);
+    }
+    const serving_draft::AffineRowCost cost{6000000u, 970000u}; // Matches post-grouped-flow 2x H100 NVL curve (ns).
+    out = serving_draft::scheduleCrossRequestDrafts(in, cost);
+    return out.valid;
+}
 
 __global__ void openWindowKernel(WindowBinding b)
 {
