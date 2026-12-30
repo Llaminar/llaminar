@@ -13,6 +13,9 @@
  * runs once on discovery root and publishes a complete apply document. Both
  * selections enter the same MPI admission transaction before runner creation.
  * Excluded discovery processes retire without acquiring an inference runner.
+ * The input of that transaction is retained as the launch configuration, before
+ * any step binds it to this rank. Resolution replaces requested policies with
+ * the ones it selected, so its output cannot stand in for the input.
  */
 
 #include "app/ServerDiscoveryMembership.h"
@@ -348,6 +351,7 @@ namespace llaminar2
         {
             auto mpi_ctx = MPIContextFactory::global();
             Logger::getInstance().setRank(mpi_ctx->rank());
+            OrchestrationConfig launch_config;
             std::uint32_t ordinal = 0;
             const auto phase = [&](std::string_view name, const auto &work)
             {
@@ -372,6 +376,7 @@ namespace llaminar2
                 config.benchmark_mode = config.benchmark_mode || benchmark;
                 config.serve_mode = config.serve_mode || serve;
                 config.local_requests = local_requests;
+                launch_config = config;
                 config.bindParallelToRunner(/*planning=*/false);
                 if (config.model_path.empty())
                     throw std::invalid_argument("Model path required (-m)");
@@ -405,6 +410,9 @@ namespace llaminar2
                 // source/measurement/selection/publication lifecycle.
                 auto startup = AutomaticPlanningStartup::run(config, *cluster, mpi_ctx, prepare_);
                 config = std::move(startup.applied);
+                // The selected document, not the search request: repeating the
+                // search could select another placement from new measurements.
+                launch_config = config;
                 // Planning re-derives placement; serving slots keep one authority.
                 config.bindParallelToRunner(/*planning=*/false);
                 if (startup.root_selection)
@@ -515,6 +523,7 @@ namespace llaminar2
             return AppContext{
                 .mpi_session = std::move(session),
                 .config = std::move(ready_config),
+                .launch_config = std::move(launch_config),
                 .mpi_ctx = std::move(mpi_ctx),
                 .runner = std::move(runner),
                 .tokenizer = std::move(tokenizer),

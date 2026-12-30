@@ -163,4 +163,5 @@ Always use a **`Release`** binary with fixed model, device/plan, prompt bytes, d
 ```
 
 - Greedy sampling (`--temperature 0 --seed 42`) is **not** diagnostic kernel determinism. `--deterministic` (`LLAMINAR_DETERMINISTIC=1`) can disable optimized kernel dispatch and projection concurrency—never use it casually for benchmarks or compare it with normal production runs without stating the changed policy.
+- To repeat a run, pass the report's `launch_configuration` to `benchmark --config` with a new `--benchmark-json-output`. It is the input the runner was created from (the selected layout after an automatic run). `runtime_configuration` records the resolved state and is not an input.
 - `BenchmarkMode` / `BenchmarkRunner` own warmup, repeated measurement, cache clearing, prompt identity, and reporting. Use `PerfStats` to verify production path selection (including zero unexpected GPU D2H); use backend tuning skills (`.agents/*-tuning/SKILL.md`) for kernel-level profiling.

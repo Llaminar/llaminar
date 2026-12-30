@@ -349,12 +349,17 @@ namespace llaminar2
      * to explain prefix-cache and MTP benchmark results without parsing logs.
      *
      * @param result Benchmark result to serialize.
-     * @param config Optional config used to include requested benchmark knobs.
+     * @param config Optional resolved config, written as `runtime_configuration`
+     *        together with the benchmark knobs. It records what ran and is not
+     *        an input: resolution has replaced requested policies in it.
+     * @param launch_config Optional runner input, written as
+     *        `launch_configuration`, a document `--config` accepts to repeat the run.
      * @return Pretty-printed JSON document.
      */
     std::string benchmarkResultToJsonString(
         const BenchmarkResult &result,
-        const OrchestrationConfig *config = nullptr);
+        const OrchestrationConfig *config = nullptr,
+        const OrchestrationConfig *launch_config = nullptr);
 
     /**
      * @brief Benchmark runner for prefill and decode performance measurement
