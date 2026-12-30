@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <omp.h>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -156,6 +157,32 @@ namespace llaminar2
         }
 
         return -1;
+    }
+
+    OrchestrationConfig RuntimeInitPhase::launchConfiguration(
+        OrchestrationConfig selected, const ClusterInventory &inventory)
+    {
+        std::set<int> hosts;
+        for (const auto &rank : inventory.ranks) hosts.insert(rank.node_id);
+        if (hosts.size() != 1) return selected;
+
+        const auto localize = [](auto &devices)
+        {
+            for (auto &device : devices) device.hostname = "localhost";
+        };
+        if (selected.device_for_this_rank) selected.device_for_this_rank->hostname = "localhost";
+        for (auto &entry : selected.device_map) entry.second.hostname = "localhost";
+        localize(selected.tp_devices);
+        for (auto &domain : selected.domain_definitions) localize(domain.devices);
+        if (selected.moe_routed_expert_plan)
+        {
+            // The runner still uses the published plan; change only a copy.
+            auto plan = std::make_shared<MoERoutedExpertPlacementPlan>(*selected.moe_routed_expert_plan);
+            for (auto &domain : plan->domains) localize(domain.participants);
+            for (auto &domain : plan->dense_domains) localize(domain.participants);
+            selected.moe_routed_expert_plan = std::move(plan);
+        }
+        return selected;
     }
 
     bool RuntimeInitPhase::requiresHostWideAcceleratorVisibility(
@@ -412,7 +439,7 @@ namespace llaminar2
                 config = std::move(startup.applied);
                 // The selected document, not the search request: repeating the
                 // search could select another placement from new measurements.
-                launch_config = config;
+                launch_config = launchConfiguration(config, *cluster);
                 // Planning re-derives placement; serving slots keep one authority.
                 config.bindParallelToRunner(/*planning=*/false);
                 if (startup.root_selection)
