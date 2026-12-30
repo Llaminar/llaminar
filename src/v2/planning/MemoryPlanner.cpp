@@ -4178,6 +4178,8 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
      * contract. Keep the smallest failed plan for a useful hard-failure
      * diagnostic when even the minimum captured graph cannot be resident.
      */
+    const bool has_gpu_serving = std::any_of(device_configs.begin(), device_configs.end(),
+        [&](const DevicePlanConfig &c) { return usesResidentGraphRows(c) && c.gpu_serving_request.has_value(); });
     std::exception_ptr last_capacity_error;
     int last_evaluated_rows = 0;
     for (const int candidate : candidates)
@@ -4202,11 +4204,32 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
             }
             if (usesResidentGraphRows(config) && config.gpu_serving_request)
             {
+                const auto &geom = config.gpu_serving_request->geometry;
                 const int serving_min_rows = std::max(
-                    config.gpu_serving_request->geometry.page_tokens,
+                    geom.page_tokens,
                     static_cast<int>(servingCountedPieces(profile)));
-                retained_graph_rows = std::max(retained_graph_rows, serving_min_rows);
+                // GPU serving bodies only capture power-of-two prompt chunks <= chunk_tokens,
+                // and serving workspace preflight declares capacity at chunk_tokens while
+                // ForwardExecutionEngine sizes against activation_seq_len. Keep both equal at
+                // a power-of-two chunk size so non-power-of-two buckets (e.g. 448) never cause
+                // activation/workspace divergence or waste VRAM on unlaunchable rows.
+                const int capped = std::min(retained_graph_rows, geom.chunk_tokens);
+                const int pow2_chunk = static_cast<int>(std::bit_floor(static_cast<unsigned>(std::max(1, capped))));
+                retained_graph_rows = std::max(pow2_chunk, serving_min_rows);
             }
+        }
+        if (has_gpu_serving)
+        {
+            const bool aligned = std::all_of(device_configs.begin(), device_configs.end(),
+                [&](const DevicePlanConfig &config) {
+                    if (!usesResidentGraphRows(config) || !config.gpu_serving_request) return true;
+                    const int page_tokens = config.gpu_serving_request->geometry.page_tokens;
+                    return retained_graph_rows > 0 &&
+                        (retained_graph_rows & (retained_graph_rows - 1)) == 0 &&
+                        retained_graph_rows % page_tokens == 0;
+                });
+            if (!aligned)
+                continue;
         }
         if (retained_graph_rows == last_evaluated_rows)
             continue;
@@ -4219,13 +4242,7 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
             {
                 config.activation_seq_len = retained_graph_rows;
                 if (config.gpu_serving_request)
-                {
-                    auto &geom = config.gpu_serving_request->geometry;
-                    const int bounded = static_cast<int>(std::bit_floor(static_cast<unsigned>(
-                        std::min(geom.chunk_tokens, retained_graph_rows))));
-                    if (bounded >= geom.page_tokens && bounded % geom.page_tokens == 0)
-                        geom.chunk_tokens = bounded;
-                }
+                    config.gpu_serving_request->geometry.chunk_tokens = retained_graph_rows;
             }
         }
 

@@ -485,6 +485,37 @@ TEST(OrchestrationCandidateAdmission, SingleGPUCUDAQwen4ExpServingAdmitsPagedPoo
     EXPECT_THROW((void)AdmittedOrchestrationCandidate::admit(std::move(ring_proposal), source, mem_policy),
                  PhysicalMemoryCapacityExhausted);
 
+    // FP16 vs Q8_1 KV precision pricing & power-of-two step-down on non-power-of-two bucket ladders:
+    // 1) FP16 mandatory KV BOM is strictly larger than Q8_1 for the exact same context and seats.
+    auto fp16_proposal = *proposal;
+    fp16_proposal.config.kv_cache_precision = "fp16";
+    const auto fp16_wide = AdmittedOrchestrationCandidate::admit(fp16_proposal, source, mem_policy);
+    const auto *fp16_wide_bom = fp16_wide.physicalAdmission().plan().find({0, DeviceId::cuda(0)});
+    ASSERT_NE(fp16_wide_bom, nullptr);
+    EXPECT_GT(fp16_wide_bom->bytes(PhysicalMemoryOwner::KVCache),
+              wide_gpu_bom->bytes(PhysicalMemoryOwner::KVCache));
+    EXPECT_EQ(fp16_wide.devicePlans().front().kv_precision, "FP16");
+    EXPECT_EQ(wide_admitted.devicePlans().front().kv_precision, "Q8_1");
+
+    // 2) When 512-row bucket overflows VRAM on a ladder containing non-power-of-two buckets (448, 384),
+    //    planLargestFittingResidentGraphRows steps cleanly to 256 so activation_seq_len == chunk_tokens == 256
+    //    (preventing active_rows=448 vs chunk_tokens=256 workspace mismatch at capture time).
+    auto stepdown_policy = mem_policy;
+    stepdown_policy.prefill_bucket_rows = {64, 128, 256, 384, 448, 512};
+    const std::size_t below_512_vram = fp16_wide_bom->totalBytes() - (16ull << 20);
+    auto stepdown_inv = observed;
+    stepdown_inv.ranks[0].gpus[0].free_memory_bytes = below_512_vram;
+    stepdown_inv.ranks[0].gpus[0].memory_bytes = below_512_vram + (1ull << 30);
+    stepdown_inv.buildNodeAggregations();
+    fp16_proposal.membership = ExecutionRankMembership(stepdown_inv, {0});
+    const auto fp16_stepdown = AdmittedOrchestrationCandidate::admit(fp16_proposal, source, stepdown_policy);
+    const auto &sd_dev = fp16_stepdown.devicePlans().front();
+    ASSERT_TRUE(sd_dev.gpu_serving_request.has_value());
+    EXPECT_EQ(sd_dev.activation_seq_len, 256);
+    EXPECT_EQ(sd_dev.gpu_serving_request->geometry.chunk_tokens, 256);
+    EXPECT_EQ(fp16_stepdown.rankPlans().front().runtime.resident_graph_rows, 256);
+    EXPECT_TRUE(fp16_stepdown.physicalAdmission().plan().fits());
+
     // Unsupported GPU lower-tier storage mode (disk without RAM) is rejected as invalid_argument, not capacity exhaustion.
     auto bad_disk = *proposal;
     bad_disk.config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disk;
