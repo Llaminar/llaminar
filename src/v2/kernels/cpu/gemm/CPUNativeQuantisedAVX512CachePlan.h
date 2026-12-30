@@ -188,13 +188,6 @@ namespace llaminar2::cpu::native_quantised::avx512_cache_plan
         };
     }
 
-    /** @brief Host-cached L2 task row band for AVX-512 OpenMP prefill scheduling. */
-    [[nodiscard]] inline int chooseCodebookL2TaskBandAVX512(int k_blocks) noexcept
-    {
-        return computeAVX512CacheTilingPlan(
-            detectedCacheSizesAVX512(), k_blocks, false, false, isAVX512SmtContended()).l2_task_band_rows;
-    }
-
     /**
      * @brief Gate `_mm512_stream_ps` non-temporal output stores using runtime shared L3 size
      *        and 64-byte alignment of every output row's 64-column chunk.

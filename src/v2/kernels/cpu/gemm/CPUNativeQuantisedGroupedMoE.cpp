@@ -1942,39 +1942,6 @@ namespace
         }
 #endif
 
-#if defined(__AVX2__)
-        // Decode-once L1d panel prefill for AVX2-only hosts on multi-bitplane codebooks
-        // (Q5_K, Q5_0, IQ3_S) where decode amortization beats register-tiled loops by ~2x.
-        // Plain nibble formats (IQ4_XS, Q4_K) stay on direct nibbleSingleScaleRowsAVX2
-        // (320-377 GMAC/s on Zen 2 vs 190-280 GMAC/s for L1d panel store/reload).
-        if (purpose == ProjectionRowsPurpose::Prefill && strip_rows >= 4 &&
-            isa == ISALevel::AVX2)
-        {
-            const auto panel_fmt = x86_panel::formatFor(packed.encoding, packed.codebook_id);
-            const bool avx2_panel_wins =
-                (panel_fmt != x86_panel::Format::None) &&
-                (panel_fmt != x86_panel::Format::IQ4XS) &&
-                (panel_fmt != x86_panel::Format::Q4K);
-            if (avx2_panel_wins)
-            {
-                const int lanes = 8;
-                const int strip_w = 8;
-                const int parts = std::max(1, k_tiles);
-                const size_t need = x86_panel::workerFloats(panel_fmt, strip_w, strip_rows, k_blocks, parts);
-                // Max stack slot: 8 blocks * 10 planes * 64 + 64 rows * 64 = 9216 floats (36 KiB).
-                constexpr size_t kMaxStackSlotFloats =
-                    static_cast<size_t>(x86_panel::depth * 10 * 64 + kStripMaxRows * 64 + 16);
-                if (need <= kMaxStackSlotFloats)
-                {
-                    alignas(64) float panel_slot[kMaxStackSlotFloats];
-                    x86_panel::projectIndexedStripChunk(
-                        packed.readView(), panel_fmt, row_ptrs, out_buf, strip_rows, parts, lanes, chunk, panel_slot);
-                    return;
-                }
-            }
-        }
-#endif
-
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         if (isa >= ISALevel::AVX512)
         {
@@ -2333,40 +2300,11 @@ namespace
         {
             if (m.is_compact_ms)
             {
-                if (strip_rows >= 3 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
-                {
-                    multi_scale::avx2_compact::projectCompactMultiScaleStripChunkOrderedAVX2(
-                        packed, row_ptrs, strip_rows, out_buf, chunk, 0, k_blocks, k_tiles, bpt);
-                    (void)bounded;
-                    return;
-                }
-                const bool is_q5k = (packed.codebook_id == native_quantised_formats::Q5_K.codebook_id);
-                if (is_q5k && strip_rows >= 3)
-                {
-                    projectQ5KStripChunkOrderedAVX2(
-                        packed, row_ptrs, strip_rows, out_buf, chunk, 0, k_blocks, k_tiles, bpt);
-                    (void)bounded;
-                    return;
-                }
+                // All CompactMultiScale codebooks (Q5_K and cb 9..17) have codebookPanelMinRowsAVX2 == 3,
+                // so only strip_rows <= 2 reaches this fallback.
                 int r = 0;
                 if (k_tiles <= 1)
                 {
-                    if (is_q5k)
-                    {
-                        for (; r + 4 <= strip_rows; r += 4)
-                            multi_scale::avx2_compact::dispatchAVX2(packed,
-                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
-                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
-                                chunk, 0, k_blocks, false, cols);
-                        if (r + 3 <= strip_rows)
-                        {
-                            multi_scale::avx2_compact::dispatchAVX2(packed,
-                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
-                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
-                                chunk, 0, k_blocks, false, cols);
-                            r += 3;
-                        }
-                    }
                     for (; r + 2 <= strip_rows; r += 2)
                         multi_scale::avx2_compact::dispatchAVX2(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1]},
@@ -2379,22 +2317,6 @@ namespace
                 }
                 else
                 {
-                    if (is_q5k)
-                    {
-                        for (; r + 4 <= strip_rows; r += 4)
-                            multi_scale::avx2_compact::dispatchOrderedAVX2<4>(packed,
-                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
-                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
-                                chunk, k_blocks, k_tiles, bpt, cols);
-                        if (r + 3 <= strip_rows)
-                        {
-                            multi_scale::avx2_compact::dispatchOrderedAVX2<3>(packed,
-                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
-                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
-                                chunk, k_blocks, k_tiles, bpt, cols);
-                            r += 3;
-                        }
-                    }
                     for (; r + 2 <= strip_rows; r += 2)
                         multi_scale::avx2_compact::dispatchOrderedAVX2<2>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1]},
@@ -3195,16 +3117,6 @@ namespace
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-    inline bool matrixNeedsPrefillScaleAux(const PreparedMatrixInfo &info) noexcept
-    {
-        return matrixNeedsPrefillScaleAuxX86(info, ISALevel::AVX512);
-    }
-
-    inline bool matrixNeedsPrefillLowSumAux(const PreparedMatrixInfo &info) noexcept
-    {
-        return matrixNeedsPrefillLowSumAuxX86(info, ISALevel::AVX512);
-    }
-
     inline void populateRouterAuxRowAVX512(
         const Q8_1Block *src,
         int k_blocks,
@@ -6645,36 +6557,9 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
         }
         if (is_compact_ms)
         {
-            if (live_rows >= 3 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
-            {
-                multi_scale::avx2_compact::projectCompactMultiScaleStripChunkOrderedAVX2(
-                    packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, 1, kb_end - kb_start);
-                return;
-            }
-            const bool is_q5k = (packed.codebook_id == native_quantised_formats::Q5_K.codebook_id);
-            if (is_q5k && live_rows >= 3)
-            {
-                projectQ5KStripChunkOrderedAVX2(
-                    packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, 1, kb_end - kb_start);
-                return;
-            }
+            // All CompactMultiScale codebooks (Q5_K and cb 9..17) have codebookPanelMinRowsAVX2 == 3,
+            // so only live_rows <= 2 reaches this fallback.
             int r = 0;
-            if (is_q5k)
-            {
-                for (; r + 4 <= live_rows; r += 4)
-                    multi_scale::avx2_compact::dispatchAVX2(packed,
-                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
-                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
-                        chunk, kb_start, kb_end, false, cols);
-                if (r + 3 <= live_rows)
-                {
-                    multi_scale::avx2_compact::dispatchAVX2(packed,
-                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
-                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
-                        chunk, kb_start, kb_end, false, cols);
-                    r += 3;
-                }
-            }
             for (; r + 2 <= live_rows; r += 2)
                 multi_scale::avx2_compact::dispatchAVX2(packed,
                     std::array{row_ptrs[r], row_ptrs[r + 1]},
@@ -6752,33 +6637,12 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
         }
         else
         {
-            const bool is_q8_0_direct =
-                !packed.is_asymmetric &&
-                packed.usesSignedInt8SingleScale();
-            if (is_q8_0_direct)
-            {
-                for (; r + 4 <= live_rows; r += 4)
-                    projectSignedQ8AVX2<4>(
-                        packed,
-                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
-                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
-                        chunk, kb_start, kb_end, false);
-                if (r + 3 <= live_rows)
-                {
-                    projectSignedQ8AVX2<3>(
-                        packed,
-                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
-                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
-                        chunk, kb_start, kb_end, false);
-                    r += 3;
-                }
-            }
-            else if (packed.usesQ6KNativeDualScale() && live_rows >= 3)
+            if (packed.usesQ6KNativeDualScale() && live_rows >= 3)
             {
                 projectQ6KStripChunkOrderedAVX2(packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, 1, kb_end - kb_start);
                 return;
             }
-            else if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale && live_rows >= 2)
+            if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale && live_rows >= 2)
             {
                 projectQ5StripChunkOrderedAVX2(packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, 1, kb_end - kb_start);
                 return;

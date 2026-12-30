@@ -198,6 +198,233 @@ namespace llaminar2::cpu::native_quantised
             return classifyCodebookPanelAVX512(p) == PanelCodebookKind::IQ1_M;
         }
 
+        /** @brief True when this codebook panel consumes precomputed `float(sum_qs) * da` (`BackendNative` affine `HasMin`). */
+        [[nodiscard]] inline bool codebookPanelNeedsSsaAVX512(
+            const CPUNativeQuantisedPackedWeights &p) noexcept
+        {
+            if (p.numerical_policy != CPUProjectionNumericalPolicy::BackendNative)
+                return false;
+            switch (classifyCodebookPanelAVX512(p))
+            {
+            case PanelCodebookKind::Q4_K:
+            case PanelCodebookKind::Q5_K:
+            case PanelCodebookKind::Q4_1:
+            case PanelCodebookKind::Q5_1:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        /** @brief True when this codebook panel consumes precomputed `float(sum_qs)` (`IQ1_S` or `GPUAlignedExpert` `HasMin`). */
+        [[nodiscard]] inline bool codebookPanelNeedsSfAVX512(
+            const CPUNativeQuantisedPackedWeights &p) noexcept
+        {
+            const auto kind = classifyCodebookPanelAVX512(p);
+            if (kind == PanelCodebookKind::IQ1_S)
+                return true;
+            if (p.numerical_policy != CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                return false;
+            switch (kind)
+            {
+            case PanelCodebookKind::Q4_K:
+            case PanelCodebookKind::Q5_K:
+            case PanelCodebookKind::Q4_1:
+            case PanelCodebookKind::Q5_1:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        /** @brief True when this codebook panel uses the Dual-Scale half-block path on AVX-512. */
+        [[nodiscard]] inline bool codebookPanelIsDualScaleAVX512(
+            const CPUNativeQuantisedPackedWeights &p) noexcept
+        {
+            switch (classifyCodebookPanelAVX512(p))
+            {
+            case PanelCodebookKind::Q6_K:
+            case PanelCodebookKind::Q3_K:
+            case PanelCodebookKind::Q2_K:
+            case PanelCodebookKind::IQ2_S:
+            case PanelCodebookKind::IQ2_XS:
+            case PanelCodebookKind::IQ1_M:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        /** @brief Exact integer unsigned-bias center used by the AVX-512 VNNI panel for @p p. */
+        [[nodiscard]] inline int codebookPanelCenterAVX512(
+            const CPUNativeQuantisedPackedWeights &p) noexcept
+        {
+            switch (classifyCodebookPanelAVX512(p))
+            {
+            case PanelCodebookKind::Q4_0:    return 8;
+            case PanelCodebookKind::Q2_0:
+            case PanelCodebookKind::IQ1_S:
+            case PanelCodebookKind::IQ1_M:   return 1;
+            case PanelCodebookKind::Q5_0:    return 16;
+            case PanelCodebookKind::Q6_K:    return 32;
+            case PanelCodebookKind::Q3_K:    return 4;
+            case PanelCodebookKind::Q4_K:
+            case PanelCodebookKind::Q5_K:
+            case PanelCodebookKind::Q4_1:
+            case PanelCodebookKind::Q5_1:
+            case PanelCodebookKind::Q2_K:    return 0;
+            case PanelCodebookKind::Q8_Direct:
+            case PanelCodebookKind::IQ4_XS:
+            case PanelCodebookKind::IQ4_NL:
+            case PanelCodebookKind::MXFP4:
+            case PanelCodebookKind::IQ3_S:
+            case PanelCodebookKind::IQ3_XXS:
+            case PanelCodebookKind::IQ2_XXS:
+            case PanelCodebookKind::IQ2_S:
+            case PanelCodebookKind::IQ2_XS:  return 128;
+            default:                         return 0;
+            }
+        }
+
+        /** @brief True when this codebook panel needs precomputed float(sum0)/float(sum1) for Q2_K emin. */
+        [[nodiscard]] inline bool codebookPanelNeedsQ2KSumsAVX512(
+            const CPUNativeQuantisedPackedWeights &p) noexcept
+        {
+            return classifyCodebookPanelAVX512(p) == PanelCodebookKind::Q2_K;
+        }
+
+        /**
+         * @brief Read-only view of prepacked 6-row-tiled Q8_1 activations and scalar aux metadata
+         *        shared across every 32-column half-panel and projection in a prefill bundle.
+         *
+         * Eliminates 6-pointer strided Q8_1Block chasing, GPR pointer spilling, per-tile bias/aux
+         * recomputation, and GPR-to-ZMM broadcasts in both SingleScale and DualScale AVX-512 R=6 loops.
+         */
+        struct PrepackedAVX512InputView
+        {
+            const int32_t *a_q8 = nullptr;            ///< [tile][kb][6][8], 64B-aligned
+            const float *sa = nullptr;                ///< [tile][kb][6]
+            const int32_t *bias0 = nullptr;           ///< [tile][kb][6] (-Center * sum_val or -Center * sum0)
+            const int32_t *bias1 = nullptr;           ///< [tile][kb][6] (-Center * sum1, DualScale only)
+            const float *ssa = nullptr;               ///< [tile][kb][6] (float(sum_qs) * da)
+            const float *sf = nullptr;                ///< [tile][kb][6] (float(sum_qs))
+            const float *f0 = nullptr;                ///< [tile][kb][6] (float(sum0), Q2_K only)
+            const float *f1 = nullptr;                ///< [tile][kb][6] (float(sum1), Q2_K only)
+            const std::array<float, 4> *qf = nullptr; ///< [tile][kb][6] (0.125f * qsum[0..3], IQ1_M only)
+            int total_rows = 0;
+            int k_blocks = 0;
+            int row_tile_offset = 0;
+            int packed_center = 0;
+            bool packed_dual_scale = false;
+            bool packed_q5_sum = false;
+        };
+
+        /**
+         * @brief Pack one contiguous 6-row tile (`m_tile` in [1, 6]) of Q8_1 blocks into the
+         *        AVX-512 prepacked layout (`[kb][6][8]` + `[kb][6]` aux), zero-padding unused rows.
+         */
+        inline void packAVX512ContiguousTile(
+            const Q8_1Block *src_q8_tile,
+            const int16_t *src_low_tile,
+            const float *src_dr_tile,
+            int m_tile,
+            int k_blocks,
+            int center,
+            bool is_dual_scale,
+            bool use_q5_sum,
+            int32_t *dst_a_q8,
+            float *dst_sa,
+            int32_t *dst_bias0,
+            int32_t *dst_bias1,
+            float *dst_ssa,
+            float *dst_sf,
+            float *dst_f0,
+            float *dst_f1,
+            std::array<float, 4> *dst_qf) noexcept
+        {
+            const size_t kb_stride = static_cast<size_t>(k_blocks);
+            const bool need_low = is_dual_scale && !dst_qf && (dst_bias0 != nullptr || dst_f0 != nullptr);
+            for (int kb = 0; kb < k_blocks; ++kb)
+            {
+                int32_t *const a_kb = dst_a_q8 + static_cast<size_t>(kb) * 48u;
+                const size_t s_off = static_cast<size_t>(kb) * 6u;
+                for (int r = 0; r < m_tile; ++r)
+                {
+                    const size_t src_idx = static_cast<size_t>(r) * kb_stride + static_cast<size_t>(kb);
+                    const Q8_1Block &blk = src_q8_tile[src_idx];
+                    std::memcpy(a_kb + static_cast<size_t>(r) * 8u, blk.qs, 32u);
+                    const float da = src_dr_tile ? src_dr_tile[src_idx] : nativeQuantisedFP16ScaleToFP32(blk.d);
+                    dst_sa[s_off + static_cast<size_t>(r)] = da;
+                    if (dst_ssa || dst_sf)
+                    {
+                        const float sf_val = static_cast<float>(static_cast<int>(blk.sum_qs));
+                        if (dst_sf)
+                            dst_sf[s_off + static_cast<size_t>(r)] = sf_val;
+                        if (dst_ssa)
+                            dst_ssa[s_off + static_cast<size_t>(r)] = sf_val * da;
+                    }
+                    if (dst_qf)
+                    {
+                        const auto q = activationQuarterSums(blk.qs);
+                        dst_qf[s_off + static_cast<size_t>(r)] = {
+                            0.125f * static_cast<float>(q[0]),
+                            0.125f * static_cast<float>(q[1]),
+                            0.125f * static_cast<float>(q[2]),
+                            0.125f * static_cast<float>(q[3]),
+                        };
+                        if (dst_bias0 && dst_bias1)
+                        {
+                            dst_bias0[s_off + static_cast<size_t>(r)] = -center * (q[0] + q[1]);
+                            dst_bias1[s_off + static_cast<size_t>(r)] = -center * (q[2] + q[3]);
+                        }
+                    }
+                    else if (need_low)
+                    {
+                        const int sum0 = src_low_tile
+                            ? static_cast<int>(src_low_tile[src_idx])
+                            : static_cast<int>(q6k_detail::activationLowHalfSum(blk));
+                        const int sum1 = static_cast<int>(blk.sum_qs) - sum0;
+                        if (dst_bias0 && dst_bias1)
+                        {
+                            dst_bias0[s_off + static_cast<size_t>(r)] = -center * sum0;
+                            dst_bias1[s_off + static_cast<size_t>(r)] = -center * sum1;
+                        }
+                        if (dst_f0 && dst_f1)
+                        {
+                            dst_f0[s_off + static_cast<size_t>(r)] = static_cast<float>(sum0);
+                            dst_f1[s_off + static_cast<size_t>(r)] = static_cast<float>(sum1);
+                        }
+                    }
+                    else if (dst_bias0)
+                    {
+                        const int sum_val = use_q5_sum
+                            ? static_cast<int>(q5::sumQ8(blk.qs))
+                            : static_cast<int>(blk.sum_qs);
+                        dst_bias0[s_off + static_cast<size_t>(r)] = -center * sum_val;
+                    }
+                }
+                for (int r = m_tile; r < 6; ++r)
+                {
+                    std::memset(a_kb + static_cast<size_t>(r) * 8u, 0, 32u);
+                    dst_sa[s_off + static_cast<size_t>(r)] = 0.0f;
+                    if (dst_bias0)
+                        dst_bias0[s_off + static_cast<size_t>(r)] = 0;
+                    if (dst_bias1)
+                        dst_bias1[s_off + static_cast<size_t>(r)] = 0;
+                    if (dst_ssa)
+                        dst_ssa[s_off + static_cast<size_t>(r)] = 0.0f;
+                    if (dst_sf)
+                        dst_sf[s_off + static_cast<size_t>(r)] = 0.0f;
+                    if (dst_f0)
+                        dst_f0[s_off + static_cast<size_t>(r)] = 0.0f;
+                    if (dst_f1)
+                        dst_f1[s_off + static_cast<size_t>(r)] = 0.0f;
+                    if (dst_qf)
+                        dst_qf[s_off + static_cast<size_t>(r)] = {0.0f, 0.0f, 0.0f, 0.0f};
+                }
+            }
+        }
+
         /** @brief Minimum strip row count where unpacking into a 1-half panel beats direct AVX-512 GEMV. */
         [[nodiscard]] inline int codebookPanelMinPrefillRowsAVX512(
             const CPUNativeQuantisedPackedWeights &p) noexcept
@@ -267,13 +494,16 @@ namespace llaminar2::cpu::native_quantised
             }
 
             const size_t dst_col = col_offset + static_cast<size_t>(c_base);
+            const bool allow_nt = use_nt_store &&
+                ((reinterpret_cast<uintptr_t>(dst_band + dst_col) & 63u) == 0u) &&
+                (((dst_ldc * sizeof(float)) & 63u) == 0u);
             if (live == 32)
             {
                 if (bias_chunk)
                 {
                     const __m512 bv0 = _mm512_loadu_ps(bias_chunk + c_base + 0);
                     const __m512 bv1 = _mm512_loadu_ps(bias_chunk + c_base + 16);
-                    if (use_nt_store)
+                    if (allow_nt)
                     {
                         for (int r = 0; r < band_rows; ++r)
                         {
@@ -292,7 +522,7 @@ namespace llaminar2::cpu::native_quantised
                         }
                     }
                 }
-                else if (use_nt_store)
+                else if (allow_nt)
                 {
                     for (int r = 0; r < band_rows; ++r)
                     {
@@ -710,29 +940,52 @@ namespace llaminar2::cpu::native_quantised
                                 decode_q.template operator()<2>();
                                 decode_q.template operator()<3>();
                             }
-                            else // IQ2_XXS (15) or IQ1_S (16)
+                            else if constexpr (Kind == PanelCodebookKind::IQ2_XXS)
                             {
-                                const I w0 = multi_scale::payloadWord<CB, Ops>(u, 0, col);
-                                const I w1 = multi_scale::payloadWord<CB, Ops>(u, 1, col);
-                                const uint64_t *const table = (CB == 16)
-                                    ? llaminar2::iq1s_grid
-                                    : llaminar2::iq2xxs_grid;
-                                auto decode_q = [&]<int Q>() {
-                                    I index = (w0 >> (Q * 8)) & 255;
-                                    if constexpr (CB == 16)
-                                        index |= ((w1 & 0xFFFF) >> (3 * Q) & 7) << 8;
-                                    I lo, hi;
-                                    Ops::gridPair(table, index, lo, hi);
-                                    if constexpr (CB == 15)
-                                    {
-                                        const I signs = Ops::template repeatByte<Q>(w1);
-                                        lo = Ops::template signGrid<0>(lo, signs);
-                                        hi = Ops::template signGrid<1>(hi, signs);
-                                    }
-                                    lo ^= static_cast<int>(0x80808080u);
-                                    hi ^= static_cast<int>(0x80808080u);
-                                    std::memcpy(dst.q[2 * Q][zl], &lo, 64);
-                                    std::memcpy(dst.q[2 * Q + 1][zl], &hi, 64);
+                                // Compressed 32-bit kIQ2XXSPack32: 1x vpgatherdd + 2x vpshufb, zero vpermt2d.
+                                const __m512i iq2_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+                                    8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                                const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
+                                const __m512i w1 = multi_scale::avx512_compact::restoreSignParityAVX512(
+                                    _mm512_loadu_si512(u + 1 * 256 + col * 4));
+                                auto decode_q = [&]<int Q>() noexcept {
+                                    const __m512i idx = _mm512_and_si512(
+                                        Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
+                                    const __m512i packed32 = _mm512_i32gather_epi32(
+                                        idx, multi_scale::kIQ2XXSPack32.data(), 4);
+                                    const __m512i raw_lo = _mm512_shuffle_epi8(iq2_lut, packed32);
+                                    const __m512i raw_hi = _mm512_shuffle_epi8(iq2_lut, _mm512_srli_epi16(packed32, 4));
+                                    const __m512i srep = _mm512_shuffle_epi8(
+                                        Q == 0 ? w1 : _mm512_srli_epi32(w1, Q * 8), rep_byte0);
+                                    _mm512_store_si512(dst.q[2 * Q][zl], _mm512_xor_si512(
+                                        _mm512_mask_sub_epi8(raw_lo, _mm512_test_epi8_mask(srep, sbit_lo), zero, raw_lo), sign80));
+                                    _mm512_store_si512(dst.q[2 * Q + 1][zl], _mm512_xor_si512(
+                                        _mm512_mask_sub_epi8(raw_hi, _mm512_test_epi8_mask(srep, sbit_hi), zero, raw_hi), sign80));
+                                };
+                                decode_q.template operator()<0>();
+                                decode_q.template operator()<1>();
+                                decode_q.template operator()<2>();
+                                decode_q.template operator()<3>();
+                            }
+                            else // IQ1_S (16): compressed 32-bit kIQ1SPack32 -> unsigned {0,1,2} (Center = 1, zero sign80!)
+                            {
+                                const __m512i mask_700 = _mm512_set1_epi32(0x700);
+                                const __m512i mask03 = _mm512_set1_epi8(0x03);
+                                const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
+                                const __m512i w1 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                    reinterpret_cast<const __m256i *>(u + 1 * 256 + col * 2)));
+                                auto decode_q = [&]<int Q>() noexcept {
+                                    const __m512i lo8 = _mm512_and_si512(
+                                        Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
+                                    __m512i hi3;
+                                    if constexpr (Q == 0) hi3 = _mm512_and_si512(_mm512_slli_epi32(w1, 8), mask_700);
+                                    else if constexpr (Q == 1) hi3 = _mm512_and_si512(_mm512_slli_epi32(w1, 5), mask_700);
+                                    else if constexpr (Q == 2) hi3 = _mm512_and_si512(_mm512_slli_epi32(w1, 2), mask_700);
+                                    else hi3 = _mm512_and_si512(_mm512_srli_epi32(w1, 1), mask_700);
+                                    const __m512i packed32 = _mm512_i32gather_epi32(
+                                        _mm512_or_si512(lo8, hi3), multi_scale::kIQ1SPack32.data(), 4);
+                                    _mm512_store_si512(dst.q[2 * Q][zl], _mm512_and_si512(packed32, mask03));
+                                    _mm512_store_si512(dst.q[2 * Q + 1][zl], _mm512_and_si512(_mm512_srli_epi16(packed32, 4), mask03));
                                 };
                                 decode_q.template operator()<0>();
                                 decode_q.template operator()<1>();
@@ -794,6 +1047,8 @@ namespace llaminar2::cpu::native_quantised
             const Q8_1Block *const *row_ptrs,
             const float *const *scale_ptrs,
             const int16_t *const *q5_sum_ptrs,
+            const float *const *ssa_ptrs,
+            const float *const *sf_ptrs,
             int kb_begin,
             float (*half_out)[32],
             PanelAccumMode mode) noexcept
@@ -803,16 +1058,26 @@ namespace llaminar2::cpu::native_quantised
 #pragma clang fp reassociate(off)
 #endif
             static_assert(R >= 1 && R <= 6);
+            constexpr bool kUseSsa =
+                HasMin && !ExactMultiScaleFP && (Policy == CPUProjectionNumericalPolicy::BackendNative);
+            constexpr bool kUseSf =
+                HasMin && (ExactMultiScaleFP || (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert));
             const Q8_1Block *a[R];
             const float *sp[R];
             [[maybe_unused]] const int16_t *q5s[R];
+            [[maybe_unused]] const float *ssap[R];
+            [[maybe_unused]] const float *sfp[R];
 #pragma GCC unroll 6
             for (int r = 0; r < R; ++r)
             {
                 a[r] = row_ptrs[r] + kb_begin;
-                sp[r] = scale_ptrs ? (scale_ptrs[r] + kb_begin) : nullptr;
+                sp[r] = scale_ptrs[r] + kb_begin;
                 if constexpr (UseQ5Sum)
                     q5s[r] = q5_sum_ptrs[r] + kb_begin;
+                if constexpr (kUseSsa)
+                    ssap[r] = ssa_ptrs[r] + kb_begin;
+                if constexpr (kUseSf)
+                    sfp[r] = sf_ptrs[r] + kb_begin;
             }
             const bool load_init = (mode == PanelAccumMode::Accumulate);
 
@@ -827,12 +1092,6 @@ namespace llaminar2::cpu::native_quantised
             for (int bi = 0; bi < panel_len; ++bi)
             {
                 const auto &blk = half_panel[bi];
-                if (bi + 2 < panel_len)
-                {
-#pragma GCC unroll 6
-                    for (int r = 0; r < R; ++r)
-                        _mm_prefetch(reinterpret_cast<const char *>(a[r] + bi + 2), _MM_HINT_T0);
-                }
                 __m512i d0[R], d1[R];
 #pragma GCC unroll 6
                 for (int r = 0; r < R; ++r)
@@ -850,6 +1109,7 @@ namespace llaminar2::cpu::native_quantised
                         d1[r] = _mm512_setzero_si512();
                     }
                 }
+#pragma GCC unroll 8
                 for (int g = 0; g < 8; ++g)
                 {
                     const __m512i w0 = _mm512_load_si512(blk.q[g][0]);
@@ -875,52 +1135,49 @@ namespace llaminar2::cpu::native_quantised
 #pragma GCC unroll 6
                 for (int r = 0; r < R; ++r)
                 {
-                    const Q8_1Block &act = a[r][bi];
-                    const float sa = sp[r] ? sp[r][bi] : nativeQuantisedFP16ScaleToFP32(act.d);
-                    const __m512i dot0 = d0[r];
-                    const __m512i dot1 = d1[r];
+                    const float sa = sp[r][bi];
+                    const __m512 va = _mm512_set1_ps(sa);
+                    const __m512 df0 = _mm512_cvtepi32_ps(d0[r]);
+                    const __m512 df1 = _mm512_cvtepi32_ps(d1[r]);
                     if constexpr (ExactMultiScaleFP)
                     {
-                        const __m512 va = _mm512_set1_ps(sa);
-                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), _mm512_cvtepi32_ps(dot0));
-                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), _mm512_cvtepi32_ps(dot1));
+                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), df0);
+                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), df1);
                         if constexpr (HasMin)
                         {
                             // Read blk.min directly from L1d so IQ1_S avoids pinning 2 extra ZMMs.
-                            const __m512 sum_f = _mm512_set1_ps(static_cast<float>(static_cast<int>(act.sum_qs)));
+                            const __m512 sum_f = _mm512_set1_ps(sfp[r][bi]);
                             const __m512 k0 = _mm512_mul_ps(_mm512_mul_ps(va, _mm512_load_ps(blk.min[0])), sum_f);
                             const __m512 k1 = _mm512_mul_ps(_mm512_mul_ps(va, _mm512_load_ps(blk.min[1])), sum_f);
-                            if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-                            {
-                                c0v = addOrderedAVX512(c0v, k0);
-                                c1v = addOrderedAVX512(c1v, k1);
-                            }
-                            else
-                            {
-                                c0v = _mm512_add_ps(c0v, k0);
-                                c1v = _mm512_add_ps(c1v, k1);
-                            }
+                            c0v = addOrderedAVX512(c0v, k0);
+                            c1v = addOrderedAVX512(c1v, k1);
                         }
-                        if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-                        {
-                            fp0[r] = addOrderedAVX512(fp0[r], c0v);
-                            fp1[r] = addOrderedAVX512(fp1[r], c1v);
-                        }
-                        else
-                        {
-                            fp0[r] = _mm512_add_ps(fp0[r], c0v);
-                            fp1[r] = _mm512_add_ps(fp1[r], c1v);
-                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0v);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1v);
                     }
-                    else if constexpr (HasMin)
+                    else if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                     {
-                        fp0[r] = accumulateCorrectedSingleScaleBlockAVX512(fp0[r], dot0, s0, act.sum_qs, m0, sa, Policy);
-                        fp1[r] = accumulateCorrectedSingleScaleBlockAVX512(fp1[r], dot1, s1, act.sum_qs, m1, sa, Policy);
+                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), df0);
+                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), df1);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 sum_f = _mm512_set1_ps(sfp[r][bi]);
+                            c0v = addOrderedAVX512(c0v, _mm512_mul_ps(_mm512_mul_ps(va, m0), sum_f));
+                            c1v = addOrderedAVX512(c1v, _mm512_mul_ps(_mm512_mul_ps(va, m1), sum_f));
+                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0v);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1v);
                     }
-                    else
+                    else // BackendNative: exact shared-va / precomputed vssa FMA (0-ULP identical)
                     {
-                        fp0[r] = accumulateSingleScaleBlockAVX512(fp0[r], dot0, s0, sa, Policy);
-                        fp1[r] = accumulateSingleScaleBlockAVX512(fp1[r], dot1, s1, sa, Policy);
+                        fp0[r] = _mm512_fmadd_ps(df0, _mm512_mul_ps(va, s0), fp0[r]);
+                        fp1[r] = _mm512_fmadd_ps(df1, _mm512_mul_ps(va, s1), fp1[r]);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 vssa = _mm512_set1_ps(ssap[r][bi]);
+                            fp0[r] = _mm512_fmadd_ps(vssa, m0, fp0[r]);
+                            fp1[r] = _mm512_fmadd_ps(vssa, m1, fp1[r]);
+                        }
                     }
                 }
             }
@@ -960,6 +1217,8 @@ namespace llaminar2::cpu::native_quantised
             const Q8_1Block *const *row_ptrs,
             const float *const *scale_ptrs,
             const int16_t *const *q5_sum_ptrs,
+            const float *const *ssa_ptrs,
+            const float *const *sf_ptrs,
             int band_rows,
             int kb_begin,
             float (*half_out)[32],
@@ -974,29 +1233,47 @@ namespace llaminar2::cpu::native_quantised
             {
                 consumeSingleScaleHalfPanelTileAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 6>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r, mode);
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r, mode);
             }
             const int rem = band_rows - r;
             if (rem == 5)
                 consumeSingleScaleHalfPanelTileAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 5>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r, mode);
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r, mode);
             else if (rem == 4)
                 consumeSingleScaleHalfPanelTileAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 4>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r, mode);
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r, mode);
             else if (rem == 3)
                 consumeSingleScaleHalfPanelTileAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 3>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r, mode);
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r, mode);
             else if (rem == 2)
                 consumeSingleScaleHalfPanelTileAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 2>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r, mode);
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r, mode);
             else if (rem == 1)
                 consumeSingleScaleHalfPanelTileAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 1>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r, mode);
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r, mode);
         }
 
         /**
@@ -1016,6 +1293,8 @@ namespace llaminar2::cpu::native_quantised
             const Q8_1Block *const *row_ptrs,
             const float *const *scale_ptrs,
             const int16_t *const *q5_sum_ptrs,
+            const float *const *ssa_ptrs,
+            const float *const *sf_ptrs,
             int kb_begin,
             float (*half_out)[32],
             bool is_first_group,
@@ -1027,16 +1306,26 @@ namespace llaminar2::cpu::native_quantised
 #pragma clang fp reassociate(off)
 #endif
             static_assert(R >= 1 && R <= 6);
+            constexpr bool kUseSsa =
+                HasMin && !ExactMultiScaleFP && (Policy == CPUProjectionNumericalPolicy::BackendNative);
+            constexpr bool kUseSf =
+                HasMin && (ExactMultiScaleFP || (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert));
             const Q8_1Block *a[R];
             const float *sp[R];
             [[maybe_unused]] const int16_t *q5s[R];
+            [[maybe_unused]] const float *ssap[R];
+            [[maybe_unused]] const float *sfp[R];
 #pragma GCC unroll 6
             for (int r = 0; r < R; ++r)
             {
                 a[r] = row_ptrs[r] + kb_begin;
-                sp[r] = scale_ptrs ? (scale_ptrs[r] + kb_begin) : nullptr;
+                sp[r] = scale_ptrs[r] + kb_begin;
                 if constexpr (UseQ5Sum)
                     q5s[r] = q5_sum_ptrs[r] + kb_begin;
+                if constexpr (kUseSsa)
+                    ssap[r] = ssa_ptrs[r] + kb_begin;
+                if constexpr (kUseSf)
+                    sfp[r] = sf_ptrs[r] + kb_begin;
             }
 
             alignas(64) float tot_mem[R][32];
@@ -1058,12 +1347,6 @@ namespace llaminar2::cpu::native_quantised
             for (int bi = 0; bi < panel_len; ++bi)
             {
                 const auto &blk = half_panel[bi];
-                if (bi + 2 < panel_len)
-                {
-#pragma GCC unroll 6
-                    for (int r = 0; r < R; ++r)
-                        _mm_prefetch(reinterpret_cast<const char *>(a[r] + bi + 2), _MM_HINT_T0);
-                }
                 __m512i d0[R], d1[R];
 #pragma GCC unroll 6
                 for (int r = 0; r < R; ++r)
@@ -1081,6 +1364,7 @@ namespace llaminar2::cpu::native_quantised
                         d1[r] = _mm512_setzero_si512();
                     }
                 }
+#pragma GCC unroll 8
                 for (int g = 0; g < 8; ++g)
                 {
                     const __m512i w0 = _mm512_load_si512(blk.q[g][0]);
@@ -1106,49 +1390,48 @@ namespace llaminar2::cpu::native_quantised
 #pragma GCC unroll 6
                 for (int r = 0; r < R; ++r)
                 {
-                    const Q8_1Block &act = a[r][bi];
-                    const float sa = sp[r] ? sp[r][bi] : nativeQuantisedFP16ScaleToFP32(act.d);
+                    const float sa = sp[r][bi];
+                    const __m512 va = _mm512_set1_ps(sa);
+                    const __m512 df0 = _mm512_cvtepi32_ps(d0[r]);
+                    const __m512 df1 = _mm512_cvtepi32_ps(d1[r]);
                     if constexpr (ExactMultiScaleFP)
                     {
-                        const __m512 va = _mm512_set1_ps(sa);
-                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), _mm512_cvtepi32_ps(d0[r]));
-                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), _mm512_cvtepi32_ps(d1[r]));
+                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), df0);
+                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), df1);
                         if constexpr (HasMin)
                         {
-                            const __m512 sum_f = _mm512_set1_ps(static_cast<float>(static_cast<int>(act.sum_qs)));
+                            const __m512 sum_f = _mm512_set1_ps(sfp[r][bi]);
                             const __m512 k0 = _mm512_mul_ps(_mm512_mul_ps(va, _mm512_load_ps(blk.min[0])), sum_f);
                             const __m512 k1 = _mm512_mul_ps(_mm512_mul_ps(va, _mm512_load_ps(blk.min[1])), sum_f);
-                            if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-                            {
-                                c0v = addOrderedAVX512(c0v, k0);
-                                c1v = addOrderedAVX512(c1v, k1);
-                            }
-                            else
-                            {
-                                c0v = _mm512_add_ps(c0v, k0);
-                                c1v = _mm512_add_ps(c1v, k1);
-                            }
+                            c0v = addOrderedAVX512(c0v, k0);
+                            c1v = addOrderedAVX512(c1v, k1);
                         }
-                        if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-                        {
-                            fp0[r] = addOrderedAVX512(fp0[r], c0v);
-                            fp1[r] = addOrderedAVX512(fp1[r], c1v);
-                        }
-                        else
-                        {
-                            fp0[r] = _mm512_add_ps(fp0[r], c0v);
-                            fp1[r] = _mm512_add_ps(fp1[r], c1v);
-                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0v);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1v);
                     }
-                    else if constexpr (HasMin)
+                    else if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                     {
-                        fp0[r] = accumulateCorrectedSingleScaleBlockAVX512(fp0[r], d0[r], s0, act.sum_qs, m0, sa, Policy);
-                        fp1[r] = accumulateCorrectedSingleScaleBlockAVX512(fp1[r], d1[r], s1, act.sum_qs, m1, sa, Policy);
+                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), df0);
+                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), df1);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 sum_f = _mm512_set1_ps(sfp[r][bi]);
+                            c0v = addOrderedAVX512(c0v, _mm512_mul_ps(_mm512_mul_ps(va, m0), sum_f));
+                            c1v = addOrderedAVX512(c1v, _mm512_mul_ps(_mm512_mul_ps(va, m1), sum_f));
+                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0v);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1v);
                     }
                     else
                     {
-                        fp0[r] = accumulateSingleScaleBlockAVX512(fp0[r], d0[r], s0, sa, Policy);
-                        fp1[r] = accumulateSingleScaleBlockAVX512(fp1[r], d1[r], s1, sa, Policy);
+                        fp0[r] = _mm512_fmadd_ps(df0, _mm512_mul_ps(va, s0), fp0[r]);
+                        fp1[r] = _mm512_fmadd_ps(df1, _mm512_mul_ps(va, s1), fp1[r]);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 vssa = _mm512_set1_ps(ssap[r][bi]);
+                            fp0[r] = _mm512_fmadd_ps(vssa, m0, fp0[r]);
+                            fp1[r] = _mm512_fmadd_ps(vssa, m1, fp1[r]);
+                        }
                     }
                 }
                 ++in_tile;
@@ -1223,6 +1506,8 @@ namespace llaminar2::cpu::native_quantised
             const Q8_1Block *const *row_ptrs,
             const float *const *scale_ptrs,
             const int16_t *const *q5_sum_ptrs,
+            const float *const *ssa_ptrs,
+            const float *const *sf_ptrs,
             int band_rows,
             int kb_begin,
             float (*half_out)[32],
@@ -1239,35 +1524,379 @@ namespace llaminar2::cpu::native_quantised
             {
                 consumeSingleScaleHalfPanelTileFusedBptAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 6>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r,
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r,
                     is_first_group, k_tile_bpt, append_zero_tail);
             }
             const int rem = band_rows - r;
             if (rem == 5)
                 consumeSingleScaleHalfPanelTileFusedBptAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 5>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r,
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r,
                     is_first_group, k_tile_bpt, append_zero_tail);
             else if (rem == 4)
                 consumeSingleScaleHalfPanelTileFusedBptAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 4>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r,
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r,
                     is_first_group, k_tile_bpt, append_zero_tail);
             else if (rem == 3)
                 consumeSingleScaleHalfPanelTileFusedBptAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 3>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r,
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r,
                     is_first_group, k_tile_bpt, append_zero_tail);
             else if (rem == 2)
                 consumeSingleScaleHalfPanelTileFusedBptAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 2>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r,
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r,
                     is_first_group, k_tile_bpt, append_zero_tail);
             else if (rem == 1)
                 consumeSingleScaleHalfPanelTileFusedBptAVX512<Policy, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 1>(
                     half_panel, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
-                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr, kb_begin, half_out + r,
+                    q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
+                    ssa_ptrs ? (ssa_ptrs + r) : nullptr,
+                    sf_ptrs ? (sf_ptrs + r) : nullptr,
+                    kb_begin, half_out + r,
                     is_first_group, k_tile_bpt, append_zero_tail);
+        }
+
+        /**
+         * @brief Zero-spill, zero-prologue 6-row x 32-col AVX-512 Single-Scale consumer operating
+         *        on prepacked contiguous `[kb][6][8]` activations and precomputed `[kb][6]` aux.
+         */
+        template <CPUProjectionNumericalPolicy Policy, bool HasBias, bool HasMin,
+                  bool ExactMultiScaleFP, typename HalfBlock>
+#if defined(__GNUC__) && !defined(__clang__)
+        __attribute__((noinline, optimize("fp-contract=off", "no-associative-math")))
+#else
+        __attribute__((noinline))
+#endif
+        void consumeSingleScaleHalfPanelTilePrepackedAVX512(
+            const HalfBlock *half_panel,
+            int panel_len,
+            const int32_t (*a_tile)[6][8],
+            const float (*sa_tile)[6],
+            const int32_t (*bias_tile)[6],
+            const float (*ssa_tile)[6],
+            const float (*sf_tile)[6],
+            float (*half_out)[32],
+            PanelAccumMode mode) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            const bool load_init = (mode == PanelAccumMode::Accumulate);
+            __m512 fp0[6], fp1[6];
+#pragma GCC unroll 6
+            for (int r = 0; r < 6; ++r)
+            {
+                fp0[r] = load_init ? _mm512_load_ps(half_out[r] + 0) : _mm512_setzero_ps();
+                fp1[r] = load_init ? _mm512_load_ps(half_out[r] + 16) : _mm512_setzero_ps();
+            }
+
+            for (int bi = 0; bi < panel_len; ++bi)
+            {
+                const auto &blk = half_panel[bi];
+                __m512i d0[6], d1[6];
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    if constexpr (HasBias)
+                    {
+                        const __m512i init = _mm512_set1_epi32(bias_tile[bi][r]);
+                        d0[r] = init;
+                        d1[r] = init;
+                    }
+                    else
+                    {
+                        d0[r] = _mm512_setzero_si512();
+                        d1[r] = _mm512_setzero_si512();
+                    }
+                }
+#pragma GCC unroll 8
+                for (int g = 0; g < 8; ++g)
+                {
+                    const __m512i w0 = _mm512_load_si512(blk.q[g][0]);
+                    const __m512i w1 = _mm512_load_si512(blk.q[g][1]);
+#pragma GCC unroll 6
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        const __m512i x = _mm512_set1_epi32(a_tile[bi][r][g]);
+                        d0[r] = _mm512_dpbusd_epi32(d0[r], w0, x);
+                        d1[r] = _mm512_dpbusd_epi32(d1[r], w1, x);
+                    }
+                }
+                const __m512 s0 = _mm512_load_ps(blk.scale[0]);
+                const __m512 s1 = _mm512_load_ps(blk.scale[1]);
+                [[maybe_unused]] __m512 m0{}, m1{};
+                if constexpr (HasMin && !ExactMultiScaleFP)
+                {
+                    m0 = _mm512_load_ps(blk.min[0]);
+                    m1 = _mm512_load_ps(blk.min[1]);
+                }
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    const __m512 va = _mm512_set1_ps(sa_tile[bi][r]);
+                    const __m512 df0 = _mm512_cvtepi32_ps(d0[r]);
+                    const __m512 df1 = _mm512_cvtepi32_ps(d1[r]);
+                    if constexpr (ExactMultiScaleFP)
+                    {
+                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), df0);
+                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), df1);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 sum_f = _mm512_set1_ps(sf_tile[bi][r]);
+                            const __m512 k0 = _mm512_mul_ps(_mm512_mul_ps(va, _mm512_load_ps(blk.min[0])), sum_f);
+                            const __m512 k1 = _mm512_mul_ps(_mm512_mul_ps(va, _mm512_load_ps(blk.min[1])), sum_f);
+                            c0v = addOrderedAVX512(c0v, k0);
+                            c1v = addOrderedAVX512(c1v, k1);
+                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0v);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1v);
+                    }
+                    else if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), df0);
+                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), df1);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 sum_f = _mm512_set1_ps(sf_tile[bi][r]);
+                            c0v = addOrderedAVX512(c0v, _mm512_mul_ps(_mm512_mul_ps(va, m0), sum_f));
+                            c1v = addOrderedAVX512(c1v, _mm512_mul_ps(_mm512_mul_ps(va, m1), sum_f));
+                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0v);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1v);
+                    }
+                    else
+                    {
+                        fp0[r] = _mm512_fmadd_ps(df0, _mm512_mul_ps(va, s0), fp0[r]);
+                        fp1[r] = _mm512_fmadd_ps(df1, _mm512_mul_ps(va, s1), fp1[r]);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 vssa = _mm512_set1_ps(ssa_tile[bi][r]);
+                            fp0[r] = _mm512_fmadd_ps(vssa, m0, fp0[r]);
+                            fp1[r] = _mm512_fmadd_ps(vssa, m1, fp1[r]);
+                        }
+                    }
+                }
+            }
+
+            if (mode == PanelAccumMode::FoldOrdered)
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    const __m512 prev0 = _mm512_load_ps(half_out[r] + 0);
+                    const __m512 prev1 = _mm512_load_ps(half_out[r] + 16);
+                    _mm512_store_ps(half_out[r] + 0, addOrderedAVX512(prev0, fp0[r]));
+                    _mm512_store_ps(half_out[r] + 16, addOrderedAVX512(prev1, fp1[r]));
+                }
+            }
+            else
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    _mm512_store_ps(half_out[r] + 0, fp0[r]);
+                    _mm512_store_ps(half_out[r] + 16, fp1[r]);
+                }
+            }
+            (void)bias_tile;
+            (void)ssa_tile;
+            (void)sf_tile;
+        }
+
+        template <CPUProjectionNumericalPolicy Policy, bool HasBias, bool HasMin,
+                  bool ExactMultiScaleFP, typename HalfBlock>
+#if defined(__GNUC__) && !defined(__clang__)
+        __attribute__((noinline, optimize("fp-contract=off", "no-associative-math")))
+#else
+        __attribute__((noinline))
+#endif
+        void consumeSingleScaleHalfPanelTilePrepackedFusedBptAVX512(
+            const HalfBlock *half_panel,
+            int panel_len,
+            const int32_t (*a_tile)[6][8],
+            const float (*sa_tile)[6],
+            const int32_t (*bias_tile)[6],
+            const float (*ssa_tile)[6],
+            const float (*sf_tile)[6],
+            float (*half_out)[32],
+            bool is_first_group,
+            int k_tile_bpt,
+            bool append_zero_tail) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            __m512 fp0[6], fp1[6];
+            alignas(64) float tot_mem[6][32];
+#pragma GCC unroll 6
+            for (int r = 0; r < 6; ++r)
+            {
+                fp0[r] = _mm512_setzero_ps();
+                fp1[r] = _mm512_setzero_ps();
+                if (!is_first_group)
+                {
+                    _mm512_store_ps(tot_mem[r] + 0, _mm512_load_ps(half_out[r] + 0));
+                    _mm512_store_ps(tot_mem[r] + 16, _mm512_load_ps(half_out[r] + 16));
+                }
+            }
+            bool tot_init = !is_first_group;
+            int in_tile = 0;
+
+            for (int bi = 0; bi < panel_len; ++bi)
+            {
+                const auto &blk = half_panel[bi];
+                __m512i d0[6], d1[6];
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    if constexpr (HasBias)
+                    {
+                        const __m512i init = _mm512_set1_epi32(bias_tile[bi][r]);
+                        d0[r] = init;
+                        d1[r] = init;
+                    }
+                    else
+                    {
+                        d0[r] = _mm512_setzero_si512();
+                        d1[r] = _mm512_setzero_si512();
+                    }
+                }
+#pragma GCC unroll 8
+                for (int g = 0; g < 8; ++g)
+                {
+                    const __m512i w0 = _mm512_load_si512(blk.q[g][0]);
+                    const __m512i w1 = _mm512_load_si512(blk.q[g][1]);
+#pragma GCC unroll 6
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        const __m512i x = _mm512_set1_epi32(a_tile[bi][r][g]);
+                        d0[r] = _mm512_dpbusd_epi32(d0[r], w0, x);
+                        d1[r] = _mm512_dpbusd_epi32(d1[r], w1, x);
+                    }
+                }
+                const __m512 s0 = _mm512_load_ps(blk.scale[0]);
+                const __m512 s1 = _mm512_load_ps(blk.scale[1]);
+                [[maybe_unused]] __m512 m0{}, m1{};
+                if constexpr (HasMin && !ExactMultiScaleFP)
+                {
+                    m0 = _mm512_load_ps(blk.min[0]);
+                    m1 = _mm512_load_ps(blk.min[1]);
+                }
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    const __m512 va = _mm512_set1_ps(sa_tile[bi][r]);
+                    const __m512 df0 = _mm512_cvtepi32_ps(d0[r]);
+                    const __m512 df1 = _mm512_cvtepi32_ps(d1[r]);
+                    if constexpr (ExactMultiScaleFP)
+                    {
+                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), df0);
+                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), df1);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 sum_f = _mm512_set1_ps(sf_tile[bi][r]);
+                            c0v = addOrderedAVX512(c0v, _mm512_mul_ps(_mm512_mul_ps(va, _mm512_load_ps(blk.min[0])), sum_f));
+                            c1v = addOrderedAVX512(c1v, _mm512_mul_ps(_mm512_mul_ps(va, _mm512_load_ps(blk.min[1])), sum_f));
+                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0v);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1v);
+                    }
+                    else if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        __m512 c0v = _mm512_mul_ps(_mm512_mul_ps(va, s0), df0);
+                        __m512 c1v = _mm512_mul_ps(_mm512_mul_ps(va, s1), df1);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 sum_f = _mm512_set1_ps(sf_tile[bi][r]);
+                            c0v = addOrderedAVX512(c0v, _mm512_mul_ps(_mm512_mul_ps(va, m0), sum_f));
+                            c1v = addOrderedAVX512(c1v, _mm512_mul_ps(_mm512_mul_ps(va, m1), sum_f));
+                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0v);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1v);
+                    }
+                    else
+                    {
+                        fp0[r] = _mm512_fmadd_ps(df0, _mm512_mul_ps(va, s0), fp0[r]);
+                        fp1[r] = _mm512_fmadd_ps(df1, _mm512_mul_ps(va, s1), fp1[r]);
+                        if constexpr (HasMin)
+                        {
+                            const __m512 vssa = _mm512_set1_ps(ssa_tile[bi][r]);
+                            fp0[r] = _mm512_fmadd_ps(vssa, m0, fp0[r]);
+                            fp1[r] = _mm512_fmadd_ps(vssa, m1, fp1[r]);
+                        }
+                    }
+                }
+                ++in_tile;
+                if (in_tile == k_tile_bpt || bi + 1 == panel_len)
+                {
+                    if (!tot_init)
+                    {
+#pragma GCC unroll 6
+                        for (int r = 0; r < 6; ++r)
+                        {
+                            _mm512_store_ps(tot_mem[r] + 0, fp0[r]);
+                            _mm512_store_ps(tot_mem[r] + 16, fp1[r]);
+                            fp0[r] = _mm512_setzero_ps();
+                            fp1[r] = _mm512_setzero_ps();
+                        }
+                        tot_init = true;
+                    }
+                    else
+                    {
+#pragma GCC unroll 6
+                        for (int r = 0; r < 6; ++r)
+                        {
+                            const __m512 prev0 = _mm512_load_ps(tot_mem[r] + 0);
+                            const __m512 prev1 = _mm512_load_ps(tot_mem[r] + 16);
+                            _mm512_store_ps(tot_mem[r] + 0, addOrderedAVX512(prev0, fp0[r]));
+                            _mm512_store_ps(tot_mem[r] + 16, addOrderedAVX512(prev1, fp1[r]));
+                            fp0[r] = _mm512_setzero_ps();
+                            fp1[r] = _mm512_setzero_ps();
+                        }
+                    }
+                    in_tile = 0;
+                }
+            }
+
+            const __m512 z0 = _mm512_setzero_ps();
+#pragma GCC unroll 6
+            for (int r = 0; r < 6; ++r)
+            {
+                __m512 o0 = _mm512_load_ps(tot_mem[r] + 0);
+                __m512 o1 = _mm512_load_ps(tot_mem[r] + 16);
+                if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                {
+                    if (append_zero_tail)
+                    {
+                        o0 = addOrderedAVX512(o0, z0);
+                        o1 = addOrderedAVX512(o1, z0);
+                    }
+                }
+                _mm512_store_ps(half_out[r] + 0, o0);
+                _mm512_store_ps(half_out[r] + 16, o1);
+            }
+            (void)bias_tile;
+            (void)ssa_tile;
+            (void)sf_tile;
         }
 
         struct alignas(64) AlignedHalfRowAVX512
@@ -1292,11 +1921,15 @@ namespace llaminar2::cpu::native_quantised
             int cols_in_chunk,
             const float *const *scale_ptrs,
             const int16_t *const *q5_sum_ptrs,
-            bool use_nt_store) noexcept
+            const float *const *ssa_ptrs,
+            const float *const *sf_ptrs,
+            bool use_nt_store,
+            const PrepackedAVX512InputView *prepacked_a = nullptr) noexcept
         {
             constexpr int Center =
                 (Kind == PanelCodebookKind::Q4_0)      ? 8   :
-                (Kind == PanelCodebookKind::Q2_0)      ? 1   :
+                (Kind == PanelCodebookKind::Q2_0 ||
+                 Kind == PanelCodebookKind::IQ1_S)     ? 1   :
                 (Kind == PanelCodebookKind::Q5_0)      ? 16  :
                 (Kind == PanelCodebookKind::Q8_Direct ||
                  Kind == PanelCodebookKind::IQ4_XS   ||
@@ -1304,8 +1937,7 @@ namespace llaminar2::cpu::native_quantised
                  Kind == PanelCodebookKind::MXFP4    ||
                  Kind == PanelCodebookKind::IQ3_S    ||
                  Kind == PanelCodebookKind::IQ3_XXS  ||
-                 Kind == PanelCodebookKind::IQ2_XXS  ||
-                 Kind == PanelCodebookKind::IQ1_S)     ? 128 : 0;
+                 Kind == PanelCodebookKind::IQ2_XXS)   ? 128 : 0;
             constexpr bool HasMin =
                 (Kind == PanelCodebookKind::Q4_K ||
                  Kind == PanelCodebookKind::Q5_K ||
@@ -1322,11 +1954,28 @@ namespace llaminar2::cpu::native_quantised
                 SingleScaleMinHalfPanelBlockAVX512,
                 SingleScaleNoMinHalfPanelBlockAVX512>;
 
+            const bool ordered = (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
+            const bool need_ssa = HasMin && !ExactMultiScaleFP && !ordered;
+            const bool need_sf = HasMin && (ExactMultiScaleFP || ordered);
+            const int kb_range_end = kb_range_start + k_blocks;
+            const bool use_prepacked =
+                (prepacked_a != nullptr &&
+                 prepacked_a->a_q8 != nullptr &&
+                 prepacked_a->sa != nullptr &&
+                 !prepacked_a->packed_dual_scale &&
+                 prepacked_a->total_rows >= strip_rows &&
+                 prepacked_a->k_blocks >= kb_range_end &&
+                 (Center == 0 || (prepacked_a->packed_center == Center && prepacked_a->bias0 != nullptr && prepacked_a->packed_q5_sum == UseQ5Sum)) &&
+                 (!need_ssa || prepacked_a->ssa != nullptr) &&
+                 (!need_sf || prepacked_a->sf != nullptr));
+
             const auto &cache = avx512_cache_plan::detectedCacheSizesAVX512();
             const auto plan = avx512_cache_plan::computeAVX512CacheTilingPlan(
                 cache, k_blocks, /*is_dual_scale=*/false, /*is_extra_panel_block=*/false,
                 avx512_cache_plan::isAVX512SmtContended());
-            const int slice_depth = std::clamp(plan.k_slice_depth, 8, kMaxPanelDepth);
+            const int slice_depth = (use_prepacked && cache.l1d_bytes >= size_t{48u * 1024u})
+                ? std::min(kMaxPanelDepth, std::max(16, plan.k_slice_depth))
+                : std::clamp(plan.k_slice_depth, 8, kMaxPanelDepth);
             // Size outer_band to active K-slice L2 working set so large-K matrices (e.g. K=12288)
             // decode and unpack each weight block 1.0x across all rows up to 512 instead of 10+ times.
             const size_t eff_l2 = std::max<size_t>(size_t{256u * 1024u}, cache.l2_bytes);
@@ -1334,32 +1983,106 @@ namespace llaminar2::cpu::native_quantised
             const int slice_l2_band = (static_cast<int>((eff_l2 / 2u) / per_row_slice_bytes) / 6) * 6;
             const int outer_band = std::clamp(slice_l2_band, std::max(12, plan.outer_band_rows), 516);
             const int num_halves = (cols_in_chunk > 32) ? 2 : 1;
-            const bool ordered = (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
             const size_t col_offset = static_cast<size_t>(chunk) * 64u;
-            const int kb_range_end = kb_range_start + k_blocks;
 
+            const float *const *eff_scale_ptrs = scale_ptrs;
+            const float *const *eff_ssa_ptrs = ssa_ptrs;
+            const float *const *eff_sf_ptrs = sf_ptrs;
             const int16_t *const *eff_q5_ptrs = q5_sum_ptrs;
-            if constexpr (UseQ5Sum)
+            if (!use_prepacked)
             {
-                if (!eff_q5_ptrs)
+                if (!eff_scale_ptrs)
                 {
-                    thread_local std::vector<int16_t> fallback_q5_sums;
-                    thread_local std::vector<const int16_t *> fallback_q5_ptrs;
+                    thread_local std::vector<float> fallback_scales;
+                    thread_local std::vector<const float *> fallback_scale_ptrs;
                     const size_t total_row_kb = static_cast<size_t>(kb_range_end);
                     const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
-                    if (fallback_q5_sums.size() < need)
-                        fallback_q5_sums.resize(need);
-                    if (fallback_q5_ptrs.size() < static_cast<size_t>(strip_rows))
-                        fallback_q5_ptrs.resize(static_cast<size_t>(strip_rows));
+                    if (fallback_scales.size() < need)
+                        fallback_scales.resize(need);
+                    if (fallback_scale_ptrs.size() < static_cast<size_t>(strip_rows))
+                        fallback_scale_ptrs.resize(static_cast<size_t>(strip_rows));
                     for (int r = 0; r < strip_rows; ++r)
                     {
-                        int16_t *dst = fallback_q5_sums.data() + static_cast<size_t>(r) * total_row_kb;
+                        float *dst = fallback_scales.data() + static_cast<size_t>(r) * total_row_kb;
                         const Q8_1Block *src = row_ptrs[r];
                         for (int kb = kb_range_start; kb < kb_range_end; ++kb)
-                            dst[kb] = static_cast<int16_t>(q5::sumQ8(src[kb].qs));
-                        fallback_q5_ptrs[static_cast<size_t>(r)] = dst;
+                            dst[kb] = nativeQuantisedFP16ScaleToFP32(src[kb].d);
+                        fallback_scale_ptrs[static_cast<size_t>(r)] = dst;
                     }
-                    eff_q5_ptrs = fallback_q5_ptrs.data();
+                    eff_scale_ptrs = fallback_scale_ptrs.data();
+                }
+
+                if constexpr (HasMin && !ExactMultiScaleFP)
+                {
+                    if (!ordered && !eff_ssa_ptrs)
+                    {
+                        thread_local std::vector<float> fallback_ssa;
+                        thread_local std::vector<const float *> fallback_ssa_ptrs;
+                        const size_t total_row_kb = static_cast<size_t>(kb_range_end);
+                        const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
+                        if (fallback_ssa.size() < need)
+                            fallback_ssa.resize(need);
+                        if (fallback_ssa_ptrs.size() < static_cast<size_t>(strip_rows))
+                            fallback_ssa_ptrs.resize(static_cast<size_t>(strip_rows));
+                        for (int r = 0; r < strip_rows; ++r)
+                        {
+                            float *dst = fallback_ssa.data() + static_cast<size_t>(r) * total_row_kb;
+                            const Q8_1Block *src = row_ptrs[r];
+                            const float *sp_r = eff_scale_ptrs[r];
+                            for (int kb = kb_range_start; kb < kb_range_end; ++kb)
+                                dst[kb] = static_cast<float>(static_cast<int>(src[kb].sum_qs)) * sp_r[kb];
+                            fallback_ssa_ptrs[static_cast<size_t>(r)] = dst;
+                        }
+                        eff_ssa_ptrs = fallback_ssa_ptrs.data();
+                    }
+                }
+
+                if constexpr (HasMin)
+                {
+                    if ((ExactMultiScaleFP || ordered) && !eff_sf_ptrs)
+                    {
+                        thread_local std::vector<float> fallback_sf;
+                        thread_local std::vector<const float *> fallback_sf_ptrs;
+                        const size_t total_row_kb = static_cast<size_t>(kb_range_end);
+                        const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
+                        if (fallback_sf.size() < need)
+                            fallback_sf.resize(need);
+                        if (fallback_sf_ptrs.size() < static_cast<size_t>(strip_rows))
+                            fallback_sf_ptrs.resize(static_cast<size_t>(strip_rows));
+                        for (int r = 0; r < strip_rows; ++r)
+                        {
+                            float *dst = fallback_sf.data() + static_cast<size_t>(r) * total_row_kb;
+                            const Q8_1Block *src = row_ptrs[r];
+                            for (int kb = kb_range_start; kb < kb_range_end; ++kb)
+                                dst[kb] = static_cast<float>(static_cast<int>(src[kb].sum_qs));
+                            fallback_sf_ptrs[static_cast<size_t>(r)] = dst;
+                        }
+                        eff_sf_ptrs = fallback_sf_ptrs.data();
+                    }
+                }
+
+                if constexpr (UseQ5Sum)
+                {
+                    if (!eff_q5_ptrs)
+                    {
+                        thread_local std::vector<int16_t> fallback_q5_sums;
+                        thread_local std::vector<const int16_t *> fallback_q5_ptrs;
+                        const size_t total_row_kb = static_cast<size_t>(kb_range_end);
+                        const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
+                        if (fallback_q5_sums.size() < need)
+                            fallback_q5_sums.resize(need);
+                        if (fallback_q5_ptrs.size() < static_cast<size_t>(strip_rows))
+                            fallback_q5_ptrs.resize(static_cast<size_t>(strip_rows));
+                        for (int r = 0; r < strip_rows; ++r)
+                        {
+                            int16_t *dst = fallback_q5_sums.data() + static_cast<size_t>(r) * total_row_kb;
+                            const Q8_1Block *src = row_ptrs[r];
+                            for (int kb = kb_range_start; kb < kb_range_end; ++kb)
+                                dst[kb] = static_cast<int16_t>(q5::sumQ8(src[kb].qs));
+                            fallback_q5_ptrs[static_cast<size_t>(r)] = dst;
+                        }
+                        eff_q5_ptrs = fallback_q5_ptrs.data();
+                    }
                 }
             }
 
@@ -1367,8 +2090,9 @@ namespace llaminar2::cpu::native_quantised
             thread_local std::vector<AlignedHalfRowAVX512> half_out_vec;
             thread_local std::vector<AlignedHalfRowAVX512> half_part_vec;
             const int alloc_rows = std::min(strip_rows, outer_band);
-            if (half_out_vec.size() < static_cast<size_t>(alloc_rows))
-                half_out_vec.resize(static_cast<size_t>(alloc_rows));
+            const int alloc_rows_pad = use_prepacked ? (((alloc_rows + 5) / 6) * 6) : alloc_rows;
+            if (half_out_vec.size() < static_cast<size_t>(alloc_rows_pad))
+                half_out_vec.resize(static_cast<size_t>(alloc_rows_pad));
             auto *const half_out = reinterpret_cast<float (*)[32]>(half_out_vec.data());
 
             const int parts = std::max(1, k_tiles);
@@ -1377,26 +2101,64 @@ namespace llaminar2::cpu::native_quantised
             for (int r0 = 0; r0 < strip_rows; r0 += outer_band)
             {
                 const int br = std::min(outer_band, strip_rows - r0);
-                const Q8_1Block *const *band_rows_ptr = row_ptrs + r0;
-                const float *const *band_scales_ptr = scale_ptrs ? (scale_ptrs + r0) : nullptr;
+                const Q8_1Block *const *band_rows_ptr = row_ptrs ? (row_ptrs + r0) : nullptr;
+                const float *const *band_scales_ptr = eff_scale_ptrs ? (eff_scale_ptrs + r0) : nullptr;
                 const int16_t *const *band_q5_ptr = eff_q5_ptrs ? (eff_q5_ptrs + r0) : nullptr;
+                const float *const *band_ssa_ptr = eff_ssa_ptrs ? (eff_ssa_ptrs + r0) : nullptr;
+                const float *const *band_sf_ptr = eff_sf_ptrs ? (eff_sf_ptrs + r0) : nullptr;
                 float *const band_dst = dst_band ? (dst_band + static_cast<size_t>(r0) * dst_ldc) : nullptr;
                 float (*const band_out)[kPanelChunkCols] = out_buf ? (out_buf + r0) : nullptr;
+                const int br_tiles = (br + 5) / 6;
 
                 for (int zh = 0; zh < num_halves; ++zh)
                 {
                     auto consume_slice = [&](int len, int kb_begin_local, float (*dst_h)[32], PanelAccumMode mode) {
+                        if (use_prepacked)
+                        {
+                            const size_t pk_stride = static_cast<size_t>(prepacked_a->k_blocks);
+                            for (int t = 0; t < br_tiles; ++t)
+                            {
+                                const int gt = (r0 / 6) + t + prepacked_a->row_tile_offset;
+                                const size_t blk_off = static_cast<size_t>(gt) * pk_stride + static_cast<size_t>(kb_begin_local);
+                                const auto *a_t = reinterpret_cast<const int32_t (*)[6][8]>(prepacked_a->a_q8 + blk_off * 48u);
+                                const auto *sa_t = reinterpret_cast<const float (*)[6]>(prepacked_a->sa + blk_off * 6u);
+                                const auto *b_t = (Center != 0)
+                                    ? reinterpret_cast<const int32_t (*)[6]>(prepacked_a->bias0 + blk_off * 6u)
+                                    : nullptr;
+                                const auto *ssa_t = need_ssa
+                                    ? reinterpret_cast<const float (*)[6]>(prepacked_a->ssa + blk_off * 6u)
+                                    : nullptr;
+                                const auto *sf_t = need_sf
+                                    ? reinterpret_cast<const float (*)[6]>(prepacked_a->sf + blk_off * 6u)
+                                    : nullptr;
+                                if (ordered)
+                                {
+                                    consumeSingleScaleHalfPanelTilePrepackedAVX512<
+                                        CPUProjectionNumericalPolicy::GPUAlignedExpert, (Center != 0), HasMin, ExactMultiScaleFP>(
+                                        panel_h, len, a_t, sa_t, b_t, ssa_t, sf_t, dst_h + t * 6, mode);
+                                }
+                                else
+                                {
+                                    consumeSingleScaleHalfPanelTilePrepackedAVX512<
+                                        CPUProjectionNumericalPolicy::BackendNative, (Center != 0), HasMin, ExactMultiScaleFP>(
+                                        panel_h, len, a_t, sa_t, b_t, ssa_t, sf_t, dst_h + t * 6, mode);
+                                }
+                            }
+                            return;
+                        }
                         if (ordered)
                         {
                             consumeSingleScaleHalfPanelRowsAVX512<
                                 CPUProjectionNumericalPolicy::GPUAlignedExpert, Center, HasMin, ExactMultiScaleFP, UseQ5Sum>(
-                                panel_h, len, band_rows_ptr, band_scales_ptr, band_q5_ptr, br, kb_begin_local, dst_h, mode);
+                                panel_h, len, band_rows_ptr, band_scales_ptr, band_q5_ptr, band_ssa_ptr, band_sf_ptr,
+                                br, kb_begin_local, dst_h, mode);
                         }
                         else
                         {
                             consumeSingleScaleHalfPanelRowsAVX512<
                                 CPUProjectionNumericalPolicy::BackendNative, Center, HasMin, ExactMultiScaleFP, UseQ5Sum>(
-                                panel_h, len, band_rows_ptr, band_scales_ptr, band_q5_ptr, br, kb_begin_local, dst_h, mode);
+                                panel_h, len, band_rows_ptr, band_scales_ptr, band_q5_ptr, band_ssa_ptr, band_sf_ptr,
+                                br, kb_begin_local, dst_h, mode);
                         }
                     };
 
@@ -1412,18 +2174,52 @@ namespace llaminar2::cpu::native_quantised
                             const bool is_first = (kb == kb_range_start);
                             const bool append_z = has_empty_tail && (end >= fused_kb_end);
                             packSingleScaleHalfPanelAVX512<Kind>(packed, chunk, zh, kb, end, plan.prefetch_blocks, panel_h);
-                            if (ordered)
+                            if (use_prepacked)
+                            {
+                                const size_t pk_stride = static_cast<size_t>(prepacked_a->k_blocks);
+                                for (int t = 0; t < br_tiles; ++t)
+                                {
+                                    const int gt = (r0 / 6) + t + prepacked_a->row_tile_offset;
+                                    const size_t blk_off = static_cast<size_t>(gt) * pk_stride + static_cast<size_t>(kb);
+                                    const auto *a_t = reinterpret_cast<const int32_t (*)[6][8]>(prepacked_a->a_q8 + blk_off * 48u);
+                                    const auto *sa_t = reinterpret_cast<const float (*)[6]>(prepacked_a->sa + blk_off * 6u);
+                                    const auto *b_t = (Center != 0)
+                                        ? reinterpret_cast<const int32_t (*)[6]>(prepacked_a->bias0 + blk_off * 6u)
+                                        : nullptr;
+                                    const auto *ssa_t = need_ssa
+                                        ? reinterpret_cast<const float (*)[6]>(prepacked_a->ssa + blk_off * 6u)
+                                        : nullptr;
+                                    const auto *sf_t = need_sf
+                                        ? reinterpret_cast<const float (*)[6]>(prepacked_a->sf + blk_off * 6u)
+                                        : nullptr;
+                                    if (ordered)
+                                    {
+                                        consumeSingleScaleHalfPanelTilePrepackedFusedBptAVX512<
+                                            CPUProjectionNumericalPolicy::GPUAlignedExpert, (Center != 0), HasMin, ExactMultiScaleFP>(
+                                            panel_h, end - kb, a_t, sa_t, b_t, ssa_t, sf_t,
+                                            half_out + t * 6, is_first, bpt, append_z);
+                                    }
+                                    else
+                                    {
+                                        consumeSingleScaleHalfPanelTilePrepackedFusedBptAVX512<
+                                            CPUProjectionNumericalPolicy::BackendNative, (Center != 0), HasMin, ExactMultiScaleFP>(
+                                            panel_h, end - kb, a_t, sa_t, b_t, ssa_t, sf_t,
+                                            half_out + t * 6, is_first, bpt, append_z);
+                                    }
+                                }
+                            }
+                            else if (ordered)
                             {
                                 consumeSingleScaleHalfPanelRowsFusedBptAVX512<
                                     CPUProjectionNumericalPolicy::GPUAlignedExpert, Center, HasMin, ExactMultiScaleFP, UseQ5Sum>(
-                                    panel_h, end - kb, band_rows_ptr, band_scales_ptr, band_q5_ptr,
+                                    panel_h, end - kb, band_rows_ptr, band_scales_ptr, band_q5_ptr, band_ssa_ptr, band_sf_ptr,
                                     br, kb, half_out, is_first, bpt, append_z);
                             }
                             else
                             {
                                 consumeSingleScaleHalfPanelRowsFusedBptAVX512<
                                     CPUProjectionNumericalPolicy::BackendNative, Center, HasMin, ExactMultiScaleFP, UseQ5Sum>(
-                                    panel_h, end - kb, band_rows_ptr, band_scales_ptr, band_q5_ptr,
+                                    panel_h, end - kb, band_rows_ptr, band_scales_ptr, band_q5_ptr, band_ssa_ptr, band_sf_ptr,
                                     br, kb, half_out, is_first, bpt, append_z);
                             }
                         }
@@ -1471,8 +2267,9 @@ namespace llaminar2::cpu::native_quantised
                         }
                         else
                         {
-                            if (half_part_vec.size() < static_cast<size_t>(br))
-                                half_part_vec.resize(static_cast<size_t>(br));
+                            const int br_pad = use_prepacked ? (br_tiles * 6) : br;
+                            if (half_part_vec.size() < static_cast<size_t>(br_pad))
+                                half_part_vec.resize(static_cast<size_t>(br_pad));
                             auto *const half_part = reinterpret_cast<float (*)[32]>(half_part_vec.data());
                             for (int kb = kb_start; kb < kb_end; kb += slice_depth)
                             {
@@ -1708,56 +2505,77 @@ namespace llaminar2::cpu::native_quantised
                                 _mm512_store_si512(dst.q[6][zl], _mm512_and_si512(_mm512_srli_epi32(w1, 4), mask03));
                                 _mm512_store_si512(dst.q[7][zl], _mm512_and_si512(_mm512_srli_epi32(w1, 6), mask03));
                             }
-                            else // IQ2_S (13), IQ2_XS (14), IQ1_M (17)
+                            else if constexpr (Kind == PanelCodebookKind::IQ2_S || Kind == PanelCodebookKind::IQ2_XS)
                             {
-                                const I w0 = multi_scale::payloadWord<CB, Ops>(u, 0, col);
-                                const I w1 = multi_scale::payloadWord<CB, Ops>(u, 1, col);
-                                [[maybe_unused]] const I w2 = [&]() {
-                                    if constexpr (CB == 13 || CB == 14)
-                                        return multi_scale::payloadWord<CB, Ops>(u, 2, col);
-                                    else
-                                        return I{};
-                                }();
-                                const uint64_t *const table =
-                                    (CB == 17) ? llaminar2::iq1s_grid :
-                                    (CB == 13) ? llaminar2::iq2s_grid :
-                                                 llaminar2::iq2xs_grid;
-                                auto decode_q = [&]<int Q>() {
-                                    I index = (w0 >> (Q * 8)) & 255;
-                                    if constexpr (CB == 17)
-                                        index |= ((w1 >> ((Q / 2) * 8 + (Q % 2) * 4)) & 7) << 8;
-                                    else if constexpr (CB == 13)
-                                        index |= ((w1 >> (Q * 2)) & 3) << 8;
-                                    else // CB == 14
-                                        index |= ((w1 >> Q) & 1) << 8;
-                                    I lo, hi;
-                                    Ops::gridPair(table, index, lo, hi);
-                                    if constexpr (CB == 13 || CB == 14)
-                                    {
-                                        constexpr int sb = 5 + Q;
-                                        const I sw = (sb / 4 == 1) ? w1 : w2;
-                                        const I signs = Ops::template repeatByte<sb % 4>(sw);
-                                        lo = Ops::template signGrid<0>(lo, signs);
-                                        hi = Ops::template signGrid<1>(hi, signs);
-                                    }
-                                    lo ^= static_cast<int>(0x80808080u);
-                                    hi ^= static_cast<int>(0x80808080u);
-                                    std::memcpy(dst.q[2 * Q][zl], &lo, 64);
-                                    std::memcpy(dst.q[2 * Q + 1][zl], &hi, 64);
+                                // Compressed 32-bit kIQ2*Pack32: 1x vpgatherdd + 2x vpshufb, zero vpermt2d.
+                                const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+                                const __m512i iq2_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+                                    8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                                const __m512i rep_byte0 = _mm512_set4_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0x00000000);
+                                const __m512i sbit_lo = _mm512_set1_epi32(0x08040201);
+                                const __m512i sbit_hi = _mm512_set1_epi32(static_cast<int>(0x80402010u));
+                                const __m512i zero = _mm512_setzero_si512();
+                                const __m512i sign80 = _mm512_set1_epi8(static_cast<char>(-128));
+                                const __m512i w0 = std::bit_cast<__m512i>(multi_scale::payloadWord<CB, Ops>(u, 0, col));
+                                const __m512i w1 = std::bit_cast<__m512i>(multi_scale::payloadWord<CB, Ops>(u, 1, col));
+                                const __m512i w2 = std::bit_cast<__m512i>(multi_scale::payloadWord<CB, Ops>(u, 2, col));
+                                const uint32_t *const pack32 = (CB == 13)
+                                    ? multi_scale::kIQ2SPack32.data()
+                                    : multi_scale::kIQ2XSPack32.data();
+                                const __m512i hi_mask = _mm512_set1_epi32(CB == 13 ? 0x300 : 0x100);
+                                auto decode_q = [&]<int Q>() noexcept {
+                                    const __m512i lo8 = _mm512_and_si512(
+                                        Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
+                                    const __m512i hi_bits = (CB == 13)
+                                        ? _mm512_and_si512(_mm512_slli_epi32(w1, 8 - Q * 2), hi_mask)
+                                        : _mm512_and_si512(_mm512_slli_epi32(w1, 8 - Q), hi_mask);
+                                    const __m512i packed32 = _mm512_i32gather_epi32(
+                                        _mm512_or_si512(lo8, hi_bits), pack32, 4);
+                                    const __m512i raw_lo = _mm512_shuffle_epi8(iq2_lut, packed32);
+                                    const __m512i raw_hi = _mm512_shuffle_epi8(iq2_lut, _mm512_srli_epi16(packed32, 4));
+                                    constexpr int sb = 5 + Q;
+                                    const __m512i sw = (sb / 4 == 1) ? w1 : w2;
+                                    const __m512i srep = _mm512_shuffle_epi8(
+                                        (sb % 4) == 0 ? sw : _mm512_srli_epi32(sw, (sb % 4) * 8), rep_byte0);
+                                    _mm512_store_si512(dst.q[2 * Q][zl], _mm512_xor_si512(
+                                        _mm512_mask_sub_epi8(raw_lo, _mm512_test_epi8_mask(srep, sbit_lo), zero, raw_lo), sign80));
+                                    _mm512_store_si512(dst.q[2 * Q + 1][zl], _mm512_xor_si512(
+                                        _mm512_mask_sub_epi8(raw_hi, _mm512_test_epi8_mask(srep, sbit_hi), zero, raw_hi), sign80));
                                 };
                                 decode_q.template operator()<0>();
                                 decode_q.template operator()<1>();
                                 decode_q.template operator()<2>();
                                 decode_q.template operator()<3>();
-                                if constexpr (Kind == PanelCodebookKind::IQ1_M)
-                                {
-                                    // Precompute 16-lane __mmask16 sign masks ONCE in pack (16 B/blk total).
-                                    const __m512i sw = std::bit_cast<__m512i>(w1);
-                                    dst.iq1m_neg[0][zl] = static_cast<uint16_t>(_mm512_test_epi32_mask(sw, _mm512_set1_epi32(1 << 3)));
-                                    dst.iq1m_neg[1][zl] = static_cast<uint16_t>(_mm512_test_epi32_mask(sw, _mm512_set1_epi32(1 << 7)));
-                                    dst.iq1m_neg[2][zl] = static_cast<uint16_t>(_mm512_test_epi32_mask(sw, _mm512_set1_epi32(1 << 11)));
-                                    dst.iq1m_neg[3][zl] = static_cast<uint16_t>(_mm512_test_epi32_mask(sw, _mm512_set1_epi32(1 << 15)));
-                                }
+                            }
+                            else // IQ1_M (17): compressed 32-bit kIQ1SPack32 -> unsigned {0,1,2} (Center = 1, zero sign80!)
+                            {
+                                const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+                                const __m512i mask_700 = _mm512_set1_epi32(0x700);
+                                const __m512i w0 = std::bit_cast<__m512i>(multi_scale::payloadWord<17, Ops>(u, 0, col));
+                                const __m512i w1 = std::bit_cast<__m512i>(multi_scale::payloadWord<17, Ops>(u, 1, col));
+                                auto decode_q = [&]<int Q>() noexcept {
+                                    const __m512i lo8 = _mm512_and_si512(
+                                        Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
+                                    constexpr int sh = (Q / 2) * 8 + (Q % 2) * 4;
+                                    const __m512i hi3 = (sh < 8)
+                                        ? _mm512_and_si512(_mm512_slli_epi32(w1, 8 - sh), mask_700)
+                                        : (sh == 8)
+                                            ? _mm512_and_si512(w1, mask_700)
+                                            : _mm512_and_si512(_mm512_srli_epi32(w1, sh - 8), mask_700);
+                                    const __m512i packed32 = _mm512_i32gather_epi32(
+                                        _mm512_or_si512(lo8, hi3), multi_scale::kIQ1SPack32.data(), 4);
+                                    _mm512_store_si512(dst.q[2 * Q][zl], _mm512_and_si512(packed32, mask03));
+                                    _mm512_store_si512(dst.q[2 * Q + 1][zl], _mm512_and_si512(_mm512_srli_epi16(packed32, 4), mask03));
+                                };
+                                decode_q.template operator()<0>();
+                                decode_q.template operator()<1>();
+                                decode_q.template operator()<2>();
+                                decode_q.template operator()<3>();
+                                // Precompute 16-lane __mmask16 sign masks ONCE in pack (16 B/blk total).
+                                dst.iq1m_neg[0][zl] = static_cast<uint16_t>(_mm512_test_epi32_mask(w1, _mm512_set1_epi32(1 << 3)));
+                                dst.iq1m_neg[1][zl] = static_cast<uint16_t>(_mm512_test_epi32_mask(w1, _mm512_set1_epi32(1 << 7)));
+                                dst.iq1m_neg[2][zl] = static_cast<uint16_t>(_mm512_test_epi32_mask(w1, _mm512_set1_epi32(1 << 11)));
+                                dst.iq1m_neg[3][zl] = static_cast<uint16_t>(_mm512_test_epi32_mask(w1, _mm512_set1_epi32(1 << 15)));
                             }
 
                             const auto code = multi_scale::compactCode<CB, Ops>(u, static_cast<int>(data_off), col);
@@ -1791,13 +2609,11 @@ namespace llaminar2::cpu::native_quantised
         }
 
         /**
-         * @brief Zero-spill 4-row x 2-ZMM VNNI consumer for all 6 Family B dual-scale codebooks.
+         * @brief Zero-spill 6-row x 2-ZMM VNNI consumer for all 6 Family B dual-scale codebooks.
          *
-         * - `DualScaleExtraKind::None` (Q6_K, Q3_K, IQ2_S, IQ2_XS): keeps `fp[4][2]` + `lt[4][2]` +
-         *   `d[4][2]` + `w0, w1, x` = 27 ZMMs strictly in registers (0 stack traffic, 0 spills).
-         * - `DualScaleExtraKind::Q2KEmin` (Q2_K) & `DualScaleExtraKind::IQ1MSigns` (IQ1_M): stashes
-         *   scaled low-half products into a 512B L1d `lt_tmp[R][2][16]` scratch so 16 ZMMs stay
-         *   free in the single-pass epilogue (0 spills vs 208/697, 2x fewer IQ1_M quarter ops).
+         * Keeps `fp[6][2]` + `d[6][2]` + `w0, w1, x` = 27 ZMMs strictly in registers (12 VNNI chains
+         * saturating both 512-bit VNNI pipelines), pre-biases `d0/d1 = -Center * sum0/sum1` before
+         * VNNI accumulation, and stashes low-half scaled products in a 768 B L1d-hot `lt_tmp[R][2][16]`.
          */
         template <bool Ordered, int Center, DualScaleExtraKind ExtraKind, int R, typename HalfBlock>
 #if defined(__GNUC__) && !defined(__clang__)
@@ -1818,56 +2634,97 @@ namespace llaminar2::cpu::native_quantised
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
-            static_assert(R >= 1 && R <= 4);
-            constexpr bool UseStackLt = (ExtraKind != DualScaleExtraKind::None);
+            static_assert(R >= 1 && R <= 6);
+            constexpr int kTileCap = (ExtraKind == DualScaleExtraKind::Q2KEmin) ? kMaxExtraPanelDepth : kMaxPanelDepth;
+            constexpr bool kQ2K = (ExtraKind == DualScaleExtraKind::Q2KEmin);
+            constexpr bool kIQ1M = (ExtraKind == DualScaleExtraKind::IQ1MSigns);
             const Q8_1Block *a[R];
-            [[maybe_unused]] const int16_t *ls[R];
             const float *sp[R];
-            [[maybe_unused]] const std::array<int16_t, 4> *qp[R];
-#pragma GCC unroll 4
+            [[maybe_unused]] int32_t bias0_tile[(Center != 0) ? R : 1][(Center != 0) ? kTileCap : 1];
+            [[maybe_unused]] int32_t bias1_tile[(Center != 0) ? R : 1][(Center != 0) ? kTileCap : 1];
+            [[maybe_unused]] float f0_tile[kQ2K ? R : 1][kQ2K ? kTileCap : 1];
+            [[maybe_unused]] float f1_tile[kQ2K ? R : 1][kQ2K ? kTileCap : 1];
+            [[maybe_unused]] float qf_tile[kIQ1M ? R : 1][kIQ1M ? kTileCap : 1][4];
+#pragma GCC unroll 6
             for (int r = 0; r < R; ++r)
             {
                 a[r] = row_ptrs[r] + kb_begin;
-                if constexpr (ExtraKind != DualScaleExtraKind::IQ1MSigns)
-                    ls[r] = low_sum_ptrs[r] + kb_begin;
-                else
-                    qp[r] = qsums_ptrs[r] + kb_begin;
-                sp[r] = scale_ptrs ? (scale_ptrs[r] + kb_begin) : nullptr;
+                sp[r] = scale_ptrs[r] + kb_begin;
+                if constexpr (kIQ1M)
+                {
+                    const auto *const qsp = qsums_ptrs[r] + kb_begin;
+                    for (int bi = 0; bi < panel_len; ++bi)
+                    {
+                        const auto &q4 = qsp[bi];
+                        if constexpr (Center != 0)
+                        {
+                            bias0_tile[r][bi] = -Center * (static_cast<int>(q4[0]) + static_cast<int>(q4[1]));
+                            bias1_tile[r][bi] = -Center * (static_cast<int>(q4[2]) + static_cast<int>(q4[3]));
+                        }
+                        qf_tile[r][bi][0] = 0.125f * static_cast<float>(q4[0]);
+                        qf_tile[r][bi][1] = 0.125f * static_cast<float>(q4[1]);
+                        qf_tile[r][bi][2] = 0.125f * static_cast<float>(q4[2]);
+                        qf_tile[r][bi][3] = 0.125f * static_cast<float>(q4[3]);
+                    }
+                }
+                else if constexpr (Center != 0 || kQ2K)
+                {
+                    const int16_t *const lsp = low_sum_ptrs[r] + kb_begin;
+                    for (int bi = 0; bi < panel_len; ++bi)
+                    {
+                        const int sum0 = static_cast<int>(lsp[bi]);
+                        const int sum1 = static_cast<int>(a[r][bi].sum_qs) - sum0;
+                        if constexpr (Center != 0)
+                        {
+                            bias0_tile[r][bi] = -Center * sum0;
+                            bias1_tile[r][bi] = -Center * sum1;
+                        }
+                        if constexpr (kQ2K)
+                        {
+                            f0_tile[r][bi] = static_cast<float>(sum0);
+                            f1_tile[r][bi] = static_cast<float>(sum1);
+                        }
+                    }
+                }
             }
             const bool load_init = (mode == PanelAccumMode::Accumulate);
 
             __m512 fp0[R], fp1[R];
-#pragma GCC unroll 4
+#pragma GCC unroll 6
             for (int r = 0; r < R; ++r)
             {
                 fp0[r] = load_init ? _mm512_load_ps(half_out[r] + 0) : _mm512_setzero_ps();
                 fp1[r] = load_init ? _mm512_load_ps(half_out[r] + 16) : _mm512_setzero_ps();
             }
-            [[maybe_unused]] alignas(64) float lt_tmp[UseStackLt ? R : 1][2][16];
+            alignas(64) float lt_tmp[R][2][16];
 
             for (int bi = 0; bi < panel_len; ++bi)
             {
                 const auto &blk = half_panel[bi];
-                if (bi + 2 < panel_len)
-                {
-#pragma GCC unroll 4
-                    for (int r = 0; r < R; ++r)
-                        _mm_prefetch(reinterpret_cast<const char *>(a[r] + bi + 2), _MM_HINT_T0);
-                }
 
-                // Low half (groups 0..3): 8 VNNI chains, 19 ZMMs, 0 spills.
+                // Low half (groups 0..3): pre-biased VNNI chains, 0 spills.
                 __m512i d0[R], d1[R];
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                 for (int r = 0; r < R; ++r)
                 {
-                    d0[r] = _mm512_setzero_si512();
-                    d1[r] = _mm512_setzero_si512();
+                    if constexpr (Center != 0)
+                    {
+                        const __m512i init = _mm512_set1_epi32(bias0_tile[r][bi]);
+                        d0[r] = init;
+                        d1[r] = init;
+                    }
+                    else
+                    {
+                        d0[r] = _mm512_setzero_si512();
+                        d1[r] = _mm512_setzero_si512();
+                    }
                 }
+#pragma GCC unroll 4
                 for (int g = 0; g < 4; ++g)
                 {
                     const __m512i w0 = _mm512_load_si512(blk.q[g][0]);
                     const __m512i w1 = _mm512_load_si512(blk.q[g][1]);
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                     for (int r = 0; r < R; ++r)
                     {
                         int32_t word;
@@ -1877,50 +2734,39 @@ namespace llaminar2::cpu::native_quantised
                         d1[r] = _mm512_dpbusd_epi32(d1[r], w1, x);
                     }
                 }
-
-                [[maybe_unused]] __m512 lt0[UseStackLt ? 1 : R], lt1[UseStackLt ? 1 : R];
                 {
                     const __m512 sl0 = _mm512_load_ps(blk.scale_low[0]);
                     const __m512 sl1 = _mm512_load_ps(blk.scale_low[1]);
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                     for (int r = 0; r < R; ++r)
                     {
-                        if constexpr (Center != 0)
-                        {
-                            const int sum0 = (ExtraKind == DualScaleExtraKind::IQ1MSigns)
-                                ? (static_cast<int>(qp[r][bi][0]) + static_cast<int>(qp[r][bi][1]))
-                                : static_cast<int>(ls[r][bi]);
-                            const __m512i bias = _mm512_set1_epi32(Center * sum0);
-                            d0[r] = _mm512_sub_epi32(d0[r], bias);
-                            d1[r] = _mm512_sub_epi32(d1[r], bias);
-                        }
-                        const __m512 v0 = _mm512_mul_ps(sl0, _mm512_cvtepi32_ps(d0[r]));
-                        const __m512 v1 = _mm512_mul_ps(sl1, _mm512_cvtepi32_ps(d1[r]));
-                        if constexpr (UseStackLt)
-                        {
-                            _mm512_store_ps(lt_tmp[r][0], v0);
-                            _mm512_store_ps(lt_tmp[r][1], v1);
-                        }
-                        else
-                        {
-                            lt0[r] = v0;
-                            lt1[r] = v1;
-                        }
+                        _mm512_store_ps(lt_tmp[r][0], _mm512_mul_ps(sl0, _mm512_cvtepi32_ps(d0[r])));
+                        _mm512_store_ps(lt_tmp[r][1], _mm512_mul_ps(sl1, _mm512_cvtepi32_ps(d1[r])));
                     }
                 }
 
-                // High half (groups 4..7): reuse `d0, d1` (27 ZMMs for None, 19 ZMMs for Q2_K/IQ1_M).
-#pragma GCC unroll 4
+                // High half (groups 4..7): pre-biased VNNI chains, 0 spills.
+#pragma GCC unroll 6
                 for (int r = 0; r < R; ++r)
                 {
-                    d0[r] = _mm512_setzero_si512();
-                    d1[r] = _mm512_setzero_si512();
+                    if constexpr (Center != 0)
+                    {
+                        const __m512i init = _mm512_set1_epi32(bias1_tile[r][bi]);
+                        d0[r] = init;
+                        d1[r] = init;
+                    }
+                    else
+                    {
+                        d0[r] = _mm512_setzero_si512();
+                        d1[r] = _mm512_setzero_si512();
+                    }
                 }
+#pragma GCC unroll 4
                 for (int g = 0; g < 4; ++g)
                 {
                     const __m512i w0 = _mm512_load_si512(blk.q[g + 4][0]);
                     const __m512i w1 = _mm512_load_si512(blk.q[g + 4][1]);
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                     for (int r = 0; r < R; ++r)
                     {
                         int32_t word;
@@ -1935,37 +2781,21 @@ namespace llaminar2::cpu::native_quantised
                 const __m512 sh1 = _mm512_load_ps(blk.scale_high[1]);
                 if constexpr (ExtraKind == DualScaleExtraKind::None)
                 {
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                     for (int r = 0; r < R; ++r)
                     {
-                        const Q8_1Block &act = a[r][bi];
-                        const int sum1 = static_cast<int>(act.sum_qs) - static_cast<int>(ls[r][bi]);
-                        const __m512 act_scale = _mm512_set1_ps(sp[r] ? sp[r][bi] : nativeQuantisedFP16ScaleToFP32(act.d));
-                        if constexpr (Center != 0)
-                        {
-                            const __m512i bias = _mm512_set1_epi32(Center * sum1);
-                            d0[r] = _mm512_sub_epi32(d0[r], bias);
-                            d1[r] = _mm512_sub_epi32(d1[r], bias);
-                        }
+                        const __m512 act_scale = _mm512_set1_ps(sp[r][bi]);
                         const __m512 ht0 = _mm512_mul_ps(sh0, _mm512_cvtepi32_ps(d0[r]));
                         const __m512 ht1 = _mm512_mul_ps(sh1, _mm512_cvtepi32_ps(d1[r]));
-                        const __m512 c0 = _mm512_mul_ps(act_scale, _mm512_add_ps(lt0[r], ht0));
-                        const __m512 c1 = _mm512_mul_ps(act_scale, _mm512_add_ps(lt1[r], ht1));
-                        if constexpr (Ordered)
-                        {
-                            fp0[r] = addOrderedAVX512(fp0[r], c0);
-                            fp1[r] = addOrderedAVX512(fp1[r], c1);
-                        }
-                        else
-                        {
-                            fp0[r] = _mm512_add_ps(fp0[r], c0);
-                            fp1[r] = _mm512_add_ps(fp1[r], c1);
-                        }
+                        const __m512 c0 = _mm512_mul_ps(act_scale, _mm512_add_ps(_mm512_load_ps(lt_tmp[r][0]), ht0));
+                        const __m512 c1 = _mm512_mul_ps(act_scale, _mm512_add_ps(_mm512_load_ps(lt_tmp[r][1]), ht1));
+                        fp0[r] = addOrderedAVX512(fp0[r], c0);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1);
                     }
                 }
-                else if constexpr (ExtraKind == DualScaleExtraKind::Q2KEmin)
+                else if constexpr (kQ2K)
                 {
-                    // Single-pass zero-spill Q2_K epilogue: 16 ZMMs free -> hoists sh0/1, el0/1, eh0/1!
+                    // At R <= 4, fp[8] + d[8] + sh[2] + emin[4] = 22 ZMMs: strictly register-resident, 0 spills.
                     const __m512 el0 = _mm512_load_ps(blk.emin_low[0]);
                     const __m512 el1 = _mm512_load_ps(blk.emin_low[1]);
                     const __m512 eh0 = _mm512_load_ps(blk.emin_high[0]);
@@ -1973,36 +2803,27 @@ namespace llaminar2::cpu::native_quantised
 #pragma GCC unroll 4
                     for (int r = 0; r < R; ++r)
                     {
-                        const Q8_1Block &act = a[r][bi];
-                        const int sum0 = static_cast<int>(ls[r][bi]);
-                        const int sum1 = static_cast<int>(act.sum_qs) - sum0;
-                        const __m512 act_scale = _mm512_set1_ps(sp[r] ? sp[r][bi] : nativeQuantisedFP16ScaleToFP32(act.d));
-                        const __m512 fsum0 = _mm512_set1_ps(static_cast<float>(sum0));
-                        const __m512 fsum1 = _mm512_set1_ps(static_cast<float>(sum1));
+                        const __m512 act_scale = _mm512_set1_ps(sp[r][bi]);
+                        const __m512 fsum0 = _mm512_set1_ps(f0_tile[r][bi]);
+                        const __m512 fsum1 = _mm512_set1_ps(f1_tile[r][bi]);
                         const __m512 ht0 = _mm512_mul_ps(sh0, _mm512_cvtepi32_ps(d0[r]));
                         const __m512 ht1 = _mm512_mul_ps(sh1, _mm512_cvtepi32_ps(d1[r]));
                         __m512 c0 = _mm512_mul_ps(act_scale, _mm512_add_ps(_mm512_load_ps(lt_tmp[r][0]), ht0));
                         __m512 c1 = _mm512_mul_ps(act_scale, _mm512_add_ps(_mm512_load_ps(lt_tmp[r][1]), ht1));
-                        const __m512 corr0 = _mm512_mul_ps(act_scale, _mm512_add_ps(_mm512_mul_ps(el0, fsum0), _mm512_mul_ps(eh0, fsum1)));
-                        const __m512 corr1 = _mm512_mul_ps(act_scale, _mm512_add_ps(_mm512_mul_ps(el1, fsum0), _mm512_mul_ps(eh1, fsum1)));
+                        const __m512 corr0 = _mm512_mul_ps(act_scale, _mm512_add_ps(
+                            _mm512_mul_ps(el0, fsum0),
+                            _mm512_mul_ps(eh0, fsum1)));
+                        const __m512 corr1 = _mm512_mul_ps(act_scale, _mm512_add_ps(
+                            _mm512_mul_ps(el1, fsum0),
+                            _mm512_mul_ps(eh1, fsum1)));
                         c0 = _mm512_add_ps(c0, corr0);
                         c1 = _mm512_add_ps(c1, corr1);
-                        if constexpr (Ordered)
-                        {
-                            fp0[r] = addOrderedAVX512(fp0[r], c0);
-                            fp1[r] = addOrderedAVX512(fp1[r], c1);
-                        }
-                        else
-                        {
-                            fp0[r] = _mm512_add_ps(fp0[r], c0);
-                            fp1[r] = _mm512_add_ps(fp1[r], c1);
-                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1);
                     }
                 }
-                else // DualScaleExtraKind::IQ1MSigns
+                else // DualScaleExtraKind::IQ1MSigns (R <= 4: fp[8] + d[8] + sl[2] + sh[2] + sb = 21 ZMMs, 0 spills!)
                 {
-                    // Single-pass zero-spill IQ1_M epilogue: uses masked sign-bit XOR (`vpxord{k}`)
-                    // on `0.125f * q[k]` (0-ULP identical for all finite integers, half the ops & 0 spills!).
                     const __m512 sl0 = _mm512_load_ps(blk.scale_low[0]);
                     const __m512 sl1 = _mm512_load_ps(blk.scale_low[1]);
                     const __m512i sign_bit = _mm512_set1_epi32(static_cast<int>(0x80000000u));
@@ -2013,17 +2834,15 @@ namespace llaminar2::cpu::native_quantised
 #pragma GCC unroll 4
                     for (int r = 0; r < R; ++r)
                     {
-                        const auto &qs = qp[r][bi];
-                        const int sum1 = static_cast<int>(qs[2]) + static_cast<int>(qs[3]);
-                        const __m512 act_scale = _mm512_set1_ps(sp[r] ? sp[r][bi] : nativeQuantisedFP16ScaleToFP32(a[r][bi].d));
-                        const __m512i bias = _mm512_set1_epi32(Center * sum1);
-                        const __m512 ht0 = _mm512_mul_ps(sh0, _mm512_cvtepi32_ps(_mm512_sub_epi32(d0[r], bias)));
-                        const __m512 ht1 = _mm512_mul_ps(sh1, _mm512_cvtepi32_ps(_mm512_sub_epi32(d1[r], bias)));
+                        const float *const qf = qf_tile[r][bi];
+                        const __m512 act_scale = _mm512_set1_ps(sp[r][bi]);
+                        const __m512 ht0 = _mm512_mul_ps(sh0, _mm512_cvtepi32_ps(d0[r]));
+                        const __m512 ht1 = _mm512_mul_ps(sh1, _mm512_cvtepi32_ps(d1[r]));
                         __m512 c0 = _mm512_mul_ps(act_scale, _mm512_add_ps(_mm512_load_ps(lt_tmp[r][0]), ht0));
                         __m512 c1 = _mm512_mul_ps(act_scale, _mm512_add_ps(_mm512_load_ps(lt_tmp[r][1]), ht1));
 
-                        const __m512i vq0 = _mm512_castps_si512(_mm512_set1_ps(0.125f * static_cast<float>(qs[0])));
-                        const __m512i vq1 = _mm512_castps_si512(_mm512_set1_ps(0.125f * static_cast<float>(qs[1])));
+                        const __m512i vq0 = _mm512_castps_si512(_mm512_set1_ps(qf[0]));
+                        const __m512i vq1 = _mm512_castps_si512(_mm512_set1_ps(qf[1]));
                         const __m512 d_lo0 = _mm512_mul_ps(_mm512_add_ps(
                             _mm512_castsi512_ps(_mm512_mask_xor_epi32(vq0, m0_0, vq0, sign_bit)),
                             _mm512_castsi512_ps(_mm512_mask_xor_epi32(vq1, m1_0, vq1, sign_bit))), sl0);
@@ -2031,8 +2850,8 @@ namespace llaminar2::cpu::native_quantised
                             _mm512_castsi512_ps(_mm512_mask_xor_epi32(vq0, m0_1, vq0, sign_bit)),
                             _mm512_castsi512_ps(_mm512_mask_xor_epi32(vq1, m1_1, vq1, sign_bit))), sl1);
 
-                        const __m512i vq2 = _mm512_castps_si512(_mm512_set1_ps(0.125f * static_cast<float>(qs[2])));
-                        const __m512i vq3 = _mm512_castps_si512(_mm512_set1_ps(0.125f * static_cast<float>(qs[3])));
+                        const __m512i vq2 = _mm512_castps_si512(_mm512_set1_ps(qf[2]));
+                        const __m512i vq3 = _mm512_castps_si512(_mm512_set1_ps(qf[3]));
                         const __m512 d_hi0 = _mm512_mul_ps(_mm512_add_ps(
                             _mm512_castsi512_ps(_mm512_mask_xor_epi32(vq2, m2_0, vq2, sign_bit)),
                             _mm512_castsi512_ps(_mm512_mask_xor_epi32(vq3, m3_0, vq3, sign_bit))), sh0);
@@ -2042,23 +2861,15 @@ namespace llaminar2::cpu::native_quantised
 
                         c0 = _mm512_add_ps(c0, _mm512_mul_ps(act_scale, _mm512_add_ps(d_lo0, d_hi0)));
                         c1 = _mm512_add_ps(c1, _mm512_mul_ps(act_scale, _mm512_add_ps(d_lo1, d_hi1)));
-                        if constexpr (Ordered)
-                        {
-                            fp0[r] = addOrderedAVX512(fp0[r], c0);
-                            fp1[r] = addOrderedAVX512(fp1[r], c1);
-                        }
-                        else
-                        {
-                            fp0[r] = _mm512_add_ps(fp0[r], c0);
-                            fp1[r] = _mm512_add_ps(fp1[r], c1);
-                        }
+                        fp0[r] = addOrderedAVX512(fp0[r], c0);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1);
                     }
                 }
             }
 
             if (mode == PanelAccumMode::FoldOrdered)
             {
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                 for (int r = 0; r < R; ++r)
                 {
                     const __m512 prev0 = _mm512_load_ps(half_out[r] + 0);
@@ -2069,13 +2880,14 @@ namespace llaminar2::cpu::native_quantised
             }
             else
             {
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                 for (int r = 0; r < R; ++r)
                 {
                     _mm512_store_ps(half_out[r] + 0, fp0[r]);
                     _mm512_store_ps(half_out[r] + 16, fp1[r]);
                 }
             }
+            (void)Ordered;
         }
 
         template <bool Ordered, int Center, DualScaleExtraKind ExtraKind, typename HalfBlock>
@@ -2100,38 +2912,266 @@ namespace llaminar2::cpu::native_quantised
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
+            // R=6 fits 0-spill for None (Q6_K/Q3_K/IQ2_S/IQ2_XS); R=4 keeps Q2_K and IQ1_M strictly 0-spill.
+            constexpr int kMainR = (ExtraKind == DualScaleExtraKind::None) ? 6 : 4;
             int r = 0;
-            for (; r + 4 <= band_rows; r += 4)
+            for (; r + kMainR <= band_rows; r += kMainR)
             {
-                consumeDualScaleHalfPanelTileAVX512<Ordered, Center, ExtraKind, 4>(
+                consumeDualScaleHalfPanelTileAVX512<Ordered, Center, ExtraKind, kMainR>(
                     half_panel, panel_len, row_ptrs + r,
                     low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
-                    scale_ptrs ? (scale_ptrs + r) : nullptr,
+                    scale_ptrs + r,
                     qsums_ptrs ? (qsums_ptrs + r) : nullptr,
                     kb_begin, half_out + r, mode);
             }
             const int rem = band_rows - r;
+            if constexpr (kMainR > 5)
+            {
+                if (rem == 5)
+                {
+                    consumeDualScaleHalfPanelTileAVX512<Ordered, Center, ExtraKind, 5>(
+                        half_panel, panel_len, row_ptrs + r,
+                        low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
+                        scale_ptrs + r,
+                        qsums_ptrs ? (qsums_ptrs + r) : nullptr,
+                        kb_begin, half_out + r, mode);
+                    return;
+                }
+            }
+            if constexpr (kMainR > 4)
+            {
+                if (rem == 4)
+                {
+                    consumeDualScaleHalfPanelTileAVX512<Ordered, Center, ExtraKind, 4>(
+                        half_panel, panel_len, row_ptrs + r,
+                        low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
+                        scale_ptrs + r,
+                        qsums_ptrs ? (qsums_ptrs + r) : nullptr,
+                        kb_begin, half_out + r, mode);
+                    return;
+                }
+            }
             if (rem == 3)
                 consumeDualScaleHalfPanelTileAVX512<Ordered, Center, ExtraKind, 3>(
                     half_panel, panel_len, row_ptrs + r,
                     low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
-                    scale_ptrs ? (scale_ptrs + r) : nullptr,
+                    scale_ptrs + r,
                     qsums_ptrs ? (qsums_ptrs + r) : nullptr,
                     kb_begin, half_out + r, mode);
             else if (rem == 2)
                 consumeDualScaleHalfPanelTileAVX512<Ordered, Center, ExtraKind, 2>(
                     half_panel, panel_len, row_ptrs + r,
                     low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
-                    scale_ptrs ? (scale_ptrs + r) : nullptr,
+                    scale_ptrs + r,
                     qsums_ptrs ? (qsums_ptrs + r) : nullptr,
                     kb_begin, half_out + r, mode);
             else if (rem == 1)
                 consumeDualScaleHalfPanelTileAVX512<Ordered, Center, ExtraKind, 1>(
                     half_panel, panel_len, row_ptrs + r,
                     low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
-                    scale_ptrs ? (scale_ptrs + r) : nullptr,
+                    scale_ptrs + r,
                     qsums_ptrs ? (qsums_ptrs + r) : nullptr,
                     kb_begin, half_out + r, mode);
+        }
+
+        template <bool Ordered, bool HasBias, DualScaleExtraKind ExtraKind, typename HalfBlock>
+#if defined(__GNUC__) && !defined(__clang__)
+        __attribute__((noinline, optimize("fp-contract=off", "no-associative-math")))
+#else
+        __attribute__((noinline))
+#endif
+        void consumeDualScaleHalfPanelTilePrepackedAVX512(
+            const HalfBlock *half_panel,
+            int panel_len,
+            const int32_t (*a_tile)[6][8],
+            const float (*sa_tile)[6],
+            const int32_t (*b0_tile)[6],
+            const int32_t (*b1_tile)[6],
+            const float (*f0_tile)[6],
+            const float (*f1_tile)[6],
+            const std::array<float, 4> (*qf_tile)[6],
+            float (*half_out)[32],
+            PanelAccumMode mode) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            __m512 fp0[6], fp1[6];
+            if (mode == PanelAccumMode::Accumulate)
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    fp0[r] = _mm512_load_ps(half_out[r] + 0);
+                    fp1[r] = _mm512_load_ps(half_out[r] + 16);
+                }
+            }
+            else
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    fp0[r] = _mm512_setzero_ps();
+                    fp1[r] = _mm512_setzero_ps();
+                }
+            }
+
+            alignas(64) float lt_tmp[6][2][16];
+            for (int bi = 0; bi < panel_len; ++bi)
+            {
+                const HalfBlock &blk = half_panel[bi];
+                __m512i d0[6], d1[6];
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    const __m512i init = HasBias ? _mm512_set1_epi32(b0_tile[bi][r]) : _mm512_setzero_si512();
+                    d0[r] = init;
+                    d1[r] = init;
+                }
+#pragma GCC unroll 4
+                for (int g = 0; g < 4; ++g)
+                {
+                    const __m512i w0 = _mm512_load_si512(blk.q[g][0]);
+                    const __m512i w1 = _mm512_load_si512(blk.q[g][1]);
+#pragma GCC unroll 6
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        const __m512i va = _mm512_set1_epi32(a_tile[bi][r][g]);
+                        d0[r] = _mm512_dpbusd_epi32(d0[r], w0, va);
+                        d1[r] = _mm512_dpbusd_epi32(d1[r], w1, va);
+                    }
+                }
+                {
+                    const __m512 sl0 = _mm512_load_ps(blk.scale_low[0]);
+                    const __m512 sl1 = _mm512_load_ps(blk.scale_low[1]);
+#pragma GCC unroll 6
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        _mm512_store_ps(lt_tmp[r][0], _mm512_mul_ps(sl0, _mm512_cvtepi32_ps(d0[r])));
+                        _mm512_store_ps(lt_tmp[r][1], _mm512_mul_ps(sl1, _mm512_cvtepi32_ps(d1[r])));
+                    }
+                }
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    const __m512i init = HasBias ? _mm512_set1_epi32(b1_tile[bi][r]) : _mm512_setzero_si512();
+                    d0[r] = init;
+                    d1[r] = init;
+                }
+#pragma GCC unroll 4
+                for (int g = 4; g < 8; ++g)
+                {
+                    const __m512i w0 = _mm512_load_si512(blk.q[g][0]);
+                    const __m512i w1 = _mm512_load_si512(blk.q[g][1]);
+#pragma GCC unroll 6
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        const __m512i va = _mm512_set1_epi32(a_tile[bi][r][g]);
+                        d0[r] = _mm512_dpbusd_epi32(d0[r], w0, va);
+                        d1[r] = _mm512_dpbusd_epi32(d1[r], w1, va);
+                    }
+                }
+
+                const __m512 sh0 = _mm512_load_ps(blk.scale_high[0]);
+                const __m512 sh1 = _mm512_load_ps(blk.scale_high[1]);
+                if constexpr (ExtraKind == DualScaleExtraKind::None)
+                {
+#pragma GCC unroll 6
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        const __m512 va = _mm512_set1_ps(sa_tile[bi][r]);
+                        const __m512 c0 = _mm512_mul_ps(va, _mm512_add_ps(
+                            _mm512_load_ps(lt_tmp[r][0]), _mm512_mul_ps(sh0, _mm512_cvtepi32_ps(d0[r]))));
+                        const __m512 c1 = _mm512_mul_ps(va, _mm512_add_ps(
+                            _mm512_load_ps(lt_tmp[r][1]), _mm512_mul_ps(sh1, _mm512_cvtepi32_ps(d1[r]))));
+                        fp0[r] = addOrderedAVX512(fp0[r], c0);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1);
+                    }
+                }
+                else if constexpr (ExtraKind == DualScaleExtraKind::Q2KEmin)
+                {
+                    const __m512 el0 = _mm512_load_ps(blk.emin_low[0]);
+                    const __m512 el1 = _mm512_load_ps(blk.emin_low[1]);
+                    const __m512 eh0 = _mm512_load_ps(blk.emin_high[0]);
+                    const __m512 eh1 = _mm512_load_ps(blk.emin_high[1]);
+#pragma GCC unroll 6
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        const __m512 va = _mm512_set1_ps(sa_tile[bi][r]);
+                        const __m512 vf0 = _mm512_set1_ps(f0_tile[bi][r]);
+                        const __m512 vf1 = _mm512_set1_ps(f1_tile[bi][r]);
+                        __m512 c0 = _mm512_mul_ps(va, _mm512_add_ps(
+                            _mm512_load_ps(lt_tmp[r][0]), _mm512_mul_ps(sh0, _mm512_cvtepi32_ps(d0[r]))));
+                        __m512 c1 = _mm512_mul_ps(va, _mm512_add_ps(
+                            _mm512_load_ps(lt_tmp[r][1]), _mm512_mul_ps(sh1, _mm512_cvtepi32_ps(d1[r]))));
+                        c0 = _mm512_add_ps(c0, _mm512_mul_ps(va, _mm512_add_ps(
+                            _mm512_mul_ps(el0, vf0), _mm512_mul_ps(eh0, vf1))));
+                        c1 = _mm512_add_ps(c1, _mm512_mul_ps(va, _mm512_add_ps(
+                            _mm512_mul_ps(el1, vf0), _mm512_mul_ps(eh1, vf1))));
+                        fp0[r] = addOrderedAVX512(fp0[r], c0);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1);
+                    }
+                }
+                else
+                {
+                    const __m512 sl0 = _mm512_load_ps(blk.scale_low[0]);
+                    const __m512 sl1 = _mm512_load_ps(blk.scale_low[1]);
+                    const __m512i sb = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+#pragma GCC unroll 6
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        const __m512 va = _mm512_set1_ps(sa_tile[bi][r]);
+                        const auto &qf = qf_tile[bi][r];
+                        __m512 c0 = _mm512_mul_ps(va, _mm512_add_ps(
+                            _mm512_load_ps(lt_tmp[r][0]), _mm512_mul_ps(sh0, _mm512_cvtepi32_ps(d0[r]))));
+                        __m512 c1 = _mm512_mul_ps(va, _mm512_add_ps(
+                            _mm512_load_ps(lt_tmp[r][1]), _mm512_mul_ps(sh1, _mm512_cvtepi32_ps(d1[r]))));
+                        const __m512i q0 = _mm512_castps_si512(_mm512_set1_ps(qf[0]));
+                        const __m512i q1 = _mm512_castps_si512(_mm512_set1_ps(qf[1]));
+                        const __m512 d_lo0 = _mm512_mul_ps(_mm512_add_ps(
+                            _mm512_castsi512_ps(_mm512_mask_xor_epi32(q0, blk.iq1m_neg[0][0], q0, sb)),
+                            _mm512_castsi512_ps(_mm512_mask_xor_epi32(q1, blk.iq1m_neg[1][0], q1, sb))), sl0);
+                        const __m512 d_lo1 = _mm512_mul_ps(_mm512_add_ps(
+                            _mm512_castsi512_ps(_mm512_mask_xor_epi32(q0, blk.iq1m_neg[0][1], q0, sb)),
+                            _mm512_castsi512_ps(_mm512_mask_xor_epi32(q1, blk.iq1m_neg[1][1], q1, sb))), sl1);
+                        const __m512i q2 = _mm512_castps_si512(_mm512_set1_ps(qf[2]));
+                        const __m512i q3 = _mm512_castps_si512(_mm512_set1_ps(qf[3]));
+                        const __m512 d_hi0 = _mm512_mul_ps(_mm512_add_ps(
+                            _mm512_castsi512_ps(_mm512_mask_xor_epi32(q2, blk.iq1m_neg[2][0], q2, sb)),
+                            _mm512_castsi512_ps(_mm512_mask_xor_epi32(q3, blk.iq1m_neg[3][0], q3, sb))), sh0);
+                        const __m512 d_hi1 = _mm512_mul_ps(_mm512_add_ps(
+                            _mm512_castsi512_ps(_mm512_mask_xor_epi32(q2, blk.iq1m_neg[2][1], q2, sb)),
+                            _mm512_castsi512_ps(_mm512_mask_xor_epi32(q3, blk.iq1m_neg[3][1], q3, sb))), sh1);
+                        c0 = _mm512_add_ps(c0, _mm512_mul_ps(va, _mm512_add_ps(d_lo0, d_hi0)));
+                        c1 = _mm512_add_ps(c1, _mm512_mul_ps(va, _mm512_add_ps(d_lo1, d_hi1)));
+                        fp0[r] = addOrderedAVX512(fp0[r], c0);
+                        fp1[r] = addOrderedAVX512(fp1[r], c1);
+                    }
+                }
+            }
+
+            if (mode == PanelAccumMode::FoldOrdered)
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    const __m512 prev0 = _mm512_load_ps(half_out[r] + 0);
+                    const __m512 prev1 = _mm512_load_ps(half_out[r] + 16);
+                    _mm512_store_ps(half_out[r] + 0, addOrderedAVX512(prev0, fp0[r]));
+                    _mm512_store_ps(half_out[r] + 16, addOrderedAVX512(prev1, fp1[r]));
+                }
+            }
+            else
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < 6; ++r)
+                {
+                    _mm512_store_ps(half_out[r] + 0, fp0[r]);
+                    _mm512_store_ps(half_out[r] + 16, fp1[r]);
+                }
+            }
+            (void)Ordered;
         }
 
         template <PanelCodebookKind Kind>
@@ -2152,12 +3192,14 @@ namespace llaminar2::cpu::native_quantised
             const int16_t *const *low_sum_ptrs,
             const float *const *scale_ptrs,
             const std::array<int16_t, 4> *const *qsums_ptrs,
-            bool use_nt_store) noexcept
+            bool use_nt_store,
+            const PrepackedAVX512InputView *prepacked_a = nullptr) noexcept
         {
             constexpr int Center =
-                (Kind == PanelCodebookKind::Q6_K) ? 32 :
-                (Kind == PanelCodebookKind::Q3_K) ? 4  :
-                (Kind == PanelCodebookKind::Q2_K) ? 0  : 128;
+                (Kind == PanelCodebookKind::Q6_K)  ? 32 :
+                (Kind == PanelCodebookKind::Q3_K)  ? 4  :
+                (Kind == PanelCodebookKind::Q2_K)  ? 0  :
+                (Kind == PanelCodebookKind::IQ1_M) ? 1  : 128;
             constexpr DualScaleExtraKind ExtraKind =
                 (Kind == PanelCodebookKind::Q2_K)  ? DualScaleExtraKind::Q2KEmin :
                 (Kind == PanelCodebookKind::IQ1_M) ? DualScaleExtraKind::IQ1MSigns :
@@ -2171,91 +3213,177 @@ namespace llaminar2::cpu::native_quantised
                     DualScaleHalfPanelBlockAVX512>>;
             constexpr bool IsExtra = (ExtraKind == DualScaleExtraKind::Q2KEmin);
             constexpr int kMaxD = IsExtra ? kMaxExtraPanelDepth : kMaxPanelDepth;
+            const int kb_range_end = kb_range_start + k_blocks;
+            const bool use_prepacked =
+                (prepacked_a != nullptr &&
+                 prepacked_a->a_q8 != nullptr &&
+                 prepacked_a->sa != nullptr &&
+                 prepacked_a->packed_dual_scale &&
+                 prepacked_a->total_rows >= strip_rows &&
+                 prepacked_a->k_blocks >= kb_range_end &&
+                 (Center == 0 || (prepacked_a->packed_center == Center &&
+                                  prepacked_a->bias0 != nullptr &&
+                                  prepacked_a->bias1 != nullptr)) &&
+                 (ExtraKind != DualScaleExtraKind::Q2KEmin ||
+                  (prepacked_a->f0 != nullptr && prepacked_a->f1 != nullptr)) &&
+                 (ExtraKind != DualScaleExtraKind::IQ1MSigns || prepacked_a->qf != nullptr));
 
+            const auto &cache = avx512_cache_plan::detectedCacheSizesAVX512();
             const auto plan = avx512_cache_plan::computeAVX512CacheTilingPlan(
-                avx512_cache_plan::detectedCacheSizesAVX512(),
-                k_blocks, /*is_dual_scale=*/true, /*is_extra_panel_block=*/IsExtra,
+                cache, k_blocks, /*is_dual_scale=*/true, /*is_extra_panel_block=*/IsExtra,
                 avx512_cache_plan::isAVX512SmtContended());
-            const int slice_depth = std::clamp(plan.k_slice_depth, 8, kMaxD);
-            const int outer_band = std::clamp(plan.outer_band_rows, 12, kMaxOuterBand);
+            const int slice_depth = (use_prepacked && cache.l1d_bytes >= size_t{48u * 1024u})
+                ? std::min(kMaxD, std::max(16, plan.k_slice_depth))
+                : std::clamp(plan.k_slice_depth, 8, kMaxD);
+            const size_t eff_l2 = std::max<size_t>(size_t{256u * 1024u}, cache.l2_bytes);
+            const size_t per_row_slice_bytes = static_cast<size_t>(slice_depth) * 44u + 32u * sizeof(float);
+            const int slice_l2_band = (static_cast<int>((eff_l2 / 2u) / per_row_slice_bytes) / 6) * 6;
+            const int outer_band = std::clamp(slice_l2_band, std::max(12, plan.outer_band_rows), 516);
             const int num_halves = (cols_in_chunk > 32) ? 2 : 1;
             const bool ordered = (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
             const size_t col_offset = static_cast<size_t>(chunk) * 64u;
-            const int kb_range_end = kb_range_start + k_blocks;
 
+            const float *const *eff_scale_ptrs = scale_ptrs;
             const int16_t *const *eff_low_ptrs = low_sum_ptrs;
-            if constexpr (ExtraKind != DualScaleExtraKind::IQ1MSigns)
-            {
-                if (!eff_low_ptrs)
-                {
-                    thread_local std::vector<int16_t> fallback_low_sums;
-                    thread_local std::vector<const int16_t *> fallback_low_ptrs;
-                    const size_t total_row_kb = static_cast<size_t>(kb_range_end);
-                    const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
-                    if (fallback_low_sums.size() < need)
-                        fallback_low_sums.resize(need);
-                    if (fallback_low_ptrs.size() < static_cast<size_t>(strip_rows))
-                        fallback_low_ptrs.resize(static_cast<size_t>(strip_rows));
-                    for (int r = 0; r < strip_rows; ++r)
-                    {
-                        int16_t *dst = fallback_low_sums.data() + static_cast<size_t>(r) * total_row_kb;
-                        const Q8_1Block *src = row_ptrs[r];
-                        for (int kb = kb_range_start; kb < kb_range_end; ++kb)
-                            dst[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(src[kb]));
-                        fallback_low_ptrs[static_cast<size_t>(r)] = dst;
-                    }
-                    eff_low_ptrs = fallback_low_ptrs.data();
-                }
-            }
-
             const std::array<int16_t, 4> *const *eff_qsums_ptrs = qsums_ptrs;
-            if constexpr (ExtraKind == DualScaleExtraKind::IQ1MSigns)
+            if (!use_prepacked)
             {
-                if (!eff_qsums_ptrs)
+                if (!eff_scale_ptrs)
                 {
-                    thread_local std::vector<std::array<int16_t, 4>> fallback_qsums;
-                    thread_local std::vector<const std::array<int16_t, 4> *> fallback_qsums_ptrs;
+                    thread_local std::vector<float> fallback_ds_scales;
+                    thread_local std::vector<const float *> fallback_ds_scale_ptrs;
                     const size_t total_row_kb = static_cast<size_t>(kb_range_end);
                     const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
-                    if (fallback_qsums.size() < need)
-                        fallback_qsums.resize(need);
-                    if (fallback_qsums_ptrs.size() < static_cast<size_t>(strip_rows))
-                        fallback_qsums_ptrs.resize(static_cast<size_t>(strip_rows));
+                    if (fallback_ds_scales.size() < need)
+                        fallback_ds_scales.resize(need);
+                    if (fallback_ds_scale_ptrs.size() < static_cast<size_t>(strip_rows))
+                        fallback_ds_scale_ptrs.resize(static_cast<size_t>(strip_rows));
                     for (int r = 0; r < strip_rows; ++r)
                     {
-                        auto *dst = fallback_qsums.data() + static_cast<size_t>(r) * total_row_kb;
+                        float *dst = fallback_ds_scales.data() + static_cast<size_t>(r) * total_row_kb;
                         const Q8_1Block *src = row_ptrs[r];
                         for (int kb = kb_range_start; kb < kb_range_end; ++kb)
-                        {
-                            const auto qs = activationQuarterSums(src[kb].qs);
-                            dst[kb] = {
-                                static_cast<int16_t>(qs[0]), static_cast<int16_t>(qs[1]),
-                                static_cast<int16_t>(qs[2]), static_cast<int16_t>(qs[3])
-                            };
-                        }
-                        fallback_qsums_ptrs[static_cast<size_t>(r)] = dst;
+                            dst[kb] = nativeQuantisedFP16ScaleToFP32(src[kb].d);
+                        fallback_ds_scale_ptrs[static_cast<size_t>(r)] = dst;
                     }
-                    eff_qsums_ptrs = fallback_qsums_ptrs.data();
+                    eff_scale_ptrs = fallback_ds_scale_ptrs.data();
+                }
+
+                if constexpr (ExtraKind != DualScaleExtraKind::IQ1MSigns)
+                {
+                    if (!eff_low_ptrs)
+                    {
+                        thread_local std::vector<int16_t> fallback_low_sums;
+                        thread_local std::vector<const int16_t *> fallback_low_ptrs;
+                        const size_t total_row_kb = static_cast<size_t>(kb_range_end);
+                        const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
+                        if (fallback_low_sums.size() < need)
+                            fallback_low_sums.resize(need);
+                        if (fallback_low_ptrs.size() < static_cast<size_t>(strip_rows))
+                            fallback_low_ptrs.resize(static_cast<size_t>(strip_rows));
+                        for (int r = 0; r < strip_rows; ++r)
+                        {
+                            int16_t *dst = fallback_low_sums.data() + static_cast<size_t>(r) * total_row_kb;
+                            const Q8_1Block *src = row_ptrs[r];
+                            for (int kb = kb_range_start; kb < kb_range_end; ++kb)
+                                dst[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(src[kb]));
+                            fallback_low_ptrs[static_cast<size_t>(r)] = dst;
+                        }
+                        eff_low_ptrs = fallback_low_ptrs.data();
+                    }
+                }
+
+                if constexpr (ExtraKind == DualScaleExtraKind::IQ1MSigns)
+                {
+                    if (!eff_qsums_ptrs)
+                    {
+                        thread_local std::vector<std::array<int16_t, 4>> fallback_qsums;
+                        thread_local std::vector<const std::array<int16_t, 4> *> fallback_qsums_ptrs;
+                        const size_t total_row_kb = static_cast<size_t>(kb_range_end);
+                        const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
+                        if (fallback_qsums.size() < need)
+                            fallback_qsums.resize(need);
+                        if (fallback_qsums_ptrs.size() < static_cast<size_t>(strip_rows))
+                            fallback_qsums_ptrs.resize(static_cast<size_t>(strip_rows));
+                        for (int r = 0; r < strip_rows; ++r)
+                        {
+                            auto *dst = fallback_qsums.data() + static_cast<size_t>(r) * total_row_kb;
+                            const Q8_1Block *src = row_ptrs[r];
+                            for (int kb = kb_range_start; kb < kb_range_end; ++kb)
+                            {
+                                const auto qs = activationQuarterSums(src[kb].qs);
+                                dst[kb] = {
+                                    static_cast<int16_t>(qs[0]), static_cast<int16_t>(qs[1]),
+                                    static_cast<int16_t>(qs[2]), static_cast<int16_t>(qs[3])
+                                };
+                            }
+                            fallback_qsums_ptrs[static_cast<size_t>(r)] = dst;
+                        }
+                        eff_qsums_ptrs = fallback_qsums_ptrs.data();
+                    }
                 }
             }
 
             alignas(64) HalfBlock panel_h[kMaxD];
-            alignas(64) float half_out[kMaxOuterBand][32];
-            alignas(64) float half_part[kMaxOuterBand][32];
+            thread_local std::vector<AlignedHalfRowAVX512> ds_half_out_vec;
+            thread_local std::vector<AlignedHalfRowAVX512> ds_half_part_vec;
+            const int alloc_rows = std::min(strip_rows, outer_band);
+            const int alloc_rows_pad = use_prepacked ? (((alloc_rows + 5) / 6) * 6) : alloc_rows;
+            if (ds_half_out_vec.size() < static_cast<size_t>(alloc_rows_pad))
+                ds_half_out_vec.resize(static_cast<size_t>(alloc_rows_pad));
+            auto *const half_out = reinterpret_cast<float (*)[32]>(ds_half_out_vec.data());
 
             for (int r0 = 0; r0 < strip_rows; r0 += outer_band)
             {
                 const int br = std::min(outer_band, strip_rows - r0);
-                const Q8_1Block *const *band_rows_ptr = row_ptrs + r0;
+                const Q8_1Block *const *band_rows_ptr = row_ptrs ? (row_ptrs + r0) : nullptr;
                 const int16_t *const *band_lows_ptr = eff_low_ptrs ? (eff_low_ptrs + r0) : nullptr;
-                const float *const *band_scales_ptr = scale_ptrs ? (scale_ptrs + r0) : nullptr;
+                const float *const *band_scales_ptr = eff_scale_ptrs ? (eff_scale_ptrs + r0) : nullptr;
                 const std::array<int16_t, 4> *const *band_qsums_ptr = eff_qsums_ptrs ? (eff_qsums_ptrs + r0) : nullptr;
                 float *const band_dst = dst_band ? (dst_band + static_cast<size_t>(r0) * dst_ldc) : nullptr;
                 float (*const band_out)[kPanelChunkCols] = out_buf ? (out_buf + r0) : nullptr;
+                const int br_tiles = (br + 5) / 6;
 
                 for (int zh = 0; zh < num_halves; ++zh)
                 {
                     auto consume_slice = [&](int len, int kb_begin_local, float (*dst_h)[32], PanelAccumMode mode) {
+                        if (use_prepacked)
+                        {
+                            const size_t pk_stride = static_cast<size_t>(prepacked_a->k_blocks);
+                            for (int t = 0; t < br_tiles; ++t)
+                            {
+                                const int gt = (r0 / 6) + t + prepacked_a->row_tile_offset;
+                                const size_t blk_off = static_cast<size_t>(gt) * pk_stride + static_cast<size_t>(kb_begin_local);
+                                const auto *a_t = reinterpret_cast<const int32_t (*)[6][8]>(prepacked_a->a_q8 + blk_off * 48u);
+                                const auto *sa_t = reinterpret_cast<const float (*)[6]>(prepacked_a->sa + blk_off * 6u);
+                                const auto *b0_t = (Center != 0)
+                                    ? reinterpret_cast<const int32_t (*)[6]>(prepacked_a->bias0 + blk_off * 6u)
+                                    : nullptr;
+                                const auto *b1_t = (Center != 0)
+                                    ? reinterpret_cast<const int32_t (*)[6]>(prepacked_a->bias1 + blk_off * 6u)
+                                    : nullptr;
+                                const auto *f0_t = (ExtraKind == DualScaleExtraKind::Q2KEmin)
+                                    ? reinterpret_cast<const float (*)[6]>(prepacked_a->f0 + blk_off * 6u)
+                                    : nullptr;
+                                const auto *f1_t = (ExtraKind == DualScaleExtraKind::Q2KEmin)
+                                    ? reinterpret_cast<const float (*)[6]>(prepacked_a->f1 + blk_off * 6u)
+                                    : nullptr;
+                                const auto *qf_t = (ExtraKind == DualScaleExtraKind::IQ1MSigns)
+                                    ? reinterpret_cast<const std::array<float, 4> (*)[6]>(prepacked_a->qf + blk_off * 6u)
+                                    : nullptr;
+                                if (ordered)
+                                {
+                                    consumeDualScaleHalfPanelTilePrepackedAVX512<true, (Center != 0), ExtraKind>(
+                                        panel_h, len, a_t, sa_t, b0_t, b1_t, f0_t, f1_t, qf_t, dst_h + t * 6, mode);
+                                }
+                                else
+                                {
+                                    consumeDualScaleHalfPanelTilePrepackedAVX512<false, (Center != 0), ExtraKind>(
+                                        panel_h, len, a_t, sa_t, b0_t, b1_t, f0_t, f1_t, qf_t, dst_h + t * 6, mode);
+                                }
+                            }
+                            return;
+                        }
                         if (ordered)
                         {
                             consumeDualScaleHalfPanelRowsAVX512<true, Center, ExtraKind>(
@@ -2308,6 +3436,10 @@ namespace llaminar2::cpu::native_quantised
                         }
                         else
                         {
+                            const int br_pad = use_prepacked ? (br_tiles * 6) : br;
+                            if (ds_half_part_vec.size() < static_cast<size_t>(br_pad))
+                                ds_half_part_vec.resize(static_cast<size_t>(br_pad));
+                            auto *const half_part = reinterpret_cast<float (*)[32]>(ds_half_part_vec.data());
                             for (int kb = kb_start; kb < kb_end; kb += slice_depth)
                             {
                                 const int end = std::min(kb + slice_depth, kb_end);
@@ -2353,7 +3485,10 @@ namespace llaminar2::cpu::native_quantised
             const float *const *scale_ptrs,
             bool use_nt_store,
             const int16_t *const *q5_sum_ptrs = nullptr,
-            const std::array<int16_t, 4> *const *qsums_ptrs = nullptr) noexcept
+            const std::array<int16_t, 4> *const *qsums_ptrs = nullptr,
+            const float *const *ssa_ptrs = nullptr,
+            const float *const *sf_ptrs = nullptr,
+            const PrepackedAVX512InputView *prepacked_a = nullptr) noexcept
         {
             switch (classifyCodebookPanelAVX512(packed))
             {
@@ -2361,13 +3496,15 @@ namespace llaminar2::cpu::native_quantised
             case PanelCodebookKind::K: \
                 runSingleScaleHalfBandEngineAVX512<PanelCodebookKind::K>( \
                     packed, row_ptrs, strip_rows, out_buf, dst_band, dst_ldc, bias_chunk, \
-                    chunk, kb_range_start, k_blocks, k_tiles, bpt, cols_in_chunk, scale_ptrs, q5_sum_ptrs, use_nt_store); \
+                    chunk, kb_range_start, k_blocks, k_tiles, bpt, cols_in_chunk, scale_ptrs, q5_sum_ptrs, \
+                    ssa_ptrs, sf_ptrs, use_nt_store, prepacked_a); \
                 return true
 #define LLAMINAR_AVX512_DS_CASE(K) \
             case PanelCodebookKind::K: \
                 runDualScaleHalfBandEngineAVX512<PanelCodebookKind::K>( \
                     packed, row_ptrs, strip_rows, out_buf, dst_band, dst_ldc, bias_chunk, \
-                    chunk, kb_range_start, k_blocks, k_tiles, bpt, cols_in_chunk, low_sum_ptrs, scale_ptrs, qsums_ptrs, use_nt_store); \
+                    chunk, kb_range_start, k_blocks, k_tiles, bpt, cols_in_chunk, low_sum_ptrs, scale_ptrs, \
+                    qsums_ptrs, use_nt_store, prepacked_a); \
                 return true
             LLAMINAR_AVX512_SS_CASE(Q8_Direct);
             LLAMINAR_AVX512_SS_CASE(Q4_K);
@@ -2473,15 +3610,29 @@ namespace llaminar2::cpu::native_quantised
             int cols_in_chunk,
             bool use_nt_store = false,
             const int16_t *q5_sum_band = nullptr,
-            const std::array<int16_t, 4> *qsums_band = nullptr) noexcept
+            const std::array<int16_t, 4> *qsums_band = nullptr,
+            const float *ssa_band = nullptr,
+            const float *sf_band = nullptr,
+            const PrepackedAVX512InputView *prepacked_a = nullptr) noexcept
         {
             if (band_rows <= 0 || cols_in_chunk <= 0)
                 return;
+            if (prepacked_a != nullptr && A_q8_band == nullptr)
+            {
+                dispatchCodebookHalfBandEngineAVX512(
+                    packed, nullptr, band_rows, nullptr, dst_band, dst_ldc, bias_chunk,
+                    chunk, /*kb_range_start=*/0, k_blocks, k_tiles, bpt, cols_in_chunk,
+                    nullptr, nullptr, use_nt_store && cols_in_chunk == 64,
+                    nullptr, nullptr, nullptr, nullptr, prepacked_a);
+                return;
+            }
             thread_local std::vector<const Q8_1Block *> row_ptrs;
             thread_local std::vector<const int16_t *> low_ptrs;
             thread_local std::vector<const float *> scale_ptrs;
             thread_local std::vector<const int16_t *> q5_ptrs;
             thread_local std::vector<const std::array<int16_t, 4> *> qsums_ptrs;
+            thread_local std::vector<const float *> ssa_ptrs;
+            thread_local std::vector<const float *> sf_ptrs;
 
             const size_t rows_sz = static_cast<size_t>(band_rows);
             const size_t kb_stride = static_cast<size_t>(k_blocks);
@@ -2495,6 +3646,10 @@ namespace llaminar2::cpu::native_quantised
                 q5_ptrs.resize(rows_sz);
             if (qsums_band && qsums_ptrs.size() < rows_sz)
                 qsums_ptrs.resize(rows_sz);
+            if (ssa_band && ssa_ptrs.size() < rows_sz)
+                ssa_ptrs.resize(rows_sz);
+            if (sf_band && sf_ptrs.size() < rows_sz)
+                sf_ptrs.resize(rows_sz);
 
             for (int r = 0; r < band_rows; ++r)
             {
@@ -2508,6 +3663,10 @@ namespace llaminar2::cpu::native_quantised
                     q5_ptrs[static_cast<size_t>(r)] = q5_sum_band + off;
                 if (qsums_band)
                     qsums_ptrs[static_cast<size_t>(r)] = qsums_band + off;
+                if (ssa_band)
+                    ssa_ptrs[static_cast<size_t>(r)] = ssa_band + off;
+                if (sf_band)
+                    sf_ptrs[static_cast<size_t>(r)] = sf_band + off;
             }
 
             dispatchCodebookHalfBandEngineAVX512(
@@ -2517,7 +3676,10 @@ namespace llaminar2::cpu::native_quantised
                 scale_band ? scale_ptrs.data() : nullptr,
                 use_nt_store && cols_in_chunk == 64,
                 q5_sum_band ? q5_ptrs.data() : nullptr,
-                qsums_band ? qsums_ptrs.data() : nullptr);
+                qsums_band ? qsums_ptrs.data() : nullptr,
+                ssa_band ? ssa_ptrs.data() : nullptr,
+                sf_band ? sf_ptrs.data() : nullptr,
+                prepacked_a);
         }
     } // namespace codebook_panels
 } // namespace llaminar2::cpu::native_quantised

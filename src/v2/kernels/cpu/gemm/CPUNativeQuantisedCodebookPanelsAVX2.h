@@ -205,6 +205,253 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         }
     }
 
+    [[nodiscard]] inline bool codebookPanelNeedsQ5SumAVX2(
+        const CPUNativeQuantisedPackedWeights &p) noexcept
+    {
+        return classifyCodebookPanelAVX2(p) == PanelCodebookKindAVX2::Q5_0;
+    }
+
+    [[nodiscard]] inline bool codebookPanelNeedsQuarterSumAVX2(
+        const CPUNativeQuantisedPackedWeights &p) noexcept
+    {
+        return classifyCodebookPanelAVX2(p) == PanelCodebookKindAVX2::IQ1_M;
+    }
+
+    /** @brief True when this codebook panel consumes precomputed `float(sum_qs) * da` (`BackendNative` affine `HasMin`). */
+    [[nodiscard]] inline bool codebookPanelNeedsSsaAVX2(
+        const CPUNativeQuantisedPackedWeights &p) noexcept
+    {
+        if (p.numerical_policy != CPUProjectionNumericalPolicy::BackendNative)
+            return false;
+        switch (classifyCodebookPanelAVX2(p))
+        {
+        case PanelCodebookKindAVX2::Q4_K:
+        case PanelCodebookKindAVX2::Q5_K:
+        case PanelCodebookKindAVX2::Q4_1:
+        case PanelCodebookKindAVX2::Q5_1:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    /** @brief True when this codebook panel consumes precomputed `float(sum_qs)` (`IQ1_S` or `GPUAlignedExpert` `HasMin`). */
+    [[nodiscard]] inline bool codebookPanelNeedsSfAVX2(
+        const CPUNativeQuantisedPackedWeights &p) noexcept
+    {
+        const auto kind = classifyCodebookPanelAVX2(p);
+        if (kind == PanelCodebookKindAVX2::IQ1_S)
+            return true;
+        if (p.numerical_policy != CPUProjectionNumericalPolicy::GPUAlignedExpert)
+            return false;
+        switch (kind)
+        {
+        case PanelCodebookKindAVX2::Q4_K:
+        case PanelCodebookKindAVX2::Q5_K:
+        case PanelCodebookKindAVX2::Q4_1:
+        case PanelCodebookKindAVX2::Q5_1:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    /** @brief True when this codebook panel uses the Dual-Scale quarter-panel path on AVX2. */
+    [[nodiscard]] inline bool codebookPanelIsDualScaleAVX2(
+        const CPUNativeQuantisedPackedWeights &p) noexcept
+    {
+        switch (classifyCodebookPanelAVX2(p))
+        {
+        case PanelCodebookKindAVX2::Q6_K:
+        case PanelCodebookKindAVX2::Q3_K:
+        case PanelCodebookKindAVX2::Q2_K:
+        case PanelCodebookKindAVX2::IQ2_S:
+        case PanelCodebookKindAVX2::IQ2_XS:
+        case PanelCodebookKindAVX2::IQ1_M:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    /** @brief True when this codebook panel uses the NibbleU4x2 split path on AVX2 (already near ceiling). */
+    [[nodiscard]] inline bool codebookPanelIsNibbleSplitAVX2(
+        const CPUNativeQuantisedPackedWeights &p) noexcept
+    {
+        switch (classifyCodebookPanelAVX2(p))
+        {
+        case PanelCodebookKindAVX2::Q8_Direct:
+        case PanelCodebookKindAVX2::IQ4_XS:
+        case PanelCodebookKindAVX2::IQ4_NL:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    /** @brief Exact integer unsigned-bias center used by the AVX2 4x16 panel for @p p (positive for `vpsubd`). */
+    [[nodiscard]] inline int codebookPanelCenterAVX2(
+        const CPUNativeQuantisedPackedWeights &p) noexcept
+    {
+        switch (classifyCodebookPanelAVX2(p))
+        {
+        case PanelCodebookKindAVX2::Q4_0:    return 8;
+        case PanelCodebookKindAVX2::Q5_0:
+        case PanelCodebookKindAVX2::IQ3_S:   return 16;
+        case PanelCodebookKindAVX2::MXFP4:   return 12;
+        case PanelCodebookKindAVX2::Q2_0:
+        case PanelCodebookKindAVX2::IQ1_S:
+        case PanelCodebookKindAVX2::IQ1_M:   return 1;
+        case PanelCodebookKindAVX2::Q3_K:    return 4;
+        case PanelCodebookKindAVX2::Q6_K:
+        case PanelCodebookKindAVX2::IQ3_XXS: return 32;
+        case PanelCodebookKindAVX2::IQ2_XXS:
+        case PanelCodebookKindAVX2::IQ2_S:
+        case PanelCodebookKindAVX2::IQ2_XS:  return 64;
+        default:                             return 0;
+        }
+    }
+
+    /** @brief True when this codebook panel needs precomputed float(sum0)/float(sum1) for Q2_K emin. */
+    [[nodiscard]] inline bool codebookPanelNeedsQ2KSumsAVX2(
+        const CPUNativeQuantisedPackedWeights &p) noexcept
+    {
+        return classifyCodebookPanelAVX2(p) == PanelCodebookKindAVX2::Q2_K;
+    }
+
+    /**
+     * @brief Read-only view of prepacked 4-row-tiled Q8_1 activations and scalar aux metadata
+     *        shared across every 16-column quarter-panel and projection in an AVX2 prefill bundle.
+     *
+     * Eliminates per-tile `sa_tile/bias_tile/f0_tile/qf_tile` prologues (previously recomputed
+     * 256x per row across N chunks), strided 4-pointer Q8_1 chasing, and redundant register copies.
+     * Note: `bias0`/`bias1` store POSITIVE `+Center * sum` for `_mm256_sub_epi32`.
+     */
+    struct PrepackedAVX2InputView
+    {
+        const int32_t *a_q8 = nullptr;            ///< [tile][kb][4][8], 32B-aligned
+        const float *sa = nullptr;                ///< [tile][kb][4]
+        const int32_t *bias0 = nullptr;           ///< [tile][kb][4] (+Center * sum_val or +Center * sum0)
+        const int32_t *bias1 = nullptr;           ///< [tile][kb][4] (+Center * sum1, DualScale only)
+        const float *ssa = nullptr;               ///< [tile][kb][4] (float(sum_qs) * da)
+        const float *sf = nullptr;                ///< [tile][kb][4] (float(sum_qs))
+        const float *f0 = nullptr;                ///< [tile][kb][4] (float(sum0), Q2_K only)
+        const float *f1 = nullptr;                ///< [tile][kb][4] (float(sum1), Q2_K only)
+        const std::array<float, 4> *qf = nullptr; ///< [tile][kb][4] (0.125f * qsum[0..3], IQ1_M only)
+        int total_rows = 0;
+        int k_blocks = 0;
+        int row_tile_offset = 0;
+        int packed_center = 0;
+        bool packed_dual_scale = false;
+        bool packed_q5_sum = false;
+    };
+
+    /**
+     * @brief Pack one contiguous 4-row tile (`m_tile` in [1, 4]) of Q8_1 blocks into the
+     *        AVX2 prepacked layout (`[kb][4][8]` + `[kb][4]` aux), zero-padding unused rows.
+     */
+    inline void packAVX2ContiguousTile(
+        const Q8_1Block *src_q8_tile,
+        const int16_t *src_low_tile,
+        const float *src_dr_tile,
+        int m_tile,
+        int k_blocks,
+        int center,
+        bool is_dual_scale,
+        bool use_q5_sum,
+        int32_t *dst_a_q8,
+        float *dst_sa,
+        int32_t *dst_bias0,
+        int32_t *dst_bias1,
+        float *dst_ssa,
+        float *dst_sf,
+        float *dst_f0,
+        float *dst_f1,
+        std::array<float, 4> *dst_qf) noexcept
+    {
+        const size_t kb_stride = static_cast<size_t>(k_blocks);
+        const bool need_low = is_dual_scale && !dst_qf && (dst_bias0 != nullptr || dst_f0 != nullptr);
+        for (int kb = 0; kb < k_blocks; ++kb)
+        {
+            int32_t *const a_kb = dst_a_q8 + static_cast<size_t>(kb) * 32u;
+            const size_t s_off = static_cast<size_t>(kb) * 4u;
+            for (int r = 0; r < m_tile; ++r)
+            {
+                const size_t src_idx = static_cast<size_t>(r) * kb_stride + static_cast<size_t>(kb);
+                const Q8_1Block &blk = src_q8_tile[src_idx];
+                std::memcpy(a_kb + static_cast<size_t>(r) * 8u, blk.qs, 32u);
+                const float da = src_dr_tile ? src_dr_tile[src_idx] : nativeQuantisedFP16ScaleToFP32(blk.d);
+                dst_sa[s_off + static_cast<size_t>(r)] = da;
+                if (dst_ssa || dst_sf)
+                {
+                    const float sf_val = static_cast<float>(static_cast<int>(blk.sum_qs));
+                    if (dst_sf)
+                        dst_sf[s_off + static_cast<size_t>(r)] = sf_val;
+                    if (dst_ssa)
+                        dst_ssa[s_off + static_cast<size_t>(r)] = sf_val * da;
+                }
+                if (dst_qf)
+                {
+                    const auto q = activationQuarterSums(blk.qs);
+                    dst_qf[s_off + static_cast<size_t>(r)] = {
+                        0.125f * static_cast<float>(q[0]),
+                        0.125f * static_cast<float>(q[1]),
+                        0.125f * static_cast<float>(q[2]),
+                        0.125f * static_cast<float>(q[3]),
+                    };
+                    if (dst_bias0 && dst_bias1)
+                    {
+                        dst_bias0[s_off + static_cast<size_t>(r)] = center * (q[0] + q[1]);
+                        dst_bias1[s_off + static_cast<size_t>(r)] = center * (q[2] + q[3]);
+                    }
+                }
+                else if (need_low)
+                {
+                    const int sum0 = src_low_tile
+                        ? static_cast<int>(src_low_tile[src_idx])
+                        : static_cast<int>(q6k_detail::activationLowHalfSum(blk));
+                    const int sum1 = static_cast<int>(blk.sum_qs) - sum0;
+                    if (dst_bias0 && dst_bias1)
+                    {
+                        dst_bias0[s_off + static_cast<size_t>(r)] = center * sum0;
+                        dst_bias1[s_off + static_cast<size_t>(r)] = center * sum1;
+                    }
+                    if (dst_f0 && dst_f1)
+                    {
+                        dst_f0[s_off + static_cast<size_t>(r)] = static_cast<float>(sum0);
+                        dst_f1[s_off + static_cast<size_t>(r)] = static_cast<float>(sum1);
+                    }
+                }
+                else if (dst_bias0)
+                {
+                    const int sum_val = use_q5_sum
+                        ? static_cast<int>(q5::sumQ8(blk.qs))
+                        : static_cast<int>(blk.sum_qs);
+                    dst_bias0[s_off + static_cast<size_t>(r)] = center * sum_val;
+                }
+            }
+            for (int r = m_tile; r < 4; ++r)
+            {
+                std::memset(a_kb + static_cast<size_t>(r) * 8u, 0, 32u);
+                dst_sa[s_off + static_cast<size_t>(r)] = 0.0f;
+                if (dst_bias0)
+                    dst_bias0[s_off + static_cast<size_t>(r)] = 0;
+                if (dst_bias1)
+                    dst_bias1[s_off + static_cast<size_t>(r)] = 0;
+                if (dst_ssa)
+                    dst_ssa[s_off + static_cast<size_t>(r)] = 0.0f;
+                if (dst_sf)
+                    dst_sf[s_off + static_cast<size_t>(r)] = 0.0f;
+                if (dst_f0)
+                    dst_f0[s_off + static_cast<size_t>(r)] = 0.0f;
+                if (dst_f1)
+                    dst_f1[s_off + static_cast<size_t>(r)] = 0.0f;
+                if (dst_qf)
+                    dst_qf[s_off + static_cast<size_t>(r)] = {0.0f, 0.0f, 0.0f, 0.0f};
+            }
+        }
+    }
+
     [[nodiscard]] inline int codebookPanelMinRowsAVX2(
         const CPUNativeQuantisedPackedWeights &p) noexcept
     {
@@ -234,20 +481,6 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
     // Runtime L1d/L2/L3/SMT cache-adaptive AVX2 tiling & NT-store policy
     // =========================================================================
 
-    [[nodiscard]] inline int chooseCodebookOuterBandAVX2(int k_blocks, bool is_q8_direct) noexcept
-    {
-        return computeAVX2CacheTilingPlan(
-            detectedCacheSizesAVX2(), k_blocks, /*is_dual_scale=*/false,
-            /*is_wide_panel_block=*/false, is_q8_direct, isAVX2SmtContended()).outer_band_rows;
-    }
-
-    [[nodiscard]] inline int chooseCodebookL2TaskBandAVX2(int k_blocks) noexcept
-    {
-        return computeAVX2CacheTilingPlan(
-            detectedCacheSizesAVX2(), k_blocks, /*is_dual_scale=*/false,
-            /*is_wide_panel_block=*/false, /*is_q8_direct=*/false, isAVX2SmtContended()).l2_task_band_rows;
-    }
-
     [[nodiscard]] inline bool shouldUseNTStoreAVX2(
         int total_rows,
         size_t ldc_elems,
@@ -265,7 +498,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
     }
 
     // =========================================================================
-    // Shared AVX2 register-pin, gather-unpack, and IQ4 nibble-split helpers
+    // Shared AVX2 register-pin, exact IQ3_XXS /2 grid, and IQ4 nibble-split helpers
     // =========================================================================
 
     template <int R>
@@ -306,17 +539,59 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
 #endif
     }
 
-    /** @brief Gather 8 x 64-bit grid entries via vpgatherdq and split into natural-order lo/hi 32-bit lanes. */
-    [[gnu::always_inline]] inline void loadGridPairGather64AVX2(
-        const uint64_t *table, __m256i idx, __m256i &low, __m256i &high) noexcept
+    /**
+     * @brief Exact halved IQ3_XXS grid (every byte in iq3xxs_grid is even in {4..62} -> {2..31}).
+     *
+     * Signed halved values lie in [-31, +31]; biasing by +32 maps them to unsigned [1, 63],
+     * so 2 groups accumulate safely in INT16 (2 * 2 * 63 * 128 = 32,256 <= 32,767, unconditionally
+     * -128 safe) with 4 vpmaddwd/blk instead of 8, then `(dot - 32 * sum_a) << 1` recovers the
+     * exact integer dot product with 0-ULP bit-exact identity.
+     */
+    consteval std::array<uint32_t, 256> makeIQ3XXSHalfGrid() noexcept
     {
-        const long long *const g64 = reinterpret_cast<const long long *>(table);
-        const __m256i g0 = _mm256_i32gather_epi64(g64, _mm256_castsi256_si128(idx), 8);
-        const __m256i g1 = _mm256_i32gather_epi64(g64, _mm256_extracti128_si256(idx, 1), 8);
-        const __m256 f0 = _mm256_castsi256_ps(g0);
-        const __m256 f1 = _mm256_castsi256_ps(g1);
-        low = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(f0, f1, 0x88)), 0xD8);
-        high = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(f0, f1, 0xDD)), 0xD8);
+        std::array<uint32_t, 256> out{};
+        for (size_t i = 0; i < 256; ++i)
+        {
+            const uint32_t g = iq3xxs_grid[i];
+            uint32_t h = 0;
+            for (int b = 0; b < 4; ++b)
+            {
+                const uint32_t v = (g >> (b * 8)) & 0xFFu;
+                h |= (v >> 1) << (b * 8);
+            }
+            out[i] = h;
+        }
+        return out;
+    }
+
+    consteval bool verifyIQ3XXSHalfGrid(const std::array<uint32_t, 256> &half) noexcept
+    {
+        for (size_t i = 0; i < 256; ++i)
+        {
+            const uint32_t g = iq3xxs_grid[i];
+            const uint32_t h = half[i];
+            for (int b = 0; b < 4; ++b)
+            {
+                const uint32_t v = (g >> (b * 8)) & 0xFFu;
+                const uint32_t hv = (h >> (b * 8)) & 0xFFu;
+                if ((v & 1u) != 0u || hv > 31u || (hv << 1) != v)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    alignas(64) inline constexpr std::array<uint32_t, 256> kIQ3XXSHalfGrid = makeIQ3XXSHalfGrid();
+    static_assert(verifyIQ3XXSHalfGrid(kIQ3XXSHalfGrid), "kIQ3XXSHalfGrid exactness proof failed");
+
+    /** @brief Apply sign bits to halved IQ3_XXS grid bytes [2, 31] and add +32 -> unsigned [1, 63]. */
+    template <int Half>
+    [[nodiscard, gnu::always_inline]] inline __m256i signGridPlus32AVX2(__m256i u_half, __m256i signs) noexcept
+    {
+        const __m256i bits = _mm256_set1_epi32(0x08040201 << (Half * 4));
+        const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bits), bits);
+        const __m256i bias = _mm256_sub_epi8(_mm256_set1_epi8(32), neg);
+        return _mm256_add_epi8(_mm256_xor_si256(u_half, neg), bias);
     }
 
     /** @brief Pre-split 16-byte vpshufb LUTs for IQ4_NL/IQ4_XS: u = w ^ 0x80 = lo + 16*hi (lo, hi in [0, 15]). */
@@ -672,13 +947,21 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             for (int r = 0; r < R; ++r)
             {
                 const __m256i bias = _mm256_set1_epi32(128 * static_cast<int>(a[r][bi].sum_qs));
-                const __m256i dot0 = _mm256_sub_epi32(d0[r], bias);
-                const __m256i dot1 = _mm256_sub_epi32(d1[r], bias);
-                const float sa = sa_tile[r][bi];
-                _mm256_store_ps(fp_buf[r][0],
-                    accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[r][0]), dot0, s0, sa));
-                _mm256_store_ps(fp_buf[r][1],
-                    accumulateSingleScaleBlockAVX2Static<Policy>(_mm256_load_ps(fp_buf[r][1]), dot1, s1, sa));
+                const __m256 dot0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(d0[r], bias));
+                const __m256 dot1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(d1[r], bias));
+                const __m256 va = _mm256_set1_ps(sa_tile[r][bi]);
+                const __m256 prev0 = _mm256_load_ps(fp_buf[r][0]);
+                const __m256 prev1 = _mm256_load_ps(fp_buf[r][1]);
+                if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                {
+                    _mm256_store_ps(fp_buf[r][0], addOrderedAVX2(prev0, _mm256_mul_ps(_mm256_mul_ps(va, s0), dot0)));
+                    _mm256_store_ps(fp_buf[r][1], addOrderedAVX2(prev1, _mm256_mul_ps(_mm256_mul_ps(va, s1), dot1)));
+                }
+                else
+                {
+                    _mm256_store_ps(fp_buf[r][0], _mm256_fmadd_ps(dot0, _mm256_mul_ps(va, s0), prev0));
+                    _mm256_store_ps(fp_buf[r][1], _mm256_fmadd_ps(dot1, _mm256_mul_ps(va, s1), prev1));
+                }
             }
             epilogueFenceAVX2();
         }
@@ -1174,9 +1457,10 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
 
     enum class SingleDotModeAVX2 : uint8_t
     {
-        U4_1wd, ///< Unsigned [0..15]: all 8 groups in INT16 (1 vpmaddwd/blk, 72 p0/p1 ops)
-        U5_2wd, ///< Unsigned [0..31]: 4+4 groups in INT16 (2 vpmaddwd/blk, 80 p0/p1 ops)
-        U7_8wd, ///< Unsigned [2..126] (+64 bias, IQ2_XXS/IQ3_XXS): direct INT32 (0 vpabsb/vpsignb, 128 p0/p1 ops)
+        U4_1wd,       ///< Unsigned [0..15]: all 8 groups in INT16 (1 vpmaddwd/blk, 72 p0/p1 ops)
+        U5_2wd,       ///< Unsigned [0..31]: 4+4 groups in INT16 (2 vpmaddwd/blk, 80 p0/p1 ops)
+        U6_4wd_Half2, ///< Halved unsigned [1..63] (+32 bias, IQ3_XXS): 2+2+2+2 groups in INT16 (4 vpmaddwd/blk), then <<1
+        U7_8wd,       ///< Unsigned [21..107] (+64 bias, IQ2_XXS): direct INT32 (0 vpabsb/vpsignb, 128 p0/p1 ops)
     };
 
     struct alignas(32) SingleScaleQuarterPanelBlockAVX2
@@ -1463,7 +1747,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                         }
                         else if constexpr (Kind == PanelCodebookKindAVX2::IQ3_XXS)
                         {
-                            // Unsigned +64 biased [2, 126] -> U7_8wd consumer (0 vpabsb/vpsignb, -128 safe!).
+                            // Exact halved +32 biased [1, 63] -> U6_4wd_Half2 consumer (4 vpmaddwd/blk, -128 safe!).
                             const uint8_t *const p0 = u + 0 * 256 + col * 4;
                             const uint8_t *const p1 = u + 1 * 256 + col * 4;
                             const __m256i w2_raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(u + 2 * 256 + col * 4));
@@ -1473,7 +1757,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                 const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p0));
                                 const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p1));
                                 const __m256i mFF = _mm256_set1_epi32(0xFF);
-                                const int *const g32 = reinterpret_cast<const int *>(iq3xxs_grid);
+                                const int *const g32 = reinterpret_cast<const int *>(kIQ3XXSHalfGrid.data());
                                 auto dec_pair = [&]<int Q>(__m256i pq_w, __m256i signs) noexcept {
                                     constexpr int g0 = 2 * Q, g1 = 2 * Q + 1;
                                     constexpr int o0 = g0 % 4, o1 = g1 % 4;
@@ -1482,8 +1766,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                     const __m256i i1 = _mm256_and_si256(_mm256_srli_epi32(pq_w, o1 * 8), mFF);
                                     const __m256i v0 = _mm256_i32gather_epi32(g32, i0, 4);
                                     const __m256i v1 = _mm256_i32gather_epi32(g32, i1, 4);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[g0][sub]), compact::signGridPlus64AVX2<0>(v0, signs));
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[g1][sub]), compact::signGridPlus64AVX2<1>(v1, signs));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[g0][sub]), signGridPlus32AVX2<0>(v0, signs));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[g1][sub]), signGridPlus32AVX2<1>(v1, signs));
                                 };
                                 dec_pair.template operator()<0>(w0, compact::repLaneByteAVX2<0>(w2));
                                 dec_pair.template operator()<1>(w0, compact::repLaneByteAVX2<1>(w2));
@@ -1496,13 +1780,13 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                     constexpr int g0 = 2 * Q, g1 = 2 * Q + 1;
                                     constexpr int o0 = g0 % 4, o1 = g1 % 4;
                                     const __m256i v0 = compact::loadGrid4DirectAVX2(
-                                        iq3xxs_grid, pq[0 * 4 + o0], pq[1 * 4 + o0], pq[2 * 4 + o0], pq[3 * 4 + o0],
+                                        kIQ3XXSHalfGrid.data(), pq[0 * 4 + o0], pq[1 * 4 + o0], pq[2 * 4 + o0], pq[3 * 4 + o0],
                                         pq[4 * 4 + o0], pq[5 * 4 + o0], pq[6 * 4 + o0], pq[7 * 4 + o0]);
                                     const __m256i v1 = compact::loadGrid4DirectAVX2(
-                                        iq3xxs_grid, pq[0 * 4 + o1], pq[1 * 4 + o1], pq[2 * 4 + o1], pq[3 * 4 + o1],
+                                        kIQ3XXSHalfGrid.data(), pq[0 * 4 + o1], pq[1 * 4 + o1], pq[2 * 4 + o1], pq[3 * 4 + o1],
                                         pq[4 * 4 + o1], pq[5 * 4 + o1], pq[6 * 4 + o1], pq[7 * 4 + o1]);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[g0][sub]), compact::signGridPlus64AVX2<0>(v0, signs));
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[g1][sub]), compact::signGridPlus64AVX2<1>(v1, signs));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[g0][sub]), signGridPlus32AVX2<0>(v0, signs));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[g1][sub]), signGridPlus32AVX2<1>(v1, signs));
                                 };
                                 dec_pair.template operator()<0>(p0, compact::repLaneByteAVX2<0>(w2));
                                 dec_pair.template operator()<1>(p0, compact::repLaneByteAVX2<1>(w2));
@@ -1517,40 +1801,69 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                         }
                         else if constexpr (Kind == PanelCodebookKindAVX2::IQ2_XXS)
                         {
-                            // Unsigned +64 biased [21, 107] -> U7_8wd consumer (0 vpabsb/vpsignb, -128 safe!).
+                            // Compressed 32-bit kIQ2XXSPack32 (1 KiB) -> unsigned +64 biased [21, 107] (U7_8wd, -128 safe!).
                             const uint8_t *const p0 = u + 0 * 256 + col * 4;
                             const __m256i w1_raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(u + 1 * 256 + col * 4));
                             const __m256i w1 = compact::restoreSignParityAVX2(w1_raw);
-                            auto dec_q = [&]<int Q>() noexcept {
-                                __m256i lo, hi;
-                                compact::loadGridPairDirectAVX2(
-                                    iq2xxs_grid,
-                                    p0[0 * 4 + Q], p0[1 * 4 + Q], p0[2 * 4 + Q], p0[3 * 4 + Q],
-                                    p0[4 * 4 + Q], p0[5 * 4 + Q], p0[6 * 4 + Q], p0[7 * 4 + Q],
-                                    lo, hi);
-                                const __m256i signs = compact::repLaneByteAVX2<Q>(w1);
-                                _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), compact::signGridPlus64AVX2<0>(lo, signs));
-                                _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), compact::signGridPlus64AVX2<1>(hi, signs));
-                            };
-                            dec_q.template operator()<0>();
-                            dec_q.template operator()<1>();
-                            dec_q.template operator()<2>();
-                            dec_q.template operator()<3>();
+                            const __m256i m0F = _mm256_set1_epi8(0x0F);
+                            const __m256i iq2_lut = _mm256_broadcastsi128_si256(
+                                _mm_setr_epi8(8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                            if (use_gather)
+                            {
+                                const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p0));
+                                const __m256i mFF = _mm256_set1_epi32(0xFF);
+                                const int *const g32 = reinterpret_cast<const int *>(multi_scale::kIQ2XXSPack32.data());
+                                auto dec_q = [&]<int Q>() noexcept {
+                                    const __m256i idx = (Q == 0)
+                                        ? _mm256_and_si256(w0, mFF)
+                                        : _mm256_and_si256(_mm256_srli_epi32(w0, Q * 8), mFF);
+                                    const __m256i pk = _mm256_i32gather_epi32(g32, idx, 4);
+                                    const __m256i lo = _mm256_shuffle_epi8(iq2_lut, _mm256_and_si256(pk, m0F));
+                                    const __m256i hi = _mm256_shuffle_epi8(iq2_lut, _mm256_and_si256(_mm256_srli_epi16(pk, 4), m0F));
+                                    const __m256i signs = compact::repLaneByteAVX2<Q>(w1);
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), compact::signGridPlus64AVX2<0>(lo, signs));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), compact::signGridPlus64AVX2<1>(hi, signs));
+                                };
+                                dec_q.template operator()<0>();
+                                dec_q.template operator()<1>();
+                                dec_q.template operator()<2>();
+                                dec_q.template operator()<3>();
+                            }
+                            else
+                            {
+                                auto dec_q = [&]<int Q>() noexcept {
+                                    const __m256i pk = compact::loadGrid4DirectAVX2(
+                                        multi_scale::kIQ2XXSPack32.data(),
+                                        p0[0 * 4 + Q], p0[1 * 4 + Q], p0[2 * 4 + Q], p0[3 * 4 + Q],
+                                        p0[4 * 4 + Q], p0[5 * 4 + Q], p0[6 * 4 + Q], p0[7 * 4 + Q]);
+                                    const __m256i lo = _mm256_shuffle_epi8(iq2_lut, _mm256_and_si256(pk, m0F));
+                                    const __m256i hi = _mm256_shuffle_epi8(iq2_lut, _mm256_and_si256(_mm256_srli_epi16(pk, 4), m0F));
+                                    const __m256i signs = compact::repLaneByteAVX2<Q>(w1);
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), compact::signGridPlus64AVX2<0>(lo, signs));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), compact::signGridPlus64AVX2<1>(hi, signs));
+                                };
+                                dec_q.template operator()<0>();
+                                dec_q.template operator()<1>();
+                                dec_q.template operator()<2>();
+                                dec_q.template operator()<3>();
+                            }
                             const I rw = std::bit_cast<I>(w1_raw);
                             const I code = ((rw >> 7) & 1) | ((rw >> 14) & 2) | ((rw >> 21) & 4) | ((rw >> 28) & 8);
                             const auto factors = coded_metadata::reconstruct<15, Ops>(code, header);
                             std::memcpy(dst.scale[sub], &factors.primary, 32);
                             continue;
                         }
-                        else // IQ1_S (16): pre-biased +1 grid -> unsigned {0, 1, 2}
+                        else // IQ1_S (16): compressed 32-bit kIQ1SPack32 (8 KiB) -> unsigned {0, 1, 2} (+1 biased)
                         {
                             const __m256i h1v = _mm256_cvtepu16_epi32(
                                 _mm_loadu_si128(reinterpret_cast<const __m128i *>(u + 256 + col * 2)));
+                            const __m256i m03 = _mm256_set1_epi8(0x03);
                             if (use_gather)
                             {
                                 const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(u + col * 4));
                                 const __m256i mFF = _mm256_set1_epi32(0xFF);
                                 const __m256i m700 = _mm256_set1_epi32(0x700);
+                                const int *const g32 = reinterpret_cast<const int *>(multi_scale::kIQ1SPack32.data());
                                 auto dec_q = [&]<int Q>() noexcept {
                                     const __m256i lo8 = (Q == 0) ? _mm256_and_si256(w0, mFF)
                                                                  : _mm256_and_si256(_mm256_srli_epi32(w0, Q * 8), mFF);
@@ -1559,10 +1872,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                     else if constexpr (Q == 1) hi_bits = _mm256_and_si256(_mm256_slli_epi32(h1v, 5), m700);
                                     else if constexpr (Q == 2) hi_bits = _mm256_and_si256(_mm256_slli_epi32(h1v, 2), m700);
                                     else hi_bits = _mm256_and_si256(_mm256_srli_epi32(h1v, 1), m700);
-                                    __m256i lo, hi;
-                                    loadGridPairGather64AVX2(compact::kIQ1SGridPlus1.data(), _mm256_or_si256(lo8, hi_bits), lo, hi);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), lo);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), hi);
+                                    const __m256i pk = _mm256_i32gather_epi32(g32, _mm256_or_si256(lo8, hi_bits), 4);
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), _mm256_and_si256(pk, m03));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), _mm256_and_si256(_mm256_srli_epi16(pk, 4), m03));
                                 };
                                 dec_q.template operator()<0>();
                                 dec_q.template operator()<1>();
@@ -1586,14 +1898,12 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                         else hi_bits = (h[c] >> 1) & 0x700u;
                                         return static_cast<uint32_t>(p0[c * 4 + Q]) | hi_bits;
                                     };
-                                    __m256i lo, hi;
-                                    compact::loadGridPairDirectAVX2(
-                                        compact::kIQ1SGridPlus1.data(),
+                                    const __m256i pk = compact::loadGrid4DirectAVX2(
+                                        multi_scale::kIQ1SPack32.data(),
                                         idx_c(0), idx_c(1), idx_c(2), idx_c(3),
-                                        idx_c(4), idx_c(5), idx_c(6), idx_c(7),
-                                        lo, hi);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), lo);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), hi);
+                                        idx_c(4), idx_c(5), idx_c(6), idx_c(7));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), _mm256_and_si256(pk, m03));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), _mm256_and_si256(_mm256_srli_epi16(pk, 4), m03));
                                 };
                                 dec_q.template operator()<0>();
                                 dec_q.template operator()<1>();
@@ -1632,11 +1942,12 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
     /** @brief Zero-spill 4-row x 16-col AVX2 consumer for all Single-Scale codebooks (all unconditionally -128 safe). */
     template <CPUProjectionNumericalPolicy Policy, SingleDotModeAVX2 DotMode, int Center,
               bool HasMin, bool ExactMultiScaleFP, bool UseQ5Sum, int R, bool FusedBpt = false>
-    LLAMINAR_AVX2_PANEL_EXACT_INLINE inline void consumeSingleScaleQuarterTileAVX2(
+    LLAMINAR_AVX2_PANEL_EXACT_NOINLINE void consumeSingleScaleQuarterTileAVX2(
         const SingleScaleQuarterPanelBlockAVX2 *qp_panel,
         int panel_len,
         const Q8_1Block *const *row_ptrs,
         const float *const *scale_ptrs,
+        const int16_t *const *q5_sum_ptrs,
         int kb_begin,
         float (*dst_buf)[kPanelChunkCols],
         int col_base,
@@ -1656,22 +1967,36 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             (void)k_tile_bpt;
             (void)append_zero_tail;
         }
+        if constexpr (!UseQ5Sum)
+            (void)q5_sum_ptrs;
+        constexpr bool kPrecomputeSsa =
+            HasMin && !ExactMultiScaleFP && (Policy == CPUProjectionNumericalPolicy::BackendNative);
+        constexpr bool kPrecomputeSf =
+            HasMin && (ExactMultiScaleFP || (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert));
         const Q8_1Block *a[R];
         float sa_tile[R][kMaxPanelDepth];
+        [[maybe_unused]] float ssa_tile[kPrecomputeSsa ? R : 1][kPrecomputeSsa ? kMaxPanelDepth : 1];
+        [[maybe_unused]] float sf_tile[kPrecomputeSf ? R : 1][kPrecomputeSf ? kMaxPanelDepth : 1];
+        [[maybe_unused]] int32_t bias_tile[(Center != 0) ? R : 1][(Center != 0) ? kMaxPanelDepth : 1];
 #pragma GCC unroll 4
         for (int r = 0; r < R; ++r)
         {
             a[r] = row_ptrs[r] + kb_begin;
-            if (scale_ptrs && scale_ptrs[r])
+            const int16_t *const q5p = UseQ5Sum ? (q5_sum_ptrs[r] + kb_begin) : nullptr;
+            const float *const sp = (scale_ptrs && scale_ptrs[r]) ? (scale_ptrs[r] + kb_begin) : nullptr;
+            for (int bi = 0; bi < panel_len; ++bi)
             {
-                const float *const sp = scale_ptrs[r] + kb_begin;
-                for (int bi = 0; bi < panel_len; ++bi)
-                    sa_tile[r][bi] = sp[bi];
-            }
-            else
-            {
-                for (int bi = 0; bi < panel_len; ++bi)
-                    sa_tile[r][bi] = nativeQuantisedFP16ScaleToFP32(a[r][bi].d);
+                const float sa = sp ? sp[bi] : nativeQuantisedFP16ScaleToFP32(a[r][bi].d);
+                sa_tile[r][bi] = sa;
+                if constexpr (kPrecomputeSsa)
+                    ssa_tile[r][bi] = static_cast<float>(a[r][bi].sum_qs) * sa;
+                if constexpr (kPrecomputeSf)
+                    sf_tile[r][bi] = static_cast<float>(static_cast<int>(a[r][bi].sum_qs));
+                if constexpr (Center != 0)
+                {
+                    const int sum_val = UseQ5Sum ? static_cast<int>(q5p[bi]) : static_cast<int>(a[r][bi].sum_qs);
+                    bias_tile[r][bi] = Center * sum_val;
+                }
             }
         }
         const bool load_init = (!FusedBpt) && (mode == PanelAccumModeAVX2::Accumulate);
@@ -1775,7 +2100,6 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                         _mm256_store_si256(reinterpret_cast<__m256i *>(d_lo1[r]), _mm256_madd_epi16(s1[r], ones));
                     }
                 }
-                epilogueFenceAVX2();
                 {
                     __m256i s0[R], s1[R];
                     {
@@ -1817,7 +2141,69 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                     }
                 }
             }
-            else // U7_8wd (IQ2_XXS, IQ3_XXS): unsigned [2..126], 2*126*128 = 32,256 <= 32,767 (exact even at -128!), 13 YMMs, 0 spills!
+            else if constexpr (DotMode == SingleDotModeAVX2::U6_4wd_Half2)
+            {
+                // Halved IQ3_XXS [1..63] (+32 bias): 2*2*63*128 = 32,256 <= 32,767 (unconditionally -128 safe!).
+                alignas(32) int32_t d_tmp0[R][8], d_tmp1[R][8];
+                auto run_pair = [&](auto p_begin_c, auto pair_idx_c) noexcept {
+                    constexpr int p_begin = decltype(p_begin_c)::value;
+                    constexpr int pair_idx = decltype(pair_idx_c)::value;
+                    __m256i s0[R], s1[R];
+                    {
+                        const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[p_begin][0]));
+                        const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[p_begin][1]));
+#pragma GCC unroll 4
+                        for (int r = 0; r < R; ++r)
+                        {
+                            const __m256i va = _mm256_set1_epi32(nativeActivationWord(a[r][bi], p_begin * 4));
+                            s0[r] = _mm256_maddubs_epi16(w0, va);
+                            s1[r] = _mm256_maddubs_epi16(w1, va);
+                        }
+                        pinAccPairsAVX2<R>(s0, s1);
+                    }
+                    {
+                        const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[p_begin + 1][0]));
+                        const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[p_begin + 1][1]));
+#pragma GCC unroll 4
+                        for (int r = 0; r < R; ++r)
+                        {
+                            const __m256i va = _mm256_set1_epi32(nativeActivationWord(a[r][bi], (p_begin + 1) * 4));
+                            s0[r] = _mm256_add_epi16(s0[r], _mm256_maddubs_epi16(w0, va));
+                            s1[r] = _mm256_add_epi16(s1[r], _mm256_maddubs_epi16(w1, va));
+                        }
+                        pinAccPairsAVX2<R>(s0, s1);
+                    }
+                    const __m256i ones = _mm256_set1_epi16(1);
+#pragma GCC unroll 4
+                    for (int r = 0; r < R; ++r)
+                    {
+                        const __m256i v0 = _mm256_madd_epi16(s0[r], ones);
+                        const __m256i v1 = _mm256_madd_epi16(s1[r], ones);
+                        if constexpr (pair_idx == 0)
+                        {
+                            _mm256_store_si256(reinterpret_cast<__m256i *>(d_tmp0[r]), v0);
+                            _mm256_store_si256(reinterpret_cast<__m256i *>(d_tmp1[r]), v1);
+                        }
+                        else if constexpr (pair_idx < 3)
+                        {
+                            _mm256_store_si256(reinterpret_cast<__m256i *>(d_tmp0[r]),
+                                _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d_tmp0[r])), v0));
+                            _mm256_store_si256(reinterpret_cast<__m256i *>(d_tmp1[r]),
+                                _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d_tmp1[r])), v1));
+                        }
+                        else
+                        {
+                            d0[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d_tmp0[r])), v0);
+                            d1[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d_tmp1[r])), v1);
+                        }
+                    }
+                };
+                run_pair(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+                run_pair(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+                run_pair(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+                run_pair(std::integral_constant<int, 6>{}, std::integral_constant<int, 3>{});
+            }
+            else // U7_8wd (IQ2_XXS): unsigned [21..107], 2*107*128 = 27,392 <= 32,767 (exact even at -128!), 13 YMMs, 0 spills!
             {
                 const __m256i ones = _mm256_set1_epi16(1);
                 {
@@ -1848,14 +2234,6 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 }
             }
 
-            epilogueFenceAVX2();
-            [[maybe_unused]] int q5_sums[R];
-            if constexpr (UseQ5Sum)
-            {
-#pragma GCC unroll 4
-                for (int r = 0; r < R; ++r)
-                    q5_sums[r] = q5::sumQ8(a[r][bi].qs);
-            }
             const __m256 s0 = _mm256_load_ps(blk.scale[0]);
             const __m256 s1 = _mm256_load_ps(blk.scale[1]);
             [[maybe_unused]] __m256 m0{}, m1{};
@@ -1867,42 +2245,42 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
 #pragma GCC unroll 4
             for (int r = 0; r < R; ++r)
             {
-                const Q8_1Block &act = a[r][bi];
-                const float sa = sa_tile[r][bi];
+                const __m256 va = _mm256_set1_ps(sa_tile[r][bi]);
                 __m256i dot0 = d0[r];
                 __m256i dot1 = d1[r];
                 if constexpr (Center != 0)
                 {
-                    const int sum_val = UseQ5Sum ? q5_sums[r] : static_cast<int>(act.sum_qs);
-                    const __m256i bias = _mm256_set1_epi32(Center * sum_val);
+                    const __m256i bias = _mm256_set1_epi32(bias_tile[r][bi]);
                     dot0 = _mm256_sub_epi32(dot0, bias);
                     dot1 = _mm256_sub_epi32(dot1, bias);
                 }
+                if constexpr (DotMode == SingleDotModeAVX2::U6_4wd_Half2)
+                {
+                    dot0 = _mm256_slli_epi32(dot0, 1);
+                    dot1 = _mm256_slli_epi32(dot1, 1);
+                }
+                const __m256 fdot0 = _mm256_cvtepi32_ps(dot0);
+                const __m256 fdot1 = _mm256_cvtepi32_ps(dot1);
                 const __m256 prev0 = _mm256_load_ps(fp_buf[r][0]);
                 const __m256 prev1 = _mm256_load_ps(fp_buf[r][1]);
                 if constexpr (ExactMultiScaleFP)
                 {
-                    const __m256 va = _mm256_set1_ps(sa);
-                    __m256 c0v = persistRoundedAVX2(
-                        _mm256_mul_ps(persistRoundedAVX2(_mm256_mul_ps(va, s0)), _mm256_cvtepi32_ps(dot0)));
-                    __m256 c1v = persistRoundedAVX2(
-                        _mm256_mul_ps(persistRoundedAVX2(_mm256_mul_ps(va, s1)), _mm256_cvtepi32_ps(dot1)));
+                    __m256 c0v = _mm256_mul_ps(_mm256_mul_ps(va, s0), fdot0);
+                    __m256 c1v = _mm256_mul_ps(_mm256_mul_ps(va, s1), fdot1);
                     if constexpr (HasMin)
                     {
-                        const __m256 sum_f = _mm256_set1_ps(static_cast<float>(static_cast<int>(act.sum_qs)));
-                        const __m256 k0 = persistRoundedAVX2(
-                            _mm256_mul_ps(persistRoundedAVX2(_mm256_mul_ps(va, _mm256_load_ps(blk.min[0]))), sum_f));
-                        const __m256 k1 = persistRoundedAVX2(
-                            _mm256_mul_ps(persistRoundedAVX2(_mm256_mul_ps(va, _mm256_load_ps(blk.min[1]))), sum_f));
+                        const __m256 sum_f = _mm256_set1_ps(sf_tile[r][bi]);
+                        const __m256 k0 = _mm256_mul_ps(_mm256_mul_ps(va, _mm256_load_ps(blk.min[0])), sum_f);
+                        const __m256 k1 = _mm256_mul_ps(_mm256_mul_ps(va, _mm256_load_ps(blk.min[1])), sum_f);
                         if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                         {
-                            c0v = persistRoundedAVX2(addOrderedAVX2(c0v, k0));
-                            c1v = persistRoundedAVX2(addOrderedAVX2(c1v, k1));
+                            c0v = addOrderedAVX2(c0v, k0);
+                            c1v = addOrderedAVX2(c1v, k1);
                         }
                         else
                         {
-                            c0v = persistRoundedAVX2(_mm256_add_ps(c0v, k0));
-                            c1v = persistRoundedAVX2(_mm256_add_ps(c1v, k1));
+                            c0v = _mm256_add_ps(c0v, k0);
+                            c1v = _mm256_add_ps(c1v, k1);
                         }
                     }
                     if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
@@ -1918,20 +2296,43 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 }
                 else if constexpr (HasMin)
                 {
-                    _mm256_store_ps(fp_buf[r][0],
-                        accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(prev0, dot0, s0, act.sum_qs, m0, sa));
-                    _mm256_store_ps(fp_buf[r][1],
-                        accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(prev1, dot1, s1, act.sum_qs, m1, sa));
+                    if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        const __m256 sum_f = _mm256_set1_ps(sf_tile[r][bi]);
+                        const __m256 c0 = addOrderedAVX2(
+                            _mm256_mul_ps(_mm256_mul_ps(va, s0), fdot0),
+                            _mm256_mul_ps(_mm256_mul_ps(va, m0), sum_f));
+                        const __m256 c1 = addOrderedAVX2(
+                            _mm256_mul_ps(_mm256_mul_ps(va, s1), fdot1),
+                            _mm256_mul_ps(_mm256_mul_ps(va, m1), sum_f));
+                        _mm256_store_ps(fp_buf[r][0], addOrderedAVX2(prev0, c0));
+                        _mm256_store_ps(fp_buf[r][1], addOrderedAVX2(prev1, c1));
+                    }
+                    else
+                    {
+                        const __m256 vssa = _mm256_set1_ps(ssa_tile[r][bi]);
+                        __m256 a0 = _mm256_fmadd_ps(fdot0, _mm256_mul_ps(va, s0), prev0);
+                        a0 = _mm256_fmadd_ps(vssa, m0, a0);
+                        _mm256_store_ps(fp_buf[r][0], a0);
+                        __m256 a1 = _mm256_fmadd_ps(fdot1, _mm256_mul_ps(va, s1), prev1);
+                        a1 = _mm256_fmadd_ps(vssa, m1, a1);
+                        _mm256_store_ps(fp_buf[r][1], a1);
+                    }
                 }
                 else
                 {
-                    _mm256_store_ps(fp_buf[r][0],
-                        accumulateSingleScaleBlockAVX2Static<Policy>(prev0, dot0, s0, sa));
-                    _mm256_store_ps(fp_buf[r][1],
-                        accumulateSingleScaleBlockAVX2Static<Policy>(prev1, dot1, s1, sa));
+                    if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        _mm256_store_ps(fp_buf[r][0], addOrderedAVX2(prev0, _mm256_mul_ps(_mm256_mul_ps(va, s0), fdot0)));
+                        _mm256_store_ps(fp_buf[r][1], addOrderedAVX2(prev1, _mm256_mul_ps(_mm256_mul_ps(va, s1), fdot1)));
+                    }
+                    else
+                    {
+                        _mm256_store_ps(fp_buf[r][0], _mm256_fmadd_ps(fdot0, _mm256_mul_ps(va, s0), prev0));
+                        _mm256_store_ps(fp_buf[r][1], _mm256_fmadd_ps(fdot1, _mm256_mul_ps(va, s1), prev1));
+                    }
                 }
             }
-            epilogueFenceAVX2();
             if constexpr (FusedBpt)
             {
                 ++in_tile;
@@ -2039,6 +2440,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         int panel_len,
         const Q8_1Block *const *row_ptrs,
         const float *const *scale_ptrs,
+        const int16_t *const *q5_sum_ptrs,
         int strip_rows,
         int kb_begin,
         float (*dst_buf)[kPanelChunkCols],
@@ -2058,22 +2460,403 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                     _mm_prefetch(reinterpret_cast<const char *>(row_ptrs[pr] + kb_begin), _MM_HINT_T0);
             }
             consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 4, FusedBpt>(
-                panel_q, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
+                panel_q, panel_len, row_ptrs + r,
+                scale_ptrs ? (scale_ptrs + r) : nullptr,
+                q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
                 kb_begin, dst_buf + r, col_base, mode, is_first_group, k_tile_bpt, append_zero_tail);
         }
         const int rem = strip_rows - r;
         if (rem == 3)
             consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 3, FusedBpt>(
-                panel_q, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
+                panel_q, panel_len, row_ptrs + r,
+                scale_ptrs ? (scale_ptrs + r) : nullptr,
+                q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
                 kb_begin, dst_buf + r, col_base, mode, is_first_group, k_tile_bpt, append_zero_tail);
         else if (rem == 2)
             consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 2, FusedBpt>(
-                panel_q, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
+                panel_q, panel_len, row_ptrs + r,
+                scale_ptrs ? (scale_ptrs + r) : nullptr,
+                q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
                 kb_begin, dst_buf + r, col_base, mode, is_first_group, k_tile_bpt, append_zero_tail);
         else if (rem == 1)
             consumeSingleScaleQuarterTileAVX2<Policy, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, 1, FusedBpt>(
-                panel_q, panel_len, row_ptrs + r, scale_ptrs ? (scale_ptrs + r) : nullptr,
+                panel_q, panel_len, row_ptrs + r,
+                scale_ptrs ? (scale_ptrs + r) : nullptr,
+                q5_sum_ptrs ? (q5_sum_ptrs + r) : nullptr,
                 kb_begin, dst_buf + r, col_base, mode, is_first_group, k_tile_bpt, append_zero_tail);
+    }
+
+    template <CPUProjectionNumericalPolicy Policy, SingleDotModeAVX2 DotMode, bool HasBias,
+              bool HasMin, bool ExactMultiScaleFP, bool FusedBpt = false>
+    LLAMINAR_AVX2_PANEL_EXACT_NOINLINE void consumeSingleScaleQuarterTilePrepackedAVX2(
+        const SingleScaleQuarterPanelBlockAVX2 *qp_panel,
+        int panel_len,
+        const int32_t (*a_tile)[4][8],
+        const float (*sa_tile)[4],
+        const int32_t (*b0_tile)[4],
+        const float (*ssa_tile)[4],
+        const float (*sf_tile)[4],
+        float (*dst_buf)[kPanelChunkCols],
+        int col_base,
+        PanelAccumModeAVX2 mode,
+        bool is_first_group = true,
+        int k_tile_bpt = 0,
+        bool append_zero_tail = false) noexcept
+    {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+        if constexpr (!FusedBpt)
+        {
+            (void)is_first_group;
+            (void)k_tile_bpt;
+            (void)append_zero_tail;
+        }
+        if constexpr (!HasBias)
+            (void)b0_tile;
+        const bool load_init = (!FusedBpt) && (mode == PanelAccumModeAVX2::Accumulate);
+        alignas(32) float fp_buf[4][2][8];
+        alignas(32) float tot_buf[FusedBpt ? 4 : 1][2][8];
+        alignas(32) int32_t dtmp[4][2][8];
+#pragma GCC unroll 4
+        for (int r = 0; r < 4; ++r)
+        {
+            _mm256_store_ps(fp_buf[r][0], load_init ? _mm256_loadu_ps(dst_buf[r] + col_base + 0) : _mm256_setzero_ps());
+            _mm256_store_ps(fp_buf[r][1], load_init ? _mm256_loadu_ps(dst_buf[r] + col_base + 8) : _mm256_setzero_ps());
+            if constexpr (FusedBpt)
+            {
+                if (!is_first_group)
+                {
+                    _mm256_store_ps(tot_buf[r][0], _mm256_loadu_ps(dst_buf[r] + col_base + 0));
+                    _mm256_store_ps(tot_buf[r][1], _mm256_loadu_ps(dst_buf[r] + col_base + 8));
+                }
+            }
+        }
+        [[maybe_unused]] bool tot_init = !is_first_group;
+        [[maybe_unused]] int in_tile = 0;
+        const __m256i ones = _mm256_set1_epi16(1);
+
+        for (int bi = 0; bi < panel_len; ++bi)
+        {
+            const auto &blk = qp_panel[bi];
+            __m256i d0[4], d1[4];
+
+            auto run_groups_i16 = [&](int g0, int g1, __m256i (&out0)[4], __m256i (&out1)[4])
+                __attribute__((always_inline)) {
+                __m256i s0[4], s1[4];
+                {
+                    const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g0][0]));
+                    const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g0][1]));
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const __m256i va = _mm256_set1_epi32(a_tile[bi][r][g0]);
+                        s0[r] = _mm256_maddubs_epi16(w0, va);
+                        s1[r] = _mm256_maddubs_epi16(w1, va);
+                    }
+                }
+                for (int g = g0 + 1; g < g1; ++g)
+                {
+                    const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g][0]));
+                    const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g][1]));
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const __m256i va = _mm256_set1_epi32(a_tile[bi][r][g]);
+                        s0[r] = _mm256_add_epi16(s0[r], _mm256_maddubs_epi16(w0, va));
+                        s1[r] = _mm256_add_epi16(s1[r], _mm256_maddubs_epi16(w1, va));
+                    }
+                }
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    out0[r] = _mm256_madd_epi16(s0[r], ones);
+                    out1[r] = _mm256_madd_epi16(s1[r], ones);
+                }
+            };
+
+            if constexpr (DotMode == SingleDotModeAVX2::U4_1wd)
+            {
+                run_groups_i16(0, 8, d0, d1);
+            }
+            else if constexpr (DotMode == SingleDotModeAVX2::U5_2wd)
+            {
+                run_groups_i16(0, 4, d0, d1);
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][0]), d0[r]);
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][1]), d1[r]);
+                }
+                run_groups_i16(4, 8, d0, d1);
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    d0[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][0])), d0[r]);
+                    d1[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][1])), d1[r]);
+                }
+            }
+            else if constexpr (DotMode == SingleDotModeAVX2::U6_4wd_Half2)
+            {
+                run_groups_i16(0, 2, d0, d1);
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][0]), d0[r]);
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][1]), d1[r]);
+                }
+                run_groups_i16(2, 4, d0, d1);
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][0]),
+                        _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][0])), d0[r]));
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][1]),
+                        _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][1])), d1[r]));
+                }
+                run_groups_i16(4, 6, d0, d1);
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][0]),
+                        _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][0])), d0[r]));
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][1]),
+                        _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][1])), d1[r]));
+                }
+                run_groups_i16(6, 8, d0, d1);
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    d0[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][0])), d0[r]);
+                    d1[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][1])), d1[r]);
+                }
+            }
+            else // U7_8wd
+            {
+                {
+                    const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[0][0]));
+                    const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[0][1]));
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const __m256i va = _mm256_set1_epi32(a_tile[bi][r][0]);
+                        d0[r] = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, va), ones);
+                        d1[r] = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, va), ones);
+                    }
+                }
+#pragma GCC unroll 7
+                for (int g = 1; g < 8; ++g)
+                {
+                    const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g][0]));
+                    const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g][1]));
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const __m256i va = _mm256_set1_epi32(a_tile[bi][r][g]);
+                        d0[r] = _mm256_add_epi32(d0[r], _mm256_madd_epi16(_mm256_maddubs_epi16(w0, va), ones));
+                        d1[r] = _mm256_add_epi32(d1[r], _mm256_madd_epi16(_mm256_maddubs_epi16(w1, va), ones));
+                    }
+                }
+            }
+
+            const __m256 s0 = _mm256_load_ps(blk.scale[0]);
+            const __m256 s1 = _mm256_load_ps(blk.scale[1]);
+            [[maybe_unused]] __m256 m0{}, m1{};
+            if constexpr (HasMin && !ExactMultiScaleFP)
+            {
+                m0 = _mm256_load_ps(blk.min[0]);
+                m1 = _mm256_load_ps(blk.min[1]);
+            }
+#pragma GCC unroll 4
+            for (int r = 0; r < 4; ++r)
+            {
+                const __m256 va = _mm256_set1_ps(sa_tile[bi][r]);
+                __m256i dot0 = d0[r];
+                __m256i dot1 = d1[r];
+                if constexpr (HasBias)
+                {
+                    const __m256i bias = _mm256_set1_epi32(b0_tile[bi][r]);
+                    dot0 = _mm256_sub_epi32(dot0, bias);
+                    dot1 = _mm256_sub_epi32(dot1, bias);
+                }
+                if constexpr (DotMode == SingleDotModeAVX2::U6_4wd_Half2)
+                {
+                    dot0 = _mm256_slli_epi32(dot0, 1);
+                    dot1 = _mm256_slli_epi32(dot1, 1);
+                }
+                const __m256 fdot0 = _mm256_cvtepi32_ps(dot0);
+                const __m256 fdot1 = _mm256_cvtepi32_ps(dot1);
+                const __m256 prev0 = _mm256_load_ps(fp_buf[r][0]);
+                const __m256 prev1 = _mm256_load_ps(fp_buf[r][1]);
+                if constexpr (ExactMultiScaleFP)
+                {
+                    __m256 c0v = _mm256_mul_ps(_mm256_mul_ps(va, s0), fdot0);
+                    __m256 c1v = _mm256_mul_ps(_mm256_mul_ps(va, s1), fdot1);
+                    if constexpr (HasMin)
+                    {
+                        const __m256 sum_f = _mm256_set1_ps(sf_tile[bi][r]);
+                        const __m256 k0 = _mm256_mul_ps(_mm256_mul_ps(va, _mm256_load_ps(blk.min[0])), sum_f);
+                        const __m256 k1 = _mm256_mul_ps(_mm256_mul_ps(va, _mm256_load_ps(blk.min[1])), sum_f);
+                        if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                        {
+                            c0v = addOrderedAVX2(c0v, k0);
+                            c1v = addOrderedAVX2(c1v, k1);
+                        }
+                        else
+                        {
+                            c0v = _mm256_add_ps(c0v, k0);
+                            c1v = _mm256_add_ps(c1v, k1);
+                        }
+                    }
+                    if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        _mm256_store_ps(fp_buf[r][0], addOrderedAVX2(prev0, c0v));
+                        _mm256_store_ps(fp_buf[r][1], addOrderedAVX2(prev1, c1v));
+                    }
+                    else
+                    {
+                        _mm256_store_ps(fp_buf[r][0], _mm256_add_ps(prev0, c0v));
+                        _mm256_store_ps(fp_buf[r][1], _mm256_add_ps(prev1, c1v));
+                    }
+                }
+                else if constexpr (HasMin)
+                {
+                    if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        const __m256 sum_f = _mm256_set1_ps(sf_tile[bi][r]);
+                        const __m256 c0 = addOrderedAVX2(
+                            _mm256_mul_ps(_mm256_mul_ps(va, s0), fdot0),
+                            _mm256_mul_ps(_mm256_mul_ps(va, m0), sum_f));
+                        const __m256 c1 = addOrderedAVX2(
+                            _mm256_mul_ps(_mm256_mul_ps(va, s1), fdot1),
+                            _mm256_mul_ps(_mm256_mul_ps(va, m1), sum_f));
+                        _mm256_store_ps(fp_buf[r][0], addOrderedAVX2(prev0, c0));
+                        _mm256_store_ps(fp_buf[r][1], addOrderedAVX2(prev1, c1));
+                    }
+                    else
+                    {
+                        const __m256 vssa = _mm256_set1_ps(ssa_tile[bi][r]);
+                        __m256 a0 = _mm256_fmadd_ps(fdot0, _mm256_mul_ps(va, s0), prev0);
+                        a0 = _mm256_fmadd_ps(vssa, m0, a0);
+                        _mm256_store_ps(fp_buf[r][0], a0);
+                        __m256 a1 = _mm256_fmadd_ps(fdot1, _mm256_mul_ps(va, s1), prev1);
+                        a1 = _mm256_fmadd_ps(vssa, m1, a1);
+                        _mm256_store_ps(fp_buf[r][1], a1);
+                    }
+                }
+                else
+                {
+                    if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        _mm256_store_ps(fp_buf[r][0], addOrderedAVX2(prev0, _mm256_mul_ps(_mm256_mul_ps(va, s0), fdot0)));
+                        _mm256_store_ps(fp_buf[r][1], addOrderedAVX2(prev1, _mm256_mul_ps(_mm256_mul_ps(va, s1), fdot1)));
+                    }
+                    else
+                    {
+                        _mm256_store_ps(fp_buf[r][0], _mm256_fmadd_ps(fdot0, _mm256_mul_ps(va, s0), prev0));
+                        _mm256_store_ps(fp_buf[r][1], _mm256_fmadd_ps(fdot1, _mm256_mul_ps(va, s1), prev1));
+                    }
+                }
+            }
+            if constexpr (FusedBpt)
+            {
+                ++in_tile;
+                if (in_tile == k_tile_bpt || bi + 1 == panel_len)
+                {
+                    const __m256 vzero = _mm256_setzero_ps();
+                    if (!tot_init)
+                    {
+#pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r)
+                        {
+                            _mm256_store_ps(tot_buf[r][0], _mm256_load_ps(fp_buf[r][0]));
+                            _mm256_store_ps(tot_buf[r][1], _mm256_load_ps(fp_buf[r][1]));
+                            _mm256_store_ps(fp_buf[r][0], vzero);
+                            _mm256_store_ps(fp_buf[r][1], vzero);
+                        }
+                        tot_init = true;
+                    }
+                    else
+                    {
+#pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r)
+                        {
+                            const __m256 p0 = _mm256_load_ps(tot_buf[r][0]);
+                            const __m256 p1 = _mm256_load_ps(tot_buf[r][1]);
+                            const __m256 c0 = _mm256_load_ps(fp_buf[r][0]);
+                            const __m256 c1 = _mm256_load_ps(fp_buf[r][1]);
+                            if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                            {
+                                _mm256_store_ps(tot_buf[r][0], addOrderedAVX2(p0, c0));
+                                _mm256_store_ps(tot_buf[r][1], addOrderedAVX2(p1, c1));
+                            }
+                            else
+                            {
+                                _mm256_store_ps(tot_buf[r][0], _mm256_add_ps(p0, c0));
+                                _mm256_store_ps(tot_buf[r][1], _mm256_add_ps(p1, c1));
+                            }
+                            _mm256_store_ps(fp_buf[r][0], vzero);
+                            _mm256_store_ps(fp_buf[r][1], vzero);
+                        }
+                    }
+                    in_tile = 0;
+                }
+            }
+        }
+
+        if constexpr (FusedBpt)
+        {
+            const __m256 vzero = _mm256_setzero_ps();
+#pragma GCC unroll 4
+            for (int r = 0; r < 4; ++r)
+            {
+                __m256 o0 = _mm256_load_ps(tot_buf[r][0]);
+                __m256 o1 = _mm256_load_ps(tot_buf[r][1]);
+                if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                {
+                    if (append_zero_tail)
+                    {
+                        o0 = addOrderedAVX2(o0, vzero);
+                        o1 = addOrderedAVX2(o1, vzero);
+                    }
+                }
+                _mm256_storeu_ps(dst_buf[r] + col_base + 0, o0);
+                _mm256_storeu_ps(dst_buf[r] + col_base + 8, o1);
+            }
+            return;
+        }
+
+        if (mode == PanelAccumModeAVX2::FoldOrdered)
+        {
+#pragma GCC unroll 4
+            for (int r = 0; r < 4; ++r)
+            {
+                const __m256 prev0 = _mm256_loadu_ps(dst_buf[r] + col_base + 0);
+                const __m256 prev1 = _mm256_loadu_ps(dst_buf[r] + col_base + 8);
+                const __m256 cur0 = _mm256_load_ps(fp_buf[r][0]);
+                const __m256 cur1 = _mm256_load_ps(fp_buf[r][1]);
+                if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                {
+                    _mm256_storeu_ps(dst_buf[r] + col_base + 0, addOrderedAVX2(prev0, cur0));
+                    _mm256_storeu_ps(dst_buf[r] + col_base + 8, addOrderedAVX2(prev1, cur1));
+                }
+                else
+                {
+                    _mm256_storeu_ps(dst_buf[r] + col_base + 0, _mm256_add_ps(prev0, cur0));
+                    _mm256_storeu_ps(dst_buf[r] + col_base + 8, _mm256_add_ps(prev1, cur1));
+                }
+            }
+        }
+        else
+        {
+#pragma GCC unroll 4
+            for (int r = 0; r < 4; ++r)
+            {
+                _mm256_storeu_ps(dst_buf[r] + col_base + 0, _mm256_load_ps(fp_buf[r][0]));
+                _mm256_storeu_ps(dst_buf[r] + col_base + 8, _mm256_load_ps(fp_buf[r][1]));
+            }
+        }
     }
 
     template <PanelCodebookKindAVX2 Kind>
@@ -2088,7 +2871,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         int bpt,
         const float *const *scale_ptrs,
         int kb_range_start = 0,
-        int cols_in_chunk = kPanelChunkCols) noexcept
+        int cols_in_chunk = kPanelChunkCols,
+        const int16_t *const *q5_sum_ptrs = nullptr,
+        const PrepackedAVX2InputView *prepacked_a = nullptr) noexcept
     {
         constexpr SingleDotModeAVX2 DotMode =
             (Kind == PanelCodebookKindAVX2::Q4_K ||
@@ -2101,6 +2886,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
              Kind == PanelCodebookKindAVX2::Q5_1 ||
              Kind == PanelCodebookKindAVX2::MXFP4 ||
              Kind == PanelCodebookKindAVX2::IQ3_S)   ? SingleDotModeAVX2::U5_2wd :
+            (Kind == PanelCodebookKindAVX2::IQ3_XXS) ? SingleDotModeAVX2::U6_4wd_Half2 :
                                                        SingleDotModeAVX2::U7_8wd;
         constexpr int Center =
             (Kind == PanelCodebookKindAVX2::Q4_0)    ? 8  :
@@ -2109,8 +2895,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             (Kind == PanelCodebookKindAVX2::Q2_0)    ? 1  :
             (Kind == PanelCodebookKindAVX2::IQ1_S)   ? 1  :
             (Kind == PanelCodebookKindAVX2::IQ3_S)   ? 16 :
-            (Kind == PanelCodebookKindAVX2::IQ3_XXS ||
-             Kind == PanelCodebookKindAVX2::IQ2_XXS) ? 64 : 0;
+            (Kind == PanelCodebookKindAVX2::IQ3_XXS) ? 32 :
+            (Kind == PanelCodebookKindAVX2::IQ2_XXS) ? 64 : 0;
         constexpr bool HasMin =
             (Kind == PanelCodebookKindAVX2::Q4_K ||
              Kind == PanelCodebookKindAVX2::Q5_K ||
@@ -2123,29 +2909,74 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
              Kind == PanelCodebookKindAVX2::IQ1_S);
         constexpr bool UseQ5Sum = (Kind == PanelCodebookKindAVX2::Q5_0);
 
+        const bool ordered = (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
+        const bool need_ssa = HasMin && !ExactMultiScaleFP && !ordered;
+        const bool need_sf = HasMin && (ExactMultiScaleFP || ordered);
+        const bool use_prepacked =
+            (prepacked_a != nullptr &&
+             prepacked_a->a_q8 != nullptr &&
+             prepacked_a->sa != nullptr &&
+             !prepacked_a->packed_dual_scale &&
+             prepacked_a->total_rows >= strip_rows &&
+             prepacked_a->k_blocks >= k_blocks &&
+             (Center == 0 || (prepacked_a->packed_center == Center &&
+                              prepacked_a->bias0 != nullptr &&
+                              prepacked_a->packed_q5_sum == UseQ5Sum)) &&
+             (!need_ssa || prepacked_a->ssa != nullptr) &&
+             (!need_sf || prepacked_a->sf != nullptr));
+
         const auto &cache = detectedCacheSizesAVX2();
         const auto plan = computeAVX2CacheTilingPlan(
             cache, k_blocks - kb_range_start,
             /*is_dual_scale=*/false, /*is_wide_panel_block=*/false,
             /*is_q8_direct=*/false, isAVX2SmtContended());
-        const int slice_depth = std::clamp(plan.k_slice_depth, 8, kMaxPanelDepth);
+        const int slice_depth = (use_prepacked && cache.l1d_bytes >= size_t{32u * 1024u})
+            ? std::min(kMaxPanelDepth, std::max(16, plan.k_slice_depth))
+            : std::clamp(plan.k_slice_depth, 8, kMaxPanelDepth);
         const size_t eff_l2 = std::max<size_t>(size_t{128u * 1024u}, cache.l2_bytes);
         const size_t per_row_slice_bytes = static_cast<size_t>(slice_depth) * 40u + static_cast<size_t>(kPanelChunkCols) * sizeof(float);
         const int slice_l2_band = (static_cast<int>((eff_l2 / 2u) / per_row_slice_bytes) / 4) * 4;
-        const int outer_band = std::clamp(slice_l2_band, std::max(8, plan.outer_band_rows), 512);
+        const int outer_band = (std::clamp(slice_l2_band, std::max(8, plan.outer_band_rows), 512) / 4) * 4;
         const int pf_blocks = plan.prefetch_blocks;
         const int active_qps = std::clamp((cols_in_chunk + 15) / 16, 1, 4);
         const int active_cols = active_qps * 16;
 
         bool use_gather = false;
-        if constexpr (Kind == PanelCodebookKindAVX2::IQ3_S || Kind == PanelCodebookKindAVX2::IQ3_XXS)
+        if constexpr (Kind == PanelCodebookKindAVX2::IQ3_S ||
+                      Kind == PanelCodebookKindAVX2::IQ3_XXS ||
+                      Kind == PanelCodebookKindAVX2::IQ2_XXS ||
+                      Kind == PanelCodebookKindAVX2::IQ1_S)
+        {
             use_gather = avx2_cache_plan::fastAVX2GatherCaps().fast_gather32;
-        else if constexpr (Kind == PanelCodebookKindAVX2::IQ1_S)
-            use_gather = avx2_cache_plan::fastAVX2GatherCaps().fast_gather64;
+        }
+
+        const int16_t *const *eff_q5_ptrs = q5_sum_ptrs;
+        if constexpr (UseQ5Sum)
+        {
+            if (!use_prepacked && !eff_q5_ptrs)
+            {
+                thread_local std::vector<int16_t> fallback_q5_sums;
+                thread_local std::vector<const int16_t *> fallback_q5_ptrs;
+                const size_t total_row_kb = static_cast<size_t>(k_blocks);
+                const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
+                if (fallback_q5_sums.size() < need)
+                    fallback_q5_sums.resize(need);
+                if (fallback_q5_ptrs.size() < static_cast<size_t>(strip_rows))
+                    fallback_q5_ptrs.resize(static_cast<size_t>(strip_rows));
+                for (int r = 0; r < strip_rows; ++r)
+                {
+                    int16_t *dst = fallback_q5_sums.data() + static_cast<size_t>(r) * total_row_kb;
+                    const Q8_1Block *src = row_ptrs[r];
+                    for (int kb = kb_range_start; kb < k_blocks; ++kb)
+                        dst[kb] = static_cast<int16_t>(q5::sumQ8(src[kb].qs));
+                    fallback_q5_ptrs[static_cast<size_t>(r)] = dst;
+                }
+                eff_q5_ptrs = fallback_q5_ptrs.data();
+            }
+        }
 
         alignas(32) SingleScaleQuarterPanelBlockAVX2 panel_q[kMaxPanelDepth];
         thread_local std::vector<AlignedPanelChunkRowAVX2> ss_part_band_vec;
-        const bool ordered = (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
         const int parts = std::max(1, k_tiles);
         const bool can_fuse_small_bpt =
             (k_tiles > 1 && bpt > 0 && bpt < slice_depth && k_blocks > kb_range_start);
@@ -2153,22 +2984,57 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         for (int r0 = 0; r0 < strip_rows; r0 += outer_band)
         {
             const int rn = std::min(outer_band, strip_rows - r0);
-            const Q8_1Block *const *r_ptrs = row_ptrs + r0;
+            const Q8_1Block *const *r_ptrs = row_ptrs ? (row_ptrs + r0) : nullptr;
             const float *const *s_ptrs = scale_ptrs ? (scale_ptrs + r0) : nullptr;
+            const int16_t *const *q5_ptrs = eff_q5_ptrs ? (eff_q5_ptrs + r0) : nullptr;
             float (*dst_band)[kPanelChunkCols] = out_buf + r0;
+            const int rn_tiles = (rn + 3) / 4;
 
             auto consume_q = [&](int len, int kb_begin, int qp, float (*dst)[kPanelChunkCols], PanelAccumModeAVX2 mode) {
+                if (use_prepacked)
+                {
+                    const size_t pk_stride = static_cast<size_t>(prepacked_a->k_blocks);
+                    for (int t = 0; t < rn_tiles; ++t)
+                    {
+                        const int gt = (r0 / 4) + t + prepacked_a->row_tile_offset;
+                        const size_t blk_off = static_cast<size_t>(gt) * pk_stride + static_cast<size_t>(kb_begin);
+                        const auto *a_t = reinterpret_cast<const int32_t (*)[4][8]>(prepacked_a->a_q8 + blk_off * 32u);
+                        const auto *sa_t = reinterpret_cast<const float (*)[4]>(prepacked_a->sa + blk_off * 4u);
+                        const auto *b0_t = (Center != 0)
+                            ? reinterpret_cast<const int32_t (*)[4]>(prepacked_a->bias0 + blk_off * 4u)
+                            : nullptr;
+                        const auto *ssa_t = need_ssa
+                            ? reinterpret_cast<const float (*)[4]>(prepacked_a->ssa + blk_off * 4u)
+                            : nullptr;
+                        const auto *sf_t = need_sf
+                            ? reinterpret_cast<const float (*)[4]>(prepacked_a->sf + blk_off * 4u)
+                            : nullptr;
+                        if (ordered)
+                        {
+                            consumeSingleScaleQuarterTilePrepackedAVX2<
+                                CPUProjectionNumericalPolicy::GPUAlignedExpert, DotMode, (Center != 0), HasMin, ExactMultiScaleFP>(
+                                panel_q, len, a_t, sa_t, b0_t, ssa_t, sf_t, dst + t * 4, qp * 16, mode);
+                        }
+                        else
+                        {
+                            consumeSingleScaleQuarterTilePrepackedAVX2<
+                                CPUProjectionNumericalPolicy::BackendNative, DotMode, (Center != 0), HasMin, ExactMultiScaleFP>(
+                                panel_q, len, a_t, sa_t, b0_t, ssa_t, sf_t, dst + t * 4, qp * 16, mode);
+                        }
+                    }
+                    return;
+                }
                 if (ordered)
                 {
                     consumeSingleScaleQuarterRowsAVX2<
                         CPUProjectionNumericalPolicy::GPUAlignedExpert, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum>(
-                        panel_q, len, r_ptrs, s_ptrs, rn, kb_begin, dst, qp * 16, mode);
+                        panel_q, len, r_ptrs, s_ptrs, q5_ptrs, rn, kb_begin, dst, qp * 16, mode);
                 }
                 else
                 {
                     consumeSingleScaleQuarterRowsAVX2<
                         CPUProjectionNumericalPolicy::BackendNative, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum>(
-                        panel_q, len, r_ptrs, s_ptrs, rn, kb_begin, dst, qp * 16, mode);
+                        panel_q, len, r_ptrs, s_ptrs, q5_ptrs, rn, kb_begin, dst, qp * 16, mode);
                 }
             };
 
@@ -2186,18 +3052,52 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                     for (int qp = 0; qp < active_qps; ++qp)
                     {
                         packSingleScaleQuarterAVX2<Kind>(packed, chunk, qp, kb, end, pf_blocks, use_gather, panel_q);
-                        if (ordered)
+                        if (use_prepacked)
+                        {
+                            const size_t pk_stride = static_cast<size_t>(prepacked_a->k_blocks);
+                            for (int t = 0; t < rn_tiles; ++t)
+                            {
+                                const int gt = (r0 / 4) + t + prepacked_a->row_tile_offset;
+                                const size_t blk_off = static_cast<size_t>(gt) * pk_stride + static_cast<size_t>(kb);
+                                const auto *a_t = reinterpret_cast<const int32_t (*)[4][8]>(prepacked_a->a_q8 + blk_off * 32u);
+                                const auto *sa_t = reinterpret_cast<const float (*)[4]>(prepacked_a->sa + blk_off * 4u);
+                                const auto *b0_t = (Center != 0)
+                                    ? reinterpret_cast<const int32_t (*)[4]>(prepacked_a->bias0 + blk_off * 4u)
+                                    : nullptr;
+                                const auto *ssa_t = need_ssa
+                                    ? reinterpret_cast<const float (*)[4]>(prepacked_a->ssa + blk_off * 4u)
+                                    : nullptr;
+                                const auto *sf_t = need_sf
+                                    ? reinterpret_cast<const float (*)[4]>(prepacked_a->sf + blk_off * 4u)
+                                    : nullptr;
+                                if (ordered)
+                                {
+                                    consumeSingleScaleQuarterTilePrepackedAVX2<
+                                        CPUProjectionNumericalPolicy::GPUAlignedExpert, DotMode, (Center != 0), HasMin, ExactMultiScaleFP, true>(
+                                        panel_q, end - kb, a_t, sa_t, b0_t, ssa_t, sf_t,
+                                        dst_band + t * 4, qp * 16, PanelAccumModeAVX2::Write, is_first, bpt, append_z);
+                                }
+                                else
+                                {
+                                    consumeSingleScaleQuarterTilePrepackedAVX2<
+                                        CPUProjectionNumericalPolicy::BackendNative, DotMode, (Center != 0), HasMin, ExactMultiScaleFP, true>(
+                                        panel_q, end - kb, a_t, sa_t, b0_t, ssa_t, sf_t,
+                                        dst_band + t * 4, qp * 16, PanelAccumModeAVX2::Write, is_first, bpt, append_z);
+                                }
+                            }
+                        }
+                        else if (ordered)
                         {
                             consumeSingleScaleQuarterRowsAVX2<
                                 CPUProjectionNumericalPolicy::GPUAlignedExpert, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, true>(
-                                panel_q, end - kb, r_ptrs, s_ptrs, rn, kb, dst_band, qp * 16,
+                                panel_q, end - kb, r_ptrs, s_ptrs, q5_ptrs, rn, kb, dst_band, qp * 16,
                                 PanelAccumModeAVX2::Write, is_first, bpt, append_z);
                         }
                         else
                         {
                             consumeSingleScaleQuarterRowsAVX2<
                                 CPUProjectionNumericalPolicy::BackendNative, DotMode, Center, HasMin, ExactMultiScaleFP, UseQ5Sum, true>(
-                                panel_q, end - kb, r_ptrs, s_ptrs, rn, kb, dst_band, qp * 16,
+                                panel_q, end - kb, r_ptrs, s_ptrs, q5_ptrs, rn, kb, dst_band, qp * 16,
                                 PanelAccumModeAVX2::Write, is_first, bpt, append_z);
                         }
                     }
@@ -2247,8 +3147,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 }
                 else
                 {
-                    if (ss_part_band_vec.size() < static_cast<size_t>(rn))
-                        ss_part_band_vec.resize(static_cast<size_t>(rn));
+                    const int rn_pad = use_prepacked ? (rn_tiles * 4) : rn;
+                    if (ss_part_band_vec.size() < static_cast<size_t>(rn_pad))
+                        ss_part_band_vec.resize(static_cast<size_t>(rn_pad));
                     auto *const ss_part_band = reinterpret_cast<float (*)[kPanelChunkCols]>(ss_part_band_vec.data());
                     run_span(ss_part_band, false);
                     for (int r = 0; r < rn; ++r)
@@ -2488,13 +3389,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                         }
                         else if constexpr (Kind == PanelCodebookKindAVX2::IQ1_M)
                         {
+                            // Compressed 32-bit kIQ1SPack32 (8 KiB) -> unsigned {0, 1, 2} (+1 biased)
                             const __m256i h1v = _mm256_cvtepu16_epi32(
                                 _mm_loadu_si128(reinterpret_cast<const __m128i *>(u + 256 + col * 2)));
+                            const __m256i m03 = _mm256_set1_epi8(0x03);
                             if (use_gather)
                             {
                                 const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(u + col * 4));
                                 const __m256i mFF = _mm256_set1_epi32(0xFF);
                                 const __m256i m700 = _mm256_set1_epi32(0x700);
+                                const int *const g32 = reinterpret_cast<const int *>(multi_scale::kIQ1SPack32.data());
                                 auto dec_q = [&]<int Q>() noexcept {
                                     const __m256i lo8 = (Q == 0) ? _mm256_and_si256(w0, mFF)
                                                                  : _mm256_and_si256(_mm256_srli_epi32(w0, Q * 8), mFF);
@@ -2503,10 +3407,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                     else if constexpr (Q == 1) hi_bits = _mm256_and_si256(_mm256_slli_epi32(h1v, 4), m700);
                                     else if constexpr (Q == 2) hi_bits = _mm256_and_si256(h1v, m700);
                                     else hi_bits = _mm256_and_si256(_mm256_srli_epi32(h1v, 4), m700);
-                                    __m256i lo, hi;
-                                    loadGridPairGather64AVX2(compact::kIQ1SGridPlus1.data(), _mm256_or_si256(lo8, hi_bits), lo, hi);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), lo);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), hi);
+                                    const __m256i pk = _mm256_i32gather_epi32(g32, _mm256_or_si256(lo8, hi_bits), 4);
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), _mm256_and_si256(pk, m03));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), _mm256_and_si256(_mm256_srli_epi16(pk, 4), m03));
                                 };
                                 dec_q.template operator()<0>();
                                 dec_q.template operator()<1>();
@@ -2530,33 +3433,31 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                         else hi_bits = (h[c] >> 4) & 0x700u;
                                         return static_cast<uint32_t>(p0[c * 4 + Q]) | hi_bits;
                                     };
-                                    __m256i lo, hi;
-                                    compact::loadGridPairDirectAVX2(
-                                        compact::kIQ1SGridPlus1.data(),
+                                    const __m256i pk = compact::loadGrid4DirectAVX2(
+                                        multi_scale::kIQ1SPack32.data(),
                                         idx_c(0), idx_c(1), idx_c(2), idx_c(3),
-                                        idx_c(4), idx_c(5), idx_c(6), idx_c(7),
-                                        lo, hi);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), lo);
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), hi);
+                                        idx_c(4), idx_c(5), idx_c(6), idx_c(7));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q][sub]), _mm256_and_si256(pk, m03));
+                                    _mm256_store_si256(reinterpret_cast<__m256i *>(dst.q[2 * Q + 1][sub]), _mm256_and_si256(_mm256_srli_epi16(pk, 4), m03));
                                 };
                                 dec_q.template operator()<0>();
                                 dec_q.template operator()<1>();
                                 dec_q.template operator()<2>();
                                 dec_q.template operator()<3>();
                             }
-                            const __m256i base_0125 = _mm256_set1_epi32(0x3e000000);
+                            // Store pure FP32 sign-bit masks (0x00000000 / 0x80000000) so consumer applies
+                            // exact (+/-0.125f) * qsum via 1-cycle vxorps(0.125f * float(qsum), sign_mask).
                             const __m256i one = _mm256_set1_epi32(1);
-                            auto sign_delta = [&](int bit) noexcept -> __m256 {
-                                const __m256i sbit = _mm256_slli_epi32(
-                                    _mm256_and_si256(_mm256_srli_epi32(h1v, bit), one), 31);
-                                return _mm256_castsi256_ps(_mm256_xor_si256(base_0125, sbit));
+                            auto sign_mask = [&](int bit) noexcept -> __m256 {
+                                return _mm256_castsi256_ps(_mm256_slli_epi32(
+                                    _mm256_and_si256(_mm256_srli_epi32(h1v, bit), one), 31));
                             };
-                            _mm256_store_ps(dst.extra0[sub], sign_delta(3));
-                            _mm256_store_ps(dst.extra1[sub], sign_delta(7));
-                            _mm256_store_ps(dst.extra2[sub], sign_delta(11));
-                            _mm256_store_ps(dst.extra3[sub], sign_delta(15));
+                            _mm256_store_ps(dst.extra0[sub], sign_mask(3));
+                            _mm256_store_ps(dst.extra1[sub], sign_mask(7));
+                            _mm256_store_ps(dst.extra2[sub], sign_mask(11));
+                            _mm256_store_ps(dst.extra3[sub], sign_mask(15));
                         }
-                        else // IQ2_S (13) or IQ2_XS (14): unsigned +64 biased [21, 107] -> U7_8wd!
+                        else // IQ2_S (13) or IQ2_XS (14): compressed kIQ2*Pack32 -> unsigned +64 biased [21, 107] (U7_8wd)
                         {
                             const uint8_t *const p0 = u + 0 * 256 + col * 4;
                             const uint8_t *const p1 = u + 1 * 256 + col * 4;
@@ -2565,19 +3466,26 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                             const __m256i w2_raw = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
                                 reinterpret_cast<const __m128i *>(u + 512 + col)));
                             const __m256i w2 = (CB == 14) ? compact::restoreSignParityAVX2(w2_raw) : w2_raw;
-                            const uint64_t *const table = (CB == 13) ? iq2s_grid : iq2xs_grid;
+                            const uint32_t *const table32 = (CB == 13)
+                                ? multi_scale::kIQ2SPack32.data()
+                                : multi_scale::kIQ2XSPack32.data();
+                            const __m256i m0F = _mm256_set1_epi8(0x0F);
+                            const __m256i iq2_lut = _mm256_broadcastsi128_si256(
+                                _mm_setr_epi8(8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
                             if (use_gather)
                             {
                                 const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p0));
                                 const __m256i mFF = _mm256_set1_epi32(0xFF);
                                 const __m256i mHi = _mm256_set1_epi32((CB == 13) ? 0x300 : 0x100);
+                                const int *const g32 = reinterpret_cast<const int *>(table32);
                                 auto dec_q = [&]<int Q>() noexcept {
                                     const __m256i lo8 = (Q == 0) ? _mm256_and_si256(w0, mFF)
                                                                  : _mm256_and_si256(_mm256_srli_epi32(w0, Q * 8), mFF);
                                     constexpr int sh = (CB == 13) ? (8 - Q * 2) : (8 - Q);
                                     const __m256i idx = _mm256_or_si256(lo8, _mm256_and_si256(_mm256_slli_epi32(w1_raw, sh), mHi));
-                                    __m256i lo, hi;
-                                    loadGridPairGather64AVX2(table, idx, lo, hi);
+                                    const __m256i pk = _mm256_i32gather_epi32(g32, idx, 4);
+                                    const __m256i lo = _mm256_shuffle_epi8(iq2_lut, _mm256_and_si256(pk, m0F));
+                                    const __m256i hi = _mm256_shuffle_epi8(iq2_lut, _mm256_and_si256(_mm256_srli_epi16(pk, 4), m0F));
                                     constexpr int sb = 5 + Q;
                                     const __m256i sw = (sb < 8) ? w1 : w2;
                                     const __m256i signs = compact::repLaneByteAVX2<sb % 4>(sw);
@@ -2601,12 +3509,12 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                         else v |= (qh[c] << (8 - Q)) & 0x100u;
                                         return v;
                                     };
-                                    __m256i lo, hi;
-                                    compact::loadGridPairDirectAVX2(
-                                        table,
+                                    const __m256i pk = compact::loadGrid4DirectAVX2(
+                                        table32,
                                         idx_c(0), idx_c(1), idx_c(2), idx_c(3),
-                                        idx_c(4), idx_c(5), idx_c(6), idx_c(7),
-                                        lo, hi);
+                                        idx_c(4), idx_c(5), idx_c(6), idx_c(7));
+                                    const __m256i lo = _mm256_shuffle_epi8(iq2_lut, _mm256_and_si256(pk, m0F));
+                                    const __m256i hi = _mm256_shuffle_epi8(iq2_lut, _mm256_and_si256(_mm256_srli_epi16(pk, 4), m0F));
                                     constexpr int sb = 5 + Q;
                                     const __m256i sw = (sb < 8) ? w1 : w2;
                                     const __m256i signs = compact::repLaneByteAVX2<sb % 4>(sw);
@@ -2663,13 +3571,13 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
     /** @brief Zero-spill 4-row x 16-col AVX2 consumer for all 6 Dual-Scale codebooks (all unconditionally -128 safe!). */
     template <bool Ordered, DualDotModeAVX2 DotMode, int Center, DualScaleExtraKindAVX2 ExtraKind,
               int R, typename PanelBlock>
-    LLAMINAR_AVX2_PANEL_EXACT_INLINE inline void consumeDualScaleQuarterTileAVX2(
+    LLAMINAR_AVX2_PANEL_EXACT_NOINLINE void consumeDualScaleQuarterTileAVX2(
         const PanelBlock *qp_panel,
         int panel_len,
         const Q8_1Block *const *row_ptrs,
         const int16_t *const *low_sum_ptrs,
         const float *const *scale_ptrs,
-        const int16_t (*qsums_tile)[kMaxExtraPanelDepth][4],
+        const std::array<int16_t, 4> *const *qsums_ptrs,
         int kb_begin,
         float (*dst_buf)[kPanelChunkCols],
         int col_base,
@@ -2681,24 +3589,57 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
 #endif
         static_assert(R >= 1 && R <= 4);
         constexpr int kSaCap = (ExtraKind == DualScaleExtraKindAVX2::None) ? kMaxPanelDepth : kMaxExtraPanelDepth;
+        constexpr bool kQ2K = (ExtraKind == DualScaleExtraKindAVX2::Q2KEmin);
+        constexpr bool kIQ1M = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns);
+        if constexpr (!kIQ1M)
+            (void)qsums_ptrs;
         const Q8_1Block *a[R];
-        const int16_t *ls[R];
         float sa_tile[R][kSaCap];
+        [[maybe_unused]] int32_t bias0_tile[(Center != 0) ? R : 1][(Center != 0) ? kSaCap : 1];
+        [[maybe_unused]] int32_t bias1_tile[(Center != 0) ? R : 1][(Center != 0) ? kSaCap : 1];
+        [[maybe_unused]] float f0_tile[kQ2K ? R : 1][kQ2K ? kSaCap : 1];
+        [[maybe_unused]] float f1_tile[kQ2K ? R : 1][kQ2K ? kSaCap : 1];
+        [[maybe_unused]] float qf_tile[kIQ1M ? R : 1][kIQ1M ? kSaCap : 1][4];
 #pragma GCC unroll 4
         for (int r = 0; r < R; ++r)
         {
             a[r] = row_ptrs[r] + kb_begin;
-            ls[r] = low_sum_ptrs ? (low_sum_ptrs[r] + kb_begin) : nullptr;
-            if (scale_ptrs && scale_ptrs[r])
+            const int16_t *const lsp = (!kIQ1M && low_sum_ptrs) ? (low_sum_ptrs[r] + kb_begin) : nullptr;
+            const std::array<int16_t, 4> *const qsp = kIQ1M ? (qsums_ptrs[r] + kb_begin) : nullptr;
+            const float *const sp = (scale_ptrs && scale_ptrs[r]) ? (scale_ptrs[r] + kb_begin) : nullptr;
+            for (int bi = 0; bi < panel_len; ++bi)
             {
-                const float *const sp = scale_ptrs[r] + kb_begin;
-                for (int bi = 0; bi < panel_len; ++bi)
-                    sa_tile[r][bi] = sp[bi];
-            }
-            else
-            {
-                for (int bi = 0; bi < panel_len; ++bi)
-                    sa_tile[r][bi] = nativeQuantisedFP16ScaleToFP32(a[r][bi].d);
+                sa_tile[r][bi] = sp ? sp[bi] : nativeQuantisedFP16ScaleToFP32(a[r][bi].d);
+                if constexpr (kIQ1M)
+                {
+                    const auto &q4 = qsp[bi];
+                    const int sum0 = static_cast<int>(q4[0]) + static_cast<int>(q4[1]);
+                    const int sum1 = static_cast<int>(q4[2]) + static_cast<int>(q4[3]);
+                    if constexpr (Center != 0)
+                    {
+                        bias0_tile[r][bi] = Center * sum0;
+                        bias1_tile[r][bi] = Center * sum1;
+                    }
+                    qf_tile[r][bi][0] = 0.125f * static_cast<float>(q4[0]);
+                    qf_tile[r][bi][1] = 0.125f * static_cast<float>(q4[1]);
+                    qf_tile[r][bi][2] = 0.125f * static_cast<float>(q4[2]);
+                    qf_tile[r][bi][3] = 0.125f * static_cast<float>(q4[3]);
+                }
+                else
+                {
+                    const int sum0 = static_cast<int>(lsp[bi]);
+                    const int sum1 = static_cast<int>(a[r][bi].sum_qs) - sum0;
+                    if constexpr (Center != 0)
+                    {
+                        bias0_tile[r][bi] = Center * sum0;
+                        bias1_tile[r][bi] = Center * sum1;
+                    }
+                    if constexpr (kQ2K)
+                    {
+                        f0_tile[r][bi] = static_cast<float>(sum0);
+                        f1_tile[r][bi] = static_cast<float>(sum1);
+                    }
+                }
             }
         }
         const bool load_init = (mode == PanelAccumModeAVX2::Accumulate);
@@ -2801,8 +3742,6 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                                 d1[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d_tmp1[r])), v1);
                             }
                         }
-                        if (!second)
-                            epilogueFenceAVX2();
                     };
                     run_pair(std::integral_constant<int, g_begin>{}, false);
                     run_pair(std::integral_constant<int, g_begin + 2>{}, true);
@@ -2844,90 +3783,71 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             {
                 __m256i dl0[R], dl1[R];
                 compute_half(std::integral_constant<int, 0>{}, dl0, dl1);
-                epilogueFenceAVX2();
                 const __m256 sl0 = _mm256_load_ps(blk.scale_low[0]);
                 const __m256 sl1 = _mm256_load_ps(blk.scale_low[1]);
 #pragma GCC unroll 4
                 for (int r = 0; r < R; ++r)
                 {
-                    const int sum0 = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                        ? (static_cast<int>(qsums_tile[r][bi][0]) + static_cast<int>(qsums_tile[r][bi][1]))
-                        : static_cast<int>(ls[r][bi]);
-                    const __m256i c0 = (Center == 0) ? dl0[r] : _mm256_sub_epi32(dl0[r], _mm256_set1_epi32(Center * sum0));
-                    const __m256i c1 = (Center == 0) ? dl1[r] : _mm256_sub_epi32(dl1[r], _mm256_set1_epi32(Center * sum0));
-                    _mm256_store_ps(lt_buf[r][0], persistRoundedAVX2(_mm256_mul_ps(sl0, _mm256_cvtepi32_ps(c0))));
-                    _mm256_store_ps(lt_buf[r][1], persistRoundedAVX2(_mm256_mul_ps(sl1, _mm256_cvtepi32_ps(c1))));
+                    __m256i c0 = dl0[r];
+                    __m256i c1 = dl1[r];
+                    if constexpr (Center != 0)
+                    {
+                        const __m256i bias0 = _mm256_set1_epi32(bias0_tile[r][bi]);
+                        c0 = _mm256_sub_epi32(c0, bias0);
+                        c1 = _mm256_sub_epi32(c1, bias0);
+                    }
+                    _mm256_store_ps(lt_buf[r][0], _mm256_mul_ps(sl0, _mm256_cvtepi32_ps(c0)));
+                    _mm256_store_ps(lt_buf[r][1], _mm256_mul_ps(sl1, _mm256_cvtepi32_ps(c1)));
                 }
-                epilogueFenceAVX2();
             }
 
             // Pass 2: High half (g = 4..7) -> combine lt + ht and accumulate into fp_buf.
             {
                 __m256i dh0[R], dh1[R];
                 compute_half(std::integral_constant<int, 4>{}, dh0, dh1);
-                epilogueFenceAVX2();
-                const __m256 sh0 = _mm256_load_ps(blk.scale_high[0]);
-                const __m256 sh1 = _mm256_load_ps(blk.scale_high[1]);
+                [[maybe_unused]] const __m256 sh0 = (ExtraKind == DualScaleExtraKindAVX2::None)
+                    ? _mm256_load_ps(blk.scale_high[0]) : _mm256_setzero_ps();
+                [[maybe_unused]] const __m256 sh1 = (ExtraKind == DualScaleExtraKindAVX2::None)
+                    ? _mm256_load_ps(blk.scale_high[1]) : _mm256_setzero_ps();
 #pragma GCC unroll 4
                 for (int r = 0; r < R; ++r)
                 {
-                    const Q8_1Block &act = a[r][bi];
-                    const int sum0 = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                        ? (static_cast<int>(qsums_tile[r][bi][0]) + static_cast<int>(qsums_tile[r][bi][1]))
-                        : static_cast<int>(ls[r][bi]);
-                    const int sum1 = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                        ? (static_cast<int>(qsums_tile[r][bi][2]) + static_cast<int>(qsums_tile[r][bi][3]))
-                        : (static_cast<int>(act.sum_qs) - sum0);
                     const __m256 act_scale = _mm256_set1_ps(sa_tile[r][bi]);
-                    [[maybe_unused]] const __m256 sum0_f = (ExtraKind == DualScaleExtraKindAVX2::Q2KEmin)
-                        ? _mm256_set1_ps(static_cast<float>(sum0)) : _mm256_setzero_ps();
-                    [[maybe_unused]] const __m256 sum1_f = (ExtraKind == DualScaleExtraKindAVX2::Q2KEmin)
-                        ? _mm256_set1_ps(static_cast<float>(sum1)) : _mm256_setzero_ps();
-                    [[maybe_unused]] const __m256 qf0 = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                        ? _mm256_set1_ps(static_cast<float>(qsums_tile[r][bi][0])) : _mm256_setzero_ps();
-                    [[maybe_unused]] const __m256 qf1 = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                        ? _mm256_set1_ps(static_cast<float>(qsums_tile[r][bi][1])) : _mm256_setzero_ps();
-                    [[maybe_unused]] const __m256 qf2 = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                        ? _mm256_set1_ps(static_cast<float>(qsums_tile[r][bi][2])) : _mm256_setzero_ps();
-                    [[maybe_unused]] const __m256 qf3 = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                        ? _mm256_set1_ps(static_cast<float>(qsums_tile[r][bi][3])) : _mm256_setzero_ps();
-
-                    auto finish_sub = [&](int sub, __m256i d_hi, __m256 sh) noexcept {
+                    auto finish_sub = [&](int sub, __m256i d_hi) noexcept {
+                        const __m256 sh = (ExtraKind == DualScaleExtraKindAVX2::None)
+                            ? ((sub == 0) ? sh0 : sh1)
+                            : _mm256_load_ps(blk.scale_high[sub]);
                         const __m256i centered = (Center == 0)
-                            ? d_hi : _mm256_sub_epi32(d_hi, _mm256_set1_epi32(Center * sum1));
-                        const __m256 ht = persistRoundedAVX2(_mm256_mul_ps(sh, _mm256_cvtepi32_ps(centered)));
+                            ? d_hi
+                            : _mm256_sub_epi32(d_hi, _mm256_set1_epi32(bias1_tile[r][bi]));
+                        const __m256 ht = _mm256_mul_ps(sh, _mm256_cvtepi32_ps(centered));
                         const __m256 lt = _mm256_load_ps(lt_buf[r][sub]);
-                        __m256 contrib = persistRoundedAVX2(
-                            _mm256_mul_ps(act_scale, persistRoundedAVX2(_mm256_add_ps(lt, ht))));
-                        if constexpr (ExtraKind == DualScaleExtraKindAVX2::Q2KEmin)
+                        __m256 contrib = _mm256_mul_ps(act_scale, _mm256_add_ps(lt, ht));
+                        if constexpr (kQ2K)
                         {
-                            const __m256 c0 = persistRoundedAVX2(_mm256_mul_ps(_mm256_load_ps(blk.extra0[sub]), sum0_f));
-                            const __m256 c1 = persistRoundedAVX2(_mm256_mul_ps(_mm256_load_ps(blk.extra1[sub]), sum1_f));
-                            const __m256 corr = persistRoundedAVX2(
-                                _mm256_mul_ps(act_scale, persistRoundedAVX2(_mm256_add_ps(c0, c1))));
-                            contrib = persistRoundedAVX2(_mm256_add_ps(contrib, corr));
+                            const __m256 c0 = _mm256_mul_ps(_mm256_load_ps(blk.extra0[sub]), _mm256_set1_ps(f0_tile[r][bi]));
+                            const __m256 c1 = _mm256_mul_ps(_mm256_load_ps(blk.extra1[sub]), _mm256_set1_ps(f1_tile[r][bi]));
+                            const __m256 corr = _mm256_mul_ps(act_scale, _mm256_add_ps(c0, c1));
+                            contrib = _mm256_add_ps(contrib, corr);
                         }
-                        else if constexpr (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
+                        else if constexpr (kIQ1M)
                         {
-                            const __m256 d0v = persistRoundedAVX2(_mm256_mul_ps(_mm256_load_ps(blk.extra0[sub]), qf0));
-                            const __m256 d1v = persistRoundedAVX2(_mm256_mul_ps(_mm256_load_ps(blk.extra1[sub]), qf1));
-                            const __m256 d2v = persistRoundedAVX2(_mm256_mul_ps(_mm256_load_ps(blk.extra2[sub]), qf2));
-                            const __m256 d3v = persistRoundedAVX2(_mm256_mul_ps(_mm256_load_ps(blk.extra3[sub]), qf3));
-                            const __m256 sl = _mm256_load_ps(blk.scale_low[sub]);
-                            const __m256 c0 = persistRoundedAVX2(_mm256_mul_ps(persistRoundedAVX2(_mm256_add_ps(d0v, d1v)), sl));
-                            const __m256 c1 = persistRoundedAVX2(_mm256_mul_ps(persistRoundedAVX2(_mm256_add_ps(d2v, d3v)), sh));
-                            const __m256 corr = persistRoundedAVX2(
-                                _mm256_mul_ps(act_scale, persistRoundedAVX2(_mm256_add_ps(c0, c1))));
-                            contrib = persistRoundedAVX2(_mm256_add_ps(contrib, corr));
+                            const __m256 d0v = _mm256_xor_ps(_mm256_set1_ps(qf_tile[r][bi][0]), _mm256_load_ps(blk.extra0[sub]));
+                            const __m256 d1v = _mm256_xor_ps(_mm256_set1_ps(qf_tile[r][bi][1]), _mm256_load_ps(blk.extra1[sub]));
+                            const __m256 c0 = _mm256_mul_ps(_mm256_add_ps(d0v, d1v), _mm256_load_ps(blk.scale_low[sub]));
+                            const __m256 d2v = _mm256_xor_ps(_mm256_set1_ps(qf_tile[r][bi][2]), _mm256_load_ps(blk.extra2[sub]));
+                            const __m256 d3v = _mm256_xor_ps(_mm256_set1_ps(qf_tile[r][bi][3]), _mm256_load_ps(blk.extra3[sub]));
+                            const __m256 c1 = _mm256_mul_ps(_mm256_add_ps(d2v, d3v), sh);
+                            const __m256 corr = _mm256_mul_ps(act_scale, _mm256_add_ps(c0, c1));
+                            contrib = _mm256_add_ps(contrib, corr);
                         }
                         const __m256 prev = _mm256_load_ps(fp_buf[r][sub]);
                         _mm256_store_ps(fp_buf[r][sub],
                             Ordered ? addOrderedAVX2(prev, contrib) : _mm256_add_ps(prev, contrib));
                     };
-                    finish_sub(0, dh0[r], sh0);
-                    finish_sub(1, dh1[r], sh1);
+                    finish_sub(0, dh0[r]);
+                    finish_sub(1, dh1[r]);
                 }
-                epilogueFenceAVX2();
             }
         }
 
@@ -2970,7 +3890,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         const Q8_1Block *const *row_ptrs,
         const int16_t *const *low_sum_ptrs,
         const float *const *scale_ptrs,
-        const int16_t (*qsums_base)[kMaxExtraPanelDepth][4],
+        const std::array<int16_t, 4> *const *qsums_ptrs,
         int strip_rows,
         int kb_begin,
         float (*dst_buf)[kPanelChunkCols],
@@ -2990,7 +3910,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 panel_q, panel_len, row_ptrs + r,
                 low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
                 scale_ptrs ? (scale_ptrs + r) : nullptr,
-                qsums_base ? (qsums_base + r) : nullptr,
+                qsums_ptrs ? (qsums_ptrs + r) : nullptr,
                 kb_begin, dst_buf + r, col_base, mode);
         }
         const int rem = strip_rows - r;
@@ -2999,22 +3919,253 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 panel_q, panel_len, row_ptrs + r,
                 low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
                 scale_ptrs ? (scale_ptrs + r) : nullptr,
-                qsums_base ? (qsums_base + r) : nullptr,
+                qsums_ptrs ? (qsums_ptrs + r) : nullptr,
                 kb_begin, dst_buf + r, col_base, mode);
         else if (rem == 2)
             consumeDualScaleQuarterTileAVX2<Ordered, DotMode, Center, ExtraKind, 2>(
                 panel_q, panel_len, row_ptrs + r,
                 low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
                 scale_ptrs ? (scale_ptrs + r) : nullptr,
-                qsums_base ? (qsums_base + r) : nullptr,
+                qsums_ptrs ? (qsums_ptrs + r) : nullptr,
                 kb_begin, dst_buf + r, col_base, mode);
         else if (rem == 1)
             consumeDualScaleQuarterTileAVX2<Ordered, DotMode, Center, ExtraKind, 1>(
                 panel_q, panel_len, row_ptrs + r,
                 low_sum_ptrs ? (low_sum_ptrs + r) : nullptr,
                 scale_ptrs ? (scale_ptrs + r) : nullptr,
-                qsums_base ? (qsums_base + r) : nullptr,
+                qsums_ptrs ? (qsums_ptrs + r) : nullptr,
                 kb_begin, dst_buf + r, col_base, mode);
+    }
+
+    template <bool Ordered, DualDotModeAVX2 DotMode, bool HasBias, DualScaleExtraKindAVX2 ExtraKind, typename PanelBlock>
+    LLAMINAR_AVX2_PANEL_EXACT_NOINLINE void consumeDualScaleQuarterTilePrepackedAVX2(
+        const PanelBlock *qp_panel,
+        int panel_len,
+        const int32_t (*a_tile)[4][8],
+        const float (*sa_tile)[4],
+        const int32_t (*b0_tile)[4],
+        const int32_t (*b1_tile)[4],
+        const float (*f0_tile)[4],
+        const float (*f1_tile)[4],
+        const std::array<float, 4> (*qf_tile)[4],
+        float (*dst_buf)[kPanelChunkCols],
+        int col_base,
+        PanelAccumModeAVX2 mode) noexcept
+    {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+        constexpr bool kQ2K = (ExtraKind == DualScaleExtraKindAVX2::Q2KEmin);
+        constexpr bool kIQ1M = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns);
+        if constexpr (!HasBias)
+        {
+            (void)b0_tile;
+            (void)b1_tile;
+        }
+        if constexpr (!kQ2K)
+        {
+            (void)f0_tile;
+            (void)f1_tile;
+        }
+        if constexpr (!kIQ1M)
+            (void)qf_tile;
+
+        const bool load_init = (mode == PanelAccumModeAVX2::Accumulate);
+        alignas(32) float fp_buf[4][2][8];
+        alignas(32) float lt_buf[4][2][8];
+        alignas(32) int32_t dtmp[4][2][8];
+#pragma GCC unroll 4
+        for (int r = 0; r < 4; ++r)
+        {
+            _mm256_store_ps(fp_buf[r][0], load_init ? _mm256_loadu_ps(dst_buf[r] + col_base + 0) : _mm256_setzero_ps());
+            _mm256_store_ps(fp_buf[r][1], load_init ? _mm256_loadu_ps(dst_buf[r] + col_base + 8) : _mm256_setzero_ps());
+        }
+        const __m256i ones = _mm256_set1_epi16(1);
+
+        for (int bi = 0; bi < panel_len; ++bi)
+        {
+            const auto &blk = qp_panel[bi];
+
+            auto run_groups_i16 = [&](int g0, int g1, __m256i (&out0)[4], __m256i (&out1)[4])
+                __attribute__((always_inline)) {
+                __m256i s0[4], s1[4];
+                {
+                    const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g0][0]));
+                    const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g0][1]));
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const __m256i va = _mm256_set1_epi32(a_tile[bi][r][g0]);
+                        s0[r] = _mm256_maddubs_epi16(w0, va);
+                        s1[r] = _mm256_maddubs_epi16(w1, va);
+                    }
+                }
+                for (int g = g0 + 1; g < g1; ++g)
+                {
+                    const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g][0]));
+                    const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g][1]));
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const __m256i va = _mm256_set1_epi32(a_tile[bi][r][g]);
+                        s0[r] = _mm256_add_epi16(s0[r], _mm256_maddubs_epi16(w0, va));
+                        s1[r] = _mm256_add_epi16(s1[r], _mm256_maddubs_epi16(w1, va));
+                    }
+                }
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    out0[r] = _mm256_madd_epi16(s0[r], ones);
+                    out1[r] = _mm256_madd_epi16(s1[r], ones);
+                }
+            };
+
+            auto compute_half = [&](int g_begin, __m256i (&d0)[4], __m256i (&d1)[4])
+                __attribute__((always_inline)) {
+                if constexpr (DotMode == DualDotModeAVX2::U4_2wd)
+                {
+                    run_groups_i16(g_begin, g_begin + 4, d0, d1);
+                }
+                else if constexpr (DotMode == DualDotModeAVX2::U6_4wd)
+                {
+                    run_groups_i16(g_begin, g_begin + 2, d0, d1);
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][0]), d0[r]);
+                        _mm256_store_si256(reinterpret_cast<__m256i *>(dtmp[r][1]), d1[r]);
+                    }
+                    run_groups_i16(g_begin + 2, g_begin + 4, d0, d1);
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        d0[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][0])), d0[r]);
+                        d1[r] = _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dtmp[r][1])), d1[r]);
+                    }
+                }
+                else // U7_8wd
+                {
+                    {
+                        const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g_begin][0]));
+                        const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g_begin][1]));
+#pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r)
+                        {
+                            const __m256i va = _mm256_set1_epi32(a_tile[bi][r][g_begin]);
+                            d0[r] = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, va), ones);
+                            d1[r] = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, va), ones);
+                        }
+                    }
+                    for (int g = g_begin + 1; g < g_begin + 4; ++g)
+                    {
+                        const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g][0]));
+                        const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(blk.q[g][1]));
+#pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r)
+                        {
+                            const __m256i va = _mm256_set1_epi32(a_tile[bi][r][g]);
+                            d0[r] = _mm256_add_epi32(d0[r], _mm256_madd_epi16(_mm256_maddubs_epi16(w0, va), ones));
+                            d1[r] = _mm256_add_epi32(d1[r], _mm256_madd_epi16(_mm256_maddubs_epi16(w1, va), ones));
+                        }
+                    }
+                }
+            };
+
+            __m256i d0[4], d1[4];
+            compute_half(0, d0, d1);
+            {
+                const __m256 sl0 = _mm256_load_ps(blk.scale_low[0]);
+                const __m256 sl1 = _mm256_load_ps(blk.scale_low[1]);
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    __m256i c0 = d0[r];
+                    __m256i c1 = d1[r];
+                    if constexpr (HasBias)
+                    {
+                        const __m256i bias0 = _mm256_set1_epi32(b0_tile[bi][r]);
+                        c0 = _mm256_sub_epi32(c0, bias0);
+                        c1 = _mm256_sub_epi32(c1, bias0);
+                    }
+                    _mm256_store_ps(lt_buf[r][0], _mm256_mul_ps(sl0, _mm256_cvtepi32_ps(c0)));
+                    _mm256_store_ps(lt_buf[r][1], _mm256_mul_ps(sl1, _mm256_cvtepi32_ps(c1)));
+                }
+            }
+
+            compute_half(4, d0, d1);
+            {
+                const __m256 sh0 = _mm256_load_ps(blk.scale_high[0]);
+                const __m256 sh1 = _mm256_load_ps(blk.scale_high[1]);
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+                {
+                    const __m256 act_scale = _mm256_set1_ps(sa_tile[bi][r]);
+                    for (int sub = 0; sub < 2; ++sub)
+                    {
+                        const __m256 sh = (sub == 0) ? sh0 : sh1;
+                        __m256i dh = (sub == 0) ? d0[r] : d1[r];
+                        if constexpr (HasBias)
+                            dh = _mm256_sub_epi32(dh, _mm256_set1_epi32(b1_tile[bi][r]));
+                        __m256 contrib = _mm256_mul_ps(act_scale,
+                            _mm256_add_ps(_mm256_load_ps(lt_buf[r][sub]), _mm256_mul_ps(sh, _mm256_cvtepi32_ps(dh))));
+                        if constexpr (kQ2K)
+                        {
+                            const __m256 c0 = _mm256_mul_ps(_mm256_load_ps(blk.extra0[sub]), _mm256_set1_ps(f0_tile[bi][r]));
+                            const __m256 c1 = _mm256_mul_ps(_mm256_load_ps(blk.extra1[sub]), _mm256_set1_ps(f1_tile[bi][r]));
+                            contrib = _mm256_add_ps(contrib, _mm256_mul_ps(act_scale, _mm256_add_ps(c0, c1)));
+                        }
+                        else if constexpr (kIQ1M)
+                        {
+                            const auto &qf = qf_tile[bi][r];
+                            const __m256 c0 = _mm256_mul_ps(_mm256_add_ps(
+                                _mm256_xor_ps(_mm256_set1_ps(qf[0]), _mm256_load_ps(blk.extra0[sub])),
+                                _mm256_xor_ps(_mm256_set1_ps(qf[1]), _mm256_load_ps(blk.extra1[sub]))),
+                                _mm256_load_ps(blk.scale_low[sub]));
+                            const __m256 c1 = _mm256_mul_ps(_mm256_add_ps(
+                                _mm256_xor_ps(_mm256_set1_ps(qf[2]), _mm256_load_ps(blk.extra2[sub])),
+                                _mm256_xor_ps(_mm256_set1_ps(qf[3]), _mm256_load_ps(blk.extra3[sub]))),
+                                sh);
+                            contrib = _mm256_add_ps(contrib, _mm256_mul_ps(act_scale, _mm256_add_ps(c0, c1)));
+                        }
+                        const __m256 prev = _mm256_load_ps(fp_buf[r][sub]);
+                        _mm256_store_ps(fp_buf[r][sub],
+                            Ordered ? addOrderedAVX2(prev, contrib) : _mm256_add_ps(prev, contrib));
+                    }
+                }
+            }
+        }
+
+        if (mode == PanelAccumModeAVX2::FoldOrdered)
+        {
+#pragma GCC unroll 4
+            for (int r = 0; r < 4; ++r)
+            {
+                const __m256 prev0 = _mm256_loadu_ps(dst_buf[r] + col_base + 0);
+                const __m256 prev1 = _mm256_loadu_ps(dst_buf[r] + col_base + 8);
+                const __m256 cur0 = _mm256_load_ps(fp_buf[r][0]);
+                const __m256 cur1 = _mm256_load_ps(fp_buf[r][1]);
+                if constexpr (Ordered)
+                {
+                    _mm256_storeu_ps(dst_buf[r] + col_base + 0, addOrderedAVX2(prev0, cur0));
+                    _mm256_storeu_ps(dst_buf[r] + col_base + 8, addOrderedAVX2(prev1, cur1));
+                }
+                else
+                {
+                    _mm256_storeu_ps(dst_buf[r] + col_base + 0, _mm256_add_ps(prev0, cur0));
+                    _mm256_storeu_ps(dst_buf[r] + col_base + 8, _mm256_add_ps(prev1, cur1));
+                }
+            }
+        }
+        else
+        {
+#pragma GCC unroll 4
+            for (int r = 0; r < 4; ++r)
+            {
+                _mm256_storeu_ps(dst_buf[r] + col_base + 0, _mm256_load_ps(fp_buf[r][0]));
+                _mm256_storeu_ps(dst_buf[r] + col_base + 8, _mm256_load_ps(fp_buf[r][1]));
+            }
+        }
     }
 
     template <PanelCodebookKindAVX2 Kind>
@@ -3030,7 +4181,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         const int16_t *const *low_sum_ptrs,
         const float *const *scale_ptrs,
         int kb_range_start = 0,
-        int cols_in_chunk = kPanelChunkCols) noexcept
+        int cols_in_chunk = kPanelChunkCols,
+        const std::array<int16_t, 4> *const *qsums_ptrs = nullptr,
+        const PrepackedAVX2InputView *prepacked_a = nullptr) noexcept
     {
         constexpr DualDotModeAVX2 DotMode =
             (Kind == PanelCodebookKindAVX2::Q6_K) ? DualDotModeAVX2::U6_4wd :
@@ -3054,12 +4207,34 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             DualScaleQuarterPanelBlockAVX2,
             DualScaleExtraQuarterPanelBlockAVX2>;
 
+        const bool use_prepacked =
+            (prepacked_a != nullptr &&
+             prepacked_a->a_q8 != nullptr &&
+             prepacked_a->sa != nullptr &&
+             prepacked_a->packed_dual_scale &&
+             prepacked_a->total_rows >= strip_rows &&
+             prepacked_a->k_blocks >= k_blocks &&
+             (Center == 0 || (prepacked_a->packed_center == Center &&
+                              prepacked_a->bias0 != nullptr &&
+                              prepacked_a->bias1 != nullptr)) &&
+             (ExtraKind != DualScaleExtraKindAVX2::Q2KEmin ||
+              (prepacked_a->f0 != nullptr && prepacked_a->f1 != nullptr)) &&
+             (ExtraKind != DualScaleExtraKindAVX2::IQ1MSigns || prepacked_a->qf != nullptr));
+
+        const auto &cache = detectedCacheSizesAVX2();
         const auto plan = computeAVX2CacheTilingPlan(
-            detectedCacheSizesAVX2(), k_blocks - kb_range_start,
+            cache, k_blocks - kb_range_start,
             /*is_dual_scale=*/true, /*is_wide_panel_block=*/kIsWide,
             /*is_q8_direct=*/false, isAVX2SmtContended());
-        const int outer_band = plan.outer_band_rows;
-        const int slice_depth = std::clamp(plan.k_slice_depth, 8, kPanelCap);
+        const int slice_depth = (use_prepacked && cache.l1d_bytes >= size_t{32u * 1024u})
+            ? std::min(kPanelCap, std::max(16, plan.k_slice_depth))
+            : std::clamp(plan.k_slice_depth, 8, kPanelCap);
+        const size_t eff_l2 = std::max<size_t>(size_t{128u * 1024u}, cache.l2_bytes);
+        const size_t per_row_slice_bytes =
+            static_cast<size_t>(slice_depth) * (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns ? 48u : 42u) +
+            static_cast<size_t>(kPanelChunkCols) * sizeof(float);
+        const int slice_l2_band = (static_cast<int>((eff_l2 / 2u) / per_row_slice_bytes) / 4) * 4;
+        const int outer_band = (std::clamp(slice_l2_band, std::max(8, plan.outer_band_rows), 512) / 4) * 4;
         const int pf_blocks = plan.prefetch_blocks;
         const int active_qps = std::clamp((cols_in_chunk + 15) / 16, 1, 4);
         const int active_cols = active_qps * 16;
@@ -3069,39 +4244,67 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                       Kind == PanelCodebookKindAVX2::IQ2_S ||
                       Kind == PanelCodebookKindAVX2::IQ2_XS)
         {
-            use_gather = avx2_cache_plan::fastAVX2GatherCaps().fast_gather64;
+            use_gather = avx2_cache_plan::fastAVX2GatherCaps().fast_gather32;
         }
 
         alignas(32) PanelBlock panel_q[kPanelCap];
-        alignas(32) float ds_part_band[kMaxOuterBandAVX2][kPanelChunkCols];
-        using QSumsBandStorage = std::conditional_t<
-            ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns,
-            int16_t[kMaxOuterBandAVX2][kMaxExtraPanelDepth][4],
-            uint8_t>;
-        alignas(32) QSumsBandStorage qsums_band{};
-
+        thread_local std::vector<AlignedPanelChunkRowAVX2> ds_part_band_vec;
         thread_local std::vector<int16_t> fallback_low_sums;
         thread_local std::vector<const int16_t *> fallback_low_ptrs;
 
         const int16_t *const *eff_low_ptrs = low_sum_ptrs;
-        if constexpr (ExtraKind != DualScaleExtraKindAVX2::IQ1MSigns)
+        const std::array<int16_t, 4> *const *eff_qsums_ptrs = qsums_ptrs;
+        if (!use_prepacked)
         {
-            if (!eff_low_ptrs)
+            if constexpr (ExtraKind != DualScaleExtraKindAVX2::IQ1MSigns)
             {
-                const size_t need = static_cast<size_t>(strip_rows) * static_cast<size_t>(k_blocks);
-                if (fallback_low_sums.size() < need)
-                    fallback_low_sums.resize(need);
-                if (fallback_low_ptrs.size() < static_cast<size_t>(strip_rows))
-                    fallback_low_ptrs.resize(static_cast<size_t>(strip_rows));
-                for (int r = 0; r < strip_rows; ++r)
+                if (!eff_low_ptrs)
                 {
-                    int16_t *dst = fallback_low_sums.data() + static_cast<size_t>(r) * static_cast<size_t>(k_blocks);
-                    const Q8_1Block *src = row_ptrs[r];
-                    for (int kb = kb_range_start; kb < k_blocks; ++kb)
-                        dst[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(src[kb]));
-                    fallback_low_ptrs[static_cast<size_t>(r)] = dst;
+                    const size_t need = static_cast<size_t>(strip_rows) * static_cast<size_t>(k_blocks);
+                    if (fallback_low_sums.size() < need)
+                        fallback_low_sums.resize(need);
+                    if (fallback_low_ptrs.size() < static_cast<size_t>(strip_rows))
+                        fallback_low_ptrs.resize(static_cast<size_t>(strip_rows));
+                    for (int r = 0; r < strip_rows; ++r)
+                    {
+                        int16_t *dst = fallback_low_sums.data() + static_cast<size_t>(r) * static_cast<size_t>(k_blocks);
+                        const Q8_1Block *src = row_ptrs[r];
+                        for (int kb = kb_range_start; kb < k_blocks; ++kb)
+                            dst[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(src[kb]));
+                        fallback_low_ptrs[static_cast<size_t>(r)] = dst;
+                    }
+                    eff_low_ptrs = fallback_low_ptrs.data();
                 }
-                eff_low_ptrs = fallback_low_ptrs.data();
+            }
+
+            if constexpr (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
+            {
+                if (!eff_qsums_ptrs)
+                {
+                    thread_local std::vector<std::array<int16_t, 4>> fallback_qsums;
+                    thread_local std::vector<const std::array<int16_t, 4> *> fallback_qsums_ptrs;
+                    const size_t total_row_kb = static_cast<size_t>(k_blocks);
+                    const size_t need = static_cast<size_t>(strip_rows) * total_row_kb;
+                    if (fallback_qsums.size() < need)
+                        fallback_qsums.resize(need);
+                    if (fallback_qsums_ptrs.size() < static_cast<size_t>(strip_rows))
+                        fallback_qsums_ptrs.resize(static_cast<size_t>(strip_rows));
+                    for (int r = 0; r < strip_rows; ++r)
+                    {
+                        auto *dst = fallback_qsums.data() + static_cast<size_t>(r) * total_row_kb;
+                        const Q8_1Block *src = row_ptrs[r];
+                        for (int kb = kb_range_start; kb < k_blocks; ++kb)
+                        {
+                            const auto q = activationQuarterSums(src[kb].qs);
+                            dst[kb] = {
+                                static_cast<int16_t>(q[0]), static_cast<int16_t>(q[1]),
+                                static_cast<int16_t>(q[2]), static_cast<int16_t>(q[3])
+                            };
+                        }
+                        fallback_qsums_ptrs[static_cast<size_t>(r)] = dst;
+                    }
+                    eff_qsums_ptrs = fallback_qsums_ptrs.data();
+                }
             }
         }
 
@@ -3111,21 +4314,57 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         for (int r0 = 0; r0 < strip_rows; r0 += outer_band)
         {
             const int rn = std::min(outer_band, strip_rows - r0);
-            const Q8_1Block *const *r_ptrs = row_ptrs + r0;
+            const Q8_1Block *const *r_ptrs = row_ptrs ? (row_ptrs + r0) : nullptr;
             const int16_t *const *l_ptrs = eff_low_ptrs ? (eff_low_ptrs + r0) : nullptr;
             const float *const *s_ptrs = scale_ptrs ? (scale_ptrs + r0) : nullptr;
+            const std::array<int16_t, 4> *const *q_ptrs = eff_qsums_ptrs ? (eff_qsums_ptrs + r0) : nullptr;
             float (*dst_band)[kPanelChunkCols] = out_buf + r0;
+            const int rn_tiles = (rn + 3) / 4;
 
             auto consume_q = [&](int len, int kb_begin, int qp, float (*dst)[kPanelChunkCols], PanelAccumModeAVX2 mode) {
-                const int16_t (*qsums_ptr)[kMaxExtraPanelDepth][4] = nullptr;
-                if constexpr (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                    qsums_ptr = qsums_band;
+                if (use_prepacked)
+                {
+                    const size_t pk_stride = static_cast<size_t>(prepacked_a->k_blocks);
+                    for (int t = 0; t < rn_tiles; ++t)
+                    {
+                        const int gt = (r0 / 4) + t + prepacked_a->row_tile_offset;
+                        const size_t blk_off = static_cast<size_t>(gt) * pk_stride + static_cast<size_t>(kb_begin);
+                        const auto *a_t = reinterpret_cast<const int32_t (*)[4][8]>(prepacked_a->a_q8 + blk_off * 32u);
+                        const auto *sa_t = reinterpret_cast<const float (*)[4]>(prepacked_a->sa + blk_off * 4u);
+                        const auto *b0_t = (Center != 0)
+                            ? reinterpret_cast<const int32_t (*)[4]>(prepacked_a->bias0 + blk_off * 4u)
+                            : nullptr;
+                        const auto *b1_t = (Center != 0)
+                            ? reinterpret_cast<const int32_t (*)[4]>(prepacked_a->bias1 + blk_off * 4u)
+                            : nullptr;
+                        const auto *f0_t = (ExtraKind == DualScaleExtraKindAVX2::Q2KEmin)
+                            ? reinterpret_cast<const float (*)[4]>(prepacked_a->f0 + blk_off * 4u)
+                            : nullptr;
+                        const auto *f1_t = (ExtraKind == DualScaleExtraKindAVX2::Q2KEmin)
+                            ? reinterpret_cast<const float (*)[4]>(prepacked_a->f1 + blk_off * 4u)
+                            : nullptr;
+                        const auto *qf_t = (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
+                            ? reinterpret_cast<const std::array<float, 4> (*)[4]>(prepacked_a->qf + blk_off * 4u)
+                            : nullptr;
+                        if (ordered)
+                        {
+                            consumeDualScaleQuarterTilePrepackedAVX2<true, DotMode, (Center != 0), ExtraKind>(
+                                panel_q, len, a_t, sa_t, b0_t, b1_t, f0_t, f1_t, qf_t, dst + t * 4, qp * 16, mode);
+                        }
+                        else
+                        {
+                            consumeDualScaleQuarterTilePrepackedAVX2<false, DotMode, (Center != 0), ExtraKind>(
+                                panel_q, len, a_t, sa_t, b0_t, b1_t, f0_t, f1_t, qf_t, dst + t * 4, qp * 16, mode);
+                        }
+                    }
+                    return;
+                }
                 if (ordered)
                     consumeDualScaleQuarterRowsAVX2<true, DotMode, Center, ExtraKind>(
-                        panel_q, len, r_ptrs, l_ptrs, s_ptrs, qsums_ptr, rn, kb_begin, dst, qp * 16, mode);
+                        panel_q, len, r_ptrs, l_ptrs, s_ptrs, q_ptrs, rn, kb_begin, dst, qp * 16, mode);
                 else
                     consumeDualScaleQuarterRowsAVX2<false, DotMode, Center, ExtraKind>(
-                        panel_q, len, r_ptrs, l_ptrs, s_ptrs, qsums_ptr, rn, kb_begin, dst, qp * 16, mode);
+                        panel_q, len, r_ptrs, l_ptrs, s_ptrs, q_ptrs, rn, kb_begin, dst, qp * 16, mode);
             };
 
             for (int kt = 0; kt < parts; ++kt)
@@ -3154,22 +4393,6 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                     {
                         const int end = std::min(kb + slice_depth, kb_end);
                         const int len = end - kb;
-                        if constexpr (ExtraKind == DualScaleExtraKindAVX2::IQ1MSigns)
-                        {
-                            // Compute quarter sums ONCE per K-slice on stack (shared across all 4 quarters!).
-                            for (int r = 0; r < rn; ++r)
-                            {
-                                const Q8_1Block *a_row = r_ptrs[r] + kb;
-                                for (int bi = 0; bi < len; ++bi)
-                                {
-                                    const auto qs = activationQuarterSums(a_row[bi].qs);
-                                    qsums_band[r][bi][0] = static_cast<int16_t>(qs[0]);
-                                    qsums_band[r][bi][1] = static_cast<int16_t>(qs[1]);
-                                    qsums_band[r][bi][2] = static_cast<int16_t>(qs[2]);
-                                    qsums_band[r][bi][3] = static_cast<int16_t>(qs[3]);
-                                }
-                            }
-                        }
                         const PanelAccumModeAVX2 mode = direct_fold
                             ? PanelAccumModeAVX2::FoldOrdered
                             : ((kb > kb_start) ? PanelAccumModeAVX2::Accumulate : PanelAccumModeAVX2::Write);
@@ -3186,6 +4409,10 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 }
                 else
                 {
+                    const int rn_pad = use_prepacked ? (rn_tiles * 4) : rn;
+                    if (ds_part_band_vec.size() < static_cast<size_t>(rn_pad))
+                        ds_part_band_vec.resize(static_cast<size_t>(rn_pad));
+                    auto *const ds_part_band = reinterpret_cast<float (*)[kPanelChunkCols]>(ds_part_band_vec.data());
                     run_span(ds_part_band, false);
                     for (int r = 0; r < rn; ++r)
                     {
@@ -3216,7 +4443,10 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         const int16_t *const *low_sum_ptrs = nullptr,
         const float *const *scale_ptrs = nullptr,
         int kb_range_start = 0,
-        int cols_in_chunk = kPanelChunkCols) noexcept
+        int cols_in_chunk = kPanelChunkCols,
+        const int16_t *const *q5_sum_ptrs = nullptr,
+        const std::array<int16_t, 4> *const *qsums_ptrs = nullptr,
+        const PrepackedAVX2InputView *prepacked_a = nullptr) noexcept
     {
         switch (classifyCodebookPanelAVX2(packed))
         {
@@ -3234,75 +4464,75 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             return true;
         case PanelCodebookKindAVX2::Q4_K:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q4_K>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q5_K:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q5_K>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q4_0:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q4_0>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q4_1:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q4_1>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::MXFP4:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::MXFP4>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q2_0:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q2_0>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q5_0:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q5_0>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, q5_sum_ptrs, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q5_1:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q5_1>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::IQ3_S:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::IQ3_S>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::IQ3_XXS:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::IQ3_XXS>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::IQ2_XXS:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::IQ2_XXS>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::IQ1_S:
             runSingleScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::IQ1_S>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q6_K:
             runDualScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q6_K>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q3_K:
             runDualScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q3_K>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::Q2_K:
             runDualScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::Q2_K>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::IQ2_S:
             runDualScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::IQ2_S>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::IQ2_XS:
             runDualScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::IQ2_XS>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk, nullptr, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::IQ1_M:
             runDualScaleStripChunkPanelAVX2<PanelCodebookKindAVX2::IQ1_M>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk);
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt, low_sum_ptrs, scale_ptrs, kb_range_start, cols_in_chunk, qsums_ptrs, prepacked_a);
             return true;
         case PanelCodebookKindAVX2::None:
             return false;
@@ -3327,50 +4557,77 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
         int k_tiles,
         int bpt,
         int cols_in_chunk,
-        int total_m_rows = 0) noexcept
+        int total_m_rows = 0,
+        const int16_t *q5_sum_band = nullptr,
+        const std::array<int16_t, 4> *qsums_band = nullptr,
+        const PrepackedAVX2InputView *prepacked_a = nullptr) noexcept
     {
         if (band_rows <= 0 || cols_in_chunk <= 0)
             return;
-        thread_local std::vector<const Q8_1Block *> row_ptrs;
-        thread_local std::vector<const int16_t *> low_ptrs;
-        thread_local std::vector<const float *> scale_ptrs;
         thread_local std::vector<AlignedPanelChunkRowAVX2> out_buf;
-
         const size_t rows_sz = static_cast<size_t>(band_rows);
-        const size_t kb_stride = static_cast<size_t>(k_blocks);
-        if (row_ptrs.size() < rows_sz)
-            row_ptrs.resize(rows_sz);
-        if (low_band && low_ptrs.size() < rows_sz)
-            low_ptrs.resize(rows_sz);
-        if (scale_band && scale_ptrs.size() < rows_sz)
-            scale_ptrs.resize(rows_sz);
-        if (out_buf.size() < rows_sz)
-            out_buf.resize(rows_sz);
-
-        for (int r = 0; r < band_rows; ++r)
-        {
-            const size_t off = static_cast<size_t>(r) * kb_stride;
-            row_ptrs[static_cast<size_t>(r)] = A_q8_band + off;
-            if (low_band)
-                low_ptrs[static_cast<size_t>(r)] = low_band + off;
-            if (scale_band)
-                scale_ptrs[static_cast<size_t>(r)] = scale_band + off;
-        }
-
+        const size_t rows_pad_sz = static_cast<size_t>(((band_rows + 3) / 4) * 4);
+        if (out_buf.size() < rows_pad_sz)
+            out_buf.resize(rows_pad_sz);
         auto *out_rows = reinterpret_cast<float (*)[kPanelChunkCols]>(out_buf.data());
-        runCodebookStripChunkPanelAVX2(
-            packed,
-            row_ptrs.data(),
-            band_rows,
-            out_rows,
-            chunk,
-            k_blocks,
-            k_tiles,
-            bpt,
-            low_band ? low_ptrs.data() : nullptr,
-            scale_band ? scale_ptrs.data() : nullptr,
-            0,
-            cols_in_chunk);
+
+        if (prepacked_a != nullptr && A_q8_band == nullptr)
+        {
+            runCodebookStripChunkPanelAVX2(
+                packed, nullptr, band_rows, out_rows, chunk, k_blocks, k_tiles, bpt,
+                nullptr, nullptr, 0, cols_in_chunk, nullptr, nullptr, prepacked_a);
+        }
+        else
+        {
+            thread_local std::vector<const Q8_1Block *> row_ptrs;
+            thread_local std::vector<const int16_t *> low_ptrs;
+            thread_local std::vector<const float *> scale_ptrs;
+            thread_local std::vector<const int16_t *> q5_ptrs;
+            thread_local std::vector<const std::array<int16_t, 4> *> qsums_ptrs;
+
+            const size_t kb_stride = static_cast<size_t>(k_blocks);
+            if (row_ptrs.size() < rows_sz)
+                row_ptrs.resize(rows_sz);
+            if (low_band && low_ptrs.size() < rows_sz)
+                low_ptrs.resize(rows_sz);
+            if (scale_band && scale_ptrs.size() < rows_sz)
+                scale_ptrs.resize(rows_sz);
+            if (q5_sum_band && q5_ptrs.size() < rows_sz)
+                q5_ptrs.resize(rows_sz);
+            if (qsums_band && qsums_ptrs.size() < rows_sz)
+                qsums_ptrs.resize(rows_sz);
+
+            for (int r = 0; r < band_rows; ++r)
+            {
+                const size_t off = static_cast<size_t>(r) * kb_stride;
+                row_ptrs[static_cast<size_t>(r)] = A_q8_band + off;
+                if (low_band)
+                    low_ptrs[static_cast<size_t>(r)] = low_band + off;
+                if (scale_band)
+                    scale_ptrs[static_cast<size_t>(r)] = scale_band + off;
+                if (q5_sum_band)
+                    q5_ptrs[static_cast<size_t>(r)] = q5_sum_band + off;
+                if (qsums_band)
+                    qsums_ptrs[static_cast<size_t>(r)] = qsums_band + off;
+            }
+
+            runCodebookStripChunkPanelAVX2(
+                packed,
+                row_ptrs.data(),
+                band_rows,
+                out_rows,
+                chunk,
+                k_blocks,
+                k_tiles,
+                bpt,
+                low_band ? low_ptrs.data() : nullptr,
+                scale_band ? scale_ptrs.data() : nullptr,
+                0,
+                cols_in_chunk,
+                q5_sum_band ? q5_ptrs.data() : nullptr,
+                qsums_band ? qsums_ptrs.data() : nullptr,
+                prepacked_a);
+        }
 
         const size_t col_offset = static_cast<size_t>(chunk) * 64u;
         if (cols_in_chunk == 64)

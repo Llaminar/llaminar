@@ -2767,29 +2767,6 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         return singleScalePolicy<Codebook, Lanes, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative>(
             packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, 0, next_chunk_data, act_lut);
     }
-
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-    /**
-     * @brief Single 16-column AVX-512 subchunk (`z_sub` in [0,3]) for Q5_K (7) or IQ3_S (11).
-     * Writes 16 FP32 values directly to `output[row][0..15]` with 0-ULP identical arithmetic to singleScaleRows.
-     */
-    template <int Codebook, std::size_t Rows, Reduction Tree = Reduction::Contiguous, typename Packed>
-    inline void singleScaleSubchunk16(const Packed &packed, const std::array<const Q8_1Block *, Rows> &activation,
-                                      const std::array<float *, Rows> &output, int chunk, int z_sub, int begin,
-                                      int end, bool accumulate, int partitions = 1, int blocks_per_partition = 0)
-    {
-        static_assert(Codebook == 7 || Codebook == 11);
-        static_assert(Rows >= 1 && Rows <= 4);
-        if (z_sub < 0 || z_sub >= 4)
-            throw std::invalid_argument("x86 single-scale subchunk16 requires z_sub in [0, 3]");
-        requireSingleScaleTile<Tree>(packed, chunk, begin, end, partitions, blocks_per_partition);
-        if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-            return singleScalePolicy<Codebook, 16, Rows, Tree, CPUProjectionNumericalPolicy::GPUAlignedExpert, Packed, true>(
-                packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, z_sub);
-        return singleScalePolicy<Codebook, 16, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative, Packed, true>(
-            packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, z_sub);
-    }
-#endif
 }
 
 #endif // __AVX2__

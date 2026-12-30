@@ -121,26 +121,6 @@ namespace llaminar2::cpu::native_quantised
             __m256 low;  ///< First sixteen source weights' factor.
             __m256 high; ///< Last sixteen source weights' factor.
         };
-
-        /**
-         * @brief Read 8 Q6_K source-scale pairs from the coded planes.
-         * @param bases Aligned FP16 bases from the superblock header.
-         * @param coefficients Aligned packed coefficient pairs from the block.
-         * @return Exact FP32 factors for the low and high 16-weight dots.
-         */
-        LLAMINAR_Q6K_EXACT_FP inline SourceScalesAVX256 sourceScalesAVX256(
-            const uint16_t *bases, const uint16_t *coefficients) noexcept
-        {
-            const __m256 base = _mm256_cvtph_ps(_mm_load_si128(
-                reinterpret_cast<const __m128i *>(bases)));
-            const __m256i words = _mm256_cvtepu16_epi32(_mm_load_si128(
-                reinterpret_cast<const __m128i *>(coefficients)));
-            const __m256 low = _mm256_cvtepi32_ps(_mm256_srai_epi32(
-                _mm256_slli_epi32(words, 24), 24));
-            const __m256 high = _mm256_cvtepi32_ps(_mm256_srai_epi32(
-                _mm256_slli_epi32(words, 16), 24));
-            return {_mm256_mul_ps(base, low), _mm256_mul_ps(base, high)};
-        }
 #endif
 
         /** @brief Pack four signed activation bytes without changing their bits. */
@@ -1272,18 +1252,6 @@ namespace llaminar2::cpu::native_quantised
                     high_present, _mm256_set1_epi8(0x20)));
         }
 
-        /** @brief Accumulate an exact four-term dot of raw Q6 integers and signed activations.
-         * @param accumulator Running four-term sums per output column.
-         * @param weights Four unsigned six-bit values per output column.
-         * @param activation Broadcast signed activation bytes.
-         * @return Updated 32-bit integer sums. Maddubs pair sums cannot saturate (2 * 63 * 128 < 32768).
-         */
-        inline __m256i dotRawQ6AVX2(__m256i accumulator, __m256i weights, __m256i activation) noexcept
-        {
-            const auto pairs = _mm256_maddubs_epi16(weights, activation);
-            return _mm256_add_epi32(accumulator, _mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
-        }
-
         /**
          * @brief Execute one native Q6_K chunk with AVX2-emulated VNNI (Rows = 1..4).
          *
@@ -2013,22 +1981,6 @@ namespace llaminar2::cpu::native_quantised
     {
         q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
             q6k_detail::genericRowsChunkAVX512<Rows, Ordered, false>(
-                packed, activations, outputs, chunk, kb_start, kb_end, accumulate);
-        });
-    }
-
-    /** @brief Native Q6_K eight-row AVX-512 prefill chunk (kept for backwards callers). */
-    inline void gemmQ6KNativeEightRowsAVX512Chunk(
-        const CPUNativeQuantisedPackedWeights &packed,
-        const std::array<const Q8_1Block *, 8> &activations,
-        const std::array<float *, 8> &outputs,
-        int chunk,
-        int kb_start,
-        int kb_end,
-        bool accumulate)
-    {
-        q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
-            q6k_detail::genericRowsChunkAVX512<8, Ordered, false>(
                 packed, activations, outputs, chunk, kb_start, kb_end, accumulate);
         });
     }

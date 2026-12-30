@@ -176,19 +176,6 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         return _mm256_shuffle_epi8(v, idx);
     }
 
-    /** @brief Replicate byte `Byte` of cols (0,1 | 2,3) [Half=0] or (4,5 | 6,7) [Half=1] for vpgatherdq layout. */
-    template <int Byte, int Half>
-    [[nodiscard, gnu::always_inline]] inline __m256i repGather64SignByteAVX2(__m256i v) noexcept
-    {
-        const __m128i lane = (Half == 0) ? _mm256_castsi256_si128(v) : _mm256_extracti128_si256(v, 1);
-        const __m256i dup = _mm256_broadcastsi128_si256(lane);
-        constexpr int b0 = Byte * 0x01010101;
-        constexpr int b1 = (Byte + 4) * 0x01010101;
-        constexpr int b2 = (Byte + 8) * 0x01010101;
-        constexpr int b3 = (Byte + 12) * 0x01010101;
-        return _mm256_shuffle_epi8(dup, _mm256_setr_epi32(b0, b0, b1, b1, b2, b2, b3, b3));
-    }
-
     /** @brief Gather 8 x 64-bit grid entries directly into paired layout in pure INT domain (vmovq + vpunpcklqdq, zero vpinsrq, zero FP-domain crossings!). */
     [[gnu::always_inline]] inline void loadGridPairPairedDirectAVX2(
         const uint64_t *table,
@@ -2230,134 +2217,6 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
             _mm_sfence();
     }
 
-    template <bool OrderedNaN, int Codebook, typename Packed>
-    LLAMINAR_AVX2_COMPACT_EXACT inline void projectCompactStripChunkOrderedPolicyAVX2(
-        const Packed &packed,
-        const Q8_1Block *const *row_ptrs,
-        int strip_rows,
-        float (*out_buf)[64],
-        int chunk,
-        int kb_start,
-        int kb_end,
-        int k_tiles,
-        int bpt) noexcept
-    {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#pragma clang fp reassociate(off)
-#endif
-        using Ops = SIMD<8>;
-        using I = typename Ops::I;
-        using L = coded_metadata::Lanes<Ops>;
-        constexpr auto encoding = CPUNativeQuantisedEncoding::CompactMultiScale;
-        constexpr int data_stride = static_cast<int>(preparedDataStride(encoding, Codebook));
-        constexpr std::size_t block_stride = preparedInterleavedBlockStride(encoding, false, Codebook);
-        const auto geometry = preparedBlockGeometry(encoding, false, Codebook,
-                                                    static_cast<std::size_t>(packed.blocks_per_row),
-                                                    static_cast<std::size_t>(packed.superblock_phase));
-        const uint8_t *const chunk_base = packed.interleavedBase() + static_cast<std::size_t>(chunk) * geometry.rowBytes();
-        constexpr int kMaxRows = 64;
-
-        for (int row_base = 0; row_base < strip_rows; row_base += kMaxRows)
-        {
-            const int nr = std::min(kMaxRows, strip_rows - row_base);
-            const int parts = std::max(1, k_tiles);
-            for (int kt = 0; kt < parts; ++kt)
-            {
-                const int p_first = (parts == 1) ? kb_start : orderedKTileBegin(kt, bpt, kb_end);
-                const int p_last = (parts == 1) ? kb_end : std::min(p_first + bpt, kb_end);
-                alignas(32) float part_buf[kMaxRows][64];
-                if (p_first >= p_last)
-                {
-                    for (int r = 0; r < nr; ++r)
-                    {
-                        float *dst = out_buf[row_base + r];
-                        if (kt == 0)
-                            std::memset(dst, 0, 64 * sizeof(float));
-                        else if constexpr (OrderedNaN)
-                            for (int s = 0; s < 8; ++s)
-                                _mm256_storeu_ps(dst + s * 8, addOrderedAVX2(_mm256_loadu_ps(dst + s * 8), _mm256_setzero_ps()));
-                    }
-                    continue;
-                }
-                for (int first = p_first; first < p_last;)
-                {
-                    const int last = std::min(p_last, static_cast<int>(geometry.superblockEnd(first)));
-                    const int nb = last - first;
-                    const bool is_first = (first == p_first);
-                    ActMetaAVX2 am[kMaxRows][8];
-                    for (int r = 0; r < nr; ++r)
-                    {
-                        const Q8_1Block *ap = row_ptrs[row_base + r] + first;
-                        for (int t = 0; t < nb; ++t)
-                            am[r][t] = computeActMetaAVX2<Codebook>(ap[t]);
-                    }
-                    const uint8_t *const header = chunk_base + geometry.headerOffset(0, first);
-                    const uint8_t *const sb_unit0 = chunk_base + geometry.blockOffset(0, first);
-                    for (int s = 0; s < 8; ++s)
-                    {
-                        const int col = s * 8;
-                        alignas(32) uint8_t w_panel[8][8][32];
-                        alignas(32) BlockFactorsAVX2 fac_panel[8];
-                        const I sb_word = L::template superblockWords<static_cast<std::uint8_t>(Codebook)>(header, col);
-                        const uint8_t *unit = sb_unit0;
-                        for (int t = 0; t < nb; ++t, unit += block_stride)
-                            decodeCompactBlockToPanelAVX2<Codebook>(unit, data_stride, col, sb_word, w_panel[t], fac_panel[t]);
-                        auto consume = [&]<std::size_t R>(int r0) noexcept {
-                            alignas(32) float fp_buf[R][8];
-                            const Q8_1Block *a_rows[R];
-#pragma GCC unroll 4
-                            for (std::size_t r = 0; r < R; ++r)
-                            {
-                                float *p_dst = (kt == 0) ? (out_buf[row_base + r0 + r] + col) : (part_buf[r0 + r] + col);
-                                _mm256_store_ps(fp_buf[r], is_first ? _mm256_setzero_ps() : _mm256_loadu_ps(p_dst));
-                                a_rows[r] = row_ptrs[row_base + r0 + r] + first;
-                            }
-                            for (int t = 0; t < nb; ++t)
-                            {
-                                const Q8_1Block *a_blk[R];
-#pragma GCC unroll 4
-                                for (std::size_t r = 0; r < R; ++r) a_blk[r] = a_rows[r] + t;
-                                __m256i d_lo[R], d_hi[R];
-                                dotPanelCompactAVX2<Codebook, R>(w_panel[t], a_blk, d_lo, d_hi);
-#pragma GCC unroll 4
-                                for (std::size_t r = 0; r < R; ++r)
-                                    _mm256_store_ps(fp_buf[r], applyCompactContributionAVX2<Codebook, OrderedNaN>(
-                                        _mm256_load_ps(fp_buf[r]), d_lo[r], d_hi[r], fac_panel[t], am[r0 + static_cast<int>(r)][t]));
-                            }
-#pragma GCC unroll 4
-                            for (std::size_t r = 0; r < R; ++r)
-                            {
-                                float *p_dst = (kt == 0) ? (out_buf[row_base + r0 + r] + col) : (part_buf[r0 + r] + col);
-                                _mm256_storeu_ps(p_dst, _mm256_load_ps(fp_buf[r]));
-                            }
-                        };
-                        int r = 0;
-                        for (; r + 4 <= nr; r += 4) consume.template operator()<4>(r);
-                        if (r + 3 <= nr) { consume.template operator()<3>(r); r += 3; }
-                        if (r + 2 <= nr) { consume.template operator()<2>(r); r += 2; }
-                        if (r < nr) consume.template operator()<1>(r);
-                    }
-                    first = last;
-                }
-                if (kt > 0)
-                {
-                    for (int r = 0; r < nr; ++r)
-                    {
-                        float *dst = out_buf[row_base + r];
-                        const float *src = part_buf[r];
-                        for (int s = 0; s < 8; ++s)
-                        {
-                            const __m256 prev = _mm256_loadu_ps(dst + s * 8);
-                            const __m256 cur = _mm256_load_ps(src + s * 8);
-                            _mm256_storeu_ps(dst + s * 8, addOrderedAVX2(prev, cur));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     template <typename Body>
     inline bool visitCompactCodebook9To17(int codebook, Body &&body)
     {
@@ -2402,31 +2261,6 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         });
         if (!ok)
             throw std::invalid_argument("AVX2 compact prefill panel received unsupported codebook");
-    }
-
-    template <typename Packed>
-    inline void projectCompactMultiScaleStripChunkOrderedAVX2(
-        const Packed &packed,
-        const Q8_1Block *const *row_ptrs,
-        int strip_rows,
-        float (*out_buf)[64],
-        int chunk,
-        int kb_start,
-        int kb_end,
-        int k_tiles,
-        int bpt)
-    {
-        const bool aligned = packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert;
-        const bool ok = visitCompactCodebook9To17(packed.codebook_id, [&]<int CB>() {
-            if (aligned)
-                projectCompactStripChunkOrderedPolicyAVX2<true, CB>(
-                    packed, row_ptrs, strip_rows, out_buf, chunk, kb_start, kb_end, k_tiles, bpt);
-            else
-                projectCompactStripChunkOrderedPolicyAVX2<false, CB>(
-                    packed, row_ptrs, strip_rows, out_buf, chunk, kb_start, kb_end, k_tiles, bpt);
-        });
-        if (!ok)
-            throw std::invalid_argument("AVX2 compact MoE strip panel received unsupported codebook");
     }
 
     /**
