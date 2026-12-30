@@ -229,8 +229,27 @@ namespace llaminar2
             if (stages.size() < 2) return false;
             const auto first = observedStageHardwareClass(stages.front(), inventory);
             for (std::size_t i = 1; i < stages.size(); ++i)
-                if (!(observedStageHardwareClass(stages[i], inventory) == first))
+            {
+                const auto cur = observedStageHardwareClass(stages[i], inventory);
+                if (cur.backend != first.backend ||
+                    cur.native_isa != first.native_isa ||
+                    cur.compute_units != first.compute_units)
                     return true;
+                if (cur.backend == DeviceType::CPU &&
+                    cur.per_device_total_bytes > 0 && first.per_device_total_bytes > 0)
+                {
+                    // Identical Linux VM SKUs routinely differ by ~100 MiB in MemTotal
+                    // due to kernel/firmware e820 reservations; require >5% RAM difference.
+                    const std::uint64_t hi = std::max(cur.per_device_total_bytes, first.per_device_total_bytes);
+                    const std::uint64_t lo = std::min(cur.per_device_total_bytes, first.per_device_total_bytes);
+                    if ((hi - lo) * 20u > hi)
+                        return true;
+                }
+                else if (cur.per_device_total_bytes != first.per_device_total_bytes)
+                {
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -821,12 +840,14 @@ namespace llaminar2
                 std::all_of(lead.participants.begin(), lead.participants.end(), [&](const auto &member) {
                     return member.isGPU() && member.device_type == lead.participants.front().device_type;
                 });
-            // Single-pool pure multi-CPU NODE_LOCAL TP cohorts permanently
-            // intermediate-shard all routed experts across CPU sockets,
+            // Single-pool pure multi-CPU NODE_LOCAL/GLOBAL TP cohorts permanently
+            // intermediate-shard all routed experts across CPU sockets/hosts,
             // eliminating EP load imbalance and sparse overlay dispatch/return.
             const bool homogeneous_cpu =
                 pools.size() == 1 && lead.name == plan.continuation_domain &&
-                lead.scope == ExecutionDomainScope::NODE_LOCAL && lead.participants.size() >= 2 &&
+                (lead.scope == ExecutionDomainScope::NODE_LOCAL ||
+                 lead.scope == ExecutionDomainScope::GLOBAL) &&
+                lead.participants.size() >= 2 &&
                 std::all_of(lead.participants.begin(), lead.participants.end(), [](const auto &member) {
                     return member.isCPU();
                 });
@@ -1000,6 +1021,73 @@ namespace llaminar2
                     (gpu ? "GPU" : "CPU") + " tensor-parallel tier. Change the device count or explicitly choose another expert compute policy.");
             }
         };
+        const auto &profile_for_ple = model.memoryProfile();
+        const bool has_ple_table = profile_for_ple.flash_next.has_value() &&
+            profile_for_ple.flash_next->ple_table_rows > 0 &&
+            profile_for_ple.flash_next->ple_table_native_bytes > 0 &&
+            std::any_of(profile_for_ple.tensors.begin(), profile_for_ple.tensors.end(), [](const auto &t) {
+                return inferWeightRole(t.name) == WeightRole::ImmutableRowTable;
+            });
+        const bool auto_ple_policy = has_ple_table &&
+            request.ngram_table_policy.storage == ImmutableRowStoragePreference::Automatic &&
+            request.ngram_table_policy.distribution == ImmutableRowTableDistribution::Replicated;
+        const auto cpuPLETopology = [&](const AutomaticOrchestrationCandidate &proposal) -> std::pair<bool, std::size_t> {
+            if (!auto_ple_policy) return {false, 0u};
+            const auto &cfg = proposal.config;
+            if (proposal.strategy == OrchestrationStrategy::SingleDevice)
+                return {cfg.device_for_this_rank.has_value() && cfg.device_for_this_rank->isCPU(), 1u};
+            if (proposal.strategy == OrchestrationStrategy::PipelineParallel)
+            {
+                const int ple_layer = static_cast<int>(profile_for_ple.flash_next->ple_decoder_layer);
+                for (const auto &st : cfg.pp_stage_definitions)
+                {
+                    if (st.first_layer <= ple_layer && ple_layer <= st.last_layer)
+                    {
+                        for (const auto &dom : cfg.domain_definitions)
+                        {
+                            if (dom.name == st.domain_name)
+                            {
+                                const bool all_cpu = !dom.devices.empty() &&
+                                    std::all_of(dom.devices.begin(), dom.devices.end(),
+                                        [](const auto &p) { return p.isCPU(); });
+                                return {all_cpu, 1u};
+                            }
+                        }
+                    }
+                }
+                return {false, 0u};
+            }
+            if (proposal.strategy == OrchestrationStrategy::TensorParallel)
+            {
+                if (cfg.moe_routed_expert_plan && !cfg.moe_routed_expert_plan->domains.empty())
+                {
+                    const auto &dom = cfg.moe_routed_expert_plan->domains.front();
+                    const bool all_cpu = !dom.participants.empty() &&
+                        std::all_of(dom.participants.begin(), dom.participants.end(),
+                            [](const auto &p) { return p.isCPU(); });
+                    const bool global_distinct = all_cpu &&
+                        (dom.scope == ExecutionDomainScope::GLOBAL ||
+                         dom.scope == ExecutionDomainScope::NODE_LOCAL) &&
+                        dom.world_ranks.size() == dom.participants.size() &&
+                        std::set<int>(dom.world_ranks.begin(), dom.world_ranks.end()).size() == dom.participants.size();
+                    return {all_cpu, global_distinct ? dom.participants.size() : 1u};
+                }
+                if (!cfg.domain_definitions.empty())
+                {
+                    const auto &dom = cfg.domain_definitions.front();
+                    const bool all_cpu = !dom.devices.empty() &&
+                        std::all_of(dom.devices.begin(), dom.devices.end(),
+                            [](const auto &p) { return p.isCPU(); });
+                    const bool global_distinct = all_cpu &&
+                        (dom.scope == TPScope::GLOBAL ||
+                         dom.scope == TPScope::NODE_LOCAL) &&
+                        dom.explicit_ranks.size() == dom.devices.size() &&
+                        std::set<int>(dom.explicit_ranks.begin(), dom.explicit_ranks.end()).size() == dom.devices.size();
+                    return {all_cpu, global_distinct ? dom.devices.size() : 1u};
+                }
+            }
+            return {false, 0u};
+        };
         const auto publish = [&](AutomaticOrchestrationCandidate proposal) {
             // A positive stage-width request constrains topology, not merely a
             // ranking hint; no single-device/TP/overlay proposal may replace it.
@@ -1021,7 +1109,40 @@ namespace llaminar2
                     return;
                 }
             emitted = true;
-            visit(std::move(proposal));
+            const auto [cpu_ple, cpu_tp_degree] = cpuPLETopology(proposal);
+            if (!cpu_ple)
+            {
+                visit(std::move(proposal));
+                return;
+            }
+            // Emit baseline (Automatic -> WholeRAM or mmap fallback) first.
+            visit(proposal);
+            // Option 1: HostAdaptiveRAMSSD (local SSD + PMA-sized adaptive RAM hot cache
+            // so PLE never squeezes resident_graph_rows or forces MoE expert spill).
+            {
+                auto adaptive = proposal;
+                adaptive.config.ngram_table_policy.storage = ImmutableRowStoragePreference::HostAdaptiveRAMSSD;
+                adaptive.config.ngram_table_policy.distribution = ImmutableRowTableDistribution::Replicated;
+                adaptive.config.ngram_table_policy.host_adaptive.maximum_cache_rows =
+                    std::min<std::uint64_t>(profile_for_ple.flash_next->ple_table_rows,
+                        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) - 1u);
+                adaptive.config.ngram_table_policy.host_adaptive.cache_physical_byte_limit =
+                    static_cast<std::size_t>(profile_for_ple.flash_next->ple_table_native_bytes);
+                visit(std::move(adaptive));
+            }
+            // Option 2: Cross-node head-sharded CPU RAM PLE (FixedHeadSharded + RAM)
+            // when Global/Node-Local CPU TP degree evenly divides the 16 n-gram heads.
+            if (proposal.strategy == OrchestrationStrategy::TensorParallel &&
+                cpu_tp_degree >= 2u && cpu_tp_degree <= 16u && (16u % cpu_tp_degree) == 0u &&
+                profile_for_ple.flash_next->ple_heads == 16u &&
+                profile_for_ple.flash_next->ple_head_offsets.size() == 16u &&
+                profile_for_ple.flash_next->ple_head_vocab_sizes.size() == 16u)
+            {
+                auto sharded = std::move(proposal);
+                sharded.config.ngram_table_policy.storage = ImmutableRowStoragePreference::RAM;
+                sharded.config.ngram_table_policy.distribution = ImmutableRowTableDistribution::FixedHeadSharded;
+                visit(std::move(sharded));
+            }
         };
         const auto publishOverlay = [&](OrchestrationStrategy strategy,
                                         const std::vector<Pool> &domains,
@@ -1055,7 +1176,9 @@ namespace llaminar2
                 {
                     const bool cpu = declaration.participants.front().isCPU();
                     const bool valid_scope = cpu
-                        ? declaration.participants.size() == 1 || declaration.scope == ExecutionDomainScope::NODE_LOCAL
+                        ? declaration.participants.size() == 1 ||
+                              declaration.scope == ExecutionDomainScope::NODE_LOCAL ||
+                              declaration.scope == ExecutionDomainScope::GLOBAL
                         : declaration.scope == ExecutionDomainScope::RANK_LOCAL &&
                             domain.name == placement.continuation_domain;
                     if (!valid_scope || !declaration.supportsRoutedExpertTensorSharding())
@@ -1297,7 +1420,8 @@ namespace llaminar2
                             // calibration contract and cannot admit this child.
                             if (domain.routed_compute_policy == RoutedExpertComputePolicy::Automatic &&
                                 request.moe_rebalance.mode == MoERebalanceRuntimeMode::Off &&
-                                domain.scope == ExecutionDomainScope::NODE_LOCAL &&
+                                (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                                 domain.scope == ExecutionDomainScope::GLOBAL) &&
                                 domain.participants.size() > 1 &&
                                 std::all_of(domain.participants.begin(), domain.participants.end(),
                                     [](const auto &member) { return member.isCPU(); }))
@@ -1347,7 +1471,9 @@ namespace llaminar2
                             {
                                 const bool cpu = domain.participants.front().isCPU();
                                 const bool valid_scope = cpu
-                                    ? domain.scope == ExecutionDomainScope::NODE_LOCAL && domain.participants.size() > 1 &&
+                                    ? (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                                       domain.scope == ExecutionDomainScope::GLOBAL) &&
+                                        domain.participants.size() > 1 &&
                                         std::all_of(domain.participants.begin(), domain.participants.end(),
                                             [](const auto &member) { return member.isCPU(); })
                                     : domain.scope == ExecutionDomainScope::RANK_LOCAL && domain.participants.size() > 1 &&

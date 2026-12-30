@@ -50,7 +50,8 @@ namespace llaminar2
         {
             if (participant_index < domain.world_ranks.size())
                 return domain.world_ranks[participant_index];
-            if (domain.scope == ExecutionDomainScope::NODE_LOCAL)
+            if (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                domain.scope == ExecutionDomainScope::GLOBAL)
                 return static_cast<int>(participant_index);
             if (domain.owner_rank >= 0)
                 return domain.owner_rank;
@@ -62,6 +63,7 @@ namespace llaminar2
         {
             return participant_index < domain.world_ranks.size() ||
                    domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                   domain.scope == ExecutionDomainScope::GLOBAL ||
                    domain.owner_rank >= 0;
         }
 
@@ -79,7 +81,9 @@ namespace llaminar2
 
         bool isCpuNodeLocalFallbackDomain(const MoEOverlayRuntimeDomain &domain)
         {
-            if (domain.scope != ExecutionDomainScope::NODE_LOCAL || domain.participants.empty())
+            if ((domain.scope != ExecutionDomainScope::NODE_LOCAL &&
+                 domain.scope != ExecutionDomainScope::GLOBAL) ||
+                domain.participants.empty())
                 return false;
             return std::all_of(domain.participants.begin(), domain.participants.end(),
                                [](const auto &participant)

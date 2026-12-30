@@ -102,6 +102,15 @@ namespace llaminar2
         TUNED, ///< Force tuned CPU-centric bootstrap defaults
     };
 
+    /**
+     * @brief Cross-node automatic model weight and PLE scattering policy
+     */
+    enum class ModelWeightScatterMode : std::uint8_t
+    {
+        Auto, ///< Automatically scatter missing GGUF/PLE files from rank 0 over MPI
+        Off,  ///< Require all model files to be pre-staged on every host
+    };
+
     // CollectiveBackendType is defined in CollectiveBackendType.h
 
     // =========================================================================
@@ -544,6 +553,13 @@ namespace llaminar2
 
         bool shard_weights = false;           ///< Enable weight sharding
         bool disable_weight_sharding = false; ///< Disable weight sharding (--no-shard-weights)
+
+        // =========================================================================
+        // Cross-Node Model File Scattering
+        // =========================================================================
+
+        ModelWeightScatterMode scatter_weights = ModelWeightScatterMode::Auto; ///< Auto-scatter missing GGUF/PLE files from rank 0 over MPI
+        std::string scatter_cache_dir;                                         ///< Optional local SSD cache directory for scattered files
 
         // =========================================================================
         // Heterogeneous Mode

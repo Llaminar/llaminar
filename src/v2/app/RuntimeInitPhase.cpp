@@ -27,6 +27,7 @@
 #include "config/OrchestrationConfigParser.h"
 #include "execution/runner/IOrchestrationRunnerFactory.h"
 #include "execution/runner/RankInitializationLifecycle.h"
+#include "loaders/ModelFileScatter.h"
 #include <type_traits>
 #include "planning/ClusterInventoryGatherer.h"
 #include "utils/Tokenizer.h"
@@ -395,6 +396,14 @@ namespace llaminar2
             // transaction. Only observers consume this immutable inventory.
             const auto cluster = gatherClusterInventory(mpi_ctx, config.hostfile);
 
+            // Ensure model weights, multi-part GGUF splits, and PLE tables exist
+            // locally on every peer host BEFORE storage-read probing and planning.
+            phase("scatter_model_files", [&]
+            {
+                (void)ModelFileScatter::ensureLocalModelFiles(mpi_ctx, config);
+                return true;
+            });
+
             if (std::holds_alternative<AutomaticOrchestrationRequest>(resolveOrchestrationIntent(config)))
             {
                 // Evidence collection uses every discovery participant before
@@ -402,11 +411,24 @@ namespace llaminar2
                 // source/measurement/selection/publication lifecycle.
                 auto startup = AutomaticPlanningStartup::run(config, *cluster, mpi_ctx, prepare_);
                 config = std::move(startup.applied);
+                // AutomaticPlanningStartup broadcasts root's model paths; remap
+                // back to this host's local scattered path if a peer used a cache dir.
+                config.model_path = ModelFileScatter::resolveLocalPath(config.model_path);
+                if (!config.mmproj_path.empty())
+                    config.mmproj_path = ModelFileScatter::resolveLocalPath(config.mmproj_path);
+                if (config.shared_predictor)
+                {
+                    const auto resolved_pred = ModelFileScatter::resolveLocalPath(config.shared_predictor->path());
+                    if (resolved_pred != config.shared_predictor->path())
+                        config.shared_predictor = SharedPredictorGGUFSource(resolved_pred);
+                }
                 if (startup.root_selection)
                 {
                     const auto &selected = *startup.root_selection;
                     LOG_INFO("[AutomaticPlanning] selected strategy="
                         << orchestrationStrategyName(selected.candidate().strategy())
+                        << " ngram_storage=" << static_cast<int>(config.ngram_table_policy.storage)
+                        << " ngram_dist=" << static_cast<int>(config.ngram_table_policy.distribution)
                         << " proposed=" << selected.counts().proposed
                         << " evaluated=" << selected.counts().evaluated
                         << " request_seconds=" << selected.cost().requestSeconds());

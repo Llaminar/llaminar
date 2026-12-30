@@ -372,7 +372,8 @@ namespace llaminar2
                 std::get<NativeCPUCollectiveProgram::ProcessUse>(use).retireAfterNativeSplit();
                 return {};
             }
-            if(!original || !original->backend_ || !original->all_same_node_ ||
+            if(!original || !original->backend_ ||
+               (!original->all_same_node_ && program.backend()!=CollectiveBackendType::MPI) ||
                original->world_ranks_.size()!=members.size())throw std::runtime_error("CPU expert domain lost original native membership/backend");
             for(size_t i=0;i<members.size();++i)if(original->world_ranks_[i]!=members[i].world_rank)
                 throw std::runtime_error("CPU expert domain reordered original members");
@@ -930,6 +931,11 @@ namespace llaminar2
         {
             return shmem->reduceScatterRowSliceFloats(full_buffer, total_rows, row_width);
         }
+        if (auto *upi = dynamic_cast<UPICollectiveBackend *>(backend_.get()))
+        {
+            if (upi->reduceScatterRowSliceFloats(full_buffer, total_rows, row_width))
+                return true;
+        }
         // Fallback for non-ShmemSpin global backends: full FP32 allreduce leaves every slice exact.
         return backend_->allreduce(
             full_buffer,
@@ -1090,6 +1096,32 @@ namespace llaminar2
         }
 
         const int count = static_cast<int>(byte_count);
+        if (domain_size_ == 2)
+        {
+            const int peer = 1 - my_rank_in_domain_;
+            auto *dst = static_cast<std::byte *>(recv_data);
+            MPI_Request reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+            int result = MPI_Irecv(dst + static_cast<size_t>(peer) * byte_count,
+                                   count, MPI_BYTE, peer, 0x4147, domain_comm_, &reqs[0]);
+            if (result == MPI_SUCCESS)
+            {
+                result = MPI_Isend(send_data, count, MPI_BYTE, peer, 0x4147, domain_comm_, &reqs[1]);
+            }
+            std::memcpy(dst + static_cast<size_t>(my_rank_in_domain_) * byte_count,
+                        send_data, byte_count);
+            if (result == MPI_SUCCESS)
+            {
+                result = MPI_Waitall(2, reqs, MPI_STATUSES_IGNORE);
+            }
+            if (result != MPI_SUCCESS)
+            {
+                LOG_ERROR("GlobalTPContext::allgatherBytes - 2-rank P2P exchange failed with code "
+                          << result << " on domain " << domain_id_ << " rank "
+                          << my_rank_in_domain_ << "/" << domain_size_);
+                return false;
+            }
+            return true;
+        }
         const int result = MPI_Allgather(send_data, count, MPI_BYTE,
                                          recv_data, count, MPI_BYTE,
                                          domain_comm_);

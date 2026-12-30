@@ -4900,14 +4900,20 @@ namespace
                                rt.cpu_expert_storage_cache->managesLayer(rt.layer_idx));
                 if (!ssd_routed_)
                 {
-                    // Pre-cast all prepared routed expert engines once at graph construction
-                    // (eliminates 30 * 28 = 840 dynamic_casts per layer on the hot path!).
                     const size_t nexp = static_cast<size_t>(rt.num_experts);
+                    routed_expert_mask_ = rt.expert_mask;
+                    has_partial_expert_mask_ =
+                        !routed_expert_mask_.empty() &&
+                        std::any_of(routed_expert_mask_.begin(), routed_expert_mask_.end(),
+                                    [](bool v) { return !v; });
+                    cpu_apportioned_endpoint_ = rt.cpu_apportioned_residency_endpoint;
                     routed_gate_native_.resize(nexp, nullptr);
                     routed_up_native_.resize(nexp, nullptr);
                     routed_down_native_.resize(nexp, nullptr);
                     for (size_t e = 0; e < nexp; ++e)
                     {
+                        if (has_partial_expert_mask_ && !routed_expert_mask_[e])
+                            continue;
                         routed_gate_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_gate_gemm[e]);
                         routed_up_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_up_gemm[e]);
                         routed_down_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_down_gemm[e]);
@@ -4978,6 +4984,34 @@ namespace
             (void)ctx;
             const ISALevel cur_isa = activeISALevel();
             const int cur_threads = std::max(1, omp_get_max_threads());
+            if (cpu_apportioned_endpoint_ && decl_.routed)
+            {
+                cpu_apportioned_retained_lease_ = cpu_apportioned_endpoint_->acquireLatest();
+                if (cpu_apportioned_retained_lease_ &&
+                    cpu_apportioned_retained_lease_->containsModelLayer(decl_.routed->layer_idx) &&
+                    cpu_apportioned_retained_lease_->epoch != cpu_apportioned_epoch_)
+                {
+                    const auto &layer = cpu_apportioned_retained_lease_->layerForModelLayer(decl_.routed->layer_idx);
+                    const size_t nexp = static_cast<size_t>(decl_.router.num_experts);
+                    if (layer.resident_mask.size() == nexp && layer.experts.size() == nexp)
+                    {
+                        routed_expert_mask_ = layer.resident_mask;
+                        has_partial_expert_mask_ = std::any_of(
+                            routed_expert_mask_.begin(), routed_expert_mask_.end(), [](bool v) { return !v; });
+                        routed_gate_native_.resize(nexp, nullptr);
+                        routed_up_native_.resize(nexp, nullptr);
+                        routed_down_native_.resize(nexp, nullptr);
+                        for (size_t e = 0; e < nexp; ++e)
+                        {
+                            routed_gate_native_[e] = routed_expert_mask_[e] ? dynamic_cast<CPUNativeQuantisedGemmKernel *>(layer.experts[e].gate().get()) : nullptr;
+                            routed_up_native_[e] = routed_expert_mask_[e] ? dynamic_cast<CPUNativeQuantisedGemmKernel *>(layer.experts[e].up().get()) : nullptr;
+                            routed_down_native_[e] = routed_expert_mask_[e] ? dynamic_cast<CPUNativeQuantisedGemmKernel *>(layer.experts[e].down().get()) : nullptr;
+                        }
+                        rebuildCachedMoERowEntries(cur_threads, cur_isa);
+                        cpu_apportioned_epoch_ = cpu_apportioned_retained_lease_->epoch;
+                    }
+                }
+            }
             hc_.preparePrefetchPlan(cur_threads);
             const bool cur_detail =
                 PerfStatsCollector::isDomainEnabled("mk_sub") ||
@@ -5105,6 +5139,8 @@ namespace
 
             r.fuse_shared_into_routed =
                 !ssd_routed_ &&
+                !has_partial_expert_mask_ &&
+                !cpu_apportioned_endpoint_ &&
                 decl_.routed.has_value() &&
                 r.shared_all_native &&
                 r.sh_inter == decl_.routed->expert_intermediate &&
@@ -5256,8 +5292,10 @@ namespace
                     ok.store(false, std::memory_order_relaxed);
                 std::array<int, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> local_experts;
                 std::array<float, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> local_weights;
+                std::array<float, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> local_owned_weights;
                 const CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan *active_routed_plan = &routed_plan;
                 const float *active_selected_weights = selected_weights.data();
+                int active_local_k = top_k;
                 mark(1);
 
                 // 2. MoE Router GEMV + Softmax Top-K + canonical router Q8_1 publication.
@@ -5608,14 +5646,25 @@ namespace
                             const auto &rparams = *decl_.routed;
                             const int inter = rparams.expert_intermediate;
                             const size_t act_blocks_per_route = static_cast<size_t>(inter) / Q8_1Block::BLOCK_SIZE;
+                            int local_k = 0;
+                            std::array<int, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> owned_experts;
+                            for (int k = 0; k < top_k; ++k)
+                            {
+                                const int eid = local_experts[static_cast<size_t>(k)];
+                                if (has_partial_expert_mask_ && !routed_expert_mask_[static_cast<size_t>(eid)])
+                                    continue;
+                                owned_experts[static_cast<size_t>(local_k)] = eid;
+                                local_owned_weights[static_cast<size_t>(local_k)] = local_weights[static_cast<size_t>(k)];
+                                ++local_k;
+                            }
                             bool all_ok = (router_q8_dst != nullptr);
                             if (cached_uniform_entries_valid_)
                             {
                                 // Ultra-compact 24B/expert lookup (6 KiB/layer = 240 KiB across all 40 layers,
                                 // L2-hot!) instead of scattered 128B RowEntry tables (3.84 MiB L3 thrash!).
-                                for (int r = 0; all_ok && r < top_k; ++r)
+                                for (int r = 0; all_ok && r < local_k; ++r)
                                 {
-                                    const auto &cw = cached_compact_weights_[static_cast<size_t>(local_experts[static_cast<size_t>(r)])];
+                                    const auto &cw = cached_compact_weights_[static_cast<size_t>(owned_experts[static_cast<size_t>(r)])];
                                     if (!cw.gate || !cw.up || !cw.down)
                                     {
                                         all_ok = false;
@@ -5640,9 +5689,9 @@ namespace
                             }
                             else
                             {
-                                for (int r = 0; all_ok && r < top_k; ++r)
+                                for (int r = 0; all_ok && r < local_k; ++r)
                                 {
-                                    const size_t eid = static_cast<size_t>(local_experts[static_cast<size_t>(r)]);
+                                    const size_t eid = static_cast<size_t>(owned_experts[static_cast<size_t>(r)]);
                                     if (!cached_gate_entries_[eid].weights || !cached_up_entries_[eid].weights ||
                                         !cached_down_entries_[eid].weights)
                                     {
@@ -5663,14 +5712,14 @@ namespace
                                     de.output = routed_down_ptr + static_cast<size_t>(r) * static_cast<size_t>(d_model);
                                 }
                             }
-                            size_t planned_routes = static_cast<size_t>(top_k);
+                            size_t planned_routes = static_cast<size_t>(local_k);
                             if (all_ok && fuse_shared_into_routed)
                             {
                                 const Q8_1Block *sh_q8 =
                                     (shared_in_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                                         ? router_q8_dst
                                         : shared_in_q8_.data();
-                                const size_t sr = static_cast<size_t>(top_k);
+                                const size_t sr = static_cast<size_t>(local_k);
                                 auto &ge = local_routed_plan.gate_plans[2 * sr];
                                 auto &ue = local_routed_plan.gate_plans[2 * sr + 1];
                                 auto &de = local_routed_plan.down_plans[sr];
@@ -5685,14 +5734,16 @@ namespace
                                 de.output = shared_out_ptr;
                                 planned_routes = sr + 1u;
                             }
-                            if (!all_ok || !CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
-                                               local_routed_plan, planned_routes, d_model, inter,
-                                               cur_workers_rt, isa, routed_splitk_cap))
+                            if (!all_ok || (planned_routes > 0 &&
+                                            !CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
+                                                local_routed_plan, planned_routes, d_model, inter,
+                                                cur_workers_rt, isa, routed_splitk_cap)))
                             {
                                 ok.store(false, std::memory_order_relaxed);
                             }
                             active_routed_plan = &local_routed_plan;
-                            active_selected_weights = local_weights.data();
+                            active_selected_weights = local_owned_weights.data();
+                            active_local_k = local_k;
                         }
                     }
                     else
@@ -5778,6 +5829,18 @@ namespace
                             const bool use_cached = cached_moe_valid_ &&
                                                     cached_moe_workers_ == cur_workers &&
                                                     cached_moe_isa_ == isa;
+                            int local_k = 0;
+                            std::array<int, kDeviceMoEMaxTopK> owned_experts{};
+                            for (int k = 0; k < top_k; ++k)
+                            {
+                                const int eid = selected_experts[static_cast<size_t>(k)];
+                                if (has_partial_expert_mask_ && !routed_expert_mask_[static_cast<size_t>(eid)])
+                                    continue;
+                                owned_experts[static_cast<size_t>(local_k)] = eid;
+                                team_selected_owned_weights_[static_cast<size_t>(local_k)] = selected_weights[static_cast<size_t>(k)];
+                                ++local_k;
+                            }
+                            team_selected_local_k_ = local_k;
                             if (ssd_routed_)
                             {
                                 if (!cpu::qwen4exp_moe::startSSDMoESplitAcquireAndPlanOneRow(
@@ -5794,9 +5857,9 @@ namespace
                             else if (use_cached)
                             {
                                 bool all_ok = true;
-                                for (int r = 0; r < top_k; ++r)
+                                for (int r = 0; r < local_k; ++r)
                                 {
-                                    const size_t eid = static_cast<size_t>(selected_experts[static_cast<size_t>(r)]);
+                                    const size_t eid = static_cast<size_t>(owned_experts[static_cast<size_t>(r)]);
                                     if (!cached_gate_entries_[eid].weights || !cached_up_entries_[eid].weights ||
                                         !cached_down_entries_[eid].weights)
                                     {
@@ -5816,14 +5879,14 @@ namespace
                                     de.input = routed_swiglu_q8_ptr + static_cast<size_t>(r) * act_blocks_per_route;
                                     de.output = routed_down_ptr + static_cast<size_t>(r) * static_cast<size_t>(d_model);
                                 }
-                                size_t planned_routes = static_cast<size_t>(top_k);
+                                size_t planned_routes = static_cast<size_t>(local_k);
                                 if (all_ok && fuse_shared_into_routed)
                                 {
                                     const Q8_1Block *sh_q8 =
                                         (shared_in_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                                             ? published_router_q8
                                             : shared_in_q8_.data();
-                                    const size_t sr = static_cast<size_t>(top_k);
+                                    const size_t sr = static_cast<size_t>(local_k);
                                     auto &ge = routed_plan.gate_plans[2 * sr];
                                     auto &ue = routed_plan.gate_plans[2 * sr + 1];
                                     auto &de = routed_plan.down_plans[sr];
@@ -5838,9 +5901,10 @@ namespace
                                     de.output = shared_out_ptr;
                                     planned_routes = sr + 1u;
                                 }
-                                if (!all_ok || !CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
-                                                   routed_plan, planned_routes, d_model, inter,
-                                                   cur_workers, isa, routed_splitk_cap))
+                                if (!all_ok || (planned_routes > 0 &&
+                                                !CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
+                                                    routed_plan, planned_routes, d_model, inter,
+                                                    cur_workers, isa, routed_splitk_cap)))
                                 {
                                     ok.store(false, std::memory_order_relaxed);
                                 }
@@ -5851,9 +5915,9 @@ namespace
                                 std::array<Projection, 2 * CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> gate_up{};
                                 std::array<Projection, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> down{};
                                 bool all_native = true;
-                                for (int r = 0; r < top_k; ++r)
+                                for (int r = 0; r < local_k; ++r)
                                 {
-                                    const size_t eid = static_cast<size_t>(selected_experts[static_cast<size_t>(r)]);
+                                    const size_t eid = static_cast<size_t>(owned_experts[static_cast<size_t>(r)]);
                                     auto *g_eng = routed_gate_native_[eid];
                                     auto *u_eng = routed_up_native_[eid];
                                     auto *d_eng = routed_down_native_[eid];
@@ -5878,14 +5942,14 @@ namespace
                                         .output = routed_down_ptr + static_cast<size_t>(r) * static_cast<size_t>(d_model),
                                         .rows = 1, .n = d_model, .ldc = d_model};
                                 }
-                                size_t planned_routes = static_cast<size_t>(top_k);
+                                size_t planned_routes = static_cast<size_t>(local_k);
                                 if (all_native && fuse_shared_into_routed)
                                 {
                                     const Q8_1Block *sh_q8 =
                                         (shared_in_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                                             ? published_router_q8
                                             : shared_in_q8_.data();
-                                    const size_t sr = static_cast<size_t>(top_k);
+                                    const size_t sr = static_cast<size_t>(local_k);
                                     gate_up[2 * sr] = Projection{
                                         .kernel = shared_gate_.native_engine,
                                         .input_q8 = sh_q8,
@@ -5904,12 +5968,13 @@ namespace
                                     planned_routes = sr + 1u;
                                 }
                                 if (!all_native ||
-                                    !CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowPlan(
-                                        routed_plan,
-                                        std::span(gate_up).first(2u * planned_routes),
-                                        std::span(down).first(planned_routes),
-                                        d_model, inter, cur_workers, isa,
-                                        routed_splitk_cap))
+                                    (planned_routes > 0 &&
+                                     !CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowPlan(
+                                         routed_plan,
+                                         std::span(gate_up).first(2u * planned_routes),
+                                         std::span(down).first(planned_routes),
+                                         d_model, inter, cur_workers, isa,
+                                         routed_splitk_cap)))
                                 {
                                     ok.store(false, std::memory_order_relaxed);
                                 }
@@ -5917,6 +5982,11 @@ namespace
                         }
                     };
                     OMP_SINGLE(finalize_routing);
+                    if (decl_.routed)
+                    {
+                        active_local_k = team_selected_local_k_;
+                        active_selected_weights = team_selected_owned_weights_.data();
+                    }
                     }
                 }
                 mark(3);
@@ -6074,7 +6144,7 @@ namespace
                 // 4. Optional singleton-CPU Routed Expert Standalone MoE + SharedExpertGate (all in the same team!).
                 if (ok.load(std::memory_order_relaxed) && decl_.routed)
                 {
-                    if (!ssd_routed_ || ssd_has_hits)
+                    if ((!ssd_routed_ && (active_local_k > 0 || fuse_shared_into_routed)) || ssd_has_hits)
                     {
                         if (!CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
                                 *active_routed_plan,
@@ -6103,13 +6173,13 @@ namespace
                             const int off = s * kStrip;
                             const int len = std::min(kStrip, d_model - off);
                             const float *route_ptrs[16];
-                            for (int r = 0; r < top_k; ++r)
+                            for (int r = 0; r < active_local_k; ++r)
                             {
                                 route_ptrs[r] = routed_down_ptr +
                                                 static_cast<size_t>(r) * static_cast<size_t>(d_model) + off;
                             }
                             cpu::qwen4exp_moe::fusedWeightedRouteFoldAndSharedGateSlice(
-                                route_ptrs, active_selected_weights, top_k,
+                                route_ptrs, active_selected_weights, active_local_k,
                                 routed_out + off,
                                 combined_out ? (shared_out_ptr + off) : nullptr,
                                 combined_out ? (combined_out + off) : nullptr,
@@ -6117,6 +6187,13 @@ namespace
                         }
                         cpu::retainedTeamBarrier();
                     }
+                }
+                if (cpu_apportioned_endpoint_)
+                {
+                    if (!ok.load(std::memory_order_relaxed))
+                        cpu::retainedTeamBarrier();
+                    if (omp_get_thread_num() == 0)
+                        cpu_apportioned_retained_lease_.reset();
                 }
                 mark(6);
             };
@@ -6234,6 +6311,8 @@ namespace
         CPUMoEKernel *team_cpu_moe_kernel_ = nullptr;
         std::array<int, kDeviceMoEMaxTopK> team_selected_experts_{};
         std::array<float, kDeviceMoEMaxTopK> team_selected_weights_{};
+        std::array<float, kDeviceMoEMaxTopK> team_selected_owned_weights_{};
+        int team_selected_local_k_ = 0;
         const Q8_1Block *team_published_router_q8_ = nullptr;
         float team_shared_gate_scalar_ = 0.0f;
         CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan team_routed_plan_{};
@@ -6268,6 +6347,8 @@ namespace
             bool all_ok = true;
             for (size_t e = 0; e < nexp; ++e)
             {
+                if (has_partial_expert_mask_ && !routed_expert_mask_[e])
+                    continue;
                 if (!routed_gate_native_[e] || !routed_up_native_[e] || !routed_down_native_[e])
                 {
                     all_ok = false;
@@ -6306,29 +6387,28 @@ namespace
             if (all_ok && nexp > 0)
             {
                 auto sameMeta = [](const CachedRowEntry &a, const CachedRowEntry &b) noexcept {
-                    return a.tile == b.tile &&
-                           a.part_range == b.part_range &&
-                           a.blocks == b.blocks &&
-                           a.partitions == b.partitions &&
-                           a.isa == b.isa &&
+                    return a.tile == b.tile && a.part_range == b.part_range && a.blocks == b.blocks &&
+                           a.partitions == b.partitions && a.isa == b.isa &&
                            std::memcmp(&a.lut, &b.lut, sizeof(a.lut)) == 0;
                 };
-                bool uniform = true;
-                for (size_t e = 1; e < nexp; ++e)
+                size_t first_owned = nexp;
+                for (size_t e = 0; e < nexp; ++e)
+                    if (!has_partial_expert_mask_ || routed_expert_mask_[e]) { first_owned = e; break; }
+                bool uniform = (first_owned < nexp);
+                for (size_t e = first_owned + 1; uniform && e < nexp; ++e)
                 {
-                    if (!sameMeta(cached_gate_entries_[0], cached_gate_entries_[e]) ||
-                        !sameMeta(cached_up_entries_[0], cached_up_entries_[e]) ||
-                        !sameMeta(cached_down_entries_[0], cached_down_entries_[e]))
-                    {
+                    if (has_partial_expert_mask_ && !routed_expert_mask_[e])
+                        continue;
+                    if (!sameMeta(cached_gate_entries_[first_owned], cached_gate_entries_[e]) ||
+                        !sameMeta(cached_up_entries_[first_owned], cached_up_entries_[e]) ||
+                        !sameMeta(cached_down_entries_[first_owned], cached_down_entries_[e]))
                         uniform = false;
-                        break;
-                    }
                 }
                 if (uniform)
                 {
-                    cached_uniform_gate_tmpl_ = cached_gate_entries_[0];
-                    cached_uniform_up_tmpl_ = cached_up_entries_[0];
-                    cached_uniform_down_tmpl_ = cached_down_entries_[0];
+                    cached_uniform_gate_tmpl_ = cached_gate_entries_[first_owned];
+                    cached_uniform_up_tmpl_ = cached_up_entries_[first_owned];
+                    cached_uniform_down_tmpl_ = cached_down_entries_[first_owned];
                     cached_uniform_entries_valid_ = true;
                 }
             }
@@ -6358,6 +6438,11 @@ namespace
         AlignedVector<float> shared_up_buf_;
         AlignedVector<float> shared_swiglu_fp32_;
         CPUMegakernelFFNRoutedLayout routed_scratch_layout_{};
+        std::vector<bool> routed_expert_mask_;
+        bool has_partial_expert_mask_ = false;
+        std::shared_ptr<MoEOverlayParticipantResidency> cpu_apportioned_endpoint_;
+        MoEOverlayParticipantBankLease cpu_apportioned_retained_lease_;
+        uint64_t cpu_apportioned_epoch_ = 0;
         std::vector<CPUNativeQuantisedGemmKernel *> routed_gate_native_;
         std::vector<CPUNativeQuantisedGemmKernel *> routed_up_native_;
         std::vector<CPUNativeQuantisedGemmKernel *> routed_down_native_;
@@ -6730,7 +6815,13 @@ void lowerRetainedCPUFFN(ComputeGraph &graph,
     using Primitive = Qwen4ExpPrimitiveStage;
     const std::string router_name = layerPrefix + "moe_routing";
     const std::string shared_name = layerPrefix + "shared_expert_ffn";
-    const std::string routed_name = layerPrefix + "moe_expert_ffn";
+    std::string routed_name = layerPrefix + "moe_expert_ffn";
+    if (!graph.getNode(routed_name))
+    {
+        const std::string overlay_fast_name = layerPrefix + "moe_expert_ffn_overlay_fast";
+        if (graph.getNode(overlay_fast_name))
+            routed_name = overlay_fast_name;
+    }
     const std::string gate_name = layerPrefix + "shared_expert_gate";
 
     const auto *router_node = graph.getNode(router_name);
@@ -6808,29 +6899,37 @@ void lowerRetainedCPUFFN(ComputeGraph &graph,
             [&](const std::string &dep) {
                 return dep == read_name || dep == router_name || dep == shared_name || dep == routed_name;
             });
+        const bool expert_mask_ok =
+            rp.expert_mask.empty() || rp.expert_mask.size() == static_cast<size_t>(rt.num_experts);
+        const bool has_partial_mask =
+            !rp.expert_mask.empty() &&
+            std::any_of(rp.expert_mask.begin(), rp.expert_mask.end(), [](bool v) { return !v; });
         const bool common_routed_ok =
             rp.device_id == rt.device_id && rp.seq_len == 1 && rp.d_model == rt.d_model &&
             rp.num_experts == rt.num_experts && rp.top_k == rt.top_k &&
             rp.input == rt.input && rp.output != nullptr &&
             rp.canonical_route_contributions == nullptr &&
             (rp.local_expert_count == -1 || rp.local_expert_count == rt.num_experts) &&
-            rp.expert_mask.empty() && rp.replica_set.num_replicated == 0 &&
+            expert_mask_ok && rp.replica_set.num_replicated == 0 &&
             !rp.force_decode_equivalent_verifier_prefill &&
             CPUNativeQuantisedGemmKernel::supportsStandaloneMoEOneRowInTeam(
                 rp.d_model, rp.expert_intermediate, static_cast<size_t>(rt.top_k));
-        const bool all_experts_local_native =
+        bool all_experts_local_native =
             common_routed_ok &&
             rp.prepared_gate_gemm.size() == static_cast<size_t>(rt.num_experts) &&
             rp.prepared_up_gemm.size() == static_cast<size_t>(rt.num_experts) &&
-            rp.prepared_down_gemm.size() == static_cast<size_t>(rt.num_experts) &&
-            std::all_of(rp.prepared_gate_gemm.begin(), rp.prepared_gate_gemm.end(),
-                [](ITensorGemm *e) { return dynamic_cast<CPUNativeQuantisedGemmKernel *>(e) != nullptr; }) &&
-            std::all_of(rp.prepared_up_gemm.begin(), rp.prepared_up_gemm.end(),
-                [](ITensorGemm *e) { return dynamic_cast<CPUNativeQuantisedGemmKernel *>(e) != nullptr; }) &&
-            std::all_of(rp.prepared_down_gemm.begin(), rp.prepared_down_gemm.end(),
-                [](ITensorGemm *e) { return dynamic_cast<CPUNativeQuantisedGemmKernel *>(e) != nullptr; });
+            rp.prepared_down_gemm.size() == static_cast<size_t>(rt.num_experts);
+        for (size_t e = 0; all_experts_local_native && e < static_cast<size_t>(rt.num_experts); ++e)
+        {
+            if (has_partial_mask && !rp.expert_mask[e])
+                continue;
+            all_experts_local_native =
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(rp.prepared_gate_gemm[e]) != nullptr &&
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(rp.prepared_up_gemm[e]) != nullptr &&
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(rp.prepared_down_gemm[e]) != nullptr;
+        }
         const bool ssd_routed_local_native =
-            common_routed_ok &&
+            common_routed_ok && !has_partial_mask && !rp.cpu_apportioned_residency_endpoint &&
             cpu::qwen4exp_moe::isSSDRoutedLayerNativeQuantised(rp.cpu_expert_storage_cache.get(), rp.layer_idx) &&
             rp.cpu_expert_storage_cache->maxBatchPinSlots(rp.layer_idx) >= static_cast<size_t>(rt.top_k);
         const bool gate_ok =

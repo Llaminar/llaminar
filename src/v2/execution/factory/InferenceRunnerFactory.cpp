@@ -3427,24 +3427,24 @@ namespace llaminar2
             const auto *dense_domain = findDenseMoEDomain(
                 overlay_plan,
                 overlay_plan.effectiveBaseModelDomain());
-            const bool node_local_dense_tp =
+            const bool cross_rank_dense_tp =
                 dense_domain &&
-                dense_domain->scope ==
-                    ExecutionDomainScope::NODE_LOCAL &&
+                (dense_domain->scope == ExecutionDomainScope::NODE_LOCAL ||
+                 dense_domain->scope == ExecutionDomainScope::GLOBAL) &&
                 overlay_plan.continuation_domain_spec
                         .effectiveDensePolicy() ==
                     DenseParallelPolicy::TensorParallel &&
                 static_cast<int>(dense_domain->ranks.size()) ==
                     mpi_ctx->world_size();
-            if (!node_local_dense_tp)
+            if (!cross_rank_dense_tp)
             {
                 LOG_ERROR(
                     "[InferenceRunner] A participant-local ExpertOverlay dense "
                     "graph requires a rank-local graph MPI context. Publish "
                     "cross-rank sparse collectives through "
                     "moe_expert_overlay_mpi_ctx. The only multi-rank dense "
-                    "exception is an explicit NodeTP continuation domain "
-                    "covering this communicator.");
+                    "exception is an explicit NodeTP or GlobalTP continuation "
+                    "domain covering this communicator.");
                 return nullptr;
             }
 

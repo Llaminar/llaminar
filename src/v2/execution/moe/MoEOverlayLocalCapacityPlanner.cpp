@@ -421,10 +421,11 @@ namespace llaminar2
                    std::none_of(plan.routed_tiers.begin(),plan.routed_tiers.end(),[&](const auto& tier){return tier.domain==domain.name;}) ||
                    std::none_of(domain.participants.begin(),domain.participants.end(),[](const auto& address){return address.isCPU();}))continue;
                 if(joint)throw std::invalid_argument("CPU joint first execution requires one original CPU shard domain/context");
-                if(domain.scope!=ExecutionDomainScope::NODE_LOCAL || (domain.participants.size()<2 || domain.participants.size()>static_cast<size_t>(std::numeric_limits<int>::max())) ||
+                if((domain.scope!=ExecutionDomainScope::NODE_LOCAL && domain.scope!=ExecutionDomainScope::GLOBAL) ||
+                   (domain.participants.size()<2 || domain.participants.size()>static_cast<size_t>(std::numeric_limits<int>::max())) ||
                    domain.world_ranks.size()!=domain.participants.size() ||
                    !std::all_of(domain.participants.begin(),domain.participants.end(),[](const auto& address){return address.isCPU();}))
-                    throw std::invalid_argument("CPU joint fixed geometry requires original bound NODE_LOCAL CPU membership");
+                    throw std::invalid_argument("CPU joint fixed geometry requires original bound NODE_LOCAL or GLOBAL CPU membership");
                 if(d>size_t(std::numeric_limits<int>::max()))throw std::overflow_error("CPU joint original domain ordinal exceeds native identity");
                 joint=&domain;ordinal=static_cast<int>(d);
             }
@@ -455,7 +456,8 @@ namespace llaminar2
                 if(actual.rank!=members[i].world_rank || (actual.cpu.type!=DeviceType::CPU || actual.cpu.local_device_id!=0) ||
                    (actual.cpu.numa_node>=0 && actual.cpu.numa_node!=members[i].address.numa_node))
                     throw std::invalid_argument("CPU joint fixed geometry differs from original rank/NUMA inventory");
-                if(input.cluster_inventory->connectionBetweenRanks(members.front().world_rank,members[i].world_rank).locality()==RankConnectionLocality::CrossNode)
+                if(joint->scope==ExecutionDomainScope::NODE_LOCAL &&
+                   input.cluster_inventory->connectionBetweenRanks(members.front().world_rank,members[i].world_rank).locality()==RankConnectionLocality::CrossNode)
                     throw std::invalid_argument("CPU joint NODE_LOCAL cohort crosses original physical node membership");
             }
             std::set<int> expected;
@@ -466,7 +468,8 @@ namespace llaminar2
             if(retained.size()!=expected.size())throw std::invalid_argument("CPU joint fixed geometry omitted/duplicated original retained source layers");
             const auto& profile=*input.model_profile;
             auto cohort=CPUJointExpertRouteStorageLayout::checkedSerialCohort(retained,
-                {.experts=profile.expert_count,.model_columns=profile.d_model,.intermediate_columns=profile.expert_feed_forward_length},members);
+                {.experts=profile.expert_count,.model_columns=profile.d_model,.intermediate_columns=profile.expert_feed_forward_length},
+                members, joint->scope==ExecutionDomainScope::GLOBAL);
             std::vector<NativeCPUCollectiveProgram::Participant> native_members;
             std::optional<size_t> local;
             for(size_t i=0;i<members.size();++i) {
@@ -2138,7 +2141,7 @@ namespace llaminar2
                     throw std::invalid_argument("ExpertOverlay pipeline continuation order differs from its parent");
         }
         std::shared_ptr<const ImmutableFixedHeadPipelineProjection> fixed_ple_pipeline;
-        if (parent.runtime.ngram_table_policy.isFixedHeadSharded()) {
+        if (parent.runtime.ngram_table_policy.isGPUFixedHeadSharded()) {
             const auto* profile = stages.front().model_profile;
             const auto* inventory = stages.front().rank_inventory;
             if (!profile || !profile->flash_next || !inventory || inventory->rank != parent.rank)

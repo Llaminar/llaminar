@@ -54,7 +54,8 @@ namespace llaminar2
             if (!domain.world_ranks.empty())
                 return domain.world_ranks;
 
-            if (domain.scope == ExecutionDomainScope::NODE_LOCAL)
+            if (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                domain.scope == ExecutionDomainScope::GLOBAL)
             {
                 std::vector<int> ranks;
                 ranks.reserve(domain.participants.size());
@@ -94,7 +95,8 @@ namespace llaminar2
                     for (int rank : domain.world_ranks)
                         world_size = std::max(world_size, rank + 1);
                 }
-                else if (domain.scope == ExecutionDomainScope::NODE_LOCAL)
+                else if (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                         domain.scope == ExecutionDomainScope::GLOBAL)
                 {
                     world_size = std::max(world_size, static_cast<int>(domain.participants.size()));
                 }
@@ -857,25 +859,26 @@ namespace llaminar2
                                         result.base_model_domain + "'");
         result.continuation_root_rank = continuation->owner_rank;
 
-        const bool node_local_dense_continuation =
+        const bool cross_rank_dense_continuation =
             base_model->source &&
-            base_model->source->scope == ExecutionDomainScope::NODE_LOCAL;
-        if (node_local_dense_continuation &&
+            (base_model->source->scope == ExecutionDomainScope::NODE_LOCAL ||
+             base_model->source->scope == ExecutionDomainScope::GLOBAL);
+        if (cross_rank_dense_continuation &&
             source_plan.continuation_domain_spec.effectiveDensePolicy() !=
                 DenseParallelPolicy::TensorParallel)
         {
             throw std::invalid_argument(
-                "NodeLocal ExpertOverlay continuation domain '" +
+                "Cross-rank ExpertOverlay continuation domain '" +
                 result.base_model_domain +
                 "' requires dense_policy=tensor_parallel");
         }
-        if (node_local_dense_continuation &&
+        if (cross_rank_dense_continuation &&
             !source_plan.continuation_domain_spec.domain.empty() &&
             source_plan.continuation_domain_spec.domain !=
                 result.base_model_domain)
         {
             throw std::invalid_argument(
-                "NodeLocal ExpertOverlay continuation policy names domain '" +
+                "Cross-rank ExpertOverlay continuation policy names domain '" +
                 source_plan.continuation_domain_spec.domain +
                 "' but the base continuation domain is '" +
                 result.base_model_domain + "'");
@@ -897,7 +900,7 @@ namespace llaminar2
             const bool command_root =
                 rank_plan.world_rank == result.continuation_root_rank;
             const bool distributed_dense_participant =
-                node_local_dense_continuation &&
+                cross_rank_dense_continuation &&
                 rankParticipatesInDomain(
                     *base_model,
                     rank_plan.world_rank);

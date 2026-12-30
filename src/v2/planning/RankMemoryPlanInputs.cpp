@@ -326,11 +326,28 @@ namespace llaminar2
     {
         const auto &ngram=plan.runtime.ngram_table_policy;
         ngram.validate();
+        if (ngram.isCPUFixedHeadSharded())
+        {
+            if (!profile.flash_next || profile.flash_next->ple_heads != 16 ||
+                profile.flash_next->ple_head_offsets.size() != 16 ||
+                profile.flash_next->ple_head_vocab_sizes.size() != 16 ||
+                !plan.usesGlobalTP() || plan.usesLocalTP() || !plan.local_pp_devices.empty() ||
+                plan.prev_rank || plan.next_rank || !plan.primary_device.isCPU() ||
+                plan.first_layer != 0 || (plan.last_layer >= 0 && plan.last_layer != profile.mainLayerCount() - 1) ||
+                !plan.has_embedding || !plan.has_lm_head ||
+                plan.global_tp_domain_size < 2 || plan.global_tp_domain_size > 16 ||
+                (16 % plan.global_tp_domain_size) != 0 ||
+                plan.global_tp_rank_in_domain < 0 ||
+                plan.global_tp_rank_in_domain >= plan.global_tp_domain_size)
+                throw std::invalid_argument(
+                    "CPU FixedHeadSharded requires full-main global CPU TP with degree dividing 16 (2/4/8/16)");
+            return ImmutableRowTableTPTopology::HomogeneousFullMainGlobalCPU;
+        }
         const bool consumerLocal = ngram.isGPUAdaptive() &&
             ngram.gpu_adaptive.placement.mode == AdaptiveGPUCachePlacementMode::ConsumerLocal && plan.usesLocalTP();
         const bool sharedReaders=ngram.isGPUAdaptive() &&
             ngram.gpu_adaptive.placement.mode==AdaptiveGPUCachePlacementMode::DeclaredRankLocal && plan.usesLocalTP();
-        if(ngram.isFixedHeadSharded() || consumerLocal || sharedReaders)
+        if(ngram.isGPUFixedHeadSharded() || consumerLocal || sharedReaders)
         {
             const auto &devices=plan.local_tp_devices;
             if(!profile.flash_next || !plan.usesLocalTP() || !plan.local_pp_devices.empty() ||
@@ -368,7 +385,7 @@ namespace llaminar2
                 }
             }
         }
-        return (ngram.isFixedHeadSharded() || consumerLocal || sharedReaders)?ImmutableRowTableTPTopology::HomogeneousFullMainRankLocal:
+        return (ngram.isGPUFixedHeadSharded() || consumerLocal || sharedReaders)?ImmutableRowTableTPTopology::HomogeneousFullMainRankLocal:
             ImmutableRowTableTPTopology::None;
     }
 
@@ -736,6 +753,7 @@ namespace llaminar2
             {
                 cfg.cuda_qfn_persistent_megakernels = true;
             }
+            cfg.ngram_tp_topology = ngram_topology;
             device_configs.push_back(std::move(cfg));
         }
 

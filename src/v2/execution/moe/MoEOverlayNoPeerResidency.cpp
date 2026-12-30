@@ -115,8 +115,9 @@ namespace llaminar2
                 owner.shard_cohort->participants().size() != domain->participants.size())
                 throw std::invalid_argument("Stationary tensor-sharded residency requires every original expert cohort");
             const auto &cohort = *owner.shard_cohort;
-            const bool node_local_cpu =
-                domain->scope == ExecutionDomainScope::NODE_LOCAL &&
+            const bool distributed_cpu =
+                (domain->scope == ExecutionDomainScope::NODE_LOCAL ||
+                 domain->scope == ExecutionDomainScope::GLOBAL) &&
                 domain->world_ranks.size() == domain->participants.size() &&
                 std::all_of(domain->participants.begin(), domain->participants.end(),
                     [](const auto &address) { return address.isCPU(); });
@@ -125,7 +126,7 @@ namespace llaminar2
                 const auto &member = cohort.participants()[index];
                 const auto *participant = owners.participantForId(member.participant_id);
                 const auto &geometry = cohort.ownership(index).geometry();
-                const int expected_rank = node_local_cpu
+                const int expected_rank = distributed_cpu
                     ? domain->world_ranks[index]
                     : domain->owner_rank;
                 if (!participant || participant->tier_idx != 0 ||

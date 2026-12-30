@@ -12,9 +12,12 @@
 #include "../../../qwen4exp/ImmutableLookupExecutionBoundary.h"
 #include "../../../qwen4exp/Qwen4ExpPreparedStorage.h"
 #include "../../../mtp/DeviceGenerationControlBinding.h"
+#include "../../../../collective/IGlobalTPContext.h"
 #include "../../../../loaders/ResidentImmutableRowTable.h"
+#include <cstddef>
 #include <memory>
 #include <variant>
+#include <vector>
 
 namespace llaminar2
 {
@@ -28,6 +31,11 @@ public:
     {
         std::shared_ptr<HostImmutableRowProvider> table;
         Qwen4ExpIntBinding nativeRows; ///< Exact host-gather scratch, absent from resident GPU mode.
+        const IGlobalTPContext *global_tp_ctx = nullptr; ///< Non-null only for CPU fixed-head sharded PLE.
+        std::size_t shard_first_head = 0; ///< First n-gram head owned by this rank when sharded.
+        std::size_t shard_head_count = 0; ///< 0 => whole table; >0 => CPU fixed-head shard head count.
+        int shard_index = 0;
+        int total_shards = 1;
     };
     /** @brief GPU execution retains its explicit I/O boundary and protocol arena. */
     struct GPUStorage
@@ -101,5 +109,8 @@ private:
     std::optional<Qwen4ExpPreparedStorage> prepared_; ///< Immutable arena pointer/runtime seal.
     std::unique_ptr<qwen4exp::IImmutableResidentLookupKernels> resident_kernels_; ///< Setup-owned codebook bundle.
     std::optional<ImmutableNativeDeviceRead> resident_read_; ///< Exact-stream setup event acquire.
+    std::vector<std::int64_t> sharded_local_ids_; ///< Pre-allocated per-rank ID slice for CPU fixed-head gather.
+    std::vector<std::byte> sharded_local_native_; ///< Pre-allocated per-rank gathered native rows before allgather.
+    std::vector<std::byte> sharded_gathered_native_; ///< Pre-allocated allgather destination across shards.
 };
 } // namespace llaminar2

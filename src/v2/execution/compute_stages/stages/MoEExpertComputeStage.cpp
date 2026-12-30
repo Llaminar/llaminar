@@ -2266,18 +2266,60 @@ namespace llaminar2
         return looks_native ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None;
     }
 
+    void MoEExpertComputeStage::refreshCPUApportionedResidency(MoEOverlayParticipantBankLease &lease_out)
+    {
+        if (!params_.device_id.is_cpu() || !params_.cpu_apportioned_residency_endpoint)
+            return;
+        lease_out = params_.cpu_apportioned_residency_endpoint->acquireLatest();
+        if (lease_out && lease_out->containsModelLayer(params_.layer_idx) &&
+            lease_out->epoch != cpu_apportioned_residency_epoch_)
+        {
+            const auto &layer = lease_out->layerForModelLayer(params_.layer_idx);
+            const size_t nexp = static_cast<size_t>(params_.num_experts);
+            if (layer.resident_mask.size() == nexp && layer.experts.size() == nexp)
+            {
+                params_.expert_mask = layer.resident_mask;
+                params_.prepared_gate_gemm.resize(nexp, nullptr);
+                params_.prepared_up_gemm.resize(nexp, nullptr);
+                params_.prepared_down_gemm.resize(nexp, nullptr);
+                cached_gate_gemm_.resize(nexp, nullptr);
+                cached_up_gemm_.resize(nexp, nullptr);
+                cached_down_gemm_.resize(nexp, nullptr);
+                for (size_t e = 0; e < nexp; ++e)
+                {
+                    ITensorGemm *const g = layer.resident_mask[e] ? layer.experts[e].gate().get() : nullptr;
+                    ITensorGemm *const u = layer.resident_mask[e] ? layer.experts[e].up().get() : nullptr;
+                    ITensorGemm *const d = layer.resident_mask[e] ? layer.experts[e].down().get() : nullptr;
+                    params_.prepared_gate_gemm[e] = g;
+                    params_.prepared_up_gemm[e] = u;
+                    params_.prepared_down_gemm[e] = d;
+                    cached_gate_gemm_[e] = g;
+                    cached_up_gemm_[e] = u;
+                    cached_down_gemm_[e] = d;
+                }
+                cached_native_layer_caches_.clear();
+                cpu_apportioned_residency_epoch_ = lease_out->epoch;
+            }
+        }
+    }
+
     void MoEExpertComputeStage::prepareForRetainedTeam(IDeviceContext *)
     {
         if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
             return;
+        refreshCPUApportionedResidency(cpu_apportioned_retained_lease_);
         (void)ensureMoEKernel();
     }
 
     bool MoEExpertComputeStage::execute(IDeviceContext *ctx)
     {
         const bool in_team = llaminar::v2::inLexicalWorkshare();
+        MoEOverlayParticipantBankLease standalone_apportioned_lease;
         if (!in_team)
+        {
             clearCompletedCPUActiveExpertView();
+            refreshCPUApportionedResidency(standalone_apportioned_lease);
+        }
         if(params_.cpu_joint_layer && !cpu_joint_invocation_bank_) {
             LOG_ERROR("CPU fragment execution requires its exact bound packet-epoch RCU lease");return false;
         }
@@ -2297,7 +2339,11 @@ namespace llaminar2
                 if (!completed) cpu_grouped_active_experts_.clear();
             }
             if (in_team)
+            {
                 cpu::retainedTeamBarrier();
+                if (omp_get_thread_num() == 0)
+                    cpu_apportioned_retained_lease_.reset();
+            }
             return completed;
         }
         if (!ctx || !overlay_service_sample_ ||

@@ -1179,8 +1179,8 @@ namespace llaminar2
             {
                 // PP carries the residual trunk between complete decoder stages.
                 // HC expands that trunk without expanding compute-H allreduces.
-                const auto width = profile.flash_next ? profile.flash_next->residual_width : profile.d_model;
-                if (!width) throw std::invalid_argument("Pipeline boundary has no residual-trunk width");
+                const auto width = profile.residualWidth();
+                if (width <= 0) throw std::invalid_argument("Pipeline boundary has no residual-trunk width");
                 const double hop = exchange(previous.front(), continuation.front(),
                     payload(double(rows) * width * sizeof(float)), 1, false);
                 result.communication += hop;
@@ -1923,6 +1923,30 @@ namespace llaminar2
         for (const auto &rank : candidate.rankPlans())
             if (rank.runtime.overlay_prefill_schedule.enabled())
                 capacity = std::min(capacity, rank.runtime.overlay_prefill_schedule.graph_row_capacity);
+        // Mirror runtime balanced multi-stage CPU PP microbatch pipelining so
+        // automatic PP selection credits stage overlap accurately.
+        {
+            const auto &stages = candidate.config().pp_stage_definitions;
+            const bool all_cpu = !candidate.devicePlans().empty() &&
+                std::all_of(candidate.devicePlans().begin(), candidate.devicePlans().end(),
+                    [](const auto &dev) { return dev.device.is_cpu(); });
+            if (all_cpu && stages.size() >= 2u && workload.promptTokens() >= 128)
+            {
+                int min_layers = std::numeric_limits<int>::max();
+                int max_layers = 0;
+                for (const auto &stage : stages)
+                {
+                    const int count = stage.last_layer - stage.first_layer + 1;
+                    min_layers = std::min(min_layers, count);
+                    max_layers = std::max(max_layers, count);
+                }
+                if (min_layers > 0 && static_cast<std::int64_t>(min_layers) * 3 >= max_layers)
+                {
+                    const int target_cap = workload.promptTokens() >= 1024 ? 128 : 64;
+                    capacity = std::min(capacity, target_cap);
+                }
+            }
+        }
         const int complete = workload.promptTokens() / capacity;
         const int tail = workload.promptTokens() % capacity;
         const auto full_chunk = invocation(candidate, PlanningMainForwardPhase::Prefill, capacity,

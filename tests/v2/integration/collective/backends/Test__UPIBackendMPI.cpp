@@ -16,12 +16,16 @@
 #include "v2/collective/backends/UPIBackend.h"
 #include "v2/collective/DeviceGroup.h"
 #include "v2/backends/DeviceId.h"
+#include "v2/loaders/ModelFileScatter.h"
 #include "v2/utils/Logger.h"
 #include <vector>
 #include <numeric>
 #include <chrono>
 #include <cmath>
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 
 namespace llaminar2::test
 {
@@ -642,6 +646,195 @@ namespace llaminar2::test
             float expected = static_cast<float>(global_idx + 1) * sum_of_ranks;
             EXPECT_FLOAT_EQ(recv_buf[i], expected)
                 << "Mismatch at local index " << i << " on rank " << world_rank_;
+        }
+    }
+
+    // =============================================================================
+    // 2-Rank One-Hop AllReduce / AllGather Parity & ModelFileScatter MPI Tests
+    // =============================================================================
+
+    TEST_F(Test__UPIBackendMPI, TwoRankOneHopAllReduceAndAllGatherExactParity)
+    {
+        // Verify exact numerical parity across small (1024) and prefill-sized (434*2048)
+        // FP32 SUM reductions as well as byte-exact INT8 allgather payloads.
+        const std::vector<size_t> reduce_sizes = {1024u, 434u * 2048u};
+        const float sum_of_ranks = static_cast<float>(world_size_ * (world_size_ + 1)) / 2.0f;
+
+        for (size_t count : reduce_sizes)
+        {
+            std::vector<float> buf(count);
+            for (size_t i = 0; i < count; ++i)
+            {
+                const float base = static_cast<float>((i % 251u) + 1u) * 0.25f;
+                buf[i] = base * static_cast<float>(world_rank_ + 1);
+            }
+
+            ASSERT_TRUE(backend_->allreduce(
+                buf.data(), count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM));
+
+            for (size_t i = 0; i < count; ++i)
+            {
+                const float base = static_cast<float>((i % 251u) + 1u) * 0.25f;
+                EXPECT_FLOAT_EQ(buf[i], base * sum_of_ranks)
+                    << "AllReduce mismatch at count=" << count << " idx=" << i;
+            }
+        }
+
+        // Byte-exact INT8 AllGather simulating fixed-head-sharded PLE row exchange
+        constexpr size_t kBytesPerRank = 8u * 1024u;
+        std::vector<int8_t> send_bytes(kBytesPerRank);
+        for (size_t i = 0; i < kBytesPerRank; ++i)
+        {
+            send_bytes[i] = static_cast<int8_t>((world_rank_ * 37 + static_cast<int>(i * 13)) & 0x7F);
+        }
+        std::vector<int8_t> recv_bytes(kBytesPerRank * static_cast<size_t>(world_size_), 0);
+
+        ASSERT_TRUE(backend_->allgather(
+            send_bytes.data(), recv_bytes.data(), kBytesPerRank, CollectiveDataType::INT8));
+
+        for (int r = 0; r < world_size_; ++r)
+        {
+            for (size_t i = 0; i < kBytesPerRank; ++i)
+            {
+                const int8_t expected = static_cast<int8_t>((r * 37 + static_cast<int>(i * 13)) & 0x7F);
+                EXPECT_EQ(recv_bytes[static_cast<size_t>(r) * kBytesPerRank + i], expected)
+                    << "AllGather byte mismatch for rank=" << r << " offset=" << i;
+            }
+        }
+    }
+
+    TEST_F(Test__UPIBackendMPI, ModelFileScatterTransfersMissingSplitAndHitsCacheOnSecondPass)
+    {
+        namespace fs = std::filesystem;
+
+        // Broadcast a unique base temp directory from rank 0 so all ranks agree on paths.
+        std::string base_dir;
+        if (world_rank_ == 0)
+        {
+            base_dir = (fs::temp_directory_path() /
+                        ("llaminar_scatter_mpi_test_" + std::to_string(::getpid())))
+                           .string();
+            std::error_code ec;
+            fs::remove_all(base_dir, ec);
+            fs::create_directories(fs::path(base_dir) / "root");
+        }
+        uint32_t dir_len = static_cast<uint32_t>(base_dir.size());
+        ASSERT_EQ(MPI_Bcast(&dir_len, 1, MPI_UINT32_T, 0, MPI_COMM_WORLD), MPI_SUCCESS);
+        if (world_rank_ != 0) base_dir.resize(dir_len);
+        ASSERT_EQ(MPI_Bcast(base_dir.data(), static_cast<int>(dir_len), MPI_CHAR, 0, MPI_COMM_WORLD), MPI_SUCCESS);
+
+        const fs::path root_split1 = fs::path(base_dir) / "root" / "toy-00001-of-00002.gguf";
+        const fs::path root_split2 = fs::path(base_dir) / "root" / "toy-00002-of-00002.gguf";
+        constexpr size_t kSplit1Size = 192u * 1024u + 37u; // > 2x fingerprint window
+        constexpr size_t kSplit2Size = 160u * 1024u + 19u;
+
+        std::vector<uint8_t> split1_bytes(kSplit1Size);
+        std::vector<uint8_t> split2_bytes(kSplit2Size);
+        for (size_t i = 0; i < kSplit1Size; ++i)
+            split1_bytes[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+        for (size_t i = 0; i < kSplit2Size; ++i)
+            split2_bytes[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu);
+
+        if (world_rank_ == 0)
+        {
+            std::ofstream f1(root_split1, std::ios::binary);
+            ASSERT_TRUE(f1.good());
+            f1.write(reinterpret_cast<const char *>(split1_bytes.data()),
+                     static_cast<std::streamsize>(split1_bytes.size()));
+            std::ofstream f2(root_split2, std::ios::binary);
+            ASSERT_TRUE(f2.good());
+            f2.write(reinterpret_cast<const char *>(split2_bytes.data()),
+                     static_cast<std::streamsize>(split2_bytes.size()));
+        }
+        ASSERT_EQ(MPI_Barrier(MPI_COMM_WORLD), MPI_SUCCESS);
+
+        ModelFileScatter::clearLocalPathMappings();
+        ModelFileScatterOptions opts;
+        opts.enabled = true;
+        opts.split_by_shared_memory = false;
+        opts.force_cache_dir_on_peers = true;
+        opts.chunk_bytes = 64u * 1024u;
+        opts.cache_dir = (fs::path(base_dir) / ("peer_cache_rank_" + std::to_string(world_rank_))).string();
+
+        // Pass 1: peer caches are empty -> both splits must be streamed atomically.
+        std::string model_path = root_split1.string();
+        std::string mmproj_path;
+        std::string predictor_path;
+        const auto s1 = ModelFileScatter::ensureLocalModelFiles(
+            MPI_COMM_WORLD, model_path, mmproj_path, predictor_path, opts);
+        EXPECT_TRUE(s1.ran);
+        EXPECT_EQ(s1.files_checked, 2u);
+        EXPECT_EQ(s1.files_transferred, 2u);
+        EXPECT_EQ(s1.bytes_transferred, kSplit1Size + kSplit2Size);
+
+        if (world_rank_ == 0)
+        {
+            EXPECT_EQ(model_path, root_split1.string());
+        }
+        else
+        {
+            EXPECT_NE(model_path, root_split1.string());
+            EXPECT_EQ(ModelFileScatter::resolveLocalPath(root_split1.string()), model_path);
+            const std::string local_split2 = ModelFileScatter::resolveLocalPath(root_split2.string());
+            EXPECT_NE(local_split2, root_split2.string());
+
+            auto readAll = [](const std::string &p) {
+                std::ifstream in(p, std::ios::binary);
+                return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                            std::istreambuf_iterator<char>());
+            };
+            EXPECT_EQ(readAll(model_path), split1_bytes);
+            EXPECT_EQ(readAll(local_split2), split2_bytes);
+        }
+
+        // Pass 2: peer caches now hold verified files -> 0 files and 0 bytes transferred.
+        std::string model_path2 = root_split1.string();
+        const auto s2 = ModelFileScatter::ensureLocalModelFiles(
+            MPI_COMM_WORLD, model_path2, mmproj_path, predictor_path, opts);
+        EXPECT_TRUE(s2.ran);
+        EXPECT_EQ(s2.files_checked, 2u);
+        EXPECT_EQ(s2.files_transferred, 0u);
+        EXPECT_EQ(s2.bytes_transferred, 0u);
+        EXPECT_EQ(model_path2, model_path);
+
+        // Pass 3: corrupt tail of split 2 on rank 1 -> only split 2 is retransmitted and repaired.
+        if (world_rank_ == 1)
+        {
+            const std::string local_split2 = ModelFileScatter::resolveLocalPath(root_split2.string());
+            std::fstream f(local_split2, std::ios::in | std::ios::out | std::ios::binary);
+            ASSERT_TRUE(f.good());
+            f.seekp(-1, std::ios::end);
+            char flipped = static_cast<char>(split2_bytes.back() ^ 0xFFu);
+            f.write(&flipped, 1);
+            f.flush();
+        }
+        ASSERT_EQ(MPI_Barrier(MPI_COMM_WORLD), MPI_SUCCESS);
+
+        std::string model_path3 = root_split1.string();
+        const auto s3 = ModelFileScatter::ensureLocalModelFiles(
+            MPI_COMM_WORLD, model_path3, mmproj_path, predictor_path, opts);
+        EXPECT_TRUE(s3.ran);
+        EXPECT_EQ(s3.files_checked, 2u);
+        if (world_rank_ == 0 || world_rank_ == 1)
+        {
+            EXPECT_EQ(s3.files_transferred, 1u);
+            EXPECT_EQ(s3.bytes_transferred, kSplit2Size);
+        }
+        if (world_rank_ == 1)
+        {
+            const std::string local_split2 = ModelFileScatter::resolveLocalPath(root_split2.string());
+            std::ifstream in(local_split2, std::ios::binary);
+            std::vector<uint8_t> repaired((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+            EXPECT_EQ(repaired, split2_bytes);
+        }
+
+        ModelFileScatter::clearLocalPathMappings();
+        ASSERT_EQ(MPI_Barrier(MPI_COMM_WORLD), MPI_SUCCESS);
+        if (world_rank_ == 0)
+        {
+            std::error_code ec;
+            fs::remove_all(base_dir, ec);
         }
     }
 

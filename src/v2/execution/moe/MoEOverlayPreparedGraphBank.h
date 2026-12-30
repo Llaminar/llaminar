@@ -171,7 +171,8 @@ struct MoEOverlayPreparedGraphBank
     const auto *domain=runtime.domainForName(selected->domain_name);
     if (domain && domain->routed_compute_policy==RoutedExpertComputePolicy::TensorSharded &&
         !(request.device.is_cpu() && domain->participants.size()==1)) {
-        if (!request.device.is_cpu() || domain->scope!=ExecutionDomainScope::NODE_LOCAL ||
+        if (!request.device.is_cpu() ||
+            (domain->scope!=ExecutionDomainScope::NODE_LOCAL && domain->scope!=ExecutionDomainScope::GLOBAL) ||
             !request.original_model.value || !request.original_owners)
             throw std::invalid_argument("CPU joint graph bank requires original model/source placement authority");
         if (!request.original_residency || !request.original_residency->isJointParticipant(selected->participant_id))

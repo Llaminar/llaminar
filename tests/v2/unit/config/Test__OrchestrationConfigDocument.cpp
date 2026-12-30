@@ -347,6 +347,16 @@ TEST(OrchestrationConfigDocument, EveryRequiredOrExtraObjectFieldIsRejected)
                     EXPECT_FALSE(decoded.mtp_draft_diet);
                     EXPECT_EQ(Json::parse(serializeOrchestrationConfig(decoded)), document);
                 }
+                else if (field == "/configuration/scatter_weights" ||
+                         field == "/configuration/scatter_cache_dir")
+                {
+                    const auto decoded = deserializeOrchestrationConfig(missing.dump());
+                    if (field == "/configuration/scatter_weights")
+                        EXPECT_EQ(decoded.scatter_weights, ModelWeightScatterMode::Auto);
+                    else
+                        EXPECT_TRUE(decoded.scatter_cache_dir.empty());
+                    EXPECT_EQ(Json::parse(serializeOrchestrationConfig(decoded)), document);
+                }
                 else
                     EXPECT_THROW((void)deserializeOrchestrationConfig(missing.dump()), std::invalid_argument)
                         << path << "/" << key;
@@ -544,7 +554,12 @@ TEST(Test__OrchestrationConfigDocument, FixedHeadDistributionRoundTripAndStrictA
     EXPECT_THROW((void)deserializeOrchestrationConfig(bad.dump()),std::invalid_argument);
     bad=Json::parse(document);bad["schema_version"]=8;
     EXPECT_THROW((void)deserializeOrchestrationConfig(bad.dump()),std::invalid_argument);
-    for(const auto mode:{ImmutableRowStoragePreference::Automatic,ImmutableRowStoragePreference::RAM,
+    auto cpu_sharded = example(DeviceType::CPU);
+    cpu_sharded.ngram_table_policy = {ImmutableRowStoragePreference::RAM};
+    cpu_sharded.ngram_table_policy.distribution = ImmutableRowTableDistribution::FixedHeadSharded;
+    const auto cpu_doc = serializeOrchestrationConfig(cpu_sharded);
+    EXPECT_EQ(deserializeOrchestrationConfig(cpu_doc).ngram_table_policy, cpu_sharded.ngram_table_policy);
+    for(const auto mode:{ImmutableRowStoragePreference::Automatic,
         ImmutableRowStoragePreference::MemoryMapped,ImmutableRowStoragePreference::HostAdaptiveRAMSSD})
     {
         c.ngram_table_policy.storage=mode;

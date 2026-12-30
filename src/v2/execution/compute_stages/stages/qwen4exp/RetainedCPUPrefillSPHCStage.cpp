@@ -2477,9 +2477,12 @@ namespace llaminar2
         {
             return false;
         }
-        // In Auto mode, enable for multi-row prefill buckets >= 64 rows where halving HC
-        // compute far outweighs row-slice collective setup.
-        if (mode == Qwen4ExpSequenceParallelHCMode::Auto && cfg.bucket_rows < 64)
+        // In Auto mode, enable only for same-node zero-copy shared-memory TP
+        // with multi-row prefill buckets >= 64 rows. Over cross-host TCP, splitting
+        // one AllReduce into ReduceScatter + AllGather doubles network RTTs for
+        // tiny HC compute savings.
+        if (mode == Qwen4ExpSequenceParallelHCMode::Auto &&
+            (cfg.bucket_rows < 64 || !cfg.tp_ctx->hasFastInTeamShmemAllgather()))
             return false;
         if (cfg.bucket_rows < 2)
             return false;
@@ -3259,7 +3262,8 @@ namespace llaminar2
         {
             return false;
         }
-        if (mode == Qwen4ExpSequenceParallelHCMode::Auto && cfg.bucket_rows < 64)
+        if (mode == Qwen4ExpSequenceParallelHCMode::Auto &&
+            (cfg.bucket_rows < 64 || !cfg.tp_ctx->hasFastInTeamShmemAllgather()))
             return false;
         if (cfg.bucket_rows < 2)
             return false;

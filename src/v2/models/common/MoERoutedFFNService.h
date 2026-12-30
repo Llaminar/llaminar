@@ -461,6 +461,15 @@ namespace llaminar2
             const Qwen4ExpPredictorResidualBinding *predictor,
             MoEOverlayServicePhaseHint phase);
 
+        ComputeGraph buildCPUApportionedGlobalTPFFNGraphForLayer(
+            const LayerWeights &layer,
+            ActivationBuffers &buffers,
+            const LayerGraphSourceIdentity &identity,
+            int rows,
+            DeviceId device,
+            const Qwen4ExpPredictorResidualBinding *predictor,
+            MoEOverlayServicePhaseHint phase);
+
         std::string moeRuntimeTableKey(
             DeviceId device,
             const MoERuntimeTableIdentity &identity) const;

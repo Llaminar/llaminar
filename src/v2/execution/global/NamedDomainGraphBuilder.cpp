@@ -23,6 +23,9 @@
 #include "../mtp/MTPWeightManifest.h"
 #include "../../loaders/ModelContext.h"
 #include "../../loaders/PreparedWeightStore.h"
+#include "../../models/ModelCapabilities.h"
+#include "../../models/deepseek4/DeepSeekV4Config.h"
+#include "../../models/qwen4exp/Qwen4ExpConfig.h"
 #include "../../utils/Logger.h"
 #include "../../utils/MPIContext.h"
 
@@ -165,6 +168,13 @@ namespace llaminar2
                 ?plan.runtime.resident_graph_rows:plan.runtime.max_seq_len;
             global.vocab_size = model.vocab_size;
             global.d_model = model.hidden_size;
+            const auto &gguf = model_ctx->model();
+            if (gguf.architecture == "qwen4exp")
+                global.residual_width = static_cast<int>(Qwen4ExpConfig(gguf).activations().trunk);
+            else if (modelCapabilitiesOf(gguf.architecture).memory_geometry == ModelMemoryGeometry::DeepSeekV4)
+                global.residual_width = DeepSeekV4Config(gguf).residualWidth();
+            else
+                global.residual_width = model.hidden_size;
             global.architecture_name = model_ctx->architecture();
             for (const auto &step : rank_plan.steps)
             {

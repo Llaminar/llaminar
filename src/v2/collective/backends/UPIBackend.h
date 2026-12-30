@@ -290,6 +290,15 @@ namespace llaminar2
          */
         MPI_Comm domainComm() const { return domain_comm_; }
 
+        /**
+         * @brief Direct 2-rank row-slice FP32 reduce-scatter on a full [total_rows, row_width] buffer.
+         *
+         * Exchanges only each rank's half-buffer slice over 1 full-duplex wire hop
+         * and reduces locally in deterministic rank order (rank 0 + rank 1) for
+         * 0-ULP bit-exact parity. Returns false if unsupported (caller may fall back).
+         */
+        bool reduceScatterRowSliceFloats(float *full_buffer, int total_rows, int row_width);
+
         // =========================================================================
         // Static Helpers (for testing and utilities)
         // =========================================================================
@@ -310,12 +319,14 @@ namespace llaminar2
 
     private:
         MPI_Comm domain_comm_;           ///< Domain-specific MPI communicator
+        MPI_Comm p2p_comm_ = MPI_COMM_NULL; ///< Private duplicated comm for 2-rank 1-hop P2P collectives
         int domain_rank_;                ///< Rank within domain
         int domain_size_;                ///< Size of domain
         float bandwidth_gbps_;           ///< Estimated interconnect bandwidth
         DeviceGroup group_;              ///< Device group for this domain
         bool initialized_ = false;       ///< Whether initialize() was called
         mutable std::string last_error_; ///< Last error message
+        std::vector<float> peer_recv_scratch_; ///< Reusable peer recv buffer for 2-rank FP32 P2P collectives
 
         /**
          * @brief Half-precision allreduce via allgather + local FP32 reduce

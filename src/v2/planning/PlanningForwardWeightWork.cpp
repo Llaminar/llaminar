@@ -237,7 +237,9 @@ namespace llaminar2
                         (device.device.is_gpu() &&
                          (domain->scope != ExecutionDomainScope::RANK_LOCAL ||
                           domain->owner_rank != device.world_rank)) ||
-                        (device.device.is_cpu() && domain->scope != ExecutionDomainScope::NODE_LOCAL) ||
+                        (device.device.is_cpu() &&
+                         domain->scope != ExecutionDomainScope::NODE_LOCAL &&
+                         domain->scope != ExecutionDomainScope::GLOBAL) ||
                         projection_ownership || !result.empty())
                         throw std::logic_error("Tensor-shard work requires one admitted cohort per physical endpoint");
                     const auto &cohort = quota->shard_cohorts.at(layer_index);

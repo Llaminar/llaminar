@@ -1912,6 +1912,10 @@ namespace llaminar2
         {
             throw std::invalid_argument("GlobalOrchestrator: d_model must be positive");
         }
+        if (config_.residual_width < 0)
+        {
+            throw std::invalid_argument("GlobalOrchestrator: residual_width must be non-negative");
+        }
 
         // Build this rank's execution plan from topology
         rank_plan_ = GlobalPPRankPlanBuilder::build(config_.topology, config_.rank);
@@ -1974,13 +1978,14 @@ namespace llaminar2
            HostedPipelineActivationStorage::requiresBank(config_.topology, rank_plan_)) {
             if(!config_.physical_memory || config_.physical_memory->worldRank()!=config_.rank)
                 throw std::invalid_argument("Hosted pipeline activation requires its original rank PMA");
-            const auto root=HostedPipelineActivationStorage::forRows(config_.hosted_activation_rows,config_.d_model);
+            const int trunk_width = config_.effectiveResidualWidth();
+            const auto root=HostedPipelineActivationStorage::forRows(config_.hosted_activation_rows,trunk_width);
             // The original allocator owns capacity, while the model owns row
             // geometry. Flattening this bank loses the residual stride required
             // by the next stage's exact-live activation copy contract.
             activation_buffer_=std::make_shared<FP32Tensor>(
                 std::vector<std::size_t>{static_cast<std::size_t>(config_.hosted_activation_rows),
-                    static_cast<std::size_t>(config_.d_model)},root.allocate(config_.physical_memory));
+                    static_cast<std::size_t>(trunk_width)},root.allocate(config_.physical_memory));
         }
 
         LOG_DEBUG("GlobalOrchestrator: pipeline_head=" << is_pipeline_head_
@@ -2075,6 +2080,14 @@ namespace llaminar2
         if (!schedule || schedule.chunks.empty() || policy.real_token_count != seq_len ||
             policy.real_token_start != get_position())
             return false;
+
+        // Multi-chunk hosted CPU pipelines intentionally execute synchronous
+        // per-chunk transfers via forwardHosted(): OpenMPI's TCP BTL has no
+        // background progress thread during OpenMP compute, so nonblocking
+        // MPI_Isend stalls until the next MPI call and serializes stages,
+        // whereas eager synchronous handoff completes in a few milliseconds
+        // and immediately unlocks Stage k to compute chunk c+1 in parallel
+        // with Stage k+1 computing chunk c.
         for (const auto &chunk : schedule.chunks)
         {
             const int offset = chunk.token_offset - policy.real_token_start;
@@ -2394,14 +2407,34 @@ namespace llaminar2
         }
         auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
             family->prefill_bucket_rows, get_position(), seq_len);
+        std::vector<int> stage_layers;
+        stage_layers.reserve(config_.topology.stages.size());
+        for (const auto &stage : config_.topology.stages)
+            stage_layers.push_back(stage.layerCount());
         if (requiresOriginalRankGPUTransport())
         {
-            std::vector<int> stage_layers;
-            stage_layers.reserve(config_.topology.stages.size());
-            for (const auto &stage : config_.topology.stages)
-                stage_layers.push_back(stage.layerCount());
             policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
                 stage_layers, policy.bucket_sizes, seq_len, policy.width_policy);
+        }
+        else if (stage_layers.size() >= 2u &&
+                 policy.width_policy == PrefillChunkWidthPolicy::RetainedPadding &&
+                 seq_len >= 128)
+        {
+            int min_layers = std::numeric_limits<int>::max();
+            int max_layers = 0;
+            for (const int layers : stage_layers)
+            {
+                min_layers = std::min(min_layers, layers);
+                max_layers = std::max(max_layers, layers);
+            }
+            if (min_layers > 0 && static_cast<std::int64_t>(min_layers) * 3 >= max_layers)
+            {
+                const int target_cap = seq_len >= 1024 ? 128 : 64;
+                const auto norm_buckets = normalizePrefillGraphBuckets(policy.bucket_sizes);
+                const auto it = std::lower_bound(norm_buckets.begin(), norm_buckets.end(), target_cap);
+                if (it != norm_buckets.end() && *it < seq_len && *it < norm_buckets.back())
+                    policy.adaptive_max_chunk_real_tokens = *it;
+            }
         }
         return forwardPrefillChunkSchedule(tokens, seq_len, policy, family->prefill_pad_token_id, true);
     }
@@ -3559,7 +3592,7 @@ namespace llaminar2
                                       *config_.mpi_ctx,
                                       config_.rank,
                                       last_seq_len_,
-                                      config_.d_model,
+                                      config_.effectiveResidualWidth(),
                                       activation_buffer_, phase);
     }
 

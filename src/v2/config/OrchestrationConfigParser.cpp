@@ -1845,6 +1845,27 @@ namespace llaminar2
             .setter = enumSetter(&OrchestrationConfig::mpi_profile,
                                  parseMPIProfile, "--mpi-profile", "auto, tuned"),
         });
+        spec.add({
+            .long_name = "--scatter-weights",
+            .category = "MPI Bootstrap",
+            .value_label = "<auto|off>",
+            .description = "Automatically scatter missing model/PLE GGUF files from rank 0 to peer hosts over MPI (default: auto)",
+            .valid_values = {"auto", "off"},
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &value) {
+                    const std::string lower = toLower(value);
+                    if (lower == "auto") c.scatter_weights = ModelWeightScatterMode::Auto;
+                    else if (lower == "off") c.scatter_weights = ModelWeightScatterMode::Off;
+                    else throw std::invalid_argument("--scatter-weights requires 'auto' or 'off', got: " + value);
+                }),
+        });
+        spec.add({
+            .long_name = "--scatter-cache-dir",
+            .category = "MPI Bootstrap",
+            .value_label = "<dir>",
+            .description = "Optional local SSD directory on peer hosts for scattered model/PLE files",
+            .setter = setters::assignString(&OrchestrationConfig::scatter_cache_dir),
+        });
 
         // --- Device Assignment -----------------------------------------------
         spec.add({
@@ -2906,7 +2927,7 @@ namespace llaminar2
             .long_name = "--ngram-distribution",
             .category = "Ngram Storage",
             .value_label = "<replicated|fixed-head-sharded>",
-            .description = "Explicit native ngram distribution; fixed-head-sharded requires --ngram-storage vram and an original homogeneous rank-local GPU topology with admitted fixed PLE ranges; no automatic entry",
+            .description = "Explicit native ngram distribution; fixed-head-sharded requires --ngram-storage vram (rank-local GPU TP/PP) or --ngram-storage ram (global CPU TP dividing 16 heads)",
             .valid_values = {"replicated", "fixed-head-sharded"},
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c,const std::string &v) { c.ngram_table_policy.distribution=parseNgramDistribution(v); }),
@@ -4244,6 +4265,17 @@ namespace llaminar2
             else if (key == "mpi_procs")
             {
                 config.mpi_procs = parseNonNegativeIntValue(value, key);
+            }
+            else if (key == "scatter_weights")
+            {
+                const std::string lower = toLower(value);
+                if (lower == "auto") config.scatter_weights = ModelWeightScatterMode::Auto;
+                else if (lower == "off") config.scatter_weights = ModelWeightScatterMode::Off;
+                else throw std::invalid_argument("scatter_weights requires 'auto' or 'off', got: " + value);
+            }
+            else if (key == "scatter_cache_dir")
+            {
+                config.scatter_cache_dir = value;
             }
             else if (key == "dry_run")
             {

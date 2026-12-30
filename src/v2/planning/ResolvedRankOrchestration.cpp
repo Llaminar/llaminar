@@ -299,15 +299,16 @@ namespace llaminar2
             if (found == overlay.domains.end() || found->participants.empty())
                 throw std::invalid_argument("ExpertOverlay continuation domain '" + name + "' has no participants");
             const auto &domain = *found;
-            if (domain.scope == ExecutionDomainScope::NODE_LOCAL)
+            if (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                domain.scope == ExecutionDomainScope::GLOBAL)
             {
                 if (overlay.continuation_domain_spec.effectiveDensePolicy() != DenseParallelPolicy::TensorParallel)
-                    throw std::invalid_argument("ExpertOverlay NodeTP continuation requires dense_policy=tensor_parallel");
+                    throw std::invalid_argument("ExpertOverlay cross-rank continuation requires dense_policy=tensor_parallel");
                 const bool participates = std::any_of(rank_plan.my_domains.begin(), rank_plan.my_domains.end(),
                     [&](const auto &member) { return member.domain_name == name; });
                 if (!participates || !rank_plan.usesGlobalTP() || rank_plan.global_tp_domain_size <= 1)
                     throw std::invalid_argument("ExpertOverlay continuation rank did not retain its cross-rank dense TP domain");
-                // NodeTP already owns exact CPU affinity, shard identity and
+                // Cross-rank NodeTP/GlobalTP already owns exact CPU affinity, shard identity and
                 // collective membership. Never turn it into another LocalTP.
                 rank_plan.local_pp_devices.clear();
                 rank_plan.local_pp_layer_boundaries.clear();

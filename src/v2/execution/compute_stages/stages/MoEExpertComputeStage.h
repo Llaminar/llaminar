@@ -432,6 +432,8 @@ namespace llaminar2
             std::vector<std::shared_ptr<ITensorGemm>> moe_owned_kernels;
             /** Original selected source triplets and native engines; never a whole-owner alias. */
             std::shared_ptr<const MoEOverlayParticipantResidencyRegistry::JointLayer> cpu_joint_layer;
+            /** Optional process-local RCU residency endpoint for direct CPU apportioned Global TP. */
+            std::shared_ptr<MoEOverlayParticipantResidency> cpu_apportioned_residency_endpoint;
             std::shared_ptr<void> moe_packed_gate_lifetime;
             std::shared_ptr<void> moe_packed_up_lifetime;
             std::shared_ptr<void> moe_packed_down_lifetime;
@@ -1768,6 +1770,9 @@ namespace llaminar2
         /** @brief Residency generation currently certified by the bound tables. */
         uint64_t sparse_overlay_engine_binding_generation_ = 0;
         MoEOverlayParticipantBankLease cpu_joint_invocation_bank_; ///< One execute-scoped reader, never an idle bank cache.
+        MoEOverlayParticipantBankLease cpu_apportioned_retained_lease_; ///< Execute-scoped master-acquired lease for retained CPU waves.
+        uint64_t cpu_apportioned_residency_epoch_ = 0; ///< Last synchronized epoch for direct CPU apportioned Global TP.
+        void refreshCPUApportionedResidency(MoEOverlayParticipantBankLease &lease_out);
         const MoEOverlayParticipantLayerBank *cpu_joint_invocation_layer_ = nullptr; ///< Execute-scoped O(1) view into the leased layer bank.
         bool cpu_joint_invocation_layer_has_local_ = false; ///< Cached non-empty completeness proof for the bound immutable bank.
         bool cpu_joint_tables_dirty_ = false; ///< Whether legacy vector tables need clearing on release.

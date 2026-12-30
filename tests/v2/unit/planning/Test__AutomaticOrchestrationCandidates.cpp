@@ -2173,3 +2173,76 @@ TEST(AutomaticOrchestrationCandidates, MappedCUDAPlusCPUOverlayAdmitsBoundedMega
     });
     EXPECT_GT(checked, 0u);
 }
+
+/**
+ * @test Auto-planner emits Option 1 (HostAdaptiveRAMSSD), Option 2 (CPU FixedHeadSharded RAM),
+ *       and Option 4 head-fixed-adjusted PP splits on dual-host CPU Qwen4Exp clusters.
+ */
+TEST(AutomaticOrchestrationCandidates, AutoPlannerEmitsCPUPLEVariantsAndHeadFixedPPSplits)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    // Two identical-SKU Linux hosts whose MemTotal differs by ~100 MiB (<5% tolerance).
+    auto inventory = hosts(2);
+    inventory.ranks[0].hostname = "amx-node-0";
+    inventory.ranks[1].hostname = "amx-node-1";
+    inventory.ranks[0].node_id = 0;
+    inventory.ranks[1].node_id = 1;
+    inventory.ranks[0].cpu_cores = inventory.ranks[1].cpu_cores = 4;
+    inventory.ranks[0].cpu_worker_threads = inventory.ranks[1].cpu_worker_threads = 4;
+    inventory.ranks[0].cpu.memory_bytes = inventory.ranks[0].cpu_memory_bytes = 31ULL << 30;
+    inventory.ranks[1].cpu.memory_bytes = inventory.ranks[1].cpu_memory_bytes = (31ULL << 30) - (100ULL << 20);
+    inventory.ranks[0].cpu.free_memory_bytes = 29ULL << 30;
+    inventory.ranks[1].cpu.free_memory_bytes = 29ULL << 30;
+
+    auto config = request({DeviceType::CPU},
+        {OrchestrationStrategy::PipelineParallel, OrchestrationStrategy::TensorParallel});
+    config.automatic_planning.host_participation = AutomaticHostParticipation::AllDiscovered;
+    config.ngram_table_policy = {}; // Automatic + Replicated
+
+    bool saw_pp_auto = false;
+    bool saw_pp_host_adaptive = false;
+    bool saw_tp_auto = false;
+    bool saw_tp_host_adaptive = false;
+    bool saw_tp_cpu_fixed_head = false;
+    std::set<std::pair<int, int>> pp_splits;
+
+    visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+        const auto &p = proposal.config.ngram_table_policy;
+        if (proposal.strategy == OrchestrationStrategy::PipelineParallel)
+        {
+            ASSERT_EQ(proposal.config.pp_stage_definitions.size(), 2u);
+            const int l0 = proposal.config.pp_stage_definitions[0].layerCount();
+            const int l1 = proposal.config.pp_stage_definitions[1].layerCount();
+            pp_splits.emplace(l0, l1);
+            if (p.storage == ImmutableRowStoragePreference::Automatic) saw_pp_auto = true;
+            if (p.isHostAdaptive())
+            {
+                saw_pp_host_adaptive = true;
+                EXPECT_GT(p.host_adaptive.maximum_cache_rows, 0u);
+                EXPECT_EQ(p.host_adaptive.cache_physical_byte_limit,
+                          qfn.memoryProfile().flash_next->ple_table_native_bytes);
+            }
+            // PP never emits FixedHeadSharded CPU TP.
+            EXPECT_FALSE(p.isCPUFixedHeadSharded());
+        }
+        else if (proposal.strategy == OrchestrationStrategy::TensorParallel)
+        {
+            if (p.storage == ImmutableRowStoragePreference::Automatic) saw_tp_auto = true;
+            if (p.isHostAdaptive()) saw_tp_host_adaptive = true;
+            if (p.isCPUFixedHeadSharded()) saw_tp_cpu_fixed_head = true;
+        }
+    });
+
+    EXPECT_TRUE(saw_pp_auto);
+    EXPECT_TRUE(saw_pp_host_adaptive);
+    EXPECT_TRUE(saw_tp_auto);
+    EXPECT_TRUE(saw_tp_host_adaptive);
+    EXPECT_TRUE(saw_tp_cpu_fixed_head);
+    // 5% MemTotal tolerance keeps the two hosts homogeneous (no spurious 1/8..7/8 ladder),
+    // while proposing balanced split [24, 24].
+    EXPECT_TRUE(pp_splits.contains({24, 24}));
+    EXPECT_LE(pp_splits.size(), 4u);
+}

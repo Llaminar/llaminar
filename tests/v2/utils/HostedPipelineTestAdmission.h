@@ -22,7 +22,7 @@ inline GlobalOrchestrator::Config admitHostedPipelineFixture(
     config.hosted_activation_rows=maximum_rows;
     const auto plan=GlobalPPRankPlanBuilder::build(config.topology,config.rank);
     if(HostedPipelineActivationStorage::requiresBank(config.topology, plan)) {
-        const auto root=HostedPipelineActivationStorage::forRows(maximum_rows,config.d_model);
+        const auto root=HostedPipelineActivationStorage::forRows(maximum_rows,config.effectiveResidualWidth());
         PhysicalMemoryPlanBuilder admission;
         const auto bytes=root.physicalBytes();
         admission.add({config.rank,DeviceId::cpu(),bytes,bytes},

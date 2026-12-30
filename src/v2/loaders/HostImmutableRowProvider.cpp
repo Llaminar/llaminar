@@ -96,6 +96,13 @@ const ImmutableRowTableSource &HostImmutableRowProvider::source() const noexcept
     return std::visit([](const auto &owner) -> const ImmutableRowTableSource & { return owner->source(); }, owner_);
 }
 
+std::optional<ImmutableRowTableSourceRange> HostImmutableRowProvider::sourceRange() const noexcept
+{
+    if (const auto *table = std::get_if<WholeOwner>(&owner_))
+        return (*table)->sourceRange();
+    return std::nullopt;
+}
+
 const ImmutableRowFileIdentity &HostImmutableRowProvider::identity() const noexcept
 {
     return std::visit([](const auto &owner) -> const ImmutableRowFileIdentity & { return owner->identity(); }, owner_);

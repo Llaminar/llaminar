@@ -528,4 +528,36 @@ TEST(MoEOverlayOrderedCycleEquivalence, OrderedAdjacencyKeepsExactCohortCutsAndO
     }
 }
 
+/** @test Cross-host Global CPU TP cohorts share numa_node=0 across hosts while node-local cohorts still reject duplicate NUMA. */
+TEST(MoEOverlayPlacementTargets, GlobalCrossHostCohortAllowsSameLocalNUMANodeWhileNodeLocalRejectsIt)
+{
+    const auto format = ExpertWeightFormat::floating(TensorType::FP16);
+    MoEOverlayLayerWeightManifest source{.layer_idx = 0, .projections = {{
+        {.projection = ExpertTierWeightProjection::Gate, .N = 256, .K = 64, .format = format},
+        {.projection = ExpertTierWeightProjection::Up, .N = 256, .K = 64, .format = format},
+        {.projection = ExpertTierWeightProjection::Down, .N = 64, .K = 256, .format = format}}}};
+    const auto intervals = MoEExpertShardCohort::balancedIntervals(source, 2);
+
+    std::vector<MoEExpertShardCohort::Participant> cross_host{
+        {0, 0, GlobalDeviceAddress::cpu(0, "host-a")},
+        {1, 1, GlobalDeviceAddress::cpu(0, "host-b")}};
+    // Node-local default must reject duplicate numa_node=0.
+    EXPECT_THROW(
+        (void)MoEExpertShardCohort::checked(source, 8, cross_host, intervals, /*allow_cross_host_numa=*/false),
+        std::invalid_argument);
+    // Global cross-host scope permits distinct ranks on different hosts both using numa_node=0.
+    const auto global = MoEExpertShardCohort::checked(source, 8, cross_host, intervals, /*allow_cross_host_numa=*/true);
+    EXPECT_EQ(global.participants().size(), 2u);
+    EXPECT_EQ(global.participants()[0].device.hostname, "host-a");
+    EXPECT_EQ(global.participants()[1].device.hostname, "host-b");
+
+    // Duplicate (hostname, numa_node) on the same host must still be rejected even when allow_cross_host_numa=true.
+    std::vector<MoEExpertShardCohort::Participant> same_host_dup{
+        {0, 0, GlobalDeviceAddress::cpu(0, "host-a")},
+        {1, 1, GlobalDeviceAddress::cpu(0, "host-a")}};
+    EXPECT_THROW(
+        (void)MoEExpertShardCohort::checked(source, 8, same_host_dup, intervals, /*allow_cross_host_numa=*/true),
+        std::invalid_argument);
+}
+
 }

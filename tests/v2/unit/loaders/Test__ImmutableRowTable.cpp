@@ -9,6 +9,7 @@
  */
 #include "../../utils/HostNUMANodes.h"
 #include "loaders/ImmutableRowTable.h"
+#include "loaders/ModelFileScatter.h"
 #include "loaders/ModelContext.h"
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include "planning/MemoryPlanner.h"
@@ -690,4 +691,74 @@ TEST(ImmutableRowTable, ModelContextAdaptiveProviderHasOneOwnerAndNoRawTableEsca
         EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(),PhysicalMemoryOwner::ImmutableLookupStaging,
             PhysicalMemoryMaterializationKind::NewAllocation),0u);
     }
+}
+
+/** @test Partial-range RAM ImmutableRowTable loads only its admitted row slice and translates IDs cleanly. */
+TEST(ImmutableRowTable, PartialRAMRangeLoadsExactHeadSliceAndRejectsForeignRows)
+{
+    constexpr std::uint64_t total_rows = 40;
+    const std::size_t row_bytes = 90; // IQ4_NL, 160 elements
+    RowFile file(row_bytes, total_rows);
+    const auto src = source(file, total_rows);
+    const auto extent = ImmutableRowTableExtent::fromNative(src.format, src.rows, row_bytes);
+    const auto range = ImmutableRowTableSourceRange::checked(extent, /*first_row=*/12, /*rows=*/16);
+    const auto ram_policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
+    const auto expected_ram = ImmutableRowTable::physicalBytesForNativeExtent(range.nativeBytes(), ram_policy);
+
+    auto mem = authority(expected_ram);
+    ImmutableRowTable shard(src, ram_policy, DeviceId::cpu(), mem,
+                            ImmutableRowTableHostPlacement::taskPolicy(), range);
+    ASSERT_TRUE(shard.sourceRange().has_value());
+    EXPECT_EQ(*shard.sourceRange(), range);
+    EXPECT_EQ(shard.physicalBytes(), expected_ram);
+    EXPECT_EQ(shard.stats().table_file_bytes, range.nativeBytes());
+
+    const std::array<std::int64_t, 4> valid_ids{12, 27, 19, 12};
+    std::vector<std::byte> out(valid_ids.size() * row_bytes);
+    const auto work = shard.gather(valid_ids, out);
+    EXPECT_EQ(work.windowMisses, 0u);
+    expectRows(file, row_bytes, valid_ids, out);
+
+    // Out-of-range rows before first_row or at/after first_row + rows must throw std::out_of_range.
+    const std::array<std::int64_t, 1> before_id{11};
+    const std::array<std::int64_t, 1> after_id{28};
+    std::vector<std::byte> one(row_bytes);
+    EXPECT_THROW((void)shard.gather(before_id, one), std::out_of_range);
+    EXPECT_THROW((void)shard.gather(after_id, one), std::out_of_range);
+}
+
+/** @test ModelFileScatter discovers multi-split GGUFs, detects mutations via fingerprint, and resolves local path mappings. */
+TEST(ModelFileScatter, FingerprintDiscoveryAndLocalPathRegistry)
+{
+    RowFile f1(64, 8);
+    std::uint64_t sz1 = 0;
+    const auto fp1 = ModelFileScatter::computeFileFingerprint(f1.path, sz1);
+    EXPECT_EQ(sz1, f1.bytes.size());
+    EXPECT_TRUE(ModelFileScatter::isFileVerifiedLocally(f1.path, sz1, fp1));
+    EXPECT_FALSE(ModelFileScatter::isFileVerifiedLocally(f1.path, sz1 + 1, fp1));
+    EXPECT_FALSE(ModelFileScatter::isFileVerifiedLocally(f1.path, sz1, fp1 ^ 1ULL));
+
+    // Mutate one byte at EOF and verify fingerprint changes.
+    const std::byte flipped = std::byte{static_cast<unsigned char>(static_cast<unsigned char>(f1.bytes.back()) ^ 0xFFu)};
+    ASSERT_EQ(::pwrite(f1.fd, &flipped, 1, static_cast<off_t>(f1.bytes.size() - 1)), 1);
+    EXPECT_FALSE(ModelFileScatter::isFileVerifiedLocally(f1.path, sz1, fp1));
+
+    // Multi-split GGUF discovery enumerates all splits plus optional mmproj and predictor.
+    const auto splits = ModelFileScatter::discoverModelFileSet(
+        "/models/Qwen4-00001-of-00003.gguf",
+        "/models/mmproj.gguf",
+        "/models/pred.gguf");
+    ASSERT_EQ(splits.size(), 5u);
+    EXPECT_EQ(splits[0], "/models/Qwen4-00001-of-00003.gguf");
+    EXPECT_EQ(splits[1], "/models/Qwen4-00002-of-00003.gguf");
+    EXPECT_EQ(splits[2], "/models/Qwen4-00003-of-00003.gguf");
+    EXPECT_EQ(splits[3], "/models/mmproj.gguf");
+    EXPECT_EQ(splits[4], "/models/pred.gguf");
+
+    // Local path mapping registry.
+    ModelFileScatter::clearLocalPathMappings();
+    EXPECT_EQ(ModelFileScatter::resolveLocalPath("/root/model.gguf"), "/root/model.gguf");
+    ModelFileScatter::registerLocalPathMapping("/root/model.gguf", "/cache/abc/model.gguf");
+    EXPECT_EQ(ModelFileScatter::resolveLocalPath("/root/model.gguf"), "/cache/abc/model.gguf");
+    ModelFileScatter::clearLocalPathMappings();
 }

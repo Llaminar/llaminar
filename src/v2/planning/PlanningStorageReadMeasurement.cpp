@@ -3,6 +3,7 @@
  * @brief Bounded cold random-row file read measurement for mmap-backed immutable lookup pricing.
  */
 #include "planning/PlanningStorageReadMeasurement.h"
+#include "loaders/ModelFileScatter.h"
 #include "utils/Logger.h"
 #include "utils/MPIContext.h"
 #include <nlohmann/json.hpp>
@@ -310,14 +311,16 @@ namespace llaminar2
                     const auto text = wire.dump();
                     return std::vector<std::uint8_t>(text.begin(), text.end());
                 }
-                if (!is_root && ::access(request.path.c_str(), R_OK) != 0)
+                auto local_request = request;
+                local_request.path = ModelFileScatter::resolveLocalPath(request.path);
+                if (!is_root && ::access(local_request.path.c_str(), R_OK) != 0)
                 {
                     // Follower paths need not be locally readable unless this host is selected to serve mmap.
                     const Json wire{{"schema", kSchema}, {"status", "absent"}, {"node", self.node_id}};
                     const auto text = wire.dump();
                     return std::vector<std::uint8_t>(text.begin(), text.end());
                 }
-                const auto obs = measure(rank, self.node_id, request);
+                const auto obs = measure(rank, self.node_id, local_request);
                 const Json wire{
                     {"schema", kSchema},
                     {"status", "measured"},

@@ -697,6 +697,21 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
     if(!cfg.ngram_execution_policy || !cfg.ngram_execution_policy->isFixedHeadSharded())return 0;
     cfg.ngram_execution_policy->validate();
     const int p=cfg.total_shards;
+    if (cfg.ngram_execution_policy->isCPUFixedHeadSharded())
+    {
+        if (!profile.flash_next || profile.flash_next->ple_heads != 16 ||
+            profile.flash_next->ple_head_offsets.size() != 16 ||
+            profile.flash_next->ple_head_vocab_sizes.size() != 16 ||
+            cfg.ngram_tp_topology != ImmutableRowTableTPTopology::HomogeneousFullMainGlobalCPU ||
+            !cfg.device.is_cpu() || p < 2 || p > 16 || (16 % p) != 0 ||
+            cfg.shard_index < 0 || cfg.shard_index >= p ||
+            cfg.first_layer != 0 || cfg.last_layer != profile.mainLayerCount() - 1 ||
+            cfg.batch_size < 1 ||
+            cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph)
+            throw std::invalid_argument(
+                "CPU fixed-head lookup requires full-main global CPU TP with degree dividing 16 (2/4/8/16)");
+        return p;
+    }
     if(!profile.flash_next || profile.mainLayerCount()!=48 || profile.flash_next->ple_heads!=16 ||
        profile.flash_next->ple_head_offsets.size()!=16 || profile.flash_next->ple_head_vocab_sizes.size()!=16 ||
        cfg.ngram_tp_topology!=ImmutableRowTableTPTopology::HomogeneousFullMainRankLocal ||
@@ -870,7 +885,8 @@ PhysicalMemoryPlan hostedLookupRuntimeBOM(const DevicePlanConfig& cfg,ImmutableR
     case ImmutableRowLookupExecution::HostProvider:
     case ImmutableRowLookupExecution::AdaptiveGPUCache:break;
     case ImmutableRowLookupExecution::ResidentGPU:
-    case ImmutableRowLookupExecution::FixedHeadShardGPU:return {};
+    case ImmutableRowLookupExecution::FixedHeadShardGPU:
+    case ImmutableRowLookupExecution::FixedHeadShardCPU:return {};
     default:throw std::invalid_argument("Unknown lookup ordering execution arm");
     }
     if(!cfg.associated_host_memory || !cfg.associated_host_memory->valid() ||
@@ -904,7 +920,14 @@ PhysicalMemoryPlan ngramExecutionArm(const ModelMemoryProfile &profile,const Dev
     ImmutableRowStorage storage)
 {
     auto execution=immutableRowLookupExecution(storage);
-    if(cfg.ngram_execution_policy && cfg.ngram_execution_policy->isFixedHeadSharded())
+    if(cfg.ngram_execution_policy && cfg.ngram_execution_policy->isCPUFixedHeadSharded())
+    {
+        if(storage!=ImmutableRowStorage::RAM)
+            throw std::invalid_argument("CPU fixed-head execution requires RAM storage");
+        (void)fixedHeadParticipants(profile,cfg);
+        execution=ImmutableRowLookupExecution::FixedHeadShardCPU;
+    }
+    else if(cfg.ngram_execution_policy && cfg.ngram_execution_policy->isGPUFixedHeadSharded())
     {
         if(storage!=ImmutableRowStorage::VRAM)
             throw std::invalid_argument("Fixed head execution cannot enter a hosted tier arm");
@@ -1336,6 +1359,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 }
                 else if (placement.isFixedHeadShards())
                     native_table_bytes=placement.fixedHeadSourceRangeFor(allocator).nativeBytes();
+                else if (placement.isCPUFixedHeadShard())
+                    native_table_bytes=ImmutableRowTable::physicalBytesForNativeExtent(
+                        placement.cpuFixedHeadSourceRange().nativeBytes(),
+                        ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM));
                 else native_table_bytes = native_ngram_lookup ? placement.extent().nativeBytes() :
                     ImmutableRowTable::physicalBytesForNativeExtent(placement.extent().nativeBytes(), placement.storagePolicy());
             }
@@ -1524,7 +1551,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if(cfg.hosted_pipeline_activation_rows != 0) {
             if(cfg.hosted_pipeline_activation_rows<0 || cfg.execution_role!=DeviceExecutionMemoryRole::ContinuationGraph)
                 throw std::invalid_argument("Hosted pipeline bank requires its actual original continuation graph owner");
-            const auto bytes=HostedPipelineActivationStorage::forRows(cfg.hosted_pipeline_activation_rows,profile.d_model).physicalBytes();
+            const auto bytes=HostedPipelineActivationStorage::forRows(cfg.hosted_pipeline_activation_rows,profile.residualWidth()).physicalBytes();
             if(cfg.device.is_cpu()) pipeline_device_bytes=checkedAdd(pipeline_device_bytes,bytes,"original hosted CPU pipeline activation bank");
             else pipeline_host_bytes=checkedAdd(pipeline_host_bytes,bytes,"original hosted GPU boundary CPU activation bank");
         }
@@ -1550,7 +1577,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph ||
                 cfg.captured_pipeline_boundaries.size() > 2 || profile.d_model <= 0)
                 throw std::invalid_argument("Captured pipeline channels require a GPU domain leader and no native PP boundary");
-            const auto transport_width = profile.flash_next ? profile.flash_next->residual_width : profile.d_model;
+            const auto transport_width = profile.residualWidth();
             const auto geometry = PipelineTransferMemory::forRows(transport_width, activation_seq,
                 cfg.mtp_enabled ? std::max(1, cfg.mtp_target_query_rows) : 1);
             for (size_t index = 0; index < cfg.captured_pipeline_boundaries.size(); ++index)
@@ -4134,7 +4161,8 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
         if(requested.isFixedHeadSharded() || (requested.isGPUAdaptive() && identity.shards > 1))
         {
             cfg.shard_index=identity.tp_coordinate;cfg.ngram_tp_topology=identity.tp_topology;
-            cfg.local_tp_backend=cfg.device.is_cuda()?CollectiveBackendType::NCCL:CollectiveBackendType::RCCL;
+            if (cfg.device.is_gpu())
+                cfg.local_tp_backend=cfg.device.is_cuda()?CollectiveBackendType::NCCL:CollectiveBackendType::RCCL;
         }
         cfg.tensor_parallel_assignment=DeviceShardingAssignment{.device=cfg.device,
             .head_start=identity.query_head_start,.head_count=identity.local_heads,

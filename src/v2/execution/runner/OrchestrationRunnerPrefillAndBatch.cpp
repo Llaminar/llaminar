@@ -186,10 +186,20 @@ namespace llaminar2
             // Model-declared atomic spans (image blocks) of this request.
             policy.atomic_spans = prompt_atomic_spans_;
             std::vector<int> pp_stage_layers;
+            bool hosted_cpu_pp = false;
             if (const auto *global = dynamic_cast<const GlobalOrchestrator *>(runner_.get()))
             {
                 if (global->originalRankPipelineReady())
                 {
+                    const auto &stages = global->topology().stages;
+                    pp_stage_layers.reserve(stages.size());
+                    for (const auto &stage : stages)
+                        pp_stage_layers.push_back(stage.layerCount());
+                }
+                else if (!global->requiresOriginalRankGPUTransport() &&
+                         global->topology().stages.size() >= 2u)
+                {
+                    hosted_cpu_pp = true;
                     const auto &stages = global->topology().stages;
                     pp_stage_layers.reserve(stages.size());
                     for (const auto &stage : stages)
@@ -203,8 +213,35 @@ namespace llaminar2
                 for (std::size_t i = 0; i + 1u < bounds.size(); ++i)
                     pp_stage_layers.push_back(bounds[i + 1u] - bounds[i]);
             }
-            policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
-                pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy);
+            if (hosted_cpu_pp &&
+                policy.width_policy == PrefillChunkWidthPolicy::RetainedPadding &&
+                token_count >= 128)
+            {
+                int min_layers = std::numeric_limits<int>::max();
+                int max_layers = 0;
+                for (const int layers : pp_stage_layers)
+                {
+                    min_layers = std::min(min_layers, layers);
+                    max_layers = std::max(max_layers, layers);
+                }
+                // Pipeline multi-stage CPU prefill across microbatches (64 rows for
+                // 128..383 tokens, 128 rows for >=384 tokens) when stages have
+                // meaningful overlap (>=1:3 balance) so downstream CPU stages compute
+                // concurrently instead of idling through a 50% single-chunk bubble.
+                if (min_layers > 0 && static_cast<std::int64_t>(min_layers) * 3 >= max_layers)
+                {
+                    const int target_cap = token_count >= 384 ? 128 : 64;
+                    const auto norm_buckets = normalizePrefillGraphBuckets(policy.bucket_sizes);
+                    const auto it = std::lower_bound(norm_buckets.begin(), norm_buckets.end(), target_cap);
+                    if (it != norm_buckets.end() && *it < token_count && *it < norm_buckets.back())
+                        policy.adaptive_max_chunk_real_tokens = *it;
+                }
+            }
+            else
+            {
+                policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
+                    pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy);
+            }
 
             PrefillChunkSchedule chunk_schedule = planPrefillChunkSchedule(policy);
             if (!chunk_schedule)

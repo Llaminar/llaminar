@@ -12,6 +12,7 @@
 #include "app/MPIProcessSession.h"
 #include "app/MPIShutdown.h"
 #include "utils/MPISessionOwner.h"
+#include <cstdlib>
 #include <mpi.h>
 #include <stdexcept>
 #include <utility>
@@ -89,6 +90,18 @@ namespace llaminar2
             throw std::runtime_error("Cannot inspect process MPI lifecycle");
         if (initialized || finalized)
             throw std::logic_error("MPI process initialization requires an unowned, never-finalized runtime");
+
+#ifndef _WIN32
+        // Default OpenMPI's TCP BTL eager limit (64 KiB) forces a 3-hop
+        // rendezvous handshake on every cross-host PP activation (0.5-2 MiB)
+        // and TP prefill collective (0.5-4 MiB), multiplying WAN RTT latency
+        // by 3-5x. Raising the default eager/send thresholds to 4 MiB without
+        // overriding user-configured MCA values (and leaving sndbuf/rcvbuf at
+        // 0 for Linux TCP kernel autotuning) eliminates the rendezvous stall.
+        (void)::setenv("OMPI_MCA_btl_tcp_eager_limit", "4194304", 0);
+        (void)::setenv("OMPI_MCA_btl_tcp_rndv_eager_limit", "4194304", 0);
+        (void)::setenv("OMPI_MCA_btl_tcp_max_send_size", "4194304", 0);
+#endif
 
         auto original_state = std::make_shared<State>();
         int provided = 0;

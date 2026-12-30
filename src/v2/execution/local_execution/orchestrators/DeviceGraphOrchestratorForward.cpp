@@ -1802,12 +1802,15 @@ namespace llaminar2
                     // without executing padding through attention, FFN or KV.
                     // CPU owns this host tensor; no GPU event or copy is added.
                     auto *hidden = dynamic_cast<FP32Tensor *>(getHiddenState());
-                    const size_t width = static_cast<size_t>(state_.d_model);
+                    const int residual_width = graph_builder_
+                        ? graph_builder_->config().residualWidth()
+                        : state_.d_model;
+                    const size_t width = static_cast<size_t>(residual_width);
                     const size_t live_elements =
                         static_cast<size_t>(chunk.real_count) * width;
                     const size_t physical_elements =
                         static_cast<size_t>(chunk.bucket_seq_len) * width;
-                    if (!hidden || physical_elements > hidden->numel())
+                    if (!hidden || width == 0 || physical_elements > hidden->numel())
                     {
                         cancelPrefillChunkSnapshotDiagnostics();
                         LOG_ERROR(
