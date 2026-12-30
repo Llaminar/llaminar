@@ -14,6 +14,7 @@
 #include "AutomaticPlanningStartup.h"
 #include "PlanningForwardStateWork.h"
 #include "PlanningImmutableLookupWork.h"
+#include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/moe/CanonicalMoERouteRecord.h"
@@ -1932,19 +1933,15 @@ namespace llaminar2
                     [](const auto &dev) { return dev.device.is_cpu(); });
             if (all_cpu && stages.size() >= 2u && workload.promptTokens() >= 128)
             {
-                int min_layers = std::numeric_limits<int>::max();
-                int max_layers = 0;
+                std::vector<int> stage_layers;
+                stage_layers.reserve(stages.size());
                 for (const auto &stage : stages)
-                {
-                    const int count = stage.last_layer - stage.first_layer + 1;
-                    min_layers = std::min(min_layers, count);
-                    max_layers = std::max(max_layers, count);
-                }
-                if (min_layers > 0 && static_cast<std::int64_t>(min_layers) * 3 >= max_layers)
-                {
-                    const int target_cap = workload.promptTokens() >= 1024 ? 128 : 64;
-                    capacity = std::min(capacity, target_cap);
-                }
+                    stage_layers.push_back(stage.last_layer - stage.first_layer + 1);
+                const int balanced_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
+                    stage_layers, std::vector<int>{capacity}, workload.promptTokens(),
+                    PrefillChunkWidthPolicy::RetainedPadding);
+                if (balanced_chunk > 0)
+                    capacity = std::min(capacity, balanced_chunk);
             }
         }
         const int complete = workload.promptTokens() / capacity;

@@ -14,6 +14,7 @@
 #include "utils/PrefillGraphBucketDefaults.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -405,6 +406,86 @@ namespace llaminar2
         if ((real_token_count + aligned - 1) / aligned > chunk_count)
             return 0;
         return aligned;
+    }
+
+    int resolveBalancedCPUPPPrefillChunkRealTokens(
+        const std::vector<int> &stage_layer_counts,
+        const std::vector<int> &bucket_sizes,
+        int real_token_count,
+        PrefillChunkWidthPolicy width_policy)
+    {
+        if (width_policy != PrefillChunkWidthPolicy::RetainedPadding ||
+            stage_layer_counts.size() < 2u ||
+            real_token_count < 128)
+        {
+            return 0;
+        }
+        int min_layers = std::numeric_limits<int>::max();
+        int max_layers = 0;
+        for (const int layers : stage_layer_counts)
+        {
+            if (layers <= 0)
+                return 0;
+            min_layers = std::min(min_layers, layers);
+            max_layers = std::max(max_layers, layers);
+        }
+        if (static_cast<std::int64_t>(min_layers) * 3 < max_layers)
+            return 0;
+        const std::vector<int> buckets = normalizePrefillGraphBuckets(bucket_sizes);
+        if (buckets.empty())
+            return 0;
+        const int max_bucket = buckets.back();
+        if (max_bucket < 64)
+            return 0;
+        // Minimize (K + S - 1) * (F + c * M / K) around the MoE DRAM-reload/compute knee
+        // F / c ≈ 64 tokens so microbatches stay balanced without tiny tail chunks or
+        // redundant 512-expert DRAM weight reloads.
+        const int min_k = std::max(2, (real_token_count + max_bucket - 1) / max_bucket);
+        const int max_k = std::max(min_k, real_token_count / 32);
+        const double ideal_k = std::sqrt(
+            static_cast<double>(stage_layer_counts.size() - 1u) *
+            static_cast<double>(real_token_count) / 64.0);
+        const int chunk_count = std::clamp(
+            static_cast<int>(std::llround(ideal_k)), min_k, max_k);
+        const int balanced = (real_token_count + chunk_count - 1) / chunk_count;
+        if (balanced <= 0 || balanced >= real_token_count || balanced > max_bucket)
+            return 0;
+        return balanced;
+    }
+
+    int resolveCrossHostCPUTPPrefillChunkRealTokens(
+        int d_model,
+        const std::vector<int> &bucket_sizes,
+        int real_token_count,
+        PrefillChunkWidthPolicy width_policy)
+    {
+        if (width_policy != PrefillChunkWidthPolicy::RetainedPadding ||
+            d_model <= 0 ||
+            real_token_count <= 0)
+        {
+            return 0;
+        }
+        const std::vector<int> buckets = normalizePrefillGraphBuckets(bucket_sizes);
+        if (buckets.empty())
+            return 0;
+        const int max_bucket = buckets.back();
+        if (max_bucket < 64)
+            return 0;
+        const std::size_t row_bytes = static_cast<std::size_t>(d_model) * sizeof(float);
+        if (row_bytes == 0u)
+            return 0;
+        constexpr std::size_t kCrossHostTPWindowTriggerBytes = 2u * 1024u * 1024u; // 2.0 MiB
+        constexpr std::size_t kCrossHostTPWindowTargetBytes = 1310720u;            // 1.25 MiB
+        const int unchunked_rows = std::min(real_token_count, max_bucket);
+        if (static_cast<std::size_t>(unchunked_rows) * row_bytes <= kCrossHostTPWindowTriggerBytes)
+            return 0;
+        const int target_rows = std::clamp(
+            static_cast<int>(kCrossHostTPWindowTargetBytes / row_bytes), 64, max_bucket);
+        const int chunk_count = std::max(2, (real_token_count + target_rows - 1) / target_rows);
+        const int balanced = (real_token_count + chunk_count - 1) / chunk_count;
+        if (balanced <= 0 || balanced >= real_token_count || balanced > max_bucket)
+            return 0;
+        return balanced;
     }
 
     PrefillChunkSchedule planPrefillChunkSchedule(

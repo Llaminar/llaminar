@@ -366,15 +366,27 @@ namespace llaminar2
                 addPartition(automaticPipelineLayerCountsWeighted(main_layers, tail_adjusted));
             }
 
-            if (stages.size() == 2u && main_layers >= 8 && stagesAreHeterogeneous(stages, inventory))
+            if (stages.size() == 2u && main_layers >= 8)
             {
-                // Bounded symmetric eighth ladder for heterogeneous 2-stage PP:
-                // lets cost/BOM admission shift layers toward either a faster or
-                // higher-capacity stage without hardcoding any hardware ratio.
-                for (const int num : {1, 2, 3, 4, 5, 6, 7})
+                // Bounded fine balance neighborhood around the midpoint (40/45/55/60%)
+                // lets measured calibration automatically compensate for cloud CPU/GPU
+                // turbo-bin skew, PLE head-stage overhead, or asymmetric per-layer quants
+                // even when two nodes report identical nominal hardware specs.
+                for (const int num : {8, 9, 11, 12})
                 {
-                    const int first = std::clamp((main_layers * num) / 8, 1, main_layers - 1);
+                    const int first = std::clamp((main_layers * num) / 20, 1, main_layers - 1);
                     addPartition({first, main_layers - first});
+                }
+                if (stagesAreHeterogeneous(stages, inventory))
+                {
+                    // Bounded symmetric eighth ladder for heterogeneous 2-stage PP:
+                    // lets cost/BOM admission shift layers toward either a faster or
+                    // higher-capacity stage without hardcoding any hardware ratio.
+                    for (const int num : {1, 2, 3, 4, 5, 6, 7})
+                    {
+                        const int first = std::clamp((main_layers * num) / 8, 1, main_layers - 1);
+                        addPartition({first, main_layers - first});
+                    }
                 }
             }
 

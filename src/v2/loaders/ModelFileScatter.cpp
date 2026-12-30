@@ -9,8 +9,10 @@
 #include "utils/Logger.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -22,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -600,7 +603,13 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
             }
 
             // 4. Stream each missing file from leader 0 to only the missing peer host leaders.
-            std::vector<unsigned char> chunk_buf;
+            // Double-buffer NVMe read (root) and NVMe write (peers) on dedicated I/O
+            // threads overlapped with pipelined 1 MiB MPI chunks so disk I/O and
+            // cross-host network transfers run concurrently near hardware ceilings.
+            constexpr int kTagScatterBase = 4100;
+            constexpr std::size_t kScatterSubChunkBytes = 1024u * 1024u;
+            constexpr std::size_t kScatterFlushWindowBytes = 32u * 1024u * 1024u;
+            std::array<std::vector<unsigned char>, 2> ring_bufs;
             int all_transfers_ok = 1;
             for (std::size_t i = 0; i < manifest.size(); ++i)
             {
@@ -616,8 +625,14 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                 if (!participate)
                     continue;
 
-                if (chunk_buf.size() < chunk_bytes)
-                    chunk_buf.resize(chunk_bytes);
+                int file_comm_size = 0;
+                MPI_Comm_size(file_comm.comm, &file_comm_size);
+
+                for (auto &buf : ring_bufs)
+                {
+                    if (buf.size() < chunk_bytes)
+                        buf.resize(chunk_bytes);
+                }
 
                 const auto &entry = manifest[i];
                 const double total_gib = static_cast<double>(entry.size_bytes) / (1024.0 * 1024.0 * 1024.0);
@@ -640,6 +655,9 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                         src_fd.fd = ::open(entry.root_path.c_str(), O_RDONLY | O_CLOEXEC);
                         if (src_fd.fd < 0)
                             throw std::runtime_error("open source failed: " + std::string(std::strerror(errno)));
+#ifdef __linux__
+                        (void)::posix_fadvise(src_fd.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
                     }
                     else
                     {
@@ -651,6 +669,10 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                         if (dst_fd.fd < 0)
                             throw std::runtime_error("open dest failed (" + part_path + "): " +
                                                      std::string(std::strerror(errno)));
+#ifdef __linux__
+                        if (entry.size_bytes > 0)
+                            (void)::posix_fallocate(dst_fd.fd, 0, static_cast<off_t>(entry.size_bytes));
+#endif
                     }
                 }
                 catch (const std::exception &e)
@@ -672,42 +694,109 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                     continue;
                 }
 
+                auto transferChunkMPI = [&](unsigned char *data, std::size_t n) {
+                    if (file_comm_size == 2 && n > kScatterSubChunkBytes)
+                    {
+                        // Pipelined 1 MiB eager fragments keep the cross-host TCP
+                        // window saturated without hitting tcp_wmem single-send stalls.
+                        const std::size_t sub_count = (n + kScatterSubChunkBytes - 1u) / kScatterSubChunkBytes;
+                        std::vector<MPI_Request> reqs(sub_count, MPI_REQUEST_NULL);
+                        for (std::size_t s = 0; s < sub_count; ++s)
+                        {
+                            const std::size_t off = s * kScatterSubChunkBytes;
+                            const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
+                            const int tag = kTagScatterBase + static_cast<int>(s & 63u);
+                            if (leader_rank == 0)
+                                MPI_Isend(data + off, static_cast<int>(len), MPI_BYTE, 1, tag, file_comm.comm, &reqs[s]);
+                            else
+                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, 0, tag, file_comm.comm, &reqs[s]);
+                        }
+                        MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+                    }
+                    else
+                    {
+                        MPI_Bcast(data, static_cast<int>(n), MPI_BYTE, 0, file_comm.comm);
+                    }
+                };
+
                 const auto file_t0 = std::chrono::steady_clock::now();
                 auto last_log = file_t0;
-                std::uint64_t offset = 0;
-                while (offset < entry.size_bytes)
-                {
-                    const std::size_t n = static_cast<std::size_t>(
-                        std::min<std::uint64_t>(chunk_bytes, entry.size_bytes - offset));
-                    if (leader_rank == 0 && step_ok)
-                    {
-                        try
-                        {
-                            preadAll(src_fd.fd, chunk_buf.data(), n, offset, entry.root_path);
-                        }
-                        catch (const std::exception &e)
-                        {
-                            step_ok = 0;
-                            step_err = e.what();
-                        }
-                    }
-                    MPI_Bcast(chunk_buf.data(), static_cast<int>(n), MPI_BYTE, 0, file_comm.comm);
-                    if (leader_rank != 0 && step_ok)
-                    {
-                        try
-                        {
-                            writeAll(dst_fd.fd, chunk_buf.data(), n, part_path);
-                        }
-                        catch (const std::exception &e)
-                        {
-                            step_ok = 0;
-                            step_err = e.what();
-                        }
-                    }
-                    offset += n;
+                const std::uint64_t total_chunks =
+                    (entry.size_bytes + chunk_bytes - 1u) / chunk_bytes;
 
-                    if (leader_rank == 0)
+                if (leader_rank == 0 && total_chunks > 0)
+                {
+                    // Root double-buffered pipeline: background thread prefetches chunk k+1
+                    // from local SSD while main thread streams chunk k over MPI.
+                    struct ReadRing
                     {
+                        std::mutex mu;
+                        std::condition_variable cv;
+                        std::array<bool, 2> ready{false, false};
+                        std::array<std::size_t, 2> len{0, 0};
+                        bool abort = false;
+                        std::string error;
+                    } ring;
+
+                    std::thread reader([&]() {
+                        try
+                        {
+                            std::uint64_t read_off = 0;
+                            for (std::uint64_t c = 0; c < total_chunks; ++c)
+                            {
+                                const int slot = static_cast<int>(c & 1u);
+                                const std::size_t n = static_cast<std::size_t>(
+                                    std::min<std::uint64_t>(chunk_bytes, entry.size_bytes - read_off));
+                                {
+                                    std::unique_lock<std::mutex> lk(ring.mu);
+                                    ring.cv.wait(lk, [&]() { return !ring.ready[slot] || ring.abort; });
+                                    if (ring.abort)
+                                        return;
+                                }
+                                preadAll(src_fd.fd, ring_bufs[slot].data(), n, read_off, entry.root_path);
+                                read_off += n;
+                                {
+                                    std::lock_guard<std::mutex> lk(ring.mu);
+                                    ring.len[slot] = n;
+                                    ring.ready[slot] = true;
+                                }
+                                ring.cv.notify_one();
+                            }
+                        }
+                        catch (const std::exception &e)
+                        {
+                            std::lock_guard<std::mutex> lk(ring.mu);
+                            ring.error = e.what();
+                            ring.abort = true;
+                            ring.cv.notify_all();
+                        }
+                    });
+
+                    std::uint64_t offset = 0;
+                    for (std::uint64_t c = 0; c < total_chunks; ++c)
+                    {
+                        const int slot = static_cast<int>(c & 1u);
+                        const std::size_t n = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(chunk_bytes, entry.size_bytes - offset));
+                        {
+                            std::unique_lock<std::mutex> lk(ring.mu);
+                            ring.cv.wait(lk, [&]() { return ring.ready[slot] || ring.abort; });
+                            if (ring.abort && !ring.ready[slot])
+                            {
+                                step_ok = 0;
+                                if (step_err.empty()) step_err = ring.error;
+                            }
+                        }
+                        // Always execute the matching MPI transfer so peers never deadlock;
+                        // step_ok is checked collectively via MPI_Allreduce at EOF.
+                        transferChunkMPI(ring_bufs[slot].data(), n);
+                        {
+                            std::lock_guard<std::mutex> lk(ring.mu);
+                            ring.ready[slot] = false;
+                        }
+                        ring.cv.notify_one();
+
+                        offset += n;
                         const auto now = std::chrono::steady_clock::now();
                         const double since_log = std::chrono::duration<double>(now - last_log).count();
                         if (since_log >= 2.0 && offset < entry.size_bytes)
@@ -722,6 +811,102 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                                      << " GiB (" << std::setprecision(1) << mbps << " MB/s)");
                             last_log = now;
                         }
+                    }
+                    if (reader.joinable()) reader.join();
+                    if (!ring.error.empty())
+                    {
+                        step_ok = 0;
+                        if (step_err.empty()) step_err = ring.error;
+                    }
+                }
+                else if (leader_rank != 0 && total_chunks > 0)
+                {
+                    // Peer double-buffered pipeline: main thread receives chunk k+1 over MPI
+                    // while background writer thread flushes chunk k to local NVMe.
+                    struct WriteRing
+                    {
+                        std::mutex mu;
+                        std::condition_variable cv;
+                        std::array<bool, 2> ready{false, false};
+                        std::array<std::size_t, 2> len{0, 0};
+                        bool abort = false;
+                        std::string error;
+                    } ring;
+
+                    std::thread writer([&]() {
+                        try
+                        {
+                            std::uint64_t written = 0;
+                            std::uint64_t flushed = 0;
+                            for (std::uint64_t c = 0; c < total_chunks; ++c)
+                            {
+                                const int slot = static_cast<int>(c & 1u);
+                                std::size_t n = 0;
+                                {
+                                    std::unique_lock<std::mutex> lk(ring.mu);
+                                    ring.cv.wait(lk, [&]() { return ring.ready[slot] || ring.abort; });
+                                    if (ring.abort && !ring.ready[slot])
+                                        return;
+                                    n = ring.len[slot];
+                                }
+                                writeAll(dst_fd.fd, ring_bufs[slot].data(), n, part_path);
+                                written += n;
+#ifdef __linux__
+                                if (written - flushed >= kScatterFlushWindowBytes)
+                                {
+                                    // Trigger non-blocking background NVMe writeback so dirty
+                                    // pages stream continuously rather than stalling at fdatasync.
+                                    (void)::sync_file_range(
+                                        dst_fd.fd,
+                                        static_cast<off64_t>(flushed),
+                                        static_cast<off64_t>(written - flushed),
+                                        SYNC_FILE_RANGE_WRITE);
+                                    flushed = written;
+                                }
+#endif
+                                {
+                                    std::lock_guard<std::mutex> lk(ring.mu);
+                                    ring.ready[slot] = false;
+                                }
+                                ring.cv.notify_one();
+                            }
+                        }
+                        catch (const std::exception &e)
+                        {
+                            std::lock_guard<std::mutex> lk(ring.mu);
+                            ring.error = e.what();
+                            ring.abort = true;
+                            ring.cv.notify_all();
+                        }
+                    });
+
+                    std::uint64_t offset = 0;
+                    for (std::uint64_t c = 0; c < total_chunks; ++c)
+                    {
+                        const int slot = static_cast<int>(c & 1u);
+                        const std::size_t n = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(chunk_bytes, entry.size_bytes - offset));
+                        {
+                            std::unique_lock<std::mutex> lk(ring.mu);
+                            ring.cv.wait(lk, [&]() { return !ring.ready[slot] || ring.abort; });
+                        }
+                        transferChunkMPI(ring_bufs[slot].data(), n);
+                        {
+                            std::lock_guard<std::mutex> lk(ring.mu);
+                            if (!ring.abort)
+                            {
+                                ring.len[slot] = n;
+                                ring.ready[slot] = true;
+                            }
+                        }
+                        ring.cv.notify_one();
+                        offset += n;
+                    }
+                    if (writer.joinable()) writer.join();
+                    if (!ring.error.empty())
+                    {
+                        step_ok = 0;
+                        if (step_err.empty()) step_err = ring.error;
                     }
                 }
 

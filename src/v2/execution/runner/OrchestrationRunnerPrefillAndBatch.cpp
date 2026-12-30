@@ -150,6 +150,32 @@ namespace llaminar2
             local_executes_physical_buckets && exec.gpu_graphs &&
             exec.prefill_graph_buckets && !buckets.empty();
 
+        const bool cross_host_cpu_tp =
+            plan_.primary_device.isCPU() &&
+            plan_.usesGlobalTP() &&
+            !plan_.usesPipelineParallel() &&
+            mpi_ctx_ && mpi_ctx_->clusterInventory() &&
+            mpi_ctx_->clusterInventory()->node_count > 1 &&
+            prompt_atomic_spans_.empty();
+        const int cross_host_cpu_tp_chunk =
+            (cross_host_cpu_tp && !buckets.empty() && planning_model_metadata_)
+                ? resolveCrossHostCPUTPPrefillChunkRealTokens(
+                      planning_model_metadata_->memoryProfile().d_model,
+                      buckets,
+                      token_count,
+                      (plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline()) ||
+                      (model_ctx_ && model_ctx_->architecture() == kDeepSeekV4Architecture &&
+                       deepseek4::requiresExactMappedWidths(config_.moe_routed_expert_plan.get()))
+                          ? PrefillChunkWidthPolicy::ExactRetained
+                          : PrefillChunkWidthPolicy::RetainedPadding)
+                : 0;
+        const bool hosted_cpu_pp_chunked =
+            plan_.primary_device.isCPU() &&
+            plan_.usesPipelineParallel() &&
+            token_count >= 128 &&
+            !buckets.empty() &&
+            prompt_atomic_spans_.empty();
+
         /*
          * A native serving family is captured with a device-resident chunk
          * materializer ahead of every prefill graph. Route every request that
@@ -161,7 +187,8 @@ namespace llaminar2
          * materializer binding, so setup executables could never match runtime.
          */
         if (long_bucketed_prefill || cpu_exceeds_activation_capacity ||
-            overlay_scheduled_prefill || native_captured_prefill)
+            overlay_scheduled_prefill || native_captured_prefill ||
+            cross_host_cpu_tp_chunk > 0 || hosted_cpu_pp_chunked)
         {
             if (!runner_->supportsPrefillChunkSchedule(token_count))
             {
@@ -215,27 +242,22 @@ namespace llaminar2
             }
             if (hosted_cpu_pp &&
                 policy.width_policy == PrefillChunkWidthPolicy::RetainedPadding &&
-                token_count >= 128)
+                policy.fixed_chunk_real_tokens == 0 &&
+                policy.adaptive_max_chunk_real_tokens == 0 &&
+                policy.atomic_spans.empty())
             {
-                int min_layers = std::numeric_limits<int>::max();
-                int max_layers = 0;
-                for (const int layers : pp_stage_layers)
-                {
-                    min_layers = std::min(min_layers, layers);
-                    max_layers = std::max(max_layers, layers);
-                }
-                // Pipeline multi-stage CPU prefill across microbatches (64 rows for
-                // 128..383 tokens, 128 rows for >=384 tokens) when stages have
-                // meaningful overlap (>=1:3 balance) so downstream CPU stages compute
-                // concurrently instead of idling through a 50% single-chunk bubble.
-                if (min_layers > 0 && static_cast<std::int64_t>(min_layers) * 3 >= max_layers)
-                {
-                    const int target_cap = token_count >= 384 ? 128 : 64;
-                    const auto norm_buckets = normalizePrefillGraphBuckets(policy.bucket_sizes);
-                    const auto it = std::lower_bound(norm_buckets.begin(), norm_buckets.end(), target_cap);
-                    if (it != norm_buckets.end() && *it < token_count && *it < norm_buckets.back())
-                        policy.adaptive_max_chunk_real_tokens = *it;
-                }
+                const int balanced_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
+                    pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy);
+                if (balanced_chunk > 0)
+                    policy.fixed_chunk_real_tokens = balanced_chunk;
+            }
+            else if (cross_host_cpu_tp_chunk > 0 &&
+                     policy.width_policy == PrefillChunkWidthPolicy::RetainedPadding &&
+                     policy.fixed_chunk_real_tokens == 0 &&
+                     policy.adaptive_max_chunk_real_tokens == 0 &&
+                     policy.atomic_spans.empty())
+            {
+                policy.fixed_chunk_real_tokens = cross_host_cpu_tp_chunk;
             }
             else
             {

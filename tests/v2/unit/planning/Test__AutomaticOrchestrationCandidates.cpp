@@ -2242,7 +2242,9 @@ TEST(AutomaticOrchestrationCandidates, AutoPlannerEmitsCPUPLEVariantsAndHeadFixe
     EXPECT_TRUE(saw_tp_host_adaptive);
     EXPECT_TRUE(saw_tp_cpu_fixed_head);
     // 5% MemTotal tolerance keeps the two hosts homogeneous (no spurious 1/8..7/8 ladder),
-    // while proposing balanced split [24, 24].
+    // while proposing balanced split [24, 24] plus the bounded 40/45/55/60% midpoint refinement.
     EXPECT_TRUE(pp_splits.contains({24, 24}));
-    EXPECT_LE(pp_splits.size(), 4u);
+    EXPECT_TRUE(pp_splits.contains({19, 29}));
+    EXPECT_FALSE(pp_splits.contains({6, 42}));
+    EXPECT_LE(pp_splits.size(), 6u);
 }

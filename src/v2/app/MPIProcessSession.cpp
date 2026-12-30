@@ -98,9 +98,9 @@ namespace llaminar2
         // by 3-5x. Raising the default eager/send thresholds to 4 MiB without
         // overriding user-configured MCA values (and leaving sndbuf/rcvbuf at
         // 0 for Linux TCP kernel autotuning) eliminates the rendezvous stall.
-        (void)::setenv("OMPI_MCA_btl_tcp_eager_limit", "4194304", 0);
-        (void)::setenv("OMPI_MCA_btl_tcp_rndv_eager_limit", "4194304", 0);
-        (void)::setenv("OMPI_MCA_btl_tcp_max_send_size", "4194304", 0);
+        (void)::setenv("OMPI_MCA_btl_tcp_eager_limit", "4325376", 0);
+        (void)::setenv("OMPI_MCA_btl_tcp_rndv_eager_limit", "4325376", 0);
+        (void)::setenv("OMPI_MCA_btl_tcp_max_send_size", "4325376", 0);
 #endif
 
         auto original_state = std::make_shared<State>();

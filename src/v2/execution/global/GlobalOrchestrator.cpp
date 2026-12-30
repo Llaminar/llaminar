@@ -1782,7 +1782,20 @@ namespace llaminar2
             try
             {
                 auto start_time = std::chrono::steady_clock::now();
-                mpi_ctx.sendFloat(send_data, count, action.peer_rank, action.mpi_tag);
+                constexpr size_t kPPStreamThresholdFloats = 524288u; // 2 MiB
+                constexpr size_t kPPStreamChunkFloats = 262144u;     // 1 MiB (strictly below TCP eager limit)
+                if (count <= kPPStreamThresholdFloats)
+                {
+                    mpi_ctx.sendFloat(send_data, count, action.peer_rank, action.mpi_tag);
+                }
+                else
+                {
+                    for (size_t offset = 0; offset < count; offset += kPPStreamChunkFloats)
+                    {
+                        const size_t chunk = std::min(kPPStreamChunkFloats, count - offset);
+                        mpi_ctx.sendFloat(send_data + offset, chunk, action.peer_rank, action.mpi_tag);
+                    }
+                }
                 if (mpi_log.log_timing)
                 {
                     auto elapsed = std::chrono::steady_clock::now() - start_time;
@@ -1860,7 +1873,20 @@ namespace llaminar2
                 }
             }
 
-            mpi_ctx.recvFloat(recv_data, count, action.peer_rank, action.mpi_tag, nullptr);
+            constexpr size_t kPPStreamThresholdFloats = 524288u; // 2 MiB
+            constexpr size_t kPPStreamChunkFloats = 262144u;     // 1 MiB
+            if (count <= kPPStreamThresholdFloats)
+            {
+                mpi_ctx.recvFloat(recv_data, count, action.peer_rank, action.mpi_tag, nullptr);
+            }
+            else
+            {
+                for (size_t offset = 0; offset < count; offset += kPPStreamChunkFloats)
+                {
+                    const size_t chunk = std::min(kPPStreamChunkFloats, count - offset);
+                    mpi_ctx.recvFloat(recv_data + offset, chunk, action.peer_rank, action.mpi_tag, nullptr);
+                }
+            }
 
             if (mpi_log.log_timing)
             {
@@ -2418,23 +2444,14 @@ namespace llaminar2
         }
         else if (stage_layers.size() >= 2u &&
                  policy.width_policy == PrefillChunkWidthPolicy::RetainedPadding &&
-                 seq_len >= 128)
+                 policy.fixed_chunk_real_tokens == 0 &&
+                 policy.adaptive_max_chunk_real_tokens == 0 &&
+                 policy.atomic_spans.empty())
         {
-            int min_layers = std::numeric_limits<int>::max();
-            int max_layers = 0;
-            for (const int layers : stage_layers)
-            {
-                min_layers = std::min(min_layers, layers);
-                max_layers = std::max(max_layers, layers);
-            }
-            if (min_layers > 0 && static_cast<std::int64_t>(min_layers) * 3 >= max_layers)
-            {
-                const int target_cap = seq_len >= 1024 ? 128 : 64;
-                const auto norm_buckets = normalizePrefillGraphBuckets(policy.bucket_sizes);
-                const auto it = std::lower_bound(norm_buckets.begin(), norm_buckets.end(), target_cap);
-                if (it != norm_buckets.end() && *it < seq_len && *it < norm_buckets.back())
-                    policy.adaptive_max_chunk_real_tokens = *it;
-            }
+            const int balanced_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
+                stage_layers, policy.bucket_sizes, seq_len, policy.width_policy);
+            if (balanced_chunk > 0)
+                policy.fixed_chunk_real_tokens = balanced_chunk;
         }
         return forwardPrefillChunkSchedule(tokens, seq_len, policy, family->prefill_pad_token_id, true);
     }

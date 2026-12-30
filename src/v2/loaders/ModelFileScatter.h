@@ -29,7 +29,7 @@ namespace llaminar2
     {
         bool enabled = true;                          ///< False disables scattering (--scatter-weights off).
         std::string cache_dir;                        ///< Optional local cache directory override (--scatter-cache-dir).
-        std::size_t chunk_bytes = 8u * 1024u * 1024u; ///< Streaming MPI_Bcast chunk size (default 8 MiB).
+        std::size_t chunk_bytes = 4u * 1024u * 1024u; ///< Streaming chunk size (default 4 MiB, aligned with TCP eager window).
         bool split_by_shared_memory = true;           ///< Deduplicate per physical host via MPI_COMM_TYPE_SHARED.
         bool force_cache_dir_on_peers = false;        ///< Skip root-path verification on peers (for single-host MPI tests).
     };

@@ -126,6 +126,39 @@ namespace llaminar2
         PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding);
 
     /**
+     * @brief Derive an MoE-aware balanced real-token chunk size for hosted CPU pipeline prefill.
+     *
+     * CPU graphs execute exact live rows with zero padded arithmetic. Choosing balanced
+     * microbatches around the MoE DRAM-reload/bubble knee `K ≈ sqrt((S - 1) * M / 64)`
+     * eliminates redundant expert-weight reloads and tiny tail chunks while preserving full
+     * inter-stage pipeline overlap across `S >= 2` balanced CPU stages.
+     *
+     * @return Positive balanced chunk size strictly below `real_token_count`, or `0` to keep default chunking.
+     */
+    int resolveBalancedCPUPPPrefillChunkRealTokens(
+        const std::vector<int> &stage_layer_counts,
+        const std::vector<int> &bucket_sizes,
+        int real_token_count,
+        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding);
+
+    /**
+     * @brief Derive a balanced real-token chunk size for cross-host TCP CPU TP prefill.
+     *
+     * Over WAN/cross-host TCP, single FP32 AllReduce payloads above 2 MiB exceed Linux's
+     * idle TCP receive-window autotuning threshold (`~1.5 MiB`) and incur multiple extra
+     * WAN RTT zero-window stalls per layer. Keeping chunks balanced at `<= 1.25 MiB` per
+     * AllReduce whenever an unchunked pass would exceed `2 MiB` eliminates those stalls
+     * while leaving shorter prompts (`<= 2 MiB`) completely untouched.
+     *
+     * @return Positive balanced chunk size strictly below `real_token_count`, or `0` to keep default chunking.
+     */
+    int resolveCrossHostCPUTPPrefillChunkRealTokens(
+        int d_model,
+        const std::vector<int> &bucket_sizes,
+        int real_token_count,
+        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding);
+
+    /**
      * @brief Result of applying PrefillChunkSchedulerPolicy.
      */
     struct PrefillChunkSchedule
