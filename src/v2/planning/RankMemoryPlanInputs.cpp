@@ -746,6 +746,23 @@ namespace llaminar2
                 device,
                 request.plan.weight_shard.shard_index,
                 request.plan.weight_shard.total_shards);
+            if (request.plan.usesGlobalTP() && cfg.total_shards > 1 &&
+                !profile.deepseek_v4 &&
+                profile.n_heads > 0 && profile.n_kv_heads > 0 &&
+                profile.d_ff > 0 && profile.vocab_size > 0)
+            {
+                std::vector<DeviceId> devices(
+                    static_cast<size_t>(cfg.total_shards), device);
+                const auto assignment = TensorParallelConfig::equalSplit(
+                    cfg.total_shards,
+                    profile.n_heads,
+                    profile.n_kv_heads,
+                    profile.d_ff,
+                    profile.vocab_size,
+                    devices);
+                cfg.bindTensorParallelAssignment(
+                    assignment.forRank(cfg.shard_index));
+            }
             if (device.is_cuda() && profile.flash_next.has_value() &&
                 cfg.total_shards == 1 && !request.plan.usesLocalTP() &&
                 !request.plan.usesLocalPP() && !request.plan.usesGlobalTP() &&

@@ -441,6 +441,38 @@ namespace llaminar2::test
                 }
     }
 
+    /** @test Cross-node GLOBAL CPU named TP=4 replicates GQA KV heads when n_kv_heads < tp_degree. */
+    TEST_F(Test__TPPPValidator, NamedGlobalCPUGQATPRep4ValidatesReplicatedKV)
+    {
+        model_.n_heads_ = 16;
+        model_.n_kv_heads_ = 2;
+        model_.n_layers_ = 40;
+        config_.tp_scope = TPScope::GLOBAL;
+        config_.pp_degree = 1;
+        config_.tp_degree = 1;
+
+        DomainDefinition domain;
+        domain.name = "domain_0";
+        domain.scope = TPScope::GLOBAL;
+        domain.backend = CollectiveBackendType::UPI;
+        for (int rank = 0; rank < 4; ++rank)
+        {
+            GlobalDeviceAddress addr = GlobalDeviceAddress::cpu();
+            addr.hostname = "node-" + std::to_string(rank);
+            domain.devices.push_back(addr);
+        }
+        domain.weights.assign(4, 0.25f);
+        config_.domain_definitions = {domain};
+
+        const auto valid = TPPPValidator::validate(config_, model_);
+        EXPECT_TRUE(valid.valid) << valid.toString();
+
+        // Still reject uneven query-head counts (16 % 3 != 0).
+        config_.domain_definitions.front().devices.pop_back();
+        config_.domain_definitions.front().weights.assign(3, 1.0f / 3.0f);
+        EXPECT_FALSE(TPPPValidator::validate(config_, model_).valid);
+    }
+
     // =========================================================================
     // Error Message Quality
     // =========================================================================

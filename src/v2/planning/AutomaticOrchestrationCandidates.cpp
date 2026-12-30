@@ -390,6 +390,46 @@ namespace llaminar2
                 }
             }
 
+            if (stages.size() == 3u && main_layers >= 9)
+            {
+                // Bounded fine balance neighborhood for 3-stage PP: lets calibrated
+                // cost modeling shift 1-3 layers off a slower clock-bin host or PLE
+                // head stage onto faster peers without combinatorial blowup.
+                const int q = main_layers / 3;
+                const int r = main_layers - 2 * q;
+                const int d = std::max(1, main_layers / 16);
+                const int d_big = std::max(2, main_layers / 13);
+                addPartition({q - 1, q + 1, r});
+                addPartition({q + 1, q - 1, r});
+                addPartition({q + 1, q + 1, r - 2});
+                addPartition({q - d, q + 1, r + d - 1});
+                addPartition({q - d, q + d, r});
+                addPartition({q + d, q - 1, r - d + 1});
+                addPartition({q + d, q, r - d});
+                addPartition({q + d_big, q - 1, r - d_big + 1});
+                addPartition({q - d_big, q + 2, r + d_big - 2});
+                addPartition({q, q - d, r + d});
+                addPartition({q, q + d, r - d});
+            }
+
+            if (stages.size() == 4u && main_layers >= 12)
+            {
+                // Bounded fine balance neighborhood for 4-stage PP: lets calibrated
+                // cost modeling shift 1-2 layers across stages for cloud CPU clock-bin
+                // skew or PLE head-stage overhead without combinatorial blowup.
+                const int q = main_layers / 4;
+                const int r = main_layers - 3 * q;
+                const int d = std::max(1, main_layers / 20);
+                addPartition({q + d, q - d, q, r});
+                addPartition({q + d, q - 1, q - 1, r + 2 - d});
+                addPartition({q - d, q + d, q, r});
+                addPartition({q - d, q + 1, q + 1, r + d - 2});
+                addPartition({q + 1, q - 1, q - 1, r + 1});
+                addPartition({q - 1, q + 1, q + 1, r - 1});
+                addPartition({q + 1, q - d, q, r + d - 1});
+                addPartition({q, q - d, q + 1, r + d - 1});
+            }
+
             if (stages.size() >= 2u && main_layers >= static_cast<int>(stages.size()) &&
                 stagesAreHeterogeneous(stages, inventory))
             {
@@ -827,6 +867,25 @@ namespace llaminar2
                 (void)node;
                 addPool(pools, cpus);
                 cluster_cpus.insert(cluster_cpus.end(), cpus.begin(), cpus.end());
+            }
+            if (needs_domains && node_cpus.size() >= 3u && node_cpus.size() <= 4u)
+            {
+                std::vector<const Pool *> node_list;
+                node_list.reserve(node_cpus.size());
+                for (const auto &[node, cpus] : node_cpus)
+                {
+                    (void)node;
+                    node_list.push_back(&cpus);
+                }
+                for (std::size_t i = 0; i < node_list.size(); ++i)
+                {
+                    for (std::size_t j = i + 1; j < node_list.size(); ++j)
+                    {
+                        Pool pair_pool = *node_list[i];
+                        pair_pool.insert(pair_pool.end(), node_list[j]->begin(), node_list[j]->end());
+                        addPool(pools, std::move(pair_pool));
+                    }
+                }
             }
             addPool(pools, std::move(cluster_cpus));
             return pools;
@@ -1382,6 +1441,27 @@ namespace llaminar2
         {
             const auto& widths=policy->options().pipeline_stage_widths;
             std::vector<std::size_t> stage_counts;
+            std::set<DeviceType> pool_backends;
+            std::set<int> pool_nodes;
+            std::map<std::pair<int, DeviceType>, std::size_t> max_single_node_pool_size;
+            for (const auto &pool : pools)
+            {
+                if (pool.empty()) continue;
+                pool_backends.insert(pool.front().address.device_type);
+                bool single_node = true;
+                for (const auto &ep : pool)
+                {
+                    pool_nodes.insert(ep.node);
+                    if (ep.node != pool.front().node) single_node = false;
+                }
+                if (single_node)
+                {
+                    auto &slot = max_single_node_pool_size[{pool.front().node, pool.front().address.device_type}];
+                    slot = std::max(slot, pool.size());
+                }
+            }
+            const bool multi_backend_3plus = (pool_backends.size() >= 3u);
+            const bool multi_node_3plus = (pool_nodes.size() >= 3u);
             if (widths)
             {
                 stage_counts.push_back(widths->size());
@@ -1389,17 +1469,23 @@ namespace llaminar2
             else
             {
                 stage_counts.push_back(2u);
-                // Track 85: when >= 3 distinct backend families (e.g., CUDA + ROCm + CPU) are
-                // present in the admissible pool set, also search 3-stage (and 4-stage when
-                // >= 4 distinct pools exist) heterogeneous pipelines so a two-stage limit
-                // cannot force CPU offload when combining two GPU tiers + CPU is strictly faster.
-                std::set<DeviceType> pool_backends;
-                for (const auto &pool : pools)
-                    if (!pool.empty()) pool_backends.insert(pool.front().address.device_type);
-                if (pool_backends.size() >= 3u)
+                // Track 85 + multi-host scaling:
+                // 1) When >= 3 distinct backend families (e.g., CUDA + ROCm + CPU) are
+                //    present in the admissible pool set, search 3-stage (and 4-stage when
+                //    >= 4 distinct pools exist) heterogeneous pipelines.
+                // 2) When >= 3 distinct physical nodes are present (e.g., 3- or 4-node
+                //    distributed CPU/GPU clusters), also search N-stage distinct-node
+                //    pipelines so automatic planning scales cleanly beyond 2 hosts.
+                if (multi_backend_3plus)
                 {
                     stage_counts.push_back(3u);
                     if (pools.size() >= 4u)
+                        stage_counts.push_back(4u);
+                }
+                else if (multi_node_3plus)
+                {
+                    stage_counts.push_back(3u);
+                    if (pool_nodes.size() >= 4u)
                         stage_counts.push_back(4u);
                 }
             }
@@ -1408,7 +1494,9 @@ namespace llaminar2
             for (const std::size_t stage_count : stage_counts)
             {
                 if(stage_count>static_cast<std::size_t>(model.mainLayerCount())) continue;
-                const bool require_hetero_multi_stage = (!widths && stage_count >= 3u);
+                const bool require_hetero_multi_stage = (!widths && stage_count >= 3u && multi_backend_3plus);
+                const bool require_distinct_nodes_multi_stage =
+                    (!widths && stage_count >= 3u && !multi_backend_3plus && multi_node_3plus);
                 std::vector<Pool> stages;
                 const auto emit=[&] {
                     if(!permitsPools(*policy,OrchestrationStrategy::PipelineParallel,stages))return;
@@ -1530,11 +1618,34 @@ namespace llaminar2
                     for(const auto& pool:pools)
                     {
                         if(widths && pool.size()!=static_cast<std::size_t>((*widths)[stage]))continue;
+                        if (pool.size() > 1u && pool.front().address.isCPU())
+                        {
+                            // ResolvedRankOrchestration requires multi-rank CPU pipeline stages
+                            // to stay within a single physical node (NODE_LOCAL NUMA owners).
+                            const int first_node = pool.front().node;
+                            if (std::any_of(pool.begin(), pool.end(),
+                                    [&](const Endpoint &ep) { return ep.node != first_node; }))
+                                continue;
+                        }
                         if(std::any_of(stages.begin(),stages.end(),[&](const auto& existing){return overlaps(existing,pool);}))continue;
                         if(require_hetero_multi_stage && stage_count == 3u &&
                            std::any_of(stages.begin(),stages.end(),[&](const auto& existing){
                                return existing.front().address.device_type == pool.front().address.device_type;
                            })) continue;
+                        if(require_distinct_nodes_multi_stage)
+                        {
+                            const int pool_node = pool.front().node;
+                            if (!std::all_of(pool.begin(), pool.end(),
+                                    [&](const Endpoint &ep) { return ep.node == pool_node; }))
+                                continue;
+                            if (pools.size() > 16u &&
+                                pool.size() != max_single_node_pool_size[{pool_node, pool.front().address.device_type}])
+                                continue;
+                            if (std::any_of(stages.begin(), stages.end(), [&](const auto &existing) {
+                                    return existing.front().node == pool_node;
+                                }))
+                                continue;
+                        }
                         if(!preservesModelShardOwnership(model.memoryProfile(),pool,request.mtp,
                             DenseParallelPolicy::TensorParallel,false))continue;
                         stages.push_back(pool);self(self,stage+1);stages.pop_back();

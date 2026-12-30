@@ -22,6 +22,7 @@
 #include <numeric>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -650,34 +651,57 @@ namespace llaminar2::test
     }
 
     // =============================================================================
-    // 2-Rank One-Hop AllReduce / AllGather Parity & ModelFileScatter MPI Tests
+    // 2..4-Rank One-Hop AllReduce / AllGather Parity & ModelFileScatter MPI Tests
     // =============================================================================
 
     TEST_F(Test__UPIBackendMPI, TwoRankOneHopAllReduceAndAllGatherExactParity)
     {
-        // Verify exact numerical parity across small (1024) and prefill-sized (434*2048)
-        // FP32 SUM reductions as well as byte-exact INT8 allgather payloads.
+        // Verify exact numerical and 0-ULP cross-rank bit parity across small (1024)
+        // and >2 MiB pipelined prefill-sized (434*2048 = 3.55 MiB) FP32 reductions
+        // (SUM, MAX, MIN) as well as byte-exact INT8 allgather payloads for 2..4 ranks.
         const std::vector<size_t> reduce_sizes = {1024u, 434u * 2048u};
-        const float sum_of_ranks = static_cast<float>(world_size_ * (world_size_ + 1)) / 2.0f;
 
         for (size_t count : reduce_sizes)
         {
+            // Include non-power-of-two fractional values so non-associative FP32 rounding
+            // exposes any rank-order discrepancy immediately via memcmp across ranks.
+            auto makeRankValue = [](size_t i, int r) noexcept -> float {
+                const float base = static_cast<float>((i % 251u) + 1u) * 0.1f;
+                const float sign = ((i + static_cast<size_t>(r)) % 3u == 0u) ? -1.0f : 1.0f;
+                const volatile float scale = 1.0f + 0.37f * static_cast<float>(r);
+                return sign * base * scale;
+            };
             std::vector<float> buf(count);
             for (size_t i = 0; i < count; ++i)
-            {
-                const float base = static_cast<float>((i % 251u) + 1u) * 0.25f;
-                buf[i] = base * static_cast<float>(world_rank_ + 1);
-            }
+                buf[i] = makeRankValue(i, world_rank_);
 
             ASSERT_TRUE(backend_->allreduce(
                 buf.data(), count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM));
 
+            // Compute exact ascending rank-order IEEE-754 sum (without FMA contraction).
             for (size_t i = 0; i < count; ++i)
             {
-                const float base = static_cast<float>((i % 251u) + 1u) * 0.25f;
-                EXPECT_FLOAT_EQ(buf[i], base * sum_of_ranks)
-                    << "AllReduce mismatch at count=" << count << " idx=" << i;
+                volatile float expected = makeRankValue(i, 0);
+                for (int r = 1; r < world_size_; ++r)
+                {
+                    const volatile float v = makeRankValue(i, r);
+                    expected = expected + v;
+                }
+                const float expected_val = expected;
+                ASSERT_EQ(std::memcmp(&buf[i], &expected_val, sizeof(float)), 0)
+                    << "AllReduce 0-ULP mismatch at count=" << count << " idx=" << i
+                    << " rank=" << world_rank_;
             }
+
+            // Broadcast rank 0's raw bytes and assert bit-for-bit equality on every rank.
+            std::vector<float> rank0_bits(count);
+            if (world_rank_ == 0)
+                rank0_bits = buf;
+            ASSERT_EQ(MPI_Bcast(rank0_bits.data(), static_cast<int>(count * sizeof(float)),
+                                MPI_BYTE, 0, MPI_COMM_WORLD), MPI_SUCCESS);
+            ASSERT_EQ(std::memcmp(buf.data(), rank0_bits.data(), count * sizeof(float)), 0)
+                << "Cross-rank bit-exact parity violated at count=" << count
+                << " rank=" << world_rank_;
         }
 
         // Byte-exact INT8 AllGather simulating fixed-head-sharded PLE row exchange
@@ -725,7 +749,8 @@ namespace llaminar2::test
 
         const fs::path root_split1 = fs::path(base_dir) / "root" / "toy-00001-of-00002.gguf";
         const fs::path root_split2 = fs::path(base_dir) / "root" / "toy-00002-of-00002.gguf";
-        constexpr size_t kSplit1Size = 192u * 1024u + 37u; // > 2x fingerprint window
+        // Split 1 > 2 MiB exercises pipelined 1 MiB sub-chunk fanout (P=2,3) and chain (P>=4).
+        constexpr size_t kSplit1Size = 2u * 1024u * 1024u + 131u * 1024u + 37u;
         constexpr size_t kSplit2Size = 160u * 1024u + 19u;
 
         std::vector<uint8_t> split1_bytes(kSplit1Size);
@@ -753,7 +778,7 @@ namespace llaminar2::test
         opts.enabled = true;
         opts.split_by_shared_memory = false;
         opts.force_cache_dir_on_peers = true;
-        opts.chunk_bytes = 64u * 1024u;
+        opts.chunk_bytes = 2u * 1024u * 1024u;
         opts.cache_dir = (fs::path(base_dir) / ("peer_cache_rank_" + std::to_string(world_rank_))).string();
 
         // Pass 1: peer caches are empty -> both splits must be streamed atomically.

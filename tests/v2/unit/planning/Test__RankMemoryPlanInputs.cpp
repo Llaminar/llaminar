@@ -20,6 +20,7 @@
 #include "planning/PlanningModelMetadata.h"
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "planning/KVCacheMemoryEstimator.h"
+#include "planning/WeightShardGeometry.h"
 #include "kernels/attention/AttentionHeadMapping.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include "execution/local_execution/engine/ForwardGraphTypes.h"
@@ -1698,3 +1699,53 @@ TEST(RankMemoryPlanInputs, SingleGPUCUDAPersistentMegakernelBOMForQwen4Exp)
     EXPECT_LT(mk_graph_bytes, base_graph_bytes);
     EXPECT_GT(base_graph_bytes - mk_graph_bytes, 1ull << 30);
 }
+
+/** @test Global TP binds exact equalSplit assignment so GQA replication (tp > n_kv_heads) and GDN FusedQKV resolve cleanly. */
+TEST(RankMemoryPlanInputs, GlobalTPBindsReplicatedGQAAndGDNShardGeometryWhenDegreeExceedsKVHeads)
+{
+    Fixture cpu4(DeviceType::CPU, 1);
+    cpu4.model.architecture = "qwen35";
+    cpu4.model.n_heads = 16;
+    cpu4.model.n_kv_heads = 2;
+    cpu4.model.head_dim = 256;
+    cpu4.model.d_model = 2048;
+    cpu4.model.d_ff = 2048;
+    cpu4.model.vocab_size = 32768;
+    cpu4.model.gdn_group_count = 16;
+    cpu4.model.gdn_time_step_rank = 32;
+    cpu4.model.gdn_state_size = 128;
+    cpu4.plan.global_tp_domain_id = 0;
+    cpu4.plan.global_tp_domain_size = 4;
+    cpu4.plan.weight_shard.total_shards = 4;
+
+    const size_t gdn_rows = (2u * 16u + 32u) * 128u;
+    const TensorSizeInfo conv{"blk.0.ssm_conv1d.weight", gdn_rows * 4u * 4u, "F32", gdn_rows * 4u, 4u, 0};
+    const TensorSizeInfo attn_k{"blk.3.attn_k.weight", 2u * 256u * 2048u * 2u, "F16", 2u * 256u * 2048u, 2048u, 3};
+
+    for (int rank = 0; rank < 4; ++rank)
+    {
+        cpu4.plan.global_tp_rank_in_domain = rank;
+        cpu4.plan.weight_shard.shard_index = rank;
+        const auto configs = buildRankMemoryPlanInputs(cpu4.request());
+        ASSERT_EQ(configs.size(), 1u);
+        const auto &cfg = configs.front();
+        ASSERT_TRUE(cfg.tensor_parallel_assignment.has_value());
+        EXPECT_EQ(cfg.local_kv_heads, 2);
+        EXPECT_EQ(cfg.tensor_parallel_assignment->local_rank, rank);
+        EXPECT_EQ(cfg.tensor_parallel_assignment->head_start, rank * 4);
+        EXPECT_EQ(cfg.tensor_parallel_assignment->head_count, 4);
+        EXPECT_EQ(cfg.tensor_parallel_assignment->kv_head_start, 0);
+        EXPECT_EQ(cfg.tensor_parallel_assignment->kv_head_count, 2);
+
+        const WeightShardGeometryResolver resolver(
+            cpu4.model, cfg.device, cfg.shard_index, cfg.total_shards, cfg.tensor_parallel_assignment);
+        const auto conv_geom = resolver.resolve(conv);
+        ASSERT_TRUE(conv_geom.matrix().has_value());
+        EXPECT_EQ(conv_geom.matrix()->rows, gdn_rows / 4u);
+        EXPECT_EQ(conv_geom.matrix()->columns, 4u);
+        const auto k_geom = resolver.resolve(attn_k);
+        ASSERT_TRUE(k_geom.matrix().has_value());
+        EXPECT_EQ(k_geom.matrix()->rows, 2u * 256u);
+    }
+}
+

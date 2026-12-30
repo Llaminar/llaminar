@@ -2248,3 +2248,118 @@ TEST(AutomaticOrchestrationCandidates, AutoPlannerEmitsCPUPLEVariantsAndHeadFixe
     EXPECT_FALSE(pp_splits.contains({6, 42}));
     EXPECT_LE(pp_splits.size(), 6u);
 }
+
+/**
+ * @test Auto-planner scales beyond 2 hosts on homogeneous 3-node CPU clusters:
+ *       emits compilable 3-stage PP across all 3 distinct nodes (with fine-balance
+ *       splits and PLE HostAdaptiveRAMSSD option) and never emits uncompilable
+ *       cross-node CPU TP stages inside PP.
+ */
+TEST(AutomaticOrchestrationCandidates, ThreeNodeCPUClusterEmitsCompilableThreeStagePPCandidates)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    auto inventory = hosts(3);
+    for (int i = 0; i < 3; ++i)
+    {
+        inventory.ranks[i].hostname = "amx-node-" + std::to_string(i);
+        inventory.ranks[i].node_id = i;
+        inventory.ranks[i].cpu_cores = 4;
+        inventory.ranks[i].cpu_worker_threads = 4;
+        inventory.ranks[i].cpu.memory_bytes = inventory.ranks[i].cpu_memory_bytes = 31ULL << 30;
+        inventory.ranks[i].cpu.free_memory_bytes = 29ULL << 30;
+    }
+
+    auto config = request({DeviceType::CPU}, {OrchestrationStrategy::PipelineParallel});
+    config.automatic_planning.host_participation = AutomaticHostParticipation::AllDiscovered;
+    config.ngram_table_policy = {};
+
+    bool saw_three_stage_auto = false;
+    bool saw_three_stage_adaptive = false;
+    std::set<std::array<int, 3>> three_stage_splits;
+    std::size_t compiled_count = 0;
+
+    visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+        ASSERT_EQ(proposal.strategy, OrchestrationStrategy::PipelineParallel);
+        ASSERT_EQ(proposal.config.pp_stage_definitions.size(), 3u);
+        const std::array<int, 3> split{
+            proposal.config.pp_stage_definitions[0].layerCount(),
+            proposal.config.pp_stage_definitions[1].layerCount(),
+            proposal.config.pp_stage_definitions[2].layerCount()};
+        EXPECT_EQ(split[0] + split[1] + split[2], qfn.mainLayerCount());
+        three_stage_splits.insert(split);
+        if (proposal.config.ngram_table_policy.storage == ImmutableRowStoragePreference::Automatic)
+            saw_three_stage_auto = true;
+        if (proposal.config.ngram_table_policy.isHostAdaptive())
+            saw_three_stage_adaptive = true;
+        // Every stage occupies a distinct physical host and compiles cleanly on all 3 ranks.
+        std::set<std::string> stage_hosts;
+        for (const auto &dom : proposal.config.domain_definitions)
+        {
+            ASSERT_EQ(dom.devices.size(), 1u);
+            stage_hosts.insert(dom.devices.front().hostname);
+        }
+        EXPECT_EQ(stage_hosts.size(), 3u);
+        if (compiled_count < 6u)
+        {
+            ExecutionPlanBuilder builder;
+            for (int r = 0; r < 3; ++r)
+            {
+                const auto resolved = ResolvedRankOrchestration::resolve(
+                    proposal.config, qfn, proposal.membership.inventory(), builder, r);
+                EXPECT_TRUE(resolved.rankPlan().validate().empty());
+            }
+            ++compiled_count;
+        }
+    });
+
+    EXPECT_TRUE(saw_three_stage_auto);
+    EXPECT_TRUE(saw_three_stage_adaptive);
+    EXPECT_GT(compiled_count, 0u);
+    // 48-layer fixture: balanced {16,16,16} + fine-balance shifted splits.
+    EXPECT_TRUE(three_stage_splits.contains({16, 16, 16}));
+    EXPECT_GE(three_stage_splits.size(), 6u);
+
+    // 4-node homogeneous CPU cluster emits 4-stage PP (with fine-balance splits)
+    // and 4-node Global TP (including FixedHeadSharded PLE since 16 % 4 == 0).
+    auto inv4 = hosts(4);
+    for (int i = 0; i < 4; ++i)
+    {
+        inv4.ranks[i].hostname = "amx-node-" + std::to_string(i);
+        inv4.ranks[i].node_id = i;
+        inv4.ranks[i].cpu_cores = 4;
+        inv4.ranks[i].cpu_worker_threads = 4;
+        inv4.ranks[i].cpu.memory_bytes = inv4.ranks[i].cpu_memory_bytes = 31ULL << 30;
+        inv4.ranks[i].cpu.free_memory_bytes = 29ULL << 30;
+    }
+    auto cfg4 = request({DeviceType::CPU},
+        {OrchestrationStrategy::PipelineParallel, OrchestrationStrategy::TensorParallel});
+    cfg4.automatic_planning.host_participation = AutomaticHostParticipation::AllDiscovered;
+    cfg4.ngram_table_policy = {};
+    bool saw_four_stage_pp = false;
+    bool saw_four_node_tp_sharded_ple = false;
+    std::set<std::array<int, 4>> four_stage_splits;
+    visitAutomaticOrchestrationCandidates(cfg4, qfn, inv4, [&](const auto &proposal) {
+        if (proposal.strategy == OrchestrationStrategy::PipelineParallel &&
+            proposal.config.pp_stage_definitions.size() == 4u)
+        {
+            saw_four_stage_pp = true;
+            four_stage_splits.insert({
+                proposal.config.pp_stage_definitions[0].layerCount(),
+                proposal.config.pp_stage_definitions[1].layerCount(),
+                proposal.config.pp_stage_definitions[2].layerCount(),
+                proposal.config.pp_stage_definitions[3].layerCount()});
+        }
+        else if (proposal.strategy == OrchestrationStrategy::TensorParallel &&
+                 proposal.config.ngram_table_policy.isCPUFixedHeadSharded())
+        {
+            saw_four_node_tp_sharded_ple = true;
+        }
+    });
+    EXPECT_TRUE(saw_four_stage_pp);
+    EXPECT_TRUE(saw_four_node_tp_sharded_ple);
+    EXPECT_TRUE(four_stage_splits.contains({12, 12, 12, 12}));
+    EXPECT_GE(four_stage_splits.size(), 5u);
+}

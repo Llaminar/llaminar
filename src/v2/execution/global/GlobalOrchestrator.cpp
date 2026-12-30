@@ -1782,18 +1782,42 @@ namespace llaminar2
             try
             {
                 auto start_time = std::chrono::steady_clock::now();
-                constexpr size_t kPPStreamThresholdFloats = 524288u; // 2 MiB
-                constexpr size_t kPPStreamChunkFloats = 262144u;     // 1 MiB (strictly below TCP eager limit)
-                if (count <= kPPStreamThresholdFloats)
+                // OpenMPI's default TCP BTL eager limit is 64 KiB (including match header).
+                // Splitting prefill activations (>56 KiB) into concurrent 56 KiB eager
+                // MPI_Isend fragments avoids RTS/CTS rendezvous stalls when the downstream
+                // stage is still busy in OpenMP compute, letting Linux's kernel TCP buffers
+                // overlap WAN transfer with stage compute at full link rate.
+                constexpr size_t kPPEagerFragFloats = 14336u;   // 56 KiB (< 64 KiB eager limit)
+                constexpr size_t kPPEagerBatchFrags = 88u;      // ~4.81 MiB per Waitall burst
+                MPI_Comm comm = mpi_ctx.communicator();
+                if (count <= kPPEagerFragFloats || comm == MPI_COMM_NULL)
                 {
                     mpi_ctx.sendFloat(send_data, count, action.peer_rank, action.mpi_tag);
                 }
                 else
                 {
-                    for (size_t offset = 0; offset < count; offset += kPPStreamChunkFloats)
+                    const int tag_base = 20000 + (action.mpi_tag & 63) * 128;
+                    std::array<MPI_Request, kPPEagerBatchFrags> reqs{};
+                    size_t offset = 0;
+                    bool first_frag = true;
+                    while (offset < count)
                     {
-                        const size_t chunk = std::min(kPPStreamChunkFloats, count - offset);
-                        mpi_ctx.sendFloat(send_data + offset, chunk, action.peer_rank, action.mpi_tag);
+                        int nreqs = 0;
+                        for (size_t f = 0; f < kPPEagerBatchFrags && offset < count; ++f)
+                        {
+                            const size_t chunk = std::min(kPPEagerFragFloats, count - offset);
+                            const int tag = first_frag ? action.mpi_tag : (tag_base + static_cast<int>(f));
+                            first_frag = false;
+                            const int rc = MPI_Isend(
+                                send_data + offset, static_cast<int>(chunk), MPI_FLOAT,
+                                action.peer_rank, tag, comm, &reqs[static_cast<size_t>(nreqs++)]);
+                            if (rc != MPI_SUCCESS)
+                                throw std::runtime_error("MPI_Isend eager PP fragment failed: code " + std::to_string(rc));
+                            offset += chunk;
+                        }
+                        const int wrc = MPI_Waitall(nreqs, reqs.data(), MPI_STATUSES_IGNORE);
+                        if (wrc != MPI_SUCCESS)
+                            throw std::runtime_error("MPI_Waitall eager PP send failed: code " + std::to_string(wrc));
                     }
                 }
                 if (mpi_log.log_timing)
@@ -1873,18 +1897,37 @@ namespace llaminar2
                 }
             }
 
-            constexpr size_t kPPStreamThresholdFloats = 524288u; // 2 MiB
-            constexpr size_t kPPStreamChunkFloats = 262144u;     // 1 MiB
-            if (count <= kPPStreamThresholdFloats)
+            constexpr size_t kPPEagerFragFloats = 14336u;   // 56 KiB (< 64 KiB eager limit)
+            constexpr size_t kPPEagerBatchFrags = 88u;      // ~4.81 MiB per Waitall burst
+            MPI_Comm comm = mpi_ctx.communicator();
+            if (count <= kPPEagerFragFloats || comm == MPI_COMM_NULL)
             {
                 mpi_ctx.recvFloat(recv_data, count, action.peer_rank, action.mpi_tag, nullptr);
             }
             else
             {
-                for (size_t offset = 0; offset < count; offset += kPPStreamChunkFloats)
+                const int tag_base = 20000 + (action.mpi_tag & 63) * 128;
+                std::array<MPI_Request, kPPEagerBatchFrags> reqs{};
+                size_t offset = 0;
+                bool first_frag = true;
+                while (offset < count)
                 {
-                    const size_t chunk = std::min(kPPStreamChunkFloats, count - offset);
-                    mpi_ctx.recvFloat(recv_data + offset, chunk, action.peer_rank, action.mpi_tag, nullptr);
+                    int nreqs = 0;
+                    for (size_t f = 0; f < kPPEagerBatchFrags && offset < count; ++f)
+                    {
+                        const size_t chunk = std::min(kPPEagerFragFloats, count - offset);
+                        const int tag = first_frag ? action.mpi_tag : (tag_base + static_cast<int>(f));
+                        first_frag = false;
+                        const int rc = MPI_Irecv(
+                            recv_data + offset, static_cast<int>(chunk), MPI_FLOAT,
+                            action.peer_rank, tag, comm, &reqs[static_cast<size_t>(nreqs++)]);
+                        if (rc != MPI_SUCCESS)
+                            throw std::runtime_error("MPI_Irecv eager PP fragment failed: code " + std::to_string(rc));
+                        offset += chunk;
+                    }
+                    const int wrc = MPI_Waitall(nreqs, reqs.data(), MPI_STATUSES_IGNORE);
+                    if (wrc != MPI_SUCCESS)
+                        throw std::runtime_error("MPI_Waitall eager PP recv failed: code " + std::to_string(wrc));
                 }
             }
 

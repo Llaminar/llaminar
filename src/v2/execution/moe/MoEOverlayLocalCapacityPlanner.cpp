@@ -874,8 +874,9 @@ namespace llaminar2
                 }
                 if (total_shards > 1 && profile.n_kv_heads > 0)
                 {
-                    config.local_kv_heads =
-                        std::max(1, profile.n_kv_heads / total_shards);
+                    config.local_kv_heads = profile.n_kv_heads < total_shards
+                        ? profile.n_kv_heads
+                        : std::max(1, profile.n_kv_heads / total_shards);
                 }
                 config.routed_expert_compact_buffer_lifetime =
                     RoutedExpertCompactBufferLifetime::SerialFamilyPerParticipant;
@@ -1139,6 +1140,25 @@ namespace llaminar2
                         }
                         break;
                     }
+                }
+                else if (rank_plan.usesGlobalTP() &&
+                         continuation_uses_dense_tp &&
+                         dense_total_shards > 1 &&
+                         !profile.deepseek_v4 &&
+                         profile.n_heads > 0 && profile.n_kv_heads > 0 &&
+                         profile.d_ff > 0 && profile.vocab_size > 0)
+                {
+                    std::vector<DeviceId> tp_devices(
+                        static_cast<size_t>(dense_total_shards), config.device);
+                    const auto assignments = TensorParallelConfig::equalSplit(
+                        dense_total_shards,
+                        profile.n_heads,
+                        profile.n_kv_heads,
+                        profile.d_ff,
+                        profile.vocab_size,
+                        tp_devices);
+                    config.bindTensorParallelAssignment(
+                        assignments.forRank(config.shard_index));
                 }
                 if (transfer)
                 {

@@ -695,23 +695,89 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                 }
 
                 auto transferChunkMPI = [&](unsigned char *data, std::size_t n) {
-                    if (file_comm_size == 2 && n > kScatterSubChunkBytes)
+                    if (file_comm_size >= 2 && file_comm_size <= 3 && n > kScatterSubChunkBytes)
                     {
-                        // Pipelined 1 MiB eager fragments keep the cross-host TCP
-                        // window saturated without hitting tcp_wmem single-send stalls.
+                        // Concurrent 1 MiB eager fragment fanout for 1-2 peer hosts:
+                        // keeps every TCP link saturated in parallel below tcp_wmem and
+                        // stays well within a single host's NIC egress ceiling.
                         const std::size_t sub_count = (n + kScatterSubChunkBytes - 1u) / kScatterSubChunkBytes;
-                        std::vector<MPI_Request> reqs(sub_count, MPI_REQUEST_NULL);
+                        const std::size_t num_peers = static_cast<std::size_t>(file_comm_size - 1);
+                        std::vector<MPI_Request> reqs;
+                        reqs.reserve(leader_rank == 0 ? sub_count * num_peers : sub_count);
                         for (std::size_t s = 0; s < sub_count; ++s)
                         {
                             const std::size_t off = s * kScatterSubChunkBytes;
                             const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
-                            const int tag = kTagScatterBase + static_cast<int>(s & 63u);
+                            const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
                             if (leader_rank == 0)
-                                MPI_Isend(data + off, static_cast<int>(len), MPI_BYTE, 1, tag, file_comm.comm, &reqs[s]);
+                            {
+                                for (int peer = 1; peer < file_comm_size; ++peer)
+                                {
+                                    MPI_Request req = MPI_REQUEST_NULL;
+                                    MPI_Isend(data + off, static_cast<int>(len), MPI_BYTE, peer, tag, file_comm.comm, &req);
+                                    reqs.push_back(req);
+                                }
+                            }
                             else
-                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, 0, tag, file_comm.comm, &reqs[s]);
+                            {
+                                MPI_Request req = MPI_REQUEST_NULL;
+                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, 0, tag, file_comm.comm, &req);
+                                reqs.push_back(req);
+                            }
                         }
                         MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+                    }
+                    else if (file_comm_size >= 4 && n > kScatterSubChunkBytes)
+                    {
+                        // Pipelined 1 MiB eager chain (rank 0 -> 1 -> ... -> P-1) for 4+ hosts:
+                        // bounds every host to O(1) ingress + egress flows while overlapping
+                        // sub-chunk forwarding across hops at full single-flow wire rate.
+                        const std::size_t sub_count = (n + kScatterSubChunkBytes - 1u) / kScatterSubChunkBytes;
+                        if (leader_rank == 0)
+                        {
+                            std::vector<MPI_Request> reqs(sub_count, MPI_REQUEST_NULL);
+                            for (std::size_t s = 0; s < sub_count; ++s)
+                            {
+                                const std::size_t off = s * kScatterSubChunkBytes;
+                                const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
+                                const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
+                                MPI_Isend(data + off, static_cast<int>(len), MPI_BYTE, 1, tag, file_comm.comm, &reqs[s]);
+                            }
+                            MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+                        }
+                        else if (leader_rank == file_comm_size - 1)
+                        {
+                            std::vector<MPI_Request> reqs(sub_count, MPI_REQUEST_NULL);
+                            for (std::size_t s = 0; s < sub_count; ++s)
+                            {
+                                const std::size_t off = s * kScatterSubChunkBytes;
+                                const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
+                                const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
+                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, leader_rank - 1, tag, file_comm.comm, &reqs[s]);
+                            }
+                            MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+                        }
+                        else
+                        {
+                            std::vector<MPI_Request> recv_reqs(sub_count, MPI_REQUEST_NULL);
+                            std::vector<MPI_Request> send_reqs(sub_count, MPI_REQUEST_NULL);
+                            for (std::size_t s = 0; s < sub_count; ++s)
+                            {
+                                const std::size_t off = s * kScatterSubChunkBytes;
+                                const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
+                                const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
+                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, leader_rank - 1, tag, file_comm.comm, &recv_reqs[s]);
+                            }
+                            for (std::size_t s = 0; s < sub_count; ++s)
+                            {
+                                MPI_Wait(&recv_reqs[s], MPI_STATUS_IGNORE);
+                                const std::size_t off = s * kScatterSubChunkBytes;
+                                const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
+                                const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
+                                MPI_Isend(data + off, static_cast<int>(len), MPI_BYTE, leader_rank + 1, tag, file_comm.comm, &send_reqs[s]);
+                            }
+                            MPI_Waitall(static_cast<int>(send_reqs.size()), send_reqs.data(), MPI_STATUSES_IGNORE);
+                        }
                     }
                     else
                     {

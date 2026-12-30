@@ -647,6 +647,36 @@ TEST(Test__WeightMemoryEstimator, ShardGeometryUsesOverflowSafeAxisCoordinates)
     EXPECT_EQ(total, tensor.elements);
 }
 
+/** @brief Unassigned equal-schema TP replicates KV heads when tp_degree > n_kv_heads, matching equalSplit. */
+TEST(Test__WeightMemoryEstimator, ShardGeometryReplicatesKVHeadsAndSplitsGDNWhenDegreeExceedsKVHeads)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen35";
+    profile.n_heads = 16;
+    profile.n_kv_heads = 2;
+    profile.head_dim = 256;
+    profile.d_model = 2048;
+    profile.gdn_group_count = 16;
+    profile.gdn_time_step_rank = 32;
+    profile.gdn_state_size = 128;
+
+    const size_t gdn_rows = (2u * 16u + 32u) * 128u;
+    const TensorSizeInfo conv{"blk.0.ssm_conv1d.weight", gdn_rows * 4u * 4u, "F32", gdn_rows * 4u, 4u, 0};
+    const TensorSizeInfo attn_k{"blk.3.attn_k.weight", 2u * 256u * 2048u * 2u, "F16", 2u * 256u * 2048u, 2048u, 3};
+
+    for (int shard = 0; shard < 4; ++shard)
+    {
+        const WeightShardGeometryResolver resolver(profile, DeviceId::cpu(), shard, 4);
+        const auto conv_geom = resolver.resolve(conv);
+        ASSERT_TRUE(conv_geom.matrix().has_value());
+        EXPECT_EQ(conv_geom.matrix()->rows, gdn_rows / 4u);
+        const auto k_geom = resolver.resolve(attn_k);
+        ASSERT_TRUE(k_geom.matrix().has_value());
+        EXPECT_EQ(k_geom.matrix()->rows, 2u * 256u);
+    }
+}
+
+
 
 TEST(Test__WeightMemoryEstimator, NativeBytesPerWeight_AllSupportedFormats)
 {

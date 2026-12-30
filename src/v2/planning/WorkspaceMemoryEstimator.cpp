@@ -837,6 +837,15 @@ WorkspaceLogicalInterval workspaceLogicalInterval(
 
     if (!geometry.has_exact_tensor_parallel_assignment)
     {
+        if (dimension == WeightDimensionType::KVHeads &&
+            total > 0 && total < geometry.total_shards)
+        {
+            return {
+                .start = 0u,
+                .count = static_cast<std::size_t>(total),
+                .total = static_cast<std::size_t>(total),
+            };
+        }
         return equalWorkspaceInterval(total, geometry, "logical dimension");
     }
     if (total <= 0 || start < 0 || count <= 0 || start > total - count)

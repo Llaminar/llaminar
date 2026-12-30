@@ -88,75 +88,94 @@ namespace llaminar2
             return true;
         }
 
+        constexpr int kMaxDirectP2PRanks = 4;
+
         /**
-         * @brief Full-duplex 2-rank byte exchange with 1 MiB pipelining above 2 MiB.
+         * @brief Full-duplex 1-hop all-to-all byte exchange for 2..4 ranks with 1 MiB pipelining.
          *
          * Payloads <= 2 MiB fit comfortably inside Linux's default 4 MiB tcp_wmem
          * autotuning ceiling and complete in one eager burst. Payloads > 2 MiB
          * (e.g. 4 MiB M=512 FP32 AllReduces) would otherwise exceed tcp_wmem in a
          * single send and stall OpenMPI's single-threaded TCP progress loop; posting
-         * concurrent 1 MiB eager fragments keeps both directions draining at wire speed.
+         * concurrent 1 MiB eager fragments keeps every peer link draining at wire
+         * speed and finishes in a single cross-host RTT for P in {2, 3, 4}.
          */
-        bool exchange2RankPipelinedBytes(
+        bool exchangeSmallRankPipelinedBytes(
             const void *send_buf,
-            void *recv_buf,
+            const std::array<uint8_t *, kMaxDirectP2PRanks> &peer_recv_ptrs,
             size_t total_bytes,
-            int peer,
+            int domain_rank,
+            int domain_size,
             int base_tag,
             MPI_Comm comm,
             int timeout_ms,
             const std::string &operation,
-            int domain_rank,
-            int domain_size,
             size_t logical_count,
             std::string &last_error)
         {
             const auto *src = static_cast<const uint8_t *>(send_buf);
-            auto *dst = static_cast<uint8_t *>(recv_buf);
             if (total_bytes <= kStripeThresholdBytes)
             {
-                MPI_Request reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
-                const int r_rc = MPI_Irecv(
-                    dst, static_cast<int>(total_bytes), MPI_BYTE, peer, base_tag, comm, &reqs[0]);
-                const int s_rc = (r_rc == MPI_SUCCESS)
-                    ? MPI_Isend(src, static_cast<int>(total_bytes), MPI_BYTE, peer, base_tag, comm, &reqs[1])
-                    : r_rc;
-                if (r_rc != MPI_SUCCESS || s_rc != MPI_SUCCESS)
+                std::array<MPI_Request, 2u * static_cast<size_t>(kMaxDirectP2PRanks)> reqs{};
+                int req_count = 0;
+                for (int peer = 0; peer < domain_size; ++peer)
                 {
-                    last_error = operation + " failed with code " + std::to_string(r_rc != MPI_SUCCESS ? r_rc : s_rc);
-                    LOG_ERROR("UPICollectiveBackend - " << last_error);
-                    return false;
+                    if (peer == domain_rank)
+                        continue;
+                    const int r_rc = MPI_Irecv(
+                        peer_recv_ptrs[static_cast<size_t>(peer)],
+                        static_cast<int>(total_bytes),
+                        MPI_BYTE, peer, base_tag, comm, &reqs[req_count++]);
+                    const int s_rc = (r_rc == MPI_SUCCESS)
+                        ? MPI_Isend(src, static_cast<int>(total_bytes), MPI_BYTE, peer, base_tag, comm, &reqs[req_count++])
+                        : r_rc;
+                    if (r_rc != MPI_SUCCESS || s_rc != MPI_SUCCESS)
+                    {
+                        last_error = operation + " failed with code " + std::to_string(r_rc != MPI_SUCCESS ? r_rc : s_rc);
+                        LOG_ERROR("UPICollectiveBackend - " << last_error);
+                        return false;
+                    }
                 }
                 return waitForCollectiveRequests(
-                    reqs, 2, timeout_ms, operation, domain_rank, domain_size, logical_count, last_error);
+                    reqs.data(), req_count, timeout_ms, operation, domain_rank, domain_size, logical_count, last_error);
             }
 
-            std::array<MPI_Request, 2u * kStripeBatchChunks> reqs{};
+            std::vector<MPI_Request> reqs;
+            reqs.reserve(2u * static_cast<size_t>(domain_size - 1) * kStripeBatchChunks);
             size_t offset = 0;
             while (offset < total_bytes)
             {
-                int req_count = 0;
+                reqs.clear();
                 for (size_t c = 0; c < kStripeBatchChunks && offset < total_bytes; ++c)
                 {
                     const size_t chunk = std::min(kStripeChunkBytes, total_bytes - offset);
                     const int tag = base_tag + static_cast<int>(c);
-                    const int r_rc = MPI_Irecv(
-                        dst + offset, static_cast<int>(chunk), MPI_BYTE, peer, tag, comm, &reqs[req_count]);
-                    const int s_rc = (r_rc == MPI_SUCCESS)
-                        ? MPI_Isend(src + offset, static_cast<int>(chunk), MPI_BYTE, peer, tag, comm, &reqs[req_count + 1])
-                        : r_rc;
-                    if (r_rc != MPI_SUCCESS || s_rc != MPI_SUCCESS)
+                    for (int peer = 0; peer < domain_size; ++peer)
                     {
-                        last_error = operation + " pipelined chunk failed with code " +
-                                     std::to_string(r_rc != MPI_SUCCESS ? r_rc : s_rc);
-                        LOG_ERROR("UPICollectiveBackend - " << last_error);
-                        return false;
+                        if (peer == domain_rank)
+                            continue;
+                        MPI_Request r_req = MPI_REQUEST_NULL;
+                        MPI_Request s_req = MPI_REQUEST_NULL;
+                        const int r_rc = MPI_Irecv(
+                            peer_recv_ptrs[static_cast<size_t>(peer)] + offset,
+                            static_cast<int>(chunk), MPI_BYTE, peer, tag, comm, &r_req);
+                        const int s_rc = (r_rc == MPI_SUCCESS)
+                            ? MPI_Isend(src + offset, static_cast<int>(chunk), MPI_BYTE, peer, tag, comm, &s_req)
+                            : r_rc;
+                        if (r_rc != MPI_SUCCESS || s_rc != MPI_SUCCESS)
+                        {
+                            last_error = operation + " pipelined chunk failed with code " +
+                                         std::to_string(r_rc != MPI_SUCCESS ? r_rc : s_rc);
+                            LOG_ERROR("UPICollectiveBackend - " << last_error);
+                            return false;
+                        }
+                        reqs.push_back(r_req);
+                        reqs.push_back(s_req);
                     }
-                    req_count += 2;
                     offset += chunk;
                 }
                 if (!waitForCollectiveRequests(
-                        reqs.data(), req_count, timeout_ms, operation,
+                        reqs.data(), static_cast<int>(reqs.size()), timeout_ms, operation,
                         domain_rank, domain_size, logical_count, last_error))
                 {
                     return false;
@@ -165,87 +184,132 @@ namespace llaminar2
             return true;
         }
 
-        void reduce2RankFloatOrderedRange(
-            float *__restrict__ dst,
-            const float *__restrict__ rank0,
-            const float *__restrict__ rank1,
-            size_t count,
+        /**
+         * @brief Single-pass, aliasing-safe, rank-ordered FP32 SIMD reduction for 2..4 ranks.
+         *
+         * Loads all P input lanes into registers before writing dst[i], so dst may safely
+         * alias any rank_ptrs[r] (including r >= 2) while eliminating extra DRAM passes.
+         * Always evaluates op(...op(rank0, rank1)..., rank_{P-1}) in strict ascending rank
+         * order so bit-exact 0-ULP IEEE-754 parity holds across every rank.
+         */
+        void reduceSmallRankFloatOrderedRange(
+            float *dst,
+            const std::array<const float *, kMaxDirectP2PRanks> &rank_ptrs,
+            int domain_size,
+            size_t begin,
+            size_t len,
             CollectiveOp op) noexcept
         {
+            float *out = dst + begin;
+            const float *r0 = rank_ptrs[0] + begin;
+            const float *r1 = rank_ptrs[1] + begin;
+            const float *r2 = (domain_size >= 3) ? (rank_ptrs[2] + begin) : nullptr;
+            const float *r3 = (domain_size >= 4) ? (rank_ptrs[3] + begin) : nullptr;
+
+            auto scalarOp = [&](float a, float b) noexcept -> float {
+                if (op == CollectiveOp::ALLREDUCE_SUM)
+                    return a + b;
+                if (op == CollectiveOp::ALLREDUCE_MAX)
+                    return (a > b) ? a : b;
+                return (a < b) ? a : b;
+            };
+
             size_t i = 0;
-            if (op == CollectiveOp::ALLREDUCE_SUM)
-            {
 #if defined(__AVX512F__)
-                for (; i + 16u <= count; i += 16u)
+            auto vecOp512 = [&](__m512 a, __m512 b) noexcept -> __m512 {
+                if (op == CollectiveOp::ALLREDUCE_SUM)
+                    return _mm512_add_ps(a, b);
+                if (op == CollectiveOp::ALLREDUCE_MAX)
+                    return _mm512_max_ps(a, b);
+                return _mm512_min_ps(a, b);
+            };
+            if (domain_size == 2)
+            {
+                for (; i + 16u <= len; i += 16u)
                 {
-                    const __m512 a = _mm512_loadu_ps(rank0 + i);
-                    const __m512 b = _mm512_loadu_ps(rank1 + i);
-                    _mm512_storeu_ps(dst + i, _mm512_add_ps(a, b));
+                    const __m512 v0 = _mm512_loadu_ps(r0 + i);
+                    const __m512 v1 = _mm512_loadu_ps(r1 + i);
+                    _mm512_storeu_ps(out + i, vecOp512(v0, v1));
                 }
-#elif defined(__AVX2__)
-                for (; i + 8u <= count; i += 8u)
-                {
-                    const __m256 a = _mm256_loadu_ps(rank0 + i);
-                    const __m256 b = _mm256_loadu_ps(rank1 + i);
-                    _mm256_storeu_ps(dst + i, _mm256_add_ps(a, b));
-                }
-#endif
-                for (; i < count; ++i)
-                    dst[i] = rank0[i] + rank1[i];
             }
-            else if (op == CollectiveOp::ALLREDUCE_MAX)
+            else if (domain_size == 3)
             {
-#if defined(__AVX512F__)
-                for (; i + 16u <= count; i += 16u)
+                for (; i + 16u <= len; i += 16u)
                 {
-                    const __m512 a = _mm512_loadu_ps(rank0 + i);
-                    const __m512 b = _mm512_loadu_ps(rank1 + i);
-                    _mm512_storeu_ps(dst + i, _mm512_max_ps(a, b));
+                    const __m512 v0 = _mm512_loadu_ps(r0 + i);
+                    const __m512 v1 = _mm512_loadu_ps(r1 + i);
+                    const __m512 v2 = _mm512_loadu_ps(r2 + i);
+                    _mm512_storeu_ps(out + i, vecOp512(vecOp512(v0, v1), v2));
                 }
-#elif defined(__AVX2__)
-                for (; i + 8u <= count; i += 8u)
-                {
-                    const __m256 a = _mm256_loadu_ps(rank0 + i);
-                    const __m256 b = _mm256_loadu_ps(rank1 + i);
-                    _mm256_storeu_ps(dst + i, _mm256_max_ps(a, b));
-                }
-#endif
-                for (; i < count; ++i)
-                    dst[i] = (rank0[i] > rank1[i]) ? rank0[i] : rank1[i];
             }
-            else
+            else if (domain_size == 4)
             {
-#if defined(__AVX512F__)
-                for (; i + 16u <= count; i += 16u)
+                for (; i + 16u <= len; i += 16u)
                 {
-                    const __m512 a = _mm512_loadu_ps(rank0 + i);
-                    const __m512 b = _mm512_loadu_ps(rank1 + i);
-                    _mm512_storeu_ps(dst + i, _mm512_min_ps(a, b));
+                    const __m512 v0 = _mm512_loadu_ps(r0 + i);
+                    const __m512 v1 = _mm512_loadu_ps(r1 + i);
+                    const __m512 v2 = _mm512_loadu_ps(r2 + i);
+                    const __m512 v3 = _mm512_loadu_ps(r3 + i);
+                    _mm512_storeu_ps(out + i, vecOp512(vecOp512(vecOp512(v0, v1), v2), v3));
                 }
+            }
 #elif defined(__AVX2__)
-                for (; i + 8u <= count; i += 8u)
+            auto vecOp256 = [&](__m256 a, __m256 b) noexcept -> __m256 {
+                if (op == CollectiveOp::ALLREDUCE_SUM)
+                    return _mm256_add_ps(a, b);
+                if (op == CollectiveOp::ALLREDUCE_MAX)
+                    return _mm256_max_ps(a, b);
+                return _mm256_min_ps(a, b);
+            };
+            if (domain_size == 2)
+            {
+                for (; i + 8u <= len; i += 8u)
                 {
-                    const __m256 a = _mm256_loadu_ps(rank0 + i);
-                    const __m256 b = _mm256_loadu_ps(rank1 + i);
-                    _mm256_storeu_ps(dst + i, _mm256_min_ps(a, b));
+                    const __m256 v0 = _mm256_loadu_ps(r0 + i);
+                    const __m256 v1 = _mm256_loadu_ps(r1 + i);
+                    _mm256_storeu_ps(out + i, vecOp256(v0, v1));
                 }
+            }
+            else if (domain_size == 3)
+            {
+                for (; i + 8u <= len; i += 8u)
+                {
+                    const __m256 v0 = _mm256_loadu_ps(r0 + i);
+                    const __m256 v1 = _mm256_loadu_ps(r1 + i);
+                    const __m256 v2 = _mm256_loadu_ps(r2 + i);
+                    _mm256_storeu_ps(out + i, vecOp256(vecOp256(v0, v1), v2));
+                }
+            }
+            else if (domain_size == 4)
+            {
+                for (; i + 8u <= len; i += 8u)
+                {
+                    const __m256 v0 = _mm256_loadu_ps(r0 + i);
+                    const __m256 v1 = _mm256_loadu_ps(r1 + i);
+                    const __m256 v2 = _mm256_loadu_ps(r2 + i);
+                    const __m256 v3 = _mm256_loadu_ps(r3 + i);
+                    _mm256_storeu_ps(out + i, vecOp256(vecOp256(vecOp256(v0, v1), v2), v3));
+                }
+            }
 #endif
-                for (; i < count; ++i)
-                    dst[i] = (rank0[i] < rank1[i]) ? rank0[i] : rank1[i];
+            for (; i < len; ++i)
+            {
+                float acc = scalarOp(r0[i], r1[i]);
+                if (domain_size >= 3)
+                    acc = scalarOp(acc, r2[i]);
+                if (domain_size >= 4)
+                    acc = scalarOp(acc, r3[i]);
+                out[i] = acc;
             }
         }
 
         /**
-         * @brief Deterministic rank-ordered 2-rank FP32 reduction (0-ULP rank agreement).
-         *
-         * Always evaluates `op(rank0_val, rank1_val)` in identical operand order on
-         * both ranks so bit-exact IEEE-754 parity holds across ranks (including
-         * signed-zero / NaN tie-breaking for MAX/MIN and exact rounding for SUM).
+         * @brief Deterministic rank-ordered FP32 reduction for 2..4 ranks (0-ULP rank agreement).
          */
-        void reduce2RankFloatOrdered(
-            float *__restrict__ dst,
-            const float *__restrict__ rank0,
-            const float *__restrict__ rank1,
+        void reduceSmallRankFloatOrdered(
+            float *dst,
+            const std::array<const float *, kMaxDirectP2PRanks> &rank_ptrs,
+            int domain_size,
             size_t count,
             CollectiveOp op) noexcept
         {
@@ -262,13 +326,13 @@ namespace llaminar2
                         const size_t begin = (count * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
                         const size_t end = (count * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
                         if (end > begin)
-                            reduce2RankFloatOrderedRange(dst + begin, rank0 + begin, rank1 + begin, end - begin, op);
+                            reduceSmallRankFloatOrderedRange(dst, rank_ptrs, domain_size, begin, end - begin, op);
                     }
                     return;
                 }
             }
 #endif
-            reduce2RankFloatOrderedRange(dst, rank0, rank1, count, op);
+            reduceSmallRankFloatOrderedRange(dst, rank_ptrs, domain_size, 0u, count, op);
         }
 
         size_t collectiveElementBytes(CollectiveDataType dtype) noexcept
@@ -342,7 +406,7 @@ namespace llaminar2
             MPI_Comm_rank(domain_comm_, &domain_rank_);
             MPI_Comm_size(domain_comm_, &domain_size_);
 
-            if (domain_size_ == 2)
+            if (domain_size_ >= 2 && domain_size_ <= kMaxDirectP2PRanks)
             {
                 if (MPI_Comm_dup(domain_comm_, &p2p_comm_) != MPI_SUCCESS)
                     p2p_comm_ = MPI_COMM_NULL;
@@ -478,30 +542,45 @@ namespace llaminar2
             collective_timeout_policy::effectiveCollectTimeoutMs(
                 debugEnv().tp_collect_timeout_ms);
 
-        // 2-rank full-duplex 1-hop exchange + deterministic rank-ordered SIMD
-        // reduction. Cuts cross-host TCP AllReduce latency in half compared to
-        // Open MPI's 2-hop libnbc MPI_Iallreduce while preserving 0-ULP bit-exact
-        // rank agreement (always evaluating op(rank0, rank1) on both ranks).
-        if (domain_size_ == 2 && p2p_comm_ != MPI_COMM_NULL &&
+        // Small-rank (2..4) full-duplex 1-hop exchange + deterministic rank-ordered
+        // SIMD reduction. Completes in a single cross-host RTT instead of multi-hop
+        // MPI_Iallreduce trees while preserving 0-ULP bit-exact rank agreement
+        // (evaluating op(...op(rank0, rank1)..., rank_{P-1}) identically on every rank).
+        if (domain_size_ >= 2 && domain_size_ <= kMaxDirectP2PRanks && p2p_comm_ != MPI_COMM_NULL &&
             dtype == CollectiveDataType::FLOAT32 &&
             (op == CollectiveOp::ALLREDUCE_SUM || op == CollectiveOp::ALLREDUCE_MAX || op == CollectiveOp::ALLREDUCE_MIN) &&
             count <= static_cast<size_t>(std::numeric_limits<int>::max()) / sizeof(float))
         {
-            const int peer = 1 - domain_rank_;
-            if (peer_recv_scratch_.size() < count)
-                peer_recv_scratch_.resize(count);
+            const size_t num_peers = static_cast<size_t>(domain_size_ - 1);
+            const size_t required_scratch = num_peers * count;
+            if (peer_recv_scratch_.size() < required_scratch)
+                peer_recv_scratch_.resize(required_scratch);
             float *local = static_cast<float *>(buffer);
-            float *peer_buf = peer_recv_scratch_.data();
-            if (!exchange2RankPipelinedBytes(
-                    local, peer_buf, count * sizeof(float), peer, kTagAllreduce2Rank, p2p_comm_,
-                    timeout_ms, "MPI_Irecv/Isend(allreduce2)",
-                    domain_rank_, domain_size_, count, last_error_))
+            std::array<uint8_t *, kMaxDirectP2PRanks> peer_recv_ptrs{};
+            std::array<const float *, kMaxDirectP2PRanks> rank_ptrs{};
+            size_t slot = 0;
+            for (int r = 0; r < domain_size_; ++r)
+            {
+                if (r == domain_rank_)
+                {
+                    rank_ptrs[static_cast<size_t>(r)] = local;
+                }
+                else
+                {
+                    float *peer_slot = peer_recv_scratch_.data() + slot * count;
+                    peer_recv_ptrs[static_cast<size_t>(r)] = reinterpret_cast<uint8_t *>(peer_slot);
+                    rank_ptrs[static_cast<size_t>(r)] = peer_slot;
+                    ++slot;
+                }
+            }
+            if (!exchangeSmallRankPipelinedBytes(
+                    local, peer_recv_ptrs, count * sizeof(float), domain_rank_, domain_size_,
+                    kTagAllreduce2Rank, p2p_comm_, timeout_ms, "MPI_Irecv/Isend(allreduce_p2p)",
+                    count, last_error_))
             {
                 return false;
             }
-            const float *r0 = (domain_rank_ == 0) ? local : peer_buf;
-            const float *r1 = (domain_rank_ == 0) ? peer_buf : local;
-            reduce2RankFloatOrdered(local, r0, r1, count, op);
+            reduceSmallRankFloatOrdered(local, rank_ptrs, domain_size_, count, op);
             return true;
         }
 
@@ -563,23 +642,27 @@ namespace llaminar2
 
         MPI_Datatype mpi_dtype = toMPIDatatype(dtype);
 
-        if (domain_size_ == 2 && p2p_comm_ != MPI_COMM_NULL)
+        if (domain_size_ >= 2 && domain_size_ <= kMaxDirectP2PRanks && p2p_comm_ != MPI_COMM_NULL)
         {
             const size_t elem_bytes = collectiveElementBytes(dtype);
             if (send_count <= static_cast<size_t>(std::numeric_limits<int>::max()) / elem_bytes)
             {
-                const int peer = 1 - domain_rank_;
                 const size_t slice_bytes = send_count * elem_bytes;
                 auto *recv_bytes = static_cast<uint8_t *>(recv_buf);
                 uint8_t *my_dst = recv_bytes + static_cast<size_t>(domain_rank_) * slice_bytes;
-                uint8_t *peer_dst = recv_bytes + static_cast<size_t>(peer) * slice_bytes;
+                std::array<uint8_t *, kMaxDirectP2PRanks> peer_recv_ptrs{};
+                for (int r = 0; r < domain_size_; ++r)
+                {
+                    if (r != domain_rank_)
+                        peer_recv_ptrs[static_cast<size_t>(r)] = recv_bytes + static_cast<size_t>(r) * slice_bytes;
+                }
                 const int timeout_ms =
                     collective_timeout_policy::effectiveCollectTimeoutMs(
                         debugEnv().tp_collect_timeout_ms);
-                if (!exchange2RankPipelinedBytes(
-                        send_buf, peer_dst, slice_bytes, peer, kTagAllgather2Rank, p2p_comm_,
-                        timeout_ms, "MPI_Irecv/Isend(allgather2)",
-                        domain_rank_, domain_size_, send_count, last_error_))
+                if (!exchangeSmallRankPipelinedBytes(
+                        send_buf, peer_recv_ptrs, slice_bytes, domain_rank_, domain_size_,
+                        kTagAllgather2Rank, p2p_comm_, timeout_ms, "MPI_Irecv/Isend(allgather_p2p)",
+                        send_count, last_error_))
                 {
                     return false;
                 }
@@ -729,42 +812,54 @@ namespace llaminar2
         if (recv_count == 0)
             return true;
 
-        if (domain_size_ == 2 && p2p_comm_ != MPI_COMM_NULL &&
+        if (domain_size_ >= 2 && domain_size_ <= kMaxDirectP2PRanks && p2p_comm_ != MPI_COMM_NULL &&
             dtype == CollectiveDataType::FLOAT32 &&
             (op == CollectiveOp::ALLREDUCE_SUM || op == CollectiveOp::ALLREDUCE_MAX || op == CollectiveOp::ALLREDUCE_MIN) &&
             recv_count <= static_cast<size_t>(std::numeric_limits<int>::max()))
         {
-            const int peer = 1 - domain_rank_;
-            if (peer_recv_scratch_.size() < recv_count)
-                peer_recv_scratch_.resize(recv_count);
+            const size_t num_peers = static_cast<size_t>(domain_size_ - 1);
+            const size_t required_scratch = num_peers * recv_count;
+            if (peer_recv_scratch_.size() < required_scratch)
+                peer_recv_scratch_.resize(required_scratch);
             const auto *src = static_cast<const float *>(send_buf);
-            const float *my_local = src + static_cast<size_t>(domain_rank_) * recv_count;
-            const float *peer_slice = src + static_cast<size_t>(peer) * recv_count;
-            float *peer_buf = peer_recv_scratch_.data();
             const int timeout_ms =
                 collective_timeout_policy::effectiveCollectTimeoutMs(
                     debugEnv().tp_collect_timeout_ms);
-            MPI_Request reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
-            const int r_rc = MPI_Irecv(
-                peer_buf, static_cast<int>(recv_count), MPI_FLOAT, peer, kTagReduceScatter2Rank, p2p_comm_, &reqs[0]);
-            const int s_rc = (r_rc == MPI_SUCCESS)
-                ? MPI_Isend(peer_slice, static_cast<int>(recv_count), MPI_FLOAT, peer, kTagReduceScatter2Rank, p2p_comm_, &reqs[1])
-                : r_rc;
-            if (r_rc != MPI_SUCCESS || s_rc != MPI_SUCCESS)
+            std::array<MPI_Request, 2u * static_cast<size_t>(kMaxDirectP2PRanks)> reqs{};
+            std::array<const float *, kMaxDirectP2PRanks> rank_ptrs{};
+            int nreqs = 0;
+            size_t slot = 0;
+            for (int r = 0; r < domain_size_; ++r)
             {
-                last_error_ = "2-rank P2P reduceScatter failed with code " + std::to_string(r_rc != MPI_SUCCESS ? r_rc : s_rc);
-                LOG_ERROR("UPICollectiveBackend::reduceScatter - " << last_error_);
-                return false;
+                if (r == domain_rank_)
+                {
+                    rank_ptrs[static_cast<size_t>(r)] = src + static_cast<size_t>(r) * recv_count;
+                    continue;
+                }
+                float *peer_buf = peer_recv_scratch_.data() + slot * recv_count;
+                const float *peer_slice = src + static_cast<size_t>(r) * recv_count;
+                rank_ptrs[static_cast<size_t>(r)] = peer_buf;
+                ++slot;
+                const int r_rc = MPI_Irecv(
+                    peer_buf, static_cast<int>(recv_count), MPI_FLOAT, r, kTagReduceScatter2Rank, p2p_comm_, &reqs[nreqs++]);
+                const int s_rc = (r_rc == MPI_SUCCESS)
+                    ? MPI_Isend(peer_slice, static_cast<int>(recv_count), MPI_FLOAT, r, kTagReduceScatter2Rank, p2p_comm_, &reqs[nreqs++])
+                    : r_rc;
+                if (r_rc != MPI_SUCCESS || s_rc != MPI_SUCCESS)
+                {
+                    last_error_ = "Small-rank P2P reduceScatter failed with code " +
+                                  std::to_string(r_rc != MPI_SUCCESS ? r_rc : s_rc);
+                    LOG_ERROR("UPICollectiveBackend::reduceScatter - " << last_error_);
+                    return false;
+                }
             }
             if (!waitForCollectiveRequests(
-                    reqs, 2, timeout_ms, "MPI_Irecv/Isend(reduceScatter2)",
+                    reqs.data(), nreqs, timeout_ms, "MPI_Irecv/Isend(reduceScatter_p2p)",
                     domain_rank_, domain_size_, recv_count, last_error_))
             {
                 return false;
             }
-            const float *r0 = (domain_rank_ == 0) ? my_local : peer_buf;
-            const float *r1 = (domain_rank_ == 0) ? peer_buf : my_local;
-            reduce2RankFloatOrdered(static_cast<float *>(recv_buf), r0, r1, recv_count, op);
+            reduceSmallRankFloatOrdered(static_cast<float *>(recv_buf), rank_ptrs, domain_size_, recv_count, op);
             return true;
         }
 
@@ -799,64 +894,80 @@ namespace llaminar2
         int row_width)
     {
         if (!initialized_ || domain_comm_ == MPI_COMM_NULL || p2p_comm_ == MPI_COMM_NULL ||
-            domain_size_ != 2 || !full_buffer || total_rows <= 0 || row_width <= 0)
+            domain_size_ < 2 || domain_size_ > kMaxDirectP2PRanks ||
+            !full_buffer || total_rows <= 0 || row_width <= 0)
         {
             return false;
         }
-        const int peer = 1 - domain_rank_;
-        const auto my_sl = computeQwen4ExpSPRowSlice(total_rows, domain_rank_, 2);
-        const auto peer_sl = computeQwen4ExpSPRowSlice(total_rows, peer, 2);
+        const auto my_sl = computeQwen4ExpSPRowSlice(total_rows, domain_rank_, domain_size_);
         const size_t my_count = static_cast<size_t>(my_sl.row_count) * static_cast<size_t>(row_width);
-        const size_t peer_count = static_cast<size_t>(peer_sl.row_count) * static_cast<size_t>(row_width);
-        if (my_count > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-            peer_count > static_cast<size_t>(std::numeric_limits<int>::max()))
+        if (my_count > static_cast<size_t>(std::numeric_limits<int>::max()))
         {
             return false;
         }
-        if (my_count > 0 && peer_recv_scratch_.size() < my_count)
-            peer_recv_scratch_.resize(my_count);
+        const size_t num_peers = static_cast<size_t>(domain_size_ - 1);
+        const size_t required_scratch = num_peers * my_count;
+        if (required_scratch > 0 && peer_recv_scratch_.size() < required_scratch)
+            peer_recv_scratch_.resize(required_scratch);
         float *my_ptr = full_buffer + static_cast<size_t>(my_sl.row_start) * static_cast<size_t>(row_width);
-        const float *peer_send_ptr = full_buffer + static_cast<size_t>(peer_sl.row_start) * static_cast<size_t>(row_width);
-        float *peer_buf = peer_recv_scratch_.data();
         const int timeout_ms =
             collective_timeout_policy::effectiveCollectTimeoutMs(
                 debugEnv().tp_collect_timeout_ms);
-        MPI_Request reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+        std::array<MPI_Request, 2u * static_cast<size_t>(kMaxDirectP2PRanks)> reqs{};
+        std::array<const float *, kMaxDirectP2PRanks> rank_ptrs{};
         int nreqs = 0;
-        if (my_count > 0)
+        size_t slot = 0;
+        for (int r = 0; r < domain_size_; ++r)
         {
-            const int rc = MPI_Irecv(
-                peer_buf, static_cast<int>(my_count), MPI_FLOAT, peer, kTagReduceScatterRowSlice2Rank, p2p_comm_, &reqs[nreqs++]);
-            if (rc != MPI_SUCCESS)
+            if (r == domain_rank_)
             {
-                last_error_ = "2-rank row-slice reduceScatter irecv failed with code " + std::to_string(rc);
-                LOG_ERROR("UPICollectiveBackend::reduceScatterRowSliceFloats - " << last_error_);
+                rank_ptrs[static_cast<size_t>(r)] = my_ptr;
+                continue;
+            }
+            const auto peer_sl = computeQwen4ExpSPRowSlice(total_rows, r, domain_size_);
+            const size_t peer_count = static_cast<size_t>(peer_sl.row_count) * static_cast<size_t>(row_width);
+            if (peer_count > static_cast<size_t>(std::numeric_limits<int>::max()))
+            {
                 return false;
             }
-        }
-        if (peer_count > 0)
-        {
-            const int rc = MPI_Isend(
-                peer_send_ptr, static_cast<int>(peer_count), MPI_FLOAT, peer, kTagReduceScatterRowSlice2Rank, p2p_comm_, &reqs[nreqs++]);
-            if (rc != MPI_SUCCESS)
+            float *peer_buf = (my_count > 0) ? (peer_recv_scratch_.data() + slot * my_count) : nullptr;
+            rank_ptrs[static_cast<size_t>(r)] = peer_buf;
+            ++slot;
+            if (my_count > 0)
             {
-                last_error_ = "2-rank row-slice reduceScatter isend failed with code " + std::to_string(rc);
-                LOG_ERROR("UPICollectiveBackend::reduceScatterRowSliceFloats - " << last_error_);
-                return false;
+                const int rc = MPI_Irecv(
+                    peer_buf, static_cast<int>(my_count), MPI_FLOAT, r, kTagReduceScatterRowSlice2Rank, p2p_comm_, &reqs[nreqs++]);
+                if (rc != MPI_SUCCESS)
+                {
+                    last_error_ = "Small-rank row-slice reduceScatter irecv failed with code " + std::to_string(rc);
+                    LOG_ERROR("UPICollectiveBackend::reduceScatterRowSliceFloats - " << last_error_);
+                    return false;
+                }
+            }
+            if (peer_count > 0)
+            {
+                const float *peer_send_ptr =
+                    full_buffer + static_cast<size_t>(peer_sl.row_start) * static_cast<size_t>(row_width);
+                const int rc = MPI_Isend(
+                    peer_send_ptr, static_cast<int>(peer_count), MPI_FLOAT, r, kTagReduceScatterRowSlice2Rank, p2p_comm_, &reqs[nreqs++]);
+                if (rc != MPI_SUCCESS)
+                {
+                    last_error_ = "Small-rank row-slice reduceScatter isend failed with code " + std::to_string(rc);
+                    LOG_ERROR("UPICollectiveBackend::reduceScatterRowSliceFloats - " << last_error_);
+                    return false;
+                }
             }
         }
         if (nreqs > 0 &&
             !waitForCollectiveRequests(
-                reqs, nreqs, timeout_ms, "MPI_Irecv/Isend(reduceScatterRowSlice2)",
+                reqs.data(), nreqs, timeout_ms, "MPI_Irecv/Isend(reduceScatterRowSlice_p2p)",
                 domain_rank_, domain_size_, my_count, last_error_))
         {
             return false;
         }
         if (my_count > 0)
         {
-            const float *r0 = (domain_rank_ == 0) ? my_ptr : peer_buf;
-            const float *r1 = (domain_rank_ == 0) ? peer_buf : my_ptr;
-            reduce2RankFloatOrdered(my_ptr, r0, r1, my_count, CollectiveOp::ALLREDUCE_SUM);
+            reduceSmallRankFloatOrdered(my_ptr, rank_ptrs, domain_size_, my_count, CollectiveOp::ALLREDUCE_SUM);
         }
         return true;
     }

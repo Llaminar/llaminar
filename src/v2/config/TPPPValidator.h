@@ -828,9 +828,20 @@ namespace llaminar2
                     continue;
                 }
 
-                // Check head divisibility for this domain (NemoChonk MQA replicates its single KV head)
+                // Check head divisibility for this domain:
+                // - NemoChonk MQA replicates its single KV head across TP ranks.
+                // - Cross-node GLOBAL CPU TP replicates GQA KV heads via equalSplit
+                //   when n_kv_heads < domain_tp_degree and query heads divide evenly.
                 const bool replicated_single_kv = (n_kv_heads == 1 && model.architecture() == "nemochonk");
-                if (!replicated_single_kv && n_kv_heads % domain_tp_degree != 0)
+                const bool all_cpu = std::all_of(
+                    domain.devices.begin(), domain.devices.end(),
+                    [](const GlobalDeviceAddress &dev) { return dev.isCPU(); });
+                const bool replicated_global_cpu_gqa =
+                    domain.scope == TPScope::GLOBAL && all_cpu &&
+                    n_kv_heads > 0 && n_kv_heads < domain_tp_degree &&
+                    n_heads > 0 && (n_heads % domain_tp_degree == 0) &&
+                    (n_heads % n_kv_heads == 0);
+                if (!replicated_single_kv && !replicated_global_cpu_gqa && n_kv_heads % domain_tp_degree != 0)
                 {
                     std::ostringstream oss;
                     oss << "Domain '" << domain.name << "' has " << domain_tp_degree

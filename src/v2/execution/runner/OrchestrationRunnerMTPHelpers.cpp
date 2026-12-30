@@ -3571,20 +3571,9 @@ namespace llaminar2
             !moe_overlay_inference_transaction_coordinator_ &&
             !moe_overlay_inference_transaction_follower_)
         {
-            if (traceChatGeneratedTokensEnabled())
-            {
-                LOG_INFO("[OrchestrationRunner/decodeStep] rank="
-                         << mpi_ctx_->rank()
-                         << " entering post-sampling coordinated fence");
-            }
-            mpi_ctx_->barrier();
-            if (traceChatGeneratedTokensEnabled())
-            {
-                LOG_INFO("[OrchestrationRunner/decodeStep] rank="
-                         << mpi_ctx_->rank()
-                         << " leaving post-sampling coordinated fence");
-            }
-
+            // The collective broadcast_int32 below already enforces strict MPI FIFO
+            // handoff of the root-sampled token to every worker; a preceding
+            // MPI_Barrier adds an entire extra cross-host RTT on every decode step.
             int32_t coordinated_token = static_cast<int32_t>(token);
             if (traceChatGeneratedTokensEnabled())
             {
