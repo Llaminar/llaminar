@@ -384,6 +384,8 @@ inline constexpr std::uint32_t kUnit = 1u << 20;
 
 // Per-hop Kaplan-Meier risk/pass counters packed into serving-only confidence words (122..129).
 // n[0] = Seat::rounds; sum(pass[0..4]) = Seat::accepted; store n[1..4] in z[0..3], pass[0..3] in z[4..7].
+static_assert(kMaxDrafts <= 5u, "observeHops/advanceSurvival pack n[1..4] into z[0..3] and pass[0..3] into z[4..7]");
+
 SERVING_PAGE_RULE void observeHops(State &s, std::uint32_t i, std::uint32_t d, std::uint32_t accepted)
 {
     auto *z = policyOf(s, i) + sampling_math::kDeviceGenerationControlMtp2DraftConfQ0;

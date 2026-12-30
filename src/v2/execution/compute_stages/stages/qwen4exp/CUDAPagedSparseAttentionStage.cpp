@@ -9,6 +9,7 @@
 #include "tensors/Tensors.h"
 #include "utils/Logger.h"
 
+#include <bit>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <utility>
@@ -112,5 +113,35 @@ StageDumpInfo CUDAPagedSparseAttentionStage::buildDumpInfoImpl() const
     if (params_.output) info.addOutput("output", params_.output, params_.output->rows(), params_.output->cols());
     info.addScalarInt("layer", params_.layer);
     return info;
+}
+
+std::uint64_t CUDAPagedSparseAttentionStage::graphCaptureVariantSignature() const
+{
+    std::uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+    mix(static_cast<std::uint64_t>(device().type));
+    mix(static_cast<std::uint64_t>(device().ordinal));
+    mix(params_.body ? params_.body->captureIdentity() : 0ULL);
+    mix(static_cast<std::uint64_t>(params_.layer));
+    mix(static_cast<std::uint64_t>(params_.block_capacity));
+    mix(std::bit_cast<std::uint32_t>(params_.norm_epsilon));
+    mix(std::bit_cast<std::uint32_t>(params_.rope_theta));
+    mix(reinterpret_cast<std::uintptr_t>(params_.partial_keys_bank));
+    mix(reinterpret_cast<std::uintptr_t>(params_.partial_keys_trace));
+    const auto mixTensor = [&](const TensorBase *t) {
+        mix(reinterpret_cast<std::uintptr_t>(t));
+        mix(t ? reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr()) : 0ULL);
+    };
+    mixTensor(params_.Q);
+    mixTensor(params_.index_query);
+    mixTensor(params_.raw_keys);
+    mixTensor(params_.query_norm);
+    mixTensor(params_.key_norm);
+    mixTensor(params_.prepared_query);
+    mixTensor(params_.scores);
+    mixTensor(params_.selected);
+    mixTensor(params_.selected_count);
+    mixTensor(params_.output);
+    return h ? h : 1ULL;
 }
 } // namespace llaminar2

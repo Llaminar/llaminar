@@ -443,7 +443,7 @@ bool PooledPrefixCache::dropImage(bool clean, bool for_prompt_end)
             if (!entry->onDisk()) truncate(*entry);
         }
     }
-    count("pooled_checkpoint_drops", dropped);
+    if (dropped) count("pooled_checkpoint_drops", dropped);
     return true;
 }
 
