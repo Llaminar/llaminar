@@ -187,4 +187,49 @@ StageDumpInfo CUDAServingPLEStage::buildDumpInfoImpl() const
     }, params_.operation);
     return info;
 }
+
+std::uint64_t CUDAServingPLEStage::graphCaptureVariantSignature() const
+{
+    std::uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+    mix(static_cast<std::uint64_t>(device().type));
+    mix(static_cast<std::uint64_t>(device().ordinal));
+    mix(params_.body ? params_.body->captureIdentity() : 0ULL);
+    mix(static_cast<std::uint64_t>(params_.operation.index()));
+    std::visit([&](const auto &op) {
+        using T = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<T, Hash>)
+        {
+            mix(reinterpret_cast<std::uintptr_t>(op.tokens_device));
+            mix(reinterpret_cast<std::uintptr_t>(op.token_history_bank));
+            mix(reinterpret_cast<std::uintptr_t>(op.output_ids));
+            mix(static_cast<std::uint64_t>(op.output_buffer_id));
+            for (const auto m : op.policy.multipliers) mix(m);
+            for (const auto m : op.policy.moduli) mix(m);
+            for (const auto o : op.policy.offsets) mix(o);
+            mix(static_cast<std::uint64_t>(op.policy.eosToken));
+        }
+        else if constexpr (std::is_same_v<T, Conv>)
+        {
+            mix(static_cast<std::uint64_t>(op.channels));
+            mix(reinterpret_cast<std::uintptr_t>(op.normalized));
+            mix(reinterpret_cast<std::uintptr_t>(op.conv_history_bank));
+            mix(reinterpret_cast<std::uintptr_t>(op.weights));
+            mix(reinterpret_cast<std::uintptr_t>(op.gated));
+            mix(reinterpret_cast<std::uintptr_t>(op.residual));
+            mix(reinterpret_cast<std::uintptr_t>(op.output));
+        }
+        else
+        {
+            mix(static_cast<std::uint64_t>(op.channels));
+            mix(reinterpret_cast<std::uintptr_t>(op.tokens_device));
+            mix(reinterpret_cast<std::uintptr_t>(op.normalized));
+            mix(reinterpret_cast<std::uintptr_t>(op.token_history_bank));
+            mix(reinterpret_cast<std::uintptr_t>(op.conv_history_bank));
+            mix(reinterpret_cast<std::uintptr_t>(op.token_trace));
+            mix(reinterpret_cast<std::uintptr_t>(op.conv_trace));
+        }
+    }, params_.operation);
+    return h ? h : 1ULL;
+}
 } // namespace llaminar2

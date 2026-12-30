@@ -192,6 +192,18 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
     predictor.device = input.device;
     predictor.kv_cache_only = kv_only;
     predictor.graph_submission_intent = input.graph_submission_intent;
+    const bool use_compact_draft_argmax =
+        !kv_only && rows == 1 && !servesInGPUGroup() && state_.device_id.is_cuda() &&
+        graph_builder_->architectureName() == "qwen4exp" &&
+        argmax_partial_vals_dev_ != nullptr && argmax_partial_idxs_dev_ != nullptr &&
+        argmax_partial_capacity_ >= 1;
+    if (use_compact_draft_argmax)
+    {
+        predictor.compact_shard_argmax = true;
+        predictor.argmax_partial_values_device = static_cast<float *>(argmax_partial_vals_dev_);
+        predictor.argmax_partial_indices_device = static_cast<std::int32_t *>(argmax_partial_idxs_dev_);
+        predictor.argmax_partial_capacity = argmax_partial_capacity_;
+    }
     ComputeGraph graph = graph_builder_->buildMTPGraph(0, depth, predictor, output);
     if (!graph.size()) return GraphBuildResult("the model built no graph for its predictor");
     ForwardOutput result;
@@ -353,7 +365,13 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
         return ServingBody{body->capture};
     const auto at = [](const ITensor *tensor) { return static_cast<const float *>(dynamic_cast<const TensorBase &>(*tensor).gpu_data_ptr()); };
     if (!output.logits || !at(output.logits)) return fail("the logits of the body have no device memory");
-    return ServingBody{body->capture, at(output.logits), hidden ? at(hidden) : nullptr};
+    const bool compact_argmax =
+        request.kind == ServingBodyRequest::Kind::Predictor && !gpu_serving_->block_drafts &&
+        request.rows == 1 && !servesInGPUGroup() && state_.device_id.is_cuda() &&
+        graph_builder_->architectureName() == "qwen4exp" &&
+        argmax_partial_vals_dev_ != nullptr && argmax_partial_idxs_dev_ != nullptr &&
+        argmax_partial_capacity_ >= 1;
+    return ServingBody{body->capture, at(output.logits), hidden ? at(hidden) : nullptr, compact_argmax};
 }
 
 bool DeviceGraphOrchestrator::admitPromptRows(std::shared_ptr<const PromptEmbeddingRows> rows, void *stream, std::string &error)

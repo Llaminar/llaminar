@@ -354,64 +354,201 @@ SERVING_PAGE_RULE void suspendForOlder(State &s, std::uint32_t seat, std::uint32
     // One that was about to return may still have a copy of all it gives up.
     if (to.copied <= page * s.pages.page_rows) (void)leave(s, youngest, to.id, to.copied);
 }
+// Serving-only policy rows. Per-hop confidence collection is disabled by depthPolicy().
+SERVING_PAGE_RULE std::int32_t *policyOf(const State &s, std::uint32_t i)
+{
+    return s.depth_policies + static_cast<std::uint64_t>(i) * sampling_math::kDeviceGenerationControlCount;
+}
+
+SERVING_PAGE_RULE std::uint32_t logicalDepth(const State &s, std::uint32_t i, std::uint32_t k)
+{
+    const Seat &r = s.seats[i];
+    if (!r.drafts || r.tokens < r.forced_until || r.outputs() >= r.permitted || r.outputs() >= r.max_output) return 0u;
+    const auto rows = s.pages.rows[i];
+    if (rows >= s.context || (s.block_drafts && (!rows || s.context - rows < s.block_drafts))) return 0u;
+    if (k > s.most_drafts) k = s.most_drafts;
+    if (k >= r.permitted - r.outputs()) k = r.permitted - r.outputs() - 1u;
+    if (k >= r.max_output - r.outputs()) k = r.max_output - r.outputs() - 1u;
+    if (k >= s.context - rows) k = s.context - rows - 1u;
+    return k;
+}
+
+SERVING_PAGE_RULE bool moving(const State &s, std::uint32_t i)
+{
+    using namespace sampling_math;
+    return policyOf(s, i)[kDeviceGenerationControlDepthPolicyMode] == static_cast<int>(DeviceGenerationPolicyMode::Dynamic)
+        && logicalDepth(s, i, 1u);
+}
+
+inline constexpr std::uint32_t kUnit = 1u << 20;
+
+// Per-hop Kaplan-Meier risk/pass counters packed into serving-only confidence words (122..129).
+// n[0] = Seat::rounds; sum(pass[0..4]) = Seat::accepted; store n[1..4] in z[0..3], pass[0..3] in z[4..7].
+SERVING_PAGE_RULE void observeHops(State &s, std::uint32_t i, std::uint32_t d, std::uint32_t accepted)
+{
+    auto *z = policyOf(s, i) + sampling_math::kDeviceGenerationControlMtp2DraftConfQ0;
+    for (std::uint32_t j = 0u; j < d && j <= accepted; ++j)
+    {
+        if (j) ++z[j - 1u];
+        if (j < 4u && j < accepted) ++z[4u + j];
+    }
+}
+
+// Empirical-Bayes Kaplan-Meier Q20 survival in completes() scratch (dead throughout commonDepth scoring).
+// Pools seat acceptance with a lightweight cold prior (inline 4/5 = 0.80, block 4/6 = 0.67; weight 2) so
+// unvisited hops borrow strength without compounding per-hop pseudo-failures, while each observed hop
+// converges asymptotically to its exact per-hop Kaplan-Meier hazard pass[j] / n[j].
+SERVING_PAGE_RULE std::uint32_t advanceSurvival(State &s, std::uint32_t i, std::uint32_t j)
+{
+    const auto *z = policyOf(s, i) + sampling_math::kDeviceGenerationControlMtp2DraftConfQ0;
+    const Seat &r = s.seats[i];
+    const std::uint64_t pool_den = s.block_drafts ? (3ull * r.drafted + 6ull) : (5ull * r.drafted + 10ull);
+    const std::uint64_t pool_num = s.block_drafts ? (3ull * r.accepted + 4ull) : (5ull * r.accepted + 8ull);
+    const std::uint64_t p_pool = (pool_num * kUnit + pool_den / 2u) / pool_den;
+    const std::uint32_t n = j ? static_cast<std::uint32_t>(z[j - 1u]) : r.rounds;
+    const std::uint32_t pass = j < 4u ? static_cast<std::uint32_t>(z[4u + j])
+        : r.accepted - static_cast<std::uint32_t>(z[4] + z[5] + z[6] + z[7]);
+    const std::uint64_t den = n + 2ull;
+    const std::uint64_t p_j = (std::uint64_t(pass) * kUnit + 2ull * p_pool + den / 2u) / den;
+    return s.growth[i] = static_cast<std::uint32_t>((std::uint64_t(s.growth[i]) * p_j + kUnit / 2u) / kUnit);
+}
+
+SERVING_PAGE_RULE std::uint32_t turns(std::uint32_t n, std::uint32_t w) { return (n + w - 1u) / w; }
+
+SERVING_PAGE_RULE bool probeDue(std::uint32_t t)
+{
+    if (!t || (t & 3u)) return false;
+    std::uint32_t x = 0u;
+    for (std::uint32_t b = 1u << 15; b; b >>= 1u)
+        if ((x + b) * (x + b) <= t / 4u) x += b;
+    return x * x == t / 4u;
+}
+
+/**
+ * @brief Proven-optimal homogeneous batch depth for dynamic seats (ml-research Track 112).
+ *
+ * Called once in plan() before any page grants across every serving geometry (no silent fallback).
+ * Scores k = 0..cap against the exact findTurn() equal-depth body count, per-row target cost, and
+ * serial-inline or block drafting cost using per-seat Q20 Empirical-Bayes Kaplan-Meier survival
+ * and exact 64-bit cross-product comparison. Uses the oldest active dynamic seat's quadratic probe
+ * clock with dominated-probe elimination (p = 1 upper bound) so recovery from low acceptance never
+ * starves while dominated high-load depths pay zero probe tax.
+ * @return Common depth for movable Dynamic seats, or kClosed when no movable Dynamic seat decodes.
+ */
+SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::uint32_t *equilibrium = nullptr)
+{
+    using namespace sampling_math;
+    if (!live || !s.most_drafts || !s.depth_policies || !s.most_body_rows) return kClosed;
+    std::uint32_t dyn = 0u, cap = s.most_drafts, rows = live, max_clock = 0u;
+    bool boundary = false;
+    if (s.most_body_rows <= cap) cap = s.most_body_rows - 1u;
+    for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+    {
+        const Seat &r = s.seats[i];
+        s.release[i] = kClosed - 1u; // inactive
+        if (r.phase != Phase::Decode || !r.mayProduce()) continue;
+        const auto *p = policyOf(s, i);
+        s.growth[i] = kUnit;
+        const bool is_dyn = p[kDeviceGenerationControlDepthPolicyMode] == static_cast<int>(DeviceGenerationPolicyMode::Dynamic)
+            && r.drafts && r.tokens >= r.forced_until;
+        const auto max_cfg = p[kDeviceGenerationControlMaximumDraftDepth] > 0
+            ? static_cast<std::uint32_t>(p[kDeviceGenerationControlMaximumDraftDepth]) : r.drafts;
+        const auto capped_cfg = max_cfg < s.most_drafts ? max_cfg : s.most_drafts;
+        const auto limit = logicalDepth(s, i, capped_cfg);
+        if (moving(s, i) && limit == capped_cfg)
+        {
+            ++dyn;
+            if (limit < cap) cap = limit;
+            const auto clk = static_cast<std::uint32_t>(p[kDeviceGenerationControlTransactionCount]);
+            if (clk > max_clock) max_clock = clk;
+            s.release[i] = kClosed;
+        }
+        else
+        {
+            if (is_dyn && limit < capped_cfg) boundary = true;
+            s.release[i] = is_dyn ? limit : logicalDepth(s, i, r.drafts);
+            rows += s.release[i];
+        }
+    }
+    if (!dyn) return kClosed;
+    const bool due = probeDue(max_clock + 1u);
+    const auto B = s.most_body_rows;
+    const auto w = !s.block_drafts ? B : !s.batched_block_drafts ? 1u : B < 8u ? B : 8u;
+    // Monotone pure-decode affine ledgers (us): DSpark 2xH100 (6000, 970, 1200, 300), inline Qwen4Exp (14000, 2900, 1200, 400).
+    const auto base = s.block_drafts ? 6000u : 14000u, row = s.block_drafts ? 970u : 2900u;
+    const auto start = 1200u, per = s.block_drafts ? 300u : 400u;
+    std::uint32_t cost = row * rows, reward = live * kUnit;
+    // Price all locked groups once, excluding the movable seats' predictor work.
+    for (std::uint32_t j = 0u; j <= s.most_drafts; ++j)
+    {
+        std::uint32_t equal = 0u, active = 0u;
+        for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+        {
+            const auto depth = s.release[i];
+            equal += depth == j;
+            if (j && depth <= s.most_drafts && depth >= j)
+            {
+                ++active;
+                reward += advanceSurvival(s, i, j - 1u);
+            }
+        }
+        const auto width = B / (j + 1u);
+        if (width) cost += base * turns(equal, width);
+        if (j && (!s.block_drafts || j == 1u)) cost += start * turns(active, w) + per * active;
+    }
+    const std::uint32_t baseReward = reward;
+    std::uint32_t best = 0u, bestReward = 0u, bestCost = 1u, probeCap = 0u;
+    for (std::uint32_t k = 0u; k <= cap; ++k)
+    {
+        const auto width = B / (k + 1u);
+        if (!width) break;
+        std::uint32_t equal = 0u, active = 0u;
+        for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+        {
+            const auto depth = s.release[i];
+            equal += depth == k;
+            active += depth <= s.most_drafts && depth >= k;
+            if (k && depth == kClosed) reward += advanceSurvival(s, i, k - 1u);
+        }
+        if (k)
+        {
+            cost += row * dyn;
+            if (!s.block_drafts || k == 1u)
+                cost += start * (turns(active + dyn, w) - turns(active, w)) + per * dyn;
+        }
+        const auto us = cost + base * (turns(equal + dyn, width) - turns(equal, width));
+        if (std::uint64_t(reward) * bestCost > std::uint64_t(bestReward) * us)
+        {
+            best = k;
+            bestCost = us;
+            bestReward = reward;
+            probeCap = k;
+        }
+        else if (std::uint64_t(baseReward + k * dyn * kUnit) * bestCost > std::uint64_t(bestReward) * us)
+        {
+            probeCap = k;
+        }
+    }
+    if (equilibrium && !boundary) *equilibrium = best;
+    return due ? probeCap : best;
+}
+
 /**
  * @return Tokens that a decoding request drafts in this step.
  *
  * Every row of the step can give an output, so all of them have to be allowed. Outputs of the host are not drawn. A
  * draft is never a reason to wait: a request that finds pages for one row only goes on without drafts.
  */
-SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat, std::uint32_t live_decoders = 1u)
+SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat, std::uint32_t live_decoders = 1u, std::uint32_t common = kClosed)
 {
     const Seat &r = s.seats[seat];
     std::uint32_t drafts = r.drafts < s.most_drafts ? r.drafts : s.most_drafts;
     if (!drafts || r.tokens < r.forced_until) return 0u;
     if (s.block_drafts && (!s.pages.rows[seat] || s.context - s.pages.rows[seat] < s.block_drafts)) return 0u;
-    // Under dynamic depth policy, pick the largest draft count that fits all live decoders
-    // in one target forward (s.most_body_rows) and strictly improves expected tokens per
-    // microsecond using only past completed-round acceptance counts (zero selection bias).
-    if (s.block_drafts && s.depth_policies && live_decoders > 0u)
+    if (s.depth_policies && moving(s, seat))
     {
-        const std::int32_t *policy = s.depth_policies + static_cast<std::uint64_t>(seat) * sampling_math::kDeviceGenerationControlCount;
-        if (policy[sampling_math::kDeviceGenerationControlDepthPolicyMode] == static_cast<int>(sampling_math::DeviceGenerationPolicyMode::Dynamic))
-        {
-            const std::uint32_t max_width = s.most_body_rows / live_decoders;
-            const std::uint32_t load_cap = max_width > 1u ? max_width - 1u : 0u;
-            if (drafts > load_cap) drafts = load_cap;
-            if (drafts > 0u)
-            {
-                // 2x H100 NVL post-grouped-flow curve (us): target(r) = 6000 + 970*r, batched draft = 1200 + 300*n.
-                constexpr double kBaseUs = 6000.0;
-                constexpr double kPerRowUs = 970.0;
-                constexpr double kDraftBaseUs = 1200.0;
-                constexpr double kDraftPerReqUs = 300.0;
-                const double n = static_cast<double>(live_decoders);
-                const double base_cost = kBaseUs + kPerRowUs * n;
-                const double base_rate = n / base_cost;
-                // Beta(4, 2) prior (~0.67) matches measured DSpark acceptance while decaying cleanly to observed rate.
-                const double p = (static_cast<double>(r.accepted) + 4.0) / (static_cast<double>(r.drafted) + 6.0);
-                double surv = 1.0;
-                double progress = 1.0;
-                double best_rate = base_rate;
-                std::uint32_t best_k = 0u;
-                for (std::uint32_t k = 1u; k <= drafts; ++k)
-                {
-                    surv *= p;
-                    progress += surv;
-                    const double k_cost = kBaseUs + kPerRowUs * n * static_cast<double>(k + 1u) + kDraftBaseUs + n * kDraftPerReqUs;
-                    const double k_rate = (n * progress) / k_cost;
-                    if (k_rate > best_rate)
-                    {
-                        best_rate = k_rate;
-                        best_k = k;
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-                drafts = best_k;
-            }
-        }
+        const auto chosen = common != kClosed ? common : commonDepth(s, live_decoders);
+        if (chosen != kClosed) drafts = chosen;
     }
     const auto limit = [&](std::uint32_t outputs) { if (outputs <= drafts) drafts = outputs ? outputs - 1u : 0u; };
     limit(r.permitted - r.outputs());
@@ -574,12 +711,23 @@ SERVING_PAGE_RULE void plan(State &s, Step &step)
         for (std::uint32_t i = 0; i < s.seat_count; ++i)
             if (s.seats[i].phase == Phase::Decode && s.seats[i].mayProduce()) ++live_decoders;
     }
+    std::uint32_t equilibrium = kClosed;
+    const auto common = commonDepth(s, live_decoders, &equilibrium);
     InOrder running;
     for (std::uint32_t seat; (seat = running.next(s, Phase::Decode)) != s.seat_count;)
     {
         if (!s.seats[seat].mayProduce()) continue;
-        const std::uint32_t drafts = draftsOf(s, seat, live_decoders ? live_decoders : 1u);
+        const std::uint32_t drafts = draftsOf(s, seat, live_decoders ? live_decoders : 1u, common);
         if (!takePages(s, step, seat, drafts + 1u)) continue;
+        if (equilibrium != kClosed && s.depth_policies && moving(s, seat))
+        {
+            const auto *p = policyOf(s, seat);
+            const std::uint32_t min_d = p[sampling_math::kDeviceGenerationControlMinimumDraftDepth] > 0
+                ? static_cast<std::uint32_t>(p[sampling_math::kDeviceGenerationControlMinimumDraftDepth]) : 1u;
+            const std::uint32_t reported = equilibrium > min_d ? equilibrium : min_d;
+            Seat &to = s.seats[seat];
+            if (to.rounds && reported != to.drafts) { to.drafts = reported; ++to.depth_changes; }
+        }
         step.decode_seat[step.decode_rows] = seat;
         step.drafts[step.decode_rows] = drafts;
         step.decode_position[step.decode_rows++] = s.pages.rows[seat];
@@ -723,23 +871,29 @@ SERVING_PAGE_RULE void finishDecodes(State &s, const Step &step, const Decoded &
  * stops inside a round. How many drafts a request has does not change its tokens.
  * @param drafts Drafts of the round; fewer than the depth when pages, permissions or the length limited them.
  */
-SERVING_PAGE_RULE void learnDepth(State &s, std::uint32_t seat, std::uint32_t drafts, std::uint32_t accepted)
+SERVING_PAGE_RULE void learnDepth(State &s, std::uint32_t seat, std::uint32_t drafts, std::uint32_t accepted, std::uint32_t published)
 {
     if (!s.depth_policies) return;
     std::int32_t *policy = s.depth_policies + static_cast<std::uint64_t>(seat) * sampling_math::kDeviceGenerationControlCount;
-    const int outputs = static_cast<int>(accepted) + 1; // As many rows stay in the pages.
+    const auto c = static_cast<std::uint32_t>(policy[sampling_math::kDeviceGenerationControlCurrentDraftDepth]);
+    const auto v = accepted < c ? accepted : c;
+    const int outputs = static_cast<int>(published);
     MTPPublicationWitness round;
     policy[sampling_math::kDeviceGenerationControlLastTransactionEmittedTokenCount] = outputs;
     if (!MTPPublicationWitness::fromCounts(outputs, 0, outputs, false, &round) ||
-        !sampling_math::record_device_generation_depth_observation(static_cast<int>(accepted), accepted < drafts,
-            static_cast<int>(drafts) < policy[sampling_math::kDeviceGenerationControlCurrentDraftDepth], policy, round))
+        !sampling_math::record_device_generation_depth_observation(static_cast<int>(v), v < c && accepted < drafts,
+            drafts < c && accepted == drafts, policy, round))
     {
         ++s.lost_policies;
         return;
     }
-    Seat &to = s.seats[seat];
-    to.drafts = static_cast<std::uint32_t>(policy[sampling_math::kDeviceGenerationControlCurrentDraftDepth]);
-    to.depth_changes = static_cast<std::uint32_t>(policy[sampling_math::kDeviceGenerationControlDepthUpdates]);
+    policy[sampling_math::kDeviceGenerationControlLastTransactionEmittedTokenCount] = static_cast<int>(accepted + 1u);
+    if (policy[sampling_math::kDeviceGenerationControlDepthPolicyMode] != static_cast<int>(sampling_math::DeviceGenerationPolicyMode::Dynamic))
+    {
+        Seat &to = s.seats[seat];
+        to.drafts = static_cast<std::uint32_t>(policy[sampling_math::kDeviceGenerationControlCurrentDraftDepth]);
+        to.depth_changes = static_cast<std::uint32_t>(policy[sampling_math::kDeviceGenerationControlDepthUpdates]);
+    }
 }
 /**
  * @brief Make the rows of a step visible and add its outputs.
@@ -751,13 +905,30 @@ SERVING_PAGE_RULE void commit(State &s, Step &step, const Decoded &decoded, std:
     for (std::uint32_t i = 0; i < step.decode_rows; ++i)
     {
         const std::uint32_t seat = step.decode_seat[i], rows = s.pages.rows[seat];
-        serving_pages::commitAppend(s.pages, seat, step.drafts[i] + 1u);
-        serving_pages::truncate(s.pages, seat, rows + decoded.accepted[i] + 1u); // Rows of drafts that do not count.
+        const auto d = step.drafts[i], a = decoded.accepted[i];
         Seat &to = s.seats[seat];
-        to.rounds += step.drafts[i] != 0u;
-        to.drafted += step.drafts[i];
-        to.accepted += decoded.accepted[i];
-        if (step.drafts[i]) learnDepth(s, seat, step.drafts[i], decoded.accepted[i]);
+        std::uint32_t first = a + 1u;
+        if (s.depth_policies)
+        {
+            auto *p = policyOf(s, seat);
+            if (moving(s, seat)) ++p[sampling_math::kDeviceGenerationControlTransactionCount];
+            if (d)
+            {
+                observeHops(s, seat, d, a);
+                const auto c = static_cast<std::uint32_t>(p[sampling_math::kDeviceGenerationControlCurrentDraftDepth]);
+                if (a > c) first = c + 1u;
+            }
+        }
+        // Publish the prefix of the verified rows matching the individual controller's
+        // current depth before recording its counterfactual observation, then finish
+        // appending and release unused draft pages once.
+        serving_pages::commitAppend(s.pages, seat, first);
+        if (d) learnDepth(s, seat, d, a, s.pages.rows[seat] - rows);
+        serving_pages::commitAppend(s.pages, seat, d + 1u - first);
+        serving_pages::truncate(s.pages, seat, rows + a + 1u); // Rows of drafts that do not count.
+        to.rounds += d != 0u;
+        to.drafted += d;
+        to.accepted += a;
     }
     if (step.prompt.rows)
     {

@@ -14,6 +14,8 @@
 #include "execution/PromptEmbeddingRows.h"
 #include "execution/prefix_cache/BlockHash.h"
 #include "execution/serving/CPUServingRecurrentStateBank.h"
+#include "execution/serving/GPUServingPooledTier.h"
+#include "execution/serving/GPUServingSession.h"
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/serving/ServingRanks.h"
 #include "execution/serving/ServingSession.h"
@@ -1717,6 +1719,115 @@ TEST(PooledServingSlotOwner, HybridImagePressureOnlyShortensReuse)
     const auto again = disk.run(first);
     EXPECT_EQ(again.restored_rows, 20) << "nothing was lost";
     EXPECT_EQ(again.source_tier, "disk");
+}
+
+/** @test Multi-turn conversations share recurrent checkpoint images across consecutive idle entries.
+ * Under tight image budgets (both RAM-only and tiered disk, and in GPUServingPooledTier::writeState),
+ * shared idle images must evict cleanly instead of leaking permanently at use_count > 1. */
+TEST(PooledServingSlotOwner, MultiTurnSharedCheckpointsEvictCleanlyUnderImagePressure)
+{
+    // 1. RAM-only multi-turn chain: 16 growing turns with only 4 images and room for 32 prompt entries.
+    // Every turn shares the previous turn's page-boundary image across two idle entries (use_count >= 2).
+    {
+        Server ram({.frames = 128, .seats = 2, .prompts = 32, .rows = 16, .images = 4});
+        Tokens conversation = prompt(20, 1);
+        for (int turn = 0; turn < 16; ++turn)
+        {
+            const auto outcome = ram.run(conversation);
+            if (turn > 0)
+            {
+                const int prev_prompt = static_cast<int>(conversation.size()) - 12;
+                const int prev_boundary = (prev_prompt - 1) / kPage * kPage;
+                EXPECT_GE(outcome.restored_rows, prev_boundary) << "RAM multi-turn reuse broke at turn " << turn;
+            }
+            for (int i = 0; i < 12; ++i) conversation.push_back(50000 + turn * 100 + i);
+        }
+    }
+
+    // 2. Tiered disk multi-turn chain: shared idle images demote cleanly to disk and remain restorable.
+    {
+        Server disk({.frames = 128, .seats = 2, .disk_slots = 1200, .prompts = 32, .rows = 16, .images = 4});
+        Tokens conversation = prompt(20, 2);
+        const Tokens turn0 = conversation;
+        for (int turn = 0; turn < 16; ++turn)
+        {
+            const auto outcome = disk.run(conversation);
+            if (turn > 0)
+            {
+                const int prev_prompt = static_cast<int>(conversation.size()) - 12;
+                const int prev_boundary = (prev_prompt - 1) / kPage * kPage;
+                EXPECT_GE(outcome.restored_rows, prev_boundary) << "tiered multi-turn reuse broke at turn " << turn;
+            }
+            for (int i = 0; i < 12; ++i) conversation.push_back(70000 + turn * 100 + i);
+        }
+        // An early turn demoted to disk stays reusable when requested again.
+        const auto replay = disk.run(turn0);
+        EXPECT_GE(replay.restored_rows, 16) << "demoted multi-turn checkpoint should restore cleanly from disk";
+    }
+
+    // 3. Direct GPUServingPooledTier multi-turn stress:
+    //    (a) At the minimum admitted image count (2 * seats = 4): writeState() must never throw
+    //        "the lower tier has no room for the recurrent state of a request".
+    //    (b) With room for both seats' active boundaries (2 * seats + 2 = 6): both conversations
+    //        must sustain multi-turn prefix reuse across all 20 turns without leaking shared images.
+    for (const std::size_t kImages : {std::size_t{4}, std::size_t{6}})
+    {
+        constexpr int kSeats = 2;
+        constexpr int kGPUPage = 16;
+        constexpr std::size_t kStateBytes = 256;
+        const auto cpu = DeviceId::cpu();
+        const PagedKVInstancePolicy policy{kGPUPage, 4 * kSeats + 4 + 32, 4, 3 * kSeats + 2,
+            PagedKVForwardWorkspacePlan{kSeats, 64, 1, kDim}};
+        const PagedKVPoolBudget budget{.remaining_budget_bytes = 1u << 20,
+            .page = test::kvPage(kGPUPage, 1, kDim, KVStorageFormat::FP32, kLayers),
+            .request_records = policy.request_records, .max_pages_per_request = 40};
+        auto plan = planPagedKVInstance({}, budget, policy, cpu);
+        plan->pool_geometry.frames = 128;
+        plan->table_geometry.frame_capacity = 260;
+        const auto local = CPUStoragePlacement::local();
+        plan->total_bytes = PhysicalPagePool::physicalBytes(plan->pool_geometry, cpu) +
+            CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, cpu) +
+            plan->forward_workspaces->physicalBytes(plan->pool_geometry.page, plan->table_geometry, cpu, local);
+        auto instance = std::move(*PagedKVInstance::create(admit(PhysicalMemoryOwner::KVCache, plan->total_bytes), *plan, cpu));
+        GPUServingPages pages = GPUServingPages::of(
+            {.family = KVCacheFamily::Hybrid, .format = KVStorageFormat::FP32, .layers = kLayers, .query_heads = 1, .kv_heads = 1, .head_dim = kDim},
+            kGPUPage, DeviceId::cuda(0));
+        GPUServingPooledTier tier(instance, pages, kGPUPage, kSeats, 32, testClock);
+        tier.bindRecurrent(kStateBytes, {1u}, kImages, admit(PhysicalMemoryOwner::PrefixHostTier, kImages * kStateBytes));
+        std::vector<std::uint8_t> page_bytes(pages.frame_bytes * 40, 0x3Au);
+        std::vector<std::uint8_t> state_bytes(kStateBytes, 0x5Bu);
+        std::vector<float> logits(kVocab, 1.0f);
+        const ServingPageBuffer buf{page_bytes, pages.frame_bytes, state_bytes, logits, 0u};
+
+        std::array<Tokens, kSeats> convs{prompt(24, 10), prompt(24, 20)};
+        for (int turn = 0; turn < 20; ++turn)
+        {
+            for (int seat = 0; seat < kSeats; ++seat)
+            {
+                ServingBatchRequest req;
+                req.id = static_cast<std::uint64_t>(turn * kSeats + seat + 1);
+                req.prompt = convs[seat];
+                IServingLowerTier::Found found{};
+                std::string error;
+                ASSERT_EQ(tier.open(seat, req, found, error), IServingLowerTier::Opening::Ready) << error;
+                if (turn > 0 && kImages >= 6u)
+                    EXPECT_GT(found.rows, 0u) << "seat " << seat << " turn " << turn << " images=" << kImages;
+                const std::uint32_t prompt_rows = static_cast<std::uint32_t>(req.prompt.size());
+                const std::uint32_t whole = (prompt_rows - 1u) / kGPUPage * kGPUPage;
+                if (whole > tier.rows(seat))
+                {
+                    const std::uint32_t first = tier.rows(seat) / kGPUPage * kGPUPage;
+                    ASSERT_TRUE(tier.write(seat, first, whole - first, buf, error)) << error;
+                    ASSERT_NO_THROW(tier.writeState(seat, state_bytes)) << "whole turn=" << turn << " seat=" << seat << " images=" << kImages;
+                }
+                const std::uint32_t first = tier.rows(seat) / kGPUPage * kGPUPage;
+                ASSERT_TRUE(tier.write(seat, first, prompt_rows - first, buf, error)) << error;
+                ASSERT_NO_THROW(tier.writeState(seat, state_bytes)) << "prompt-end turn=" << turn << " seat=" << seat << " images=" << kImages;
+                tier.publish(seat);
+                for (int i = 0; i < kGPUPage; ++i) convs[seat].push_back(90000 + seat * 10000 + turn * 32 + i);
+            }
+        }
+    }
 }
 
 /** @test Boundary policy: page-aligned tail, sparse frontiers, prompt end. */

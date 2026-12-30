@@ -32,7 +32,7 @@ namespace detail
     const void *lookupPrefillHCFFNShard2Entry(PrefillHCFFNCodebookShard shard, int iqd_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard shard, int iq2_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
-    const void *lookupPrefillHCFFNShard5Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupPrefillHCFFNShard5Entry(PrefillHCFFNCodebookShard shard, int iq3s_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShardFloatEntry() noexcept;
     const void *lookupPrefillHCFFNShardCompatEntry() noexcept;
 } // namespace detail
@@ -182,11 +182,13 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
             const int iqd_sub_mode =
                 (shard == PrefillHCFFNCodebookShard::ShardIQd &&
                  inv.routed_gate_up_codebook_mask != (std::uint64_t{1} << 4)) ? 1 : 0;
+            const int iq3s_sub_mode =
+                (shard == PrefillHCFFNCodebookShard::ShardIQ3S && inv.hc_up.quantised.codebook_id == 19u) ? 1 : 0;
             entry = detail::lookupPrefillHCFFNShard1Entry(shard);
             if (!entry) entry = detail::lookupPrefillHCFFNShard2Entry(shard, iqd_sub_mode);
             if (!entry) entry = detail::lookupPrefillHCFFNShard3Entry(shard, iq2_sub_mode);
             if (!entry) entry = detail::lookupPrefillHCFFNShard4Entry(shard);
-            if (!entry) entry = detail::lookupPrefillHCFFNShard5Entry(shard);
+            if (!entry) entry = detail::lookupPrefillHCFFNShard5Entry(shard, iq3s_sub_mode);
             if (!entry) entry = detail::lookupPrefillHCFFNShardCompatEntry();
         }
     }

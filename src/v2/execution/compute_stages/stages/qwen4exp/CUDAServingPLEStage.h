@@ -72,6 +72,7 @@ public:
     std::string name() const override;
     StageBufferContract bufferContract() const override;
     StageDumpInfo buildDumpInfoImpl() const override;
+    std::uint64_t graphCaptureVariantSignature() const override;
 
 private:
     Params params_;

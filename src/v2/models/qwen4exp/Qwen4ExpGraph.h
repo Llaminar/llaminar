@@ -116,7 +116,7 @@ private:
   /** @brief N-gram input of a CPU serving step, with the histories of its requests. */
   std::string addServingLayerInput(ComputeGraph &graph,const ForwardInput &input,DeviceId device,const std::string &dependency);
   /** @brief N-gram input of a CUDA serving body, with per-seat device history banks. */
-  std::string addGPUServingLayerInput(ComputeGraph &graph,const ForwardInput &input,DeviceId device,const std::string &dependency);
+  std::string addGPUServingLayerInput(ComputeGraph &graph,const ForwardInput &input,DeviceId device,const std::string &dependency,Qwen4ExpEarlyLookupFrame *early=nullptr);
   const qwen4exp::QwenSparseAttentionArithmetic sparse_attention_arithmetic_; ///< Existing explicit base arithmetic snapshot.
   const qwen4exp::QwenSparseAttentionPhaseSchedule sparse_attention_phase_schedule_; ///< Canonical immutable setup scalar shared with arena planning; no DebugEnv reread.
   /**

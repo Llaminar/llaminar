@@ -309,7 +309,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 (Shard == PrefillHCFFNCodebookShard::ShardIQb) ||
                 (Shard == PrefillHCFFNCodebookShard::ShardIQd && SubMode == 1) ||
                 (Shard == PrefillHCFFNCodebookShard::ShardQ6) ||
-                (Shard == PrefillHCFFNCodebookShard::ShardIQ3S);
+                (Shard == PrefillHCFFNCodebookShard::ShardIQ3S && SubMode == 0);
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
             // Hopper SASS is ~3-5% larger than Ampere; keep specialized shards within
@@ -530,7 +530,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             !kCompat &&
             (inv.hc_up.quantised.codebook_id == 19u ||
              (Shard == PrefillHCFFNCodebookShard::ShardIQd && IQ2SubMode == 0 && inv.hc_up.quantised.codebook_id == 4u) ||
-             (Shard == PrefillHCFFNCodebookShard::ShardIQ3S && inv.hc_up.quantised.codebook_id == 8u)) &&
+             (Shard == PrefillHCFFNCodebookShard::ShardIQ3S && IQ2SubMode == 0 && inv.hc_up.quantised.codebook_id == 8u)) &&
             (inv.ffn_norm_gain == nullptr) && ((inv.hidden & 31) == 0);
         if (!inv.skip_hc_prefix)
         {
@@ -705,7 +705,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                             inv_needs_ffn_sums() ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
                             cta_id, num_ctas);
                 }
-                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S && IQ2SubMode == 0)
                 {
                     retained_prefill::persistentFusedHCUpReadQ8<8u>(
                         sh.two_term,
@@ -794,7 +794,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                                 inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
                     }
-                    else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+                    else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S && IQ2SubMode == 0)
                     {
                         retained_prefill::persistentTwoTermImmaGemm<8>(
                             sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,

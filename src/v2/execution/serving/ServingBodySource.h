@@ -48,6 +48,7 @@ struct ServingBody
     const IGPUGraphCapture *capture = nullptr; ///< Complete; owned by the source.
     const float *logits = nullptr;             ///< Of each row, or of the last row of a piece.
     const float *hidden = nullptr;             ///< Of each row, for the predictor; null if the model has none.
+    bool compact_argmax = false;               ///< True when logits holds [val, int_as_float(id)] for 1-row argmax.
 };
 class IServingBodySource
 {

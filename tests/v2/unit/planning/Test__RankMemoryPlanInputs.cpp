@@ -12,6 +12,7 @@
  * projection aggregates their storage into the single rank-local host allocator.
  */
 #include "planning/RankMemoryPlanInputs.h"
+#include "planning/LMHeadShadowAdmission.h"
 #include "planning/MemoryPlanner.h"
 #include "execution/global_pp/GlobalPPTopology.h"
 #include "app/modes/ServingResponseLeasePool.h"
@@ -1948,4 +1949,51 @@ TEST(RankMemoryPlanInputs, SingleGPUCUDAPersistentMegakernelBOMForQwen4Exp)
     const std::size_t base_graph_bytes = findCuda(plan_without_mk).captured_graph_bytes();
     EXPECT_LT(mk_graph_bytes, base_graph_bytes);
     EXPECT_GT(base_graph_bytes - mk_graph_bytes, 1ull << 30);
+
+    // Paged GPU serving on single-GPU CUDA QFN must also price decode/small-piece bodies as
+    // BoundedMegakernel (reclaiming >1 GiB on --mtp --parallel 8) while keeping large prefill
+    // pieces + window parent General, AND reserve LMHeadShadowAdmission headroom ahead of
+    // session.fit() so greedy KV sizing never silently downgrades CertifiedQ4_0L2Opt to Standard1Pass.
+    auto serving_mk = cfg_with_mk;
+    serving_mk.device_total_bytes = serving_mk.device_free_bytes = 256ull << 30;
+    serving_mk.max_seq_len = 4096;
+    serving_mk.activation_seq_len = 512;
+    serving_mk.prefix_cache.enabled = true;
+    serving_mk.prefix_cache.device_budget_bytes = 256ull << 30; // Greedy KV pool would consume all remaining VRAM without reservation.
+    serving_mk.gpu_serving_request = GPUServingRequest{
+        .seats = 8,
+        .geometry = {.page_tokens = 64, .chunk_tokens = 512},
+        .window_steps = 8,
+        .drafts = 5,
+    };
+    auto serving_base = serving_mk;
+    serving_base.cuda_qfn_persistent_megakernels = false;
+    const auto serving_plan_mk = MemoryPlanner::plan(cuda1.model, {serving_mk});
+    const auto serving_plan_base = MemoryPlanner::plan(cuda1.model, {serving_base});
+    ASSERT_TRUE(serving_plan_mk.fits()) << serving_plan_mk.renderTable();
+    ASSERT_TRUE(serving_plan_mk.gpuServing());
+    const std::size_t srv_mk_graph = findCuda(serving_plan_mk).captured_graph_bytes();
+    const std::size_t srv_base_graph = findCuda(serving_plan_base).captured_graph_bytes();
+    EXPECT_LT(srv_mk_graph, srv_base_graph);
+    EXPECT_GT(srv_base_graph - srv_mk_graph, 1ull << 30);
+    // Ensure output.weight is Q8_0 (matching real Qwen4-35B-A3B) and verify LMHeadShadowAdmission admits CertifiedQ4_0L2Opt.
+    auto shadow_model = cuda1.model;
+    bool has_output = false;
+    for (auto &t : shadow_model.tensors)
+    {
+        if (t.name == "output.weight") { t.quant_type = "Q8_0"; has_output = true; break; }
+    }
+    if (!has_output)
+    {
+        TensorSizeInfo out;
+        out.name = "output.weight";
+        out.quant_type = "Q8_0";
+        shadow_model.tensors.push_back(out);
+    }
+    const auto shadow_plan = MemoryPlanner::plan(shadow_model, {serving_mk});
+    ASSERT_TRUE(shadow_plan.fits()) << shadow_plan.renderTable();
+    const auto shadow_sel = selectLMHeadShadowAdmission(
+        shadow_model, std::span<const DevicePlanConfig>(&serving_mk, 1u), shadow_plan.physicalPlan());
+    EXPECT_EQ(shadow_sel.policy, LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt);
+    EXPECT_TRUE(shadow_sel.physical_plan.fits());
 }

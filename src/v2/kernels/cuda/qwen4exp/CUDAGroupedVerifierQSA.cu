@@ -2118,6 +2118,12 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
                      << " inj_cb=" << int(inv.hc_injection_quant.weights.codebook_id));
     }
 
+    const bool inj_q8_ok =
+        (inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
+        (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u);
+    const bool q4_all_shape = !inv.hc_down.isFloating() &&
+        (inv.hc_down.weights.codebook_id == 5u) && (inv.hc_up_weights.codebook_id == 5u) &&
+        (wq_cb == 5u) && (inv.wk.weights.codebook_id == 5u) && (inv.wv.weights.codebook_id == 5u);
     mode = dense_fa_m1_q8
         ? VerifierQSACodebookMode::Q8Only
         : (dense_fa_m1_q6_hc6
@@ -2125,7 +2131,7 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
                : selectVerifierQSAPreCodebookMode(
                      inv.hc_down.weights.codebook_id, inv.hc_up_weights.codebook_id,
                      wq_cb, inv.wk.weights.codebook_id, inv.wv.weights.codebook_id,
-                     key_fast, query_fast, hc_allwarp_ok));
+                     key_fast, query_fast, q4_all_shape ? inj_q8_ok : hc_allwarp_ok));
 
     entry = dense_fa_m1_q8
         ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPreM1Kernel<19u, 19u>)

@@ -34,7 +34,7 @@ constexpr int kSeats = 8;
  * GPU memory for the reduced Qwen4Exp model, its graphs, and a pool holding ~20-40 pages of 64 tokens
  * (enough for a few contexts, not all eight) so suspension and RAM/disk prefix eviction execute.
  */
-constexpr std::size_t kTightMegabytes = 3846;
+constexpr std::size_t kTightMegabytes = 3414;
 
 struct Answer
 {

@@ -417,7 +417,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         const int out_ld = (kv == 0) ? q_dim : ((kv < 3) ? (inv.local_kv_heads * 256) : w_mat->n);
                         const int rot_cta = (cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas;
                         const int t128_cnt = ((kv_rows + 127) / 128) * ((w_mat->n + 127) / 128);
-                        if (kv_rows >= 128)
+                        if (kv_rows >= 128 && !(kProjCb == 8u && w_mat->codebook_id == 19u))
                         {
                             __syncthreads();
                             if (retained_prefill::localTid() == 0)
@@ -442,9 +442,23 @@ namespace llaminar2::cuda::retained_prefill_qsa
                             if (retained_prefill::localTid() == 0)
                                 s_prev_t = s_prev_t + ((kv_rows + 63) / 64) * ((w_mat->n + 63) / 64);
                             __syncthreads();
-                            retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate>(
-                                sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
-                                out_mat1, out_ld, rot_cta, num_ctas);
+                            if constexpr (kProjCb == 8u)
+                            {
+                                if (w_mat->codebook_id == 19u)
+                                    retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<19u, retained_prefill::PrefillEpilogueKind::DirectStore>(
+                                        sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                        nullptr, out_ld, rot_cta, num_ctas);
+                                else
+                                    retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<8u, retained_prefill::PrefillEpilogueKind::QSASplitQGate>(
+                                        sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                        out_mat1, out_ld, rot_cta, num_ctas);
+                            }
+                            else
+                            {
+                                retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate>(
+                                    sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                    out_mat1, out_ld, rot_cta, num_ctas);
+                            }
                         }
                         asm volatile("" ::: "memory");
                     }

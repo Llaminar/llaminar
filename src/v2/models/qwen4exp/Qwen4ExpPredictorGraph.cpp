@@ -329,7 +329,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         collective == MTPTerminalLogitsCollective::None &&
         (!config_.tp_ctx || config_.tp_ctx->degree() == 1);
     const bool use_compact_shard_argmax =
-        !paged &&
+        (!paged || (!input.kv_cache_only && total_tokens == 1)) &&
         input.compact_shard_argmax &&
         device.is_gpu() &&
         (collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather ||
@@ -349,7 +349,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             .argmax_partial_indices_device = input.argmax_partial_indices_device,
             .argmax_partial_capacity = input.argmax_partial_capacity,
             .pairs_output_buffer_id = single_gpu_compact_argmax ? BufferId::MTP_LOGITS : BufferId::MTP_LOGITS_GATHERED,
-            .pack_shard_top2_confidence = device.is_cuda(),
+            .pack_shard_top2_confidence = device.is_cuda() && !paged,
         };
     }
     const int serial_lm_width = serialEquivalentLMHeadPartitionWidth(

@@ -167,6 +167,7 @@ private:
     std::uint32_t last_order_ = 0;
     std::uint64_t suspensions_ = 0;
     bool releases_first_ = false;                 ///< The commands let a request produce its first output.
+    double last_step_ms_ = 0.0;                   ///< Smoothed wall ms per executed step for streaming flush cadence.
     std::string failure_;
 };
 } // namespace llaminar2

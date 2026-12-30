@@ -175,6 +175,10 @@ public:
     static std::unique_ptr<Qwen4ExpEarlyLookupFrame> publish(ComputeGraph&,const Qwen4ExpPLEContext&,
         Qwen4ExpIntInput,Qwen4ExpIntBinding,Qwen4ExpIntBinding,Qwen4ExpFloatBinding,
         ImmutableLookupStage::GPUStorage,const std::vector<std::string>& hashDependencies={});
+    /** @brief Append a caller-supplied hash stage and Publish before any model trunk root. */
+    static std::unique_ptr<Qwen4ExpEarlyLookupFrame> publishWithHashStage(ComputeGraph&,const Qwen4ExpPLEContext&,
+        std::unique_ptr<IComputeStage> hashStage,Qwen4ExpIntBinding ids,Qwen4ExpFloatBinding output,
+        ImmutableLookupStage::GPUStorage storage,const std::vector<std::string>& hashDependencies={});
     Qwen4ExpEarlyLookupFrame(const Qwen4ExpEarlyLookupFrame&)=delete;
     Qwen4ExpEarlyLookupFrame& operator=(const Qwen4ExpEarlyLookupFrame&)=delete;
     /** @return Original Publish producer to order every trunk root. */

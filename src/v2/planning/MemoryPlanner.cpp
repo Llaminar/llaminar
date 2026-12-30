@@ -22,6 +22,7 @@
 #include "backends/NativeOrderingEventGroup.h"
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
 #include "planning/MemoryPlanner.h"
+#include "planning/LMHeadShadowAdmission.h"
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingSeatStates.h"
 #include "kernels/common/ServingStepRules.h"
@@ -1855,23 +1856,48 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 .cuda_arrival_owners = std::move(arrival),
             };
             if (cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels &&
-                profile.flash_next.has_value() && cfg.total_shards == 1 && !cfg.gpu_serving_request)
+                profile.flash_next.has_value() && cfg.total_shards == 1)
             {
-                // Single-GPU CUDA QFN executes all main forwards in persistent
-                // megakernels (capture-enforced as BoundedMegakernel by
-                // Qwen4ExpGraph) and 1L MTP sidecars as BoundedFlatHelper
-                // (capture-enforced by Qwen4ExpPredictorGraph).
-                const std::size_t micro_helper_slots = exec_inventory.bounded_helper_executable_count;
-                const std::size_t sidecar_slots = graph_owners.sidecarGraphSlots();
-                if (exec_inventory.auxiliary_executable_count >= sidecar_slots)
+                if (cfg.gpu_serving_request)
                 {
-                    exec_inventory.auxiliary_executable_count -= sidecar_slots;
-                    exec_inventory.bounded_helper_executable_count += sidecar_slots;
+                    // Single-GPU CUDA QFN paged serving executes decode and small prompt
+                    // bodies (<= servingKernelRows) in persistent megakernels
+                    // (BoundedMegakernel, 4 MiB/slot) and 1L MTP predictor bodies as
+                    // BoundedFlatHelper (2 MiB/slot). Large chunked-prefill piece bodies
+                    // (> servingKernelRows, source + window copy) and the serving window
+                    // parent/auxiliary slots remain General (22 MiB/slot).
+                    std::size_t large_prefill_pieces = 0u;
+                    const std::uint32_t kernel_rows = servingKernelRows(profile);
+                    const std::uint32_t min_piece = std::max<std::uint32_t>(2u, servingCountedPieces(profile));
+                    for (std::uint32_t rows = min_piece;
+                         rows <= static_cast<std::uint32_t>(cfg.gpu_serving_request->geometry.chunk_tokens);
+                         rows *= 2u)
+                    {
+                        if (rows > kernel_rows) ++large_prefill_pieces;
+                    }
+                    const std::size_t general_model_slots =
+                        std::min(exec_inventory.model_graph_identity_count, 2u * large_prefill_pieces);
+                    exec_inventory.bounded_megakernel_executable_count =
+                        exec_inventory.model_graph_identity_count - general_model_slots;
                 }
-                exec_inventory.bounded_micro_helper_executable_count = micro_helper_slots;
-                exec_inventory.bounded_megakernel_executable_count =
-                    exec_inventory.model_graph_identity_count * exec_inventory.model_graph_topology_variant_count +
-                    exec_inventory.auxiliary_executable_count;
+                else
+                {
+                    // Single-GPU CUDA QFN executes all main forwards in persistent
+                    // megakernels (capture-enforced as BoundedMegakernel by
+                    // Qwen4ExpGraph) and 1L MTP sidecars as BoundedFlatHelper
+                    // (capture-enforced by Qwen4ExpPredictorGraph).
+                    const std::size_t micro_helper_slots = exec_inventory.bounded_helper_executable_count;
+                    const std::size_t sidecar_slots = graph_owners.sidecarGraphSlots();
+                    if (exec_inventory.auxiliary_executable_count >= sidecar_slots)
+                    {
+                        exec_inventory.auxiliary_executable_count -= sidecar_slots;
+                        exec_inventory.bounded_helper_executable_count += sidecar_slots;
+                    }
+                    exec_inventory.bounded_micro_helper_executable_count = micro_helper_slots;
+                    exec_inventory.bounded_megakernel_executable_count =
+                        exec_inventory.model_graph_identity_count * exec_inventory.model_graph_topology_variant_count +
+                        exec_inventory.auxiliary_executable_count;
+                }
             }
             exec_inventory.bounded_helper_executable_count += predictor_executables;
             captured_graph_bytes =
@@ -3751,7 +3777,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         };
         if (static_cast<std::size_t>(gpu_serving_cards) != device_configs.size()) throw std::logic_error("Every card of a GPU serving session needs the request for it");
         // All cards do the same with the same pages. So the card with the least memory left gives the size of the session.
+        const auto shadow_req = buildLMHeadShadowAdmissionRequest(profile, device_configs);
         std::size_t left = std::numeric_limits<std::size_t>::max();
+        std::size_t left_with_shadow = std::numeric_limits<std::size_t>::max();
         for (const auto &card : device_configs)
         {
             const auto &other = *card.gpu_serving_request;
@@ -3769,6 +3797,17 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 card_left = card_left > ngram_vram ? (card_left - ngram_vram) : 0u;
             }
             left = std::min(left, card_left);
+            std::size_t card_left_shadow = card_left;
+            for (const auto &p : shadow_req.participants)
+            {
+                if (!card.deviceResource().sameAllocator(p.resource)) continue;
+                const std::size_t weight_credit = p.already_resident ? p.shadow_weight_bytes : 0u;
+                const std::size_t delta = (p.shadow_weight_bytes - weight_credit) + p.shadow_workspace_bytes;
+                const std::size_t reserve = p.already_resident ? delta : (delta + kLMHeadShadowSafetyMarginBytes);
+                card_left_shadow = card_left_shadow > reserve ? (card_left_shadow - reserve) : 0u;
+                break;
+            }
+            left_with_shadow = std::min(left_with_shadow, card_left_shadow);
         }
         const int context = rowOf(cfg).max_seq_len();
         GPUServingGeometry session;
@@ -3806,14 +3845,32 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                                               : GPUServingPages::of(*gpu_serving_attention, request.geometry.page_tokens, cfg.device);
         // Every seat can fill its context, and prompts that nobody runs may use the budget of the prefix cache on the device.
         const bool smallest = request.most_bytes && !*request.most_bytes;
+        const auto stagingPagesFor = [&](std::size_t avail) -> std::uint32_t {
+            if (!request.lower_tier) return 0u;
+            const std::size_t chunk = request.geometry.chunk_tokens / request.geometry.page_tokens;
+            return static_cast<std::uint32_t>(std::clamp(smallest ? chunk : avail / 16 / session.pages.frame_bytes, chunk, std::max(chunk, kMostGPUServingStagingPages)));
+        };
+        if (shadow_req.eligible())
+        {
+            // Keep Track 70 LMHead shadow headroom (slab + workspace + safety margin) out of greedy
+            // KV-pool sizing whenever the card fits both the shadow slab and at least one full context,
+            // preventing session.fit() from starving selectLMHeadShadowAdmission() into Standard1Pass.
+            const std::size_t candidate_left = (request.most_bytes && !smallest)
+                ? std::min(left_with_shadow, *request.most_bytes) : left_with_shadow;
+            auto probe = session;
+            probe.staging_pages = stagingPagesFor(candidate_left);
+            const std::size_t probe_staging = probe.stagingBytes();
+            const auto [least_pages, least_others] = probe.leastBytes();
+            if (candidate_left >= probe_staging && candidate_left - probe_staging >= least_pages + least_others)
+                left = left_with_shadow;
+        }
         if (request.most_bytes && !smallest) left = std::min(left, *request.most_bytes);
         const std::size_t kept = cfg.prefix_cache.enabled ? cfg.prefix_cache.device_budget_bytes / session.pages.frame_bytes : 0;
         std::size_t staging = 0;
         if (request.lower_tier)
         {
             // At least one prompt chunk, and at most a sixteenth of the memory that is left.
-            const std::size_t chunk = request.geometry.chunk_tokens / request.geometry.page_tokens;
-            session.staging_pages = static_cast<std::uint32_t>(std::clamp(smallest ? chunk : left / 16 / session.pages.frame_bytes, chunk, std::max(chunk, kMostGPUServingStagingPages)));
+            session.staging_pages = stagingPagesFor(left);
             staging = session.stagingBytes();
             if (staging >= left)
                 throw PhysicalMemoryCapacityExhausted("The GPU has " + std::to_string(left >> 20) + " MiB left for KV pages, and exchanging pages with RAM takes " +

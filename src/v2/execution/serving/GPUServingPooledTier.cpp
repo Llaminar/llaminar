@@ -198,15 +198,29 @@ bool GPUServingPooledTier::write(int seat, std::uint32_t first, std::uint32_t ro
 void GPUServingPooledTier::writeState(int seat, std::span<const std::uint8_t> image)
 {
     auto &slot = slots_.at(static_cast<std::size_t>(seat));
+    slot.image.reset();
+    if (slot.rows > slot.content.tokens.size()) slot.content.checkpoints.clear();
     PrefixContent own; // Any idle prompt gives up its image for a request that runs.
     own.tokens.resize(slot.rows + 1u);
     state_->collected = image;
     while (!cache_.capture(own, static_cast<int>(slot.rows), seat))
     {
         // Prompts that are being written hold their states until then.
-        if (!cache_.busy()) throw std::runtime_error("the lower tier has no room for the recurrent state of a request");
-        cache_.wait();
-        (void)cache_.poll();
+        if (cache_.busy())
+        {
+            cache_.wait();
+            (void)cache_.poll();
+            continue;
+        }
+        // When every image belongs to running seats, drop this seat's own earlier prompt
+        // boundary (optional cache content) so the seat's latest committed state fits.
+        auto &known = slot.content.checkpoints;
+        if (!known.empty() && known.front().tokens < static_cast<int>(slot.rows))
+        {
+            known.erase(known.begin());
+            continue;
+        }
+        throw std::runtime_error("the lower tier has no room for the recurrent state of a request");
     }
     slot.image = own.checkpoints.front().image;
     if (slot.rows > slot.content.tokens.size()) return;

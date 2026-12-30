@@ -450,8 +450,31 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
         for (auto &r : requests_) if (r.seat >= 0 && !r.opening) command(r);
         ServingWindowResult result;
         std::string error;
-        // A first output that has just been released reaches its client after one step, not after a whole window.
-        const bool ran = device_.run(commands_, std::exchange(releases_first_, false) ? 1u : window_steps_, result, error);
+        // Flush after a single step whenever a first token is releasing, a prompt or tier transfer is active,
+        // or a request is queued/cancelled. Otherwise cap multi-step batching to ~20 ms so streaming ITL and
+        // live admission responsiveness match vLLM while fast/small models still amortize launches.
+        const bool urgent_flush = std::exchange(releases_first_, false) ||
+            std::ranges::any_of(requests_, [](const Request &r) {
+                return r.seat < 0 || r.opening || r.cancelled ||
+                       r.known.phase == Phase::Prompt || r.known.phase == Phase::Leaving || r.known.phase == Phase::Away;
+            });
+        constexpr double kStreamingFlushBudgetMs = 20.0;
+        std::uint32_t steps = urgent_flush ? 1u : window_steps_;
+        if (!urgent_flush && window_steps_ > 1u && last_step_ms_ > 0.0)
+        {
+            const std::uint32_t budget_steps = last_step_ms_ >= kStreamingFlushBudgetMs
+                ? 1u
+                : static_cast<std::uint32_t>(kStreamingFlushBudgetMs / last_step_ms_);
+            steps = std::clamp(budget_steps, 1u, window_steps_);
+        }
+        const auto run_started = std::chrono::steady_clock::now();
+        const bool ran = device_.run(commands_, steps, result, error);
+        if (ran && steps > 0u && (!urgent_flush || steps == 1u))
+        {
+            const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_started).count();
+            const double per_step = run_ms / static_cast<double>(steps);
+            last_step_ms_ = last_step_ms_ > 0.0 ? (0.75 * last_step_ms_ + 0.25 * per_step) : per_step;
+        }
         commands_.clear();
         if (!ran || result.seats.size() != taken_.size() || result.outputs.size() != taken_.size())
         {

@@ -422,7 +422,10 @@ struct CUDAServingWindowDevice::Impl
                     const auto status = recordBodyInput(window, input, shape.rows, false, model.logits, s);
                     return status == cudaSuccess ? recordPairs(window.window, drafts, PairSource::Seats, shape.rows, s) : status;
                 });
-                add(body, {begin, model.capture, draws(model.logits, shape.rows, true)});
+                const auto *draw = model.compact_argmax
+                    ? record("compact argmax", [&](cudaStream_t s) { return recordCompactArgmax(model.logits, at<std::int32_t>("sampled"), s); })
+                    : draws(model.logits, shape.rows, true);
+                add(body, {begin, model.capture, draw});
                 continue;
             }
             // Its tokens, positions and pages are still those of the body before it.
@@ -471,10 +474,25 @@ CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IW
         std::size_t bytes = 0, all = 0;
         return cudaMemGetInfo(&bytes, &all) == cudaSuccess ? bytes : 0u;
     };
-    const std::size_t before = free();
+    const auto nonGraphMaterialized = [&] {
+        std::size_t bytes = 0;
+        if (!impl_->authority) return bytes;
+        const auto dev = DeviceId::cuda(impl_->ordinal);
+        for (const auto &row : impl_->authority->rankAttestation())
+            if (row.identity.device == dev && row.owner != PhysicalMemoryOwner::NativeGraphExecutable)
+                bytes += row.totalMaterializedNewBytes();
+        return bytes;
+    };
+    const std::size_t before = free(), non_graph_before = nonGraphMaterialized();
     impl_->source = &source;
     impl_->capture(source);
-    if (const std::size_t after = free(); after < before) impl_->graph_bytes = before - after;
+    const std::size_t after = free(), non_graph_after = nonGraphMaterialized();
+    if (after < before)
+    {
+        const std::size_t delta = before - after;
+        const std::size_t non_graph_delta = non_graph_after > non_graph_before ? (non_graph_after - non_graph_before) : 0u;
+        impl_->graph_bytes = delta > non_graph_delta ? (delta - non_graph_delta) : 0u;
+    }
 }
 CUDAServingWindowDevice::~CUDAServingWindowDevice() = default;
 const GPUServingGeometry &CUDAServingWindowDevice::geometry() const { return impl_->g; }

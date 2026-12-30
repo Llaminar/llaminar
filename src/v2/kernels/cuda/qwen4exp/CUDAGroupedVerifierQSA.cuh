@@ -2078,7 +2078,8 @@ namespace llaminar2::cuda::grouped_verifier_qsa
     void cudaGroupedVerifierQSAPreKernel(const __grid_constant__ GroupedVerifierQSAPreInvocation inv)
     {
         constexpr bool kCompat = (Mode == VerifierQSACodebookMode::GeneralCompat);
-        constexpr uint8_t kHcUpCb = (Mode == VerifierQSACodebookMode::Q6Fast_HC6) ? 8u : 19u;
+        constexpr bool kQ4All = (Mode == VerifierQSACodebookMode::Q4AllFast);
+        constexpr uint8_t kHcUpCb = (Mode == VerifierQSACodebookMode::Q6Fast_HC6) ? 8u : (kQ4All ? 5u : 19u);
         constexpr uint8_t kProjCb =
             (Mode == VerifierQSACodebookMode::Q8Only) ? 19u :
             (Mode == VerifierQSACodebookMode::Q6Fast || Mode == VerifierQSACodebookMode::Q6Fast_HC6) ? 8u :
@@ -2189,7 +2190,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 (inv.hc_injection.encoding == WeightEncoding::NativeQuantised);
             const bool bm_p1 =
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                (live_rows >= 2) && (inv.hidden == 2048 || inv.hidden == 2560) && !has_quant_inj_p1 &&
+                (!kQ4All) && (live_rows >= 2) && (inv.hidden == 2048 || inv.hidden == 2560) && !has_quant_inj_p1 &&
                 ((reinterpret_cast<std::uintptr_t>(inv.trunk_out) & 15u) == 0u) &&
                 (!inv.has_previous_write ||
                  (((reinterpret_cast<std::uintptr_t>(inv.prev_write_residual) & 15u) == 0u) &&
@@ -2236,7 +2237,33 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 (hd_kb >= 8u) && ((static_cast<unsigned>(inv.low_rank) & 15u) == 0u) &&
                 (hd_kb <= hd_slots0 + hd_slots1 + hd_slots2 + hd_slots3) && (num_ctas >= 1);
 
-            if constexpr (!kCompat)
+            if constexpr (kQ4All)
+            {
+                const unsigned down_tasks = (static_cast<unsigned>(inv.low_rank) + 31u) >> 5;
+#pragma unroll 1
+                for (unsigned task = static_cast<unsigned>(cta_id); task < inj_tasks + down_tasks; task += static_cast<unsigned>(num_ctas))
+                {
+                    if (task < inj_tasks)
+                    {
+                        if (has_float_inj)
+                            grouped_verifier::verifierFloatingRowProjection(
+                                inv.normalized_out, inv.hc_injection.floating_weights,
+                                static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                                inv.injection_out, live_rows, 4, inv.hidden * 4, sh.proj,
+                                static_cast<int>(task), 4);
+                        else
+                            grouped_verifier::verifierProjectTile32<19, false, false>(
+                                inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
+                    }
+                    else
+                    {
+                        const unsigned tile = task - inj_tasks;
+                        grouped_verifier::verifierProjectTile32<5, false, false>(
+                            inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
+                    }
+                }
+            }
+            else if constexpr (!kCompat)
             {
                 detail::fastPhaseHCDown16ColLdm(
                     inv.hc_down, live_rows, inv.row_capacity, bm_p1, inv.hidden, inv.low_rank,
@@ -2304,7 +2331,13 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             auto *down_p_sc    = reinterpret_cast<float *>(sb + inv.scratch_off[3]);
             auto *down_r_codes = reinterpret_cast<int8_t *>(sb + inv.scratch_off[4]);
             auto *down_r_sc    = reinterpret_cast<float *>(sb + inv.scratch_off[5]);
-            if constexpr (!kCompat)
+            if constexpr (kQ4All)
+            {
+                retained_prefill::phasePrefillHCDownSiluTwoTerm(
+                    live_rows, inv.low_rank, inv.hc_down.output, inv.activated_down_out,
+                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas);
+            }
+            else if constexpr (!kCompat)
             {
                 detail::fastHCDownReduce2BufSiluTwoTerm(
                     sh, live_rows, inv.low_rank, hd_kb,
@@ -2671,16 +2704,24 @@ namespace llaminar2::cuda::grouped_verifier_qsa
 #pragma unroll 1
                             for (unsigned tile = cta_b; tile < tot_b; tile += gd2)
                             {
+                                const VerifierProjection *p_ref = &inv.qsa_query_quant;
+                                unsigned col_b = (tile - key_end) << 4;
                                 if (tile < wk_tiles)
-                                    grouped_verifier::verifierDenseTile16Kb16LdmTmma<kProjCb, false>(
-                                        inv.wk, tile << 4, lr2, mc, ms, sh.proj);
+                                {
+                                    p_ref = &inv.wk;
+                                    col_b = tile << 4;
+                                }
                                 else if (tile < kv_end)
-                                    grouped_verifier::verifierDenseTile16Kb16LdmTmma<kProjCb, false>(
-                                        inv.wv, (tile - wk_tiles) << 4, lr2, mc, ms, sh.proj);
+                                {
+                                    p_ref = &inv.wv;
+                                    col_b = (tile - wk_tiles) << 4;
+                                }
                                 else if (tile < key_end)
-                                    run_rm_idx(inv.qsa_key_quant, (tile - kv_end) << 4);
-                                else
-                                    run_rm_idx(inv.qsa_query_quant, (tile - key_end) << 4);
+                                {
+                                    p_ref = &inv.qsa_key_quant;
+                                    col_b = (tile - kv_end) << 4;
+                                }
+                                run_rm_idx(*p_ref, col_b);
                                 __syncthreads();
                             }
                         }
