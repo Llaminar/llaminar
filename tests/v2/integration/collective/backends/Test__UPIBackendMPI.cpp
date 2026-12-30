@@ -863,4 +863,119 @@ namespace llaminar2::test
         }
     }
 
+    TEST_F(Test__UPIBackendMPI, AllReduceFP32HalfWirePrecision_BitExactParityOverflowSafetyAndAllgatherv)
+    {
+        if (world_size_ < 2)
+        {
+            GTEST_SKIP() << "Requires at least 2 MPI ranks";
+        }
+        ASSERT_NE(backend_, nullptr);
+
+        // 1. FP16 and BF16 wire precision across tail, medium, and >2 MiB pipelined sizes.
+        for (const CollectiveDataType wire_dtype : {CollectiveDataType::FLOAT16, CollectiveDataType::BFLOAT16})
+        {
+            const float rel_tol = (wire_dtype == CollectiveDataType::FLOAT16) ? 2.5e-3f : 1.5e-2f;
+            for (const size_t count : {size_t{37}, size_t{4097}, size_t{1100000}})
+            {
+                std::vector<float> buf(count);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const float base = static_cast<float>((static_cast<int>(i % 97) - 48)) * 0.125f;
+                    buf[i] = base + static_cast<float>(world_rank_ + 1) * 0.375f;
+                }
+                // Inject overflow-free sum stress (each rank = 40000 -> sum = 40000*P > 65504 in FP32)
+                // and outlier clamping stress (100000 clamps cleanly in FP16 without Inf/NaN).
+                buf[0] = 40000.0f;
+                buf[1] = -40000.0f;
+                buf[2] = 100000.0f;
+                buf[3] = -100000.0f;
+
+                ASSERT_TRUE(backend_->allreduceFP32WithWirePrecision(
+                    buf.data(), count, wire_dtype, CollectiveOp::ALLREDUCE_SUM));
+
+                // 0-ULP bit-exact cross-rank agreement: compare every rank's FP32 result against rank 0.
+                std::vector<float> rank0_ref(count);
+                if (world_rank_ == 0)
+                    rank0_ref = buf;
+                ASSERT_EQ(MPI_Bcast(rank0_ref.data(), static_cast<int>(count), MPI_FLOAT, 0, MPI_COMM_WORLD),
+                          MPI_SUCCESS);
+                ASSERT_EQ(std::memcmp(buf.data(), rank0_ref.data(), count * sizeof(float)), 0)
+                    << "0-ULP cross-rank mismatch for wire_dtype=" << static_cast<int>(wire_dtype)
+                    << " count=" << count;
+
+                // Overflow-free FP32 accumulation check: 40000 * P must stay finite within 1 wire-ULP/rank.
+                const float large_tol = (wire_dtype == CollectiveDataType::FLOAT16 ? 32.0f : 256.0f) *
+                                        static_cast<float>(world_size_);
+                EXPECT_NEAR(buf[0], 40000.0f * static_cast<float>(world_size_), large_tol);
+                EXPECT_NEAR(buf[1], -40000.0f * static_cast<float>(world_size_), large_tol);
+                EXPECT_TRUE(std::isfinite(buf[2]));
+                EXPECT_TRUE(std::isfinite(buf[3]));
+                if (wire_dtype == CollectiveDataType::FLOAT16)
+                {
+                    EXPECT_FLOAT_EQ(buf[2], 65504.0f * static_cast<float>(world_size_));
+                    EXPECT_FLOAT_EQ(buf[3], -65504.0f * static_cast<float>(world_size_));
+                }
+                else
+                {
+                    EXPECT_NEAR(buf[2], 100000.0f * static_cast<float>(world_size_), 1024.0f * world_size_);
+                    EXPECT_NEAR(buf[3], -100000.0f * static_cast<float>(world_size_), 1024.0f * world_size_);
+                }
+
+                // Accuracy check on normal activation entries.
+                const size_t check_n = std::min(count, size_t{256});
+                for (size_t i = 4; i < check_n; ++i)
+                {
+                    const float base = static_cast<float>((static_cast<int>(i % 97) - 48)) * 0.125f;
+                    float exact = 0.0f;
+                    for (int r = 0; r < world_size_; ++r)
+                        exact += base + static_cast<float>(r + 1) * 0.375f;
+                    EXPECT_NEAR(buf[i], exact, std::max(1e-2f, std::abs(exact) * rel_tol));
+                }
+            }
+        }
+
+        // 2. Native half-precision allreduce (FP16 & BF16) bit-exact rank agreement.
+        for (const CollectiveDataType dtype : {CollectiveDataType::FLOAT16, CollectiveDataType::BFLOAT16})
+        {
+            constexpr size_t kHalfCount = 1031;
+            std::vector<uint16_t> hbuf(kHalfCount);
+            // 0x3C00 = 1.0 in FP16, 0x3F80 = 1.0 in BF16.
+            const uint16_t one_bits = (dtype == CollectiveDataType::FLOAT16) ? 0x3C00u : 0x3F80u;
+            std::fill(hbuf.begin(), hbuf.end(), one_bits);
+            ASSERT_TRUE(backend_->allreduce(hbuf.data(), kHalfCount, dtype, CollectiveOp::ALLREDUCE_SUM));
+
+            std::vector<uint16_t> ref(kHalfCount);
+            if (world_rank_ == 0)
+                ref = hbuf;
+            ASSERT_EQ(MPI_Bcast(ref.data(), static_cast<int>(kHalfCount), MPI_UINT16_T, 0, MPI_COMM_WORLD),
+                      MPI_SUCCESS);
+            EXPECT_EQ(hbuf, ref);
+        }
+
+        // 3. Multi-rank (2..4) 1-hop direct P2P allgatherv with uneven per-rank counts.
+        std::vector<int> recv_counts(static_cast<size_t>(world_size_), 0);
+        std::vector<int> displs(static_cast<size_t>(world_size_), 0);
+        int total_elems = 0;
+        for (int r = 0; r < world_size_; ++r)
+        {
+            recv_counts[static_cast<size_t>(r)] = (r + 1) * 137;
+            displs[static_cast<size_t>(r)] = total_elems;
+            total_elems += recv_counts[static_cast<size_t>(r)];
+        }
+        const size_t my_count = static_cast<size_t>(recv_counts[static_cast<size_t>(world_rank_)]);
+        std::vector<float> send_v(my_count);
+        for (size_t i = 0; i < my_count; ++i)
+            send_v[i] = static_cast<float>(world_rank_ * 10000 + static_cast<int>(i));
+        std::vector<float> recv_v(static_cast<size_t>(total_elems), -1.0f);
+        ASSERT_TRUE(backend_->allgatherv(
+            send_v.data(), my_count, recv_v.data(), recv_counts, displs, CollectiveDataType::FLOAT32));
+        for (int r = 0; r < world_size_; ++r)
+        {
+            const int cnt = recv_counts[static_cast<size_t>(r)];
+            const int off = displs[static_cast<size_t>(r)];
+            for (int i = 0; i < cnt; ++i)
+                EXPECT_FLOAT_EQ(recv_v[static_cast<size_t>(off + i)], static_cast<float>(r * 10000 + i));
+        }
+    }
+
 } // namespace llaminar2::test

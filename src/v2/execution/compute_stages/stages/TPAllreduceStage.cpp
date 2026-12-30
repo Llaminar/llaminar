@@ -192,9 +192,15 @@ namespace llaminar2
             if (params.live_rows && params.live_rows->payload() == NativeRowPayload::PackedBF16Sum)
                 return "bf16";
             const std::string requested_precision = requestedTransportPrecision(params);
-            // Host TP has a native FP32 tensor contract and does not consume
-            // the GPU transport selector. Its BOM must report the actual type.
-            if (!params.device_id.is_gpu())
+            const bool global_cpu_tp =
+                !params.device_id.is_gpu() &&
+                params.tp_ctx &&
+                params.tp_ctx->scope() == TPScope::GLOBAL &&
+                params.tp_ctx->degree() > 1;
+            // Rank-local and intra-node shared-memory CPU TP stay native FP32;
+            // cross-node GLOBAL CPU TP uses SIMD FP16/BF16 wire transport to halve
+            // network bandwidth while accumulating in canonical FP32 rank order.
+            if (!params.device_id.is_gpu() && !global_cpu_tp)
                 return "fp32";
             const size_t logical_row_elements =
                 params.tensor ? params.tensor->cols() : 0;
@@ -203,6 +209,18 @@ namespace llaminar2
                 switch (params.tensor->native_type())
                 {
                 case TensorType::FP32:
+                    if (global_cpu_tp)
+                    {
+                        const size_t decision_elements =
+                            batchInvariantAllreduceDecisionElements(
+                                effective_count, logical_row_elements);
+                        if ((requested_precision == "fp16" || requested_precision == "bf16") &&
+                            decision_elements >= debugEnv().allreduce_fp16_min_elements)
+                        {
+                            return requested_precision;
+                        }
+                        return "fp32";
+                    }
                     // Mirror LocalTPContext's exact conversion gate: only FP16
                     // narrows an FP32 sum on GPU; explicit "bf16" submits FP32.
                     return std::string(resolvedFP32SumTransportPrecision(
@@ -239,7 +257,8 @@ namespace llaminar2
                 effectiveTransportPrecision(params, effective_count);
             if (params.live_rows && params.live_rows->payload() == NativeRowPayload::PackedBF16Sum)
                 return sizeof(std::uint16_t);
-            if (transport_precision == "fp16" && params.tensor &&
+            if ((transport_precision == "fp16" || transport_precision == "bf16") &&
+                params.tensor &&
                 params.tensor->native_type() == TensorType::FP32)
             {
                 return sizeof(uint16_t);
@@ -537,16 +556,39 @@ namespace llaminar2
         return h ? h : 1;
     }
 
+    void TPAllreduceStage::prepareForRetainedTeam(IDeviceContext *ctx)
+    {
+        (void)ctx;
+        cached_cpu_allreduce_data_ = nullptr;
+        cached_cpu_allreduce_count_ = 0;
+        cached_cpu_allreduce_precision_.clear();
+        if (cpuRetainedTeamMode() == CPURetainedTeamMode::MasterSingle &&
+            params_.tensor && params_.tensor->native_type() == TensorType::FP32 &&
+            params_.tp_ctx && params_.tp_ctx->degree() > 1)
+        {
+            const size_t cnt = (params_.count > 0) ? params_.count : params_.tensor->numel();
+            if (cnt > 0 && cnt <= params_.tensor->numel())
+            {
+                cached_cpu_allreduce_data_ = params_.tensor->mutable_data();
+                cached_cpu_allreduce_count_ = cnt;
+                cached_cpu_allreduce_precision_ = effectiveTransportPrecision(params_, cnt);
+            }
+        }
+    }
+
     bool TPAllreduceStage::execute(IDeviceContext *ctx)
     {
-        // Zero-allocation fast path for small CPU ShmemSpin allreduces inside a retained decode team.
+        // Zero-allocation fast path for CPU allreduces inside a retained team.
         if (cached_cpu_allreduce_data_ != nullptr &&
             !debugEnv().skip_allreduce &&
             !debugEnv().tp_collective_contract_trace &&
             !PerfStatsCollector::isDomainEnabled("tp_allreduce_bom") &&
             !KernelProfiler::isEnabled())
         {
-            if (params_.tp_ctx->allreduceFloats(cached_cpu_allreduce_data_, cached_cpu_allreduce_count_))
+            if (params_.tp_ctx->allreduceFloatsWithPrecision(
+                    cached_cpu_allreduce_data_,
+                    cached_cpu_allreduce_count_,
+                    cached_cpu_allreduce_precision_))
                 return true;
         }
 
@@ -787,13 +829,14 @@ namespace llaminar2
             }
             else
             {
-                success = params_.tp_ctx->allreduce(params_.tensor, params_.stage_name, effective_count);
+                success = params_.tp_ctx->allreduceWithPrecision(
+                    params_.tensor, params_.stage_name, effective_count, transport_precision);
             }
         }
         else
         {
-            // Fall back to no-stage-name overload (uses tensor->numel())
-            success = params_.tp_ctx->allreduce(params_.tensor);
+            success = params_.tp_ctx->allreduceWithPrecision(
+                params_.tensor, "", effective_count, transport_precision);
         }
 
         if (!success)

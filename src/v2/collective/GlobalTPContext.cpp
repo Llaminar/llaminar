@@ -788,6 +788,130 @@ namespace llaminar2
         return backend_->allreduce(data, count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM);
     }
 
+    namespace
+    {
+        CollectiveDataType wireDataTypeForGlobalAllreducePrecision(const std::string &precision) noexcept
+        {
+            if (precision == "fp16" || precision == "f16")
+                return CollectiveDataType::FLOAT16;
+            if (precision == "bf16")
+                return CollectiveDataType::BFLOAT16;
+            return CollectiveDataType::FLOAT32;
+        }
+    } // namespace
+
+    bool GlobalTPContext::allreduceWithPrecision(
+        TensorBase *tensor,
+        const std::string &stage_name,
+        size_t count,
+        const std::string &precision)
+    {
+        const CollectiveDataType wire_dtype = wireDataTypeForGlobalAllreducePrecision(precision);
+        if (wire_dtype == CollectiveDataType::FLOAT32)
+            return allreduce(tensor, stage_name, count);
+
+        if (isAbortRequested())
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - abort already requested for domain " << domain_id_);
+            return false;
+        }
+        if (!tensor)
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - tensor is null");
+            return false;
+        }
+        if (!backend_)
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - backend not initialized");
+            return false;
+        }
+        float *data = tensor->mutable_data();
+        if (!data)
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - tensor has no mutable FP32 data");
+            return false;
+        }
+        const size_t tensor_numel = tensor->numel();
+        const size_t effective_count = (count > 0) ? count : tensor_numel;
+        if (effective_count > tensor_numel)
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - effective_count=" << effective_count
+                                                                                   << " exceeds tensor numel=" << tensor_numel);
+            return false;
+        }
+        if (effective_count == 0)
+            return true;
+
+        const uint64_t sequence =
+            allreduce_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const char *const diagnostic_stage =
+            stage_name.empty() ? "(none)" : stage_name.c_str();
+        if (debugEnv().tp_collective_contract_trace)
+        {
+            LOG_DEBUG("[TP_COLLECTIVE_CONTRACT] event=globaltp_allreduce_enter"
+                      << " domain=" << domain_id_
+                      << " rank=" << my_rank_in_domain_
+                      << " sequence=" << sequence
+                      << " stage=" << diagnostic_stage
+                      << " count=" << effective_count
+                      << " wire_precision=" << precision
+                      << " backend=" << backend_->name());
+        }
+
+        bool success = false;
+        if (auto *upi = dynamic_cast<UPICollectiveBackend *>(backend_.get()))
+        {
+            success = upi->allreduceFP32WithWirePrecision(
+                data, effective_count, wire_dtype, CollectiveOp::ALLREDUCE_SUM);
+        }
+        else
+        {
+            success = backend_->allreduce(
+                data, effective_count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM);
+        }
+        if (debugEnv().tp_collective_contract_trace)
+        {
+            LOG_DEBUG("[TP_COLLECTIVE_CONTRACT] event=globaltp_allreduce_exit"
+                      << " domain=" << domain_id_
+                      << " rank=" << my_rank_in_domain_
+                      << " sequence=" << sequence
+                      << " stage=" << diagnostic_stage
+                      << " count=" << effective_count
+                      << " wire_precision=" << precision
+                      << " backend=" << backend_->name()
+                      << " success=" << (success ? "true" : "false"));
+        }
+        return success;
+    }
+
+    bool GlobalTPContext::allreduceFloatsWithPrecision(
+        float *data,
+        size_t count,
+        const std::string &precision)
+    {
+        const CollectiveDataType wire_dtype = wireDataTypeForGlobalAllreducePrecision(precision);
+        if (wire_dtype == CollectiveDataType::FLOAT32)
+            return allreduceFloats(data, count);
+        if (isAbortRequested())
+        {
+            LOG_ERROR("GlobalTPContext::allreduceFloatsWithPrecision - abort already requested for domain " << domain_id_);
+            return false;
+        }
+        if (!backend_ || (count > 0 && !data))
+        {
+            LOG_ERROR("GlobalTPContext::allreduceFloatsWithPrecision - invalid backend or buffer for domain " << domain_id_);
+            return false;
+        }
+        if (count == 0)
+            return true;
+        if (auto *upi = dynamic_cast<UPICollectiveBackend *>(backend_.get()))
+        {
+            return upi->allreduceFP32WithWirePrecision(
+                data, count, wire_dtype, CollectiveOp::ALLREDUCE_SUM);
+        }
+        return backend_->allreduce(data, count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM);
+    }
+
     bool GlobalTPContext::broadcast(TensorBase *tensor, int source_index)
     {
         if (isAbortRequested())

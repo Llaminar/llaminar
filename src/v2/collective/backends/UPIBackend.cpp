@@ -714,49 +714,54 @@ namespace llaminar2
         MPI_Datatype mpi_dtype = toMPIDatatype(dtype);
         const size_t elem_bytes = collectiveElementBytes(dtype);
 
-        if (domain_size_ == 2 && p2p_comm_ != MPI_COMM_NULL &&
-            recv_counts.size() == 2u && displacements.size() == 2u &&
+        if (domain_size_ >= 2 && domain_size_ <= kMaxDirectP2PRanks && p2p_comm_ != MPI_COMM_NULL &&
+            recv_counts.size() == static_cast<size_t>(domain_size_) &&
+            displacements.size() == static_cast<size_t>(domain_size_) &&
             send_count <= static_cast<size_t>(std::numeric_limits<int>::max()))
         {
-            const int peer = 1 - domain_rank_;
-            const int peer_count = recv_counts[static_cast<size_t>(peer)];
-            const int my_disp = displacements[static_cast<size_t>(domain_rank_)];
-            const int peer_disp = displacements[static_cast<size_t>(peer)];
             auto *recv_bytes = static_cast<uint8_t *>(recv_buf);
+            const int my_disp = displacements[static_cast<size_t>(domain_rank_)];
             uint8_t *my_dst = recv_bytes + static_cast<size_t>(my_disp) * elem_bytes;
-            uint8_t *peer_dst = recv_bytes + static_cast<size_t>(peer_disp) * elem_bytes;
             const int timeout_ms =
                 collective_timeout_policy::effectiveCollectTimeoutMs(
                     debugEnv().tp_collect_timeout_ms);
-            MPI_Request reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+            std::array<MPI_Request, 2u * static_cast<size_t>(kMaxDirectP2PRanks)> reqs{};
             int nreqs = 0;
-            if (peer_count > 0)
+            for (int peer = 0; peer < domain_size_; ++peer)
             {
-                const int rc = MPI_Irecv(
-                    peer_dst, peer_count, mpi_dtype, peer, kTagAllgatherv2Rank, p2p_comm_, &reqs[nreqs++]);
-                if (rc != MPI_SUCCESS)
+                if (peer == domain_rank_)
+                    continue;
+                const int peer_count = recv_counts[static_cast<size_t>(peer)];
+                const int peer_disp = displacements[static_cast<size_t>(peer)];
+                if (peer_count > 0)
                 {
-                    last_error_ = "2-rank P2P allgatherv irecv failed with code " + std::to_string(rc);
-                    LOG_ERROR("UPICollectiveBackend::allgatherv - " << last_error_);
-                    return false;
+                    uint8_t *peer_dst = recv_bytes + static_cast<size_t>(peer_disp) * elem_bytes;
+                    const int rc = MPI_Irecv(
+                        peer_dst, peer_count, mpi_dtype, peer, kTagAllgatherv2Rank, p2p_comm_, &reqs[nreqs++]);
+                    if (rc != MPI_SUCCESS)
+                    {
+                        last_error_ = "Small-rank P2P allgatherv irecv failed with code " + std::to_string(rc);
+                        LOG_ERROR("UPICollectiveBackend::allgatherv - " << last_error_);
+                        return false;
+                    }
+                }
+                if (send_count > 0)
+                {
+                    const int rc = MPI_Isend(
+                        send_buf, static_cast<int>(send_count), mpi_dtype, peer, kTagAllgatherv2Rank, p2p_comm_, &reqs[nreqs++]);
+                    if (rc != MPI_SUCCESS)
+                    {
+                        last_error_ = "Small-rank P2P allgatherv isend failed with code " + std::to_string(rc);
+                        LOG_ERROR("UPICollectiveBackend::allgatherv - " << last_error_);
+                        return false;
+                    }
                 }
             }
-            if (send_count > 0)
-            {
-                const int rc = MPI_Isend(
-                    send_buf, static_cast<int>(send_count), mpi_dtype, peer, kTagAllgatherv2Rank, p2p_comm_, &reqs[nreqs++]);
-                if (rc != MPI_SUCCESS)
-                {
-                    last_error_ = "2-rank P2P allgatherv isend failed with code " + std::to_string(rc);
-                    LOG_ERROR("UPICollectiveBackend::allgatherv - " << last_error_);
-                    return false;
-                }
-                if (send_buf != my_dst)
-                    std::memmove(my_dst, send_buf, send_count * elem_bytes);
-            }
+            if (send_count > 0 && send_buf != my_dst)
+                std::memmove(my_dst, send_buf, send_count * elem_bytes);
             if (nreqs > 0 &&
                 !waitForCollectiveRequests(
-                    reqs, nreqs, timeout_ms, "MPI_Irecv/Isend(allgatherv2)",
+                    reqs.data(), nreqs, timeout_ms, "MPI_Irecv/Isend(allgatherv_p2p)",
                     domain_rank_, domain_size_, send_count, last_error_))
             {
                 return false;
@@ -1138,12 +1143,14 @@ namespace llaminar2
     }
 
     // =========================================================================
-    // Half-Precision Allreduce (allgather + local FP32 reduce)
+    // Half-Precision Wire Transport & Allreduce (SIMD FP16/BF16 + FP32 Reduce)
     // =========================================================================
 
     namespace
     {
-        // BF16 ↔ FP32: upper 16 bits of IEEE-754 float
+        constexpr float kFP16MaxFinite = 65504.0f;
+
+        // BF16 ↔ FP32: upper 16 bits of IEEE-754 float (exact RNE rounding on narrow)
         inline float upi_bf16_to_float(uint16_t bf)
         {
             uint32_t f = static_cast<uint32_t>(bf) << 16;
@@ -1156,10 +1163,13 @@ namespace llaminar2
         {
             uint32_t bits;
             std::memcpy(&bits, &val, sizeof(float));
-            return static_cast<uint16_t>(bits >> 16); // truncation
+            if ((bits & 0x7FFFFFFFu) > 0x7F800000u)
+                return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+            bits += 0x7FFFu + ((bits >> 16) & 1u);
+            return static_cast<uint16_t>(bits >> 16);
         }
 
-        // FP16 ↔ FP32: software IEEE-754 half-precision
+        // FP16 ↔ FP32: software IEEE-754 half-precision (exact RNE)
         inline float upi_fp16_to_float(uint16_t h)
         {
             uint32_t sign = static_cast<uint32_t>(h >> 15) << 31;
@@ -1193,8 +1203,12 @@ namespace llaminar2
             return result;
         }
 
-        inline uint16_t upi_float_to_fp16(float val)
+        inline uint16_t upi_float_to_fp16_clamped(float val)
         {
+            if (val > kFP16MaxFinite)
+                val = kFP16MaxFinite;
+            else if (val < -kFP16MaxFinite)
+                val = -kFP16MaxFinite;
             uint32_t bits;
             std::memcpy(&bits, &val, sizeof(float));
             uint32_t sign = (bits >> 16) & 0x8000u;
@@ -1235,78 +1249,390 @@ namespace llaminar2
             }
             return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
         }
-    } // anonymous namespace
 
-    bool UPICollectiveBackend::allreduceHalfPrecision(
-        void *buffer, size_t count, CollectiveDataType dtype, CollectiveOp op)
-    {
-        // Step 1: Allgather raw half-precision data from all ranks
-        // (MPI_Allgather with MPI_UINT16_T is safe — just raw byte transport)
-        std::vector<uint16_t> gathered(count * static_cast<size_t>(domain_size_));
-
-        int result = MPI_Allgather(
-            buffer,
-            static_cast<int>(count),
-            MPI_UINT16_T,
-            gathered.data(),
-            static_cast<int>(count),
-            MPI_UINT16_T,
-            domain_comm_);
-
-        if (result != MPI_SUCCESS)
+        // Narrow FP32 -> FP16/BF16 with hardware SIMD (clamping finite FP16 inputs to +-65504
+        // to prevent Inf/NaN poisoning on activation outliers while leaving [-65504, 65504] exact).
+        void convertFloatToHalfSIMD(
+            const float *src,
+            uint16_t *dst,
+            size_t count,
+            CollectiveDataType wire_dtype) noexcept
         {
-            last_error_ = "MPI_Allgather (half-precision allreduce) failed with code " + std::to_string(result);
-            LOG_ERROR("UPICollectiveBackend::allreduceHalfPrecision - " << last_error_);
-            return false;
+            const bool is_bf16 = (wire_dtype == CollectiveDataType::BFLOAT16);
+            size_t i = 0;
+#if defined(__AVX512F__)
+            if (is_bf16)
+            {
+                const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+                const __m512i inf_bits = _mm512_set1_epi32(0x7F800000);
+                const __m512i round_bias = _mm512_set1_epi32(0x7FFF);
+                const __m512i one = _mm512_set1_epi32(1);
+                const __m512i qnan_bit = _mm512_set1_epi32(0x0040);
+                for (; i + 16 <= count; i += 16)
+                {
+                    const __m512i bits = _mm512_castps_si512(_mm512_loadu_ps(src + i));
+                    const __mmask16 nan_mask = _mm512_cmpgt_epu32_mask(
+                        _mm512_and_si512(bits, abs_mask), inf_bits);
+                    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), one);
+                    const __m512i rounded = _mm512_srli_epi32(
+                        _mm512_add_epi32(bits, _mm512_add_epi32(round_bias, lsb)), 16);
+                    const __m512i nan_val = _mm512_or_si512(_mm512_srli_epi32(bits, 16), qnan_bit);
+                    const __m512i out32 = _mm512_mask_mov_epi32(rounded, nan_mask, nan_val);
+                    _mm256_storeu_si256(
+                        reinterpret_cast<__m256i *>(dst + i), _mm512_cvtepi32_epi16(out32));
+                }
+            }
+            else
+            {
+                const __m512 lo = _mm512_set1_ps(-kFP16MaxFinite);
+                const __m512 hi = _mm512_set1_ps(kFP16MaxFinite);
+                for (; i + 16 <= count; i += 16)
+                {
+                    const __m512 v = _mm512_loadu_ps(src + i);
+                    const __m512 clamped = _mm512_min_ps(hi, _mm512_max_ps(lo, v));
+                    const __m256i h = _mm512_cvtps_ph(clamped, _MM_FROUND_TO_NEAREST_INT);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), h);
+                }
+            }
+#elif defined(__AVX2__) && defined(__F16C__)
+            if (is_bf16)
+            {
+                const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+                const __m256i inf_bits = _mm256_set1_epi32(0x7F800000);
+                const __m256i round_bias = _mm256_set1_epi32(0x7FFF);
+                const __m256i one = _mm256_set1_epi32(1);
+                const __m256i qnan_bit = _mm256_set1_epi32(0x0040);
+                for (; i + 8 <= count; i += 8)
+                {
+                    const __m256i bits = _mm256_castps_si256(_mm256_loadu_ps(src + i));
+                    const __m256i nan_mask = _mm256_cmpgt_epi32(
+                        _mm256_and_si256(bits, abs_mask), inf_bits);
+                    const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(bits, 16), one);
+                    const __m256i rounded = _mm256_srli_epi32(
+                        _mm256_add_epi32(bits, _mm256_add_epi32(round_bias, lsb)), 16);
+                    const __m256i nan_val = _mm256_or_si256(_mm256_srli_epi32(bits, 16), qnan_bit);
+                    const __m256i out32 = _mm256_blendv_epi8(rounded, nan_val, nan_mask);
+                    const __m256i packed = _mm256_packus_epi32(out32, out32);
+                    const __m256i perm = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
+                    _mm_storeu_si128(
+                        reinterpret_cast<__m128i *>(dst + i), _mm256_castsi256_si128(perm));
+                }
+            }
+            else
+            {
+                const __m256 lo = _mm256_set1_ps(-kFP16MaxFinite);
+                const __m256 hi = _mm256_set1_ps(kFP16MaxFinite);
+                for (; i + 8 <= count; i += 8)
+                {
+                    const __m256 v = _mm256_loadu_ps(src + i);
+                    const __m256 clamped = _mm256_min_ps(hi, _mm256_max_ps(lo, v));
+                    const __m128i h = _mm256_cvtps_ph(clamped, _MM_FROUND_TO_NEAREST_INT);
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), h);
+                }
+            }
+#endif
+            if (is_bf16)
+            {
+                for (; i < count; ++i)
+                    dst[i] = upi_float_to_bf16(src[i]);
+            }
+            else
+            {
+                for (; i < count; ++i)
+                    dst[i] = upi_float_to_fp16_clamped(src[i]);
+            }
         }
 
-        // Step 2: Local reduce in FP32 for precision
-        auto *out = static_cast<uint16_t *>(buffer);
-        const bool is_bf16 = (dtype == CollectiveDataType::BFLOAT16);
-
-        // Convert first rank's data to FP32 accumulator
-        std::vector<float> acc(count);
-        const uint16_t *rank0 = gathered.data();
-        for (size_t i = 0; i < count; ++i)
+        // Widen P half-precision rank slices and reduce in canonical rank order (0..P-1)
+        // directly into FP32 dst. Reading every rank (including self) from its narrowed
+        // 16-bit slice guarantees 0-ULP bit-exact cross-rank agreement and overflow-free sums.
+        void reduceHalfRanksToFloatOrdered(
+            float *dst,
+            const uint16_t *const *rank_ptrs,
+            int num_ranks,
+            size_t count,
+            CollectiveDataType wire_dtype,
+            CollectiveOp op) noexcept
         {
-            acc[i] = is_bf16 ? upi_bf16_to_float(rank0[i]) : upi_fp16_to_float(rank0[i]);
-        }
-
-        // Accumulate remaining ranks in FP32
-        for (int r = 1; r < domain_size_; ++r)
-        {
-            const uint16_t *rank_data = gathered.data() + static_cast<size_t>(r) * count;
+            const bool is_bf16 = (wire_dtype == CollectiveDataType::BFLOAT16);
+            size_t i = 0;
+#if defined(__AVX512F__)
+            auto loadWiden16 = [is_bf16](const uint16_t *ptr) noexcept -> __m512 {
+                const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ptr));
+                if (is_bf16)
+                    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16));
+                return _mm512_cvtph_ps(h);
+            };
             if (op == CollectiveOp::ALLREDUCE_SUM)
             {
-                for (size_t i = 0; i < count; ++i)
-                    acc[i] += is_bf16 ? upi_bf16_to_float(rank_data[i]) : upi_fp16_to_float(rank_data[i]);
+                for (; i + 16 <= count; i += 16)
+                {
+                    __m512 acc = loadWiden16(rank_ptrs[0] + i);
+                    for (int r = 1; r < num_ranks; ++r)
+                        acc = _mm512_add_ps(acc, loadWiden16(rank_ptrs[r] + i));
+                    _mm512_storeu_ps(dst + i, acc);
+                }
             }
             else if (op == CollectiveOp::ALLREDUCE_MAX)
             {
-                for (size_t i = 0; i < count; ++i)
+                for (; i + 16 <= count; i += 16)
                 {
-                    float v = is_bf16 ? upi_bf16_to_float(rank_data[i]) : upi_fp16_to_float(rank_data[i]);
-                    if (v > acc[i])
-                        acc[i] = v;
+                    __m512 acc = loadWiden16(rank_ptrs[0] + i);
+                    for (int r = 1; r < num_ranks; ++r)
+                        acc = _mm512_max_ps(acc, loadWiden16(rank_ptrs[r] + i));
+                    _mm512_storeu_ps(dst + i, acc);
                 }
             }
             else if (op == CollectiveOp::ALLREDUCE_MIN)
             {
-                for (size_t i = 0; i < count; ++i)
+                for (; i + 16 <= count; i += 16)
                 {
-                    float v = is_bf16 ? upi_bf16_to_float(rank_data[i]) : upi_fp16_to_float(rank_data[i]);
-                    if (v < acc[i])
-                        acc[i] = v;
+                    __m512 acc = loadWiden16(rank_ptrs[0] + i);
+                    for (int r = 1; r < num_ranks; ++r)
+                        acc = _mm512_min_ps(acc, loadWiden16(rank_ptrs[r] + i));
+                    _mm512_storeu_ps(dst + i, acc);
                 }
             }
+#elif defined(__AVX2__) && defined(__F16C__)
+            auto loadWiden8 = [is_bf16](const uint16_t *ptr) noexcept -> __m256 {
+                const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ptr));
+                if (is_bf16)
+                    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+                return _mm256_cvtph_ps(h);
+            };
+            if (op == CollectiveOp::ALLREDUCE_SUM)
+            {
+                for (; i + 8 <= count; i += 8)
+                {
+                    __m256 acc = loadWiden8(rank_ptrs[0] + i);
+                    for (int r = 1; r < num_ranks; ++r)
+                        acc = _mm256_add_ps(acc, loadWiden8(rank_ptrs[r] + i));
+                    _mm256_storeu_ps(dst + i, acc);
+                }
+            }
+            else if (op == CollectiveOp::ALLREDUCE_MAX)
+            {
+                for (; i + 8 <= count; i += 8)
+                {
+                    __m256 acc = loadWiden8(rank_ptrs[0] + i);
+                    for (int r = 1; r < num_ranks; ++r)
+                        acc = _mm256_max_ps(acc, loadWiden8(rank_ptrs[r] + i));
+                    _mm256_storeu_ps(dst + i, acc);
+                }
+            }
+            else if (op == CollectiveOp::ALLREDUCE_MIN)
+            {
+                for (; i + 8 <= count; i += 8)
+                {
+                    __m256 acc = loadWiden8(rank_ptrs[0] + i);
+                    for (int r = 1; r < num_ranks; ++r)
+                        acc = _mm256_min_ps(acc, loadWiden8(rank_ptrs[r] + i));
+                    _mm256_storeu_ps(dst + i, acc);
+                }
+            }
+#endif
+            for (; i < count; ++i)
+            {
+                float acc = is_bf16 ? upi_bf16_to_float(rank_ptrs[0][i])
+                                    : upi_fp16_to_float(rank_ptrs[0][i]);
+                for (int r = 1; r < num_ranks; ++r)
+                {
+                    const float v = is_bf16 ? upi_bf16_to_float(rank_ptrs[r][i])
+                                            : upi_fp16_to_float(rank_ptrs[r][i]);
+                    if (op == CollectiveOp::ALLREDUCE_SUM)
+                        acc += v;
+                    else if (op == CollectiveOp::ALLREDUCE_MAX)
+                        acc = (v > acc) ? v : acc;
+                    else if (op == CollectiveOp::ALLREDUCE_MIN)
+                        acc = (v < acc) ? v : acc;
+                }
+                dst[i] = acc;
+            }
         }
+    } // anonymous namespace
 
-        // Step 3: Convert FP32 accumulator back to half-precision
-        for (size_t i = 0; i < count; ++i)
+    bool UPICollectiveBackend::allreduceFP32WithWirePrecision(
+        float *buffer,
+        size_t count,
+        CollectiveDataType wire_dtype,
+        CollectiveOp op)
+    {
+        if (domain_comm_ == MPI_COMM_NULL)
         {
-            out[i] = is_bf16 ? upi_float_to_bf16(acc[i]) : upi_float_to_fp16(acc[i]);
+            last_error_ = "UPI backend has null communicator";
+            return false;
+        }
+        if (!initialized_)
+        {
+            last_error_ = "UPI backend not initialized";
+            return false;
+        }
+        if (count == 0 || domain_size_ <= 1)
+            return true;
+        if (wire_dtype == CollectiveDataType::FLOAT32 ||
+            (wire_dtype != CollectiveDataType::FLOAT16 && wire_dtype != CollectiveDataType::BFLOAT16) ||
+            (op != CollectiveOp::ALLREDUCE_SUM && op != CollectiveOp::ALLREDUCE_MAX && op != CollectiveOp::ALLREDUCE_MIN) ||
+            count > static_cast<size_t>(std::numeric_limits<int>::max()) / sizeof(uint16_t))
+        {
+            return allreduce(buffer, count, CollectiveDataType::FLOAT32, op);
         }
 
+        const int timeout_ms =
+            collective_timeout_policy::effectiveCollectTimeoutMs(
+                debugEnv().tp_collect_timeout_ms);
+
+        if (half_send_scratch_.size() < count)
+            half_send_scratch_.resize(count);
+        convertFloatToHalfSIMD(buffer, half_send_scratch_.data(), count, wire_dtype);
+
+        if (domain_size_ >= 2 && domain_size_ <= kMaxDirectP2PRanks && p2p_comm_ != MPI_COMM_NULL)
+        {
+            const size_t num_peers = static_cast<size_t>(domain_size_ - 1);
+            const size_t required_recv = num_peers * count;
+            if (half_recv_scratch_.size() < required_recv)
+                half_recv_scratch_.resize(required_recv);
+            std::array<uint8_t *, kMaxDirectP2PRanks> peer_recv_ptrs{};
+            std::array<const uint16_t *, kMaxDirectP2PRanks> rank_ptrs{};
+            size_t slot = 0;
+            for (int r = 0; r < domain_size_; ++r)
+            {
+                if (r == domain_rank_)
+                {
+                    rank_ptrs[static_cast<size_t>(r)] = half_send_scratch_.data();
+                }
+                else
+                {
+                    uint16_t *peer_slot = half_recv_scratch_.data() + slot * count;
+                    peer_recv_ptrs[static_cast<size_t>(r)] = reinterpret_cast<uint8_t *>(peer_slot);
+                    rank_ptrs[static_cast<size_t>(r)] = peer_slot;
+                    ++slot;
+                }
+            }
+            if (!exchangeSmallRankPipelinedBytes(
+                    half_send_scratch_.data(), peer_recv_ptrs, count * sizeof(uint16_t),
+                    domain_rank_, domain_size_, kTagAllreduce2Rank, p2p_comm_, timeout_ms,
+                    "MPI_Irecv/Isend(allreduce_half_wire_p2p)", count, last_error_))
+            {
+                return false;
+            }
+            reduceHalfRanksToFloatOrdered(
+                buffer, rank_ptrs.data(), domain_size_, count, wire_dtype, op);
+            return true;
+        }
+
+        const size_t total_gathered = count * static_cast<size_t>(domain_size_);
+        if (half_recv_scratch_.size() < total_gathered)
+            half_recv_scratch_.resize(total_gathered);
+        MPI_Request request = MPI_REQUEST_NULL;
+        const int result = MPI_Iallgather(
+            half_send_scratch_.data(),
+            static_cast<int>(count),
+            MPI_UINT16_T,
+            half_recv_scratch_.data(),
+            static_cast<int>(count),
+            MPI_UINT16_T,
+            domain_comm_,
+            &request);
+        if (result != MPI_SUCCESS ||
+            !waitForCollectiveRequest(
+                request, timeout_ms, "MPI_Iallgather(allreduce_half_wire)",
+                domain_rank_, domain_size_, count, last_error_))
+        {
+            if (result != MPI_SUCCESS)
+            {
+                last_error_ = "MPI_Iallgather (half-precision wire allreduce) failed with code " + std::to_string(result);
+                LOG_ERROR("UPICollectiveBackend::allreduceFP32WithWirePrecision - " << last_error_);
+            }
+            return false;
+        }
+        std::vector<const uint16_t *> rank_ptrs(static_cast<size_t>(domain_size_));
+        for (int r = 0; r < domain_size_; ++r)
+            rank_ptrs[static_cast<size_t>(r)] = half_recv_scratch_.data() + static_cast<size_t>(r) * count;
+        reduceHalfRanksToFloatOrdered(
+            buffer, rank_ptrs.data(), domain_size_, count, wire_dtype, op);
+        return true;
+    }
+
+    bool UPICollectiveBackend::allreduceHalfPrecision(
+        void *buffer, size_t count, CollectiveDataType dtype, CollectiveOp op)
+    {
+        if (count == 0 || domain_size_ <= 1)
+            return true;
+        const int timeout_ms =
+            collective_timeout_policy::effectiveCollectTimeoutMs(
+                debugEnv().tp_collect_timeout_ms);
+        auto *local = static_cast<uint16_t *>(buffer);
+        if (peer_recv_scratch_.size() < count)
+            peer_recv_scratch_.resize(count);
+
+        if (domain_size_ >= 2 && domain_size_ <= kMaxDirectP2PRanks && p2p_comm_ != MPI_COMM_NULL &&
+            count <= static_cast<size_t>(std::numeric_limits<int>::max()) / sizeof(uint16_t))
+        {
+            const size_t num_peers = static_cast<size_t>(domain_size_ - 1);
+            const size_t required_recv = num_peers * count;
+            if (half_recv_scratch_.size() < required_recv)
+                half_recv_scratch_.resize(required_recv);
+            std::array<uint8_t *, kMaxDirectP2PRanks> peer_recv_ptrs{};
+            std::array<const uint16_t *, kMaxDirectP2PRanks> rank_ptrs{};
+            size_t slot = 0;
+            for (int r = 0; r < domain_size_; ++r)
+            {
+                if (r == domain_rank_)
+                {
+                    rank_ptrs[static_cast<size_t>(r)] = local;
+                }
+                else
+                {
+                    uint16_t *peer_slot = half_recv_scratch_.data() + slot * count;
+                    peer_recv_ptrs[static_cast<size_t>(r)] = reinterpret_cast<uint8_t *>(peer_slot);
+                    rank_ptrs[static_cast<size_t>(r)] = peer_slot;
+                    ++slot;
+                }
+            }
+            if (!exchangeSmallRankPipelinedBytes(
+                    local, peer_recv_ptrs, count * sizeof(uint16_t),
+                    domain_rank_, domain_size_, kTagAllreduce2Rank, p2p_comm_, timeout_ms,
+                    "MPI_Irecv/Isend(allreduce_half_p2p)", count, last_error_))
+            {
+                return false;
+            }
+            reduceHalfRanksToFloatOrdered(
+                peer_recv_scratch_.data(), rank_ptrs.data(), domain_size_, count, dtype, op);
+            convertFloatToHalfSIMD(peer_recv_scratch_.data(), local, count, dtype);
+            return true;
+        }
+
+        const size_t total_gathered = count * static_cast<size_t>(domain_size_);
+        if (half_recv_scratch_.size() < total_gathered)
+            half_recv_scratch_.resize(total_gathered);
+        MPI_Request request = MPI_REQUEST_NULL;
+        const int result = MPI_Iallgather(
+            local,
+            static_cast<int>(count),
+            MPI_UINT16_T,
+            half_recv_scratch_.data(),
+            static_cast<int>(count),
+            MPI_UINT16_T,
+            domain_comm_,
+            &request);
+        if (result != MPI_SUCCESS ||
+            !waitForCollectiveRequest(
+                request, timeout_ms, "MPI_Iallgather(allreduce_half)",
+                domain_rank_, domain_size_, count, last_error_))
+        {
+            if (result != MPI_SUCCESS)
+            {
+                last_error_ = "MPI_Iallgather (half-precision allreduce) failed with code " + std::to_string(result);
+                LOG_ERROR("UPICollectiveBackend::allreduceHalfPrecision - " << last_error_);
+            }
+            return false;
+        }
+        std::vector<const uint16_t *> rank_ptrs(static_cast<size_t>(domain_size_));
+        for (int r = 0; r < domain_size_; ++r)
+            rank_ptrs[static_cast<size_t>(r)] = half_recv_scratch_.data() + static_cast<size_t>(r) * count;
+        reduceHalfRanksToFloatOrdered(
+            peer_recv_scratch_.data(), rank_ptrs.data(), domain_size_, count, dtype, op);
+        convertFloatToHalfSIMD(peer_recv_scratch_.data(), local, count, dtype);
         return true;
     }
 

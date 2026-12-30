@@ -7,6 +7,7 @@
 #include "../../../memory/StageBufferContract.h"
 #include "../../../tensors/TensorClasses.h"
 #include "../../../kernels/cpu/primitives/VectorPrimitives.h"
+#include "../../../collective/AllreducePrecisionPolicy.h"
 #include "../../../utils/Logger.h"
 #include "../../../utils/KernelProfiler.h"
 #include "../../../utils/DebugEnv.h"
@@ -91,24 +92,45 @@ namespace llaminar2
                 output_tensor, params_.stage_name, effective_count, stage_stream,
                 params_.precision);
         }
-        else if (!params_.stage_name.empty())
+        else
         {
-            // When a GPU stream is set, route through the on-stream path
-            // so the allreduce is graph-capturable and precision-aware.
-            if (stage_stream)
+            const bool global_cpu_tp =
+                params_.tp_ctx->scope() == TPScope::GLOBAL &&
+                params_.tp_ctx->degree() > 1;
+            std::string wire_precision = "fp32";
+            if (global_cpu_tp && output_tensor->native_type() == TensorType::FP32)
             {
-                success = params_.tp_ctx->allreduceOnStream(
-                    output_tensor, params_.stage_name, effective_count, stage_stream,
-                    params_.precision);
+                const std::string requested =
+                    params_.precision.empty() ? debugEnv().allreduce_precision : params_.precision;
+                const size_t decision_elems = batchInvariantAllreduceDecisionElements(
+                    effective_count, output_tensor->cols());
+                if ((requested == "fp16" || requested == "bf16") &&
+                    decision_elems >= debugEnv().allreduce_fp16_min_elements)
+                {
+                    wire_precision = requested;
+                }
+            }
+            if (!params_.stage_name.empty())
+            {
+                // When a GPU stream is set, route through the on-stream path
+                // so the allreduce is graph-capturable and precision-aware.
+                if (stage_stream)
+                {
+                    success = params_.tp_ctx->allreduceOnStream(
+                        output_tensor, params_.stage_name, effective_count, stage_stream,
+                        params_.precision);
+                }
+                else
+                {
+                    success = params_.tp_ctx->allreduceWithPrecision(
+                        output_tensor, params_.stage_name, effective_count, wire_precision);
+                }
             }
             else
             {
-                success = params_.tp_ctx->allreduce(output_tensor, params_.stage_name, effective_count);
+                success = params_.tp_ctx->allreduceWithPrecision(
+                    output_tensor, "", effective_count, wire_precision);
             }
-        }
-        else
-        {
-            success = params_.tp_ctx->allreduce(output_tensor);
         }
 
         if (!success)

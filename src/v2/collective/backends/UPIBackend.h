@@ -291,13 +291,28 @@ namespace llaminar2
         MPI_Comm domainComm() const { return domain_comm_; }
 
         /**
-         * @brief Direct 2-rank row-slice FP32 reduce-scatter on a full [total_rows, row_width] buffer.
+         * @brief Direct 2..4-rank row-slice FP32 reduce-scatter on a full [total_rows, row_width] buffer.
          *
          * Exchanges only each rank's half-buffer slice over 1 full-duplex wire hop
-         * and reduces locally in deterministic rank order (rank 0 + rank 1) for
+         * and reduces locally in deterministic rank order (rank 0 + rank 1 + ...) for
          * 0-ULP bit-exact parity. Returns false if unsupported (caller may fall back).
          */
         bool reduceScatterRowSliceFloats(float *full_buffer, int total_rows, int row_width);
+
+        /**
+         * @brief In-place FP32 allreduce using reduced-precision (FP16/BF16) wire transport.
+         *
+         * Converts FP32 inputs to @p wire_dtype via SIMD (AVX-512 / AVX2+F16C / scalar),
+         * exchanges half-width payloads (2 B/elem instead of 4 B/elem) using the 1-hop
+         * pipelined 2..4-rank P2P exchange (or MPI_Iallgather for >4 ranks), and widens
+         * back to FP32 in canonical rank order (0..P-1) directly into @p buffer for
+         * 0-ULP cross-rank agreement and overflow-free accumulation.
+         */
+        bool allreduceFP32WithWirePrecision(
+            float *buffer,
+            size_t count,
+            CollectiveDataType wire_dtype,
+            CollectiveOp op);
 
         // =========================================================================
         // Static Helpers (for testing and utilities)
@@ -319,20 +334,22 @@ namespace llaminar2
 
     private:
         MPI_Comm domain_comm_;           ///< Domain-specific MPI communicator
-        MPI_Comm p2p_comm_ = MPI_COMM_NULL; ///< Private duplicated comm for 2-rank 1-hop P2P collectives
+        MPI_Comm p2p_comm_ = MPI_COMM_NULL; ///< Private duplicated comm for 2..4-rank 1-hop P2P collectives
         int domain_rank_;                ///< Rank within domain
         int domain_size_;                ///< Size of domain
         float bandwidth_gbps_;           ///< Estimated interconnect bandwidth
         DeviceGroup group_;              ///< Device group for this domain
         bool initialized_ = false;       ///< Whether initialize() was called
         mutable std::string last_error_; ///< Last error message
-        std::vector<float> peer_recv_scratch_; ///< Reusable peer recv buffer for 2-rank FP32 P2P collectives
+        std::vector<float> peer_recv_scratch_; ///< Reusable peer recv buffer for 2..4-rank FP32 P2P collectives
+        std::vector<uint16_t> half_send_scratch_; ///< Reusable narrowed send buffer for FP16/BF16 wire collectives
+        std::vector<uint16_t> half_recv_scratch_; ///< Reusable narrowed recv buffer for FP16/BF16 wire collectives
 
         /**
-         * @brief Half-precision allreduce via allgather + local FP32 reduce
+         * @brief Half-precision allreduce via 1-hop P2P (2..4 ranks) or MPI_Iallgather + SIMD FP32 reduce
          *
-         * MPI has no native FP16/BF16 reduction support, so we allgather
-         * the raw half-precision data and reduce locally in FP32.
+         * MPI has no native FP16/BF16 reduction support, so we exchange raw 16-bit
+         * payloads and accumulate in canonical rank order in FP32.
          */
         bool allreduceHalfPrecision(void *buffer, size_t count,
                                     CollectiveDataType dtype, CollectiveOp op);
