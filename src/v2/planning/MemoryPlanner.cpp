@@ -4263,6 +4263,9 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
 
     if (selection.resident_graph_rows == 0 && last_capacity_error)
         std::rethrow_exception(last_capacity_error);
+    if (selection.resident_graph_rows == 0)
+        throw std::invalid_argument(
+            "No prefill graph bucket satisfies the GPU serving page/chunk alignment requirement");
 
     return selection;
 }

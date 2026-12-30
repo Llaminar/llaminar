@@ -1227,7 +1227,11 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         std::copy(ngram.head_vocab_sizes.begin(),ngram.head_vocab_sizes.end(),hash_policy.moduli.begin());
         std::copy(ngram.head_offsets.begin(),ngram.head_offsets.end(),hash_policy.offsets.begin());
         hash_policy.eosToken=ngram.hash_reset_token;
-        const Qwen4ExpStageRows stage_rows{rows,std::nullopt};
+        static_assert(sizeof(int)==sizeof(std::int32_t) && alignof(int)==alignof(std::int32_t));
+        const auto *live_rows_ptr=body->binding().piece
+            ? reinterpret_cast<const std::int32_t *>(&body->binding().piece->rows)
+            : reinterpret_cast<const std::int32_t *>(&body->binding().decode->rows);
+        const Qwen4ExpStageRows stage_rows{rows,Qwen4ExpNativeIntInput{device,live_rows_ptr,1u}};
         auto lookup_storage=pleLookupStorage(input,device,stage_rows,nullptr);
         const auto *whole=std::get_if<ImmutableLookupStage::Storage>(&lookup_storage);
         const auto *hosted=whole?std::get_if<ImmutableLookupStage::GPUStorage>(whole):nullptr;
@@ -1660,7 +1664,11 @@ std::string Qwen4ExpGraph::addGPUServingLayerInput(ComputeGraph &graph,const For
     std::copy(ngram.head_vocab_sizes.begin(),ngram.head_vocab_sizes.end(),hash_policy.moduli.begin());
     std::copy(ngram.head_offsets.begin(),ngram.head_offsets.end(),hash_policy.offsets.begin());
     hash_policy.eosToken=ngram.hash_reset_token;
-    const Qwen4ExpStageRows stage_rows{rows,std::nullopt};
+    static_assert(sizeof(int)==sizeof(std::int32_t) && alignof(int)==alignof(std::int32_t));
+    const auto *live_rows_ptr=body->binding().piece
+        ? reinterpret_cast<const std::int32_t *>(&body->binding().piece->rows)
+        : reinterpret_cast<const std::int32_t *>(&body->binding().decode->rows);
+    const Qwen4ExpStageRows stage_rows{rows,Qwen4ExpNativeIntInput{device,live_rows_ptr,1u}};
     const auto &weights=layerWeightBindingsForGraph(layer).flash_next.ple;
     const auto trunk=qwen4ExpTrunkBinding(buffers_.layer_buffers);
     const auto ids=integer(BufferId::QFN_NGRAM_ROW_IDS);
@@ -1670,7 +1678,8 @@ std::string Qwen4ExpGraph::addGPUServingLayerInput(ComputeGraph &graph,const For
     const auto query_buf=fp32(BufferId::QFN_PLE_QUERY);
     const auto gated_buf=fp32(BufferId::QFN_PLE_GATED);
     const auto norm_buf=fp32(BufferId::QFN_PLE_NORMALIZED);
-    const bool decode_equiv=config_.usesMTPGroupedDecodeEquivalentRows() && rows>1;
+    const bool piece=body->binding().piece!=nullptr;
+    const bool decode_equiv=(!piece || rows<=kServingDecodeRows) && rows>1;
 
     auto hash_stage=std::make_unique<CUDAServingPLEStage>(CUDAServingPLEStage::Params{
         .device_id=device,.mpi_ctx=mpi_ctx_.get(),.body=body,
@@ -1771,7 +1780,8 @@ std::string Qwen4ExpGraph::addGPUServingAttention(ComputeGraph &graph,const Atte
     const auto &mixers=config_.flash_next->mixers();
     const auto sparse=static_cast<int>(std::count(mixers.begin(),mixers.begin()+binding.modelLayer,Qwen4ExpMixer::SparseAttention));
     const int paged_layer=pooledKVLayer(binding.cacheLayer);
-    const bool decode_equiv=config_.usesMTPGroupedDecodeEquivalentRows() && binding.queryRows>1;
+    const bool piece=body->binding().piece!=nullptr;
+    const bool decode_equiv=(!piece || binding.queryRows<=kServingDecodeRows) && binding.queryRows>1;
     std::vector<std::string> ready{binding.preparedQueryReady,binding.nativeCacheReady};
     const auto project=[&](const char *name,const WeightBinding *weight,BufferId output,int width) {
         const auto prepared=projection(weight,binding.device);

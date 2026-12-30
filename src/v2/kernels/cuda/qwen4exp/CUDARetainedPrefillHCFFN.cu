@@ -166,6 +166,11 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
         if (shard == PrefillHCFFNCodebookShard::ShardIQc && !inv.routed_gate_up_all_coded)
         {
             entry = detail::lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard::ShardIQ2, 3);
+            if (!entry)
+            {
+                shard = PrefillHCFFNCodebookShard::GeneralCompat;
+                entry = detail::lookupPrefillHCFFNShardCompatEntry();
+            }
         }
         else
         {
@@ -189,7 +194,11 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
             if (!entry) entry = detail::lookupPrefillHCFFNShard3Entry(shard, iq2_sub_mode);
             if (!entry) entry = detail::lookupPrefillHCFFNShard4Entry(shard);
             if (!entry) entry = detail::lookupPrefillHCFFNShard5Entry(shard, iq3s_sub_mode);
-            if (!entry) entry = detail::lookupPrefillHCFFNShardCompatEntry();
+            if (!entry)
+            {
+                shard = PrefillHCFFNCodebookShard::GeneralCompat;
+                entry = detail::lookupPrefillHCFFNShardCompatEntry();
+            }
         }
     }
 

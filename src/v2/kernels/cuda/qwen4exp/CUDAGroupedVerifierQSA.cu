@@ -2139,7 +2139,11 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
                ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPreM1Kernel<8u, 8u>)
                : detail::lookupVerifierQSAPreShard1Entry(mode));
     if (!entry) entry = detail::lookupVerifierQSAPreShard2Entry(mode);
-    if (!entry) entry = detail::lookupVerifierQSAPreShardCompatEntry();
+    if (!entry)
+    {
+        mode = VerifierQSACodebookMode::GeneralCompat;
+        entry = detail::lookupVerifierQSAPreShardCompatEntry();
+    }
     }
 
     // DenseFA M=1 uses <= 8 KB SMEM -> 4 CTAs/SM (320 CTAs on 82-SM sm_86!).
@@ -2260,7 +2264,14 @@ GroupedVerifierQSAPostAdmission prepareCUDAGroupedVerifierQSAPost(
             : (use_m1_q6_dense_post
                    ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPostM1Q6Kernel)
                    : detail::lookupVerifierQSAPostShard1Entry(mode));
-        if (!entry) entry = detail::lookupVerifierQSAPostShardCompatEntry();
+        if (!entry)
+        {
+            mode = VerifierQSACodebookMode::GeneralCompat;
+            use_m1_dense_post = false;
+            use_m1_q8_post_w7 = false;
+            post_threads = kThreads;
+            entry = detail::lookupVerifierQSAPostShardCompatEntry();
+        }
     }
 
     if (isVerifierQSACompatCodebookMode(mode))

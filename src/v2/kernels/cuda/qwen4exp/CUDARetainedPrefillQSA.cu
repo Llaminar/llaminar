@@ -181,7 +181,11 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
 
         entry = detail::lookupPrefillQSAPreShard1Entry(mode, inv.skip_hc_prefix);
         if (!entry) entry = detail::lookupPrefillQSAPreShard2Entry(mode, inv.skip_hc_prefix);
-        if (!entry) entry = detail::lookupPrefillQSAPreShardCompatEntry(inv.skip_hc_prefix);
+        if (!entry)
+        {
+            mode = PrefillQSAPreCodebookMode::GeneralCompat;
+            entry = detail::lookupPrefillQSAPreShardCompatEntry(inv.skip_hc_prefix);
+        }
     }
 
     if (isPrefillQSAPreCompatCodebookMode(mode))
@@ -261,7 +265,11 @@ PrefillQSAPostAdmission prepareCUDARetainedPrefillQSAPost(
     {
         mode = selectPrefillQSAPostCodebookMode(wo_cb);
         entry = detail::lookupPrefillQSAPostShard1Entry(mode);
-        if (!entry) entry = detail::lookupPrefillQSAPostShardCompatEntry();
+        if (!entry)
+        {
+            mode = PrefillQSAPostCodebookMode::GeneralCompat;
+            entry = detail::lookupPrefillQSAPostShardCompatEntry();
+        }
     }
 
     if (isPrefillQSAPostCompatCodebookMode(mode))

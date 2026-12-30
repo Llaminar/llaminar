@@ -532,6 +532,21 @@ TEST(OrchestrationCandidateAdmission, SingleGPUCUDAQwen4ExpServingAdmitsPagedPoo
     {
         EXPECT_NE(std::string(error.what()).find("--prefix-cache-storage disk"), std::string::npos) << error.what();
     }
+
+    // Non-power-of-two GPU page size (--prefix-cache-block-size 48 with --prefill-max-bucket-size 480)
+    // must fail cleanly with std::invalid_argument rather than returning an unsealed MemoryPlan (std::logic_error).
+    auto bad_page = *proposal;
+    bad_page.config.prefix_cache.block_size = 48;
+    bad_page.config.prefill_max_bucket_size = 480;
+    try
+    {
+        (void)AdmittedOrchestrationCandidate::admit(std::move(bad_page), source, mem_policy);
+        FAIL() << "Non-power-of-two GPU page size should have been refused";
+    }
+    catch (const std::invalid_argument &error)
+    {
+        EXPECT_NE(std::string(error.what()).find("power of two"), std::string::npos) << error.what();
+    }
 }
 
 /**

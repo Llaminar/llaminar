@@ -3802,6 +3802,15 @@ TEST(PlanningRequestCostModel, BatchedServingCostModelAmortizesWeightsScalesPerS
                   std::string::npos) << serial_b8.evidence();
         EXPECT_LT(b8_short.decodeSecondsPerToken(), serial_b8.decodeSecondsPerToken());
         EXPECT_LT(b8_short.requestSeconds(), serial_b8.requestSeconds());
+
+        // 4. Short prompts (promptTokens() < gpuServingKernelRows, e.g. 1 or 4) must NOT clamp
+        //    decode_wave_row_cap and force 8 serial decode waves.
+        const auto b8_prompt1 = costs.evaluate(*batched, {1, 16, 8});
+        const auto b8_prompt4 = costs.evaluate(*batched, {4, 16, 8});
+        EXPECT_LT(b8_prompt1.decodeSecondsPerToken(), b1_default.decodeSecondsPerToken());
+        EXPECT_LE(b8_prompt1.decodeSecondsPerToken(), b8_short.decodeSecondsPerToken());
+        EXPECT_LT(b8_prompt4.decodeSecondsPerToken(), b1_default.decodeSecondsPerToken());
+        EXPECT_LE(b8_prompt4.decodeSecondsPerToken(), b8_short.decodeSecondsPerToken());
     }
 
     // Part B: Packed CPU serving with MTP + Track 112 optimal batched dynamic MTP (including k=0 gating).
@@ -3860,5 +3869,16 @@ TEST(PlanningRequestCostModel, BatchedServingCostModelAmortizesWeightsScalesPerS
         const auto fix_high = costs.evaluateCalibrated(*cpu_fix, {64, 16, 8}, high_acc);
         EXPECT_NE(dyn_high.evidence().find("mtp_batched_optimal_depth="), std::string::npos) << dyn_high.evidence();
         EXPECT_LE(dyn_high.decodeSecondsPerToken(), fix_high.decodeSecondsPerToken() + 1e-12);
+
+        // Short prompt (promptTokens() == 1 and 4) must NOT collapse max_k to 0 under high acceptance.
+        for (const int short_prompt : {1, 4})
+        {
+            const auto dyn_short_high = costs.evaluateCalibrated(*cpu_dyn, {short_prompt, 16, 8}, high_acc);
+            const auto dyn_short_low = costs.evaluateCalibrated(*cpu_dyn, {short_prompt, 16, 8}, low_acc);
+            EXPECT_EQ(dyn_short_high.evidence().find("mtp_batched_optimal_depth=0"), std::string::npos)
+                << "prompt=" << short_prompt << " evidence=" << dyn_short_high.evidence();
+            EXPECT_LT(dyn_short_high.decodeSecondsPerToken(), dyn_short_low.decodeSecondsPerToken())
+                << "prompt=" << short_prompt;
+        }
     }
 }

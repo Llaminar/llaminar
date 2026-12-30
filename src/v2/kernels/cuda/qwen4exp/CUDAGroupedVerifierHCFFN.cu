@@ -229,7 +229,12 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
         if (!entry) entry = detail::lookupVerifierHCFFNShard3Entry(shard);
         if (!entry) entry = detail::lookupVerifierHCFFNShard4Entry(shard);
         if (!entry) entry = detail::lookupVerifierHCFFNShard5Entry(shard, iq3s_sub_mode);
-        if (!entry) entry = detail::lookupVerifierHCFFNShardCompatEntry();
+        if (!entry)
+        {
+            shard = PrefillHCFFNCodebookShard::GeneralCompat;
+            uses_m1_kernel = false;
+            entry = detail::lookupVerifierHCFFNShardCompatEntry();
+        }
     }
 
     // 23,072 B CTA SMEM fits 2 CTAs/SM (160 CTAs on 82-SM sm_86 -> exact 1-wave M1 DN!).

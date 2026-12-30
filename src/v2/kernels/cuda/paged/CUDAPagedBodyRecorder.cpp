@@ -24,7 +24,11 @@ public:
             if (!cuda::paged::supported(layer)) throw std::invalid_argument("the CUDA page kernels cannot run this attention layer");
         // Only the number of summaries follows from the histories; every other size is exact at capture.
         // Sparse layers (index_row_bytes > 0) run their own selected attention and never use dense LiveSummaries.
-        const bool dense_layers = !b_.layers.empty() && b_.layers.front().section.index_row_bytes == 0;
+        const bool any_dense = std::ranges::any_of(b_.layers, [](const auto &l) { return l.section.index_row_bytes == 0; });
+        const bool any_sparse = std::ranges::any_of(b_.layers, [](const auto &l) { return l.section.index_row_bytes != 0; });
+        if (any_dense && any_sparse)
+            throw std::invalid_argument("a CUDA paged body cannot mix dense and sparse attention layers");
+        const bool dense_layers = any_dense;
         constexpr std::size_t kMost = cuda::paged::LiveSummaries::kMostLayers;
         if (b_.decode && b_.attends && dense_layers)
             for (std::size_t first = 0; first < b_.layers.size(); first += kMost)

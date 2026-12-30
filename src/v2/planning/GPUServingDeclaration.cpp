@@ -34,9 +34,19 @@ ServingGeometry resolveServingGeometry(const ModelMemoryProfile &profile, int bl
     return geometry;
 }
 
+namespace
+{
+void requirePowerOfTwoGPUPageTokens(int page_tokens, const std::string &prefix)
+{
+    if (page_tokens < 16 || (page_tokens & (page_tokens - 1)) != 0)
+        throw std::invalid_argument(prefix + ": the page size on a GPU must be a power of two and at least 16 tokens, it is " + std::to_string(page_tokens));
+}
+} // namespace
+
 void declareSingleGPUServing(DevicePlanConfig &card, const GPUServingGroupDeclaration &session)
 {
     ServingGeometry geometry = resolveServingGeometry(session.profile, session.block_size, session.most_chunk_rows);
+    requirePowerOfTwoGPUPageTokens(geometry.page_tokens, "Serving on the GPU is refused");
     if (std::string error; !geometry.aligned(&error))
         throw std::invalid_argument("Serving on the GPU is refused: " + error);
     // Clamp chunk_tokens to card activation row cap when the planning ladder sits below the default chunk ceiling.
@@ -66,6 +76,7 @@ std::string declareGPUServingGroup(DevicePlanConfig &card, const GPUServingGroup
         .chunk_tokens = session.most_chunk_rows.value_or(kDefaultPrefillGraphMaxBucketSize)};
     if (const auto state = session.profile.servingState())
         geometry.page_tokens = servingPageTokens(geometry.page_tokens, state->sections);
+    requirePowerOfTwoGPUPageTokens(geometry.page_tokens, "Serving on " + std::to_string(cards) + " GPUs is refused");
     // A prompt chunk is one graph launch, and the graphs have that many rows.
     geometry.chunk_tokens = static_cast<int>(std::bit_floor(static_cast<unsigned>(std::min(geometry.chunk_tokens, card.activation_seq_len))));
     if (std::string error; !geometry.aligned(&error))

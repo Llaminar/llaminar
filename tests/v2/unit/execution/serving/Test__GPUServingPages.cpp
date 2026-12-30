@@ -331,6 +331,58 @@ TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
     EXPECT_EQ(gpuServingRefusal(drafter), "") << "the block drafter has serving bodies";
 }
 
+TEST(Test__GPUServingPages, NonPowerOfTwoGPUPageTokensAreRefused)
+{
+    const GPUServingAttention attn{.family = KVCacheFamily::Hybrid, .format = KVStorageFormat::FP16,
+        .layers = 2, .query_heads = 8, .kv_heads = 2, .head_dim = 64};
+    DeepSeekV4MemoryGeometry model;
+    model.window = 128; model.head_dim = 512; model.rope_dim = 64; model.index_head_dim = 128;
+    model.compress_ratios = {0, 4}; model.layers = 2;
+    const auto state = model.servingState();
+
+    for (const int bad : {0, 8, 24, 48, 96, 192})
+    {
+        try
+        {
+            (void)GPUServingPages::of(attn, bad, DeviceId::cuda(0));
+            FAIL() << "Expected GPUServingPages::of(attention) to reject page_tokens=" << bad;
+        }
+        catch (const std::invalid_argument &error)
+        {
+            EXPECT_NE(std::string(error.what()).find("power of two"), std::string::npos) << error.what();
+        }
+        try
+        {
+            (void)GPUServingPages::of(state, bad, DeviceId::cuda(0));
+            FAIL() << "Expected GPUServingPages::of(state) to reject page_tokens=" << bad;
+        }
+        catch (const std::invalid_argument &error)
+        {
+            EXPECT_NE(std::string(error.what()).find("power of two"), std::string::npos) << error.what();
+        }
+        GPUServingGeometry g;
+        g.seats = 2; g.context = 512; g.page_rows = static_cast<std::uint32_t>(bad);
+        g.most_chunk_rows = 512; g.most_body_rows = 16; g.most_steps = 8; g.vocabulary = 1000;
+        g.cards = 1; g.frames = 32; g.pages.frame_bytes = 4096; g.pages.sections = {{0, 0, 64, 1}};
+        EXPECT_NE(g.refusal().find("power of two"), std::string::npos) << "page_rows=" << bad << " refusal=" << g.refusal();
+    }
+}
+
+TEST(Test__GPUServingPages, PagedOnlyGPUArchitecturesRefuseOneAtATimeRingFallback)
+{
+    const auto qwen4_cuda = oneAtATimeGPUServingRefusal("qwen4exp", true, true, "no serving bodies for several GPUs yet");
+    EXPECT_NE(qwen4_cuda.find("Qwen4Exp on CUDA"), std::string::npos) << qwen4_cuda;
+    EXPECT_NE(qwen4_cuda.find("no serving bodies for several GPUs yet"), std::string::npos) << qwen4_cuda;
+    EXPECT_NE(oneAtATimeGPUServingRefusal("qwen4exp", true, true, "").find("not admitted"), std::string::npos);
+    EXPECT_EQ(oneAtATimeGPUServingRefusal("qwen4exp", true, false, "rocm"), "");
+    EXPECT_EQ(oneAtATimeGPUServingRefusal("qwen4exp", false, false, "cpu"), "");
+
+    const auto ds4_cuda = oneAtATimeGPUServingRefusal(kDeepSeekV4Architecture, true, true, "no bodies");
+    EXPECT_NE(ds4_cuda.find("DeepSeek-V4 on a GPU"), std::string::npos) << ds4_cuda;
+    EXPECT_NE(oneAtATimeGPUServingRefusal(kDeepSeekV4Architecture, true, false, "rocm").find("DeepSeek-V4"), std::string::npos);
+    EXPECT_EQ(oneAtATimeGPUServingRefusal("qwen35moe", true, true, "reason"), "");
+}
+
 TEST(Test__GPUServingPages, ABlockDrafterOnAGPUNeverServesOneAfterTheOther)
 {
     EXPECT_EQ(oneAtATimeGPUDrafterRefusal(false, "anything"), "") << "no block drafter, or a CPU: the ring may serve";

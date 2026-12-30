@@ -1850,17 +1850,20 @@ namespace llaminar2
             calibration.mtp_acceptance.has_value() || calibration.host_staging_stripes >= 2;
         const PlanningRoutingCalibration *cal_ptr = has_calibration ? &calibration : nullptr;
 
-        int capacity = workload.promptTokens();
+        int admitted_row_cap = std::numeric_limits<int>::max();
         for (const auto &device : candidate.devicePlans())
         {
             if (device.activation_seq_len <= 0) throw std::logic_error("Request cost has no admitted row capacity");
-            capacity = std::min(capacity, device.activation_seq_len);
+            admitted_row_cap = std::min(admitted_row_cap, device.activation_seq_len);
             if (device.serial_routed_expert_compact_rows > 0)
-                capacity = std::min(capacity, device.serial_routed_expert_compact_rows);
+                admitted_row_cap = std::min(admitted_row_cap, device.serial_routed_expert_compact_rows);
         }
         for (const auto &rank : candidate.rankPlans())
             if (rank.runtime.overlay_prefill_schedule.enabled())
-                capacity = std::min(capacity, rank.runtime.overlay_prefill_schedule.graph_row_capacity);
+                admitted_row_cap = std::min(admitted_row_cap, rank.runtime.overlay_prefill_schedule.graph_row_capacity);
+        if (admitted_row_cap <= 0 || admitted_row_cap == std::numeric_limits<int>::max())
+            throw std::logic_error("Request cost has no admitted row capacity");
+        const int capacity = std::min(workload.promptTokens(), admitted_row_cap);
         const int complete = workload.promptTokens() / capacity;
         const int tail = workload.promptTokens() % capacity;
         const auto full_chunk = invocation(candidate, PlanningMainForwardPhase::Prefill, capacity,
@@ -1890,7 +1893,7 @@ namespace llaminar2
             ? planningMTPDraftHopsPerToken(candidate.config().mtp) : 0.0;
 
         int admitted_seats = 1;
-        int decode_wave_row_cap = capacity;
+        int decode_wave_row_cap = admitted_row_cap;
         for (const auto &device : candidate.devicePlans())
         {
             if (device.gpu_serving_request)
@@ -1963,7 +1966,7 @@ namespace llaminar2
             {
                 // Track 86: acceptance-adjusted effective MTP cost T_D = (V(D+1) + D * d) / E_D.
                 const int draft_depth = std::max(1, static_cast<int>(std::lround(draft_hops)));
-                const int verify_rows = std::max(1, std::min({capacity, candidate.config().max_seq_len, draft_depth + 1}));
+                const int verify_rows = std::max(1, std::min({decode_wave_row_cap, candidate.config().max_seq_len, draft_depth + 1}));
                 const double verify_context = std::min(mean_decode_context,
                     std::max(0.0, static_cast<double>(candidate.config().max_seq_len - verify_rows)));
                 decode = invocation(candidate, PlanningMainForwardPhase::Decode, verify_rows, verify_context, cal_ptr);

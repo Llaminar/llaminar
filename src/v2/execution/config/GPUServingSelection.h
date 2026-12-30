@@ -47,6 +47,25 @@ inline std::string gpuServingRefusal(const GPUServingFacts &facts)
 }
 
 /**
+ * @brief Whether a server may answer requests one after the other on a GPU when the paged pool refused it.
+ *
+ * Models whose GPU serving path has been replaced by the paged serving session never fall back silently to
+ * the deprecated ring-KV one-at-a-time session.
+ */
+inline std::string oneAtATimeGPUServingRefusal(std::string_view architecture, bool primary_is_gpu,
+    bool primary_is_cuda, std::string_view pool_refusal)
+{
+    const auto reason = [&]() {
+        return pool_refusal.empty() ? std::string("the session was not admitted") : std::string(pool_refusal);
+    };
+    if (architecture == kDeepSeekV4Architecture && primary_is_gpu)
+        return "DeepSeek-V4 on a GPU is served by the paged KV serving session only, and this placement has none: " + reason();
+    if (architecture == "qwen4exp" && primary_is_cuda)
+        return "Qwen4Exp on CUDA is served by the paged KV serving session only, and this placement has none: " + reason();
+    return {};
+}
+
+/**
  * @brief Whether a server may answer requests one after the other when the pool refused it.
  *
  * A block drafter (DSpark) on a GPU drafts from per-seat rings that only a paged session owns, and the serial decode has no

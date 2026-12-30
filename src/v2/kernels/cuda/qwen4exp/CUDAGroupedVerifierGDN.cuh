@@ -3011,8 +3011,13 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         if (multi_or_draft_serving)
         {
             const unsigned tid = threadIdx.x;
-            const int req_cnt = inv.serving_request_count;
-            const int req_w = (inv.serving_width > 0) ? inv.serving_width : (live_rows / req_cnt);
+            const int req_w = (inv.serving_width > 0)
+                ? inv.serving_width
+                : (inv.serving_request_count > 0 ? (live_rows / inv.serving_request_count) : live_rows);
+            const int req_cnt = (req_w > 0) ? (live_rows / req_w) : 0;
+            if (req_w <= 0 || req_cnt <= 0 || req_cnt > inv.serving_request_count ||
+                live_rows != req_cnt * req_w)
+                __trap();
             const std::size_t total_ch = static_cast<std::size_t>(req_cnt) * static_cast<std::size_t>(n_qkv);
             for (std::size_t task = static_cast<std::size_t>(cta_id) * 256u + tid;
                  task < total_ch;
@@ -3497,10 +3502,18 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 const unsigned tid = detail::readTidFresh();
                 const unsigned warp = tid >> 5;
                 const unsigned lane = tid & 31u;
-                const int req_cnt = multi_or_draft_serving ? inv.serving_request_count : 1;
-                const int req_w = multi_or_draft_serving
-                    ? ((inv.serving_width > 0) ? inv.serving_width : (live_rows / req_cnt))
-                    : live_rows;
+                int req_w = live_rows;
+                int req_cnt = 1;
+                if (multi_or_draft_serving)
+                {
+                    req_w = (inv.serving_width > 0)
+                        ? inv.serving_width
+                        : (inv.serving_request_count > 0 ? (live_rows / inv.serving_request_count) : live_rows);
+                    req_cnt = (req_w > 0) ? (live_rows / req_w) : 0;
+                    if (req_w <= 0 || req_cnt <= 0 || req_cnt > inv.serving_request_count ||
+                        live_rows != req_cnt * req_w)
+                        __trap();
+                }
                 const unsigned total_req_chunks = static_cast<unsigned>(req_cnt) * total_chunks;
             for (unsigned rc = cta3; rc < total_req_chunks; rc += gd3)
             {

@@ -2443,11 +2443,10 @@ namespace llaminar2
 
     std::string OrchestrationRunner::oneAtATimeServingRefusal() const
     {
-        if (architecture() == kDeepSeekV4Architecture && primaryDeviceId().is_gpu())
-        {
-            return "DeepSeek-V4 on a GPU is served by the paged KV serving session only, and this placement has none: " +
-                (no_paged_pool_reason_.empty() ? std::string("the session was not admitted") : no_paged_pool_reason_);
-        }
+        if (const auto refusal = oneAtATimeGPUServingRefusal(
+                architecture(), primaryDeviceId().is_gpu(), primaryDeviceId().is_cuda(), no_paged_pool_reason_);
+            !refusal.empty())
+            return refusal;
         return oneAtATimeGPUDrafterRefusal(plan_.speculation &&
                                            (plan_.speculation->method() == DrafterMethod::DSparkBlock ||
                                             plan_.speculation->method() == DrafterMethod::LearnedNextN) &&
@@ -2878,6 +2877,8 @@ namespace llaminar2
         const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
         if (!servingBatchUnsupportedReason().empty())
         {
+            if (const auto refusal = oneAtATimeServingRefusal(); !refusal.empty())
+                return setError(refusal);
             clearCache();
             serving_session_ = std::make_unique<SingleRequestSession>(*this, context, kServingWaitingRequests);
             return true;

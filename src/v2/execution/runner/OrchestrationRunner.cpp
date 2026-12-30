@@ -3234,6 +3234,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     .block_drafter = plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock, .architecture = profile.architecture});
                 if (no_paged_pool_reason_.empty())
                 {
+                    if (serving_geometry.page_tokens < 16 || (serving_geometry.page_tokens & (serving_geometry.page_tokens - 1)) != 0)
+                        return setError("Serving on the GPU is refused: the page size on a GPU must be a power of two and at least 16 tokens, it is " +
+                                        std::to_string(serving_geometry.page_tokens));
                     if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
                         return setError("Serving on the GPU is refused: " + geometry_error);
                     if (std::string refusal; !resolveGPULowerTier(prefix, attention_layers, serving_geometry.page_tokens, participant.mtp_enabled, 1, lower_tier, refusal)) return setError(refusal);

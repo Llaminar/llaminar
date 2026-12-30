@@ -13,6 +13,7 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/IRetainedGraphStorageBoundary.h"
+#include "execution/local_execution/graph/RetainedStoragePerfStats.h"
 #include "execution/serving/GPUServingSeatStates.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/serving/CUDAServingSampler.h"
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -77,6 +79,7 @@ struct CUDAServingWindowDevice::Impl
     std::chrono::steady_clock::time_point started;
     PeerPushBinding cards{};              ///< The exchange of a group.
     ServingStorageBoundary storage{};     ///< Optional retained host-storage service (Qwen4Exp off-GPU n-gram).
+    RetainedStoragePerfStats storage_perf_stats;
     std::uint64_t storage_epoch = 0;
     std::optional<PagedModelState> model_state; ///< Of a model that keeps its attention state itself.
     serving_step::State *state_at = nullptr;
@@ -104,7 +107,7 @@ struct CUDAServingWindowDevice::Impl
             {
                 storage.boundary->recordTerminalClose(stream);
                 finishWindow();
-                storage.boundary->awaitTerminal();
+                awaitAndPublishStorageTerminal();
             }
             catch (...) {}
         }
@@ -134,6 +137,16 @@ struct CUDAServingWindowDevice::Impl
     {
         if (!backend->recordEvent(done, ordinal, stream) || !backend->waitForEvent(done, ordinal)) throw std::runtime_error("the GPU did not finish a serving window");
         staged = 0;
+    }
+    /** @brief Join an active retained host-storage interval and publish its terminal PerfStats once. */
+    void awaitAndPublishStorageTerminal()
+    {
+        if (!storage.boundary || !storage.boundary->hasActiveInterval()) return;
+        std::exception_ptr failure;
+        try { storage.boundary->awaitTerminal(); } catch (...) { failure = std::current_exception(); }
+        try { storage_perf_stats.publish(storage.boundary->terminalObservation(), DeviceId::cuda(ordinal).toString()); }
+        catch (...) { if (!failure) throw; }
+        if (failure) std::rethrow_exception(failure);
     }
 
     void allocate(const GPUServingCodecParameters &codec)
@@ -714,7 +727,7 @@ bool CUDAServingWindowDevice::launch(std::string &error)
             {
                 d.storage.boundary->recordTerminalClose(d.stream);
                 d.finishWindow();
-                d.storage.boundary->awaitTerminal();
+                d.awaitAndPublishStorageTerminal();
             }
             catch (...) {}
         }
@@ -729,7 +742,7 @@ bool CUDAServingWindowDevice::finish(ServingWindowResult &result, std::string &e
     try
     {
         d.finishWindow();
-        if (d.storage.boundary && d.storage.boundary->hasActiveInterval()) d.storage.boundary->awaitTerminal();
+        d.awaitAndPublishStorageTerminal();
         const auto started = d.started;
         const auto ended = std::chrono::steady_clock::now();
         WindowReport report;

@@ -241,6 +241,8 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             static_assert(CB == 7u || CB == 8u);
             static_assert(CPT == 16u || CPT == 32u);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if (w.codebook_id != CB)
+                return false;
             if ((reinterpret_cast<std::uintptr_t>(w.payload) & 15u) != 0u)
                 return false;
             if ((static_cast<unsigned>(w.n) & (CPT - 1u)) != 0u)

@@ -2279,7 +2279,11 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 for (int i = 0; i < 4; ++i)
                 {
                     const int d = i * 32 + lane;
-                    const float z = zs[i];
+                    // Select by explicit branches so sm_90's #pragma unroll 1 keeps vals/zs/gv
+                    // in registers instead of emitting a 48-byte .local frame (localSizeBytes != 0).
+                    const float v = (i == 0) ? vals[0] : (i == 1) ? vals[1] : (i == 2) ? vals[2] : vals[3];
+                    const float z = (i == 0) ? zs[0] : (i == 1) ? zs[1] : (i == 2) ? zs[2] : zs[3];
+                    const float g = (i == 0) ? gv[0] : (i == 1) ? gv[1] : (i == 2) ? gv[2] : gv[3];
                     float gate;
                     if (inv.ssm_norm_activation == GatedNormActivation::SiLU)
                         gate = z / (1.0f + expf(-z));
@@ -2287,7 +2291,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         gate = 1.0f / (1.0f + expf(-z));
                     else
                         gate = z;
-                    const float y = vals[i] * inv_rms * gv[i] * gate;
+                    const float y = v * inv_rms * g * gate;
                     if (out_q8_codes == nullptr)
                         inv.attn_output[base + d] = y;
                     if (out_q8_codes != nullptr)

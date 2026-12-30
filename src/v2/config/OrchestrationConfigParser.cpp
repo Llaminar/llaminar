@@ -3281,7 +3281,7 @@ namespace llaminar2
             .long_name = "--prefix-cache-block-size",
             .category = "Prefix Cache",
             .value_label = "<n>",
-            .description = "Prefix cache block size in tokens, which is the page size of a shared KV pool (default: 64; a multiple of 16 on a CUDA GPU)",
+            .description = "Prefix cache block size in tokens, which is the page size of a shared KV pool (default: 64; a power of two >= 16 on a CUDA GPU)",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {

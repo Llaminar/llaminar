@@ -469,7 +469,7 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
         }
         const auto run_started = std::chrono::steady_clock::now();
         const bool ran = device_.run(commands_, steps, result, error);
-        if (ran && steps > 0u && (!urgent_flush || steps == 1u))
+        if (ran && steps > 0u && !urgent_flush)
         {
             const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_started).count();
             const double per_step = run_ms / static_cast<double>(steps);
