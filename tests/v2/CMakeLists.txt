@@ -23458,7 +23458,7 @@ foreach(_ranks 2 3)
     add_v2_test(V2_Integration_ServingOverRanks_${_ranks}
         COMMAND $<TARGET_FILE:v2_integration_serving_over_ranks>
         LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;DeviceFree;MPI;Regression"
-        MPI_PROCS ${_ranks} NO_MODELS TIMEOUT 600)
+        MPI_PROCS ${_ranks} NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingOverRanks_${_ranks})
 endforeach()
 
@@ -23493,14 +23493,22 @@ add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
     FIXTURES_REQUIRED V2_Models)
 
 # Models that keep attention state of their own on the paged pool. The test
-# writes the tiny random models itself.
+# writes the tiny random models itself. Keep the <=120 s core cases in
+# ProductionTestPreflight and register the multi-minute prefix/image sweeps
+# separately so CI preflight shards stay within the 120 s contract.
 add_v2_test(V2_Integration_PooledOwnStateContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatchingOwnState*.*:SingleRequestServing.*:PooledCPUBatchingImages.*:BenchmarkOnPool.*
+        --gtest_filter=PooledCPUBatchingOwnState/*:SingleRequestServing.*:PooledCPUBatchingOwnStateScalarPath.*:BenchmarkOnPool.*:PooledCPUBatchingOwnStateDisk/*:PooledCPUBatchingOwnStateTightPool/*
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;MoE;CPU;DeviceFree;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 600
+    MPI_PROCS 1 NO_MODELS TIMEOUT 120
     ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_own_state_perf_stats.json")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledOwnStateContinuousBatchingE2E)
+add_v2_test(V2_Integration_PooledOwnStatePrefixAndImagesE2E
+    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
+        --gtest_filter=PooledCPUBatchingOwnStatePrefix/*:PooledCPUBatchingImages.*
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MoE;CPU;DeviceFree;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 600
+    ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_own_state_prefix_perf_stats.json")
 
 # Qwen4exp on the paged pool. Its published size does not fit a test, and production refuses
 # any other. This program compiles the two files that check the geometry from copies that
@@ -23548,14 +23556,15 @@ target_link_libraries(v2_integration_reduced_qwen4exp_serving
     GTest::gtest
     MPI::MPI_CXX
 )
-# The preflight compares the bytes of requests together, alone and without MTP; prefixes, tiers and pressure follow below.
+# Reduced Qwen4Exp still carries the published 248,320-token vocabulary (~1.3 GB
+# generated GGUF), so each case takes >95 s on AVX-512 and exceeds the 120 s
+# ProductionTestPreflight ceiling; keep both suites as full Integration tests.
 add_v2_test(V2_Integration_PooledQwen4ExpServingBytes
     COMMAND $<TARGET_FILE:v2_integration_reduced_qwen4exp_serving>
         --gtest_filter=PooledCPUBatchingOwnState/Qwen4Exp.*:PooledCPUBatchingMTPQwen4Exp.*
-    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;MTP;MoE;CPU;DeviceFree;Regression"
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MTP;MoE;CPU;DeviceFree;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 600
     ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_qwen4exp_bytes_perf_stats.json")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledQwen4ExpServingBytes)
 add_v2_test(V2_Integration_PooledQwen4ExpContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_reduced_qwen4exp_serving>
         --gtest_filter=PooledCPUBatchingOwnStatePrefix/Qwen4Exp.*:PooledCPUBatchingOwnStateDisk/Qwen4Exp.*:PooledCPUBatchingOwnStateTightPool/Qwen4Exp.*:PooledCPUBatchingMTPQwen4ExpRam.*:PooledCPUBatchingMTPQwen4ExpDisk.*
@@ -31621,7 +31630,7 @@ if(HAVE_CUDA)
     add_v2_test(V2_Integration_CUDAPagedAttention
         COMMAND $<TARGET_FILE:v2_integration_cuda_paged_attention>
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;Serving;PagedKV;Attention;Regression"
-        MPI_PROCS 1 NO_MODELS TIMEOUT 180
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAPagedAttention)
     # The captured serving window: its loop, its kernels, and complete sessions with a toy model.
@@ -31650,7 +31659,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_${_name}
             COMMAND $<TARGET_FILE:${_target}>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;Serving;PagedKV;${_kind};Regression"
-            MPI_PROCS 1 NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${_name})
     endforeach()
@@ -31670,7 +31679,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDAServingWindowGroup_${_case}
             COMMAND $<TARGET_FILE:v2_integration_cuda_serving_window_group> --gtest_filter=*.${_case}
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;HardwareOptional;Devices2;LocalHostDevices;LocalTP;Serving;PagedKV;Lifecycle;Regression"
-            MPI_PROCS 1 NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAServingWindowGroup_${_case})
     endforeach()
@@ -31684,7 +31693,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_ContinuousBatchingCUDA_${_case}
             COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cuda> --gtest_filter=*.${_case}
             LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;PagedKV;CUDA;MoE;Lifecycle;Regression"
-            MPI_PROCS 1 NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ContinuousBatchingCUDA_${_case})
     endforeach()

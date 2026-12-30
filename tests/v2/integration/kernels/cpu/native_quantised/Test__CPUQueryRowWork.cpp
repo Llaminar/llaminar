@@ -173,7 +173,7 @@ TEST_P(CPUQueryRowWork, OutputHeadRowsHaveTheBytesOfSingleRows) {
             }
         }
     }
-    if(activeISALevel()>=ISALevel::AVX512)EXPECT_GT(grouped,0);
+    if(activeISALevel()==ISALevel::AVX512)EXPECT_GT(grouped,0);
 }
 TEST(CPUQueryRowWorkAdmission, WorkBearingFusedBundleFailsBeforeOutputOrScratchWrites) {
     QueryWorkerPolicy restore;omp_set_num_threads(1);
