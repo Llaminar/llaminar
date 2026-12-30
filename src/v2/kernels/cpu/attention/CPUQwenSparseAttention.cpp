@@ -136,6 +136,74 @@ void preparePool(const std::array<const float*,4>&raw,const float*weight,int pos
  */
 [[gnu::always_inline]] inline float scoreSinglePool(const float *query, const float *pool, ISALevel isa) noexcept
 {
+#if defined(__AVX512F__)
+    if (isa == ISALevel::AVX512)
+    {
+        const float *q0 = query;
+        const float *q1 = query + 128;
+        const float *q2 = query + 256;
+        const float *q3 = query + 384;
+        __m512 a0 = _mm512_setzero_ps();
+        __m512 a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps();
+        __m512 a3 = _mm512_setzero_ps();
+        for (std::size_t c = 0; c < 128; c += 16)
+        {
+            const __m512 pv = _mm512_loadu_ps(pool + c);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0 + c), pv, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q1 + c), pv, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q2 + c), pv, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q3 + c), pv, a3);
+        }
+        const float v0 = ::llaminar2::cpu::qsa_native::fold16(a0);
+        const float v1 = ::llaminar2::cpu::qsa_native::fold16(a1);
+        const float v2 = ::llaminar2::cpu::qsa_native::fold16(a2);
+        const float v3 = ::llaminar2::cpu::qsa_native::fold16(a3);
+        if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3))
+            invalidNumeric("indexer native score");
+        float score = 0.0f;
+        score += std::max(0.0f, v0);
+        score += std::max(0.0f, v1);
+        score += std::max(0.0f, v2);
+        score += std::max(0.0f, v3);
+        if (!std::isfinite(score)) invalidNumeric("indexer head-score sum");
+        return score * 0.08838834764831844055f;
+    }
+#endif
+#if defined(__AVX2__)
+    if (isa == ISALevel::AVX2)
+    {
+        const float *q0 = query;
+        const float *q1 = query + 128;
+        const float *q2 = query + 256;
+        const float *q3 = query + 384;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        for (std::size_t c = 0; c < 128; c += 8)
+        {
+            const __m256 pv = _mm256_loadu_ps(pool + c);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + c), pv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + c), pv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + c), pv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + c), pv, a3);
+        }
+        const float v0 = ::llaminar2::cpu::qsa_native::fold8(a0);
+        const float v1 = ::llaminar2::cpu::qsa_native::fold8(a1);
+        const float v2 = ::llaminar2::cpu::qsa_native::fold8(a2);
+        const float v3 = ::llaminar2::cpu::qsa_native::fold8(a3);
+        if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3))
+            invalidNumeric("indexer native score");
+        float score = 0.0f;
+        score += std::max(0.0f, v0);
+        score += std::max(0.0f, v1);
+        score += std::max(0.0f, v2);
+        score += std::max(0.0f, v3);
+        if (!std::isfinite(score)) invalidNumeric("indexer head-score sum");
+        return score * 0.08838834764831844055f;
+    }
+#endif
     float score = 0.0f;
     const float *headPool = pool;
     for (int head = 0; head < 4; ++head)
@@ -803,8 +871,9 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     }
     const bool use_grouped=(max_group_heads>1&&span_count<=static_cast<int>(fixed_spans.size()));
     int row_group_size=1;
-#if defined(__AVX512F__)
-    if(use_grouped && invocation.isa()==ISALevel::AVX512 && !invocation.isRotated() && live_rows>=4)
+#if defined(__AVX512F__) || defined(__AVX2__)
+    if(use_grouped && (invocation.isa()==ISALevel::AVX512 || invocation.isa()==ISALevel::AVX2) &&
+       !invocation.isRotated() && live_rows>=4)
     {
         // Group consecutive causal/prefill rows (4 for <=8 heads, 2 for 12 heads) to share
         // decoded K rows and T=16 L1d V-tiles across rows while keeping >=2 waves for balance.

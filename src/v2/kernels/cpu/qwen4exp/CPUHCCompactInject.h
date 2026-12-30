@@ -20,6 +20,7 @@
 #include "kernels/cpu/CPURetainedTeamBarrier.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedContributionContract.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
+#include "kernels/cpu/primitives/SIMDFastExp.h"
 #include "kernels/cpu/qwen4exp/CPUQwen4ExpSIMD.h"
 #include "utils/CPUFeatures.h"
 #include "tensors/AlignedVector.h"
@@ -1202,15 +1203,29 @@ namespace llaminar2::cpu::qwen4exp
         int tid,
         int nt) noexcept
     {
+        const ISALevel isa = activeISALevel();
         float row_max = -std::numeric_limits<float>::infinity();
         int c = 0;
 #if defined(__AVX512F__)
-        if (num_experts >= 16)
+        if (isa >= ISALevel::AVX512 && num_experts >= 16)
         {
             __m512 vmax = _mm512_set1_ps(row_max);
             for (; c + 16 <= num_experts; c += 16)
                 vmax = _mm512_max_ps(vmax, _mm512_loadu_ps(logits + c));
             row_max = _mm512_reduce_max_ps(vmax);
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2 && c + 8 <= num_experts)
+        {
+            __m256 vmax = _mm256_set1_ps(row_max);
+            for (; c + 8 <= num_experts; c += 8)
+                vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(logits + c));
+            __m128 hi = _mm256_extractf128_ps(vmax, 1);
+            __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax), hi);
+            m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+            m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+            row_max = std::max(row_max, _mm_cvtss_f32(m));
         }
 #endif
         for (; c < num_experts; ++c)
@@ -1225,26 +1240,57 @@ namespace llaminar2::cpu::qwen4exp
         const int rem = num_experts % nt;
         const int e_begin = tid * base + std::min(tid, rem);
         const int e_end = e_begin + base + (tid < rem ? 1 : 0);
-        for (int e = e_begin; e < e_end; ++e)
-            exp_buf[e] = std::exp(logits[e] - row_max);
+        int e = e_begin;
+#if defined(__AVX512F__)
+        if (isa >= ISALevel::AVX512 && e + 16 <= e_end)
+        {
+            const __m512 vm = _mm512_set1_ps(row_max);
+            for (; e + 16 <= e_end; e += 16)
+                _mm512_storeu_ps(exp_buf + e,
+                    ::llaminar2::cpu::simd_math::fastExpfAVX512(_mm512_sub_ps(_mm512_loadu_ps(logits + e), vm)));
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (isa >= ISALevel::AVX2 && e + 8 <= e_end)
+        {
+            const __m256 vm = _mm256_set1_ps(row_max);
+            for (; e + 8 <= e_end; e += 8)
+                _mm256_storeu_ps(exp_buf + e,
+                    ::llaminar2::cpu::simd_math::fastExpfAVX2(_mm256_sub_ps(_mm256_loadu_ps(logits + e), vm)));
+        }
+#endif
+        for (; e < e_end; ++e)
+            exp_buf[e] = ::llaminar2::cpu::simd_math::fastExpfScalar(logits[e] - row_max);
 
         if (nt > 1)
             ::llaminar2::cpu::retainedTeamBarrier();
 
         double sum = 0.0;
-        for (int e = 0; e < num_experts; ++e)
-            sum += exp_buf[e];
+        for (int k = 0; k < num_experts; ++k)
+            sum += exp_buf[k];
         if (sum <= 0.0)
             sum = 1.0;
         const float inv = static_cast<float>(1.0 / sum);
         int i = 0;
 #if defined(__AVX512F__)
-        const __m512 vinv = _mm512_set1_ps(inv);
-        for (; i + 16 <= num_experts; i += 16)
-            _mm512_storeu_ps(local_probs + i, _mm512_mul_ps(_mm512_loadu_ps(exp_buf + i), vinv));
+        if (isa >= ISALevel::AVX512)
+        {
+            const __m512 vinv = _mm512_set1_ps(inv);
+            for (; i + 16 <= num_experts; i += 16)
+                _mm512_storeu_ps(local_probs + i, _mm512_mul_ps(_mm512_loadu_ps(exp_buf + i), vinv));
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2)
+        {
+            const __m256 vinv = _mm256_set1_ps(inv);
+            for (; i + 8 <= num_experts; i += 8)
+                _mm256_storeu_ps(local_probs + i, _mm256_mul_ps(_mm256_loadu_ps(exp_buf + i), vinv));
+        }
 #endif
         for (; i < num_experts; ++i)
             local_probs[i] = exp_buf[i] * inv;
+        (void)isa;
     }
 } // namespace llaminar2::cpu::qwen4exp
 

@@ -444,144 +444,6 @@ namespace llaminar2
     }
 
     // =========================================================================
-    // Preprocessing helpers
-    // =========================================================================
-
-    void CPUGatedDeltaNet::computeGates(
-        const float *alpha, const float *beta_raw,
-        const float *A_log, const float *dt_bias,
-        float *g_out, float *beta_sig_out,
-        int seq_len, int n_heads)
-    {
-        for (int t = 0; t < seq_len; ++t)
-        {
-            for (int h = 0; h < n_heads; ++h)
-            {
-                const int idx = t * n_heads + h;
-
-                const float x = alpha[idx] + dt_bias[h];
-                const float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
-                // GGUF stores -exp(A_log), so use it directly as the decay coefficient.
-                // g = -exp(A_log) * softplus(alpha + dt_bias) = stored_value * softplus(...)
-                g_out[idx] = A_log[h] * sp;
-
-                beta_sig_out[idx] = 1.0f / (1.0f + std::exp(-beta_raw[idx]));
-            }
-        }
-    }
-
-    // Named ISA implementations: l2normalize_vec (single vector)
-    static void l2normalize_vec_scalar(float *vec, int head_dim, float eps)
-    {
-        float norm_sq = 0.0f;
-        for (int d = 0; d < head_dim; ++d)
-            norm_sq += vec[d] * vec[d];
-        const float inv_norm = 1.0f / std::sqrt(norm_sq + eps);
-        for (int d = 0; d < head_dim; ++d)
-            vec[d] *= inv_norm;
-    }
-
-#if defined(__AVX2__)
-    static void l2normalize_vec_avx2(float *vec, int head_dim, float eps)
-    {
-        const int hd_vec = head_dim & ~7;
-        __m256 vsum = _mm256_setzero_ps();
-        int d = 0;
-        for (; d < hd_vec; d += 8)
-        {
-            __m256 vv = _mm256_loadu_ps(vec + d);
-            vsum = _mm256_fmadd_ps(vv, vv, vsum);
-        }
-        __m128 hi = _mm256_extractf128_ps(vsum, 1);
-        __m128 lo = _mm256_castps256_ps128(vsum);
-        lo = _mm_add_ps(lo, hi);
-        lo = _mm_hadd_ps(lo, lo);
-        lo = _mm_hadd_ps(lo, lo);
-        float norm_sq = _mm_cvtss_f32(lo);
-        for (; d < head_dim; ++d)
-            norm_sq += vec[d] * vec[d];
-
-        const float inv_norm = 1.0f / std::sqrt(norm_sq + eps);
-        const __m256 vinv = _mm256_set1_ps(inv_norm);
-        d = 0;
-        for (; d < hd_vec; d += 8)
-            _mm256_storeu_ps(vec + d, _mm256_mul_ps(_mm256_loadu_ps(vec + d), vinv));
-        for (; d < head_dim; ++d)
-            vec[d] *= inv_norm;
-    }
-#endif
-
-#if defined(__AVX512F__)
-    static void l2normalize_vec_avx512(float *vec, int head_dim, float eps)
-    {
-        const int hd_vec = head_dim & ~15;
-        __m512 vsum = _mm512_setzero_ps();
-        int d = 0;
-        for (; d < hd_vec; d += 16)
-        {
-            __m512 vv = _mm512_loadu_ps(vec + d);
-            vsum = _mm512_fmadd_ps(vv, vv, vsum);
-        }
-        float norm_sq = _mm512_reduce_add_ps(vsum);
-        for (; d < head_dim; ++d)
-            norm_sq += vec[d] * vec[d];
-
-        const float inv_norm = 1.0f / std::sqrt(norm_sq + eps);
-        const __m512 vinv = _mm512_set1_ps(inv_norm);
-        d = 0;
-        for (; d < hd_vec; d += 16)
-            _mm512_storeu_ps(vec + d, _mm512_mul_ps(_mm512_loadu_ps(vec + d), vinv));
-        for (; d < head_dim; ++d)
-            vec[d] *= inv_norm;
-    }
-#endif
-
-#if LLAMINAR_COMPILED_WITH_NEON
-    using neon_gdn::norm_sq_avx2_program;
-    using neon_gdn::scale_rows;
-
-    /** @brief NEON in-place L2 normalization with the AVX2 reduction program. */
-    static void l2normalize_vec_neon(float *vec, int head_dim, float eps)
-    {
-        const float inv_norm = 1.0f / std::sqrt(norm_sq_avx2_program(vec, head_dim) + eps);
-        scale_rows(vec, vec, head_dim, inv_norm);
-    }
-#endif
-
-// Stubs for when ISA is unavailable at compile time
-#if !defined(__AVX2__)
-    static void l2normalize_vec_avx2(float *vec, int head_dim, float eps)
-    {
-        l2normalize_vec_scalar(vec, head_dim, eps);
-    }
-#endif
-#if !defined(__AVX512F__)
-    static void l2normalize_vec_avx512(float *vec, int head_dim, float eps)
-    {
-        l2normalize_vec_avx2(vec, head_dim, eps);
-    }
-#endif
-
-    static inline void l2normalize_vec(float *vec, int head_dim, float eps)
-    {
-        ISA_DISPATCH_VOID(l2normalize_vec, vec, head_dim, eps);
-    }
-
-    void CPUGatedDeltaNet::l2normalize(float *data, int seq_len, int n_heads, int head_dim)
-    {
-        constexpr float eps = 1e-6f;
-
-        for (int t = 0; t < seq_len; ++t)
-        {
-            for (int h = 0; h < n_heads; ++h)
-            {
-                float *vec = data + t * n_heads * head_dim + h * head_dim;
-                l2normalize_vec(vec, head_dim, eps);
-            }
-        }
-    }
-
-    // =========================================================================
     // Named ISA implementations: QK preprocessing helpers
     // (shared between recurrent_step and chunk_forward)
     // =========================================================================
@@ -756,21 +618,20 @@ namespace llaminar2
 // Stubs for when ISA is unavailable at compile time
 #if !defined(__AVX2__)
     static void gdn_preprocess_qk_scale_avx2(
-        const float *q_src, const float * /*k_src*/,
+        const float *q_src, const float *k_src,
         float *q_dst, float *k_dst,
         int dim, float scale)
     {
-        (void)k_dst;
-        gdn_preprocess_qk_scale_scalar(q_src, nullptr, q_dst, k_dst, dim, scale);
+        gdn_preprocess_qk_scale_scalar(q_src, k_src, q_dst, k_dst, dim, scale);
     }
 #endif
 #if !defined(__AVX512F__)
     static void gdn_preprocess_qk_scale_avx512(
-        const float *q_src, const float * /*k_src*/,
-        float *q_dst, float * /*k_dst*/,
+        const float *q_src, const float *k_src,
+        float *q_dst, float *k_dst,
         int dim, float scale)
     {
-        gdn_preprocess_qk_scale_avx2(q_src, nullptr, q_dst, nullptr, dim, scale);
+        gdn_preprocess_qk_scale_avx2(q_src, k_src, q_dst, k_dst, dim, scale);
     }
 #endif
 
@@ -1363,9 +1224,7 @@ namespace llaminar2
             }
         }
 
-        if (shared_capture && !prepareShared(1,seq_len,n_heads,d_k,d_v)) return false;
         const int prepared_qk_heads = std::min(input.n_k_heads, n_heads);
-        ensureScratch(seq_len, prepared_qk_heads, n_heads, d_k);
         const bool use_v_slice_parallel =
             !capture_state_snapshots &&
             seq_len >= 16 &&
@@ -1373,18 +1232,32 @@ namespace llaminar2
             d_v >= 128 &&
             (d_v % 64) == 0;
         const int prefill_max_epochs = (seq_len + CPUGDNStateLayout::kPeriod - 1) / CPUGDNStateLayout::kPeriod + 1;
-        if (use_v_slice_parallel)
-        {
-            const size_t x_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(d_k);
-            const size_t c_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(CPUGDNStateLayout::kPeriod);
-            const size_t f_need = static_cast<size_t>(n_heads) * static_cast<size_t>(prefill_max_epochs);
-            if (prefill_x_scratch_.size() < x_need) prefill_x_scratch_.resize(x_need);
-            if (prefill_coeff_scratch_.size() < c_need) prefill_coeff_scratch_.resize(c_need);
-            if (prefill_subnormal_flags_.size() < f_need) prefill_subnormal_flags_.resize(f_need);
-        }
+        bool prep_ok = true;
+        OMP_SINGLE([&]() {
+            if (shared_capture && !prepareShared(1, seq_len, n_heads, d_k, d_v))
+            {
+                prep_ok = false;
+                return;
+            }
+            ensureScratch(seq_len, prepared_qk_heads, n_heads, d_k);
+            if (use_v_slice_parallel)
+            {
+                const size_t x_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(d_k);
+                const size_t c_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(CPUGDNStateLayout::kPeriod);
+                const size_t f_need = static_cast<size_t>(n_heads) * static_cast<size_t>(prefill_max_epochs);
+                if (prefill_x_scratch_.size() < x_need) prefill_x_scratch_.resize(x_need);
+                if (prefill_coeff_scratch_.size() < c_need) prefill_coeff_scratch_.resize(c_need);
+                if (prefill_subnormal_flags_.size() < f_need) prefill_subnormal_flags_.resize(f_need);
+            }
+        });
+        if (shared_capture && !prep_ok)
+            return false;
 
-        PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
-            static_cast<double>(seq_len * n_heads), "recurrence", "cpu");
+        if (omp_get_thread_num() == 0)
+        {
+            PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
+                static_cast<double>(seq_len * n_heads), "recurrence", "cpu");
+        }
 
         const float scale_val = 1.0f / std::sqrt(static_cast<float>(d_k));
         constexpr float l2_eps = 1e-6f;
@@ -1397,6 +1270,8 @@ namespace llaminar2
         const int active_or_requested_workers = omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads();
         const int whole_head_worker_count = std::min(active_or_requested_workers, n_heads);
 
+        if (omp_get_thread_num() == 0)
+        {
         if (capture_state_snapshots)
         {
             PerfStatsCollector::addCounter(
@@ -1436,6 +1311,7 @@ namespace llaminar2
                  {"active_or_requested_workers", std::to_string(active_or_requested_workers)},
                  {"whole_head_worker_count", std::to_string(whole_head_worker_count)},
                  {"arithmetic_order", "serial_decode_per_head"}});
+        }
         }
 
         const bool observe_epoch = beginEpochCounterObservations();
@@ -1610,8 +1486,9 @@ namespace llaminar2
                 // Build an LPT-ordered slice list: subnormal-risk heads run FIRST with adaptive
                 // column width (8-col when 1 head is subnormal; 16-col when >=2 heads are subnormal
                 // for 2-ZMM flushTileSubnormalSafe<2> ILP); ordinary heads derive `normal_cols`
-                // dynamically from runtime private L1d (`d_k * cols * sizeof(float) <= 40%` of L1d)
-                // so slice_matrix fits comfortably in L1d across 32/48/64 KiB cores.
+                // dynamically from runtime private L1d (`d_k * cols * sizeof(float) <= 68%` of L1d)
+                // so 48 KiB+ cores unlock 64-col 4-ZMM `flushCompactTile<SIMD512, 4>` ILP (32 KiB
+                // slice_matrix) while 32 KiB cores stay at 32-col (16 KiB).
                 struct VSliceTask { int head; int v_begin; int v_end; bool is_first_slice; };
                 thread_local std::vector<VSliceTask> slice_tasks;
                 slice_tasks.clear();
@@ -1620,7 +1497,7 @@ namespace llaminar2
                     ? static_cast<size_t>(cache_obs.private_l1d_bytes)
                     : static_cast<size_t>(cpu_l1_cache_size());
                 const size_t priv_l1d = raw_l1d > 0 ? raw_l1d : size_t{32u * 1024u};
-                const size_t l1d_budget = (priv_l1d * 40u) / 100u;
+                const size_t l1d_budget = (priv_l1d * 68u) / 100u;
                 const size_t bytes_per_col = static_cast<size_t>(std::max(1, d_k)) * sizeof(float);
                 int normal_cols = 16;
                 for (int cand : {64, 32, 16})
@@ -1753,10 +1630,6 @@ namespace llaminar2
             }
         }
 
-#if defined(__AVX512F__)
-#undef GDN_PREFETCH_S
-#endif
-
         return true;
     }
 
@@ -1790,82 +1663,15 @@ namespace llaminar2
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
     namespace
     {
-        /** @brief Magic-number branchless-subnormal IEEE-754 RNE FP64->FP32 kept in FP64 (zero vrndscale, zero calls). */
+        /** @brief Delegate to shared 0-ULP Magic-RNE helpers in CPUFixedEpochGDN.h. */
         [[gnu::always_inline]] inline __m512d roundToFP32AsDoubleFast(__m512d d) noexcept
         {
-            const __m512i kAbsMask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
-            const __m512i kSignMask = _mm512_set1_epi64(static_cast<std::int64_t>(0x8000000000000000ULL));
-            const __m512i di = _mm512_castpd_si512(d);
-            const __m512i absd = _mm512_and_si512(di, kAbsMask);
-            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(absd, _mm512_set1_epi64(0x3810000000000000LL));
-            const __mmask8 is_huge = _mm512_cmpge_epu64_mask(absd, _mm512_set1_epi64(0x47EFFFFFE0000000LL));
-            if (__builtin_expect(is_huge != 0, 0))
-            {
-                const __m512d d_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d)));
-                if (is_sub == 0)
-                    return d_norm;
-                const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
-                const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(_mm512_maskz_mov_pd(is_sub, d), kMagic), kMagic);
-                const __m512d r_sub = _mm512_castsi512_pd(
-                    _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
-                                    _mm512_and_si512(di, kSignMask)));
-                return _mm512_mask_mov_pd(d_norm, is_sub, r_sub);
-            }
-            const __m512i lsb = _mm512_and_si512(_mm512_srli_epi64(di, 29), _mm512_set1_epi64(1));
-            const __m512d r_norm = _mm512_castsi512_pd(
-                _mm512_and_si512(_mm512_add_epi64(_mm512_add_epi64(di, _mm512_set1_epi64(0x0FFFFFFFLL)), lsb),
-                                 _mm512_set1_epi64(~0x1FFFFFFFLL)));
-            if (__builtin_expect(is_sub == 0, 1))
-                return r_norm;
-            const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
-            const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(_mm512_maskz_mov_pd(is_sub, d), kMagic), kMagic);
-            const __m512d r_sub = _mm512_castsi512_pd(
-                _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
-                                _mm512_and_si512(di, kSignMask)));
-            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
+            return cpu_gdn_epoch::subnormal_safe_avx512::roundToFP32AsDouble(d);
         }
 
-        /** @brief Magic-number IEEE-754 RNE FP32-exact FMA in FP64 (2c integer-RNE normal, 8c magic-RNE subnormal). */
         [[gnu::always_inline]] inline __m512d fmaAsDoubleExactFast(__m512d da, __m512d db, __m512d dc) noexcept
         {
-            const __m512i kAbsMask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
-            const __m512i kSignMask = _mm512_set1_epi64(static_cast<std::int64_t>(0x8000000000000000ULL));
-            const __m512i kHalfBit = _mm512_set1_epi64(0x10000000LL);
-            const __m512d s = _mm512_fmadd_pd(da, db, dc);
-            const __m512i si = _mm512_castpd_si512(s);
-            const __m512i abs_s = _mm512_and_si512(si, kAbsMask);
-            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_s, _mm512_set1_epi64(0x3810000000000000LL));
-            const __mmask8 is_huge = _mm512_cmpge_epu64_mask(abs_s, _mm512_set1_epi64(0x47EFFFFFE0000000LL));
-            if (__builtin_expect((is_sub | is_huge) == 0, 1))
-            {
-                const __mmask8 tie = _mm512_cmpeq_epi64_mask(
-                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), kHalfBit);
-                if (__builtin_expect(tie != 0, 0))
-                    return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
-                return _mm512_castsi512_pd(
-                    _mm512_and_si512(_mm512_add_epi64(si, kHalfBit), _mm512_set1_epi64(~0x1FFFFFFFLL)));
-            }
-            if (__builtin_expect(is_huge != 0, 0))
-                return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
-            const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
-            const __m512d s_sub = _mm512_maskz_mov_pd(is_sub, s);
-            const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(s_sub, kMagic), kMagic);
-            const __m512i err_abs = _mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(s_sub, r_sub_raw)), kAbsMask);
-            const __mmask8 tie_sub = static_cast<__mmask8>(
-                is_sub & _mm512_cmpeq_epi64_mask(err_abs, _mm512_set1_epi64(0x3690000000000000LL)));
-            const __mmask8 tie_norm = static_cast<__mmask8>(
-                static_cast<__mmask8>(~is_sub) & _mm512_cmpeq_epi64_mask(
-                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), kHalfBit));
-            if (__builtin_expect((tie_sub | tie_norm) != 0, 0))
-                return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
-            const __m512d r_sub = _mm512_castsi512_pd(
-                _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
-                                _mm512_and_si512(si, kSignMask)));
-            if (is_sub == 0xFF)
-                return r_sub;
-            const __m512d r_norm = _mm512_castsi512_pd(
-                _mm512_and_si512(_mm512_add_epi64(si, kHalfBit), _mm512_set1_epi64(~0x1FFFFFFFLL)));
-            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
+            return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleExact(da, db, dc);
         }
 
         /**

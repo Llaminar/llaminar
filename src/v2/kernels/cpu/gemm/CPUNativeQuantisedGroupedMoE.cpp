@@ -15,6 +15,7 @@
 #include "CPUNativeQuantisedCodebookPanelsAVX512.h"
 #include "CPUNativeQuantisedCodebookPanelsAVX2.h"
 #include "CPUNativeQuantisedCodebookPanelsAMX.h"
+#include "CPUNativeQuantisedGroupedMoEPrepack.h"
 #include "CPUNativeMXFP4GroupedAVX512.h"
 #include "CPUNativeQuantisedScalarReference.h"
 #include "CPUNativeQuantisedTileConfig.h"
@@ -22,6 +23,7 @@
 #include "CPUNativeX86PackedPrefill.h"
 #endif
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
+#include "kernels/cpu/CPURetainedTeamBarrier.h"
 #include "kernels/cpu/primitives/GPUAlignedExpertQ8Primitives.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
 #include "utils/CPUFeatures.h"
@@ -1878,7 +1880,7 @@ namespace
         ISALevel isa,
         [[maybe_unused]] ProjectionRowsPurpose purpose,
         [[maybe_unused]] PrefillRowAuxViews aux = {},
-        [[maybe_unused]] const codebook_panels_amx::PrepackedAMXInputView *prepacked_a = nullptr) noexcept
+        [[maybe_unused]] grouped_moe_prepack::GroupedPrepackViews pre = {}) noexcept
     {
 #if defined(__aarch64__) && defined(__ARM_NEON)
         if (nativeNEONISA(isa))
@@ -1902,23 +1904,22 @@ namespace
         {
             codebook_panels_amx::runCodebookStripChunkPanelAMX(
                 packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt,
-                aux.low_sum_ptrs, aux.scale_ptrs, cols, prepacked_a);
+                aux.low_sum_ptrs, aux.scale_ptrs, cols, pre.amx);
             (void)bounded;
             return;
         }
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-        // Unified zero-spill AVX-512 L1d panel across all 18 non-Q8 codebooks
-        // (Q4_K/Q5_K/Q6_K, IQ4_XS/IQ4_NL/Q4_0/Q4_1/Q5_0/Q5_1, IQ3_S/IQ3_XXS/Q3_K,
-        // IQ2_S/IQ2_XS/IQ2_XXS/Q2_K, IQ1_S/IQ1_M) for both Prefill and MTP verifier.
+        // Unified zero-spill AVX-512 L1d panel across all 23 NativeQuantised codebooks
+        // for both Prefill and MTP verifier.
         if (isa >= ISALevel::AVX512 && codebook_panels::supportsCodebookPanelAVX512(packed))
         {
             if (strip_rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(packed))
             {
                 codebook_panels::runCodebookStripChunkPanelAVX512(
                     packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt,
-                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols);
+                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols, pre.avx512);
                 (void)bounded;
                 return;
             }
@@ -1936,7 +1937,8 @@ namespace
         {
             codebook_panels_avx2::runCodebookStripChunkPanelAVX2(
                 packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt,
-                aux.low_sum_ptrs, aux.scale_ptrs);
+                aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols,
+                nullptr, nullptr, pre.avx2);
             (void)bounded;
             return;
         }
@@ -2663,7 +2665,7 @@ namespace
         ISALevel isa,
         ProjectionRowsPurpose purpose,
         PrefillRowAuxViews aux = {},
-        [[maybe_unused]] const codebook_panels_amx::PrepackedAMXInputView *prepacked_a = nullptr) noexcept
+        [[maybe_unused]] grouped_moe_prepack::GroupedPrepackViews pre = {}) noexcept
     {
 #if LLAMINAR_COMPILED_WITH_AMX
         if (m.packed && codebook_panels_amx::canUseCodebookPanelAMX(*m.packed, isa) &&
@@ -2671,22 +2673,24 @@ namespace
         {
             codebook_panels_amx::runCodebookStripChunkPanelAMX(
                 *m.packed, row_ptrs, rows, out_buf, chunk, m.k_blocks, m.k_tiles, m.k_blocks_per_tile,
-                aux.low_sum_ptrs, aux.scale_ptrs, cols, prepacked_a);
+                aux.low_sum_ptrs, aux.scale_ptrs, cols, pre.amx);
             return;
         }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-        if (purpose == ProjectionRowsPurpose::Prefill && isa >= ISALevel::AVX512 && rows > kStripMaxRows)
+        if (isa >= ISALevel::AVX512 &&
+            (pre.avx512 != nullptr || (purpose == ProjectionRowsPurpose::Prefill && rows > kStripMaxRows)))
         {
             const auto &packed = *m.packed;
-            if (codebook_panels::supportsCodebookPanelAVX512(packed))
+            if (codebook_panels::supportsCodebookPanelAVX512(packed) &&
+                rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(packed))
             {
                 codebook_panels::runCodebookStripChunkPanelAVX512(
                     packed, row_ptrs, rows, out_buf, chunk, m.k_blocks, m.k_tiles, m.k_blocks_per_tile,
-                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols);
+                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols, pre.avx512);
                 return;
             }
-            if (m.is_signed_int8)
+            if (purpose == ProjectionRowsPurpose::Prefill && rows > kStripMaxRows && m.is_signed_int8)
             {
                 runQ8StripChunkL1AVX512(
                     packed, row_ptrs, rows, out_buf, chunk, m.k_blocks, m.k_tiles, m.k_blocks_per_tile,
@@ -2696,14 +2700,17 @@ namespace
         }
 #endif
 #if defined(__AVX2__)
-        if (purpose == ProjectionRowsPurpose::Prefill && isa == ISALevel::AVX2 && rows > kStripMaxRows)
+        if (isa == ISALevel::AVX2 &&
+            (pre.avx2 != nullptr || (purpose == ProjectionRowsPurpose::Prefill && rows > kStripMaxRows)))
         {
             const auto &packed = *m.packed;
-            if (codebook_panels_avx2::supportsCodebookPanelAVX2(packed))
+            if (codebook_panels_avx2::supportsCodebookPanelAVX2(packed) &&
+                rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(packed))
             {
                 codebook_panels_avx2::runCodebookStripChunkPanelAVX2(
                     packed, row_ptrs, rows, out_buf, chunk, m.k_blocks, m.k_tiles, m.k_blocks_per_tile,
-                    aux.low_sum_ptrs, aux.scale_ptrs);
+                    aux.low_sum_ptrs, aux.scale_ptrs, /*kb_range_start=*/0, cols,
+                    nullptr, nullptr, pre.avx2);
                 return;
             }
         }
@@ -3241,6 +3248,24 @@ namespace
         }
     }
 #endif
+
+    template <typename Plan, typename SetupFn>
+    inline Plan broadcastGroupedMoEPlanInTeam(bool in_team, SetupFn &&setup)
+    {
+        Plan plan{};
+        if (in_team)
+        {
+#pragma omp single copyprivate(plan)
+            {
+                plan = setup();
+            }
+        }
+        else
+        {
+            plan = setup();
+        }
+        return plan;
+    }
 } // namespace
 
 bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
@@ -3339,12 +3364,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     thread_local std::vector<uint8_t> router_u8_buf;
     thread_local std::vector<uint8_t> act_u8_buf;
 #endif
-    const bool can_use_team_aux = !omp_in_parallel();
-
-    gate_info.resize(num_experts);
-    up_info.resize(num_experts);
-    down_info.resize(num_experts);
-    expert_begins.resize(num_experts);
+    const bool in_team = ::llaminar::v2::inLexicalWorkshare();
+    const bool can_use_team_aux = !omp_in_parallel() || in_team;
 
     constexpr int kHotExpertRowThreshold = 48;
     const bool all_prefill_purpose = std::all_of(
@@ -3402,36 +3423,36 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         if (num_experts == 1u && isa >= ISALevel::AVX512 &&
             down_descriptors[0].input_q8 == activation_q8)
         {
-            gate_info[0] = prepareMatrixInfoCached(
+            const PreparedMatrixInfo g0_info = prepareMatrixInfoCached(
                 gate_up_descriptors[0].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            up_info[0] = prepareMatrixInfoCached(
+            const PreparedMatrixInfo u0_info = prepareMatrixInfoCached(
                 gate_up_descriptors[1].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            down_info[0] = prepareMatrixInfoCached(
+            const PreparedMatrixInfo d0_info = prepareMatrixInfoCached(
                 down_descriptors[0].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
             const bool all_q8_shared =
-                gate_info[0].packed && gate_info[0].is_signed_int8 &&
-                up_info[0].packed && up_info[0].is_signed_int8 &&
-                down_info[0].packed && down_info[0].is_signed_int8;
+                g0_info.packed && g0_info.is_signed_int8 &&
+                u0_info.packed && u0_info.is_signed_int8 &&
+                d0_info.packed && d0_info.is_signed_int8;
             bool amx_q8_shared = false;
 #if LLAMINAR_COMPILED_WITH_AMX
             if (all_q8_shared && can_use_team_aux &&
-                gate_info[0].packed && up_info[0].packed && down_info[0].packed &&
-                codebook_panels_amx::canUseCodebookPanelAMX(*gate_info[0].packed, isa) &&
-                codebook_panels_amx::canUseCodebookPanelAMX(*up_info[0].packed, isa) &&
-                codebook_panels_amx::canUseCodebookPanelAMX(*down_info[0].packed, isa))
+                g0_info.packed && u0_info.packed && d0_info.packed &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*g0_info.packed, isa) &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*u0_info.packed, isa) &&
+                codebook_panels_amx::canUseCodebookPanelAMX(*d0_info.packed, isa))
             {
                 const int min_amx_rows = std::min(
-                    std::max(codebook_panels_amx::codebookPanelMinRowsAMX(*gate_info[0].packed),
-                             codebook_panels_amx::codebookPanelMinRowsAMX(*up_info[0].packed)),
-                    codebook_panels_amx::codebookPanelMinRowsAMX(*down_info[0].packed));
+                    std::max(codebook_panels_amx::codebookPanelMinRowsAMX(*g0_info.packed),
+                             codebook_panels_amx::codebookPanelMinRowsAMX(*u0_info.packed)),
+                    codebook_panels_amx::codebookPanelMinRowsAMX(*d0_info.packed));
                 amx_q8_shared = (route_rows >= min_amx_rows);
             }
 #endif
             const bool all_native_panel_shared =
                 (!all_q8_shared || amx_q8_shared) && can_use_team_aux &&
-                matrixNeedsPrefillScaleAuxX86(gate_info[0], isa) &&
-                matrixNeedsPrefillScaleAuxX86(up_info[0], isa) &&
-                matrixNeedsPrefillScaleAuxX86(down_info[0], isa);
+                matrixNeedsPrefillScaleAuxX86(g0_info, isa) &&
+                matrixNeedsPrefillScaleAuxX86(u0_info, isa) &&
+                matrixNeedsPrefillScaleAuxX86(d0_info, isa);
             if (all_q8_shared || all_native_panel_shared)
             {
                 bool identity_rows = true;
@@ -3448,11 +3469,11 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     const int gate_fc = (intermediate + 63) / 64;
                     const int down_fc = (hidden_width + 63) / 64;
                     if (activation_blocks_per_row >= (intermediate + 31) / 32 &&
-                        down_info[0].k_blocks == (intermediate + 31) / 32)
+                        d0_info.k_blocks == (intermediate + 31) / 32)
                     {
-                        const PreparedMatrixInfo g_info = gate_info[0];
-                        const PreparedMatrixInfo u_info = up_info[0];
-                        const PreparedMatrixInfo d_info = down_info[0];
+                        const PreparedMatrixInfo g_info = g0_info;
+                        const PreparedMatrixInfo u_info = u0_info;
+                        const PreparedMatrixInfo d_info = d0_info;
                         const BatchedPrequantizedProjectionDesc d_desc = down_descriptors[0];
 
                         const bool need_r_low =
@@ -3463,22 +3484,6 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                             matrixNeedsPrefillU8AuxX86(g_info, isa) ||
                             matrixNeedsPrefillU8AuxX86(u_info, isa);
                         const bool need_a_u8 = matrixNeedsPrefillU8AuxX86(d_info, isa);
-
-                        const size_t r_need = static_cast<size_t>(route_rows) * static_cast<size_t>(router_q8_blocks_per_row);
-                        const size_t a_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
-                        if (router_scales_buf.size() < r_need) router_scales_buf.resize(r_need);
-                        if (act_scales_buf.size() < a_need) act_scales_buf.resize(a_need);
-                        if (need_r_low && router_low_half_sums.size() < r_need) router_low_half_sums.resize(r_need);
-                        if (need_a_low && act_low_half_sums.size() < a_need) act_low_half_sums.resize(a_need);
-                        if (need_r_u8 && router_u8_buf.size() < r_need * 32u) router_u8_buf.resize(r_need * 32u);
-                        if (need_a_u8 && act_u8_buf.size() < a_need * 32u) act_u8_buf.resize(a_need * 32u);
-
-                        float *const r_scales_ptr = router_scales_buf.data();
-                        float *const a_scales_ptr = act_scales_buf.data();
-                        int16_t *const r_low_ptr = need_r_low ? router_low_half_sums.data() : nullptr;
-                        int16_t *const a_low_ptr = need_a_low ? act_low_half_sums.data() : nullptr;
-                        uint8_t *const r_u8_ptr = need_r_u8 ? router_u8_buf.data() : nullptr;
-                        uint8_t *const a_u8_ptr = need_a_u8 ? act_u8_buf.data() : nullptr;
 
                         int gu_bands = (gate_fc >= workers * 2)
                             ? 1
@@ -3502,106 +3507,122 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                 codebook_panels_amx::codebookPanelMinRowsAMX(*u_info.packed));
                         const bool use_amx_dn = use_amx_d &&
                             route_rows >= codebook_panels_amx::codebookPanelMinRowsAMX(*d_info.packed);
-                        const int amx_num_tiles = (route_rows + 15) >> 4;
-                        if (use_amx_gu)
-                            gu_bands = std::min(gu_bands, std::max(1, amx_num_tiles));
-                        if (use_amx_dn)
-                            dn_bands = std::min(dn_bands, std::max(1, amx_num_tiles));
-
-                        int8_t *r_amx_a_ptr = nullptr;
-                        float *r_amx_sa_ptr = nullptr;
-                        float *r_amx_sf_ptr = nullptr;
-                        float *r_amx_ssa_ptr = nullptr;
-                        int32_t *r_amx_s0_ptr = nullptr;
-                        int32_t *r_amx_s1_ptr = nullptr;
-                        if (use_amx_gu)
-                        {
-                            thread_local std::vector<int8_t> sp_r_amx_a;
-                            thread_local std::vector<float> sp_r_amx_sa;
-                            thread_local std::vector<float> sp_r_amx_sf;
-                            thread_local std::vector<float> sp_r_amx_ssa;
-                            thread_local std::vector<int32_t> sp_r_amx_s0;
-                            thread_local std::vector<int32_t> sp_r_amx_s1;
-                            const bool need_r_sum =
-                                codebook_panels_amx::codebookPanelNeedsSumAMX(*g_info.packed) ||
-                                codebook_panels_amx::codebookPanelNeedsSumAMX(*u_info.packed);
-                            const size_t r_tblocks =
-                                static_cast<size_t>(amx_num_tiles) * static_cast<size_t>(router_q8_blocks_per_row);
-                            if (sp_r_amx_a.size() < r_tblocks * 512u) sp_r_amx_a.resize(r_tblocks * 512u);
-                            if (sp_r_amx_sa.size() < r_tblocks * 16u) sp_r_amx_sa.resize(r_tblocks * 16u);
-                            r_amx_a_ptr = sp_r_amx_a.data();
-                            r_amx_sa_ptr = sp_r_amx_sa.data();
-                            if (need_r_sum)
-                            {
-                                if (sp_r_amx_sf.size() < r_tblocks * 16u) sp_r_amx_sf.resize(r_tblocks * 16u);
-                                if (sp_r_amx_ssa.size() < r_tblocks * 16u) sp_r_amx_ssa.resize(r_tblocks * 16u);
-                                r_amx_sf_ptr = sp_r_amx_sf.data();
-                                r_amx_ssa_ptr = sp_r_amx_ssa.data();
-                            }
-                            if (need_r_low)
-                            {
-                                if (sp_r_amx_s0.size() < r_tblocks * 16u) sp_r_amx_s0.resize(r_tblocks * 16u);
-                                if (sp_r_amx_s1.size() < r_tblocks * 16u) sp_r_amx_s1.resize(r_tblocks * 16u);
-                                r_amx_s0_ptr = sp_r_amx_s0.data();
-                                r_amx_s1_ptr = sp_r_amx_s1.data();
-                            }
-                        }
-
-                        int8_t *a_amx_a_ptr = nullptr;
-                        float *a_amx_sa_ptr = nullptr;
-                        float *a_amx_sf_ptr = nullptr;
-                        float *a_amx_ssa_ptr = nullptr;
-                        int32_t *a_amx_s0_ptr = nullptr;
-                        int32_t *a_amx_s1_ptr = nullptr;
-                        if (use_amx_dn)
-                        {
-                            thread_local std::vector<int8_t> sp_a_amx_a;
-                            thread_local std::vector<float> sp_a_amx_sa;
-                            thread_local std::vector<float> sp_a_amx_sf;
-                            thread_local std::vector<float> sp_a_amx_ssa;
-                            thread_local std::vector<int32_t> sp_a_amx_s0;
-                            thread_local std::vector<int32_t> sp_a_amx_s1;
-                            const bool need_a_sum =
-                                codebook_panels_amx::codebookPanelNeedsSumAMX(*d_info.packed);
-                            const size_t a_tblocks =
-                                static_cast<size_t>(amx_num_tiles) * static_cast<size_t>(d_info.k_blocks);
-                            if (sp_a_amx_a.size() < a_tblocks * 512u) sp_a_amx_a.resize(a_tblocks * 512u);
-                            if (sp_a_amx_sa.size() < a_tblocks * 16u) sp_a_amx_sa.resize(a_tblocks * 16u);
-                            a_amx_a_ptr = sp_a_amx_a.data();
-                            a_amx_sa_ptr = sp_a_amx_sa.data();
-                            if (need_a_sum)
-                            {
-                                if (sp_a_amx_sf.size() < a_tblocks * 16u) sp_a_amx_sf.resize(a_tblocks * 16u);
-                                if (sp_a_amx_ssa.size() < a_tblocks * 16u) sp_a_amx_ssa.resize(a_tblocks * 16u);
-                                a_amx_sf_ptr = sp_a_amx_sf.data();
-                                a_amx_ssa_ptr = sp_a_amx_ssa.data();
-                            }
-                            if (need_a_low)
-                            {
-                                if (sp_a_amx_s0.size() < a_tblocks * 16u) sp_a_amx_s0.resize(a_tblocks * 16u);
-                                if (sp_a_amx_s1.size() < a_tblocks * 16u) sp_a_amx_s1.resize(a_tblocks * 16u);
-                                a_amx_s0_ptr = sp_a_amx_s0.data();
-                                a_amx_s1_ptr = sp_a_amx_s1.data();
-                            }
-                        }
-                        const int gu_base_tiles = amx_num_tiles / gu_bands;
-                        const int gu_rem_tiles = amx_num_tiles % gu_bands;
-                        const int dn_base_tiles = amx_num_tiles / dn_bands;
-                        const int dn_rem_tiles = amx_num_tiles % dn_bands;
 #else
                         const bool use_amx_gu = false;
                         const bool use_amx_dn = false;
-                        const int amx_num_tiles = 0;
-                        const int gu_base_tiles = 0;
-                        const int gu_rem_tiles = 0;
-                        const int dn_base_tiles = 0;
-                        const int dn_rem_tiles = 0;
-                        (void)amx_num_tiles;
-                        (void)gu_base_tiles;
-                        (void)gu_rem_tiles;
-                        (void)dn_base_tiles;
-                        (void)dn_rem_tiles;
 #endif
+                        grouped_moe_prepack::GroupedPrepackSpec512 gu_p512_spec{};
+                        grouped_moe_prepack::GroupedPrepackSpec512 dn_p512_spec{};
+                        if (!use_amx_gu && route_rows >= 6 &&
+                            g_info.k_blocks == router_q8_blocks_per_row && u_info.k_blocks == router_q8_blocks_per_row)
+                        {
+                            if (codebook_panels::supportsCodebookPanelAVX512(*g_info.packed) &&
+                                route_rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(*g_info.packed))
+                                gu_p512_spec.absorb(*g_info.packed);
+                            if (codebook_panels::supportsCodebookPanelAVX512(*u_info.packed) &&
+                                route_rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(*u_info.packed))
+                                gu_p512_spec.absorb(*u_info.packed);
+                        }
+                        if (!use_amx_dn && route_rows >= 6 &&
+                            codebook_panels::supportsCodebookPanelAVX512(*d_info.packed) &&
+                            route_rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(*d_info.packed))
+                        {
+                            dn_p512_spec.absorb(*d_info.packed);
+                        }
+                        const bool use_p512_gu = !use_amx_gu && gu_p512_spec.eligible;
+                        const bool use_p512_dn = !use_amx_dn && dn_p512_spec.eligible;
+                        const int gu_tile_rows = use_amx_gu ? 16 : (use_p512_gu ? 6 : 1);
+                        const int dn_tile_rows = use_amx_dn ? 16 : (use_p512_dn ? 6 : 1);
+                        const int gu_num_tiles = (gu_tile_rows > 1) ? ((route_rows + gu_tile_rows - 1) / gu_tile_rows) : 0;
+                        const int dn_num_tiles = (dn_tile_rows > 1) ? ((route_rows + dn_tile_rows - 1) / dn_tile_rows) : 0;
+                        if (gu_tile_rows > 1)
+                            gu_bands = std::min(gu_bands, std::max(1, gu_num_tiles));
+                        if (dn_tile_rows > 1)
+                            dn_bands = std::min(dn_bands, std::max(1, dn_num_tiles));
+                        const int gu_base_tiles = (gu_tile_rows > 1) ? (gu_num_tiles / gu_bands) : 0;
+                        const int gu_rem_tiles = (gu_tile_rows > 1) ? (gu_num_tiles % gu_bands) : 0;
+                        const int dn_base_tiles = (dn_tile_rows > 1) ? (dn_num_tiles / dn_bands) : 0;
+                        const int dn_rem_tiles = (dn_tile_rows > 1) ? (dn_num_tiles % dn_bands) : 0;
+
+                        struct SharedPanelScratch512
+                        {
+                            float *r_scales = nullptr;
+                            float *a_scales = nullptr;
+                            int16_t *r_low = nullptr;
+                            int16_t *a_low = nullptr;
+                            uint8_t *r_u8 = nullptr;
+                            uint8_t *a_u8 = nullptr;
+#if LLAMINAR_COMPILED_WITH_AMX
+                            codebook_panels_amx::AMXPrepackBuffer *r_amx_buf = nullptr;
+                            codebook_panels_amx::AMXPrepackBuffer *a_amx_buf = nullptr;
+                            bool r_amx_sum = false, r_amx_low = false, r_amx_qsums = false;
+                            bool a_amx_sum = false, a_amx_low = false, a_amx_qsums = false;
+#endif
+                            grouped_moe_prepack::AVX512PrepackBuffer *r_p512_buf = nullptr;
+                            grouped_moe_prepack::AVX512PrepackBuffer *a_p512_buf = nullptr;
+                        };
+                        const auto sp512 = broadcastGroupedMoEPlanInTeam<SharedPanelScratch512>(in_team, [&]() -> SharedPanelScratch512 {
+                            SharedPanelScratch512 out{};
+                            const size_t r_need = static_cast<size_t>(route_rows) * static_cast<size_t>(router_q8_blocks_per_row);
+                            const size_t a_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
+                            if (router_scales_buf.size() < r_need) router_scales_buf.resize(r_need);
+                            if (act_scales_buf.size() < a_need) act_scales_buf.resize(a_need);
+                            if (need_r_low && router_low_half_sums.size() < r_need) router_low_half_sums.resize(r_need);
+                            if (need_a_low && act_low_half_sums.size() < a_need) act_low_half_sums.resize(a_need);
+                            if (need_r_u8 && router_u8_buf.size() < r_need * 32u) router_u8_buf.resize(r_need * 32u);
+                            if (need_a_u8 && act_u8_buf.size() < a_need * 32u) act_u8_buf.resize(a_need * 32u);
+                            out.r_scales = router_scales_buf.data();
+                            out.a_scales = act_scales_buf.data();
+                            out.r_low = need_r_low ? router_low_half_sums.data() : nullptr;
+                            out.a_low = need_a_low ? act_low_half_sums.data() : nullptr;
+                            out.r_u8 = need_r_u8 ? router_u8_buf.data() : nullptr;
+                            out.a_u8 = need_a_u8 ? act_u8_buf.data() : nullptr;
+#if LLAMINAR_COMPILED_WITH_AMX
+                            if (use_amx_gu)
+                            {
+                                thread_local codebook_panels_amx::AMXPrepackBuffer sp_r_amx;
+                                out.r_amx_sum = codebook_panels_amx::codebookPanelNeedsSumAMX(*g_info.packed) ||
+                                                codebook_panels_amx::codebookPanelNeedsSumAMX(*u_info.packed);
+                                out.r_amx_low = need_r_low;
+                                out.r_amx_qsums = codebook_panels_amx::codebookPanelNeedsQuarterSumAMX(*g_info.packed) ||
+                                                  codebook_panels_amx::codebookPanelNeedsQuarterSumAMX(*u_info.packed);
+                                const size_t nblk = static_cast<size_t>(gu_num_tiles) * static_cast<size_t>(router_q8_blocks_per_row);
+                                sp_r_amx.ensure(nblk, out.r_amx_sum, out.r_amx_low, out.r_amx_qsums);
+                                out.r_amx_buf = &sp_r_amx;
+                            }
+                            if (use_amx_dn)
+                            {
+                                thread_local codebook_panels_amx::AMXPrepackBuffer sp_a_amx;
+                                out.a_amx_sum = codebook_panels_amx::codebookPanelNeedsSumAMX(*d_info.packed);
+                                out.a_amx_low = need_a_low;
+                                out.a_amx_qsums = codebook_panels_amx::codebookPanelNeedsQuarterSumAMX(*d_info.packed);
+                                const size_t nblk = static_cast<size_t>(dn_num_tiles) * static_cast<size_t>(d_info.k_blocks);
+                                sp_a_amx.ensure(nblk, out.a_amx_sum, out.a_amx_low, out.a_amx_qsums);
+                                out.a_amx_buf = &sp_a_amx;
+                            }
+#endif
+                            if (use_p512_gu)
+                            {
+                                thread_local grouped_moe_prepack::AVX512PrepackBuffer sp_r_p512;
+                                const size_t nblk = static_cast<size_t>(gu_num_tiles) * static_cast<size_t>(router_q8_blocks_per_row);
+                                if (sp_r_p512.ensure(nblk, gu_p512_spec))
+                                    out.r_p512_buf = &sp_r_p512;
+                            }
+                            if (use_p512_dn)
+                            {
+                                thread_local grouped_moe_prepack::AVX512PrepackBuffer sp_a_p512;
+                                const size_t nblk = static_cast<size_t>(dn_num_tiles) * static_cast<size_t>(d_info.k_blocks);
+                                if (sp_a_p512.ensure(nblk, dn_p512_spec))
+                                    out.a_p512_buf = &sp_a_p512;
+                            }
+                            return out;
+                        });
+                        float *const r_scales_ptr = sp512.r_scales;
+                        float *const a_scales_ptr = sp512.a_scales;
+                        int16_t *const r_low_ptr = sp512.r_low;
+                        int16_t *const a_low_ptr = sp512.a_low;
+                        uint8_t *const r_u8_ptr = sp512.r_u8;
+                        uint8_t *const a_u8_ptr = sp512.a_u8;
                         const int total_gu_tasks = gate_fc * gu_bands;
                         const int total_dn_tasks = down_fc * dn_bands;
                         const int gu_base = route_rows / gu_bands;
@@ -3632,29 +3653,46 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                             }
 
 #if LLAMINAR_COMPILED_WITH_AMX
-                            if (use_amx_gu && r_amx_a_ptr)
+                            if (use_amx_gu && sp512.r_amx_buf)
                             {
+                                auto &rbuf = *sp512.r_amx_buf;
 #pragma omp for schedule(static)
-                                for (int t = 0; t < amx_num_tiles; ++t)
+                                for (int t = 0; t < gu_num_tiles; ++t)
                                 {
                                     const int r0 = t * 16;
                                     const int tr = std::min(16, route_rows - r0);
                                     const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(router_q8_blocks_per_row);
-                                    const size_t dst_blk = static_cast<size_t>(t) * static_cast<size_t>(router_q8_blocks_per_row);
+                                    const size_t db = static_cast<size_t>(t) * static_cast<size_t>(router_q8_blocks_per_row);
                                     codebook_panels_amx::packAMXContiguousTile(
                                         unique_router_q8 + src_off,
                                         r_low_ptr ? (r_low_ptr + src_off) : nullptr,
                                         r_scales_ptr + src_off,
                                         tr, router_q8_blocks_per_row, static_cast<size_t>(router_q8_blocks_per_row),
-                                        r_amx_a_ptr + dst_blk * 512u,
-                                        r_amx_sa_ptr + dst_blk * 16u,
-                                        r_amx_sf_ptr ? (r_amx_sf_ptr + dst_blk * 16u) : nullptr,
-                                        r_amx_ssa_ptr ? (r_amx_ssa_ptr + dst_blk * 16u) : nullptr,
-                                        r_amx_s0_ptr ? (r_amx_s0_ptr + dst_blk * 16u) : nullptr,
-                                        r_amx_s1_ptr ? (r_amx_s1_ptr + dst_blk * 16u) : nullptr);
+                                        rbuf.a_q8.data() + db * 512u, rbuf.sa.data() + db * 16u,
+                                        sp512.r_amx_sum ? (rbuf.sf.data() + db * 16u) : nullptr,
+                                        sp512.r_amx_sum ? (rbuf.ssa.data() + db * 16u) : nullptr,
+                                        sp512.r_amx_low ? (rbuf.s0.data() + db * 16u) : nullptr,
+                                        sp512.r_amx_low ? (rbuf.s1.data() + db * 16u) : nullptr,
+                                        sp512.r_amx_qsums ? (rbuf.qsums.data() + db * 16u) : nullptr);
                                 }
                             }
 #endif
+                            if (use_p512_gu && sp512.r_p512_buf)
+                            {
+#pragma omp for schedule(static)
+                                for (int t = 0; t < gu_num_tiles; ++t)
+                                {
+                                    const int r0 = t * 6;
+                                    const int tr = std::min(6, route_rows - r0);
+                                    const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(router_q8_blocks_per_row);
+                                    const size_t db = static_cast<size_t>(t) * static_cast<size_t>(router_q8_blocks_per_row);
+                                    sp512.r_p512_buf->packContiguousTileAt(
+                                        db, unique_router_q8 + src_off,
+                                        r_low_ptr ? (r_low_ptr + src_off) : nullptr, r_scales_ptr + src_off,
+                                        tr, router_q8_blocks_per_row, static_cast<size_t>(router_q8_blocks_per_row),
+                                        gu_p512_spec);
+                                }
+                            }
 
 #pragma omp for schedule(dynamic, 1)
                             for (int t = 0; t < total_gu_tasks; ++t)
@@ -3664,12 +3702,12 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                 int rb = 0;
                                 int br = 0;
                                 int band_tile_begin = 0;
-                                if (use_amx_gu)
+                                if (gu_tile_rows > 1)
                                 {
                                     band_tile_begin = b * gu_base_tiles + std::min(b, gu_rem_tiles);
                                     const int band_tiles = gu_base_tiles + (b < gu_rem_tiles ? 1 : 0);
-                                    rb = band_tile_begin * 16;
-                                    br = std::min(route_rows - rb, band_tiles * 16);
+                                    rb = band_tile_begin * gu_tile_rows;
+                                    br = std::min(route_rows - rb, band_tiles * gu_tile_rows);
                                 }
                                 else
                                 {
@@ -3700,30 +3738,26 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                 };
                                 auto *g_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_gate.data());
                                 auto *u_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_up.data());
+                                grouped_moe_prepack::GroupedPrepackViewStorage gu_vst{};
+                                grouped_moe_prepack::GroupedPrepackViews gu_pre{};
 #if LLAMINAR_COMPILED_WITH_AMX
-                                if (use_amx_gu && r_amx_a_ptr &&
-                                    br >= codebook_panels_amx::codebookPanelMinRowsAMX(*g_info.packed) &&
-                                    br >= codebook_panels_amx::codebookPanelMinRowsAMX(*u_info.packed))
+                                if (use_amx_gu && sp512.r_amx_buf)
                                 {
-                                    const codebook_panels_amx::PrepackedAMXInputView gu_pre{
-                                        r_amx_a_ptr, r_amx_sa_ptr, r_amx_sf_ptr, r_amx_ssa_ptr,
-                                        r_amx_s0_ptr, r_amx_s1_ptr, br, router_q8_blocks_per_row, band_tile_begin
-                                    };
-                                    codebook_panels_amx::runCodebookStripChunkPanelAMX(
-                                        *g_info.packed, sp_rows.data(), br, g_buf, chunk,
-                                        g_info.k_blocks, g_info.k_tiles, g_info.k_blocks_per_tile,
-                                        gu_aux.low_sum_ptrs, gu_aux.scale_ptrs, cols, &gu_pre);
-                                    codebook_panels_amx::runCodebookStripChunkPanelAMX(
-                                        *u_info.packed, sp_rows.data(), br, u_buf, chunk,
-                                        u_info.k_blocks, u_info.k_tiles, u_info.k_blocks_per_tile,
-                                        gu_aux.low_sum_ptrs, gu_aux.scale_ptrs, cols, &gu_pre);
+                                    gu_vst.amx = sp512.r_amx_buf->sliceView(
+                                        0u, br, router_q8_blocks_per_row,
+                                        sp512.r_amx_sum, sp512.r_amx_low, sp512.r_amx_qsums);
+                                    gu_vst.amx.row_tile_offset = band_tile_begin;
+                                    gu_pre.amx = &gu_vst.amx;
                                 }
-                                else
 #endif
+                                if (use_p512_gu && sp512.r_p512_buf)
                                 {
-                                    runStripChunkOrderedArbitraryRows(g_info, sp_rows.data(), br, g_buf, chunk, cols, isa, d_desc.purpose, gu_aux);
-                                    runStripChunkOrderedArbitraryRows(u_info, sp_rows.data(), br, u_buf, chunk, cols, isa, d_desc.purpose, gu_aux);
+                                    gu_vst.avx512 = sp512.r_p512_buf->sliceView(
+                                        0u, br, router_q8_blocks_per_row, gu_p512_spec, band_tile_begin);
+                                    gu_pre.avx512 = &gu_vst.avx512;
                                 }
+                                runStripChunkOrderedArbitraryRows(g_info, sp_rows.data(), br, g_buf, chunk, cols, isa, d_desc.purpose, gu_aux, gu_pre);
+                                runStripChunkOrderedArbitraryRows(u_info, sp_rows.data(), br, u_buf, chunk, cols, isa, d_desc.purpose, gu_aux, gu_pre);
                                 const int q8_chunk_offset = chunk * 2;
                                 for (int r = 0; r < br; ++r)
                                 {
@@ -3739,29 +3773,46 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                             }
 
 #if LLAMINAR_COMPILED_WITH_AMX
-                            if (use_amx_dn && a_amx_a_ptr)
+                            if (use_amx_dn && sp512.a_amx_buf)
                             {
+                                auto &abuf = *sp512.a_amx_buf;
 #pragma omp for schedule(static)
-                                for (int t = 0; t < amx_num_tiles; ++t)
+                                for (int t = 0; t < dn_num_tiles; ++t)
                                 {
                                     const int r0 = t * 16;
                                     const int tr = std::min(16, route_rows - r0);
                                     const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(activation_blocks_per_row);
-                                    const size_t dst_blk = static_cast<size_t>(t) * static_cast<size_t>(d_info.k_blocks);
+                                    const size_t db = static_cast<size_t>(t) * static_cast<size_t>(d_info.k_blocks);
                                     codebook_panels_amx::packAMXContiguousTile(
                                         activation_q8 + src_off,
                                         a_low_ptr ? (a_low_ptr + src_off) : nullptr,
                                         a_scales_ptr + src_off,
                                         tr, d_info.k_blocks, static_cast<size_t>(activation_blocks_per_row),
-                                        a_amx_a_ptr + dst_blk * 512u,
-                                        a_amx_sa_ptr + dst_blk * 16u,
-                                        a_amx_sf_ptr ? (a_amx_sf_ptr + dst_blk * 16u) : nullptr,
-                                        a_amx_ssa_ptr ? (a_amx_ssa_ptr + dst_blk * 16u) : nullptr,
-                                        a_amx_s0_ptr ? (a_amx_s0_ptr + dst_blk * 16u) : nullptr,
-                                        a_amx_s1_ptr ? (a_amx_s1_ptr + dst_blk * 16u) : nullptr);
+                                        abuf.a_q8.data() + db * 512u, abuf.sa.data() + db * 16u,
+                                        sp512.a_amx_sum ? (abuf.sf.data() + db * 16u) : nullptr,
+                                        sp512.a_amx_sum ? (abuf.ssa.data() + db * 16u) : nullptr,
+                                        sp512.a_amx_low ? (abuf.s0.data() + db * 16u) : nullptr,
+                                        sp512.a_amx_low ? (abuf.s1.data() + db * 16u) : nullptr,
+                                        sp512.a_amx_qsums ? (abuf.qsums.data() + db * 16u) : nullptr);
                                 }
                             }
 #endif
+                            if (use_p512_dn && sp512.a_p512_buf)
+                            {
+#pragma omp for schedule(static)
+                                for (int t = 0; t < dn_num_tiles; ++t)
+                                {
+                                    const int r0 = t * 6;
+                                    const int tr = std::min(6, route_rows - r0);
+                                    const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(activation_blocks_per_row);
+                                    const size_t db = static_cast<size_t>(t) * static_cast<size_t>(d_info.k_blocks);
+                                    sp512.a_p512_buf->packContiguousTileAt(
+                                        db, activation_q8 + src_off,
+                                        a_low_ptr ? (a_low_ptr + src_off) : nullptr, a_scales_ptr + src_off,
+                                        tr, d_info.k_blocks, static_cast<size_t>(activation_blocks_per_row),
+                                        dn_p512_spec);
+                                }
+                            }
 
 #pragma omp for schedule(dynamic, 1) nowait
                             for (int t = 0; t < total_dn_tasks; ++t)
@@ -3771,12 +3822,12 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                 int rb = 0;
                                 int br = 0;
                                 int band_tile_begin = 0;
-                                if (use_amx_dn)
+                                if (dn_tile_rows > 1)
                                 {
                                     band_tile_begin = b * dn_base_tiles + std::min(b, dn_rem_tiles);
                                     const int band_tiles = dn_base_tiles + (b < dn_rem_tiles ? 1 : 0);
-                                    rb = band_tile_begin * 16;
-                                    br = std::min(route_rows - rb, band_tiles * 16);
+                                    rb = band_tile_begin * dn_tile_rows;
+                                    br = std::min(route_rows - rb, band_tiles * dn_tile_rows);
                                 }
                                 else
                                 {
@@ -3805,24 +3856,25 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                     a_u8_ptr ? sp_u8s.data() : nullptr,
                                 };
                                 auto *o_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_out.data());
+                                grouped_moe_prepack::GroupedPrepackViewStorage dn_vst{};
+                                grouped_moe_prepack::GroupedPrepackViews dn_pre{};
 #if LLAMINAR_COMPILED_WITH_AMX
-                                if (use_amx_dn && a_amx_a_ptr &&
-                                    br >= codebook_panels_amx::codebookPanelMinRowsAMX(*d_info.packed))
+                                if (use_amx_dn && sp512.a_amx_buf)
                                 {
-                                    const codebook_panels_amx::PrepackedAMXInputView dn_pre{
-                                        a_amx_a_ptr, a_amx_sa_ptr, a_amx_sf_ptr, a_amx_ssa_ptr,
-                                        a_amx_s0_ptr, a_amx_s1_ptr, br, d_info.k_blocks, band_tile_begin
-                                    };
-                                    codebook_panels_amx::runCodebookStripChunkPanelAMX(
-                                        *d_info.packed, sp_rows.data(), br, o_buf, chunk,
-                                        d_info.k_blocks, d_info.k_tiles, d_info.k_blocks_per_tile,
-                                        dn_aux.low_sum_ptrs, dn_aux.scale_ptrs, cols, &dn_pre);
+                                    dn_vst.amx = sp512.a_amx_buf->sliceView(
+                                        0u, br, d_info.k_blocks,
+                                        sp512.a_amx_sum, sp512.a_amx_low, sp512.a_amx_qsums);
+                                    dn_vst.amx.row_tile_offset = band_tile_begin;
+                                    dn_pre.amx = &dn_vst.amx;
                                 }
-                                else
 #endif
+                                if (use_p512_dn && sp512.a_p512_buf)
                                 {
-                                    runStripChunkOrderedArbitraryRows(d_info, sp_rows.data(), br, o_buf, chunk, cols, isa, d_desc.purpose, dn_aux);
+                                    dn_vst.avx512 = sp512.a_p512_buf->sliceView(
+                                        0u, br, d_info.k_blocks, dn_p512_spec, band_tile_begin);
+                                    dn_pre.avx512 = &dn_vst.avx512;
                                 }
+                                runStripChunkOrderedArbitraryRows(d_info, sp_rows.data(), br, o_buf, chunk, cols, isa, d_desc.purpose, dn_aux, dn_pre);
                                 const int col_off = chunk * 64;
                                 for (int r = 0; r < br; ++r)
                                 {
@@ -3840,29 +3892,35 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 {
                     const int gate_hc = (intermediate + 31) / 32;
                     const int down_hc = (hidden_width + 31) / 32;
-                    if (activation_blocks_per_row >= gate_hc && down_info[0].k_blocks == gate_hc)
+                    if (activation_blocks_per_row >= gate_hc && d0_info.k_blocks == gate_hc)
                     {
-                    const PreparedMatrixInfo g_info = gate_info[0];
-                    const PreparedMatrixInfo u_info = up_info[0];
-                    const PreparedMatrixInfo d_info = down_info[0];
+                    const PreparedMatrixInfo g_info = g0_info;
+                    const PreparedMatrixInfo u_info = u0_info;
+                    const PreparedMatrixInfo d_info = d0_info;
                     const BatchedPrequantizedProjectionDesc d_desc = down_descriptors[0];
                     if (can_use_team_aux)
                     {
-                        const size_t r_need = static_cast<size_t>(route_rows) * static_cast<size_t>(router_q8_blocks_per_row);
-                        const size_t a_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
-                        if (router_scales_buf.size() < r_need)
-                            router_scales_buf.resize(r_need);
-                        if (router_u8_buf.size() < r_need * 32u)
-                            router_u8_buf.resize(r_need * 32u);
-                        if (act_scales_buf.size() < a_need)
-                            act_scales_buf.resize(a_need);
-                        if (act_u8_buf.size() < a_need * 32u)
-                            act_u8_buf.resize(a_need * 32u);
+                        struct SharedQ8U8Scratch512
+                        {
+                            float *r_scales = nullptr;
+                            uint8_t *r_u8 = nullptr;
+                            float *a_scales = nullptr;
+                            uint8_t *a_u8 = nullptr;
+                        };
+                        const auto sq8 = broadcastGroupedMoEPlanInTeam<SharedQ8U8Scratch512>(in_team, [&]() -> SharedQ8U8Scratch512 {
+                            const size_t r_need = static_cast<size_t>(route_rows) * static_cast<size_t>(router_q8_blocks_per_row);
+                            const size_t a_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
+                            if (router_scales_buf.size() < r_need) router_scales_buf.resize(r_need);
+                            if (router_u8_buf.size() < r_need * 32u) router_u8_buf.resize(r_need * 32u);
+                            if (act_scales_buf.size() < a_need) act_scales_buf.resize(a_need);
+                            if (act_u8_buf.size() < a_need * 32u) act_u8_buf.resize(a_need * 32u);
+                            return {router_scales_buf.data(), router_u8_buf.data(), act_scales_buf.data(), act_u8_buf.data()};
+                        });
 
-                        float *const r_scales_ptr = router_scales_buf.data();
-                        uint8_t *const r_u8_ptr = router_u8_buf.data();
-                        float *const a_scales_ptr = act_scales_buf.data();
-                        uint8_t *const a_u8_ptr = act_u8_buf.data();
+                        float *const r_scales_ptr = sq8.r_scales;
+                        uint8_t *const r_u8_ptr = sq8.r_u8;
+                        float *const a_scales_ptr = sq8.a_scales;
+                        uint8_t *const a_u8_ptr = sq8.a_u8;
 
                         const int gate_fc = (intermediate + 63) / 64;
                         const int down_fc = (hidden_width + 63) / 64;
@@ -4036,16 +4094,16 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         if (!handled_single_q8_shared && num_experts == 1u && isa == ISALevel::AVX2 &&
             can_use_team_aux && down_descriptors[0].input_q8 == activation_q8)
         {
-            gate_info[0] = prepareMatrixInfoCached(
+            const PreparedMatrixInfo g0_info = prepareMatrixInfoCached(
                 gate_up_descriptors[0].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            up_info[0] = prepareMatrixInfoCached(
+            const PreparedMatrixInfo u0_info = prepareMatrixInfoCached(
                 gate_up_descriptors[1].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            down_info[0] = prepareMatrixInfoCached(
+            const PreparedMatrixInfo d0_info = prepareMatrixInfoCached(
                 down_descriptors[0].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
             const bool all_native_panel_shared =
-                matrixNeedsPrefillScaleAuxX86(gate_info[0], isa) &&
-                matrixNeedsPrefillScaleAuxX86(up_info[0], isa) &&
-                matrixNeedsPrefillScaleAuxX86(down_info[0], isa);
+                matrixNeedsPrefillScaleAuxX86(g0_info, isa) &&
+                matrixNeedsPrefillScaleAuxX86(u0_info, isa) &&
+                matrixNeedsPrefillScaleAuxX86(d0_info, isa);
             bool identity_rows = all_native_panel_shared;
             for (int r = 0; r < route_rows && identity_rows; ++r)
             {
@@ -4056,34 +4114,92 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             const int down_fc = (hidden_width + 63) / 64;
             if (identity_rows &&
                 activation_blocks_per_row >= (intermediate + 31) / 32 &&
-                down_info[0].k_blocks == (intermediate + 31) / 32)
+                d0_info.k_blocks == (intermediate + 31) / 32)
             {
-                const PreparedMatrixInfo g_info = gate_info[0];
-                const PreparedMatrixInfo u_info = up_info[0];
-                const PreparedMatrixInfo d_info = down_info[0];
+                const PreparedMatrixInfo g_info = g0_info;
+                const PreparedMatrixInfo u_info = u0_info;
+                const PreparedMatrixInfo d_info = d0_info;
                 const BatchedPrequantizedProjectionDesc d_desc = down_descriptors[0];
 
                 const bool need_r_low =
                     matrixNeedsPrefillLowSumAuxX86(g_info, isa) || matrixNeedsPrefillLowSumAuxX86(u_info, isa);
                 const bool need_a_low = matrixNeedsPrefillLowSumAuxX86(d_info, isa);
-                const size_t r_need = static_cast<size_t>(route_rows) * static_cast<size_t>(router_q8_blocks_per_row);
-                const size_t a_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
-                if (router_scales_buf.size() < r_need) router_scales_buf.resize(r_need);
-                if (act_scales_buf.size() < a_need) act_scales_buf.resize(a_need);
-                if (need_r_low && router_low_half_sums.size() < r_need) router_low_half_sums.resize(r_need);
-                if (need_a_low && act_low_half_sums.size() < a_need) act_low_half_sums.resize(a_need);
-
-                float *const r_scales_ptr = router_scales_buf.data();
-                float *const a_scales_ptr = act_scales_buf.data();
-                int16_t *const r_low_ptr = need_r_low ? router_low_half_sums.data() : nullptr;
-                int16_t *const a_low_ptr = need_a_low ? act_low_half_sums.data() : nullptr;
-
-                const int gu_bands = (gate_fc >= workers * 2)
+                grouped_moe_prepack::GroupedPrepackSpecAVX2 gu_p2_spec{};
+                grouped_moe_prepack::GroupedPrepackSpecAVX2 dn_p2_spec{};
+                if (route_rows >= 4 &&
+                    g_info.k_blocks == router_q8_blocks_per_row && u_info.k_blocks == router_q8_blocks_per_row)
+                {
+                    if (codebook_panels_avx2::supportsCodebookPanelAVX2(*g_info.packed) &&
+                        route_rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*g_info.packed))
+                        gu_p2_spec.absorb(*g_info.packed);
+                    if (codebook_panels_avx2::supportsCodebookPanelAVX2(*u_info.packed) &&
+                        route_rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*u_info.packed))
+                        gu_p2_spec.absorb(*u_info.packed);
+                }
+                if (route_rows >= 4 &&
+                    codebook_panels_avx2::supportsCodebookPanelAVX2(*d_info.packed) &&
+                    route_rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*d_info.packed))
+                {
+                    dn_p2_spec.absorb(*d_info.packed);
+                }
+                const int avx2_num_tiles = (route_rows + 3) >> 2;
+                int gu_bands = (gate_fc >= workers * 2)
                     ? 1
                     : std::clamp((workers * 2 + gate_fc - 1) / gate_fc, 1, std::max(1, route_rows / 24));
-                const int dn_bands = (down_fc >= workers * 2)
+                int dn_bands = (down_fc >= workers * 2)
                     ? 1
                     : std::clamp((workers * 2 + down_fc - 1) / down_fc, 1, std::max(1, route_rows / 32));
+                if (gu_p2_spec.eligible)
+                    gu_bands = std::min(gu_bands, std::max(1, avx2_num_tiles));
+                if (dn_p2_spec.eligible)
+                    dn_bands = std::min(dn_bands, std::max(1, avx2_num_tiles));
+                const int gu_base_tiles = avx2_num_tiles / gu_bands;
+                const int gu_rem_tiles = avx2_num_tiles % gu_bands;
+                const int dn_base_tiles = avx2_num_tiles / dn_bands;
+                const int dn_rem_tiles = avx2_num_tiles % dn_bands;
+
+                struct SharedPanelScratchAVX2
+                {
+                    float *r_scales = nullptr;
+                    float *a_scales = nullptr;
+                    int16_t *r_low = nullptr;
+                    int16_t *a_low = nullptr;
+                    grouped_moe_prepack::AVX2PrepackBuffer *r_p2_buf = nullptr;
+                    grouped_moe_prepack::AVX2PrepackBuffer *a_p2_buf = nullptr;
+                };
+                const auto sp2 = broadcastGroupedMoEPlanInTeam<SharedPanelScratchAVX2>(in_team, [&]() -> SharedPanelScratchAVX2 {
+                    SharedPanelScratchAVX2 out{};
+                    const size_t r_need = static_cast<size_t>(route_rows) * static_cast<size_t>(router_q8_blocks_per_row);
+                    const size_t a_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
+                    if (router_scales_buf.size() < r_need) router_scales_buf.resize(r_need);
+                    if (act_scales_buf.size() < a_need) act_scales_buf.resize(a_need);
+                    if (need_r_low && router_low_half_sums.size() < r_need) router_low_half_sums.resize(r_need);
+                    if (need_a_low && act_low_half_sums.size() < a_need) act_low_half_sums.resize(a_need);
+                    out.r_scales = router_scales_buf.data();
+                    out.a_scales = act_scales_buf.data();
+                    out.r_low = need_r_low ? router_low_half_sums.data() : nullptr;
+                    out.a_low = need_a_low ? act_low_half_sums.data() : nullptr;
+                    if (gu_p2_spec.eligible)
+                    {
+                        thread_local grouped_moe_prepack::AVX2PrepackBuffer sp_r_p2;
+                        const size_t nblk = static_cast<size_t>(avx2_num_tiles) * static_cast<size_t>(router_q8_blocks_per_row);
+                        if (sp_r_p2.ensure(nblk, gu_p2_spec))
+                            out.r_p2_buf = &sp_r_p2;
+                    }
+                    if (dn_p2_spec.eligible)
+                    {
+                        thread_local grouped_moe_prepack::AVX2PrepackBuffer sp_a_p2;
+                        const size_t nblk = static_cast<size_t>(avx2_num_tiles) * static_cast<size_t>(d_info.k_blocks);
+                        if (sp_a_p2.ensure(nblk, dn_p2_spec))
+                            out.a_p2_buf = &sp_a_p2;
+                    }
+                    return out;
+                });
+
+                float *const r_scales_ptr = sp2.r_scales;
+                float *const a_scales_ptr = sp2.a_scales;
+                int16_t *const r_low_ptr = sp2.r_low;
+                int16_t *const a_low_ptr = sp2.a_low;
                 const int total_gu_tasks = gate_fc * gu_bands;
                 const int total_dn_tasks = down_fc * dn_bands;
                 const int gu_base = route_rows / gu_bands;
@@ -4110,21 +4226,52 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                             r_scales_ptr + blk_off, nullptr);
                     }
 
+                    if (gu_p2_spec.eligible && sp2.r_p2_buf)
+                    {
+#pragma omp for schedule(static)
+                        for (int t = 0; t < avx2_num_tiles; ++t)
+                        {
+                            const int r0 = t * 4;
+                            const int tr = std::min(4, route_rows - r0);
+                            const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(router_q8_blocks_per_row);
+                            const size_t db = static_cast<size_t>(t) * static_cast<size_t>(router_q8_blocks_per_row);
+                            sp2.r_p2_buf->packContiguousTileAt(
+                                db, unique_router_q8 + src_off,
+                                r_low_ptr ? (r_low_ptr + src_off) : nullptr, r_scales_ptr + src_off,
+                                tr, router_q8_blocks_per_row, static_cast<size_t>(router_q8_blocks_per_row),
+                                gu_p2_spec);
+                        }
+                    }
+
 #pragma omp for schedule(dynamic, 1)
                     for (int t = 0; t < total_gu_tasks; ++t)
                     {
                         const int chunk = t % gate_fc;
                         const int b = t / gate_fc;
-                        const int rb = b * gu_base + std::min(b, gu_rem);
-                        const int br = gu_base + (b < gu_rem ? 1 : 0);
+                        int rb = 0;
+                        int br = 0;
+                        int band_tile_begin = 0;
+                        if (gu_p2_spec.eligible && sp2.r_p2_buf)
+                        {
+                            band_tile_begin = b * gu_base_tiles + std::min(b, gu_rem_tiles);
+                            const int band_tiles = gu_base_tiles + (b < gu_rem_tiles ? 1 : 0);
+                            rb = band_tile_begin * 4;
+                            br = std::min(route_rows - rb, band_tiles * 4);
+                        }
+                        else
+                        {
+                            rb = b * gu_base + std::min(b, gu_rem);
+                            br = gu_base + (b < gu_rem ? 1 : 0);
+                        }
                         if (br <= 0)
                             continue;
                         const int cols = std::min(64, intermediate - chunk * 64);
+                        const size_t br_pad = static_cast<size_t>(((br + 3) / 4) * 4);
                         if (sp_rows.size() < static_cast<size_t>(br)) sp_rows.resize(static_cast<size_t>(br));
                         if (r_low_ptr && sp_lows.size() < static_cast<size_t>(br)) sp_lows.resize(static_cast<size_t>(br));
                         if (sp_scales.size() < static_cast<size_t>(br)) sp_scales.resize(static_cast<size_t>(br));
-                        if (sp_gate.size() < static_cast<size_t>(br)) sp_gate.resize(static_cast<size_t>(br));
-                        if (sp_up.size() < static_cast<size_t>(br)) sp_up.resize(static_cast<size_t>(br));
+                        if (sp_gate.size() < br_pad) sp_gate.resize(br_pad);
+                        if (sp_up.size() < br_pad) sp_up.resize(br_pad);
                         for (int r = 0; r < br; ++r)
                         {
                             const size_t blk_off = static_cast<size_t>(rb + r) * static_cast<size_t>(router_q8_blocks_per_row);
@@ -4135,8 +4282,15 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         const PrefillRowAuxViews gu_aux{r_low_ptr ? sp_lows.data() : nullptr, sp_scales.data(), nullptr};
                         auto *g_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_gate.data());
                         auto *u_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_up.data());
-                        runStripChunkOrderedArbitraryRows(g_info, sp_rows.data(), br, g_buf, chunk, cols, isa, d_desc.purpose, gu_aux);
-                        runStripChunkOrderedArbitraryRows(u_info, sp_rows.data(), br, u_buf, chunk, cols, isa, d_desc.purpose, gu_aux);
+                        grouped_moe_prepack::GroupedPrepackViewStorage gu_vst{};
+                        grouped_moe_prepack::GroupedPrepackViews gu_pre{};
+                        if (gu_p2_spec.eligible && sp2.r_p2_buf)
+                        {
+                            gu_vst.avx2 = sp2.r_p2_buf->sliceView(0u, br, router_q8_blocks_per_row, gu_p2_spec, band_tile_begin);
+                            gu_pre.avx2 = &gu_vst.avx2;
+                        }
+                        runStripChunkOrderedArbitraryRows(g_info, sp_rows.data(), br, g_buf, chunk, cols, isa, d_desc.purpose, gu_aux, gu_pre);
+                        runStripChunkOrderedArbitraryRows(u_info, sp_rows.data(), br, u_buf, chunk, cols, isa, d_desc.purpose, gu_aux, gu_pre);
                         const int q8_chunk_offset = chunk * 2;
                         for (int r = 0; r < br; ++r)
                         {
@@ -4149,20 +4303,51 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         }
                     }
 
+                    if (dn_p2_spec.eligible && sp2.a_p2_buf)
+                    {
+#pragma omp for schedule(static)
+                        for (int t = 0; t < avx2_num_tiles; ++t)
+                        {
+                            const int r0 = t * 4;
+                            const int tr = std::min(4, route_rows - r0);
+                            const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(activation_blocks_per_row);
+                            const size_t db = static_cast<size_t>(t) * static_cast<size_t>(d_info.k_blocks);
+                            sp2.a_p2_buf->packContiguousTileAt(
+                                db, activation_q8 + src_off,
+                                a_low_ptr ? (a_low_ptr + src_off) : nullptr, a_scales_ptr + src_off,
+                                tr, d_info.k_blocks, static_cast<size_t>(activation_blocks_per_row),
+                                dn_p2_spec);
+                        }
+                    }
+
 #pragma omp for schedule(dynamic, 1) nowait
                     for (int t = 0; t < total_dn_tasks; ++t)
                     {
                         const int chunk = t % down_fc;
                         const int b = t / down_fc;
-                        const int rb = b * dn_base + std::min(b, dn_rem);
-                        const int br = dn_base + (b < dn_rem ? 1 : 0);
+                        int rb = 0;
+                        int br = 0;
+                        int band_tile_begin = 0;
+                        if (dn_p2_spec.eligible && sp2.a_p2_buf)
+                        {
+                            band_tile_begin = b * dn_base_tiles + std::min(b, dn_rem_tiles);
+                            const int band_tiles = dn_base_tiles + (b < dn_rem_tiles ? 1 : 0);
+                            rb = band_tile_begin * 4;
+                            br = std::min(route_rows - rb, band_tiles * 4);
+                        }
+                        else
+                        {
+                            rb = b * dn_base + std::min(b, dn_rem);
+                            br = dn_base + (b < dn_rem ? 1 : 0);
+                        }
                         if (br <= 0)
                             continue;
                         const int cols = std::min(64, hidden_width - chunk * 64);
+                        const size_t br_pad = static_cast<size_t>(((br + 3) / 4) * 4);
                         if (sp_rows.size() < static_cast<size_t>(br)) sp_rows.resize(static_cast<size_t>(br));
                         if (a_low_ptr && sp_lows.size() < static_cast<size_t>(br)) sp_lows.resize(static_cast<size_t>(br));
                         if (sp_scales.size() < static_cast<size_t>(br)) sp_scales.resize(static_cast<size_t>(br));
-                        if (sp_out.size() < static_cast<size_t>(br)) sp_out.resize(static_cast<size_t>(br));
+                        if (sp_out.size() < br_pad) sp_out.resize(br_pad);
                         for (int r = 0; r < br; ++r)
                         {
                             const size_t act_blk = static_cast<size_t>(rb + r) * static_cast<size_t>(activation_blocks_per_row);
@@ -4172,7 +4357,14 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         }
                         const PrefillRowAuxViews dn_aux{a_low_ptr ? sp_lows.data() : nullptr, sp_scales.data(), nullptr};
                         auto *o_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_out.data());
-                        runStripChunkOrderedArbitraryRows(d_info, sp_rows.data(), br, o_buf, chunk, cols, isa, d_desc.purpose, dn_aux);
+                        grouped_moe_prepack::GroupedPrepackViewStorage dn_vst{};
+                        grouped_moe_prepack::GroupedPrepackViews dn_pre{};
+                        if (dn_p2_spec.eligible && sp2.a_p2_buf)
+                        {
+                            dn_vst.avx2 = sp2.a_p2_buf->sliceView(0u, br, d_info.k_blocks, dn_p2_spec, band_tile_begin);
+                            dn_pre.avx2 = &dn_vst.avx2;
+                        }
+                        runStripChunkOrderedArbitraryRows(d_info, sp_rows.data(), br, o_buf, chunk, cols, isa, d_desc.purpose, dn_aux, dn_pre);
                         const int col_off = chunk * 64;
                         for (int r = 0; r < br; ++r)
                         {
@@ -4196,271 +4388,6 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         //   - All workers execute Priority 1 (Hot Gate/Up) -> Priority 2 (Ready Hot Down) ->
         //     Priority 3 (Cold/Medium Whole-Expert, 0 dependency on Hot Gate/Up) in one single
         //     barrier-free work pool, eliminating all 40 Phase-1 barrier idle tails!
-        thread_local std::vector<HybridPhase2Task> cold_tasks;
-        thread_local std::vector<int> hot_band_down_beg;
-        thread_local std::vector<int> hot_band_down_cnt;
-        thread_local std::vector<int> ready_down_indices;
-        thread_local std::unique_ptr<std::atomic<int>[]> band_gu_rem_buf;
-        thread_local size_t band_gu_rem_cap = 0;
-#if LLAMINAR_COMPILED_WITH_AMX
-        struct HotBandAMXMeta
-        {
-            int expert_idx = 0;
-            int strip_begin = 0;
-            int strip_rows = 0;
-            int gu_k_blocks = 0;
-            int dn_k_blocks = 0;
-            size_t gu_blk_off = 0;
-            size_t dn_blk_off = 0;
-            bool gu_amx = false;
-            bool gu_need_sum = false;
-            bool gu_need_low = false;
-            bool dn_amx = false;
-            bool dn_need_sum = false;
-            bool dn_need_low = false;
-        };
-        thread_local std::vector<HotBandAMXMeta> hb_amx_metas;
-        thread_local std::vector<codebook_panels_amx::PrepackedAMXInputView> hb_gu_views;
-        thread_local std::vector<codebook_panels_amx::PrepackedAMXInputView> hb_dn_views;
-        thread_local codebook_panels_amx::AMXPrepackBuffer hb_gu_buf, hb_dn_buf;
-        hb_amx_metas.clear();
-        size_t hb_gu_total_blk = 0;
-        size_t hb_dn_total_blk = 0;
-        bool any_hb_gu_amx = false, any_hb_gu_sum = false, any_hb_gu_low = false;
-        bool any_hb_dn_amx = false, any_hb_dn_sum = false, any_hb_dn_low = false;
-#endif
-
-        phase1_tasks.clear();
-        hybrid_phase2_tasks.clear(); // Holds Hot Down tasks only
-        cold_tasks.clear();
-        hot_band_down_beg.clear();
-        hot_band_down_cnt.clear();
-
-        const bool has_cold_experts = (hot_expert_count < num_experts);
-        const size_t hot_gu_chunks = hot_expert_count * static_cast<size_t>(gate_n_chunks);
-        // Only split hot experts for worker saturation when there are no cold experts to hide tail latency.
-        const int gu_row_bands = (has_cold_experts || hot_gu_chunks >= static_cast<size_t>(workers * 2))
-            ? 1
-            : std::clamp(
-                  static_cast<int>((static_cast<size_t>(workers * 3) + hot_gu_chunks - 1u) / hot_gu_chunks),
-                  1, std::max(1, max_hot_rows / 24));
-        const size_t hot_down_chunks = hot_expert_count * static_cast<size_t>(down_n_chunks);
-        const int base_down_chunks_per_task = (hot_down_chunks >= static_cast<size_t>(workers * 4))
-            ? std::clamp(static_cast<int>(hot_down_chunks / static_cast<size_t>(workers * 4)), 1, 2)
-            : 1;
-
-        bool any_q6k_gu = false;
-        bool any_q6k_down = false;
-        bool any_scale_gu = false;
-        bool any_scale_down = false;
-        bool any_q8_gu = false;
-        bool any_q8_down = false;
-        int row_cursor = 0;
-        for (size_t e = 0; e < num_experts; ++e)
-        {
-            expert_begins[e] = row_cursor;
-            gate_info[e] = prepareMatrixInfoCached(
-                gate_up_descriptors[2u * e].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            up_info[e] = prepareMatrixInfoCached(
-                gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            down_info[e] = prepareMatrixInfoCached(
-                down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
-#if defined(__AVX2__)
-            if (can_use_team_aux && isa >= ISALevel::AVX2)
-            {
-                if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
-                    any_q6k_gu = true;
-                if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
-                    any_q6k_down = true;
-                if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
-                    any_scale_gu = true;
-                if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
-                    any_scale_down = true;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                if (isa >= ISALevel::AVX512)
-                {
-                    if (matrixNeedsPrefillU8AuxX86(gate_info[e], isa) || matrixNeedsPrefillU8AuxX86(up_info[e], isa))
-                        any_q8_gu = true;
-                    if (matrixNeedsPrefillU8AuxX86(down_info[e], isa))
-                        any_q8_down = true;
-                }
-#endif
-            }
-#endif
-
-            const int rows = down_descriptors[e].rows;
-            const uint64_t g_bytes = gate_info[e].packed ? gate_info[e].packed->preparedBytes() : 1u;
-            const uint64_t u_bytes = up_info[e].packed ? up_info[e].packed->preparedBytes() : 1u;
-            const uint64_t d_bytes = down_info[e].packed ? down_info[e].packed->preparedBytes() : 1u;
-            if (rows > kHotExpertRowThreshold)
-            {
-                const int outlier_bands = (rows > 160) ? ((rows + 127) / 128) : 1;
-                const int bands = std::max(outlier_bands, std::min(gu_row_bands, std::max(1, rows / 24)));
-                const int base_r = rows / bands;
-                const int rem_r = rows % bands;
-                const int expert_down_cpt = (rows > 160) ? 1 : base_down_chunks_per_task;
-                const uint64_t bytes_per_dchunk = std::max<uint64_t>(1u, d_bytes / static_cast<uint64_t>(std::max(1, down_n_chunks)));
-                for (int b = 0; b < bands; ++b)
-                {
-                    const int sb = b * base_r + std::min(b, rem_r);
-                    const int sr = base_r + (b < rem_r ? 1 : 0);
-                    if (sr <= 0)
-                        continue;
-                    const int hb = static_cast<int>(hot_band_down_beg.size());
-                    const int d_beg = static_cast<int>(hybrid_phase2_tasks.size());
-                    for (int c = 0; c < gate_n_chunks; ++c)
-                        phase1_tasks.push_back({static_cast<int>(e), c, sb, sr, hb});
-                    for (int c = 0; c < down_n_chunks; c += expert_down_cpt)
-                    {
-                        const int cnt = std::min(expert_down_cpt, down_n_chunks - c);
-                        const uint64_t cost =
-                            static_cast<uint64_t>(sr) * static_cast<uint64_t>(cnt) * bytes_per_dchunk;
-                        hybrid_phase2_tasks.push_back(
-                            {static_cast<int>(e), c, cnt, sb, sr, cost, false, hb});
-                    }
-                    const int d_cnt = static_cast<int>(hybrid_phase2_tasks.size()) - d_beg;
-                    hot_band_down_beg.push_back(d_beg);
-                    hot_band_down_cnt.push_back(d_cnt);
-#if LLAMINAR_COMPILED_WITH_AMX
-                    const bool g_amx = gate_info[e].packed &&
-                        codebook_panels_amx::canUseCodebookPanelAMX(*gate_info[e].packed, isa) &&
-                        sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*gate_info[e].packed);
-                    const bool u_amx = up_info[e].packed &&
-                        codebook_panels_amx::canUseCodebookPanelAMX(*up_info[e].packed, isa) &&
-                        sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*up_info[e].packed);
-                    const bool d_amx = down_info[e].packed &&
-                        codebook_panels_amx::canUseCodebookPanelAMX(*down_info[e].packed, isa) &&
-                        sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*down_info[e].packed);
-                    HotBandAMXMeta hm{};
-                    hm.expert_idx = static_cast<int>(e);
-                    hm.strip_begin = sb;
-                    hm.strip_rows = sr;
-                    const size_t nt = static_cast<size_t>((sr + 15) >> 4);
-                    if (g_amx || u_amx)
-                    {
-                        hm.gu_amx = true;
-                        hm.gu_k_blocks = std::max(gate_info[e].k_blocks, up_info[e].k_blocks);
-                        hm.gu_blk_off = hb_gu_total_blk;
-                        hm.gu_need_sum =
-                            (g_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(*gate_info[e].packed)) ||
-                            (u_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(*up_info[e].packed));
-                        hm.gu_need_low =
-                            (g_amx && codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*gate_info[e].packed)) ||
-                            (u_amx && codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*up_info[e].packed));
-                        hb_gu_total_blk += nt * static_cast<size_t>(hm.gu_k_blocks);
-                        any_hb_gu_amx = true;
-                        any_hb_gu_sum |= hm.gu_need_sum;
-                        any_hb_gu_low |= hm.gu_need_low;
-                    }
-                    if (d_amx)
-                    {
-                        hm.dn_amx = true;
-                        hm.dn_k_blocks = down_info[e].k_blocks;
-                        hm.dn_blk_off = hb_dn_total_blk;
-                        hm.dn_need_sum = codebook_panels_amx::codebookPanelNeedsSumAMX(*down_info[e].packed);
-                        hm.dn_need_low = codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*down_info[e].packed);
-                        hb_dn_total_blk += nt * static_cast<size_t>(hm.dn_k_blocks);
-                        any_hb_dn_amx = true;
-                        any_hb_dn_sum |= hm.dn_need_sum;
-                        any_hb_dn_low |= hm.dn_need_low;
-                    }
-                    hb_amx_metas.push_back(hm);
-#endif
-                }
-            }
-            else
-            {
-                const uint64_t cost = static_cast<uint64_t>(rows) * (g_bytes + u_bytes + d_bytes);
-                cold_tasks.push_back({static_cast<int>(e), 0, down_n_chunks, 0, rows, cost, true});
-            }
-            row_cursor += rows;
-        }
-
-        // LPT order: heaviest Hot Gate/Up bands first (so they unlock their Down tasks earliest!),
-        // and heaviest Cold Whole-Expert tasks first (so tiny 1..3-row experts fill the final tail!).
-        std::stable_sort(phase1_tasks.begin(), phase1_tasks.end(),
-            [](const Phase1StripTask &a, const Phase1StripTask &b) { return a.strip_rows > b.strip_rows; });
-        std::stable_sort(cold_tasks.begin(), cold_tasks.end(),
-            [](const HybridPhase2Task &a, const HybridPhase2Task &b) { return a.cost > b.cost; });
-
-        const size_t num_hot_bands = hot_band_down_beg.size();
-        if (band_gu_rem_cap < num_hot_bands)
-        {
-            band_gu_rem_buf = std::make_unique<std::atomic<int>[]>(num_hot_bands);
-            band_gu_rem_cap = num_hot_bands;
-        }
-        for (size_t hb = 0; hb < num_hot_bands; ++hb)
-            band_gu_rem_buf[hb].store(gate_n_chunks, std::memory_order_relaxed);
-
-        const size_t n_hot_down = hybrid_phase2_tasks.size();
-        if (ready_down_indices.size() < n_hot_down)
-            ready_down_indices.resize(n_hot_down);
-#if LLAMINAR_COMPILED_WITH_AMX
-        if (hb_gu_views.size() < num_hot_bands) hb_gu_views.resize(num_hot_bands);
-        if (hb_dn_views.size() < num_hot_bands) hb_dn_views.resize(num_hot_bands);
-        if (any_hb_gu_amx) hb_gu_buf.ensure(hb_gu_total_blk, any_hb_gu_sum, any_hb_gu_low);
-        if (any_hb_dn_amx) hb_dn_buf.ensure(hb_dn_total_blk, any_hb_dn_sum, any_hb_dn_low);
-        const HotBandAMXMeta *const hb_amx_ptr = hb_amx_metas.data();
-        auto *const hb_gu_views_ptr = hb_gu_views.data();
-        auto *const hb_dn_views_ptr = hb_dn_views.data();
-        auto *const hb_gu_buf_ptr = &hb_gu_buf;
-        auto *const hb_dn_buf_ptr = &hb_dn_buf;
-#endif
-
-        int16_t *router_low_ptr = nullptr;
-        int16_t *act_low_ptr = nullptr;
-        float *router_scale_ptr = nullptr;
-        float *act_scale_ptr = nullptr;
-        uint8_t *router_u8_ptr = nullptr;
-        uint8_t *act_u8_ptr = nullptr;
-#if defined(__AVX2__)
-        const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
-        const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
-        if (any_q6k_gu)
-        {
-            if (router_low_half_sums.size() < router_need)
-                router_low_half_sums.resize(router_need);
-            router_low_ptr = router_low_half_sums.data();
-        }
-        if (any_q6k_down)
-        {
-            if (act_low_half_sums.size() < act_need)
-                act_low_half_sums.resize(act_need);
-            act_low_ptr = act_low_half_sums.data();
-        }
-        if (any_scale_gu)
-        {
-            if (router_scales_buf.size() < router_need)
-                router_scales_buf.resize(router_need);
-            router_scale_ptr = router_scales_buf.data();
-        }
-        if (any_scale_down)
-        {
-            if (act_scales_buf.size() < act_need)
-                act_scales_buf.resize(act_need);
-            act_scale_ptr = act_scales_buf.data();
-        }
-        if (any_q8_gu)
-        {
-            if (router_u8_buf.size() < router_need * 32u)
-                router_u8_buf.resize(router_need * 32u);
-            router_u8_ptr = router_u8_buf.data();
-        }
-        if (any_q8_down)
-        {
-            if (act_u8_buf.size() < act_need * 32u)
-                act_u8_buf.resize(act_need * 32u);
-            act_u8_ptr = act_u8_buf.data();
-        }
-#else
-        (void)any_q6k_gu;
-        (void)any_q6k_down;
-        (void)any_scale_gu;
-        (void)any_scale_down;
-        (void)any_q8_gu;
-        (void)any_q8_down;
-#endif
-
         struct ZeroBarrierQueueState
         {
             alignas(64) std::atomic<size_t> next_p1{0};
@@ -4469,24 +4396,267 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             alignas(64) std::atomic<size_t> next_cold{0};
             alignas(64) std::atomic_flag publish_lock = ATOMIC_FLAG_INIT;
         };
-        ZeroBarrierQueueState qstate;
-        ZeroBarrierQueueState *const qs = &qstate;
+        struct HybridTeamPlan
+        {
+            ZeroBarrierQueueState *qs = nullptr;
+            const PreparedMatrixInfo *gate_info_ptr = nullptr;
+            const PreparedMatrixInfo *up_info_ptr = nullptr;
+            const PreparedMatrixInfo *down_info_ptr = nullptr;
+            const int *expert_begins_ptr = nullptr;
+            size_t n_phase1 = 0;
+            size_t n_hot_down = 0;
+            size_t n_cold = 0;
+            size_t num_hot_bands = 0;
+            const Phase1StripTask *phase1_ptr = nullptr;
+            const HybridPhase2Task *hot_down_ptr = nullptr;
+            const HybridPhase2Task *cold_ptr = nullptr;
+            const int *hb_down_beg_ptr = nullptr;
+            const int *hb_down_cnt_ptr = nullptr;
+            int *ready_down_ptr = nullptr;
+            std::atomic<int> *band_gu_rem_ptr = nullptr;
+            int16_t *router_low_ptr = nullptr;
+            int16_t *act_low_ptr = nullptr;
+            float *router_scale_ptr = nullptr;
+            float *act_scale_ptr = nullptr;
+            uint8_t *router_u8_ptr = nullptr;
+            uint8_t *act_u8_ptr = nullptr;
+            grouped_moe_prepack::HotBandPrepackPool *hb_pool = nullptr;
+        };
 
-        const PreparedMatrixInfo *const gate_info_ptr = gate_info.data();
-        const PreparedMatrixInfo *const up_info_ptr = up_info.data();
-        const PreparedMatrixInfo *const down_info_ptr = down_info.data();
-        const int *const expert_begins_ptr = expert_begins.data();
+        const auto hp = broadcastGroupedMoEPlanInTeam<HybridTeamPlan>(in_team, [&]() -> HybridTeamPlan {
+            thread_local std::vector<HybridPhase2Task> cold_tasks;
+            thread_local std::vector<int> hot_band_down_beg;
+            thread_local std::vector<int> hot_band_down_cnt;
+            thread_local std::vector<int> ready_down_indices;
+            thread_local std::unique_ptr<std::atomic<int>[]> band_gu_rem_buf;
+            thread_local size_t band_gu_rem_cap = 0;
+            thread_local ZeroBarrierQueueState qstate_storage;
+            thread_local grouped_moe_prepack::HotBandPrepackPool hb_pool_storage;
+            qstate_storage.next_p1.store(0, std::memory_order_relaxed);
+            qstate_storage.next_ready_down.store(0, std::memory_order_relaxed);
+            qstate_storage.ready_down_avail.store(0, std::memory_order_relaxed);
+            qstate_storage.next_cold.store(0, std::memory_order_relaxed);
+            qstate_storage.publish_lock.clear(std::memory_order_relaxed);
+            gate_info.resize(num_experts);
+            up_info.resize(num_experts);
+            down_info.resize(num_experts);
+            expert_begins.resize(num_experts);
+            hb_pool_storage.reset();
+
+            phase1_tasks.clear();
+            hybrid_phase2_tasks.clear(); // Holds Hot Down tasks only
+            cold_tasks.clear();
+            hot_band_down_beg.clear();
+            hot_band_down_cnt.clear();
+
+            const bool has_cold_experts = (hot_expert_count < num_experts);
+            const size_t hot_gu_chunks = hot_expert_count * static_cast<size_t>(gate_n_chunks);
+            // Only split hot experts for worker saturation when there are no cold experts to hide tail latency.
+            const int gu_row_bands = (has_cold_experts || hot_gu_chunks >= static_cast<size_t>(workers * 2))
+                ? 1
+                : std::clamp(
+                      static_cast<int>((static_cast<size_t>(workers * 3) + hot_gu_chunks - 1u) / hot_gu_chunks),
+                      1, std::max(1, max_hot_rows / 24));
+            const size_t hot_down_chunks = hot_expert_count * static_cast<size_t>(down_n_chunks);
+            const int base_down_chunks_per_task = (hot_down_chunks >= static_cast<size_t>(workers * 4))
+                ? std::clamp(static_cast<int>(hot_down_chunks / static_cast<size_t>(workers * 4)), 1, 2)
+                : 1;
+
+            bool any_q6k_gu = false;
+            bool any_q6k_down = false;
+            bool any_scale_gu = false;
+            bool any_scale_down = false;
+            bool any_q8_gu = false;
+            bool any_q8_down = false;
+            int row_cursor = 0;
+            for (size_t e = 0; e < num_experts; ++e)
+            {
+                expert_begins[e] = row_cursor;
+                gate_info[e] = prepareMatrixInfoCached(
+                    gate_up_descriptors[2u * e].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+                up_info[e] = prepareMatrixInfoCached(
+                    gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+                down_info[e] = prepareMatrixInfoCached(
+                    down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
+#if defined(__AVX2__)
+                if (can_use_team_aux && isa >= ISALevel::AVX2)
+                {
+                    if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
+                        any_q6k_gu = true;
+                    if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
+                        any_q6k_down = true;
+                    if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
+                        any_scale_gu = true;
+                    if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
+                        any_scale_down = true;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    if (isa >= ISALevel::AVX512)
+                    {
+                        if (matrixNeedsPrefillU8AuxX86(gate_info[e], isa) || matrixNeedsPrefillU8AuxX86(up_info[e], isa))
+                            any_q8_gu = true;
+                        if (matrixNeedsPrefillU8AuxX86(down_info[e], isa))
+                            any_q8_down = true;
+                    }
+#endif
+                }
+#endif
+
+                const int rows = down_descriptors[e].rows;
+                const uint64_t g_bytes = gate_info[e].packed ? gate_info[e].packed->preparedBytes() : 1u;
+                const uint64_t u_bytes = up_info[e].packed ? up_info[e].packed->preparedBytes() : 1u;
+                const uint64_t d_bytes = down_info[e].packed ? down_info[e].packed->preparedBytes() : 1u;
+                if (rows > kHotExpertRowThreshold)
+                {
+                    const int outlier_bands = (rows > 160) ? ((rows + 127) / 128) : 1;
+                    const int bands = std::max(outlier_bands, std::min(gu_row_bands, std::max(1, rows / 24)));
+                    const int base_r = rows / bands;
+                    const int rem_r = rows % bands;
+                    const int expert_down_cpt = (rows > 160) ? 1 : base_down_chunks_per_task;
+                    const uint64_t bytes_per_dchunk = std::max<uint64_t>(1u, d_bytes / static_cast<uint64_t>(std::max(1, down_n_chunks)));
+                    for (int b = 0; b < bands; ++b)
+                    {
+                        const int sb = b * base_r + std::min(b, rem_r);
+                        const int sr = base_r + (b < rem_r ? 1 : 0);
+                        if (sr <= 0)
+                            continue;
+                        const int hb = static_cast<int>(hot_band_down_beg.size());
+                        const int d_beg = static_cast<int>(hybrid_phase2_tasks.size());
+                        for (int c = 0; c < gate_n_chunks; ++c)
+                            phase1_tasks.push_back({static_cast<int>(e), c, sb, sr, hb});
+                        for (int c = 0; c < down_n_chunks; c += expert_down_cpt)
+                        {
+                            const int cnt = std::min(expert_down_cpt, down_n_chunks - c);
+                            const uint64_t cost =
+                                static_cast<uint64_t>(sr) * static_cast<uint64_t>(cnt) * bytes_per_dchunk;
+                            hybrid_phase2_tasks.push_back(
+                                {static_cast<int>(e), c, cnt, sb, sr, cost, false, hb});
+                        }
+                        const int d_cnt = static_cast<int>(hybrid_phase2_tasks.size()) - d_beg;
+                        hot_band_down_beg.push_back(d_beg);
+                        hot_band_down_cnt.push_back(d_cnt);
+                        hb_pool_storage.addBand(
+                            static_cast<int>(e), sb, sr,
+                            gate_info[e].packed, gate_info[e].k_blocks,
+                            up_info[e].packed, up_info[e].k_blocks,
+                            down_info[e].packed, down_info[e].k_blocks, isa);
+                    }
+                }
+                else
+                {
+                    const uint64_t cost = static_cast<uint64_t>(rows) * (g_bytes + u_bytes + d_bytes);
+                    cold_tasks.push_back({static_cast<int>(e), 0, down_n_chunks, 0, rows, cost, true});
+                }
+                row_cursor += rows;
+            }
+
+            // LPT order: heaviest Hot Gate/Up bands first (so they unlock their Down tasks earliest!),
+            // and heaviest Cold Whole-Expert tasks first (so tiny 1..3-row experts fill the final tail!).
+            std::stable_sort(phase1_tasks.begin(), phase1_tasks.end(),
+                [](const Phase1StripTask &a, const Phase1StripTask &b) { return a.strip_rows > b.strip_rows; });
+            std::stable_sort(cold_tasks.begin(), cold_tasks.end(),
+                [](const HybridPhase2Task &a, const HybridPhase2Task &b) { return a.cost > b.cost; });
+
+            const size_t num_hot_bands = hot_band_down_beg.size();
+            if (band_gu_rem_cap < num_hot_bands)
+            {
+                band_gu_rem_buf = std::make_unique<std::atomic<int>[]>(num_hot_bands);
+                band_gu_rem_cap = num_hot_bands;
+            }
+            for (size_t hb = 0; hb < num_hot_bands; ++hb)
+                band_gu_rem_buf[hb].store(gate_n_chunks, std::memory_order_relaxed);
+
+            const size_t n_hot_down = hybrid_phase2_tasks.size();
+            if (ready_down_indices.size() < n_hot_down)
+                ready_down_indices.resize(n_hot_down);
+            hb_pool_storage.finalizeAlloc(num_hot_bands);
+
+            HybridTeamPlan out{};
+            out.qs = &qstate_storage;
+            out.gate_info_ptr = gate_info.data();
+            out.up_info_ptr = up_info.data();
+            out.down_info_ptr = down_info.data();
+            out.expert_begins_ptr = expert_begins.data();
+            out.n_phase1 = phase1_tasks.size();
+            out.n_hot_down = n_hot_down;
+            out.n_cold = cold_tasks.size();
+            out.num_hot_bands = num_hot_bands;
+            out.phase1_ptr = phase1_tasks.data();
+            out.hot_down_ptr = hybrid_phase2_tasks.data();
+            out.cold_ptr = cold_tasks.data();
+            out.hb_down_beg_ptr = hot_band_down_beg.data();
+            out.hb_down_cnt_ptr = hot_band_down_cnt.data();
+            out.ready_down_ptr = ready_down_indices.data();
+            out.band_gu_rem_ptr = band_gu_rem_buf.get();
+            out.hb_pool = &hb_pool_storage;
+#if defined(__AVX2__)
+            const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
+            const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
+            if (any_q6k_gu)
+            {
+                if (router_low_half_sums.size() < router_need) router_low_half_sums.resize(router_need);
+                out.router_low_ptr = router_low_half_sums.data();
+            }
+            if (any_q6k_down)
+            {
+                if (act_low_half_sums.size() < act_need) act_low_half_sums.resize(act_need);
+                out.act_low_ptr = act_low_half_sums.data();
+            }
+            if (any_scale_gu)
+            {
+                if (router_scales_buf.size() < router_need) router_scales_buf.resize(router_need);
+                out.router_scale_ptr = router_scales_buf.data();
+            }
+            if (any_scale_down)
+            {
+                if (act_scales_buf.size() < act_need) act_scales_buf.resize(act_need);
+                out.act_scale_ptr = act_scales_buf.data();
+            }
+            if (any_q8_gu)
+            {
+                if (router_u8_buf.size() < router_need * 32u) router_u8_buf.resize(router_need * 32u);
+                out.router_u8_ptr = router_u8_buf.data();
+            }
+            if (any_q8_down)
+            {
+                if (act_u8_buf.size() < act_need * 32u) act_u8_buf.resize(act_need * 32u);
+                out.act_u8_ptr = act_u8_buf.data();
+            }
+#else
+            (void)any_q6k_gu;
+            (void)any_q6k_down;
+            (void)any_scale_gu;
+            (void)any_scale_down;
+            (void)any_q8_gu;
+            (void)any_q8_down;
+#endif
+            return out;
+        });
+
+        ZeroBarrierQueueState *const qs = hp.qs;
+        const PreparedMatrixInfo *const gate_info_ptr = hp.gate_info_ptr;
+        const PreparedMatrixInfo *const up_info_ptr = hp.up_info_ptr;
+        const PreparedMatrixInfo *const down_info_ptr = hp.down_info_ptr;
+        const int *const expert_begins_ptr = hp.expert_begins_ptr;
         const BatchedPrequantizedProjectionDesc *const down_desc_ptr = down_descriptors.data();
         const int *const row_idx_ptr = router_row_indices.data();
-        const size_t n_phase1 = phase1_tasks.size();
-        const size_t n_cold = cold_tasks.size();
-        const Phase1StripTask *const phase1_ptr = phase1_tasks.data();
-        const HybridPhase2Task *const hot_down_ptr = hybrid_phase2_tasks.data();
-        const HybridPhase2Task *const cold_ptr = cold_tasks.data();
-        const int *const hb_down_beg_ptr = hot_band_down_beg.data();
-        const int *const hb_down_cnt_ptr = hot_band_down_cnt.data();
-        int *const ready_down_ptr = ready_down_indices.data();
-        std::atomic<int> *const band_gu_rem_ptr = band_gu_rem_buf.get();
+        const size_t n_phase1 = hp.n_phase1;
+        const size_t n_hot_down = hp.n_hot_down;
+        const size_t n_cold = hp.n_cold;
+        const size_t num_hot_bands = hp.num_hot_bands;
+        const Phase1StripTask *const phase1_ptr = hp.phase1_ptr;
+        const HybridPhase2Task *const hot_down_ptr = hp.hot_down_ptr;
+        const HybridPhase2Task *const cold_ptr = hp.cold_ptr;
+        const int *const hb_down_beg_ptr = hp.hb_down_beg_ptr;
+        const int *const hb_down_cnt_ptr = hp.hb_down_cnt_ptr;
+        int *const ready_down_ptr = hp.ready_down_ptr;
+        std::atomic<int> *const band_gu_rem_ptr = hp.band_gu_rem_ptr;
+        int16_t *const router_low_ptr = hp.router_low_ptr;
+        int16_t *const act_low_ptr = hp.act_low_ptr;
+        float *const router_scale_ptr = hp.router_scale_ptr;
+        float *const act_scale_ptr = hp.act_scale_ptr;
+        uint8_t *const router_u8_ptr = hp.router_u8_ptr;
+        uint8_t *const act_u8_ptr = hp.act_u8_ptr;
+        grouped_moe_prepack::HotBandPrepackPool *const hb_pool = hp.hb_pool;
 
         auto run_hybrid_team = [=]()
         {
@@ -4518,25 +4688,22 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 // Implicit barrier publishes router aux buffers across all workers before work pool starts.
             }
 #endif
-#if LLAMINAR_COMPILED_WITH_AMX
-            if (any_hb_gu_amx)
+            if (hb_pool->any_gu_pre)
             {
 #pragma omp for schedule(dynamic, 1)
                 for (size_t hb = 0; hb < num_hot_bands; ++hb)
                 {
-                    const auto &hm = hb_amx_ptr[hb];
-                    if (!hm.gu_amx)
-                        continue;
+                    const auto &hm = hb_pool->metas[hb];
                     const int sr = hm.strip_rows;
                     const int base_route = expert_begins_ptr[static_cast<size_t>(hm.expert_idx)] + hm.strip_begin;
                     if (worker_row_ptrs.size() < static_cast<size_t>(sr))
                         worker_row_ptrs.resize(static_cast<size_t>(sr));
-                    if (hm.gu_need_low && router_low_ptr && worker_low_ptrs.size() < static_cast<size_t>(sr))
+                    if (router_low_ptr && worker_low_ptrs.size() < static_cast<size_t>(sr))
                         worker_low_ptrs.resize(static_cast<size_t>(sr));
                     if (router_scale_ptr && worker_scale_ptrs.size() < static_cast<size_t>(sr))
                         worker_scale_ptrs.resize(static_cast<size_t>(sr));
                     const Q8_1Block **rows_p = worker_row_ptrs.data();
-                    const int16_t **lows_p = (hm.gu_need_low && router_low_ptr) ? worker_low_ptrs.data() : nullptr;
+                    const int16_t **lows_p = router_low_ptr ? worker_low_ptrs.data() : nullptr;
                     const float **scales_p = router_scale_ptr ? worker_scale_ptrs.data() : nullptr;
                     for (int r = 0; r < sr; ++r)
                     {
@@ -4546,21 +4713,10 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         if (lows_p) lows_p[r] = router_low_ptr + boff;
                         if (scales_p) scales_p[r] = router_scale_ptr + boff;
                     }
-                    int8_t *const dst_a = hb_gu_buf_ptr->a_q8.data() + hm.gu_blk_off * 512u;
-                    float *const dst_sa = hb_gu_buf_ptr->sa.data() + hm.gu_blk_off * 16u;
-                    float *const dst_sf = hm.gu_need_sum ? (hb_gu_buf_ptr->sf.data() + hm.gu_blk_off * 16u) : nullptr;
-                    float *const dst_ssa = hm.gu_need_sum ? (hb_gu_buf_ptr->ssa.data() + hm.gu_blk_off * 16u) : nullptr;
-                    int32_t *const dst_s0 = hm.gu_need_low ? (hb_gu_buf_ptr->s0.data() + hm.gu_blk_off * 16u) : nullptr;
-                    int32_t *const dst_s1 = hm.gu_need_low ? (hb_gu_buf_ptr->s1.data() + hm.gu_blk_off * 16u) : nullptr;
-                    codebook_panels_amx::packAMXIndexedRows(
-                        rows_p, lows_p, scales_p, sr, hm.gu_k_blocks,
-                        dst_a, dst_sa, dst_sf, dst_ssa, dst_s0, dst_s1);
-                    hb_gu_views_ptr[hb] = hb_gu_buf_ptr->sliceView(
-                        hm.gu_blk_off, sr, hm.gu_k_blocks, hm.gu_need_sum, hm.gu_need_low);
+                    hb_pool->packGateUpBand(hb, rows_p, lows_p, scales_p);
                 }
-                // Implicit barrier publishes all hot-band Gate/Up AMX prepacks across workers.
+                // Implicit barrier publishes all hot-band Gate/Up prepacks across workers.
             }
-#endif
 
             auto exec_phase1 = [&](const Phase1StripTask &task) noexcept {
                 const int e = task.expert_idx;
@@ -4568,6 +4724,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
                 const int base_route = expert_begins_ptr[static_cast<size_t>(e)] + task.strip_begin;
                 const int sr = task.strip_rows;
+                const size_t sr_pad = static_cast<size_t>(((sr + 3) / 4) * 4);
 
                 if (worker_row_ptrs.size() < static_cast<size_t>(sr))
                     worker_row_ptrs.resize(static_cast<size_t>(sr));
@@ -4577,10 +4734,10 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     worker_scale_ptrs.resize(static_cast<size_t>(sr));
                 if (router_u8_ptr && worker_u8_ptrs.size() < static_cast<size_t>(sr))
                     worker_u8_ptrs.resize(static_cast<size_t>(sr));
-                if (worker_gate_buf.size() < static_cast<size_t>(sr))
-                    worker_gate_buf.resize(static_cast<size_t>(sr));
-                if (worker_up_buf.size() < static_cast<size_t>(sr))
-                    worker_up_buf.resize(static_cast<size_t>(sr));
+                if (worker_gate_buf.size() < sr_pad)
+                    worker_gate_buf.resize(sr_pad);
+                if (worker_up_buf.size() < sr_pad)
+                    worker_up_buf.resize(sr_pad);
 
                 const Q8_1Block **in_rows = worker_row_ptrs.data();
                 const int16_t **in_low_rows = router_low_ptr ? worker_low_ptrs.data() : nullptr;
@@ -4607,19 +4764,10 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const auto &g_info = gate_info_ptr[static_cast<size_t>(e)];
                 const auto &u_info = up_info_ptr[static_cast<size_t>(e)];
                 const int hb = task.hot_band_idx;
-#if LLAMINAR_COMPILED_WITH_AMX
-                if (hb >= 0 && hb_amx_ptr[hb].gu_amx)
-                {
-                    const auto *const p1_view = &hb_gu_views_ptr[hb];
-                    runStripChunkOrderedArbitraryRows(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux, p1_view);
-                    runStripChunkOrderedArbitraryRows(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux, p1_view);
-                }
-                else
-#endif
-                {
-                    runStripChunkOrderedArbitraryRows(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux);
-                    runStripChunkOrderedArbitraryRows(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux);
-                }
+                const auto p1_pre = (hb >= 0) ? hb_pool->gateUpViews(static_cast<size_t>(hb))
+                                              : grouped_moe_prepack::GroupedPrepackViews{};
+                runStripChunkOrderedArbitraryRows(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux, p1_pre);
+                runStripChunkOrderedArbitraryRows(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux, p1_pre);
 
                 const int q8_chunk_offset = chunk * 2;
                 for (int r = 0; r < sr; ++r)
@@ -4636,54 +4784,25 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
 
                 if (band_gu_rem_ptr[hb].fetch_sub(1, std::memory_order_acq_rel) == 1)
                 {
-#if LLAMINAR_COMPILED_WITH_AMX
-                    const auto &hm = hb_amx_ptr[hb];
-                    if (hm.dn_amx)
-                    {
-                        const auto &d_desc_hb = down_desc_ptr[static_cast<size_t>(hm.expert_idx)];
-                        const int exp_base = expert_begins_ptr[static_cast<size_t>(hm.expert_idx)];
-                        const bool input_is_act =
-                            (d_desc_hb.input_q8 ==
-                             activation_q8 + static_cast<size_t>(exp_base) * static_cast<size_t>(activation_blocks_per_row));
-                        const Q8_1Block *const swiglu_base =
-                            d_desc_hb.input_q8 + static_cast<size_t>(hm.strip_begin) * static_cast<size_t>(activation_blocks_per_row);
-                        const int16_t *const low_base =
-                            (hm.dn_need_low && input_is_act && act_low_ptr)
-                                ? (act_low_ptr + static_cast<size_t>(exp_base + hm.strip_begin) * static_cast<size_t>(activation_blocks_per_row))
-                                : nullptr;
-                        const float *const scale_base =
-                            (input_is_act && act_scale_ptr)
-                                ? (act_scale_ptr + static_cast<size_t>(exp_base + hm.strip_begin) * static_cast<size_t>(activation_blocks_per_row))
-                                : nullptr;
-                        const int nt = (hm.strip_rows + 15) >> 4;
-                        int8_t *const dst_a = hb_dn_buf_ptr->a_q8.data() + hm.dn_blk_off * 512u;
-                        float *const dst_sa = hb_dn_buf_ptr->sa.data() + hm.dn_blk_off * 16u;
-                        float *const dst_sf = hm.dn_need_sum ? (hb_dn_buf_ptr->sf.data() + hm.dn_blk_off * 16u) : nullptr;
-                        float *const dst_ssa = hm.dn_need_sum ? (hb_dn_buf_ptr->ssa.data() + hm.dn_blk_off * 16u) : nullptr;
-                        int32_t *const dst_s0 = hm.dn_need_low ? (hb_dn_buf_ptr->s0.data() + hm.dn_blk_off * 16u) : nullptr;
-                        int32_t *const dst_s1 = hm.dn_need_low ? (hb_dn_buf_ptr->s1.data() + hm.dn_blk_off * 16u) : nullptr;
-                        for (int t = 0; t < nt; ++t)
-                        {
-                            const int r0 = t * 16;
-                            const int tr = std::min(16, hm.strip_rows - r0);
-                            const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(activation_blocks_per_row);
-                            const size_t dst_blk = static_cast<size_t>(t) * static_cast<size_t>(hm.dn_k_blocks);
-                            codebook_panels_amx::packAMXContiguousTile(
-                                swiglu_base + src_off,
-                                low_base ? (low_base + src_off) : nullptr,
-                                scale_base ? (scale_base + src_off) : nullptr,
-                                tr, hm.dn_k_blocks, static_cast<size_t>(activation_blocks_per_row),
-                                dst_a + dst_blk * 512u,
-                                dst_sa + dst_blk * 16u,
-                                dst_sf ? (dst_sf + dst_blk * 16u) : nullptr,
-                                dst_ssa ? (dst_ssa + dst_blk * 16u) : nullptr,
-                                dst_s0 ? (dst_s0 + dst_blk * 16u) : nullptr,
-                                dst_s1 ? (dst_s1 + dst_blk * 16u) : nullptr);
-                        }
-                        hb_dn_views_ptr[hb] = hb_dn_buf_ptr->sliceView(
-                            hm.dn_blk_off, hm.strip_rows, hm.dn_k_blocks, hm.dn_need_sum, hm.dn_need_low);
-                    }
-#endif
+                    const auto &hm = hb_pool->metas[static_cast<size_t>(hb)];
+                    const auto &d_desc_hb = down_desc_ptr[static_cast<size_t>(hm.expert_idx)];
+                    const int exp_base = expert_begins_ptr[static_cast<size_t>(hm.expert_idx)];
+                    const bool input_is_act =
+                        (d_desc_hb.input_q8 ==
+                         activation_q8 + static_cast<size_t>(exp_base) * static_cast<size_t>(activation_blocks_per_row));
+                    const Q8_1Block *const swiglu_base =
+                        d_desc_hb.input_q8 + static_cast<size_t>(hm.strip_begin) * static_cast<size_t>(activation_blocks_per_row);
+                    const int16_t *const low_base =
+                        (input_is_act && act_low_ptr)
+                            ? (act_low_ptr + static_cast<size_t>(exp_base + hm.strip_begin) * static_cast<size_t>(activation_blocks_per_row))
+                            : nullptr;
+                    const float *const scale_base =
+                        (input_is_act && act_scale_ptr)
+                            ? (act_scale_ptr + static_cast<size_t>(exp_base + hm.strip_begin) * static_cast<size_t>(activation_blocks_per_row))
+                            : nullptr;
+                    hb_pool->packDownBand(
+                        static_cast<size_t>(hb), swiglu_base, low_base, scale_base,
+                        static_cast<size_t>(activation_blocks_per_row));
                     while (qs->publish_lock.test_and_set(std::memory_order_acquire))
                         cpuSpinPause();
                     const size_t tail = qs->ready_down_avail.load(std::memory_order_relaxed);
@@ -4699,6 +4818,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             auto exec_hot_down = [&](const HybridPhase2Task &task) noexcept {
                 const int e = task.expert_idx;
                 const int sr = task.strip_rows;
+                const size_t sr_pad = static_cast<size_t>(((sr + 3) / 4) * 4);
                 const auto &d_desc = down_desc_ptr[static_cast<size_t>(e)];
                 const auto &d_info = down_info_ptr[static_cast<size_t>(e)];
                 const int expert_base_route = expert_begins_ptr[static_cast<size_t>(e)];
@@ -4716,8 +4836,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     worker_scale_ptrs.resize(static_cast<size_t>(sr));
                 if (use_act_u8 && worker_u8_ptrs.size() < static_cast<size_t>(sr))
                     worker_u8_ptrs.resize(static_cast<size_t>(sr));
-                if (worker_out_buf.size() < static_cast<size_t>(sr))
-                    worker_out_buf.resize(static_cast<size_t>(sr));
+                if (worker_out_buf.size() < sr_pad)
+                    worker_out_buf.resize(sr_pad);
                 const Q8_1Block *const swiglu_base =
                     d_desc.input_q8 + static_cast<size_t>(task.strip_begin) * static_cast<size_t>(activation_blocks_per_row);
                 const Q8_1Block **swiglu_rows = worker_row_ptrs.data();
@@ -4739,31 +4859,24 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 }
                 const PrefillRowAuxViews dn_aux{swiglu_low_rows, swiglu_scale_rows, swiglu_u8_rows};
                 auto *out_buf = reinterpret_cast<float (*)[kChunkCols]>(worker_out_buf.data());
-                auto run_hot_dn_chunks = [&](const codebook_panels_amx::PrepackedAMXInputView *pre) noexcept {
-                    for (int c_off = 0; c_off < task.chunk_count; ++c_off)
-                    {
-                        const int chunk = task.chunk_begin + c_off;
-                        const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
-                        runStripChunkOrderedArbitraryRows(
-                            d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, pre);
-                        const int col_offset = chunk * kChunkCols;
-                        for (int r = 0; r < sr; ++r)
-                        {
-                            float *dst = d_desc.output_rows.rowAddress(
-                                             d_desc.output, d_desc.ldc, static_cast<size_t>(task.strip_begin + r)) +
-                                         col_offset;
-                            std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
-                        }
-                    }
-                };
-#if LLAMINAR_COMPILED_WITH_AMX
-                if (task.hot_band_idx >= 0 && hb_amx_ptr[task.hot_band_idx].dn_amx)
+                const auto dn_pre = (task.hot_band_idx >= 0)
+                    ? hb_pool->downViews(static_cast<size_t>(task.hot_band_idx))
+                    : grouped_moe_prepack::GroupedPrepackViews{};
+                for (int c_off = 0; c_off < task.chunk_count; ++c_off)
                 {
-                    run_hot_dn_chunks(&hb_dn_views_ptr[task.hot_band_idx]);
-                    return;
+                    const int chunk = task.chunk_begin + c_off;
+                    const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
+                    runStripChunkOrderedArbitraryRows(
+                        d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, dn_pre);
+                    const int col_offset = chunk * kChunkCols;
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        float *dst = d_desc.output_rows.rowAddress(
+                                         d_desc.output, d_desc.ldc, static_cast<size_t>(task.strip_begin + r)) +
+                                     col_offset;
+                        std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
+                    }
                 }
-#endif
-                run_hot_dn_chunks(nullptr);
             };
 
             auto exec_cold_expert = [&](const HybridPhase2Task &task) noexcept {
@@ -4798,36 +4911,29 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 alignas(64) float up_buf[kStripMaxRows][kChunkCols];
                 const auto &g_info = gate_info_ptr[static_cast<size_t>(e)];
                 const auto &u_info = up_info_ptr[static_cast<size_t>(e)];
-                auto run_cold_gu = [&](const codebook_panels_amx::PrepackedAMXInputView *gu_pre) noexcept {
-                    for (int chunk = 0; chunk < gate_n_chunks; ++chunk)
-                    {
-                        const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
-                        runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, d_desc.purpose, gu_aux, gu_pre);
-                        runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, d_desc.purpose, gu_aux, gu_pre);
-                        const int q8_chunk_offset = chunk * 2;
-                        for (int r = 0; r < sr; ++r)
-                        {
-                            const size_t act_off =
-                                static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
-                                static_cast<size_t>(q8_chunk_offset);
-                            quantizeSwiGLUChunkToQ8(
-                                gate_buf[r], up_buf[r], activation_q8 + act_off, cols, swiglu_policy, isa, swiglu_limit,
-                                act_low_ptr ? (act_low_ptr + act_off) : nullptr,
-                                act_scale_ptr ? (act_scale_ptr + act_off) : nullptr,
-                                act_u8_ptr ? (act_u8_ptr + act_off * 32u) : nullptr);
-                        }
-                    }
-                };
-#if LLAMINAR_COMPILED_WITH_AMX
-                thread_local codebook_panels_amx::AMXPrepackBuffer tl_cold_pre;
-                codebook_panels_amx::PrepackedAMXInputView gu_view{};
-                const auto *const gu_pre = tl_cold_pre.tryPackPair(
+                thread_local grouped_moe_prepack::GroupedPrepackBuffer tl_cold_pre;
+                grouped_moe_prepack::GroupedPrepackViewStorage gu_vst{};
+                const auto gu_pre = tl_cold_pre.tryPackPair(
                     g_info.packed, u_info.packed, in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs,
-                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, gu_view);
-                run_cold_gu(gu_pre);
-#else
-                run_cold_gu(nullptr);
-#endif
+                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, gu_vst);
+                for (int chunk = 0; chunk < gate_n_chunks; ++chunk)
+                {
+                    const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
+                    runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, d_desc.purpose, gu_aux, gu_pre);
+                    runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, d_desc.purpose, gu_aux, gu_pre);
+                    const int q8_chunk_offset = chunk * 2;
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        const size_t act_off =
+                            static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
+                            static_cast<size_t>(q8_chunk_offset);
+                        quantizeSwiGLUChunkToQ8(
+                            gate_buf[r], up_buf[r], activation_q8 + act_off, cols, swiglu_policy, isa, swiglu_limit,
+                            act_low_ptr ? (act_low_ptr + act_off) : nullptr,
+                            act_scale_ptr ? (act_scale_ptr + act_off) : nullptr,
+                            act_u8_ptr ? (act_u8_ptr + act_off * 32u) : nullptr);
+                    }
+                }
                 const Q8_1Block *swiglu_rows[kStripMaxRows];
                 const int16_t *swiglu_low_rows[kStripMaxRows];
                 const float *swiglu_scale_rows[kStripMaxRows];
@@ -4856,29 +4962,22 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     use_act_u8 ? swiglu_u8_rows : nullptr,
                 };
                 alignas(64) float out_buf[kStripMaxRows][kChunkCols];
-                auto run_cold_dn = [&](const codebook_panels_amx::PrepackedAMXInputView *dn_pre) noexcept {
-                    for (int chunk = 0; chunk < down_n_chunks; ++chunk)
-                    {
-                        const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
-                        runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, dn_pre);
-                        const int col_offset = chunk * kChunkCols;
-                        for (int r = 0; r < sr; ++r)
-                        {
-                            float *dst = d_desc.output_rows.rowAddress(d_desc.output, d_desc.ldc, static_cast<size_t>(r)) +
-                                         col_offset;
-                            std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
-                        }
-                    }
-                };
-#if LLAMINAR_COMPILED_WITH_AMX
-                codebook_panels_amx::PrepackedAMXInputView dn_view{};
-                const auto *const dn_pre = tl_cold_pre.tryPackSingle(
+                grouped_moe_prepack::GroupedPrepackViewStorage dn_vst{};
+                const auto dn_pre = tl_cold_pre.tryPackSingle(
                     d_info.packed, swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs,
-                    sr, d_info.k_blocks, down_n_chunks, isa, dn_view);
-                run_cold_dn(dn_pre);
-#else
-                run_cold_dn(nullptr);
-#endif
+                    sr, d_info.k_blocks, down_n_chunks, isa, dn_vst);
+                for (int chunk = 0; chunk < down_n_chunks; ++chunk)
+                {
+                    const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
+                    runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, dn_pre);
+                    const int col_offset = chunk * kChunkCols;
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        float *dst = d_desc.output_rows.rowAddress(d_desc.output, d_desc.ldc, static_cast<size_t>(r)) +
+                                     col_offset;
+                        std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
+                    }
+                }
             };
 
             for (;;)
@@ -4932,121 +5031,113 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     }
     else if (schedule == GroupedExpertSchedule::WholeExperts)
     {
-        single_pass_tasks.clear();
-        bool any_q6k_gu = false;
-        bool any_q6k_down = false;
-        bool any_scale_gu = false;
-        bool any_scale_down = false;
-        bool any_q8_gu = false;
-        bool any_q8_down = false;
-        int row_cursor = 0;
-        for (size_t e = 0; e < num_experts; ++e)
+        struct SinglePassPlan
         {
-            expert_begins[e] = row_cursor;
-            gate_info[e] = prepareMatrixInfoCached(
-                gate_up_descriptors[2u * e].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            up_info[e] = prepareMatrixInfoCached(
-                gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            down_info[e] = prepareMatrixInfoCached(
-                down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
-#if defined(__AVX2__)
-            if (can_use_team_aux && isa >= ISALevel::AVX2 && down_descriptors[e].purpose == ProjectionRowsPurpose::Prefill)
+            const PreparedMatrixInfo *gate_info_ptr = nullptr;
+            const PreparedMatrixInfo *up_info_ptr = nullptr;
+            const PreparedMatrixInfo *down_info_ptr = nullptr;
+            const int *expert_begins_ptr = nullptr;
+            size_t n_tasks = 0;
+            const SinglePassExpertTask *tasks_ptr = nullptr;
+            int16_t *router_low_ptr = nullptr;
+            int16_t *act_low_ptr = nullptr;
+            float *router_scale_ptr = nullptr;
+            float *act_scale_ptr = nullptr;
+            uint8_t *router_u8_ptr = nullptr;
+            uint8_t *act_u8_ptr = nullptr;
+        };
+        const auto spp = broadcastGroupedMoEPlanInTeam<SinglePassPlan>(in_team, [&]() -> SinglePassPlan {
+            gate_info.resize(num_experts);
+            up_info.resize(num_experts);
+            down_info.resize(num_experts);
+            expert_begins.resize(num_experts);
+            single_pass_tasks.clear();
+            bool any_q6k_gu = false;
+            bool any_q6k_down = false;
+            bool any_scale_gu = false;
+            bool any_scale_down = false;
+            bool any_q8_gu = false;
+            bool any_q8_down = false;
+            int row_cursor = 0;
+            for (size_t e = 0; e < num_experts; ++e)
             {
-                if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
-                    any_q6k_gu = true;
-                if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
-                    any_q6k_down = true;
-                if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
-                    any_scale_gu = true;
-                if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
-                    any_scale_down = true;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                if (isa >= ISALevel::AVX512)
+                expert_begins[e] = row_cursor;
+                gate_info[e] = prepareMatrixInfoCached(
+                    gate_up_descriptors[2u * e].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+                up_info[e] = prepareMatrixInfoCached(
+                    gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+                down_info[e] = prepareMatrixInfoCached(
+                    down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
+#if defined(__AVX2__)
+                if (can_use_team_aux && isa >= ISALevel::AVX2 && down_descriptors[e].purpose == ProjectionRowsPurpose::Prefill)
                 {
-                    if (matrixNeedsPrefillU8AuxX86(gate_info[e], isa) || matrixNeedsPrefillU8AuxX86(up_info[e], isa))
-                        any_q8_gu = true;
-                    if (matrixNeedsPrefillU8AuxX86(down_info[e], isa))
-                        any_q8_down = true;
+                    if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
+                        any_q6k_gu = true;
+                    if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
+                        any_q6k_down = true;
+                    if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
+                        any_scale_gu = true;
+                    if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
+                        any_scale_down = true;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    if (isa >= ISALevel::AVX512)
+                    {
+                        if (matrixNeedsPrefillU8AuxX86(gate_info[e], isa) || matrixNeedsPrefillU8AuxX86(up_info[e], isa))
+                            any_q8_gu = true;
+                        if (matrixNeedsPrefillU8AuxX86(down_info[e], isa))
+                            any_q8_down = true;
+                    }
+#endif
                 }
 #endif
+                const int rows = down_descriptors[e].rows;
+                for (int strip_begin = 0; strip_begin < rows;)
+                {
+                    const int strip_rows = std::min(whole_expert_rows, rows - strip_begin);
+                    single_pass_tasks.push_back({static_cast<int>(e), strip_begin, strip_rows});
+                    strip_begin += strip_rows;
+                }
+                row_cursor += rows;
             }
-#endif
+            std::stable_sort(single_pass_tasks.begin(), single_pass_tasks.end(),
+                [](const SinglePassExpertTask &a, const SinglePassExpertTask &b) { return a.strip_rows > b.strip_rows; });
 
-            const int rows = down_descriptors[e].rows;
-            for (int strip_begin = 0; strip_begin < rows;)
-            {
-                const int strip_rows = std::min(whole_expert_rows, rows - strip_begin);
-                single_pass_tasks.push_back({static_cast<int>(e), strip_begin, strip_rows});
-                strip_begin += strip_rows;
-            }
-            row_cursor += rows;
-        }
-
-        std::stable_sort(single_pass_tasks.begin(), single_pass_tasks.end(),
-            [](const SinglePassExpertTask &a, const SinglePassExpertTask &b) { return a.strip_rows > b.strip_rows; });
-
-        int16_t *router_low_ptr = nullptr;
-        int16_t *act_low_ptr = nullptr;
-        float *router_scale_ptr = nullptr;
-        float *act_scale_ptr = nullptr;
-        uint8_t *router_u8_ptr = nullptr;
-        uint8_t *act_u8_ptr = nullptr;
+            SinglePassPlan out{};
+            out.gate_info_ptr = gate_info.data();
+            out.up_info_ptr = up_info.data();
+            out.down_info_ptr = down_info.data();
+            out.expert_begins_ptr = expert_begins.data();
+            out.n_tasks = single_pass_tasks.size();
+            out.tasks_ptr = single_pass_tasks.data();
 #if defined(__AVX2__)
-        const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
-        const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
-        if (any_q6k_gu)
-        {
-            if (router_low_half_sums.size() < router_need)
-                router_low_half_sums.resize(router_need);
-            router_low_ptr = router_low_half_sums.data();
-        }
-        if (any_q6k_down)
-        {
-            if (act_low_half_sums.size() < act_need)
-                act_low_half_sums.resize(act_need);
-            act_low_ptr = act_low_half_sums.data();
-        }
-        if (any_scale_gu)
-        {
-            if (router_scales_buf.size() < router_need)
-                router_scales_buf.resize(router_need);
-            router_scale_ptr = router_scales_buf.data();
-        }
-        if (any_scale_down)
-        {
-            if (act_scales_buf.size() < act_need)
-                act_scales_buf.resize(act_need);
-            act_scale_ptr = act_scales_buf.data();
-        }
-        if (any_q8_gu)
-        {
-            if (router_u8_buf.size() < router_need * 32u)
-                router_u8_buf.resize(router_need * 32u);
-            router_u8_ptr = router_u8_buf.data();
-        }
-        if (any_q8_down)
-        {
-            if (act_u8_buf.size() < act_need * 32u)
-                act_u8_buf.resize(act_need * 32u);
-            act_u8_ptr = act_u8_buf.data();
-        }
+            const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
+            const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
+            if (any_q6k_gu) { if (router_low_half_sums.size() < router_need) router_low_half_sums.resize(router_need); out.router_low_ptr = router_low_half_sums.data(); }
+            if (any_q6k_down) { if (act_low_half_sums.size() < act_need) act_low_half_sums.resize(act_need); out.act_low_ptr = act_low_half_sums.data(); }
+            if (any_scale_gu) { if (router_scales_buf.size() < router_need) router_scales_buf.resize(router_need); out.router_scale_ptr = router_scales_buf.data(); }
+            if (any_scale_down) { if (act_scales_buf.size() < act_need) act_scales_buf.resize(act_need); out.act_scale_ptr = act_scales_buf.data(); }
+            if (any_q8_gu) { if (router_u8_buf.size() < router_need * 32u) router_u8_buf.resize(router_need * 32u); out.router_u8_ptr = router_u8_buf.data(); }
+            if (any_q8_down) { if (act_u8_buf.size() < act_need * 32u) act_u8_buf.resize(act_need * 32u); out.act_u8_ptr = act_u8_buf.data(); }
 #else
-        (void)any_q6k_gu;
-        (void)any_q6k_down;
-        (void)any_scale_gu;
-        (void)any_scale_down;
-        (void)any_q8_gu;
-        (void)any_q8_down;
+            (void)any_q6k_gu; (void)any_q6k_down; (void)any_scale_gu; (void)any_scale_down; (void)any_q8_gu; (void)any_q8_down;
 #endif
+            return out;
+        });
 
-        const PreparedMatrixInfo *const gate_info_ptr = gate_info.data();
-        const PreparedMatrixInfo *const up_info_ptr = up_info.data();
-        const PreparedMatrixInfo *const down_info_ptr = down_info.data();
-        const int *const expert_begins_ptr = expert_begins.data();
+        const PreparedMatrixInfo *const gate_info_ptr = spp.gate_info_ptr;
+        const PreparedMatrixInfo *const up_info_ptr = spp.up_info_ptr;
+        const PreparedMatrixInfo *const down_info_ptr = spp.down_info_ptr;
+        const int *const expert_begins_ptr = spp.expert_begins_ptr;
         const BatchedPrequantizedProjectionDesc *const down_desc_ptr = down_descriptors.data();
         const int *const row_idx_ptr = router_row_indices.data();
-        const size_t n_tasks = single_pass_tasks.size();
-        const SinglePassExpertTask *const tasks_ptr = single_pass_tasks.data();
+        const size_t n_tasks = spp.n_tasks;
+        const SinglePassExpertTask *const tasks_ptr = spp.tasks_ptr;
+        int16_t *const router_low_ptr = spp.router_low_ptr;
+        int16_t *const act_low_ptr = spp.act_low_ptr;
+        float *const router_scale_ptr = spp.router_scale_ptr;
+        float *const act_scale_ptr = spp.act_scale_ptr;
+        uint8_t *const router_u8_ptr = spp.router_u8_ptr;
+        uint8_t *const act_u8_ptr = spp.act_u8_ptr;
 
         auto run_single_pass = [=]()
         {
@@ -5105,38 +5196,31 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 alignas(64) float up_buf[kStripMaxRows][kChunkCols];
                 const auto &g_info = gate_info_ptr[static_cast<size_t>(e)];
                 const auto &u_info = up_info_ptr[static_cast<size_t>(e)];
-                auto run_sp_gu = [&](const codebook_panels_amx::PrepackedAMXInputView *sp_gu_pre) noexcept {
-                    for (int chunk = 0; chunk < gate_n_chunks; ++chunk)
-                    {
-                        const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
-                        const auto purpose = down_desc_ptr[static_cast<size_t>(e)].purpose;
-                        runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux, sp_gu_pre);
-                        runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux, sp_gu_pre);
-
-                        const int q8_chunk_offset = chunk * 2;
-                        for (int r = 0; r < sr; ++r)
-                        {
-                            const size_t act_off =
-                                static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
-                                static_cast<size_t>(q8_chunk_offset);
-                            quantizeSwiGLUChunkToQ8(
-                                gate_buf[r], up_buf[r], activation_q8 + act_off, cols, swiglu_policy, isa, swiglu_limit,
-                                act_low_ptr ? (act_low_ptr + act_off) : nullptr,
-                                act_scale_ptr ? (act_scale_ptr + act_off) : nullptr,
-                                act_u8_ptr ? (act_u8_ptr + act_off * 32u) : nullptr);
-                        }
-                    }
-                };
-#if LLAMINAR_COMPILED_WITH_AMX
-                thread_local codebook_panels_amx::AMXPrepackBuffer tl_sp_pre;
-                codebook_panels_amx::PrepackedAMXInputView sp_gu_view{};
-                const auto *const sp_gu_pre = tl_sp_pre.tryPackPair(
+                thread_local grouped_moe_prepack::GroupedPrepackBuffer tl_sp_pre;
+                grouped_moe_prepack::GroupedPrepackViewStorage sp_gu_vst{};
+                const auto sp_gu_pre = tl_sp_pre.tryPackPair(
                     g_info.packed, u_info.packed, in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs,
-                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, sp_gu_view);
-                run_sp_gu(sp_gu_pre);
-#else
-                run_sp_gu(nullptr);
-#endif
+                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, sp_gu_vst);
+                for (int chunk = 0; chunk < gate_n_chunks; ++chunk)
+                {
+                    const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
+                    const auto purpose = down_desc_ptr[static_cast<size_t>(e)].purpose;
+                    runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux, sp_gu_pre);
+                    runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux, sp_gu_pre);
+
+                    const int q8_chunk_offset = chunk * 2;
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        const size_t act_off =
+                            static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
+                            static_cast<size_t>(q8_chunk_offset);
+                        quantizeSwiGLUChunkToQ8(
+                            gate_buf[r], up_buf[r], activation_q8 + act_off, cols, swiglu_policy, isa, swiglu_limit,
+                            act_low_ptr ? (act_low_ptr + act_off) : nullptr,
+                            act_scale_ptr ? (act_scale_ptr + act_off) : nullptr,
+                            act_u8_ptr ? (act_u8_ptr + act_off * 32u) : nullptr);
+                    }
+                }
 
                 // Down consumes the exact freshly published L1d-hot Q8_1 rows immediately.
                 const auto &d_desc = down_desc_ptr[static_cast<size_t>(e)];
@@ -5172,32 +5256,25 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 };
 
                 alignas(64) float out_buf[kStripMaxRows][kChunkCols];
-                auto run_sp_dn = [&](const codebook_panels_amx::PrepackedAMXInputView *sp_dn_pre) noexcept {
-                    for (int chunk = 0; chunk < down_n_chunks; ++chunk)
-                    {
-                        const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
-                        runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, sp_dn_pre);
-                        const int col_offset = chunk * kChunkCols;
-                        for (int r = 0; r < sr; ++r)
-                        {
-                            float *dst = d_desc.output_rows.rowAddress(
-                                             d_desc.output,
-                                             d_desc.ldc,
-                                             static_cast<size_t>(task.strip_begin + r)) +
-                                         col_offset;
-                            std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
-                        }
-                    }
-                };
-#if LLAMINAR_COMPILED_WITH_AMX
-                codebook_panels_amx::PrepackedAMXInputView sp_dn_view{};
-                const auto *const sp_dn_pre = tl_sp_pre.tryPackSingle(
+                grouped_moe_prepack::GroupedPrepackViewStorage sp_dn_vst{};
+                const auto sp_dn_pre = tl_sp_pre.tryPackSingle(
                     d_info.packed, swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs,
-                    sr, d_info.k_blocks, down_n_chunks, isa, sp_dn_view);
-                run_sp_dn(sp_dn_pre);
-#else
-                run_sp_dn(nullptr);
-#endif
+                    sr, d_info.k_blocks, down_n_chunks, isa, sp_dn_vst);
+                for (int chunk = 0; chunk < down_n_chunks; ++chunk)
+                {
+                    const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
+                    runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, sp_dn_pre);
+                    const int col_offset = chunk * kChunkCols;
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        float *dst = d_desc.output_rows.rowAddress(
+                                         d_desc.output,
+                                         d_desc.ldc,
+                                         static_cast<size_t>(task.strip_begin + r)) +
+                                     col_offset;
+                        std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
+                    }
+                }
             }
         };
         OMP_WORKSHARE_REGION(run_single_pass);
@@ -5207,64 +5284,78 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         // M=1 EP-apportioned decode (1 row per active local expert, e.g. 2xCPU TP=2/EP=2):
         // reuse the split-K wave-balanced single-team standalone MoE engine so 1..8 local
         // experts saturate all physical cores evenly across all 18 codebooks and all ISAs.
-        thread_local std::vector<float> decode_gate_scratch;
-        thread_local std::vector<float> decode_up_scratch;
-        thread_local std::vector<float> standalone_splitk_scratch;
-        const size_t total_inter = num_experts * static_cast<size_t>(intermediate);
-        if (decode_gate_scratch.size() < total_inter)
-            decode_gate_scratch.resize(total_inter);
-        if (decode_up_scratch.size() < total_inter)
-            decode_up_scratch.resize(total_inter);
-        if (standalone_splitk_scratch.size() < kStandaloneMoESplitKScratchFloats)
-            standalone_splitk_scratch.resize(kStandaloneMoESplitKScratchFloats);
-
-        std::array<BatchedPrequantizedProjectionDesc, 2 * StandaloneMoEOneRowPlan::kMaxRoutes> gu_descs{};
-        std::array<BatchedPrequantizedProjectionDesc, StandaloneMoEOneRowPlan::kMaxRoutes> d_descs{};
-        for (size_t e = 0; e < num_experts; ++e)
+        struct StandaloneTeamPlan
         {
-            const int unique_row = router_row_indices[e];
-            const Q8_1Block *in_row =
-                unique_router_q8 + static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
-            gu_descs[2u * e] = BatchedPrequantizedProjectionDesc{
-                .kernel = gate_up_descriptors[2u * e].kernel,
-                .input_q8 = in_row,
-                .output = decode_gate_scratch.data() + e * static_cast<size_t>(intermediate),
-                .rows = 1, .n = intermediate, .ldc = intermediate};
-            gu_descs[2u * e + 1u] = BatchedPrequantizedProjectionDesc{
-                .kernel = gate_up_descriptors[2u * e + 1u].kernel,
-                .input_q8 = in_row,
-                .output = decode_up_scratch.data() + e * static_cast<size_t>(intermediate),
-                .rows = 1, .n = intermediate, .ldc = intermediate};
-            const auto &src_d = down_descriptors[e];
-            d_descs[e] = BatchedPrequantizedProjectionDesc{
-                .kernel = src_d.kernel,
-                .input_q8 = activation_q8 + e * static_cast<size_t>(activation_blocks_per_row),
-                .output = src_d.output_rows.rowAddress(src_d.output, src_d.ldc, 0),
-                .rows = 1, .n = hidden_width, .ldc = hidden_width};
-        }
+            const StandaloneMoEOneRowPlan *plan_ptr = nullptr;
+            float *splitk_ptr = nullptr;
+            size_t splitk_cap = 0;
+            std::atomic<bool> *ok_ptr = nullptr;
+            bool plan_ok = false;
+        };
+        const auto stp = broadcastGroupedMoEPlanInTeam<StandaloneTeamPlan>(in_team, [&]() -> StandaloneTeamPlan {
+            thread_local std::vector<float> decode_gate_scratch;
+            thread_local std::vector<float> decode_up_scratch;
+            thread_local std::vector<float> standalone_splitk_scratch;
+            thread_local StandaloneMoEOneRowPlan tl_plan{};
+            thread_local std::atomic<bool> tl_ok{true};
+            tl_ok.store(true, std::memory_order_relaxed);
+            const size_t total_inter = num_experts * static_cast<size_t>(intermediate);
+            if (decode_gate_scratch.size() < total_inter) decode_gate_scratch.resize(total_inter);
+            if (decode_up_scratch.size() < total_inter) decode_up_scratch.resize(total_inter);
+            if (standalone_splitk_scratch.size() < kStandaloneMoESplitKScratchFloats)
+                standalone_splitk_scratch.resize(kStandaloneMoESplitKScratchFloats);
 
-        StandaloneMoEOneRowPlan plan{};
-        if (!prepareStandaloneMoEOneRowPlan(
-                plan,
+            std::array<BatchedPrequantizedProjectionDesc, 2 * StandaloneMoEOneRowPlan::kMaxRoutes> gu_descs{};
+            std::array<BatchedPrequantizedProjectionDesc, StandaloneMoEOneRowPlan::kMaxRoutes> d_descs{};
+            for (size_t e = 0; e < num_experts; ++e)
+            {
+                const int unique_row = router_row_indices[e];
+                const Q8_1Block *in_row =
+                    unique_router_q8 + static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
+                gu_descs[2u * e] = BatchedPrequantizedProjectionDesc{
+                    .kernel = gate_up_descriptors[2u * e].kernel,
+                    .input_q8 = in_row,
+                    .output = decode_gate_scratch.data() + e * static_cast<size_t>(intermediate),
+                    .rows = 1, .n = intermediate, .ldc = intermediate};
+                gu_descs[2u * e + 1u] = BatchedPrequantizedProjectionDesc{
+                    .kernel = gate_up_descriptors[2u * e + 1u].kernel,
+                    .input_q8 = in_row,
+                    .output = decode_up_scratch.data() + e * static_cast<size_t>(intermediate),
+                    .rows = 1, .n = intermediate, .ldc = intermediate};
+                const auto &src_d = down_descriptors[e];
+                d_descs[e] = BatchedPrequantizedProjectionDesc{
+                    .kernel = src_d.kernel,
+                    .input_q8 = activation_q8 + e * static_cast<size_t>(activation_blocks_per_row),
+                    .output = src_d.output_rows.rowAddress(src_d.output, src_d.ldc, 0),
+                    .rows = 1, .n = hidden_width, .ldc = hidden_width};
+            }
+            tl_plan = {};
+            const bool prepared = prepareStandaloneMoEOneRowPlan(
+                tl_plan,
                 std::span(gu_descs).first(2u * num_experts),
                 std::span(d_descs).first(num_experts),
                 hidden_width, intermediate, workers, isa,
-                standalone_splitk_scratch.size(), swiglu_limit))
-        {
-            LOG_ERROR("[CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn] M=1 standalone MoE plan failed");
+                standalone_splitk_scratch.size(), swiglu_limit);
+            if (!prepared)
+                LOG_ERROR("[CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn] M=1 standalone MoE plan failed");
+            return {&tl_plan, standalone_splitk_scratch.data(), standalone_splitk_scratch.size(), &tl_ok, prepared};
+        });
+        if (!stp.plan_ok)
             return false;
-        }
-        float *const splitk_ptr = standalone_splitk_scratch.data();
-        const size_t splitk_cap = standalone_splitk_scratch.size();
+        const StandaloneMoEOneRowPlan &plan = *stp.plan_ptr;
+        float *const splitk_ptr = stp.splitk_ptr;
+        const size_t splitk_cap = stp.splitk_cap;
+        std::atomic<bool> *const ok_ptr = stp.ok_ptr;
         const std::span<Q8_1Block> act_span(
             activation_q8, num_experts * static_cast<size_t>(activation_blocks_per_row));
-        bool ok = true;
         auto run_m1_standalone = [&]() {
             if (!executePreparedStandaloneMoEOneRowInTeam(plan, act_span, splitk_ptr, splitk_cap))
-                ok = false;
+                ok_ptr->store(false, std::memory_order_relaxed);
         };
         OMP_WORKSHARE_REGION(run_m1_standalone);
-        if (!ok)
+        if (in_team)
+            cpu::retainedTeamBarrier();
+        if (!ok_ptr->load(std::memory_order_relaxed))
             return false;
     }
     else if (schedule == GroupedExpertSchedule::BalancedColumns)
@@ -5276,102 +5367,115 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         // cutting worst-core load from 4 -> 3 GEMVs) and uses static worksharing
         // with zero dynamic-scheduler atomic contention across Phase 1, SwiGLU
         // quantization, and Phase 2 Down.
-        thread_local std::vector<float> decode_gate_scratch;
-        thread_local std::vector<float> decode_up_scratch;
-        const size_t total_inter = static_cast<size_t>(route_rows) * static_cast<size_t>(intermediate);
-        if (decode_gate_scratch.size() < total_inter)
-            decode_gate_scratch.resize(total_inter);
-        if (decode_up_scratch.size() < total_inter)
-            decode_up_scratch.resize(total_inter);
-
-        int row_cursor = 0;
-        for (size_t e = 0; e < num_experts; ++e)
-        {
-            expert_begins[e] = row_cursor;
-            gate_info[e] = prepareMatrixInfoCached(
-                gate_up_descriptors[2u * e].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            up_info[e] = prepareMatrixInfoCached(
-                gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            down_info[e] = prepareMatrixInfoCached(
-                down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
-            row_cursor += down_descriptors[e].rows;
-        }
-
-        const PreparedMatrixInfo *const gate_info_ptr = gate_info.data();
-        const PreparedMatrixInfo *const up_info_ptr = up_info.data();
-        const PreparedMatrixInfo *const down_info_ptr = down_info.data();
-        const int *const expert_begins_ptr = expert_begins.data();
-        const BatchedPrequantizedProjectionDesc *const down_desc_ptr = down_descriptors.data();
-        const int *const row_idx_ptr = router_row_indices.data();
-        float *const gate_scratch_ptr = decode_gate_scratch.data();
-        float *const up_scratch_ptr = decode_up_scratch.data();
         const size_t n_gu_tasks = 2u * num_experts * static_cast<size_t>(gate_n_chunks);
         const size_t n_swiglu_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
         const size_t n_down_tasks = num_experts * static_cast<size_t>(down_n_chunks);
-
-        bool all_gu_fine_subchunk16 = false;
-        bool all_down_fine_subchunk16 = false;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-        if (isa >= ISALevel::AVX512)
-        {
-            if (n_gu_tasks < static_cast<size_t>(std::max(1, workers) * 3))
-            {
-                all_gu_fine_subchunk16 = true;
-                for (size_t e = 0; e < num_experts; ++e)
-                {
-                    if (!supportsFineSubchunk16AVX512(gate_info[e]) || !supportsFineSubchunk16AVX512(up_info[e]))
-                    {
-                        all_gu_fine_subchunk16 = false;
-                        break;
-                    }
-                }
-            }
-            if (n_down_tasks < static_cast<size_t>(std::max(1, workers) * 3))
-            {
-                all_down_fine_subchunk16 = true;
-                for (size_t e = 0; e < num_experts; ++e)
-                {
-                    if (!supportsFineSubchunk16AVX512(down_info[e]))
-                    {
-                        all_down_fine_subchunk16 = false;
-                        break;
-                    }
-                }
-            }
-        }
-#endif
-        const bool use_fine_q8_gu_subchunks = all_gu_fine_subchunk16;
-        const bool use_fine_q8_down_subchunks = all_down_fine_subchunk16;
         const size_t n_gu_sub_tasks = n_gu_tasks * 4u;
         const size_t n_down_sub_tasks = n_down_tasks * 4u;
-        int max_expert_rows = 0;
-        for (int e = 0; e < num_experts; ++e)
-            max_expert_rows = std::max(max_expert_rows, down_desc_ptr[static_cast<size_t>(e)].rows);
-        // For low-M decode (all M=1 Cold/Hot up to 10 active experts, or small grouped decode
-        // with <= 4 rows/expert and intermediate=320 -> 10 Q8_1 blocks), computing the thread's
-        // own expert SwiGLU->Q8_1 into an L1d-hot stack buffer costs ~0.4 us and eliminates the
-        // entire Phase-1b 28-core OpenMP barrier + cross-core cache-line invalidation (0-ULP!).
-        const bool fuse_local_swiglu_in_phase2 =
-            (route_rows <= 10 && num_experts <= 10 && max_expert_rows <= 4 && activation_blocks_per_row <= 64);
-
-        // Sort experts descending by (rows * prepared_bytes) so heavy multi-row / Q8_0
-        // shared experts are spread evenly across all workers via `schedule(static, 1)`
-        // instead of stranding one thread with an entire 6-row Q8_0 shared expert!
-        std::array<int, 64> expert_order{};
-        for (size_t e = 0; e < num_experts; ++e)
-            expert_order[e] = static_cast<int>(e);
-        if (!fuse_local_swiglu_in_phase2 && num_experts > 1)
+        struct BalancedTeamPlan
         {
-            std::stable_sort(expert_order.begin(), expert_order.begin() + static_cast<std::ptrdiff_t>(num_experts),
-                [&](int a, int b) {
-                    const uint64_t wa = static_cast<uint64_t>(down_desc_ptr[a].rows) *
-                        static_cast<uint64_t>(down_info_ptr[a].packed ? down_info_ptr[a].packed->preparedBytes() : 1u);
-                    const uint64_t wb = static_cast<uint64_t>(down_desc_ptr[b].rows) *
-                        static_cast<uint64_t>(down_info_ptr[b].packed ? down_info_ptr[b].packed->preparedBytes() : 1u);
-                    return wa > wb;
-                });
-        }
-        const int *const expert_order_ptr = expert_order.data();
+            const PreparedMatrixInfo *gate_info_ptr = nullptr;
+            const PreparedMatrixInfo *up_info_ptr = nullptr;
+            const PreparedMatrixInfo *down_info_ptr = nullptr;
+            const int *expert_begins_ptr = nullptr;
+            float *gate_scratch_ptr = nullptr;
+            float *up_scratch_ptr = nullptr;
+            const int *expert_order_ptr = nullptr;
+            bool use_fine_q8_gu_subchunks = false;
+            bool use_fine_q8_down_subchunks = false;
+            bool fuse_local_swiglu_in_phase2 = false;
+        };
+        const auto bp = broadcastGroupedMoEPlanInTeam<BalancedTeamPlan>(in_team, [&]() -> BalancedTeamPlan {
+            thread_local std::vector<float> decode_gate_scratch;
+            thread_local std::vector<float> decode_up_scratch;
+            thread_local std::array<int, 64> expert_order{};
+            gate_info.resize(num_experts);
+            up_info.resize(num_experts);
+            down_info.resize(num_experts);
+            expert_begins.resize(num_experts);
+            const size_t total_inter = static_cast<size_t>(route_rows) * static_cast<size_t>(intermediate);
+            if (decode_gate_scratch.size() < total_inter) decode_gate_scratch.resize(total_inter);
+            if (decode_up_scratch.size() < total_inter) decode_up_scratch.resize(total_inter);
+
+            int row_cursor = 0;
+            int max_expert_rows = 0;
+            for (size_t e = 0; e < num_experts; ++e)
+            {
+                expert_begins[e] = row_cursor;
+                gate_info[e] = prepareMatrixInfoCached(
+                    gate_up_descriptors[2u * e].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+                up_info[e] = prepareMatrixInfoCached(
+                    gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+                down_info[e] = prepareMatrixInfoCached(
+                    down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
+                max_expert_rows = std::max(max_expert_rows, down_descriptors[e].rows);
+                row_cursor += down_descriptors[e].rows;
+            }
+            bool all_gu_fine_subchunk16 = false;
+            bool all_down_fine_subchunk16 = false;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            if (isa >= ISALevel::AVX512)
+            {
+                if (n_gu_tasks < static_cast<size_t>(std::max(1, workers) * 3))
+                {
+                    all_gu_fine_subchunk16 = true;
+                    for (size_t e = 0; e < num_experts; ++e)
+                    {
+                        if (!supportsFineSubchunk16AVX512(gate_info[e]) || !supportsFineSubchunk16AVX512(up_info[e]))
+                        {
+                            all_gu_fine_subchunk16 = false;
+                            break;
+                        }
+                    }
+                }
+                if (n_down_tasks < static_cast<size_t>(std::max(1, workers) * 3))
+                {
+                    all_down_fine_subchunk16 = true;
+                    for (size_t e = 0; e < num_experts; ++e)
+                    {
+                        if (!supportsFineSubchunk16AVX512(down_info[e]))
+                        {
+                            all_down_fine_subchunk16 = false;
+                            break;
+                        }
+                    }
+                }
+            }
+#endif
+            const bool fuse_local =
+                (route_rows <= 10 && num_experts <= 10 && max_expert_rows <= 4 && activation_blocks_per_row <= 64);
+            for (size_t e = 0; e < num_experts; ++e)
+                expert_order[e] = static_cast<int>(e);
+            if (!fuse_local && num_experts > 1)
+            {
+                std::stable_sort(expert_order.begin(), expert_order.begin() + static_cast<std::ptrdiff_t>(num_experts),
+                    [&](int a, int b) {
+                        const uint64_t wa = static_cast<uint64_t>(down_descriptors[static_cast<size_t>(a)].rows) *
+                            static_cast<uint64_t>(down_info[static_cast<size_t>(a)].packed ? down_info[static_cast<size_t>(a)].packed->preparedBytes() : 1u);
+                        const uint64_t wb = static_cast<uint64_t>(down_descriptors[static_cast<size_t>(b)].rows) *
+                            static_cast<uint64_t>(down_info[static_cast<size_t>(b)].packed ? down_info[static_cast<size_t>(b)].packed->preparedBytes() : 1u);
+                        return wa > wb;
+                    });
+            }
+            return {
+                gate_info.data(), up_info.data(), down_info.data(), expert_begins.data(),
+                decode_gate_scratch.data(), decode_up_scratch.data(), expert_order.data(),
+                all_gu_fine_subchunk16, all_down_fine_subchunk16, fuse_local
+            };
+        });
+
+        const PreparedMatrixInfo *const gate_info_ptr = bp.gate_info_ptr;
+        const PreparedMatrixInfo *const up_info_ptr = bp.up_info_ptr;
+        const PreparedMatrixInfo *const down_info_ptr = bp.down_info_ptr;
+        const int *const expert_begins_ptr = bp.expert_begins_ptr;
+        const BatchedPrequantizedProjectionDesc *const down_desc_ptr = down_descriptors.data();
+        const int *const row_idx_ptr = router_row_indices.data();
+        float *const gate_scratch_ptr = bp.gate_scratch_ptr;
+        float *const up_scratch_ptr = bp.up_scratch_ptr;
+        const bool use_fine_q8_gu_subchunks = bp.use_fine_q8_gu_subchunks;
+        const bool use_fine_q8_down_subchunks = bp.use_fine_q8_down_subchunks;
+        const bool fuse_local_swiglu_in_phase2 = bp.fuse_local_swiglu_in_phase2;
+        const int *const expert_order_ptr = bp.expert_order_ptr;
 
         auto run_decode_balanced = [=]()
         {
@@ -5617,135 +5721,131 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     }
     else
     {
-        phase1_tasks.clear();
-        phase2_tasks.clear();
         // Down takes five chunks per task, or fewer if that would leave less than four tasks per worker.
         const int down_group = std::clamp(static_cast<int>(num_experts) * down_n_chunks / (4 * workers), 1, 5);
-
-        bool any_q6k_gu = false;
-        bool any_q6k_down = false;
-        bool any_scale_gu = false;
-        bool any_scale_down = false;
-        bool any_q8_gu = false;
-        bool any_q8_down = false;
-        int row_cursor = 0;
-        for (size_t e = 0; e < num_experts; ++e)
+        struct PhaseSplitPlan
         {
-            expert_begins[e] = row_cursor;
-            gate_info[e] = prepareMatrixInfoCached(
-                gate_up_descriptors[2u * e].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            up_info[e] = prepareMatrixInfoCached(
-                gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
-            down_info[e] = prepareMatrixInfoCached(
-                down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
-#if defined(__AVX2__)
-            if (can_use_team_aux && isa >= ISALevel::AVX2 && down_descriptors[e].purpose == ProjectionRowsPurpose::Prefill)
+            const PreparedMatrixInfo *gate_info_ptr = nullptr;
+            const PreparedMatrixInfo *up_info_ptr = nullptr;
+            const PreparedMatrixInfo *down_info_ptr = nullptr;
+            const int *expert_begins_ptr = nullptr;
+            size_t n_phase1 = 0;
+            size_t n_phase2 = 0;
+            const Phase1StripTask *phase1_ptr = nullptr;
+            const Phase2StripTask *phase2_ptr = nullptr;
+            int16_t *router_low_ptr = nullptr;
+            int16_t *act_low_ptr = nullptr;
+            float *router_scale_ptr = nullptr;
+            float *act_scale_ptr = nullptr;
+            uint8_t *router_u8_ptr = nullptr;
+            uint8_t *act_u8_ptr = nullptr;
+        };
+        const auto psp = broadcastGroupedMoEPlanInTeam<PhaseSplitPlan>(in_team, [&]() -> PhaseSplitPlan {
+            gate_info.resize(num_experts);
+            up_info.resize(num_experts);
+            down_info.resize(num_experts);
+            expert_begins.resize(num_experts);
+            phase1_tasks.clear();
+            phase2_tasks.clear();
+
+            bool any_q6k_gu = false;
+            bool any_q6k_down = false;
+            bool any_scale_gu = false;
+            bool any_scale_down = false;
+            bool any_q8_gu = false;
+            bool any_q8_down = false;
+            int row_cursor = 0;
+            for (size_t e = 0; e < num_experts; ++e)
             {
-                if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
-                    any_q6k_gu = true;
-                if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
-                    any_q6k_down = true;
-                if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
-                    any_scale_gu = true;
-                if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
-                    any_scale_down = true;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                if (isa >= ISALevel::AVX512)
+                expert_begins[e] = row_cursor;
+                gate_info[e] = prepareMatrixInfoCached(
+                    gate_up_descriptors[2u * e].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+                up_info[e] = prepareMatrixInfoCached(
+                    gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+                down_info[e] = prepareMatrixInfoCached(
+                    down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
+#if defined(__AVX2__)
+                if (can_use_team_aux && isa >= ISALevel::AVX2 && down_descriptors[e].purpose == ProjectionRowsPurpose::Prefill)
                 {
-                    if (matrixNeedsPrefillU8AuxX86(gate_info[e], isa) || matrixNeedsPrefillU8AuxX86(up_info[e], isa))
-                        any_q8_gu = true;
-                    if (matrixNeedsPrefillU8AuxX86(down_info[e], isa))
-                        any_q8_down = true;
+                    if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
+                        any_q6k_gu = true;
+                    if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
+                        any_q6k_down = true;
+                    if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
+                        any_scale_gu = true;
+                    if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
+                        any_scale_down = true;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    if (isa >= ISALevel::AVX512)
+                    {
+                        if (matrixNeedsPrefillU8AuxX86(gate_info[e], isa) || matrixNeedsPrefillU8AuxX86(up_info[e], isa))
+                            any_q8_gu = true;
+                        if (matrixNeedsPrefillU8AuxX86(down_info[e], isa))
+                            any_q8_down = true;
+                    }
+#endif
                 }
 #endif
+                const int rows = down_descriptors[e].rows;
+                for (int strip_begin = 0; strip_begin < rows; strip_begin += kStripMaxRows)
+                {
+                    const int strip_rows = std::min(kStripMaxRows, rows - strip_begin);
+                    for (int c = 0; c < gate_n_chunks; ++c)
+                        phase1_tasks.push_back({static_cast<int>(e), c, strip_begin, strip_rows});
+                    for (int c = 0; c < down_n_chunks; c += down_group)
+                        phase2_tasks.push_back({static_cast<int>(e), c, std::min(down_group, down_n_chunks - c), strip_begin, strip_rows});
+                }
+                row_cursor += rows;
             }
-#endif
+            // LPT ordering: schedule heavy strips first so dynamic worksharing finishes evenly.
+            std::stable_sort(phase1_tasks.begin(), phase1_tasks.end(),
+                [](const Phase1StripTask &a, const Phase1StripTask &b) { return a.strip_rows > b.strip_rows; });
+            std::stable_sort(phase2_tasks.begin(), phase2_tasks.end(),
+                [](const Phase2StripTask &a, const Phase2StripTask &b) { return a.strip_rows > b.strip_rows; });
 
-            const int rows = down_descriptors[e].rows;
-            for (int strip_begin = 0; strip_begin < rows; strip_begin += kStripMaxRows)
-            {
-                const int strip_rows = std::min(kStripMaxRows, rows - strip_begin);
-                for (int c = 0; c < gate_n_chunks; ++c)
-                    phase1_tasks.push_back({static_cast<int>(e), c, strip_begin, strip_rows});
-                for (int c = 0; c < down_n_chunks; c += down_group)
-                    phase2_tasks.push_back({static_cast<int>(e), c, std::min(down_group, down_n_chunks - c), strip_begin, strip_rows});
-            }
-            row_cursor += rows;
-        }
-
-        // LPT ordering: schedule heavy strips first so dynamic worksharing finishes evenly.
-        std::stable_sort(phase1_tasks.begin(), phase1_tasks.end(),
-            [](const Phase1StripTask &a, const Phase1StripTask &b) { return a.strip_rows > b.strip_rows; });
-        std::stable_sort(phase2_tasks.begin(), phase2_tasks.end(),
-            [](const Phase2StripTask &a, const Phase2StripTask &b) { return a.strip_rows > b.strip_rows; });
-
-        int16_t *router_low_ptr = nullptr;
-        int16_t *act_low_ptr = nullptr;
-        float *router_scale_ptr = nullptr;
-        float *act_scale_ptr = nullptr;
-        uint8_t *router_u8_ptr = nullptr;
-        uint8_t *act_u8_ptr = nullptr;
+            PhaseSplitPlan out{};
+            out.gate_info_ptr = gate_info.data();
+            out.up_info_ptr = up_info.data();
+            out.down_info_ptr = down_info.data();
+            out.expert_begins_ptr = expert_begins.data();
+            out.n_phase1 = phase1_tasks.size();
+            out.n_phase2 = phase2_tasks.size();
+            out.phase1_ptr = phase1_tasks.data();
+            out.phase2_ptr = phase2_tasks.data();
 #if defined(__AVX2__)
-        const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
-        const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
-        if (any_q6k_gu)
-        {
-            if (router_low_half_sums.size() < router_need)
-                router_low_half_sums.resize(router_need);
-            router_low_ptr = router_low_half_sums.data();
-        }
-        if (any_q6k_down)
-        {
-            if (act_low_half_sums.size() < act_need)
-                act_low_half_sums.resize(act_need);
-            act_low_ptr = act_low_half_sums.data();
-        }
-        if (any_scale_gu)
-        {
-            if (router_scales_buf.size() < router_need)
-                router_scales_buf.resize(router_need);
-            router_scale_ptr = router_scales_buf.data();
-        }
-        if (any_scale_down)
-        {
-            if (act_scales_buf.size() < act_need)
-                act_scales_buf.resize(act_need);
-            act_scale_ptr = act_scales_buf.data();
-        }
-        if (any_q8_gu)
-        {
-            if (router_u8_buf.size() < router_need * 32u)
-                router_u8_buf.resize(router_need * 32u);
-            router_u8_ptr = router_u8_buf.data();
-        }
-        if (any_q8_down)
-        {
-            if (act_u8_buf.size() < act_need * 32u)
-                act_u8_buf.resize(act_need * 32u);
-            act_u8_ptr = act_u8_buf.data();
-        }
+            const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
+            const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
+            if (any_q6k_gu) { if (router_low_half_sums.size() < router_need) router_low_half_sums.resize(router_need); out.router_low_ptr = router_low_half_sums.data(); }
+            if (any_q6k_down) { if (act_low_half_sums.size() < act_need) act_low_half_sums.resize(act_need); out.act_low_ptr = act_low_half_sums.data(); }
+            if (any_scale_gu) { if (router_scales_buf.size() < router_need) router_scales_buf.resize(router_need); out.router_scale_ptr = router_scales_buf.data(); }
+            if (any_scale_down) { if (act_scales_buf.size() < act_need) act_scales_buf.resize(act_need); out.act_scale_ptr = act_scales_buf.data(); }
+            if (any_q8_gu) { if (router_u8_buf.size() < router_need * 32u) router_u8_buf.resize(router_need * 32u); out.router_u8_ptr = router_u8_buf.data(); }
+            if (any_q8_down) { if (act_u8_buf.size() < act_need * 32u) act_u8_buf.resize(act_need * 32u); out.act_u8_ptr = act_u8_buf.data(); }
 #else
-        (void)any_q6k_gu;
-        (void)any_q6k_down;
-        (void)any_scale_gu;
-        (void)any_scale_down;
-        (void)any_q8_gu;
-        (void)any_q8_down;
+            (void)any_q6k_gu; (void)any_q6k_down; (void)any_scale_gu; (void)any_scale_down; (void)any_q8_gu; (void)any_q8_down;
 #endif
+            return out;
+        });
 
         // Capture plain pointers to master thread's retained scratch vectors:
         // thread_local identifiers inside an OpenMP region resolve to each worker's
         // own empty vector rather than the master's prepared task arrays.
-        const PreparedMatrixInfo *const gate_info_ptr = gate_info.data();
-        const PreparedMatrixInfo *const up_info_ptr = up_info.data();
-        const PreparedMatrixInfo *const down_info_ptr = down_info.data();
-        const int *const expert_begins_ptr = expert_begins.data();
+        const PreparedMatrixInfo *const gate_info_ptr = psp.gate_info_ptr;
+        const PreparedMatrixInfo *const up_info_ptr = psp.up_info_ptr;
+        const PreparedMatrixInfo *const down_info_ptr = psp.down_info_ptr;
+        const int *const expert_begins_ptr = psp.expert_begins_ptr;
         const BatchedPrequantizedProjectionDesc *const down_desc_ptr = down_descriptors.data();
         const int *const row_idx_ptr = router_row_indices.data();
-        const size_t n_phase1 = phase1_tasks.size();
-        const size_t n_phase2 = phase2_tasks.size();
-        const Phase1StripTask *const phase1_ptr = phase1_tasks.data();
-        const Phase2StripTask *const phase2_ptr = phase2_tasks.data();
+        const size_t n_phase1 = psp.n_phase1;
+        const size_t n_phase2 = psp.n_phase2;
+        const Phase1StripTask *const phase1_ptr = psp.phase1_ptr;
+        const Phase2StripTask *const phase2_ptr = psp.phase2_ptr;
+        int16_t *const router_low_ptr = psp.router_low_ptr;
+        int16_t *const act_low_ptr = psp.act_low_ptr;
+        float *const router_scale_ptr = psp.router_scale_ptr;
+        float *const act_scale_ptr = psp.act_scale_ptr;
+        uint8_t *const router_u8_ptr = psp.router_u8_ptr;
+        uint8_t *const act_u8_ptr = psp.act_u8_ptr;
 
         auto run_fused_team = [=]()
         {
@@ -5807,18 +5907,13 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const auto purpose = down_desc_ptr[static_cast<size_t>(e)].purpose;
                 const auto &g_info = gate_info_ptr[static_cast<size_t>(e)];
                 const auto &u_info = up_info_ptr[static_cast<size_t>(e)];
-#if LLAMINAR_COMPILED_WITH_AMX
-                thread_local codebook_panels_amx::AMXPrepackBuffer tl_ft_pre;
-                codebook_panels_amx::PrepackedAMXInputView ft_gu_view{};
-                const auto *const ft_gu_pre = tl_ft_pre.tryPackPair(
+                thread_local grouped_moe_prepack::GroupedPrepackBuffer tl_ft_pre;
+                grouped_moe_prepack::GroupedPrepackViewStorage ft_gu_vst{};
+                const auto ft_gu_pre = tl_ft_pre.tryPackPair(
                     g_info.packed, u_info.packed, in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs,
-                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, ft_gu_view);
+                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, ft_gu_vst);
                 runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux, ft_gu_pre);
                 runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux, ft_gu_pre);
-#else
-                runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux);
-                runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux);
-#endif
 
                 const int q8_chunk_offset = chunk * 2;
                 for (int r = 0; r < sr; ++r)
@@ -5878,37 +5973,35 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 };
 
                 alignas(64) float out_buf[kStripMaxRows][kChunkCols];
-                auto run_ft_dn = [&](const codebook_panels_amx::PrepackedAMXInputView *dn_pre) noexcept {
-                    for (int c_off = 0; c_off < task.chunk_count; ++c_off)
-                    {
-                        const int chunk = task.chunk_begin + c_off;
-                        const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
-                        runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, dn_pre);
-                        const int col_offset = chunk * kChunkCols;
-                        for (int r = 0; r < sr; ++r)
-                        {
-                            float *dst = d_desc.output_rows.rowAddress(
-                                             d_desc.output,
-                                             d_desc.ldc,
-                                             static_cast<size_t>(task.strip_begin + r)) +
-                                         col_offset;
-                            std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
-                        }
-                    }
-                };
-#if LLAMINAR_COMPILED_WITH_AMX
-                thread_local codebook_panels_amx::AMXPrepackBuffer tl_ft_dn_pre;
-                codebook_panels_amx::PrepackedAMXInputView dn_view{};
-                const auto *const dn_pre = tl_ft_dn_pre.tryPackSingle(
+                thread_local grouped_moe_prepack::GroupedPrepackBuffer tl_ft_dn_pre;
+                grouped_moe_prepack::GroupedPrepackViewStorage dn_vst{};
+                const auto dn_pre = tl_ft_dn_pre.tryPackSingle(
                     d_info.packed, swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs,
-                    sr, d_info.k_blocks, task.chunk_count, isa, dn_view);
-                run_ft_dn(dn_pre);
-#else
-                run_ft_dn(nullptr);
-#endif
+                    sr, d_info.k_blocks, task.chunk_count, isa, dn_vst);
+                for (int c_off = 0; c_off < task.chunk_count; ++c_off)
+                {
+                    const int chunk = task.chunk_begin + c_off;
+                    const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
+                    runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, dn_pre);
+                    const int col_offset = chunk * kChunkCols;
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        float *dst = d_desc.output_rows.rowAddress(
+                                         d_desc.output,
+                                         d_desc.ldc,
+                                         static_cast<size_t>(task.strip_begin + r)) +
+                                     col_offset;
+                        std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
+                    }
+                }
             }
         };
         OMP_WORKSHARE_REGION(run_fused_team);
+    }
+
+    if (in_team)
+    {
+        cpu::retainedTeamBarrier();
     }
 
     if ((!omp_in_parallel() || omp_get_thread_num() == 0) &&
@@ -6177,7 +6270,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
                         static_cast<size_t>(start) * sizeof(Q8_1Block));
         router_q8_ptr = local_router_q8;
 #if defined(__AVX2__)
-        if (isa == ISALevel::AVX2 && max_unique_row >= 2)
+        if (isa >= ISALevel::AVX2 && max_unique_row >= 2)
         {
             for (int bi = 0; bi < total_router_blocks; ++bi)
             {
@@ -6194,6 +6287,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
         // Phase 1: Fused Gate + Up -> SwiGLU -> Q8_1 directly in L1d (1 barrier total!).
         // Zero-atomic cyclic static(1) across LPT-sorted experts distributes heavy sr=3/2/1
         // experts evenly across all workers without shared-counter lock contention.
+        thread_local grouped_moe_prepack::GroupedPrepackBuffer tl_ver_p1_pre;
         const size_t n_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
 #pragma omp for schedule(static, 1)
         for (size_t t = 0; t < n_tasks; ++t)
@@ -6233,8 +6327,15 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
 
             alignas(64) float gate_buf[kStripMaxRows][kChunkCols];
             alignas(64) float up_buf[kStripMaxRows][kChunkCols];
-            runStripChunkOrdered(gate_info_ptr[e], in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux);
-            runStripChunkOrdered(up_info_ptr[e], in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux);
+            grouped_moe_prepack::GroupedPrepackViewStorage gu_vst{};
+            const auto gu_pre = (sr >= 4)
+                ? tl_ver_p1_pre.tryPackPair(
+                      gate_info_ptr[e].packed, up_info_ptr[e].packed, in_rows,
+                      gu_aux.low_sum_ptrs, gu_aux.scale_ptrs, sr,
+                      std::max(gate_info_ptr[e].k_blocks, up_info_ptr[e].k_blocks), isa, gu_vst)
+                : grouped_moe_prepack::GroupedPrepackViews{};
+            runStripChunkOrdered(gate_info_ptr[e], in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux, gu_pre);
+            runStripChunkOrdered(up_info_ptr[e], in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux, gu_pre);
 
             const int q8_chunk_offset = chunk * 2;
             for (int r = 0; r < sr; ++r)
@@ -6337,6 +6438,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
                                 : 1;
     const int groups_per_expert = (down_n_chunks + chunk_group - 1) / chunk_group;
     const size_t n_down_tasks = num_experts * static_cast<size_t>(groups_per_expert);
+    thread_local grouped_moe_prepack::GroupedPrepackBuffer tl_ver_p2_pre;
 #pragma omp for schedule(static, 1)
     for (size_t t = 0; t < n_down_tasks; ++t)
     {
@@ -6346,17 +6448,48 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
         const auto &d_desc = down_desc_ptr[e];
         const auto &d_info = down_info_ptr[e];
         const int sr = d_desc.rows;
+        const int c_begin = g_idx * chunk_group;
+        const int c_end = std::min(c_begin + chunk_group, down_n_chunks);
+        const int n_chunks_task = c_end - c_begin;
         const Q8_1Block *swiglu_rows[kStripMaxRows];
         for (int r = 0; r < sr; ++r)
             swiglu_rows[r] = d_desc.input_q8 + static_cast<size_t>(r) * static_cast<size_t>(activation_blocks_per_row);
 
+        PrefillRowAuxViews dn_aux{};
+#if defined(__AVX2__)
+        constexpr int kMaxLocalDnBlocks = 1024;
+        alignas(32) float dn_scales_buf[kMaxLocalDnBlocks];
+        alignas(32) int16_t dn_lows_buf[kMaxLocalDnBlocks];
+        const float *dn_scale_ptrs[kStripMaxRows];
+        const int16_t *dn_low_ptrs[kStripMaxRows];
+        const int dn_kb = d_info.k_blocks;
+        if (isa >= ISALevel::AVX2 && sr >= 3 && dn_kb > 0 && sr * dn_kb <= kMaxLocalDnBlocks)
+        {
+            const bool need_dn_low = matrixNeedsPrefillLowSumAuxX86(d_info, isa);
+            for (int r = 0; r < sr; ++r)
+            {
+                float *ds = dn_scales_buf + static_cast<size_t>(r) * static_cast<size_t>(dn_kb);
+                int16_t *dl = need_dn_low ? (dn_lows_buf + static_cast<size_t>(r) * static_cast<size_t>(dn_kb)) : nullptr;
+                populateRouterAuxRowX86(swiglu_rows[r], dn_kb, dl, ds, nullptr);
+                dn_scale_ptrs[r] = ds;
+                dn_low_ptrs[r] = dl;
+            }
+            dn_aux.scale_ptrs = dn_scale_ptrs;
+            dn_aux.low_sum_ptrs = need_dn_low ? dn_low_ptrs : nullptr;
+        }
+#endif
+        grouped_moe_prepack::GroupedPrepackViewStorage dn_vst{};
+        const auto dn_pre = (sr >= 4 && n_chunks_task >= 2)
+            ? tl_ver_p2_pre.tryPackSingle(
+                  d_info.packed, swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs,
+                  sr, d_info.k_blocks, n_chunks_task, isa, dn_vst)
+            : grouped_moe_prepack::GroupedPrepackViews{};
+
         alignas(64) float out_buf[kStripMaxRows][kChunkCols];
-        const int c_begin = g_idx * chunk_group;
-        const int c_end = std::min(c_begin + chunk_group, down_n_chunks);
         for (int chunk = c_begin; chunk < c_end; ++chunk)
         {
             const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
-            runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose);
+            runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose, dn_aux, dn_pre);
             const int col_offset = chunk * kChunkCols;
             for (int r = 0; r < sr; ++r)
             {
@@ -6378,7 +6511,8 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
     int cols,
     int k_tiles,
     int bpt,
-    ISALevel isa) noexcept
+    ISALevel isa,
+    const grouped_moe_prepack::GroupedPrepackViews *pre) noexcept
 {
     if (live_rows <= 0 || cols <= 0)
         return;
@@ -6409,7 +6543,9 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
     if (needs_lut)
         info.lut256 = build_decode_lut_avx2_for_codebook(packed.codebook_id);
 #endif
-    runStripChunkOrdered(info, row_ptrs, live_rows, out_buf, chunk, cols, isa, ProjectionRowsPurpose::Decode);
+    const grouped_moe_prepack::GroupedPrepackViews pre_views =
+        pre ? *pre : grouped_moe_prepack::GroupedPrepackViews{};
+    runStripChunkOrdered(info, row_ptrs, live_rows, out_buf, chunk, cols, isa, ProjectionRowsPurpose::Decode, {}, pre_views);
 }
 
 void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
@@ -6421,7 +6557,8 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
     int cols,
     int kb_start,
     int kb_end,
-    ISALevel isa) noexcept
+    ISALevel isa,
+    const grouped_moe_prepack::GroupedPrepackViews *pre) noexcept
 {
     if (live_rows <= 0 || cols <= 0)
         return;
@@ -6450,7 +6587,8 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
             live_rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(packed))
         {
             codebook_panels::runCodebookStripChunkKRangePanelAVX512(
-                packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, cols);
+                packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, cols,
+                pre ? pre->avx512 : nullptr);
             return;
         }
         if (is_compact_ms)
@@ -6552,7 +6690,8 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
             live_rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(packed))
         {
             codebook_panels_avx2::runCodebookStripChunkKRangePanelAVX2(
-                packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end);
+                packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, cols,
+                pre ? pre->avx2 : nullptr);
             return;
         }
         if (is_compact_ms)

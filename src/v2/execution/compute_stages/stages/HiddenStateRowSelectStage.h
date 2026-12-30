@@ -117,6 +117,10 @@ namespace llaminar2
         ~HiddenStateRowSelectStage() override;
 
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return params_.device_id.is_cpu() ? CPURetainedTeamMode::MasterSingle : CPURetainedTeamMode::None;
+        }
         ComputeStageType type() const override { return ComputeStageType::ROW_SELECT; }
         size_t estimatedFlops() const override { return 0; }
         size_t estimatedMemoryBytes() const override;

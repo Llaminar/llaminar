@@ -93,12 +93,12 @@ namespace llaminar2
     }
 
     /**
-     * @brief AVX2 fast path for norm_dim == 128 && gamma_period == 128 with precomputed gamma_eff[128].
+     * @brief AVX2 fast path for norm_dim == 128 && gamma_period == 128 with optional in-register +1.0f adjustment.
      * @details Preserves the exact sequential vsum_sq chain and rounding order of gated_rmsnorm_group_avx2.
      */
-    template <GatedNormActivation Act>
+    template <GatedNormActivation Act, bool SubtractOne>
     static inline void gated_rmsnorm_128_avx2(
-        const float *inp, const float *gate, const float *gamma_eff,
+        const float *inp, const float *gate, const float *gamma_data,
         float *out, float eps) noexcept
     {
         __m256 vsum_sq = _mm256_setzero_ps();
@@ -110,13 +110,19 @@ namespace llaminar2
         const float sum_sq = avx2::hsum_ps(vsum_sq);
         const float inv_rms = 1.0f / std::sqrt(sum_sq / 128.0f + eps);
         const __m256 vinv_rms = _mm256_set1_ps(inv_rms);
+        const __m256 vone = _mm256_set1_ps(1.0f);
 
         for (size_t j = 0; j < 128u; j += 16u)
         {
             const __m256 vnorm0 = _mm256_mul_ps(_mm256_loadu_ps(inp + j), vinv_rms);
             const __m256 vnorm1 = _mm256_mul_ps(_mm256_loadu_ps(inp + j + 8u), vinv_rms);
-            const __m256 vg0 = _mm256_loadu_ps(gamma_eff + j);
-            const __m256 vg1 = _mm256_loadu_ps(gamma_eff + j + 8u);
+            __m256 vg0 = _mm256_loadu_ps(gamma_data + j);
+            __m256 vg1 = _mm256_loadu_ps(gamma_data + j + 8u);
+            if constexpr (SubtractOne)
+            {
+                vg0 = _mm256_add_ps(vg0, vone);
+                vg1 = _mm256_add_ps(vg1, vone);
+            }
             const __m256 act0 = eval_gate_avx2<Act>(_mm256_loadu_ps(gate + j));
             const __m256 act1 = eval_gate_avx2<Act>(_mm256_loadu_ps(gate + j + 8u));
             _mm256_storeu_ps(out + j, _mm256_mul_ps(_mm256_mul_ps(vnorm0, vg0), act0));
@@ -135,15 +141,18 @@ namespace llaminar2
 
         if (norm_dim == 128u && gamma_period == 128u)
         {
-            alignas(32) float gamma_eff[128];
-            for (size_t k = 0; k < 128u; ++k)
-                gamma_eff[k] = subtract_one ? (1.0f + gamma_data[k]) : gamma_data[k];
-            if (gate_activation == GatedNormActivation::SiLU)
-                gated_rmsnorm_128_avx2<GatedNormActivation::SiLU>(inp, gate, gamma_eff, out, eps);
-            else if (gate_activation == GatedNormActivation::Sigmoid)
-                gated_rmsnorm_128_avx2<GatedNormActivation::Sigmoid>(inp, gate, gamma_eff, out, eps);
+            auto dispatch_act = [&]<bool Sub1>() noexcept {
+                if (gate_activation == GatedNormActivation::SiLU)
+                    gated_rmsnorm_128_avx2<GatedNormActivation::SiLU, Sub1>(inp, gate, gamma_data, out, eps);
+                else if (gate_activation == GatedNormActivation::Sigmoid)
+                    gated_rmsnorm_128_avx2<GatedNormActivation::Sigmoid, Sub1>(inp, gate, gamma_data, out, eps);
+                else
+                    gated_rmsnorm_128_avx2<GatedNormActivation::Identity, Sub1>(inp, gate, gamma_data, out, eps);
+            };
+            if (subtract_one)
+                dispatch_act.template operator()<true>();
             else
-                gated_rmsnorm_128_avx2<GatedNormActivation::Identity>(inp, gate, gamma_eff, out, eps);
+                dispatch_act.template operator()<false>();
             return;
         }
 
@@ -699,8 +708,14 @@ namespace llaminar2
         if (norm_dim == 128u && gamma_period == 128u && isa >= ISALevel::AVX2)
         {
             alignas(32) float gamma_eff[128];
-            for (size_t j = 0; j < 128u; ++j)
-                gamma_eff[j] = subtract_one ? (1.0f + gamma_data[j]) : gamma_data[j];
+            const float *gamma_ptr = gamma_data;
+            if (subtract_one)
+            {
+                const __m256 vone = _mm256_set1_ps(1.0f);
+                for (size_t j = 0; j < 128u; j += 8u)
+                    _mm256_store_ps(gamma_eff + j, _mm256_add_ps(vone, _mm256_loadu_ps(gamma_data + j)));
+                gamma_ptr = gamma_eff;
+            }
             auto run_128_avx2 = [&]<GatedNormActivation Act>()
             {
                 if (run_serial)
@@ -708,8 +723,8 @@ namespace llaminar2
                     for (int work_idx = 0; work_idx < total_work; ++work_idx)
                     {
                         const size_t off = static_cast<size_t>(work_idx) * 128u;
-                        gated_rmsnorm_128_avx2<Act>(
-                            input_data + off, gate_data + off, gamma_eff, output_data + off, eps);
+                        gated_rmsnorm_128_avx2<Act, false>(
+                            input_data + off, gate_data + off, gamma_ptr, output_data + off, eps);
                     }
                 }
                 else
@@ -720,8 +735,8 @@ namespace llaminar2
                         for (int work_idx = 0; work_idx < total_work; ++work_idx)
                         {
                             const size_t off = static_cast<size_t>(work_idx) * 128u;
-                            gated_rmsnorm_128_avx2<Act>(
-                                input_data + off, gate_data + off, gamma_eff, output_data + off, eps);
+                            gated_rmsnorm_128_avx2<Act, false>(
+                                input_data + off, gate_data + off, gamma_ptr, output_data + off, eps);
                         }
                     };
                     OMP_WORKSHARE_REGION(do_work);

@@ -319,8 +319,10 @@ namespace llaminar2::cpu::native_quantised
         std::size_t data_stride,
         int pf_dist,
         int pf_l1,
-        bool accumulate) noexcept
+        bool accumulate,
+        int stream_end = -1) noexcept
     {
+        const int pf_end = (stream_end > kb_end) ? stream_end : kb_end;
         const __m256i ones = _mm256_set1_epi16(1);
         alignas(32) float acc_buf[8][8];
 #pragma GCC unroll 8
@@ -332,10 +334,10 @@ namespace llaminar2::cpu::native_quantised
         {
             const Q8_1Block &ab = a0[kb];
             const char *const pf_t1 = avx2_cache_plan::resolveFixedStreamPrefetchPtrAVX2(
-                unit, next_chunk_data, kb, kb_end, bpr, pf_dist, block_stride);
+                unit, next_chunk_data, kb, pf_end, bpr, pf_dist, block_stride);
             const char *const pf_t0 = UseT1
                 ? avx2_cache_plan::resolveFixedStreamPrefetchPtrAVX2(
-                      unit, next_chunk_data, kb, kb_end, bpr, pf_l1, block_stride)
+                      unit, next_chunk_data, kb, pf_end, bpr, pf_l1, block_stride)
                 : nullptr;
             const float as = nativeQuantisedFP16ScaleToFP32(ab.d);
             const uint16_t *const sp = reinterpret_cast<const uint16_t *>(unit + data_stride);
@@ -573,7 +575,7 @@ namespace llaminar2::cpu::native_quantised
     inline void projectSignedQ8PolicyAVX2(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &a, const std::array<float *, Rows> &c,
         int chunk, int kb_start, int kb_end, bool accumulate,
-        const uint8_t *next_chunk_data = nullptr)
+        const uint8_t *next_chunk_data = nullptr, int stream_end = -1)
     {
         static_assert(Rows >= 1 && Rows <= 4);
         static_assert(!SumPairs || Rows == 2 || Rows == 4);
@@ -595,22 +597,22 @@ namespace llaminar2::cpu::native_quantised
                 if (no_min_w)
                     projectSignedQ8M1KernelAVX2<true, true, Policy>(
                         packed, chunk_base, next_chunk_data, a[0], c[0],
-                        kb_start, kb_end, bpr, block_stride, data_stride, pf_dist, pf_l1, accumulate);
+                        kb_start, kb_end, bpr, block_stride, data_stride, pf_dist, pf_l1, accumulate, stream_end);
                 else
                     projectSignedQ8M1KernelAVX2<true, false, Policy>(
                         packed, chunk_base, next_chunk_data, a[0], c[0],
-                        kb_start, kb_end, bpr, block_stride, data_stride, pf_dist, pf_l1, accumulate);
+                        kb_start, kb_end, bpr, block_stride, data_stride, pf_dist, pf_l1, accumulate, stream_end);
             }
             else
             {
                 if (no_min_w)
                     projectSignedQ8M1KernelAVX2<false, true, Policy>(
                         packed, chunk_base, next_chunk_data, a[0], c[0],
-                        kb_start, kb_end, bpr, block_stride, data_stride, pf_dist, pf_l1, accumulate);
+                        kb_start, kb_end, bpr, block_stride, data_stride, pf_dist, pf_l1, accumulate, stream_end);
                 else
                     projectSignedQ8M1KernelAVX2<false, false, Policy>(
                         packed, chunk_base, next_chunk_data, a[0], c[0],
-                        kb_start, kb_end, bpr, block_stride, data_stride, pf_dist, pf_l1, accumulate);
+                        kb_start, kb_end, bpr, block_stride, data_stride, pf_dist, pf_l1, accumulate, stream_end);
             }
             return;
         }
@@ -839,14 +841,14 @@ namespace llaminar2::cpu::native_quantised
     inline void projectSignedQ8AVX2(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &a, const std::array<float *, Rows> &c,
         int chunk, int kb_start, int kb_end, bool accumulate,
-        const uint8_t *next_chunk_data = nullptr)
+        const uint8_t *next_chunk_data = nullptr, int stream_end = -1)
     {
         if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             projectSignedQ8PolicyAVX2<Rows, SumPairs, CPUProjectionNumericalPolicy::GPUAlignedExpert>(
-                packed, a, c, chunk, kb_start, kb_end, accumulate, next_chunk_data);
+                packed, a, c, chunk, kb_start, kb_end, accumulate, next_chunk_data, stream_end);
         else
             projectSignedQ8PolicyAVX2<Rows, SumPairs, CPUProjectionNumericalPolicy::BackendNative>(
-                packed, a, c, chunk, kb_start, kb_end, accumulate, next_chunk_data);
+                packed, a, c, chunk, kb_start, kb_end, accumulate, next_chunk_data, stream_end);
     }
 
     /** @brief L1d K-tiled 4-row x 8-col AVX2 Q8_0 prefill chunk projection over an arbitrary RowGrid.
@@ -1396,7 +1398,8 @@ namespace llaminar2::cpu::native_quantised
         bool accumulate = false,
         int columns = 64,
         const uint8_t *next_chunk_data = nullptr,
-        const avx2_cache_plan::Activation4BitLutAVX2 *act_lut = nullptr)
+        const avx2_cache_plan::Activation4BitLutAVX2 *act_lut = nullptr,
+        int stream_end = -1)
     {
         if constexpr (Bounded)
         {
@@ -1406,7 +1409,7 @@ namespace llaminar2::cpu::native_quantised
                 if (accumulate)
                     std::memcpy(tmp, C, static_cast<size_t>(columns) * sizeof(float));
                 gemv_avx2_chunk_non_nibble<false>(
-                    packed, A_q8, tmp, chunk, kb_start, kb_end, accumulate, 64, next_chunk_data, act_lut);
+                    packed, A_q8, tmp, chunk, kb_start, kb_end, accumulate, 64, next_chunk_data, act_lut, stream_end);
                 std::memcpy(C, tmp, static_cast<size_t>(columns) * sizeof(float));
                 return;
             }
@@ -1414,7 +1417,7 @@ namespace llaminar2::cpu::native_quantised
         (void)columns;
         if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale)
             return q5::dispatch<8>(packed, std::array{A_q8}, std::array{C},
-                chunk, kb_start, kb_end, accumulate, 0, next_chunk_data);
+                chunk, kb_start, kb_end, accumulate, 0, next_chunk_data, stream_end);
         if (packed.usesCompactMultiScale())
         {
             multi_scale::avx2_compact::dispatchAVX2(packed, std::array{A_q8}, std::array{C},
@@ -1424,14 +1427,14 @@ namespace llaminar2::cpu::native_quantised
         if (packed.usesQ6KNativeDualScale())
         {
             gemvQ6KNativeAVX2Chunk(
-                packed, A_q8, C, chunk, kb_start, kb_end, accumulate, next_chunk_data, act_lut);
+                packed, A_q8, C, chunk, kb_start, kb_end, accumulate, next_chunk_data, act_lut, stream_end);
             return;
         }
         if (!packed.usesSignedInt8SingleScale())
             throw std::invalid_argument(
                 "AVX2 non-nibble GEMV received an unsupported packed encoding");
         if (!packed.is_asymmetric)
-            return projectSignedQ8AVX2(packed, std::array{A_q8}, std::array{C}, chunk, kb_start, kb_end, accumulate, next_chunk_data);
+            return projectSignedQ8AVX2(packed, std::array{A_q8}, std::array{C}, chunk, kb_start, kb_end, accumulate, next_chunk_data, stream_end);
         for (int segment = 0; segment < 8; ++segment)
         {
             const int z = segment / 2;
@@ -2566,7 +2569,6 @@ namespace llaminar2::cpu::native_quantised
             const int kb_start = orderedKTileBegin(k_tile, k_blocks_per_tile, K_blocks);
             const int kb_end = std::min(
                 kb_start + k_blocks_per_tile, K_blocks);
-            const uint8_t *const tail_next = (k_tile + 1 == k_tiles) ? next_chunk_data : nullptr;
             gemv_avx2_chunk_non_nibble(
                 packed,
                 row,
@@ -2576,8 +2578,9 @@ namespace llaminar2::cpu::native_quantised
                 kb_end,
                 /*accumulate=*/false,
                 64,
-                tail_next,
-                act_lut);
+                next_chunk_data,
+                act_lut,
+                K_blocks);
             foldOrderedAVX2Partition(
                 output, partial, k_tile == 0);
         }

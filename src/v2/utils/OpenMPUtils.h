@@ -460,6 +460,32 @@ enum class TeamPlacement
     } while (0)
 
 /**
+ * @brief Execute a serialized single-thread fallback that may itself invoke
+ *        OMP_WORKSHARE_REGION or #pragma omp for inside a retained OpenMP team.
+ *
+ * Plain OMP_SINGLE keeps `inLexicalWorkshare() == true` while only one thread
+ * enters the region; any worksharing construct inside `code_fn` would then bind
+ * to the outer team and deadlock. Wrapping `code_fn` in a 1-thread nested
+ * serialized parallel region (`num_threads(1)`) binds inner worksharing cleanly
+ * to that single thread without spawning or waking extra workers.
+ */
+#define OMP_SINGLE_SERIALIZED(code_fn)                                \
+    do                                                                \
+    {                                                                 \
+        if (::llaminar::v2::inLexicalWorkshare())                     \
+        {                                                             \
+            _Pragma("omp single")                                     \
+            {                                                         \
+                _Pragma("omp parallel num_threads(1)") { code_fn(); } \
+            }                                                         \
+        }                                                             \
+        else                                                          \
+        {                                                             \
+            code_fn();                                                \
+        }                                                             \
+    } while (0)
+
+/**
  * @brief Start a layer-level parallel region for fused kernel execution.
  *
  * This establishes an outer parallel region that persists across multiple

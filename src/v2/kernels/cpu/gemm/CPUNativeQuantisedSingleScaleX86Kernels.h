@@ -458,7 +458,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                 ? _mm256_loadu_ps(output[0] + s * 8) : _mm256_setzero_ps());
                     const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
                     const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
-                    const std::uint8_t *const tail_next = (partition + 1 == partition_count) ? next_chunk_data : nullptr;
+                    const std::uint8_t *const tail_next = next_chunk_data;
                     for (int kb = first; kb < last;)
                     {
                         if (kb >= cur_sb_end)
@@ -920,7 +920,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                         const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
                         const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
                         const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
-                        const std::uint8_t *const tail_next = (partition + 1 == partition_count) ? next_chunk_data : nullptr;
+                        const std::uint8_t *const tail_next = next_chunk_data;
                         auto emit_pf = [&](const char *p1, const char *p0, std::size_t off) noexcept {
                             if (use_t1)
                             {
@@ -1254,7 +1254,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         {
             const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
             const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
-            const std::uint8_t *const tail_next = (partition + 1 == partition_count) ? next_chunk_data : nullptr;
+            const std::uint8_t *const tail_next = next_chunk_data;
             for (int pass = pass_begin; pass < pass_end; pass += 16 * strips)
             {
                 F acc[Rows][strips];
@@ -1632,7 +1632,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                 ? _mm256_loadu_ps(output[0] + s * 8) : _mm256_setzero_ps());
                     const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
                     const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
-                    const std::uint8_t *const tail_next = (partition + 1 == partition_count) ? next_chunk_data : nullptr;
+                    const std::uint8_t *const tail_next = next_chunk_data;
                     for (int kb = first; kb < last;)
                     {
                         if (kb >= cur_sb_end)
@@ -1973,7 +1973,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                 ? _mm256_loadu_ps(output[0] + s * 8) : _mm256_setzero_ps());
                     const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
                     const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
-                    const std::uint8_t *const tail_next = (partition + 1 == partition_count) ? next_chunk_data : nullptr;
+                    const std::uint8_t *const tail_next = next_chunk_data;
                     for (int kb = first; kb < last;)
                     {
                         if (kb >= cur_sb_end)

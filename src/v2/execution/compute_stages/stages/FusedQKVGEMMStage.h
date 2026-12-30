@@ -197,6 +197,17 @@ namespace llaminar2
         {
             return GraphLaunchPreparationPolicy::CaptureOnly;
         }
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                params_.input && params_.wk && params_.wv &&
+                params_.output_k && params_.output_v &&
+                (!includesQuery() || (params_.wq && params_.output_q)) &&
+                params_.m >= 1 && params_.k > 0)
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
     private:
         Params params_;

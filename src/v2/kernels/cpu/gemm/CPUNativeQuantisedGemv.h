@@ -2274,21 +2274,22 @@ namespace llaminar2::cpu::native_quantised
         int K_blocks,
         int k_tiles,
         int k_blocks_per_tile,
-        const __m512i decode_lut)
+        const __m512i decode_lut,
+        const uint8_t *next_chunk_data = nullptr)
     {
         if (projectCodedNibbleAVX512<1, multi_scale::Reduction::OrderedPartitions>(packed, std::array{A_q8},
-                std::array{C}, chunk, 0, K_blocks, decode_lut, false, k_tiles, k_blocks_per_tile))
+                std::array{C}, chunk, 0, K_blocks, decode_lut, false, k_tiles, k_blocks_per_tile, next_chunk_data))
             return;
 #define DISPATCH_ORDERED_NIBBLE(DECODE_KIND)                                   \
         if (packed.is_asymmetric)                                              \
             return gemv_native_avx512_ordered_partitions<                      \
                 DECODE_KIND, true>(                                            \
                 packed, A_q8, C, chunk, K_blocks, k_tiles,                    \
-                k_blocks_per_tile, decode_lut);                                \
+                k_blocks_per_tile, decode_lut, next_chunk_data);               \
         return gemv_native_avx512_ordered_partitions<                          \
             DECODE_KIND, false>(                                               \
             packed, A_q8, C, chunk, K_blocks, k_tiles,                        \
-            k_blocks_per_tile, decode_lut)
+            k_blocks_per_tile, decode_lut, next_chunk_data)
 
         switch (nibbleDecodeKind(packed.codebook_id))
         {
@@ -3098,7 +3099,8 @@ namespace llaminar2::cpu::native_quantised
         bool accumulate = false,
         int columns = 64,
         int next_chunk = -1,
-        const uint8_t *next_chunk_data = nullptr)
+        const uint8_t *next_chunk_data = nullptr,
+        int stream_end = -1)
     {
         if constexpr (Bounded)
         {
@@ -3108,12 +3110,13 @@ namespace llaminar2::cpu::native_quantised
                 if (accumulate)
                     std::memcpy(tmp, C, static_cast<size_t>(columns) * sizeof(float));
                 gemv_native_quantised_avx512_chunk_non_nibble<false>(
-                    packed, A_q8, tmp, chunk, kb_start, kb_end, accumulate, 64, next_chunk, next_chunk_data);
+                    packed, A_q8, tmp, chunk, kb_start, kb_end, accumulate, 64, next_chunk, next_chunk_data, stream_end);
                 std::memcpy(C, tmp, static_cast<size_t>(columns) * sizeof(float));
                 return;
             }
         }
         (void)columns;
+        const int pf_end = (stream_end > kb_end) ? stream_end : kb_end;
         const uint8_t *const next_chunk_base = (next_chunk_data != nullptr)
             ? next_chunk_data
             : ((next_chunk >= 0) ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0)) : nullptr);
@@ -3125,11 +3128,11 @@ namespace llaminar2::cpu::native_quantised
         }
         if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale)
             return q5::dispatch<16>(packed, std::array{A_q8},
-                std::array{C}, chunk, kb_start, kb_end, accumulate, 0, next_chunk_base);
+                std::array{C}, chunk, kb_start, kb_end, accumulate, 0, next_chunk_base, stream_end);
         if (packed.usesQ6KNativeDualScale())
         {
             gemvQ6KNativeAVX512Chunk(
-                packed, A_q8, C, chunk, kb_start, kb_end, accumulate, next_chunk_base);
+                packed, A_q8, C, chunk, kb_start, kb_end, accumulate, next_chunk_base, stream_end);
             return;
         }
         if (!packed.usesSignedInt8SingleScale())
@@ -3157,10 +3160,10 @@ namespace llaminar2::cpu::native_quantised
                 const float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
                 const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
                 const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
-                    unit, next_chunk_base, kb, kb_end, bpr, pf_dist, block_stride);
+                    unit, next_chunk_base, kb, pf_end, bpr, pf_dist, block_stride);
                 const char *const pf_t0 = UseT1
                     ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
-                          unit, next_chunk_base, kb, kb_end, bpr, pf_l1, block_stride)
+                          unit, next_chunk_base, kb, pf_end, bpr, pf_l1, block_stride)
                     : nullptr;
 
                 __m512i int_acc0 = _mm512_setzero_si512();
@@ -5506,7 +5509,8 @@ namespace llaminar2::cpu::native_quantised
                 /*accumulate=*/false,
                 64,
                 -1,
-                (k_tile + 1 == k_tiles) ? next_chunk_data : nullptr);
+                next_chunk_data,
+                K_blocks);
             foldOrderedAVX512Partition(
                 output, partial, k_tile == 0);
         }
@@ -10377,8 +10381,18 @@ namespace llaminar2::cpu::native_quantised
                 // these SAME jobs contiguously without altering any row policy.
                 if(total_local_tree_tasks>static_cast<size_t>(std::numeric_limits<long long>::max()))
                     throw std::overflow_error("CPU local output job count exceeds its original signed workshare index");
+                bool all_m1_local_decode = (total_local_tree_tasks > 0u);
+                for (int projection = 0; projection < num_descs && all_m1_local_decode; ++projection)
+                {
+                    const auto &plan = plans[static_cast<size_t>(projection)];
+                    if (!plan.packed_panel && plan.rows != 1)
+                        all_m1_local_decode = false;
+                }
+                const bool contiguous_m1_decode =
+                    all_m1_local_decode && job_ownership == FusedOutputJobOwnership::Auto && !panel_blocks;
                 const long long static_chunk = detail::selectOrderedThreeRowStaticChunk(
-                    has_ordered_three_rows || (job_ownership!=FusedOutputJobOwnership::Auto && effective_ownership!=FusedOutputJobOwnership::Current),
+                    has_ordered_three_rows || contiguous_m1_decode ||
+                        (job_ownership!=FusedOutputJobOwnership::Auto && effective_ownership!=FusedOutputJobOwnership::Current),
                     total_local_tree_tasks, num_threads);
                 const auto publish_ownership=[&](int actual_workers,size_t actual_chunk,const detail::AutoPanelBlockChoice& cache_choice,
                     FusedOutputJobOwnership actual_effective,detail::AutoOutputJobDomain actual_reason) {
@@ -10424,6 +10438,35 @@ namespace llaminar2::cpu::native_quantised
                 }
                 };
                 if(!panel_blocks)publish_ownership(num_threads,static_cast<size_t>(static_chunk),{},effective_ownership,auto_domain);
+                avx2_cache_plan::Activation4BitLutAVX2 shared_lut;
+                const avx2_cache_plan::Activation4BitLutAVX2 *shared_lut_ptr = nullptr;
+#if defined(__AVX2__)
+                const Q8_1Block *const lut_src = A_q8_all ? A_q8_all : (num_descs > 0 ? descs[0].input : nullptr);
+                if (!use_avx512 && lut_src != nullptr && K_blocks > 0 &&
+                    K_blocks <= avx2_cache_plan::Activation4BitLutAVX2::kMaxBlocks)
+                {
+                    bool any_q6 = false, any_q5k = false;
+                    for (int p_idx = 0; p_idx < num_descs; ++p_idx)
+                    {
+                        if (plans[static_cast<size_t>(p_idx)].rows != 1)
+                            continue;
+                        const auto *pk = descs[p_idx].packed;
+                        if (!pk)
+                            continue;
+                        if (pk->usesQ6KNativeDualScale())
+                            any_q6 = true;
+                        else if (pk->usesCompactMultiScale() && (pk->codebook_id == 7 || pk->codebook_id == 9))
+                            any_q5k = true;
+                    }
+                    if (any_q6 || any_q5k)
+                    {
+                        avx2_cache_plan::buildActivation4BitLutAVX2(
+                            lut_src, K_blocks, any_q6, shared_lut,
+                            [](uint16_t d) noexcept { return nativeQuantisedFP16ScaleToFP32(d); });
+                        shared_lut_ptr = &shared_lut;
+                    }
+                }
+#endif
                 // One worker invocation owns the large task-local frame. Keep
                 // the physical job body directly in this loop: a per-job lambda
                 // was outlined with repeated stack probes/frame setup.
@@ -10446,6 +10489,9 @@ namespace llaminar2::cpu::native_quantised
                             }
                         } else actual_chunk=detail::panelBlockJobChunk(total_local_tree_tasks,workers);
                         publish_ownership(workers,actual_chunk,cache_choice,worker_effective,worker_reason);
+                    } else if (contiguous_m1_decode && workers > 0) {
+                        const auto team = static_cast<size_t>(workers);
+                        actual_chunk = total_local_tree_tasks / team + (total_local_tree_tasks % team != 0u);
                     }
                     const bool worker_panel_blocks=worker_effective==FusedOutputJobOwnership::PanelBlocks;
                     const auto range=detail::staticFusedOutputWorkerRange(total_local_tree_tasks,actual_chunk,worker,workers);
@@ -10482,6 +10528,36 @@ namespace llaminar2::cpu::native_quantised
                             ? (local_task % row_runs) * run_width
                             : local_task / static_cast<size_t>(plan.n_chunks));
                         const int last_tile = std::min(row_tiles, first_tile + static_cast<int>(run_width));
+                        const auto resolve_next_chunk_data =
+                            [&](const CPUNativeQuantisedPackedWeights &cur_packed) noexcept -> const uint8_t * {
+                            if (plan.rows != 1)
+                                return nullptr;
+                            size_t next_task = total_local_tree_tasks;
+                            if (task + 1u < block_end)
+                                next_task = task + 1u;
+                            else if (range.block_stride < range.end - block_begin)
+                                next_task = block_begin + range.block_stride;
+                            if (next_task >= total_local_tree_tasks)
+                                return nullptr;
+                            int next_proj = projection;
+                            while (next_proj + 1 < num_descs &&
+                                   next_task >= local_tree_task_ends[static_cast<size_t>(next_proj)])
+                                ++next_proj;
+                            const auto &nplan = plans[static_cast<size_t>(next_proj)];
+                            const auto *npk = descs[next_proj].packed;
+                            if (nplan.packed_panel || nplan.rows != 1 || !npk ||
+                                npk->encoding != cur_packed.encoding ||
+                                npk->codebook_id != cur_packed.codebook_id ||
+                                npk->interleaved_block_stride != cur_packed.interleaved_block_stride ||
+                                npk->blocks_per_row != cur_packed.blocks_per_row)
+                                return nullptr;
+                            const size_t nprior =
+                                next_proj == 0 ? 0u : local_tree_task_ends[static_cast<size_t>(next_proj - 1)];
+                            const int nchunk = static_cast<int>(next_task - nprior);
+                            if (nchunk < 0 || nchunk >= nplan.n_chunks)
+                                return nullptr;
+                            return npk->interleavedBase() + npk->blockOffset(nchunk, 0);
+                        };
                         for (int row_tile = first_tile; row_tile < last_tile; ++row_tile)
                         {
                             const int first_row = row_tile * row_tile_width;
@@ -10636,6 +10712,7 @@ namespace llaminar2::cpu::native_quantised
                                 }
                                 else
                                 {
+                                    const uint8_t *const next_chunk_data = resolve_next_chunk_data(packed);
                                     const bool one_block_partitions =
                                         MoEProjectionNumericalContract::
                                             oneNativeQuantisedBlockPerOrderedPartition(
@@ -10658,7 +10735,9 @@ namespace llaminar2::cpu::native_quantised
                                                 decode_luts_512[
                                                     static_cast<size_t>(projection)]
                                                         .value,
-                                                /*accumulate=*/false);
+                                                /*accumulate=*/false,
+                                                64,
+                                                next_chunk_data);
                                         }
                                         else
                                         {
@@ -10671,7 +10750,10 @@ namespace llaminar2::cpu::native_quantised
                                                 chunk,
                                                 0,
                                                 K_blocks,
-                                                /*accumulate=*/false);
+                                                /*accumulate=*/false,
+                                                64,
+                                                -1,
+                                                next_chunk_data);
                                         }
                                     }
                                     else if (packed.usesNibbleLUT())
@@ -10688,7 +10770,8 @@ namespace llaminar2::cpu::native_quantised
                                             plan.k_blocks_per_tile,
                                             decode_luts_512[
                                                 static_cast<size_t>(projection)]
-                                                    .value);
+                                                    .value,
+                                            next_chunk_data);
                                     }
                                     else
                                     {
@@ -10701,7 +10784,8 @@ namespace llaminar2::cpu::native_quantised
                                             chunk,
                                             K_blocks,
                                             plan.k_tiles,
-                                            plan.k_blocks_per_tile);
+                                            plan.k_blocks_per_tile,
+                                            next_chunk_data);
                                     }
                                 }
                                 if (n_columns != 64)
@@ -10767,6 +10851,8 @@ namespace llaminar2::cpu::native_quantised
                                 }
                                 else
                                 {
+                                    const uint8_t *const next_chunk_data =
+                                        resolve_next_chunk_data(packed_avx2);
                                     gemvAVX2OrderedPartitions(
                                         packed_avx2,
                                         row0,
@@ -10776,7 +10862,9 @@ namespace llaminar2::cpu::native_quantised
                                         plan.k_tiles,
                                         plan.k_blocks_per_tile,
                                         decode_luts_256[
-                                            static_cast<size_t>(projection)].value);
+                                            static_cast<size_t>(projection)].value,
+                                        next_chunk_data,
+                                        (shared_lut_ptr && row0 == shared_lut_ptr->source) ? shared_lut_ptr : nullptr);
                                 }
                                 if (n_columns != 64)
                                 {

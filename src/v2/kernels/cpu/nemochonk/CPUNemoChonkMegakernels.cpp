@@ -13,6 +13,7 @@
 #include "../gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "../gemm/CPUNativeQuantisedGemmKernel.h"
 #include "../gemm/CPUProjectionQ8Publication.h"
+#include "../primitives/SIMDFastExp.h"
 
 #include <algorithm>
 #include <array>
@@ -185,34 +186,14 @@ namespace llaminar2::cpu::nemochonk
         }
 
 #if defined(__AVX512F__)
-        // Exact Cody-Waite range-reduced degree-6 minimax expf (< 1 ULP across [-87.3, 88.3]).
         inline __m512 fastExpfAVX512(__m512 x) noexcept
         {
-            const __m512 lo_bound = _mm512_set1_ps(-87.33654475f);
-            const __m512 hi_bound = _mm512_set1_ps(88.37626266f);
-            const __mmask16 underflow = _mm512_cmp_ps_mask(x, lo_bound, _CMP_LT_OQ);
-            const __m512 xc = _mm512_min_ps(_mm512_max_ps(x, lo_bound), hi_bound);
-            const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(xc, _mm512_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT);
-            __m512 r = _mm512_fmadd_ps(n, _mm512_set1_ps(-0.693145751953125f), xc);
-            r = _mm512_fmadd_ps(n, _mm512_set1_ps(-1.428606765330187045e-6f), r);
-            __m512 p = _mm512_set1_ps(1.9875691500e-4f);
-            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3981999507e-3f));
-            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
-            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
-            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
-            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
-            p = _mm512_fmadd_ps(p, _mm512_mul_ps(r, r), _mm512_add_ps(r, _mm512_set1_ps(1.0f)));
-            const __m512i ni = _mm512_cvtps_epi32(n);
-            const __m512 pow2n = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(ni, _mm512_set1_epi32(127)), 23));
-            return _mm512_mask_mov_ps(_mm512_mul_ps(p, pow2n), underflow, _mm512_setzero_ps());
+            return ::llaminar2::cpu::simd_math::fastExpfAVX512(x);
         }
 
         inline __m512 fastSiluAVX512(__m512 x) noexcept
         {
-            const __m512 neg_x = _mm512_sub_ps(_mm512_setzero_ps(), x);
-            const __mmask16 tiny = _mm512_cmp_ps_mask(x, _mm512_set1_ps(-87.33654475f), _CMP_LT_OQ);
-            const __m512 denom = _mm512_add_ps(_mm512_set1_ps(1.0f), fastExpfAVX512(neg_x));
-            return _mm512_mask_mov_ps(_mm512_div_ps(x, denom), tiny, _mm512_setzero_ps());
+            return ::llaminar2::cpu::simd_math::fastSilufAVX512(x);
         }
 
         // Non-negative tanh(u) for u >= 0 (< 1 ULP across [0, +inf)).
@@ -237,33 +218,12 @@ namespace llaminar2::cpu::nemochonk
 #elif defined(__AVX2__) && defined(__FMA__)
         inline __m256 fastExpfAVX2(__m256 x) noexcept
         {
-            const __m256 lo_bound = _mm256_set1_ps(-87.33654475f);
-            const __m256 hi_bound = _mm256_set1_ps(88.37626266f);
-            const __m256 underflow = _mm256_cmp_ps(x, lo_bound, _CMP_LT_OQ);
-            const __m256 xc = _mm256_min_ps(_mm256_max_ps(x, lo_bound), hi_bound);
-            const __m256 n = _mm256_round_ps(
-                _mm256_mul_ps(xc, _mm256_set1_ps(1.44269504088896341f)),
-                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            __m256 r = _mm256_fmadd_ps(n, _mm256_set1_ps(-0.693145751953125f), xc);
-            r = _mm256_fmadd_ps(n, _mm256_set1_ps(-1.428606765330187045e-6f), r);
-            __m256 p = _mm256_set1_ps(1.9875691500e-4f);
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
-            p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
-            const __m256i ni = _mm256_cvtps_epi32(n);
-            const __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
-            return _mm256_andnot_ps(underflow, _mm256_mul_ps(p, pow2n));
+            return ::llaminar2::cpu::simd_math::fastExpfAVX2(x);
         }
 
         inline __m256 fastSiluAVX2(__m256 x) noexcept
         {
-            const __m256 neg_x = _mm256_sub_ps(_mm256_setzero_ps(), x);
-            const __m256 tiny = _mm256_cmp_ps(x, _mm256_set1_ps(-87.33654475f), _CMP_LT_OQ);
-            const __m256 denom = _mm256_add_ps(_mm256_set1_ps(1.0f), fastExpfAVX2(neg_x));
-            return _mm256_andnot_ps(tiny, _mm256_div_ps(x, denom));
+            return ::llaminar2::cpu::simd_math::fastSilufAVX2(x);
         }
 
         inline __m256 fastTanhPosAVX2(__m256 u) noexcept

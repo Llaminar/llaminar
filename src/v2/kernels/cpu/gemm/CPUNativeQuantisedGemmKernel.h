@@ -35,6 +35,10 @@
 namespace llaminar2::cpu::native_quantised
 {
     struct FusedVerifierRowsDesc;
+    namespace grouped_moe_prepack
+    {
+        struct GroupedPrepackViews;
+    }
 
     /**
      * @brief RAII publication of serial TP output geometry for CPU NativeQuantised.
@@ -826,9 +830,9 @@ namespace llaminar2::cpu::native_quantised
             float swiglu_limit = 0.0f);
 
         /**
-         * @brief Project `live_rows` (1..16) of one 64-col NativeQuantised chunk over full K
-         *        with exact serial-M1 ascending K-partition reduction across all 18 codebooks
-         *        and AVX-512 / AVX2 / ARM64 NEON / Scalar ISAs.
+         * @brief Project `live_rows` (1..64) of one 64-col NativeQuantised chunk over full K
+         *        with exact serial-M1 ascending K-partition reduction across all 23 codebooks
+         *        and AMX / AVX-512 / AVX2 / ARM64 NEON / Scalar ISAs.
          */
         static void project_multi_row_chunk_ordered(
             const CPUNativeQuantisedPackedWeights &packed,
@@ -839,10 +843,11 @@ namespace llaminar2::cpu::native_quantised
             int cols,
             int k_tiles,
             int bpt,
-            ISALevel isa) noexcept;
+            ISALevel isa,
+            const grouped_moe_prepack::GroupedPrepackViews *pre = nullptr) noexcept;
 
         /**
-         * @brief Project `live_rows` (1..16) of one 64-col NativeQuantised chunk over a single
+         * @brief Project `live_rows` (1..64) of one 64-col NativeQuantised chunk over a single
          *        contiguous K-block range `[kb_start, kb_end)` (for K-partitioned HC down).
          */
         static void project_multi_row_chunk_krange(
@@ -854,7 +859,8 @@ namespace llaminar2::cpu::native_quantised
             int cols,
             int kb_start,
             int kb_end,
-            ISALevel isa) noexcept;
+            ISALevel isa,
+            const grouped_moe_prepack::GroupedPrepackViews *pre = nullptr) noexcept;
 
         /**
          * @brief Project router-published Q8_1 rows without requantizing hidden state.

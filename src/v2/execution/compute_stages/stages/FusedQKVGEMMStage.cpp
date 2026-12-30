@@ -371,6 +371,13 @@ namespace llaminar2
         return true;
     }
 
+    void FusedQKVGEMMStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        (void)resolveIndividualKernels("FusedQKVGEMMStage::prepareForRetainedTeam");
+    }
+
     bool FusedQKVGEMMStage::execute(IDeviceContext *ctx)
     {
         ScopedGemmContext gemm_ctx(GemmContext::ATTN);
@@ -440,10 +447,13 @@ namespace llaminar2
 
         if (!resolveIndividualKernels("FusedQKVGEMMStage"))
             return false;
-        if (cached_gemm_q_)
-            bindStageStream(cached_gemm_q_);
-        bindStageStream(cached_gemm_k_);
-        bindStageStream(cached_gemm_v_);
+        if (params_.device_id.is_gpu())
+        {
+            if (cached_gemm_q_)
+                bindStageStream(cached_gemm_q_);
+            bindStageStream(cached_gemm_k_);
+            bindStageStream(cached_gemm_v_);
+        }
 
         const bool gpu_execution = params_.device_id.is_gpu();
         LOG_TRACE("[FusedQKVGEMMStage] device_id=" << params_.device_id.to_string()

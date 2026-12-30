@@ -2140,7 +2140,6 @@ namespace llaminar2
             CPUNativeQuantisedGemmKernel *inject_native_ = nullptr;
             const float *inject_fp32_w_ = nullptr;
             bool inject_fused_brgemm_ = false;
-            std::vector<float> inject_w_t_;
             bool down_transpose_b_ = false;
             bool up_transpose_b_ = false;
             bool inject_transpose_b_ = false;
@@ -3076,21 +3075,25 @@ namespace llaminar2
                                     qwen4exp::cpu_detail::normalizeBranch(
                                         H, query_eps, q_src, query_gain + static_cast<size_t>(br) * h, tile_qnorm, 16);
 
-                                    for (int lane = 0; lane < 256; lane += 16)
-                                        _mm512_store_ps(partial + lane, _mm512_setzero_ps());
+                                    __m512 acc[16];
+                                    for (int j = 0; j < 16; ++j)
+                                        acc[j] = _mm512_setzero_ps();
                                     for (int seg = 0; seg < H; seg += 256)
                                     {
-                                        for (int lane = 0; lane < 256; lane += 16)
+                                        for (int j = 0; j < 16; ++j)
                                         {
-                                            _mm512_store_ps(
-                                                partial + lane,
-                                                _mm512_fmadd_ps(
-                                                    _mm512_loadu_ps(k_row + seg + lane),
-                                                    _mm512_load_ps(tile_qnorm + seg + lane),
-                                                    _mm512_load_ps(partial + lane)));
+                                            acc[j] = _mm512_fmadd_ps(
+                                                _mm512_loadu_ps(k_row + seg + j * 16),
+                                                _mm512_load_ps(tile_qnorm + seg + j * 16),
+                                                acc[j]);
                                         }
                                     }
-                                    for (int stride = 128; stride > 0; stride /= 2)
+                                    // Exact 0-ULP pairwise tree reduction matching stride = 128, 64, 32, 16, 8, 4, 2, 1.
+                                    for (int j = 0; j < 8; ++j) acc[j] = _mm512_add_ps(acc[j], acc[j + 8]);
+                                    for (int j = 0; j < 4; ++j) acc[j] = _mm512_add_ps(acc[j], acc[j + 4]);
+                                    for (int j = 0; j < 2; ++j) acc[j] = _mm512_add_ps(acc[j], acc[j + 2]);
+                                    _mm512_store_ps(partial, _mm512_add_ps(acc[0], acc[1]));
+                                    for (int stride = 8; stride > 0; stride /= 2)
                                         for (int lane = 0; lane < stride; ++lane)
                                             partial[lane] += partial[lane + stride];
                                     const float similarity = partial[0] / sqrt_h;

@@ -322,16 +322,6 @@ namespace llaminar2
             PreserveInitialState,
         };
 
-        /// Compute gate values: g = A_log * softplus(alpha + dt_bias), beta_sig = sigmoid(beta_raw)
-        static void computeGates(
-            const float *alpha, const float *beta_raw,
-            const float *A_log, const float *dt_bias,
-            float *g_out, float *beta_sig_out,
-            int seq_len, int n_heads);
-
-        /// L2 normalize vectors per head
-        static void l2normalize(float *data, int seq_len, int n_heads, int head_dim);
-
         /**
          * @brief Admit persistent query/key and scalar-gate tables before execution.
          * @param seq_len Admitted row capacity for the upcoming grouped call.

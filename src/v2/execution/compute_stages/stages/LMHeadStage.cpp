@@ -409,9 +409,17 @@ namespace llaminar2
         const bool supported_verifier_rows =
             params_.seq_len >= 2 && params_.seq_len <= 16 &&
             (params_.compute_all_positions || params_.verifier_row_range.has_value());
+        const bool supported_prefill_last_row =
+            !params_.device_id.is_gpu() &&
+            params_.seq_len > 1 &&
+            !params_.compute_all_positions &&
+            !params_.verifier_row_range.has_value() &&
+            !params_.fused_shard_local_argmax.has_value() &&
+            !params_.cpu_verifier_compact_argmax.has_value() &&
+            params_.effective_last_row_idx < params_.seq_len;
         const bool has_cpu_shadow =
             !params_.device_id.is_gpu() &&
-            params_.seq_len == 1 &&
+            (params_.seq_len == 1 || supported_prefill_last_row) &&
             params_.cpu_shadow_screen.has_value() &&
             params_.cpu_shadow_screen->mode != 0;
         const bool has_cpu_verifier_shadow =
@@ -421,10 +429,10 @@ namespace llaminar2
             params_.cpu_verifier_compact_argmax->use_exact_certified_shadow &&
             params_.cpu_verifier_compact_argmax->pairs_output != nullptr;
         if (params_.device_id.is_gpu() ||
-            !(params_.seq_len == 1 || supported_verifier_rows) ||
+            !(params_.seq_len == 1 || supported_verifier_rows || supported_prefill_last_row) ||
             (params_.seq_len == 1 && !static_single_verifier_row) ||
             params_.bias_tensor != nullptr ||
-            params_.effective_last_row_idx > 0 ||
+            (!supported_prefill_last_row && params_.effective_last_row_idx > 0) ||
             !params_.hidden_states || !params_.lm_head_weight || !params_.logits ||
             params_.hidden_states->native_type() != TensorType::FP32 ||
             params_.logits->native_type() != TensorType::FP32 ||
@@ -484,7 +492,9 @@ namespace llaminar2
             retained_cpu_state_->compact_result_ptr->magic = 0;
             retained_cpu_state_->compact_result_ptr->producer_tag = 0;
         }
-        if (params_.seq_len == 1)
+        const bool single_row_prefill =
+            params_.seq_len > 1 && !params_.compute_all_positions && !params_.verifier_row_range.has_value();
+        if (params_.seq_len == 1 || single_row_prefill)
         {
             if (params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0)
             {
@@ -529,6 +539,7 @@ namespace llaminar2
                 return;
             }
             retained_cpu_state_->kernel = native_kernel;
+            retained_cpu_state_->hidden_base = hidden_base;
             retained_cpu_state_->ready = true;
             return;
         }
@@ -609,10 +620,15 @@ namespace llaminar2
         {
             if (retained_cpu_state_->shadow_ready && params_.cpu_shadow_screen.has_value())
             {
+                const int row_offset = (params_.seq_len > 1 && !params_.compute_all_positions)
+                    ? activationRowOffsetForLogits() : 0;
+                if (row_offset < 0 || row_offset >= params_.seq_len)
+                    return false;
                 const auto &scfg = *params_.cpu_shadow_screen;
                 cpu::lm_head_shadow::CPULMHeadShadowRequest sreq{};
                 sreq.mode = static_cast<cpu::lm_head_shadow::CPULMHeadShadowMode>(scfg.mode);
-                sreq.hidden = retained_cpu_state_->hidden_base->data();
+                sreq.hidden = retained_cpu_state_->hidden_base->data() +
+                    static_cast<size_t>(row_offset) * static_cast<size_t>(params_.d_model);
                 sreq.local_logits = retained_cpu_state_->logits_base->mutable_data();
                 sreq.gathered_logits = retained_cpu_state_->gathered_base
                     ? retained_cpu_state_->gathered_base->mutable_data()
@@ -639,7 +655,16 @@ namespace llaminar2
             }
             if (!retained_cpu_state_->multi_row_verifier)
             {
-                retained_cpu_state_->kernel->executeSingleRowInTeam(retained_cpu_state_->binding);
+                auto binding = retained_cpu_state_->binding;
+                if (params_.seq_len > 1 && retained_cpu_state_->hidden_base)
+                {
+                    const int row_offset = activationRowOffsetForLogits();
+                    if (row_offset < 0 || row_offset >= params_.seq_len)
+                        return false;
+                    binding.input = retained_cpu_state_->hidden_base->data() +
+                        static_cast<size_t>(row_offset) * static_cast<size_t>(params_.d_model);
+                }
+                retained_cpu_state_->kernel->executeSingleRowInTeam(binding);
                 return true;
             }
             const int lm_m = params_.seq_len;

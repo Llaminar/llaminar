@@ -16,6 +16,7 @@
 #include "../../../tensors/BlockStructures.h"
 #include "../../../tensors/TensorKernels.h"
 #include "../../../utils/Logger.h"
+#include "../../../utils/OpenMPUtils.h"
 #include "../../../utils/Assertions.h"
 #include "../../../kernels/cpu/primitives/RoPEPrimitives.h"
 #include "../../../kernels/KernelFactory.h"
@@ -110,6 +111,27 @@ namespace llaminar2
         }
 
         return cached_kernel_;
+    }
+
+    void RoPEStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        retained_position_ids_ready_ = false;
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        auto *Q_base = requireTensorBasePtr(primaryOperand(), isKeyOnly() ? "K" : "Q");
+        if (!Q_base)
+            return;
+        (void)getOrCreateStageKernel(Q_base);
+        const int seq_len = (params_.seq_len > 0)
+                                ? params_.seq_len
+                                : static_cast<int>(Q_base->rows());
+        if (!params_.position_ids && seq_len > 0 && params_.pos_offset != 0)
+        {
+            position_ids_cache_.resize(static_cast<size_t>(seq_len));
+            for (int i = 0; i < seq_len; ++i)
+                position_ids_cache_[static_cast<size_t>(i)] = params_.pos_offset + i;
+            retained_position_ids_ready_ = true;
+        }
     }
 
     bool RoPEStage::execute(IDeviceContext *ctx)
@@ -207,7 +229,9 @@ namespace llaminar2
 
         // Get or create the stage-owned kernel so graph-capture metadata is
         // scoped to this RoPE stage instead of shared across graph nodes.
-        auto *kernel = getOrCreateStageKernel(Q_base);
+        ITensorRoPE *kernel = cached_kernel_;
+        if (!::llaminar::v2::inLexicalWorkshare() || !kernel)
+            kernel = getOrCreateStageKernel(Q_base);
 
         if (!kernel)
         {
@@ -217,7 +241,8 @@ namespace llaminar2
         }
 
         // Thread GPU stream for graph capture
-        bindStageStream(kernel);
+        if (params_.device_id.is_gpu())
+            bindStageStream(kernel);
 
         // Use provided position_ids if available (for batched execution with per-token positions).
         // Otherwise, pass nullptr to GPU kernels to keep the contiguous position path:
@@ -235,10 +260,23 @@ namespace llaminar2
         // manufacturing a host position_ids array would force an H2D upload.
         if (!params_.device_id.is_gpu() && !position_ids_ptr && seq_len > 0 && params_.pos_offset != 0)
         {
-            position_ids_cache_.resize(static_cast<size_t>(seq_len));
-            for (int i = 0; i < seq_len; ++i)
+            // prepareForRetainedTeam populates position_ids_cache_ before the team enters
+            // execute(); if invoked directly in a lexical workshare without preparation,
+            // every thread agrees on (!position_ids_ptr && seq_len > 0 && pos_offset != 0)
+            // and enters OMP_SINGLE together without racing on vector::size().
+            if (!::llaminar::v2::inLexicalWorkshare())
             {
-                position_ids_cache_[static_cast<size_t>(i)] = params_.pos_offset + i;
+                position_ids_cache_.resize(static_cast<size_t>(seq_len));
+                for (int i = 0; i < seq_len; ++i)
+                    position_ids_cache_[static_cast<size_t>(i)] = params_.pos_offset + i;
+            }
+            else if (!retained_position_ids_ready_)
+            {
+                OMP_SINGLE([&]() {
+                    position_ids_cache_.resize(static_cast<size_t>(seq_len));
+                    for (int i = 0; i < seq_len; ++i)
+                        position_ids_cache_[static_cast<size_t>(i)] = params_.pos_offset + i;
+                });
             }
             position_ids_ptr = position_ids_cache_.data();
         }

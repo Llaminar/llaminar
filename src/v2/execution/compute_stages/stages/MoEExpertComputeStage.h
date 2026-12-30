@@ -831,6 +831,8 @@ namespace llaminar2
             cpu_grouped_active_experts_.clear();
         }
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override;
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         ComputeStageType type() const override { return ComputeStageType::MOE_EXPERT_FFN; }
         /**
@@ -2442,6 +2444,16 @@ namespace llaminar2
         void unbindWorkspace() override;
         bool hasWorkspace() const override;
         DeviceWorkspaceManager *getWorkspace() const override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                !params_.force_decode_equivalent_verifier_prefill &&
+                params_.input && params_.gate_w && params_.up_w && params_.down_w && params_.output &&
+                params_.seq_len >= 1)
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
     private:
         Params params_;
@@ -2482,6 +2494,9 @@ namespace llaminar2
          */
         std::shared_ptr<FP32Tensor> owned_cpu_scratch_gate_;
         std::shared_ptr<FP32Tensor> owned_cpu_scratch_up_;
+        std::vector<Q8_1Block> shared_in_q8_;
+        std::vector<Q8_1Block> shared_act_q8_;
+        std::vector<int> shared_row_indices_;
         mutable int scratch_seq_len_ = 0;
         /**
          * @brief True once explicit preparation has populated grouped-decode state.
@@ -2705,6 +2720,15 @@ namespace llaminar2
         void unbindWorkspace() override;
         bool hasWorkspace() const override;
         DeviceWorkspaceManager *getWorkspace() const override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                ownsGateArithmetic() &&
+                params_.input && params_.gate_inp && params_.shared_output)
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
         /**
          * @return Immutable graph-local arithmetic authority selected during lowering.

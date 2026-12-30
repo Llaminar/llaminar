@@ -1049,7 +1049,9 @@ namespace llaminar2
         int rows,
         int d_model)
     {
-        invalidateRouterQ8HiddenPublication();
+        OMP_SINGLE([&]() {
+            invalidateRouterQ8HiddenPublication();
+        });
         if (!source || rows < 1 || d_model <= 0)
             return false;
 
@@ -1071,19 +1073,21 @@ namespace llaminar2
             return false;
         }
 
-        router_q8_hidden_source_ = source;
-        router_q8_hidden_rows_ = rows;
-        router_q8_hidden_d_model_ = d_model;
-        router_q8_hidden_valid_ = true;
-        if (PerfStatsCollector::isDomainEnabled("kernel"))
-            PerfStatsCollector::addCounter(
-                "kernel",
-                "cpu_moe_router_q8_hidden_publication_calls",
-                1.0,
-                "moe",
-                "cpu",
-                {{"rows", std::to_string(rows)},
-                 {"d_model", std::to_string(d_model)}});
+        OMP_SINGLE([&]() {
+            router_q8_hidden_source_ = source;
+            router_q8_hidden_rows_ = rows;
+            router_q8_hidden_d_model_ = d_model;
+            router_q8_hidden_valid_ = true;
+            if (PerfStatsCollector::isDomainEnabled("kernel"))
+                PerfStatsCollector::addCounter(
+                    "kernel",
+                    "cpu_moe_router_q8_hidden_publication_calls",
+                    1.0,
+                    "moe",
+                    "cpu",
+                    {{"rows", std::to_string(rows)},
+                     {"d_model", std::to_string(d_model)}});
+        });
         return true;
     }
 
@@ -1727,85 +1731,109 @@ namespace llaminar2
         bool normalize_weights,
         MoERoutingResult &result)
     {
-        invalidateRouterQ8HiddenPublication();
         if (!hidden || !gate_weights || seq_len <= 0 || d_model <= 0 ||
             num_experts <= 0 || top_k <= 0 || top_k > num_experts ||
             !isCPURouterFormat(gate_type))
         {
+            OMP_SINGLE([&]() { invalidateRouterQ8HiddenPublication(); });
             LOG_ERROR("[CPUMoEKernel::route] invalid routing pointer or dimensions");
             return false;
         }
 
-        /*
-         * Publish every routed row before routing so the immediately following
-         * native expert stage never repeats this activation transform once per
-         * selected expert. The publication vector grows to the runtime request
-         * shape; speculative depth is not a four-row ABI.
-         */
-        if (!publishRouterQ8Hidden(hidden, seq_len, d_model))
+        // Validate physical Q8 root BEFORE opening any OpenMP parallel region so
+        // contract exceptions never unwind across an OpenMP team boundary.
+        const int q8_blocks_per_row =
+            (d_model + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        const size_t q8_required_blocks =
+            static_cast<size_t>(seq_len) * static_cast<size_t>(q8_blocks_per_row);
+        if (!router_q8_hidden_ || q8_required_blocks > router_q8_hidden_->size())
         {
-            LOG_ERROR("[CPUMoEKernel::route] failed to publish verifier Q8_1 hidden rows");
-            return false;
+            OMP_SINGLE([&]() { invalidateRouterQ8HiddenPublication(); });
+            throw std::logic_error("CPU router publication requires a sufficient declared physical root");
         }
 
-        result.expert_indices.resize(static_cast<size_t>(seq_len) * top_k);
-        result.expert_weights.resize(static_cast<size_t>(seq_len) * top_k);
-        result.router_logits.resize(static_cast<size_t>(seq_len) * num_experts);
-
-        /*
-         * One schedule serves both serial decode and grouped verification.
-         * Parallelizing only the outer row loop leaves almost the whole socket
-         * idle at the production MTP depths: M=3 engages three workers while
-         * each worker streams a complete 2 MiB Qwen3.6-35B gate matrix. Flatten
-         * the independent (row tile, expert) dots across the whole team so
-         * every positive M retains the M=1 router's expert parallelism.
-         *
-         * Four adjacent rows share each gate-weight load and expose independent
-         * FMA chains. Their per-row reduction trees are identical to M=1; the
-         * remaining one to three rows use the original scalar-output primitive.
-         * Work remains parallel across experts even for one-row decode.
-         * The first workshare writes each independent logit. Its implicit barrier
-         * publishes the complete matrix before the second workshare assigns
-         * whole rows to workers. Softmax, partial_sort, top-k summation, and
-         * normalization then retain their serial per-row operation order. The
-         * schedule changes ownership only; it cannot change any row's bytes.
-         */
-        // Half dots reuse one fixed SIMD schedule across every live M. This
-        // joined dot phase precedes the unchanged per-row finalization phase;
-        // no hidden roundtrip, activation bank, or duplicate gate cache exists.
-        if (gate_type == TensorType::FP16)
-        {
-            if (!gemm::run_gpu_aligned_expert_fp32_matmul<TensorType::FP16, true>(
-                    hidden, gate_weights, result.router_logits.data(), seq_len,num_experts,d_model))
-                return false;
-            // Disabled CPU statistics must not construct allocating tag maps.
-            if (PerfStatsCollector::isDomainEnabled("kernel"))
-            {
-                PerfStatsCollector::addCounter("kernel", "cpu_moe_fp16_operand_router_calls", 1.0,
-                    "router", "cpu", {{"rows",std::to_string(seq_len)},{"num_experts",std::to_string(num_experts)},
-                    {"hidden_operand","half_rne"},{"gate_weights","fp16"},{"accumulation","fp32"},
-                    {"expert_q8_source","original_fp32_hidden"},{"reduction","fixed_256_lane_tree"}});
-            }
-        }
-        else if (gate_type == TensorType::BF16)
-        {
-            // Native BF16 is a source representation, not the FP16 operand
-            // policy. Widen weights in registers and keep original FP32 A.
-            // The existing fixed tree is identical for serial and grouped M.
-            if (!gemm::run_gpu_aligned_expert_fp32_matmul<TensorType::BF16>(
-                    hidden, gate_weights, result.router_logits.data(),
-                    seq_len, num_experts, d_model))
-                return false;
-            if (PerfStatsCollector::isDomainEnabled("kernel"))
-                PerfStatsCollector::addCounter("kernel", "cpu_moe_bf16_router_calls", 1.0,
-                    "router", "cpu", {{"rows", std::to_string(seq_len)},
-                    {"num_experts", std::to_string(num_experts)},
-                    {"hidden_operand", "fp32"}, {"gate_weights", "bf16"},
-                    {"accumulation", "fp32"}, {"reduction", "fixed_256_lane_tree"}});
-        }
         const int row_tiles = seq_len / 4 + (seq_len % 4 != 0);
-        auto route_rows = [&]()
+        std::atomic<bool> route_ok{true};
+        auto full_route = [&]()
         {
+            /*
+             * Publish every routed row before routing so the immediately following
+             * native expert stage never repeats this activation transform once per
+             * selected expert. The publication vector grows to the runtime request
+             * shape; speculative depth is not a four-row ABI.
+             */
+            if (!publishRouterQ8Hidden(hidden, seq_len, d_model))
+            {
+                OMP_SINGLE([&]() {
+                    LOG_ERROR("[CPUMoEKernel::route] failed to publish verifier Q8_1 hidden rows");
+                });
+                route_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+
+            OMP_SINGLE([&]() {
+                result.expert_indices.resize(static_cast<size_t>(seq_len) * top_k);
+                result.expert_weights.resize(static_cast<size_t>(seq_len) * top_k);
+                result.router_logits.resize(static_cast<size_t>(seq_len) * num_experts);
+            });
+
+            /*
+             * One schedule serves both serial decode and grouped verification.
+             * Parallelizing only the outer row loop leaves almost the whole socket
+             * idle at the production MTP depths: M=3 engages three workers while
+             * each worker streams a complete 2 MiB Qwen3.6-35B gate matrix. Flatten
+             * the independent (row tile, expert) dots across the whole team so
+             * every positive M retains the M=1 router's expert parallelism.
+             *
+             * Four adjacent rows share each gate-weight load and expose independent
+             * FMA chains. Their per-row reduction trees are identical to M=1; the
+             * remaining one to three rows use the original scalar-output primitive.
+             * Work remains parallel across experts even for one-row decode.
+             * The first workshare writes each independent logit. Its implicit barrier
+             * publishes the complete matrix before the second workshare assigns
+             * whole rows to workers. Softmax, partial_sort, top-k summation, and
+             * normalization then retain their serial per-row operation order. The
+             * schedule changes ownership only; it cannot change any row's bytes.
+             */
+            // Half dots reuse one fixed SIMD schedule across every live M. This
+            // joined dot phase precedes the unchanged per-row finalization phase;
+            // no hidden roundtrip, activation bank, or duplicate gate cache exists.
+            if (gate_type == TensorType::FP16)
+            {
+                if (!gemm::run_gpu_aligned_expert_fp32_matmul<TensorType::FP16, true>(
+                        hidden, gate_weights, result.router_logits.data(), seq_len, num_experts, d_model))
+                {
+                    route_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                // Disabled CPU statistics must not construct allocating tag maps.
+                if (omp_get_thread_num() == 0 && PerfStatsCollector::isDomainEnabled("kernel"))
+                {
+                    PerfStatsCollector::addCounter("kernel", "cpu_moe_fp16_operand_router_calls", 1.0,
+                        "router", "cpu", {{"rows",std::to_string(seq_len)},{"num_experts",std::to_string(num_experts)},
+                        {"hidden_operand","half_rne"},{"gate_weights","fp16"},{"accumulation","fp32"},
+                        {"expert_q8_source","original_fp32_hidden"},{"reduction","fixed_256_lane_tree"}});
+                }
+            }
+            else if (gate_type == TensorType::BF16)
+            {
+                // Native BF16 is a source representation, not the FP16 operand
+                // policy. Widen weights in registers and keep original FP32 A.
+                // The existing fixed tree is identical for serial and grouped M.
+                if (!gemm::run_gpu_aligned_expert_fp32_matmul<TensorType::BF16>(
+                        hidden, gate_weights, result.router_logits.data(),
+                        seq_len, num_experts, d_model))
+                {
+                    route_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                if (omp_get_thread_num() == 0 && PerfStatsCollector::isDomainEnabled("kernel"))
+                    PerfStatsCollector::addCounter("kernel", "cpu_moe_bf16_router_calls", 1.0,
+                        "router", "cpu", {{"rows", std::to_string(seq_len)},
+                        {"num_experts", std::to_string(num_experts)},
+                        {"hidden_operand", "fp32"}, {"gate_weights", "bf16"},
+                        {"accumulation", "fp32"}, {"reduction", "fixed_256_lane_tree"}});
+            }
             if (gate_type == TensorType::FP32)
             {
                 const float *const gate_fp32 = static_cast<const float *>(gate_weights);
@@ -2087,9 +2115,11 @@ namespace llaminar2
                 }
             }
         };
-        OMP_WORKSHARE_REGION(route_rows);
+        OMP_WORKSHARE_REGION(full_route);
+        if (!route_ok.load(std::memory_order_relaxed))
+            return false;
 
-        if (seq_len > 1)
+        if (seq_len > 1 && omp_get_thread_num() == 0 && PerfStatsCollector::isDomainEnabled("kernel"))
         {
             PerfStatsCollector::addCounter(
                 "kernel",
@@ -2175,12 +2205,14 @@ namespace llaminar2
 
         float *indices = output_indices->mutable_data();
         float *weights = output_weights->mutable_data();
-        for (size_t route_index = 0; route_index < route_count; ++route_index)
-        {
-            indices[route_index] =
-                static_cast<float>(host_result.expert_indices[route_index]);
-            weights[route_index] = host_result.expert_weights[route_index];
-        }
+        OMP_SINGLE([&]() {
+            for (size_t route_index = 0; route_index < route_count; ++route_index)
+            {
+                indices[route_index] =
+                    static_cast<float>(host_result.expert_indices[route_index]);
+                weights[route_index] = host_result.expert_weights[route_index];
+            }
+        });
         return true;
     }
 

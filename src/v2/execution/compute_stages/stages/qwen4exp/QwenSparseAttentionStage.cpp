@@ -21,6 +21,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <omp.h>
 #include "utils/PerfStatsCollector.h"
 #include "utils/Logger.h"
 #include "snapshots/Qwen4ExpSnapshotGeometry.h"
@@ -415,7 +416,7 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 pointer<qwen4exp::QwenSparseTransactionPrior>(a.output.storage,Access::Output),
                 pointer<qwen4exp::QwenSparsePriorTraffic>(a.traffic,Access::Output),
                 params_.rowCapacity,params_.tokenCapacity,a.terminalCounters ? a.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{}},stream);
-            if(device().is_cpu()) {
+            if(device().is_cpu() && omp_get_thread_num() == 0) {
                 const auto* actual=pointer<const qwen4exp::QwenSparsePriorTraffic>(a.traffic,Access::Input);
                 observeHost({actual->metadata_bytes,actual->payload_bytes,0,0},device());
             }
@@ -449,7 +450,7 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.query_heads=a.queryHeads,.kv_heads=a.kvHeads,
                 .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.gqa_group_size=a.gqaGroupSize,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation,
                 .terminal_row_only=a.terminalRowOnly},stream);
-            if (device().is_cpu())
+            if (device().is_cpu() && omp_get_thread_num() == 0)
                 publishAttentionProgram("qsa", "attention_program_executions", "execute");
         },
         [&](const RetainCandidates &a) {

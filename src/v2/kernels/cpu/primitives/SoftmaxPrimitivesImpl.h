@@ -32,6 +32,7 @@
 #include "../../../tensors/FP16Utils.h"
 #include "CPUSoftmaxOperands.h"
 #include "CPUQ8SoftmaxMetadata.h"
+#include "SIMDFastExp.h"
 #if LLAMINAR_COMPILED_WITH_NEON
 #include "NEONSoftmaxPrimitives.h"
 #endif
@@ -453,14 +454,19 @@ namespace llaminar2::primitives
         if (!std::isfinite(row_max))
             row_max = 0.0f;
 
-        // Pass 2: Compute sum of exp(x - max)
+        // Pass 2: Compute exp once per element, store in-place, and accumulate exact double sum.
         double sum = 0.0;
         for (int c = 0; c < cols; ++c)
         {
             if (causal && c > row_idx)
+            {
+                row[c] = 0.0f;
                 continue;
-            float v = row[c] * scale;
-            sum += std::exp(v - row_max);
+            }
+            const float v = row[c] * scale;
+            const float e = llaminar2::cpu::simd_math::fastExpfScalar(v - row_max);
+            row[c] = e;
+            sum += e;
         }
 
         if (sum <= 0.0)
@@ -470,17 +476,7 @@ namespace llaminar2::primitives
 
         // Pass 3: Normalize
         for (int c = 0; c < cols; ++c)
-        {
-            if (causal && c > row_idx)
-            {
-                row[c] = 0.0f;
-            }
-            else
-            {
-                float v = row[c] * scale;
-                row[c] = std::exp(v - row_max) * inv;
-            }
-        }
+            row[c] *= inv;
     }
 
     // ============================================================================
@@ -497,37 +493,22 @@ namespace llaminar2::primitives
 #if defined(LLAMINAR_HAS_AVX2)
         const __m256 neg_inf = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
         const __m256 scale_ps = _mm256_set1_ps(scale);
+        const int live_cols = causal ? std::min(cols, std::max(0, row_idx + 1)) : cols;
 
         // Pass 1: Find max
         __m256 vmax = neg_inf;
         int c = 0;
-        for (; c <= cols - 8; c += 8)
+        for (; c <= live_cols - 8; c += 8)
         {
-            __m256 v = _mm256_loadu_ps(row + c);
-            v = _mm256_mul_ps(v, scale_ps);
-
-            if (causal)
-            {
-                alignas(32) float tmp[8];
-                _mm256_store_ps(tmp, v);
-                for (int lane = 0; lane < 8; ++lane)
-                {
-                    if (c + lane > row_idx)
-                        tmp[lane] = -std::numeric_limits<float>::infinity();
-                }
-                v = _mm256_load_ps(tmp);
-            }
-
+            __m256 v = _mm256_mul_ps(_mm256_loadu_ps(row + c), scale_ps);
             vmax = _mm256_max_ps(vmax, v);
         }
 
         float row_max = detail::hmax256(vmax);
 
         // Tail
-        for (; c < cols; ++c)
+        for (; c < live_cols; ++c)
         {
-            if (causal && c > row_idx)
-                continue;
             float v = row[c] * scale;
             if (v > row_max)
                 row_max = v;
@@ -536,20 +517,29 @@ namespace llaminar2::primitives
         if (!std::isfinite(row_max))
             row_max = 0.0f;
 
-        // Pass 2: Compute exp once per element, store in-place, and accumulate exact double sum.
+        // Pass 2: Vectorized Cody-Waite exp (0-ULP identical to scalar) + exact ascending double sum.
         double sum = 0.0;
-        for (c = 0; c < cols; ++c)
+        const __m256 vmax_ps = _mm256_set1_ps(row_max);
+        c = 0;
+#if defined(__FMA__)
+        for (; c <= live_cols - 8; c += 8)
         {
-            if (causal && c > row_idx)
-            {
-                row[c] = 0.0f;
-                continue;
-            }
+            const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(row + c), scale_ps);
+            const __m256 e = llaminar2::cpu::simd_math::fastExpfAVX2(_mm256_sub_ps(v, vmax_ps));
+            _mm256_storeu_ps(row + c, e);
+            for (int lane = 0; lane < 8; ++lane)
+                sum += row[c + lane];
+        }
+#endif
+        for (; c < live_cols; ++c)
+        {
             const float v = row[c] * scale;
-            const float e = std::exp(v - row_max);
+            const float e = llaminar2::cpu::simd_math::fastExpfScalar(v - row_max);
             row[c] = e;
             sum += e;
         }
+        if (live_cols < cols)
+            std::memset(row + live_cols, 0, static_cast<size_t>(cols - live_cols) * sizeof(float));
 
         if (sum <= 0.0)
             sum = 1.0;
@@ -559,9 +549,9 @@ namespace llaminar2::primitives
 
         // Pass 3: Normalize stored exp values in-place (bitwise identical to exp * inv).
         c = 0;
-        for (; c <= cols - 8; c += 8)
+        for (; c <= live_cols - 8; c += 8)
             _mm256_storeu_ps(row + c, _mm256_mul_ps(_mm256_loadu_ps(row + c), vinv));
-        for (; c < cols; ++c)
+        for (; c < live_cols; ++c)
             row[c] *= inv;
 #else
         // Fallback to scalar if AVX2 not available
@@ -583,37 +573,22 @@ namespace llaminar2::primitives
 #if defined(LLAMINAR_HAS_AVX512)
         const __m512 neg_inf = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
         const __m512 scale_ps = _mm512_set1_ps(scale);
+        const int live_cols = causal ? std::min(cols, std::max(0, row_idx + 1)) : cols;
 
         // Pass 1: Find max
         __m512 vmax = neg_inf;
         int c = 0;
-        for (; c <= cols - 16; c += 16)
+        for (; c <= live_cols - 16; c += 16)
         {
-            __m512 v = _mm512_loadu_ps(row + c);
-            v = _mm512_mul_ps(v, scale_ps);
-
-            if (causal)
-            {
-                // Mask where c+lane > row_idx
-                __mmask16 mask = 0;
-                for (int lane = 0; lane < 16; ++lane)
-                {
-                    if (c + lane <= row_idx)
-                        mask |= (1 << lane);
-                }
-                v = _mm512_mask_blend_ps(mask, neg_inf, v);
-            }
-
+            __m512 v = _mm512_mul_ps(_mm512_loadu_ps(row + c), scale_ps);
             vmax = _mm512_max_ps(vmax, v);
         }
 
         float row_max = _mm512_reduce_max_ps(vmax);
 
         // Tail
-        for (; c < cols; ++c)
+        for (; c < live_cols; ++c)
         {
-            if (causal && c > row_idx)
-                continue;
             float v = row[c] * scale;
             if (v > row_max)
                 row_max = v;
@@ -622,20 +597,27 @@ namespace llaminar2::primitives
         if (!std::isfinite(row_max))
             row_max = 0.0f;
 
-        // Pass 2: Compute exp once per element, store in-place, and accumulate exact double sum.
+        // Pass 2: Vectorized Cody-Waite exp (0-ULP identical to scalar) + exact ascending double sum.
         double sum = 0.0;
-        for (c = 0; c < cols; ++c)
+        const __m512 vmax_ps = _mm512_set1_ps(row_max);
+        c = 0;
+        for (; c <= live_cols - 16; c += 16)
         {
-            if (causal && c > row_idx)
-            {
-                row[c] = 0.0f;
-                continue;
-            }
+            const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(row + c), scale_ps);
+            const __m512 e = llaminar2::cpu::simd_math::fastExpfAVX512(_mm512_sub_ps(v, vmax_ps));
+            _mm512_storeu_ps(row + c, e);
+            for (int lane = 0; lane < 16; ++lane)
+                sum += row[c + lane];
+        }
+        for (; c < live_cols; ++c)
+        {
             const float v = row[c] * scale;
-            const float e = std::exp(v - row_max);
+            const float e = llaminar2::cpu::simd_math::fastExpfScalar(v - row_max);
             row[c] = e;
             sum += e;
         }
+        if (live_cols < cols)
+            std::memset(row + live_cols, 0, static_cast<size_t>(cols - live_cols) * sizeof(float));
 
         if (sum <= 0.0)
             sum = 1.0;
@@ -645,9 +627,9 @@ namespace llaminar2::primitives
 
         // Pass 3: Normalize stored exp values in-place (bitwise identical to exp * inv).
         c = 0;
-        for (; c <= cols - 16; c += 16)
+        for (; c <= live_cols - 16; c += 16)
             _mm512_storeu_ps(row + c, _mm512_mul_ps(_mm512_loadu_ps(row + c), vinv));
-        for (; c < cols; ++c)
+        for (; c < live_cols; ++c)
             row[c] *= inv;
 #else
         // Fallback to AVX2 if AVX512 not available

@@ -587,7 +587,7 @@ namespace llaminar2
             (params_.verifier_row_range->physicalRows() == params_.m &&
              params_.verifier_row_range->capacity() == params_.m &&
              params_.verifier_row_range->countOwner() == nullptr);
-        if (params_.device_id.is_gpu() || params_.m != 1 ||
+        if (params_.device_id.is_gpu() || params_.m < 1 ||
             params_.projection_row_work || params_.request_rows ||
             !static_verifier_rows ||
             params_.gated_norm || params_.hc_branch_norm_input || params_.hc_down_output ||

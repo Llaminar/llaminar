@@ -4,6 +4,7 @@
  */
 #include "MoEExpertComputeStageInternal.h"
 #include "../../../kernels/cpu/gemm/CPUProjectionQ8Publication.h"
+#include "../../../utils/OpenMPUtils.h"
 #include <numeric>
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
@@ -782,6 +783,32 @@ namespace llaminar2
         return ok;
     }
 
+    void SharedExpertFFNStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        ensureGemmEnginesCached();
+        (void)ensureMoEKernel();
+        (void)validatePlannedScratch(params_.seq_len, params_.intermediate);
+        const int in_blocks = (params_.d_model + static_cast<int>(Q8_1Block::BLOCK_SIZE) - 1) /
+                              static_cast<int>(Q8_1Block::BLOCK_SIZE);
+        const int inter_blocks = (params_.intermediate + static_cast<int>(Q8_1Block::BLOCK_SIZE) - 1) /
+                                 static_cast<int>(Q8_1Block::BLOCK_SIZE);
+        const size_t need_in = static_cast<size_t>(params_.seq_len) * static_cast<size_t>(in_blocks);
+        const size_t need_act = static_cast<size_t>(params_.seq_len) * static_cast<size_t>(inter_blocks);
+        if (shared_in_q8_.size() < need_in)
+            shared_in_q8_.resize(need_in);
+        if (shared_act_q8_.size() < need_act)
+            shared_act_q8_.resize(need_act);
+        if (shared_row_indices_.size() < static_cast<size_t>(params_.seq_len))
+        {
+            const size_t prev = shared_row_indices_.size();
+            shared_row_indices_.resize(static_cast<size_t>(params_.seq_len));
+            std::iota(shared_row_indices_.begin() + static_cast<std::ptrdiff_t>(prev),
+                      shared_row_indices_.end(), static_cast<int>(prev));
+        }
+    }
+
     bool SharedExpertFFNStage::execute(IDeviceContext *ctx)
     {
         if (!ctx)
@@ -801,20 +828,26 @@ namespace llaminar2
         const int intermediate = params_.intermediate;
 
         // Cache GEMM engines on first call
-        ensureGemmEnginesCached();
+        if (!::llaminar::v2::inLexicalWorkshare() || !cached_gate_gemm_ || !cached_up_gemm_ || !cached_down_gemm_)
+            ensureGemmEnginesCached();
         if (!cached_gate_gemm_ || !cached_up_gemm_ || !cached_down_gemm_)
         {
             LOG_ERROR("[SharedExpertFFNStage] Missing shared expert GEMM engine");
             return false;
         }
-        bindStageStream(cached_gate_gemm_);
-        bindStageStream(cached_up_gemm_);
-        bindStageStream(cached_down_gemm_);
+        if (params_.device_id.is_gpu())
+        {
+            bindStageStream(cached_gate_gemm_);
+            bindStageStream(cached_up_gemm_);
+            bindStageStream(cached_down_gemm_);
+        }
 
-        if (!validatePlannedScratch(seq_len, intermediate))
+        if (!::llaminar::v2::inLexicalWorkshare() && !validatePlannedScratch(seq_len, intermediate))
             return false;
 
-        IMoEKernel *kernel = ensureMoEKernel();
+        IMoEKernel *kernel = ::llaminar::v2::inLexicalWorkshare() && moe_kernel_
+                                 ? moe_kernel_
+                                 : ensureMoEKernel();
         if (shouldUseDecodeEquivalentVerifierPrefill())
         {
             if (!executeDecodeEquivalentVerifierPrefill(ctx, kernel, d_model, intermediate))
@@ -912,31 +945,35 @@ namespace llaminar2
                                           static_cast<int>(Q8_1Block::BLOCK_SIZE);
                     const int inter_blocks = (intermediate + static_cast<int>(Q8_1Block::BLOCK_SIZE) - 1) /
                                              static_cast<int>(Q8_1Block::BLOCK_SIZE);
-                    thread_local std::vector<Q8_1Block> shared_in_q8;
-                    thread_local std::vector<Q8_1Block> shared_act_q8;
-                    thread_local std::vector<int> shared_row_indices;
                     const size_t need_in = static_cast<size_t>(seq_len) * static_cast<size_t>(in_blocks);
                     const size_t need_act = static_cast<size_t>(seq_len) * static_cast<size_t>(inter_blocks);
-                    if (shared_in_q8.size() < need_in)
-                        shared_in_q8.resize(need_in);
-                    if (shared_act_q8.size() < need_act)
-                        shared_act_q8.resize(need_act);
-                    if (shared_row_indices.size() < static_cast<size_t>(seq_len))
+                    if (shared_in_q8_.size() < need_in ||
+                        shared_act_q8_.size() < need_act ||
+                        shared_row_indices_.size() < static_cast<size_t>(seq_len))
                     {
-                        const size_t prev = shared_row_indices.size();
-                        shared_row_indices.resize(static_cast<size_t>(seq_len));
-                        std::iota(shared_row_indices.begin() + static_cast<std::ptrdiff_t>(prev),
-                                  shared_row_indices.end(), static_cast<int>(prev));
+                        OMP_SINGLE([&]() {
+                            if (shared_in_q8_.size() < need_in)
+                                shared_in_q8_.resize(need_in);
+                            if (shared_act_q8_.size() < need_act)
+                                shared_act_q8_.resize(need_act);
+                            if (shared_row_indices_.size() < static_cast<size_t>(seq_len))
+                            {
+                                const size_t prev = shared_row_indices_.size();
+                                shared_row_indices_.resize(static_cast<size_t>(seq_len));
+                                std::iota(shared_row_indices_.begin() + static_cast<std::ptrdiff_t>(prev),
+                                          shared_row_indices_.end(), static_cast<int>(prev));
+                            }
+                        });
                     }
 
                     cpu::native_quantised::quantize_activations_to_q8_1(
-                        input_data, shared_in_q8.data(), seq_len, d_model, in_blocks, gate_pw->numerical_policy);
+                        input_data, shared_in_q8_.data(), seq_len, d_model, in_blocks, gate_pw->numerical_policy);
 
                     using BatchedDesc = cpu::native_quantised::CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
                     const std::array<BatchedDesc, 2> gu_descs = {
                         BatchedDesc{
                             .kernel = native_gate,
-                            .input_q8 = shared_in_q8.data(),
+                            .input_q8 = shared_in_q8_.data(),
                             .output = scratch_gate_->mutable_data(),
                             .rows = seq_len,
                             .n = intermediate,
@@ -944,7 +981,7 @@ namespace llaminar2
                             .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
                         BatchedDesc{
                             .kernel = native_up,
-                            .input_q8 = shared_in_q8.data(),
+                            .input_q8 = shared_in_q8_.data(),
                             .output = scratch_up_->mutable_data(),
                             .rows = seq_len,
                             .n = intermediate,
@@ -953,7 +990,7 @@ namespace llaminar2
                     const std::array<BatchedDesc, 1> down_descs = {
                         BatchedDesc{
                             .kernel = native_down,
-                            .input_q8 = shared_act_q8.data(),
+                            .input_q8 = shared_act_q8_.data(),
                             .output = output_data,
                             .rows = seq_len,
                             .n = d_model,
@@ -962,12 +999,12 @@ namespace llaminar2
 
                     if (cpu::native_quantised::CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                             gu_descs,
-                            shared_in_q8.data(),
+                            shared_in_q8_.data(),
                             seq_len,
                             in_blocks,
-                            std::span<const int>(shared_row_indices.data(), static_cast<size_t>(seq_len)),
+                            std::span<const int>(shared_row_indices_.data(), static_cast<size_t>(seq_len)),
                             d_model,
-                            shared_act_q8.data(),
+                            shared_act_q8_.data(),
                             seq_len,
                             intermediate,
                             inter_blocks,
@@ -1651,6 +1688,15 @@ namespace llaminar2
         return true;
     }
 
+    void SharedExpertGateStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (!params_.device_id.is_gpu())
+        {
+            (void)effectiveGateInput();
+            (void)ensureMoEKernel();
+        }
+    }
+
     TensorBase *SharedExpertGateStage::effectiveGateInput() const
     {
         if (!params_.gate_inp)
@@ -1716,7 +1762,19 @@ namespace llaminar2
             return false;
         }
 
-        IMoEKernel *kernel = ensureMoEKernel();
+        IMoEKernel *kernel = nullptr;
+        if (!params_.device_id.is_gpu() && llaminar::v2::inLexicalWorkshare())
+        {
+            if (!moe_kernel_)
+            {
+                OMP_SINGLE([&]() { (void)ensureMoEKernel(); });
+            }
+            kernel = moe_kernel_;
+        }
+        else
+        {
+            kernel = ensureMoEKernel();
+        }
         // M=1 can be an empty retained transaction too. The stable device
         // scalar, rather than physical width, owns whether gate math is live.
         const int32_t *device_active_rows = params_.device_id.is_gpu()

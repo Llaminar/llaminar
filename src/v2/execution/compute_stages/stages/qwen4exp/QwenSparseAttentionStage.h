@@ -199,6 +199,17 @@ public:
     bool restoreVerifierStateCaptureRowsFromDeviceIndices(std::span<const int> rows_view,int requestCount,int rowIndexStride,void *stream) override;
     /** @brief Inspect sealed operation identity without reading live state. */
     const Params &getParams() const noexcept { return params_; }
+    CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+    {
+        if (!device().is_cpu())
+            return CPURetainedTeamMode::None;
+        if (std::holds_alternative<Indexer>(params_.operation) ||
+            std::holds_alternative<SelectedAttention>(params_.operation) ||
+            std::holds_alternative<SnapshotPrior>(params_.operation) ||
+            std::holds_alternative<CommitPartial>(params_.operation))
+            return CPURetainedTeamMode::CollectiveTeam;
+        return CPURetainedTeamMode::MasterSingle;
+    }
     /**
      * @brief Seal the exact 4-token pre-pooled raw-key contract during pre-capture lowering.
      * @throws std::invalid_argument If this stage is not an ordinary FP32 Indexer without transactionPrior.

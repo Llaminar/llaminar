@@ -326,7 +326,8 @@ namespace llaminar2::cpu::native_quantised
             int kb_start,
             int kb_end,
             bool accumulate,
-            const std::uint8_t *next_chunk_data = nullptr)
+            const std::uint8_t *next_chunk_data = nullptr,
+            int stream_end = -1)
         {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -339,6 +340,7 @@ namespace llaminar2::cpu::native_quantised
                 throw std::invalid_argument(
                     "Native Q6_K AVX-512 kernel received another packed encoding");
 
+            const int pf_end = (stream_end > kb_end) ? stream_end : kb_end;
             const auto geometry = q6Geometry(packed);
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
@@ -387,19 +389,20 @@ namespace llaminar2::cpu::native_quantised
                     {
                         const auto *unit = data + geometry.blockOffset(0, kb);
                         const char *const pf_t1 = avx512_cache_plan::resolveSuperblockStreamPrefetchPtrAVX512(
-                            data, next_chunk_data, geometry, kb, kb_end, bpr, pf_dist);
+                            data, next_chunk_data, geometry, kb, pf_end, bpr, pf_dist);
                         const char *const pf_t0 = use_t1
                             ? avx512_cache_plan::resolveSuperblockStreamPrefetchPtrAVX512(
-                                  data, next_chunk_data, geometry, kb, kb_end, bpr, pf_l1)
+                                  data, next_chunk_data, geometry, kb, pf_end, bpr, pf_l1)
                             : nullptr;
                         auto prefetch_sb_hdr = [&]<bool IsT1>(int dist) noexcept {
                             const char *nh = nullptr;
-                            if (kb + dist < kb_end)
+                            const int target = kb + dist;
+                            if (target < pf_end)
                             {
-                                if (kb + dist == sb_end)
-                                    nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, sb_end));
+                                if (((static_cast<std::size_t>(target) + geometry.phase) & 7u) == 0u)
+                                    nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, target));
                             }
-                            else if (next_chunk_data != nullptr && kb + dist == kb_end)
+                            else if (next_chunk_data != nullptr && target == pf_end)
                             {
                                 nh = reinterpret_cast<const char *>(next_chunk_data + geometry.headerOffset(0, 0));
                             }
@@ -1272,7 +1275,8 @@ namespace llaminar2::cpu::native_quantised
             int kb_end,
             bool accumulate,
             const std::uint8_t *next_chunk_data = nullptr,
-            const avx2_cache_plan::Activation4BitLutAVX2 *act_lut = nullptr)
+            const avx2_cache_plan::Activation4BitLutAVX2 *act_lut = nullptr,
+            int stream_end = -1)
         {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -1283,6 +1287,7 @@ namespace llaminar2::cpu::native_quantised
                 throw std::invalid_argument(
                     "Native Q6_K AVX2 kernel received another packed encoding");
 
+            const int pf_end = (stream_end > kb_end) ? stream_end : kb_end;
             const auto geometry = q6Geometry(packed);
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m256i nibble_mask = _mm256_set1_epi8(0x0F);
@@ -1337,24 +1342,25 @@ namespace llaminar2::cpu::native_quantised
                         {
                             const char *const unit_c = reinterpret_cast<const char *>(unit);
                             const char *const raw_t1 = avx2_cache_plan::resolveSuperblockStreamPrefetchPtrAVX2(
-                                data, next_chunk_data, geometry, kb, kb_end, bpr, pf_dist);
+                                data, next_chunk_data, geometry, kb, pf_end, bpr, pf_dist);
                             const char *const pf_t1 = raw_t1 ? raw_t1 : unit_c;
                             [[maybe_unused]] const char *pf_t0 = unit_c;
                             if constexpr (UseT1)
                             {
                                 const char *const raw_t0 = avx2_cache_plan::resolveSuperblockStreamPrefetchPtrAVX2(
-                                    data, next_chunk_data, geometry, kb, kb_end, bpr, pf_l1);
+                                    data, next_chunk_data, geometry, kb, pf_end, bpr, pf_l1);
                                 if (raw_t0)
                                     pf_t0 = raw_t0;
                             }
                             auto prefetch_sb_hdr = [&]<bool IsT1>(int dist) noexcept {
                                 const char *nh = nullptr;
-                                if (kb + dist < kb_end)
+                                const int target = kb + dist;
+                                if (target < pf_end)
                                 {
-                                    if (kb + dist == last)
-                                        nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, last));
+                                    if (((static_cast<std::size_t>(target) + geometry.phase) & 7u) == 0u)
+                                        nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, target));
                                 }
-                                else if (next_chunk_data != nullptr && kb + dist == kb_end)
+                                else if (next_chunk_data != nullptr && target == pf_end)
                                 {
                                     nh = reinterpret_cast<const char *>(next_chunk_data + geometry.headerOffset(0, 0));
                                 }
@@ -1888,11 +1894,12 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         bool accumulate = false,
-        const std::uint8_t *next_chunk_data = nullptr)
+        const std::uint8_t *next_chunk_data = nullptr,
+        int stream_end = -1)
     {
         q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
             q6k_detail::rowsChunkAVX512<1, 4, Ordered>(
-                packed, {activation}, {output}, chunk, kb_start, kb_end, accumulate, next_chunk_data);
+                packed, {activation}, {output}, chunk, kb_start, kb_end, accumulate, next_chunk_data, stream_end);
         });
     }
 
@@ -2256,11 +2263,12 @@ namespace llaminar2::cpu::native_quantised
         int kb_end,
         bool accumulate = false,
         const std::uint8_t *next_chunk_data = nullptr,
-        const avx2_cache_plan::Activation4BitLutAVX2 *act_lut = nullptr)
+        const avx2_cache_plan::Activation4BitLutAVX2 *act_lut = nullptr,
+        int stream_end = -1)
     {
         q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
             q6k_detail::rowsChunkAVX2<1, Ordered>(
-                packed, {activation}, {output}, chunk, kb_start, kb_end, accumulate, next_chunk_data, act_lut);
+                packed, {activation}, {output}, chunk, kb_start, kb_end, accumulate, next_chunk_data, act_lut, stream_end);
         });
     }
 

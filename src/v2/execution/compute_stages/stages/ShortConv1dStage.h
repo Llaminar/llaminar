@@ -195,6 +195,15 @@ namespace llaminar2
 
         bool hasPrefillReplayParams() const override { return true; }
         void updatePrefillReplayParams(const PrefillReplayParams &replay) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() && params_.kernel &&
+                params_.request_count <= 1 && params_.seq_len >= 1 && params_.channels > 0 &&
+                !hasVerifierStateCapture())
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool supportsPaddedPrefillRealLengthContract() const override;
         bool hasVerifierStateCapture() const override;
         bool requiresVerifierStateCaptureForPublication() const override

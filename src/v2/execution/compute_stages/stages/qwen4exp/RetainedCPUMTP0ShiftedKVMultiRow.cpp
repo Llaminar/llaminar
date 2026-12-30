@@ -46,6 +46,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGroupedMoEPrepack.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedTileConfig.h"
 #include "kernels/cpu/gemm/CPUQ8ResidualCorrection.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
@@ -95,7 +96,7 @@ namespace
 
     constexpr int kMaxShiftedRows = 16;
     constexpr int kMaxShiftedBranchRows = 4 * kMaxShiftedRows;
-    constexpr int kStripMaxRows = 16;
+    constexpr int kStripMaxRows = kMaxShiftedBranchRows;
 
     void requireMR(bool cond, const char *msg)
     {
@@ -379,7 +380,8 @@ namespace
         int cols,
         int kb_start,
         int kb_end,
-        ISALevel isa) noexcept
+        ISALevel isa,
+        const cpu::native_quantised::grouped_moe_prepack::GroupedPrepackViews *pre = nullptr) noexcept
     {
         if (live_rows <= 0 || cols <= 0)
             return;
@@ -389,86 +391,8 @@ namespace
                 std::memset(out_buf[r], 0, static_cast<size_t>(cols) * sizeof(float));
             return;
         }
-#if LLAMINAR_COMPILED_WITH_AMX
-        if (cpu::native_quantised::codebook_panels_amx::canUseCodebookPanelAMX(packed, isa) &&
-            !cpu::native_quantised::codebook_panels_amx::isDualScaleCodebookAMX(
-                cpu::native_quantised::codebook_panels_amx::classifyCodebookPanelAMX(packed)) &&
-            live_rows >= cpu::native_quantised::codebook_panels_amx::codebookPanelMinRowsAMX(packed))
-        {
-            CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
-                packed, row_ptrs, live_rows, out_buf, chunk, cols, kb_start, kb_end, isa);
-            return;
-        }
-#endif
-        if (packed.usesCompactMultiScale())
-        {
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (isa >= ISALevel::AVX512)
-            {
-                int r = 0;
-                for (; r + 4 <= live_rows; r += 4)
-                {
-                    cpu::native_quantised::multi_scale::dispatch<16>(
-                        packed,
-                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
-                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
-                        chunk, kb_start, kb_end, false, cols);
-                }
-                if (r + 3 <= live_rows)
-                {
-                    cpu::native_quantised::multi_scale::dispatch<16>(
-                        packed,
-                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
-                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
-                        chunk, kb_start, kb_end, false, cols);
-                    r += 3;
-                }
-                if (r + 2 <= live_rows)
-                {
-                    cpu::native_quantised::multi_scale::dispatch<16>(
-                        packed,
-                        std::array{row_ptrs[r], row_ptrs[r + 1]},
-                        std::array{out_buf[r], out_buf[r + 1]},
-                        chunk, kb_start, kb_end, false, cols);
-                    r += 2;
-                }
-                for (; r < live_rows; ++r)
-                {
-                    cpu::native_quantised::multi_scale::dispatch<16>(
-                        packed,
-                        std::array{row_ptrs[r]},
-                        std::array{out_buf[r]},
-                        chunk, kb_start, kb_end, false, cols);
-                }
-                return;
-            }
-#endif
-#if defined(__AVX2__)
-            if (isa >= ISALevel::AVX2)
-            {
-                int r = 0;
-                for (; r + 2 <= live_rows; r += 2)
-                {
-                    cpu::native_quantised::multi_scale::avx2_compact::dispatchAVX2(
-                        packed,
-                        std::array{row_ptrs[r], row_ptrs[r + 1]},
-                        std::array{out_buf[r], out_buf[r + 1]},
-                        chunk, kb_start, kb_end, false, cols);
-                }
-                for (; r < live_rows; ++r)
-                {
-                    cpu::native_quantised::multi_scale::avx2_compact::dispatchAVX2(
-                        packed,
-                        std::array{row_ptrs[r]},
-                        std::array{out_buf[r]},
-                        chunk, kb_start, kb_end, false, cols);
-                }
-                return;
-            }
-#endif
-        }
         CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
-            packed, row_ptrs, live_rows, out_buf, chunk, cols, kb_start, kb_end, isa);
+            packed, row_ptrs, live_rows, out_buf, chunk, cols, kb_start, kb_end, isa, pre);
     }
 
     /**
@@ -601,6 +525,20 @@ namespace
             total_local_chunks < workers && partials.size() >= need_k_partials)
         {
             const int total_tasks = total_local_chunks * uniform_kt;
+            cpu::native_quantised::grouped_moe_prepack::GroupedPrepackViewStorage krange_pre_storage{};
+            cpu::native_quantised::grouped_moe_prepack::GroupedPrepackViews krange_pre{};
+            bool use_krange_pre = false;
+            const int krange_tasks_per_worker = (total_tasks + workers - 1) / workers;
+            if (krange_tasks_per_worker >= 2 && num_descs <= 4 && live_rows >= 4 && live_rows <= kStripMaxRows)
+            {
+                const CPUNativeQuantisedPackedWeights *w_ptrs[4]{};
+                for (int p = 0; p < num_descs; ++p)
+                    w_ptrs[p] = descs[p].packed;
+                thread_local cpu::native_quantised::grouped_moe_prepack::GroupedPrepackBuffer tl_krange_prepack;
+                krange_pre = tl_krange_prepack.tryPackBundle(
+                    w_ptrs, num_descs, row_ptrs, live_rows, bpr, krange_tasks_per_worker, isa, krange_pre_storage);
+                use_krange_pre = true;
+            }
             float *pbase = partials.data();
 #pragma omp for schedule(static, 1)
             for (int task = 0; task < total_tasks; ++task)
@@ -620,7 +558,8 @@ namespace
                     const int strip = std::min(kStripMaxRows, live_rows - rb);
                     alignas(64) float tmp[kStripMaxRows][64];
                     projectMultiRowChunkKRangeFast(
-                        packed, row_ptrs + rb, strip, tmp, chunk, cols, kb_start, kb_end, isa);
+                        packed, row_ptrs + rb, strip, tmp, chunk, cols, kb_start, kb_end, isa,
+                        (use_krange_pre && rb == 0 && strip == live_rows) ? &krange_pre : nullptr);
                     for (int sr = 0; sr < strip; ++sr)
                     {
                         float *dst = pbase +
@@ -667,6 +606,21 @@ namespace
 
         const int row_groups = chooseOptimalRowGroups(total_local_chunks, live_rows, workers);
         const int total_tasks = total_local_chunks * row_groups;
+        cpu::native_quantised::grouped_moe_prepack::GroupedPrepackViewStorage bundle_pre_storage{};
+        cpu::native_quantised::grouped_moe_prepack::GroupedPrepackViews bundle_pre{};
+        bool use_bundle_pre = false;
+        const int chunks_per_worker = (total_local_chunks + workers - 1) / workers;
+        if (row_groups == 1 && chunks_per_worker >= 2 && num_descs <= 4 &&
+            live_rows >= 4 && live_rows <= kStripMaxRows)
+        {
+            const CPUNativeQuantisedPackedWeights *w_ptrs[4]{};
+            for (int p = 0; p < num_descs; ++p)
+                w_ptrs[p] = descs[p].packed;
+            thread_local cpu::native_quantised::grouped_moe_prepack::GroupedPrepackBuffer tl_bundle_prepack;
+            bundle_pre = tl_bundle_prepack.tryPackBundle(
+                w_ptrs, num_descs, row_ptrs, live_rows, bpr, chunks_per_worker, isa, bundle_pre_storage);
+            use_bundle_pre = true;
+        }
 #pragma omp for schedule(static)
         for (int task = 0; task < total_tasks; ++task)
         {
@@ -685,7 +639,8 @@ namespace
                 alignas(64) float out_buf[kStripMaxRows][64];
                 CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
                     *d.packed, row_ptrs + rb, strip, out_buf, chunk, cols,
-                    k_tiles[static_cast<size_t>(p)], bpts[static_cast<size_t>(p)], isa);
+                    k_tiles[static_cast<size_t>(p)], bpts[static_cast<size_t>(p)], isa,
+                    (use_bundle_pre && rb == 0 && strip == live_rows) ? &bundle_pre : nullptr);
                 for (int sr = 0; sr < strip; ++sr)
                 {
                     std::memcpy(
@@ -726,9 +681,15 @@ namespace
                 proj.fp_weight_type == TensorType::FP16 && rounded_a_rows != nullptr)
             {
                 const int total = live_rows * K;
+                constexpr int kRoundBlk = 64;
+                const int n_blks = (total + kRoundBlk - 1) / kRoundBlk;
 #pragma omp for schedule(static)
-                for (int idx = 0; idx < total; ++idx)
-                    rounded_a_rows[idx] = fp16_to_fp32(fp32_to_fp16(input_ptr[idx]));
+                for (int b = 0; b < n_blks; ++b)
+                {
+                    const int s = b * kRoundBlk;
+                    gemm::round_fp32_to_fp16_rne_as_fp32_range(
+                        input_ptr, rounded_a_rows, s, std::min(s + kRoundBlk, total), isa);
+                }
 #pragma omp for schedule(static)
                 for (int col = 0; col < N; ++col)
                 {
@@ -779,105 +740,84 @@ namespace
                     }
                     return true;
                 }
-                if (proj.fp_weight_type == TensorType::BF16)
+                if (proj.fp_weight_type == TensorType::BF16 || proj.fp_weight_type == TensorType::FP16)
                 {
+                    auto runHalfMulti = [&]<TensorType WT>() noexcept {
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-                    if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
-                    {
-                        const int n_quads = N / 4;
-#pragma omp for schedule(static)
-                        for (int q = 0; q < n_quads; ++q)
+                        if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
                         {
-                            const size_t w_off = static_cast<size_t>(q * 4) * static_cast<size_t>(K);
-                            int r = 0;
-                            for (; r + 4 <= live_rows; r += 4)
+                            const int n_quads = N / 4;
+#pragma omp for schedule(static)
+                            for (int q = 0; q < n_quads; ++q)
                             {
-                                alignas(64) float out44[4][4];
-                                gemm::dot_gpu_aligned_expert_4x4_avx512<TensorType::BF16, false, false>(
-                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
-                                    proj.fp_weight_data, w_off, K, out44);
-                                for (int rr = 0; rr < 4; ++rr)
-                                    std::memcpy(output_ptr + static_cast<size_t>(r + rr) * static_cast<size_t>(N) + q * 4,
-                                                out44[rr], 4u * sizeof(float));
+                                const size_t w_off = static_cast<size_t>(q * 4) * static_cast<size_t>(K);
+                                int r = 0;
+                                for (; r + 4 <= live_rows; r += 4)
+                                {
+                                    alignas(64) float out44[4][4];
+                                    gemm::dot_gpu_aligned_expert_4x4_avx512<WT, false, false>(
+                                        input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                        proj.fp_weight_data, w_off, K, out44);
+                                    for (int rr = 0; rr < 4; ++rr)
+                                        std::memcpy(output_ptr + static_cast<size_t>(r + rr) * static_cast<size_t>(N) + q * 4,
+                                                    out44[rr], 4u * sizeof(float));
+                                }
+                                for (; r < live_rows; ++r)
+                                {
+                                    float out4[4];
+                                    gemm::dot_gpu_aligned_expert_1x4_avx512<WT, false, false>(
+                                        input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                        proj.fp_weight_data, w_off, K, out4);
+                                    std::memcpy(output_ptr + static_cast<size_t>(r) * static_cast<size_t>(N) + q * 4,
+                                                out4, 4u * sizeof(float));
+                                }
                             }
-                            for (; r < live_rows; ++r)
-                            {
-                                float out4[4];
-                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
-                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
-                                    proj.fp_weight_data, w_off, K, out4);
-                                std::memcpy(output_ptr + static_cast<size_t>(r) * static_cast<size_t>(N) + q * 4,
-                                            out4, 4u * sizeof(float));
-                            }
+                            return;
                         }
-                        return true;
-                    }
+#endif
+#if defined(__AVX2__)
+                        if (isa >= ISALevel::AVX2 && (K % 256) == 0 && (N % 4) == 0)
+                        {
+                            const int n_quads = N / 4;
+#pragma omp for schedule(static)
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                const size_t w_off = static_cast<size_t>(q * 4) * static_cast<size_t>(K);
+                                for (int r = 0; r < live_rows; ++r)
+                                {
+                                    float out4[4];
+                                    gemm::dot_gpu_aligned_expert_1x4_avx2<WT, false, false>(
+                                        input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                        proj.fp_weight_data, w_off, K, out4);
+                                    std::memcpy(output_ptr + static_cast<size_t>(r) * static_cast<size_t>(N) + q * 4,
+                                                out4, 4u * sizeof(float));
+                                }
+                            }
+                            return;
+                        }
 #endif
 #pragma omp for schedule(static)
-                    for (int col = 0; col < N; ++col)
-                    {
-                        const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
-                        for (int r = 0; r < live_rows; ++r)
+                        for (int col = 0; col < N; ++col)
                         {
-                            output_ptr[static_cast<size_t>(r) * static_cast<size_t>(N) + static_cast<size_t>(col)] =
-                                gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
-                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
-                                    proj.fp_weight_data, w_off, K, isa);
-                        }
-                    }
-                    return true;
-                }
-                if (proj.fp_weight_type == TensorType::FP16)
-                {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-                    if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
-                    {
-                        const int n_quads = N / 4;
-#pragma omp for schedule(static)
-                        for (int q = 0; q < n_quads; ++q)
-                        {
-                            const size_t w_off = static_cast<size_t>(q * 4) * static_cast<size_t>(K);
-                            int r = 0;
-                            for (; r + 4 <= live_rows; r += 4)
+                            const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
+                            for (int r = 0; r < live_rows; ++r)
                             {
-                                alignas(64) float out44[4][4];
-                                gemm::dot_gpu_aligned_expert_4x4_avx512<TensorType::FP16, false, false>(
-                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
-                                    proj.fp_weight_data, w_off, K, out44);
-                                for (int rr = 0; rr < 4; ++rr)
-                                    std::memcpy(output_ptr + static_cast<size_t>(r + rr) * static_cast<size_t>(N) + q * 4,
-                                                out44[rr], 4u * sizeof(float));
-                            }
-                            for (; r < live_rows; ++r)
-                            {
-                                float out4[4];
-                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
-                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
-                                    proj.fp_weight_data, w_off, K, out4);
-                                std::memcpy(output_ptr + static_cast<size_t>(r) * static_cast<size_t>(N) + q * 4,
-                                            out4, 4u * sizeof(float));
+                                output_ptr[static_cast<size_t>(r) * static_cast<size_t>(N) + static_cast<size_t>(col)] =
+                                    gemm::dot_gpu_aligned_expert_one_row<WT>(
+                                        input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                        proj.fp_weight_data, w_off, K, isa);
                             }
                         }
-                        return true;
-                    }
-#endif
-#pragma omp for schedule(static)
-                    for (int col = 0; col < N; ++col)
-                    {
-                        const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
-                        for (int r = 0; r < live_rows; ++r)
-                        {
-                            output_ptr[static_cast<size_t>(r) * static_cast<size_t>(N) + static_cast<size_t>(col)] =
-                                gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
-                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
-                                    proj.fp_weight_data, w_off, K, isa);
-                        }
-                    }
+                    };
+                    if (proj.fp_weight_type == TensorType::BF16)
+                        runHalfMulti.template operator()<TensorType::BF16>();
+                    else
+                        runHalfMulti.template operator()<TensorType::FP16>();
                     return true;
                 }
             }
         }
-        OMP_SINGLE([&]() {
+        OMP_SINGLE_SERIALIZED([&]() {
             const bool ok_call = proj.engine->multiply_tensor(
                 input_tensor, output_tensor, live_rows, N, K, proj.transpose_b,
                 1.0f, 0.0f, nullptr, nullptr, -1, workspace);
@@ -2837,7 +2777,7 @@ namespace
                     }
                     else
                     {
-                        OMP_SINGLE([&]() {
+                        OMP_SINGLE_SERIALIZED([&]() {
                             if (!fallback_kv_append_.execute(ctx))
                                 ok.store(false, std::memory_order_relaxed);
                         });

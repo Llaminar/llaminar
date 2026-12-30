@@ -89,7 +89,7 @@ namespace llaminar2
         StageBufferContract bufferContract() const override;
         CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
         {
-            return (!params_.device_id.is_gpu() && params_.seq_len >= 1 && params_.seq_len <= 16)
+            return (!params_.device_id.is_gpu() && params_.seq_len >= 1)
                        ? CPURetainedTeamMode::CollectiveTeam
                        : CPURetainedTeamMode::None;
         }

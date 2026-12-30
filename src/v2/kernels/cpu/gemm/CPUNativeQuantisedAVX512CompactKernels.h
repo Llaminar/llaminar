@@ -423,7 +423,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx512_compact
                 ? (begin + partition * blocks_per_partition) : begin;
             const int last = (Tree == Reduction::OrderedPartitions)
                 ? std::min(first + blocks_per_partition, end) : end;
-            const std::uint8_t *const tail_next = (partition + 1 == partition_count) ? next_chunk_data : nullptr;
+            const std::uint8_t *const tail_next = next_chunk_data;
 
             [[maybe_unused]] __m512 acc0 = _mm512_setzero_ps();
             [[maybe_unused]] __m512 acc1 = acc0;

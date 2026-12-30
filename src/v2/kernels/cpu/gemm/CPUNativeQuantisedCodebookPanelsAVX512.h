@@ -304,8 +304,9 @@ namespace llaminar2::cpu::native_quantised
         {
             const int32_t *a_q8 = nullptr;            ///< [tile][kb][6][8], 64B-aligned
             const float *sa = nullptr;                ///< [tile][kb][6]
-            const int32_t *bias0 = nullptr;           ///< [tile][kb][6] (-Center * sum_val or -Center * sum0)
-            const int32_t *bias1 = nullptr;           ///< [tile][kb][6] (-Center * sum1, DualScale only)
+            const int32_t *bias0 = nullptr;           ///< [tile][kb][6] (-ss_center * sum_val, SingleScale)
+            const int32_t *ds_bias0 = nullptr;        ///< [tile][kb][6] (-ds_center * sum0, DualScale)
+            const int32_t *ds_bias1 = nullptr;        ///< [tile][kb][6] (-ds_center * sum1, DualScale)
             const float *ssa = nullptr;               ///< [tile][kb][6] (float(sum_qs) * da)
             const float *sf = nullptr;                ///< [tile][kb][6] (float(sum_qs))
             const float *f0 = nullptr;                ///< [tile][kb][6] (float(sum0), Q2_K only)
@@ -314,46 +315,48 @@ namespace llaminar2::cpu::native_quantised
             int total_rows = 0;
             int k_blocks = 0;
             int row_tile_offset = 0;
-            int packed_center = 0;
-            bool packed_dual_scale = false;
+            int ss_center = 0;
+            int ds_center = 0;
             bool packed_q5_sum = false;
         };
 
         /**
-         * @brief Pack one contiguous 6-row tile (`m_tile` in [1, 6]) of Q8_1 blocks into the
+         * @brief Pack one 6-row tile (`m_tile` in [1, 6]) of indexed Q8_1 rows into the
          *        AVX-512 prepacked layout (`[kb][6][8]` + `[kb][6]` aux), zero-padding unused rows.
          */
-        inline void packAVX512ContiguousTile(
-            const Q8_1Block *src_q8_tile,
-            const int16_t *src_low_tile,
-            const float *src_dr_tile,
+        inline void packAVX512IndexedTile(
+            const Q8_1Block *const *src_q8_rows,
+            const int16_t *const *src_low_rows,
+            const float *const *src_dr_rows,
             int m_tile,
             int k_blocks,
-            int center,
-            bool is_dual_scale,
+            int ss_center,
+            int ds_center,
             bool use_q5_sum,
             int32_t *dst_a_q8,
             float *dst_sa,
-            int32_t *dst_bias0,
-            int32_t *dst_bias1,
+            int32_t *dst_ss_bias,
+            int32_t *dst_ds_bias0,
+            int32_t *dst_ds_bias1,
             float *dst_ssa,
             float *dst_sf,
             float *dst_f0,
             float *dst_f1,
             std::array<float, 4> *dst_qf) noexcept
         {
-            const size_t kb_stride = static_cast<size_t>(k_blocks);
-            const bool need_low = is_dual_scale && !dst_qf && (dst_bias0 != nullptr || dst_f0 != nullptr);
+            const bool need_ds_bias = (ds_center != 0 && dst_ds_bias0 != nullptr && dst_ds_bias1 != nullptr);
+            const bool need_low = !dst_qf && (need_ds_bias || (dst_f0 != nullptr && dst_f1 != nullptr));
             for (int kb = 0; kb < k_blocks; ++kb)
             {
                 int32_t *const a_kb = dst_a_q8 + static_cast<size_t>(kb) * 48u;
                 const size_t s_off = static_cast<size_t>(kb) * 6u;
                 for (int r = 0; r < m_tile; ++r)
                 {
-                    const size_t src_idx = static_cast<size_t>(r) * kb_stride + static_cast<size_t>(kb);
-                    const Q8_1Block &blk = src_q8_tile[src_idx];
+                    const Q8_1Block &blk = src_q8_rows[r][kb];
                     std::memcpy(a_kb + static_cast<size_t>(r) * 8u, blk.qs, 32u);
-                    const float da = src_dr_tile ? src_dr_tile[src_idx] : nativeQuantisedFP16ScaleToFP32(blk.d);
+                    const float da = (src_dr_rows && src_dr_rows[r])
+                        ? src_dr_rows[r][kb]
+                        : nativeQuantisedFP16ScaleToFP32(blk.d);
                     dst_sa[s_off + static_cast<size_t>(r)] = da;
                     if (dst_ssa || dst_sf)
                     {
@@ -362,6 +365,13 @@ namespace llaminar2::cpu::native_quantised
                             dst_sf[s_off + static_cast<size_t>(r)] = sf_val;
                         if (dst_ssa)
                             dst_ssa[s_off + static_cast<size_t>(r)] = sf_val * da;
+                    }
+                    if (dst_ss_bias)
+                    {
+                        const int sum_val = use_q5_sum
+                            ? static_cast<int>(q5::sumQ8(blk.qs))
+                            : static_cast<int>(blk.sum_qs);
+                        dst_ss_bias[s_off + static_cast<size_t>(r)] = -ss_center * sum_val;
                     }
                     if (dst_qf)
                     {
@@ -372,22 +382,12 @@ namespace llaminar2::cpu::native_quantised
                             0.125f * static_cast<float>(q[2]),
                             0.125f * static_cast<float>(q[3]),
                         };
-                        if (dst_bias0 && dst_bias1)
+                        const int sum0 = q[0] + q[1];
+                        const int sum1 = q[2] + q[3];
+                        if (need_ds_bias)
                         {
-                            dst_bias0[s_off + static_cast<size_t>(r)] = -center * (q[0] + q[1]);
-                            dst_bias1[s_off + static_cast<size_t>(r)] = -center * (q[2] + q[3]);
-                        }
-                    }
-                    else if (need_low)
-                    {
-                        const int sum0 = src_low_tile
-                            ? static_cast<int>(src_low_tile[src_idx])
-                            : static_cast<int>(q6k_detail::activationLowHalfSum(blk));
-                        const int sum1 = static_cast<int>(blk.sum_qs) - sum0;
-                        if (dst_bias0 && dst_bias1)
-                        {
-                            dst_bias0[s_off + static_cast<size_t>(r)] = -center * sum0;
-                            dst_bias1[s_off + static_cast<size_t>(r)] = -center * sum1;
+                            dst_ds_bias0[s_off + static_cast<size_t>(r)] = -ds_center * sum0;
+                            dst_ds_bias1[s_off + static_cast<size_t>(r)] = -ds_center * sum1;
                         }
                         if (dst_f0 && dst_f1)
                         {
@@ -395,22 +395,34 @@ namespace llaminar2::cpu::native_quantised
                             dst_f1[s_off + static_cast<size_t>(r)] = static_cast<float>(sum1);
                         }
                     }
-                    else if (dst_bias0)
+                    else if (need_low)
                     {
-                        const int sum_val = use_q5_sum
-                            ? static_cast<int>(q5::sumQ8(blk.qs))
-                            : static_cast<int>(blk.sum_qs);
-                        dst_bias0[s_off + static_cast<size_t>(r)] = -center * sum_val;
+                        const int sum0 = (src_low_rows && src_low_rows[r])
+                            ? static_cast<int>(src_low_rows[r][kb])
+                            : static_cast<int>(q6k_detail::activationLowHalfSum(blk));
+                        const int sum1 = static_cast<int>(blk.sum_qs) - sum0;
+                        if (need_ds_bias)
+                        {
+                            dst_ds_bias0[s_off + static_cast<size_t>(r)] = -ds_center * sum0;
+                            dst_ds_bias1[s_off + static_cast<size_t>(r)] = -ds_center * sum1;
+                        }
+                        if (dst_f0 && dst_f1)
+                        {
+                            dst_f0[s_off + static_cast<size_t>(r)] = static_cast<float>(sum0);
+                            dst_f1[s_off + static_cast<size_t>(r)] = static_cast<float>(sum1);
+                        }
                     }
                 }
                 for (int r = m_tile; r < 6; ++r)
                 {
                     std::memset(a_kb + static_cast<size_t>(r) * 8u, 0, 32u);
                     dst_sa[s_off + static_cast<size_t>(r)] = 0.0f;
-                    if (dst_bias0)
-                        dst_bias0[s_off + static_cast<size_t>(r)] = 0;
-                    if (dst_bias1)
-                        dst_bias1[s_off + static_cast<size_t>(r)] = 0;
+                    if (dst_ss_bias)
+                        dst_ss_bias[s_off + static_cast<size_t>(r)] = 0;
+                    if (dst_ds_bias0)
+                        dst_ds_bias0[s_off + static_cast<size_t>(r)] = 0;
+                    if (dst_ds_bias1)
+                        dst_ds_bias1[s_off + static_cast<size_t>(r)] = 0;
                     if (dst_ssa)
                         dst_ssa[s_off + static_cast<size_t>(r)] = 0.0f;
                     if (dst_sf)
@@ -423,6 +435,48 @@ namespace llaminar2::cpu::native_quantised
                         dst_qf[s_off + static_cast<size_t>(r)] = {0.0f, 0.0f, 0.0f, 0.0f};
                 }
             }
+        }
+
+        /**
+         * @brief Pack one contiguous 6-row tile (`m_tile` in [1, 6]) of Q8_1 blocks into the
+         *        AVX-512 prepacked layout (`[kb][6][8]` + `[kb][6]` aux), zero-padding unused rows.
+         */
+        inline void packAVX512ContiguousTile(
+            const Q8_1Block *src_q8_tile,
+            const int16_t *src_low_tile,
+            const float *src_dr_tile,
+            int m_tile,
+            int k_blocks,
+            int ss_center,
+            int ds_center,
+            bool use_q5_sum,
+            int32_t *dst_a_q8,
+            float *dst_sa,
+            int32_t *dst_ss_bias,
+            int32_t *dst_ds_bias0,
+            int32_t *dst_ds_bias1,
+            float *dst_ssa,
+            float *dst_sf,
+            float *dst_f0,
+            float *dst_f1,
+            std::array<float, 4> *dst_qf) noexcept
+        {
+            const size_t kb_stride = static_cast<size_t>(k_blocks);
+            const Q8_1Block *q8_rows[6]{};
+            const int16_t *low_rows[6]{};
+            const float *dr_rows[6]{};
+            for (int r = 0; r < m_tile; ++r)
+            {
+                const size_t off = static_cast<size_t>(r) * kb_stride;
+                q8_rows[r] = src_q8_tile + off;
+                if (src_low_tile) low_rows[r] = src_low_tile + off;
+                if (src_dr_tile) dr_rows[r] = src_dr_tile + off;
+            }
+            packAVX512IndexedTile(
+                q8_rows, src_low_tile ? low_rows : nullptr, src_dr_tile ? dr_rows : nullptr,
+                m_tile, k_blocks, ss_center, ds_center, use_q5_sum,
+                dst_a_q8, dst_sa, dst_ss_bias, dst_ds_bias0, dst_ds_bias1,
+                dst_ssa, dst_sf, dst_f0, dst_f1, dst_qf);
         }
 
         /** @brief Minimum strip row count where unpacking into a 1-half panel beats direct AVX-512 GEMV. */
@@ -1962,10 +2016,9 @@ namespace llaminar2::cpu::native_quantised
                 (prepacked_a != nullptr &&
                  prepacked_a->a_q8 != nullptr &&
                  prepacked_a->sa != nullptr &&
-                 !prepacked_a->packed_dual_scale &&
                  prepacked_a->total_rows >= strip_rows &&
                  prepacked_a->k_blocks >= kb_range_end &&
-                 (Center == 0 || (prepacked_a->packed_center == Center && prepacked_a->bias0 != nullptr && prepacked_a->packed_q5_sum == UseQ5Sum)) &&
+                 (Center == 0 || (prepacked_a->ss_center == Center && prepacked_a->bias0 != nullptr && prepacked_a->packed_q5_sum == UseQ5Sum)) &&
                  (!need_ssa || prepacked_a->ssa != nullptr) &&
                  (!need_sf || prepacked_a->sf != nullptr));
 
@@ -3218,12 +3271,11 @@ namespace llaminar2::cpu::native_quantised
                 (prepacked_a != nullptr &&
                  prepacked_a->a_q8 != nullptr &&
                  prepacked_a->sa != nullptr &&
-                 prepacked_a->packed_dual_scale &&
                  prepacked_a->total_rows >= strip_rows &&
                  prepacked_a->k_blocks >= kb_range_end &&
-                 (Center == 0 || (prepacked_a->packed_center == Center &&
-                                  prepacked_a->bias0 != nullptr &&
-                                  prepacked_a->bias1 != nullptr)) &&
+                 (Center == 0 || (prepacked_a->ds_center == Center &&
+                                  prepacked_a->ds_bias0 != nullptr &&
+                                  prepacked_a->ds_bias1 != nullptr)) &&
                  (ExtraKind != DualScaleExtraKind::Q2KEmin ||
                   (prepacked_a->f0 != nullptr && prepacked_a->f1 != nullptr)) &&
                  (ExtraKind != DualScaleExtraKind::IQ1MSigns || prepacked_a->qf != nullptr));
@@ -3357,10 +3409,10 @@ namespace llaminar2::cpu::native_quantised
                                 const auto *a_t = reinterpret_cast<const int32_t (*)[6][8]>(prepacked_a->a_q8 + blk_off * 48u);
                                 const auto *sa_t = reinterpret_cast<const float (*)[6]>(prepacked_a->sa + blk_off * 6u);
                                 const auto *b0_t = (Center != 0)
-                                    ? reinterpret_cast<const int32_t (*)[6]>(prepacked_a->bias0 + blk_off * 6u)
+                                    ? reinterpret_cast<const int32_t (*)[6]>(prepacked_a->ds_bias0 + blk_off * 6u)
                                     : nullptr;
                                 const auto *b1_t = (Center != 0)
-                                    ? reinterpret_cast<const int32_t (*)[6]>(prepacked_a->bias1 + blk_off * 6u)
+                                    ? reinterpret_cast<const int32_t (*)[6]>(prepacked_a->ds_bias1 + blk_off * 6u)
                                     : nullptr;
                                 const auto *f0_t = (ExtraKind == DualScaleExtraKind::Q2KEmin)
                                     ? reinterpret_cast<const float (*)[6]>(prepacked_a->f0 + blk_off * 6u)
@@ -3550,14 +3602,16 @@ namespace llaminar2::cpu::native_quantised
             const int16_t *const *low_sum_ptrs = nullptr,
             const float *const *scale_ptrs = nullptr,
             int kb_range_start = 0,
-            int cols_in_chunk = kPanelChunkCols) noexcept
+            int cols_in_chunk = kPanelChunkCols,
+            const PrepackedAVX512InputView *prepacked_a = nullptr) noexcept
         {
             if (strip_rows <= 0 || cols_in_chunk <= 0)
                 return true;
             return dispatchCodebookHalfBandEngineAVX512(
                 packed, row_ptrs, strip_rows, out_buf, nullptr, 0, nullptr,
                 chunk, kb_range_start, k_blocks, k_tiles, bpt, cols_in_chunk,
-                low_sum_ptrs, scale_ptrs, /*use_nt_store=*/false);
+                low_sum_ptrs, scale_ptrs, /*use_nt_store=*/false,
+                nullptr, nullptr, nullptr, nullptr, prepacked_a);
         }
 
         /**
@@ -3571,7 +3625,8 @@ namespace llaminar2::cpu::native_quantised
             int chunk,
             int kb_start,
             int kb_end,
-            int cols_in_chunk = kPanelChunkCols) noexcept
+            int cols_in_chunk = kPanelChunkCols,
+            const PrepackedAVX512InputView *prepacked_a = nullptr) noexcept
         {
             const int k_span = kb_end - kb_start;
             if (strip_rows <= 0 || cols_in_chunk <= 0)
@@ -3585,7 +3640,7 @@ namespace llaminar2::cpu::native_quantised
             return dispatchCodebookHalfBandEngineAVX512(
                 packed, row_ptrs, strip_rows, out_buf, nullptr, 0, nullptr,
                 chunk, kb_start, k_span, /*k_tiles=*/1, /*bpt=*/k_span, cols_in_chunk,
-                nullptr, nullptr, /*use_nt_store=*/false);
+                nullptr, nullptr, /*use_nt_store=*/false, nullptr, nullptr, nullptr, nullptr, prepacked_a);
         }
 
         /**

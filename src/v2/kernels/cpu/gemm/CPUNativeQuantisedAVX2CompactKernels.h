@@ -1952,7 +1952,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
 
             const int first = (Tree == Reduction::OrderedPartitions) ? begin + partition * blocks_per_partition : begin;
             const int last = (Tree == Reduction::OrderedPartitions) ? std::min(first + blocks_per_partition, end) : end;
-            const uint8_t *const tail_next = (partition + 1 == partition_count) ? next_chunk_data : nullptr;
+            const uint8_t *const tail_next = next_chunk_data;
 
             auto dispatch = [&]<bool UseT1, bool UseGather>() noexcept {
                 compactRowsPartitionAVX2<OrderedNaN, Codebook, Rows, UseT1, UseGather>(

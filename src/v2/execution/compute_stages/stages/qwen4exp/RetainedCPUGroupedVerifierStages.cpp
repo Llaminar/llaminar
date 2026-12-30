@@ -21,6 +21,7 @@
  * preserving exact 0-ULP serial-M1 decode arithmetic.
  */
 #include "RetainedCPUGroupedVerifierStages.h"
+#include "RetainedCPUMoEHelpers.h"
 
 #include "collective/ITPContext.h"
 #include "execution/compute_stages/ProjectionRowWorkBinding.h"
@@ -52,6 +53,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGroupedMoEPrepack.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedScalarReference.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedTileConfig.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
@@ -741,6 +743,21 @@ namespace
         }
 #endif
 
+        cpu::native_quantised::grouped_moe_prepack::GroupedPrepackViewStorage bundle_pre_storage{};
+        cpu::native_quantised::grouped_moe_prepack::GroupedPrepackViews bundle_pre{};
+        bool use_bundle_pre = false;
+        const int chunks_per_worker = (total_chunks + workers - 1) / workers;
+        if (chunks_per_worker >= 2 && num_descs <= 8 && live_rows >= 4)
+        {
+            const CPUNativeQuantisedPackedWeights *w_ptrs[8]{};
+            for (int p = 0; p < num_descs; ++p)
+                w_ptrs[p] = descs[p].packed;
+            thread_local cpu::native_quantised::grouped_moe_prepack::GroupedPrepackBuffer tl_bundle_prepack;
+            bundle_pre = tl_bundle_prepack.tryPackBundle(
+                w_ptrs, num_descs, row_ptrs, live_rows, bpr, chunks_per_worker, isa, bundle_pre_storage);
+            use_bundle_pre = true;
+        }
+
 #pragma omp for schedule(static) nowait
         for (int gc = 0; gc < total_chunks; ++gc)
         {
@@ -755,7 +772,8 @@ namespace
             alignas(64) float out_buf[kMaxVerifierRows][64];
             CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
                 *d.packed, row_ptrs, live_rows, out_buf, local_chunk, cols,
-                k_tiles[static_cast<size_t>(p)], bpts[static_cast<size_t>(p)], isa);
+                k_tiles[static_cast<size_t>(p)], bpts[static_cast<size_t>(p)], isa,
+                use_bundle_pre ? &bundle_pre : nullptr);
             for (int r = 0; r < live_rows; ++r)
             {
                 std::memcpy(
@@ -796,9 +814,15 @@ namespace
                 proj.fp_weight_type == TensorType::FP16 && rounded_a_rows != nullptr)
             {
                 const int total = live_rows * K;
+                constexpr int kRoundBlk = 64;
+                const int n_blks = (total + kRoundBlk - 1) / kRoundBlk;
 #pragma omp for schedule(static) nowait
-                for (int idx = 0; idx < total; ++idx)
-                    rounded_a_rows[idx] = fp16_to_fp32(fp32_to_fp16(input_ptr[idx]));
+                for (int b = 0; b < n_blks; ++b)
+                {
+                    const int s = b * kRoundBlk;
+                    gemm::round_fp32_to_fp16_rne_as_fp32_range(
+                        input_ptr, rounded_a_rows, s, std::min(s + kRoundBlk, total), isa);
+                }
                 cpu::retainedTeamBarrier();
 #pragma omp for schedule(static) nowait
                 for (int col = 0; col < N; ++col)
@@ -1046,7 +1070,7 @@ namespace
                 }
             }
         }
-        OMP_SINGLE([&]() {
+        OMP_SINGLE_SERIALIZED([&]() {
             const bool ok_call = proj.engine->multiply_tensor(
                 input_tensor, output_tensor, live_rows, N, K, proj.transpose_b,
                 1.0f, 0.0f, nullptr, nullptr, -1, workspace);
@@ -1084,9 +1108,15 @@ namespace
             p0.fp_weight_type == TensorType::FP16 && rounded_a_rows != nullptr)
         {
             const int total = live_rows * K;
+            constexpr int kRoundBlk = 64;
+            const int n_blks = (total + kRoundBlk - 1) / kRoundBlk;
 #pragma omp for schedule(static) nowait
-            for (int idx = 0; idx < total; ++idx)
-                rounded_a_rows[idx] = fp16_to_fp32(fp32_to_fp16(input_ptr[idx]));
+            for (int b = 0; b < n_blks; ++b)
+            {
+                const int s = b * kRoundBlk;
+                gemm::round_fp32_to_fp16_rne_as_fp32_range(
+                    input_ptr, rounded_a_rows, s, std::min(s + kRoundBlk, total), isa);
+            }
             cpu::retainedTeamBarrier();
 #pragma omp for schedule(static) nowait
             for (int col = 0; col < total_n; ++col)
@@ -1763,6 +1793,9 @@ namespace
                         // Overlapped K-partitioned multi-row hc_down + optional Q8/FP32 hc_inject.
                         const bool inject_is_q8 = inject_params_ && share_norm_q8 && inject_.n <= 64;
                         const int extra_inj_task = inject_is_q8 ? 1 : 0;
+#if LLAMINAR_COMPILED_WITH_AMX
+                        cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard gv_hc_amx_guard;
+#endif
 #pragma omp for schedule(static, 1) nowait
                         for (int task = 0; task < total_down_tasks + extra_inj_task; ++task)
                         {
@@ -2835,7 +2868,57 @@ namespace
                     }
                 }
 
-                // 4. In-team merged-QKV GDNRecurrence + shared checkpoint snapshots (0 forks, 0 mallocs!).
+                // 4+5. In-team merged-QKV GDNRecurrence + fused per-head GatedRMSNorm + out_proj_q8_!
+                const bool fuse_out_q8 =
+                    out_proj_.isSingleQ8Native() && (r.gn_norm_dim % 64) == 0 &&
+                    out_proj_.k == static_cast<int>(r.gn_feature_dim);
+                const auto out_policy = fuse_out_q8
+                    ? out_proj_.native_engine->packedWeights().numerical_policy
+                    : CPUProjectionNumericalPolicy::BackendNative;
+                const int bpr_out = out_proj_.k / 32;
+                const bool fuse_gn_into_gdn =
+                    (r.gn_groups == decl_.rec.n_heads) &&
+                    (r.gn_norm_dim == static_cast<size_t>(decl_.rec.d_v)) &&
+                    (r.gn_feature_dim == static_cast<size_t>(decl_.rec.n_heads) * static_cast<size_t>(decl_.rec.d_v));
+
+                struct FusedVerifierPostHeadCtx
+                {
+                    const TeamResolved *r;
+                    const CPUVerifierGDNDecl *decl;
+                    Q8_1Block *out_q8;
+                    int live;
+                    int bpr_out;
+                    bool fuse_out_q8;
+                    CPUProjectionNumericalPolicy out_policy;
+                };
+                FusedVerifierPostHeadCtx post_ctx{
+                    &r, &decl_, out_proj_q8_.data(), live, bpr_out, fuse_out_q8, out_policy};
+                auto post_head_cb = [](int head, void *user_ctx) {
+                    const auto *ctx = static_cast<const FusedVerifierPostHeadCtx *>(user_ctx);
+                    const auto &tr = *ctx->r;
+                    const size_t off = static_cast<size_t>(head) * tr.gn_norm_dim;
+                    const size_t pairs = tr.gn_norm_dim / 64u;
+                    for (int row = 0; row < ctx->live; ++row)
+                    {
+                        const size_t row_off = static_cast<size_t>(row) * tr.gn_feature_dim;
+                        float *x_ptr = tr.rec_out + row_off + off;
+                        applyCPUGatedRMSNormGroup(
+                            tr.rec_out + row_off, tr.proj_out_ptrs[1] + row_off, tr.gn_gamma, tr.rec_out + row_off,
+                            off, tr.gn_norm_dim, tr.gn_gamma_period,
+                            ctx->decl->norm.eps, ctx->decl->norm.subtract_one, ctx->decl->norm.gate_activation);
+                        if (ctx->fuse_out_q8)
+                        {
+                            Q8_1Block *q8_dst = ctx->out_q8 +
+                                static_cast<size_t>(row) * static_cast<size_t>(ctx->bpr_out) + (off / 32u);
+                            for (size_t p = 0; p < pairs; ++p)
+                            {
+                                cpu::native_quantised::quantizeTwoActivationBlocks(
+                                    x_ptr + p * 64u, q8_dst[p * 2u], q8_dst[p * 2u + 1u], ctx->out_policy);
+                            }
+                        }
+                    }
+                };
+
                 if (ok.load(std::memory_order_relaxed))
                 {
                     const int nkh = decl_.rec.n_k_heads > 0 ? decl_.rec.n_k_heads : decl_.rec.n_heads;
@@ -2845,49 +2928,46 @@ namespace
                             r.a_log, r.dt_bias, r.rec_out, r.rec_state,
                             live, nkh, decl_.rec.n_heads, decl_.rec.d_k, decl_.rec.d_v,
                             decl_.rec.global_v_head_offset, decl_.rec.use_qk_l2norm,
-                            r.rec_snap_slots, r.rec_snap_stride, r.rec_snap_rows))
+                            r.rec_snap_slots, r.rec_snap_stride, r.rec_snap_rows,
+                            fuse_gn_into_gdn ? post_head_cb : nullptr,
+                            fuse_gn_into_gdn ? &post_ctx : nullptr))
                     {
                         ok.store(false, std::memory_order_relaxed);
                     }
                 }
 
-                // 5. Fused GatedRMSNorm + out_proj_q8_ quantization across (row, group) -> ssm_out!
+                // Fallback unfused GatedRMSNorm + out_proj_q8_ when gn_groups != n_heads, then ssm_out!
                 if (ok.load(std::memory_order_relaxed))
                 {
-                    const bool fuse_out_q8 =
-                        out_proj_.isSingleQ8Native() && (r.gn_norm_dim % 64) == 0 &&
-                        out_proj_.k == static_cast<int>(r.gn_feature_dim);
-                    const auto out_policy = fuse_out_q8
-                        ? out_proj_.native_engine->packedWeights().numerical_policy
-                        : CPUProjectionNumericalPolicy::BackendNative;
-                    const int bpr_out = out_proj_.k / 32;
-                    const int total_groups = live * r.gn_groups;
-#pragma omp for schedule(static) nowait
-                    for (int rg = 0; rg < total_groups; ++rg)
+                    if (!fuse_gn_into_gdn)
                     {
-                        const int row = rg / r.gn_groups;
-                        const int g = rg % r.gn_groups;
-                        const size_t row_off = static_cast<size_t>(row) * r.gn_feature_dim;
-                        const size_t off = static_cast<size_t>(g) * r.gn_norm_dim;
-                        float *x_ptr = r.rec_out + row_off + off;
-                        const float *z_ptr = r.proj_out_ptrs[1] + row_off + off;
-                        applyCPUGatedRMSNormGroup(
-                            r.rec_out + row_off, r.proj_out_ptrs[1] + row_off, r.gn_gamma, r.rec_out + row_off,
-                            off, r.gn_norm_dim, r.gn_gamma_period,
-                            decl_.norm.eps, decl_.norm.subtract_one, decl_.norm.gate_activation);
-                        if (fuse_out_q8)
+                        const int total_groups = live * r.gn_groups;
+#pragma omp for schedule(static) nowait
+                        for (int rg = 0; rg < total_groups; ++rg)
                         {
-                            Q8_1Block *q8_dst = out_proj_q8_.data() +
-                                static_cast<size_t>(row) * static_cast<size_t>(bpr_out) + (off / 32u);
-                            const size_t pairs = r.gn_norm_dim / 64u;
-                            for (size_t p = 0; p < pairs; ++p)
+                            const int row = rg / r.gn_groups;
+                            const int g = rg % r.gn_groups;
+                            const size_t row_off = static_cast<size_t>(row) * r.gn_feature_dim;
+                            const size_t off = static_cast<size_t>(g) * r.gn_norm_dim;
+                            float *x_ptr = r.rec_out + row_off + off;
+                            applyCPUGatedRMSNormGroup(
+                                r.rec_out + row_off, r.proj_out_ptrs[1] + row_off, r.gn_gamma, r.rec_out + row_off,
+                                off, r.gn_norm_dim, r.gn_gamma_period,
+                                decl_.norm.eps, decl_.norm.subtract_one, decl_.norm.gate_activation);
+                            if (fuse_out_q8)
                             {
-                                cpu::native_quantised::quantizeTwoActivationBlocks(
-                                    x_ptr + p * 64u, q8_dst[p * 2u], q8_dst[p * 2u + 1u], out_policy);
+                                Q8_1Block *q8_dst = out_proj_q8_.data() +
+                                    static_cast<size_t>(row) * static_cast<size_t>(bpr_out) + (off / 32u);
+                                const size_t pairs = r.gn_norm_dim / 64u;
+                                for (size_t p = 0; p < pairs; ++p)
+                                {
+                                    cpu::native_quantised::quantizeTwoActivationBlocks(
+                                        x_ptr + p * 64u, q8_dst[p * 2u], q8_dst[p * 2u + 1u], out_policy);
+                                }
                             }
                         }
+                        cpu::retainedTeamBarrier();
                     }
-                    cpu::retainedTeamBarrier();
 
                     if (out_proj_.isSingleQ8Native())
                     {
@@ -3594,7 +3674,7 @@ namespace
                     }
                     else
                     {
-                        OMP_SINGLE([&]() {
+                        OMP_SINGLE_SERIALIZED([&]() {
                             if (!fallback_kv_append_stage_.execute(ctx))
                                 ok.store(false, std::memory_order_relaxed);
                         });
@@ -3893,14 +3973,26 @@ namespace
                 expert_offsets_.assign(static_cast<size_t>(rt.num_experts), 0);
                 expert_cursors_.assign(static_cast<size_t>(rt.num_experts), 0);
 
-                routed_gate_native_.resize(static_cast<size_t>(rt.num_experts), nullptr);
-                routed_up_native_.resize(static_cast<size_t>(rt.num_experts), nullptr);
-                routed_down_native_.resize(static_cast<size_t>(rt.num_experts), nullptr);
-                for (size_t e = 0; e < static_cast<size_t>(rt.num_experts); ++e)
+                ssd_routed_ = (rt.cpu_expert_storage_cache != nullptr &&
+                               rt.layer_idx >= 0 &&
+                               rt.cpu_expert_storage_cache->managesLayer(rt.layer_idx));
+                if (ssd_routed_)
                 {
-                    routed_gate_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_gate_gemm[e]);
-                    routed_up_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_up_gemm[e]);
-                    routed_down_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_down_gemm[e]);
+                    ssd_sub_router_row_indices_.resize(max_routes);
+                    ssd_routing_ints_.resize(max_routes);
+                    ssd_unique_experts_.reserve(max_active_experts);
+                }
+                else
+                {
+                    routed_gate_native_.resize(static_cast<size_t>(rt.num_experts), nullptr);
+                    routed_up_native_.resize(static_cast<size_t>(rt.num_experts), nullptr);
+                    routed_down_native_.resize(static_cast<size_t>(rt.num_experts), nullptr);
+                    for (size_t e = 0; e < static_cast<size_t>(rt.num_experts); ++e)
+                    {
+                        routed_gate_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_gate_gemm[e]);
+                        routed_up_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_up_gemm[e]);
+                        routed_down_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_down_gemm[e]);
+                    }
                 }
             }
         }
@@ -3948,7 +4040,7 @@ namespace
 
         CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
         {
-            return CPURetainedTeamMode::CollectiveTeam;
+            return ssd_routed_ ? CPURetainedTeamMode::None : CPURetainedTeamMode::CollectiveTeam;
         }
 
         void prepareForRetainedTeam(IDeviceContext *ctx) override
@@ -3987,6 +4079,7 @@ namespace
             // this is the exact serial M=1 fusion contract (RetainedCPUFFNStage). Other
             // shared-input policies keep the separate shared expert to stay byte-identical.
             r.fuse_shared_into_routed =
+                !ssd_routed_ &&
                 decl_.routed.has_value() && r.shared_all_native &&
                 r.sh_inter == decl_.routed->expert_intermediate &&
                 r.shared_in_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
@@ -4022,13 +4115,70 @@ namespace
             const auto &rt = decl_.router;
             const auto &sh = decl_.shared;
 
+            Q8_1Block *router_q8_dst = router_q8_local_.data();
+            if (!decl_.routed.has_value() && team_cpu_moe_kernel_)
+                if (Q8_1Block *pub = team_cpu_moe_kernel_->routerQ8HiddenDestination(live, r.d_model))
+                    router_q8_dst = pub;
+
+            CpuRoutedExpertStorageCache::SplitExpertAcquisition ssd_wave0_split{};
+            size_t ssd_wave0_end = 0;
+            bool ssd_has_wave0_hits = false;
+            bool ssd_has_more_work = false;
+
+            auto run_route_fold_in_team = [&]() {
+                // Weighted route accumulation (ascending k = 0..top_k-1) + SharedExpertGate in 64-float strips!
+                constexpr int kStrip = 64;
+                const int n_strips = (r.d_model + kStrip - 1) / kStrip;
+                const int total_strips = live * n_strips;
+#pragma omp for schedule(static) nowait
+                for (int t = 0; t < total_strips; ++t)
+                {
+                    const int row = t / n_strips;
+                    const int s = t % n_strips;
+                    const int off = s * kStrip;
+                    const int len = std::min(kStrip, r.d_model - off);
+                    float *rout = r.routed_out + static_cast<size_t>(row) * static_cast<size_t>(r.d_model) + off;
+                    const size_t base_slot = static_cast<size_t>(row * r.top_k);
+                    const bool has_shared = (r.shared_gate_inp_ptr && r.combined_out);
+                    float *sh_out = has_shared
+                        ? (r.shared_out_ptr + static_cast<size_t>(row) * static_cast<size_t>(r.d_model) + off)
+                        : nullptr;
+                    float *comb_out = has_shared
+                        ? (r.combined_out + static_cast<size_t>(row) * static_cast<size_t>(r.d_model) + off)
+                        : nullptr;
+                    const float sg = has_shared ? shared_gate_scalars_[static_cast<size_t>(row)] : 0.0f;
+                    if (r.top_k <= 16)
+                    {
+                        const float *route_ptrs[16];
+                        for (int k = 0; k < r.top_k; ++k)
+                        {
+                            route_ptrs[k] = routed_down_bank_.data() +
+                                            (base_slot + static_cast<size_t>(k)) * static_cast<size_t>(r.d_model) + off;
+                        }
+                        cpu::qwen4exp_moe::fusedWeightedRouteFoldAndSharedGateSlice(
+                            route_ptrs, r.out_wt_ptr + base_slot, r.top_k,
+                            rout, sh_out, comb_out, sg, len, r.isa);
+                    }
+                    else
+                    {
+                        std::fill_n(rout, len, 0.0f);
+                        for (int k = 0; k < r.top_k; ++k)
+                        {
+                            const size_t slot = base_slot + static_cast<size_t>(k);
+                            const float w = r.out_wt_ptr[slot];
+                            const float *src = routed_down_bank_.data() + slot * static_cast<size_t>(r.d_model) + off;
+                            primitives::vec_axpy(rout, src, w, len);
+                        }
+                        if (has_shared)
+                            applySharedGateAddSlice(sh_out, rout, comb_out, sg, len, r.isa);
+                    }
+                }
+                cpu::retainedTeamBarrier();
+            };
+
             auto run_team = [&]() {
                 cpu::RetainedTeamBarrierScope bar_scope(this);
                 // 1. HC prefix (+ fused router_q8_ & shared_in_q8_ quantization in L1d).
-                Q8_1Block *router_q8_dst = router_q8_local_.data();
-                if (!decl_.routed.has_value() && team_cpu_moe_kernel_)
-                    if (Q8_1Block *pub = team_cpu_moe_kernel_->routerQ8HiddenDestination(live, r.d_model))
-                        router_q8_dst = pub;
 
                 const bool need_separate_shared_q8 =
                     r.shared_all_native && r.shared_in_policy != CPUProjectionNumericalPolicy::GPUAlignedExpert;
@@ -4256,7 +4406,7 @@ namespace
                         }
                         else
                         {
-                            // Parallel scatter + softmax + top-k per row across `live` rows!
+                            // Parallel scatter + softmax + top-k + shared-gate scalar per row across `live` rows!
 #pragma omp for schedule(static) nowait
                             for (int row = 0; row < live; ++row)
                             {
@@ -4271,6 +4421,14 @@ namespace
                                 }
                                 finalizeRowRouting(row, row_logits, r.num_experts, r.top_k, rt.norm_topk_prob,
                                                    r.out_idx_ptr, r.out_wt_ptr);
+                                if (r.shared_gate_inp_ptr && r.combined_out)
+                                {
+                                    const float logit = primitives::vec_dot(
+                                        r.shared_gate_inp_ptr,
+                                        r.mixed_ptr + static_cast<size_t>(row) * static_cast<size_t>(r.d_model),
+                                        r.d_model);
+                                    shared_gate_scalars_[static_cast<size_t>(row)] = 1.0f / (1.0f + std::exp(-logit));
+                                }
                             }
                             cpu::retainedTeamBarrier();
                         }
@@ -4283,6 +4441,14 @@ namespace
                             float *row_logits = router_logits_.data() + static_cast<size_t>(row) * static_cast<size_t>(r.num_experts);
                             finalizeRowRouting(row, row_logits, r.num_experts, r.top_k, rt.norm_topk_prob,
                                                r.out_idx_ptr, r.out_wt_ptr);
+                            if (r.shared_gate_inp_ptr && r.combined_out)
+                            {
+                                const float logit = primitives::vec_dot(
+                                    r.shared_gate_inp_ptr,
+                                    r.mixed_ptr + static_cast<size_t>(row) * static_cast<size_t>(r.d_model),
+                                    r.d_model);
+                                shared_gate_scalars_[static_cast<size_t>(row)] = 1.0f / (1.0f + std::exp(-logit));
+                            }
                         }
                         cpu::retainedTeamBarrier();
                     }
@@ -4321,7 +4487,14 @@ namespace
                                     rt.layer_idx, std::span<const int>(wave.data(), wave_count));
                         }
                         if (decl_.routed)
-                            prepareActiveMoEPlanOnMaster(live, r, router_q8_dst, ok);
+                        {
+                            if (ssd_routed_)
+                                prepareSSDGroupedVerifierWave0OnMaster(
+                                    live, r, router_q8_dst, ssd_wave0_split, ssd_wave0_end,
+                                    ssd_has_wave0_hits, ssd_has_more_work, ok);
+                            else
+                                prepareActiveMoEPlanOnMaster(live, r, router_q8_dst, ok);
+                        }
                     }
                     cpu::retainedTeamBarrier();
                 }
@@ -4418,71 +4591,118 @@ namespace
                 {
                     const int bpr_dm = (r.d_model + 31) / 32;
                     const int bpr_inter = (decl_.routed->expert_intermediate + 31) / 32;
-                    if (!CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
-                            moe_scratch_,
-                            router_q8_dst,
-                            bpr_dm,
-                            std::span<const int>(router_row_indices_.data(), static_cast<size_t>(active_total_routes_)),
-                            routed_act_q8_.data(),
-                            bpr_inter,
-                            std::span<const CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc>(
-                                active_down_descs_.data(), active_expert_count_),
-                            decl_.routed->swiglu_activation.operandLimit()))
+                    const int *ridx_ptr = ssd_routed_ ? ssd_sub_router_row_indices_.data() : router_row_indices_.data();
+                    if (!ssd_routed_ || ssd_has_wave0_hits)
                     {
-                        ok.store(false, std::memory_order_relaxed);
-                    }
-                    else
-                    {
-                        // Compute per-row shared gate scalar (exact sigmoid(dot(mixed[r], shared_gate_inp))).
-                        if (r.shared_gate_inp_ptr && r.combined_out)
+                        if (!CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
+                                moe_scratch_,
+                                router_q8_dst,
+                                bpr_dm,
+                                std::span<const int>(ridx_ptr, static_cast<size_t>(active_total_routes_)),
+                                routed_act_q8_.data(),
+                                bpr_inter,
+                                std::span<const CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc>(
+                                    active_down_descs_.data(), active_expert_count_),
+                                decl_.routed->swiglu_activation.operandLimit()))
                         {
-#pragma omp for schedule(static) nowait
-                            for (int row = 0; row < live; ++row)
-                            {
-                                // Exact M=1 shared-gate arithmetic: vec_dot(shared_gate_inp, mixed).
-                                const float logit = primitives::vec_dot(
-                                    r.shared_gate_inp_ptr,
-                                    r.mixed_ptr + static_cast<size_t>(row) * static_cast<size_t>(r.d_model),
-                                    r.d_model);
-                                shared_gate_scalars_[static_cast<size_t>(row)] = 1.0f / (1.0f + std::exp(-logit));
-                            }
-                            cpu::retainedTeamBarrier();
+                            ok.store(false, std::memory_order_relaxed);
                         }
-
-                        // Weighted route accumulation (ascending k = 0..top_k-1) + SharedExpertGate in 64-float strips!
-                        constexpr int kStrip = 64;
-                        const int n_strips = (r.d_model + kStrip - 1) / kStrip;
-                        const int total_strips = live * n_strips;
-#pragma omp for schedule(static) nowait
-                        for (int t = 0; t < total_strips; ++t)
-                        {
-                            const int row = t / n_strips;
-                            const int s = t % n_strips;
-                            const int off = s * kStrip;
-                            const int len = std::min(kStrip, r.d_model - off);
-                            float *rout = r.routed_out + static_cast<size_t>(row) * static_cast<size_t>(r.d_model) + off;
-                            std::fill_n(rout, len, 0.0f);
-                            for (int k = 0; k < r.top_k; ++k)
-                            {
-                                const size_t slot = static_cast<size_t>(row * r.top_k + k);
-                                const float w = r.out_wt_ptr[slot];
-                                const float *src = routed_down_bank_.data() + slot * static_cast<size_t>(r.d_model) + off;
-                                primitives::vec_axpy(rout, src, w, len);
-                            }
-                            if (r.shared_gate_inp_ptr && r.combined_out)
-                            {
-                                applySharedGateAddSlice(
-                                    r.shared_out_ptr + static_cast<size_t>(row) * static_cast<size_t>(r.d_model) + off,
-                                    rout,
-                                    r.combined_out + static_cast<size_t>(row) * static_cast<size_t>(r.d_model) + off,
-                                    shared_gate_scalars_[static_cast<size_t>(row)], len, r.isa);
-                            }
-                        }
-                        cpu::retainedTeamBarrier();
                     }
+                    if (ok.load(std::memory_order_relaxed) && (!ssd_routed_ || !ssd_has_more_work))
+                        run_route_fold_in_team();
                 }
             };
             OMP_LAYER_PARALLEL(run_team(););
+
+            if (ssd_routed_ && decl_.routed)
+            {
+                ssd_wave0_split.ready_hits.release();
+                if (ok.load(std::memory_order_relaxed) && ssd_has_more_work)
+                {
+                    const auto &rp = *decl_.routed;
+                    const int bpr_dm = (r.d_model + 31) / 32;
+                    const int bpr_inter = (rp.expert_intermediate + 31) / 32;
+                    const int workers = std::max(1, omp_get_max_threads());
+                    auto run_ssd_subwave = [&](std::span<const PinnedRoutedExpertTriple> triples, bool is_final) {
+                        const bool have_triples = !triples.empty();
+                        if (have_triples && !prepareSSDGroupedVerifierSubwavePlan(triples, live, r, router_q8_dst, workers))
+                        {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                        OMP_LAYER_PARALLEL({
+                            cpu::RetainedTeamBarrierScope bar_scope(&moe_scratch_);
+                            if (have_triples && active_expert_count_ > 0)
+                            {
+                                if (!CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
+                                        moe_scratch_,
+                                        router_q8_dst,
+                                        bpr_dm,
+                                        std::span<const int>(ssd_sub_router_row_indices_.data(),
+                                                             static_cast<size_t>(active_total_routes_)),
+                                        routed_act_q8_.data(),
+                                        bpr_inter,
+                                        std::span<const CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc>(
+                                            active_down_descs_.data(), active_expert_count_),
+                                        rp.swiglu_activation.operandLimit()))
+                                {
+                                    ok.store(false, std::memory_order_relaxed);
+                                }
+                            }
+                            if (is_final && ok.load(std::memory_order_relaxed))
+                                run_route_fold_in_team();
+                        });
+                    };
+
+                    const bool wave0_is_last = (ssd_wave0_end >= ssd_unique_experts_.size());
+                    while (ok.load(std::memory_order_relaxed) && !ssd_wave0_split.pending_misses.empty())
+                    {
+                        auto sub = ssd_wave0_split.pending_misses.waitNextBatch(4u, 16u);
+                        const bool is_final = wave0_is_last && ssd_wave0_split.pending_misses.empty();
+                        run_ssd_subwave(sub.experts(), is_final);
+                        sub.release();
+                    }
+
+                    const size_t max_pin = std::max<size_t>(
+                        1u, rp.cpu_expert_storage_cache->maxBatchPinSlots(rp.layer_idx));
+                    const bool exact_pf = rp.cpu_expert_storage_cache->geometry().policy().exactPrefetchEnabled();
+                    for (size_t wb = ssd_wave0_end; ok.load(std::memory_order_relaxed) && wb < ssd_unique_experts_.size(); wb += max_pin)
+                    {
+                        rp.cpu_expert_storage_cache->recordWaveSplit();
+                        const size_t we = std::min(ssd_unique_experts_.size(), wb + max_pin);
+                        const bool is_last_outer = (we >= ssd_unique_experts_.size());
+                        auto ws = rp.cpu_expert_storage_cache->acquireLayerExpertsSplit(
+                            rp.layer_idx,
+                            std::span<const int>(ssd_unique_experts_.data() + wb, we - wb),
+                            CpuRoutedExpertAccessPhase::Verifier);
+                        if (exact_pf && !is_last_outer)
+                        {
+                            const size_t nwe = std::min(ssd_unique_experts_.size(), we + max_pin);
+                            rp.cpu_expert_storage_cache->prefetchExact(
+                                rp.layer_idx,
+                                std::span<const int>(ssd_unique_experts_.data() + we, nwe - we));
+                        }
+                        else if (is_last_outer && r.mixed_ptr)
+                        {
+                            rp.cpu_expert_storage_cache->prefetchSpeculativeFromHidden(
+                                rp.layer_idx + 1, r.mixed_ptr, live, r.d_model);
+                        }
+                        if (!ws.ready_hits.empty())
+                        {
+                            const bool is_final = is_last_outer && ws.pending_misses.empty();
+                            run_ssd_subwave(ws.ready_hits.experts(), is_final);
+                            ws.ready_hits.release();
+                        }
+                        while (ok.load(std::memory_order_relaxed) && !ws.pending_misses.empty())
+                        {
+                            auto sub = ws.pending_misses.waitNextBatch(4u, 16u);
+                            const bool is_final = is_last_outer && ws.pending_misses.empty();
+                            run_ssd_subwave(sub.experts(), is_final);
+                            sub.release();
+                        }
+                    }
+                }
+            }
             return ok.load(std::memory_order_relaxed);
         }
 
@@ -4682,6 +4902,167 @@ namespace
             }
         }
 
+        bool prepareSSDGroupedVerifierSubwavePlan(
+            std::span<const PinnedRoutedExpertTriple> triples,
+            int live,
+            const TeamResolved &r,
+            const Q8_1Block *router_q8_dst,
+            int workers)
+        {
+            const auto &rp = *decl_.routed;
+            const int inter = rp.expert_intermediate;
+            const int bpr_inter = (inter + 31) / 32;
+            const int routed_routes = live * r.top_k;
+            using Desc = CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
+
+            size_t ae = 0;
+            int sub_route_cursor = 0;
+            for (const auto &triple : triples)
+            {
+                const int e = triple.expert_id;
+                if (e < 0 || e >= r.num_experts)
+                    return false;
+                const int cnt = expert_counts_[static_cast<size_t>(e)];
+                if (cnt <= 0)
+                    continue;
+                auto *g_eng = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.gate);
+                auto *u_eng = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.up);
+                auto *d_eng = dynamic_cast<CPUNativeQuantisedGemmKernel *>(triple.down);
+                if (!g_eng || !u_eng || !d_eng)
+                    return false;
+
+                const int begin = expert_offsets_[static_cast<size_t>(e)];
+                for (int i = 0; i < cnt; ++i)
+                {
+                    ssd_sub_router_row_indices_[static_cast<size_t>(sub_route_cursor + i)] =
+                        router_row_indices_[static_cast<size_t>(begin + i)];
+                }
+                active_gate_up_descs_[2u * ae] = Desc{
+                    .kernel = g_eng,
+                    .input_q8 = router_q8_dst,
+                    .output = nullptr,
+                    .rows = cnt, .n = inter, .ldc = inter};
+                active_gate_up_descs_[2u * ae + 1u] = Desc{
+                    .kernel = u_eng,
+                    .input_q8 = router_q8_dst,
+                    .output = nullptr,
+                    .rows = cnt, .n = inter, .ldc = inter};
+                active_down_descs_[ae] = Desc{
+                    .kernel = d_eng,
+                    .input_q8 = routed_act_q8_.data() + static_cast<size_t>(sub_route_cursor) * static_cast<size_t>(bpr_inter),
+                    .output = routed_down_bank_.data(),
+                    .rows = cnt, .n = r.d_model, .ldc = r.d_model,
+                    .output_rows = cpu::native_quantised::CPUProjectionOutputRows::indexed(
+                        std::span<float>(routed_down_bank_.data(),
+                                         static_cast<size_t>(routed_routes) * static_cast<size_t>(r.d_model)),
+                        r.d_model, r.d_model,
+                        std::span<const int>(down_dest_row_indices_.data() + begin, static_cast<size_t>(cnt)))};
+                sub_route_cursor += cnt;
+                ++ae;
+            }
+            active_expert_count_ = ae;
+            active_total_routes_ = sub_route_cursor;
+            if (ae == 0)
+                return true;
+            return CPUNativeQuantisedGemmKernel::prepare_moe_grouped_verifier_plan(
+                moe_scratch_,
+                std::span<const Desc>(active_gate_up_descs_.data(), 2u * ae),
+                std::span<const Desc>(active_down_descs_.data(), ae),
+                r.d_model, sub_route_cursor, inter, workers, r.isa);
+        }
+
+        void prepareSSDGroupedVerifierWave0OnMaster(
+            int live,
+            const TeamResolved &r,
+            const Q8_1Block *router_q8_dst,
+            CpuRoutedExpertStorageCache::SplitExpertAcquisition &out_split,
+            size_t &out_wave0_end,
+            bool &out_has_hits,
+            bool &out_has_more_work,
+            std::atomic<bool> &ok)
+        {
+            out_wave0_end = 0;
+            out_has_hits = false;
+            out_has_more_work = false;
+            const auto &rp = *decl_.routed;
+            const int nexp = r.num_experts;
+            const int routed_routes = live * r.top_k;
+
+            std::fill(expert_counts_.begin(), expert_counts_.end(), 0);
+            for (int slot = 0; slot < routed_routes; ++slot)
+            {
+                const int eid = static_cast<int>(r.out_idx_ptr[slot]);
+                if (eid < 0 || eid >= nexp)
+                {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                ssd_routing_ints_[static_cast<size_t>(slot)] = eid;
+                ++expert_counts_[static_cast<size_t>(eid)];
+            }
+
+            ssd_unique_experts_.clear();
+            int route_cursor = 0;
+            for (int e = 0; e < nexp; ++e)
+            {
+                const int cnt = expert_counts_[static_cast<size_t>(e)];
+                if (cnt <= 0)
+                    continue;
+                expert_offsets_[static_cast<size_t>(e)] = route_cursor;
+                expert_cursors_[static_cast<size_t>(e)] = route_cursor;
+                route_cursor += cnt;
+                ssd_unique_experts_.push_back(e);
+            }
+            for (int row = 0; row < live; ++row)
+            {
+                for (int k = 0; k < r.top_k; ++k)
+                {
+                    const int slot = row * r.top_k + k;
+                    const int eid = ssd_routing_ints_[static_cast<size_t>(slot)];
+                    const int dst_pos = expert_cursors_[static_cast<size_t>(eid)]++;
+                    router_row_indices_[static_cast<size_t>(dst_pos)] = row;
+                    down_dest_row_indices_[static_cast<size_t>(dst_pos)] = slot;
+                }
+            }
+
+            auto *cache = rp.cpu_expert_storage_cache.get();
+            cache->observeLayerRouting(
+                rp.layer_idx, ssd_routing_ints_.data(), live, r.top_k, CpuRoutedExpertAccessPhase::Verifier);
+
+            const size_t max_pin = std::max<size_t>(1u, cache->maxBatchPinSlots(rp.layer_idx));
+            out_wave0_end = std::min(ssd_unique_experts_.size(), max_pin);
+            const bool is_single_outer_wave = (out_wave0_end >= ssd_unique_experts_.size());
+
+            out_split = cache->acquireLayerExpertsSplit(
+                rp.layer_idx,
+                std::span<const int>(ssd_unique_experts_.data(), out_wave0_end),
+                CpuRoutedExpertAccessPhase::Verifier);
+
+            if (!is_single_outer_wave && cache->geometry().policy().exactPrefetchEnabled())
+            {
+                const size_t next_end = std::min(ssd_unique_experts_.size(), out_wave0_end + max_pin);
+                cache->prefetchExact(
+                    rp.layer_idx,
+                    std::span<const int>(ssd_unique_experts_.data() + out_wave0_end, next_end - out_wave0_end));
+            }
+            else if (is_single_outer_wave && r.mixed_ptr)
+            {
+                cache->prefetchSpeculativeFromHidden(rp.layer_idx + 1, r.mixed_ptr, live, r.d_model);
+            }
+
+            out_has_hits = !out_split.ready_hits.empty();
+            out_has_more_work = !is_single_outer_wave || !out_split.pending_misses.empty();
+            if (out_has_hits)
+            {
+                const int cur_workers = std::max(1, omp_get_num_threads());
+                if (!prepareSSDGroupedVerifierSubwavePlan(
+                        out_split.ready_hits.experts(), live, r, router_q8_dst, cur_workers))
+                {
+                    ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        }
+
         CPUMoEKernel *resolveCPUMoEKernel()
         {
             if (decl_.router.routed_pipeline_kernel_owner)
@@ -4731,6 +5112,10 @@ namespace
         std::vector<int> expert_counts_;
         std::vector<int> expert_offsets_;
         std::vector<int> expert_cursors_;
+        bool ssd_routed_ = false;
+        std::vector<int> ssd_sub_router_row_indices_;
+        std::vector<int> ssd_routing_ints_;
+        std::vector<int> ssd_unique_experts_;
         std::array<float, kMaxVerifierRows> shared_gate_scalars_{};
         size_t active_expert_count_ = 0;
         int active_total_routes_ = 0;
@@ -5168,13 +5553,15 @@ bool lowerRetainedCPUGroupedVerifierFFN(ComputeGraph &graph,
             [&](const std::string &dep) {
                 return dep == read_name || dep == router_name || dep == shared_name || dep == routed_name;
             });
-        const bool all_experts_local_native =
+        const bool common_routed_ok =
             rp.device_id == rt.device_id && rp.seq_len == rt.seq_len && rp.d_model == rt.d_model &&
             rp.num_experts == rt.num_experts && rp.top_k == rt.top_k &&
             rp.input == rt.input && rp.output != nullptr &&
             rp.canonical_route_contributions == nullptr &&
             (rp.local_expert_count == -1 || rp.local_expert_count == rt.num_experts) &&
-            rp.expert_mask.empty() && rp.replica_set.num_replicated == 0 &&
+            rp.expert_mask.empty() && rp.replica_set.num_replicated == 0;
+        const bool all_experts_local_native =
+            common_routed_ok &&
             rp.prepared_gate_gemm.size() == static_cast<size_t>(rt.num_experts) &&
             rp.prepared_up_gemm.size() == static_cast<size_t>(rt.num_experts) &&
             rp.prepared_down_gemm.size() == static_cast<size_t>(rt.num_experts) &&
@@ -5184,6 +5571,9 @@ bool lowerRetainedCPUGroupedVerifierFFN(ComputeGraph &graph,
                 [](ITensorGemm *e) { return dynamic_cast<CPUNativeQuantisedGemmKernel *>(e) != nullptr; }) &&
             std::all_of(rp.prepared_down_gemm.begin(), rp.prepared_down_gemm.end(),
                 [](ITensorGemm *e) { return dynamic_cast<CPUNativeQuantisedGemmKernel *>(e) != nullptr; });
+        const bool ssd_routed_local_native =
+            common_routed_ok &&
+            cpu::qwen4exp_moe::isSSDRoutedLayerNativeQuantised(rp.cpu_expert_storage_cache.get(), rp.layer_idx);
         const bool gate_ok =
             gp.device_id == rt.device_id && gp.seq_len == rt.seq_len && gp.d_model == rt.d_model &&
             gp.execution_role == SharedExpertGateStage::ExecutionRole::ReplicatedOwner &&
@@ -5191,7 +5581,7 @@ bool lowerRetainedCPUGroupedVerifierFFN(ComputeGraph &graph,
             gp.shared_output == sh.output && gp.routed_residual == rp.output &&
             gp.combined_output != nullptr;
 
-        if (routed_deps_ok && gate_deps_ok && all_experts_local_native && gate_ok)
+        if (routed_deps_ok && gate_deps_ok && (all_experts_local_native || ssd_routed_local_native) && gate_ok)
         {
             routed_params = rp;
             gate_params = gp;
@@ -5633,6 +6023,9 @@ namespace
                 if (kt > 1 && kt == bpr && bpt == 1) { kt = 1; bpt = bpr; }
                 const int chunk_begin = col_begin / 64;
                 const int n_chunks = col_count / 64;
+#if LLAMINAR_COMPILED_WITH_AMX
+                cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard gv_ple_amx_guard;
+#endif
 #pragma omp for schedule(static) nowait
                 for (int ci = 0; ci < n_chunks; ++ci)
                 {
@@ -5860,35 +6253,53 @@ namespace
                 }
                 else
                 {
-                    if (key_proj_.isSingleQ8Native())
+                    if (key_proj_.isSingleQ8Native() && val_proj_.isSingleQ8Native() &&
+                        key_proj_.k == val_proj_.k &&
+                        key_proj_.native_engine->packedWeights().numerical_policy ==
+                            val_proj_.native_engine->packedWeights().numerical_policy)
                     {
                         quantizeRowsToQ8InTeam(r.emb_ptr, emb_q8_.data(), live, key_proj_.k,
                                                key_proj_.native_engine->packedWeights().numerical_policy);
-                        MultiRowNativeDesc d{.packed = &key_proj_.native_engine->packedWeights(),
-                                             .output = r.key_dst, .n = key_proj_.n, .policy_n = key_proj_.policy_n};
-                        runMultiRowNativeBundleInTeam(emb_q8_.data(), live, &d, 1, r.isa);
+                        MultiRowNativeDesc descs[2] = {
+                            {.packed = &key_proj_.native_engine->packedWeights(),
+                             .output = r.key_dst, .n = key_proj_.n, .policy_n = key_proj_.policy_n},
+                            {.packed = &val_proj_.native_engine->packedWeights(),
+                             .output = r.val_dst, .n = val_proj_.n, .policy_n = val_proj_.policy_n},
+                        };
+                        runMultiRowNativeBundleInTeam(emb_q8_.data(), live, descs, 2, r.isa);
                     }
-                    else if (!runMultiRowFloatGemvInTeam(r.emb_tensor, r.emb_ptr, live, key_proj_,
-                                                          r.key_c_tensor, r.key_dst,
-                                                          rounded_a_rows_.data(), &float_status_, workspace_, r.isa))
+                    else
                     {
-                        ok.store(false, std::memory_order_relaxed);
-                    }
-                    if (ok.load(std::memory_order_relaxed))
-                    {
-                        if (val_proj_.isSingleQ8Native())
+                        if (key_proj_.isSingleQ8Native())
                         {
-                            quantizeRowsToQ8InTeam(r.emb_ptr, emb_q8_.data(), live, val_proj_.k,
-                                                   val_proj_.native_engine->packedWeights().numerical_policy);
-                            MultiRowNativeDesc d{.packed = &val_proj_.native_engine->packedWeights(),
-                                                 .output = r.val_dst, .n = val_proj_.n, .policy_n = val_proj_.policy_n};
+                            quantizeRowsToQ8InTeam(r.emb_ptr, emb_q8_.data(), live, key_proj_.k,
+                                                   key_proj_.native_engine->packedWeights().numerical_policy);
+                            MultiRowNativeDesc d{.packed = &key_proj_.native_engine->packedWeights(),
+                                                 .output = r.key_dst, .n = key_proj_.n, .policy_n = key_proj_.policy_n};
                             runMultiRowNativeBundleInTeam(emb_q8_.data(), live, &d, 1, r.isa);
                         }
-                        else if (!runMultiRowFloatGemvInTeam(r.emb_tensor, r.emb_ptr, live, val_proj_,
-                                                              r.val_c_tensor, r.val_dst,
+                        else if (!runMultiRowFloatGemvInTeam(r.emb_tensor, r.emb_ptr, live, key_proj_,
+                                                              r.key_c_tensor, r.key_dst,
                                                               rounded_a_rows_.data(), &float_status_, workspace_, r.isa))
                         {
                             ok.store(false, std::memory_order_relaxed);
+                        }
+                        if (ok.load(std::memory_order_relaxed))
+                        {
+                            if (val_proj_.isSingleQ8Native())
+                            {
+                                quantizeRowsToQ8InTeam(r.emb_ptr, emb_q8_.data(), live, val_proj_.k,
+                                                       val_proj_.native_engine->packedWeights().numerical_policy);
+                                MultiRowNativeDesc d{.packed = &val_proj_.native_engine->packedWeights(),
+                                                     .output = r.val_dst, .n = val_proj_.n, .policy_n = val_proj_.policy_n};
+                                runMultiRowNativeBundleInTeam(emb_q8_.data(), live, &d, 1, r.isa);
+                            }
+                            else if (!runMultiRowFloatGemvInTeam(r.emb_tensor, r.emb_ptr, live, val_proj_,
+                                                                  r.val_c_tensor, r.val_dst,
+                                                                  rounded_a_rows_.data(), &float_status_, workspace_, r.isa))
+                            {
+                                ok.store(false, std::memory_order_relaxed);
+                            }
                         }
                     }
                 }

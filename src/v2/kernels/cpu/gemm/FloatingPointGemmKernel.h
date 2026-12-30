@@ -3851,6 +3851,53 @@ namespace llaminar2
         }
 
         /**
+         * @brief Execute a row-independent oneDNN primitive safely inside a retained OpenMP team.
+         *
+         * Outside an OpenMP parallel region, executes `[0, M)` directly so oneDNN uses its
+         * own thread team. Inside a retained OpenMP team (`inLexicalWorkshare()`), partitions
+         * disjoint row ranges `[r0, r1)` across the active team threads via each thread's
+         * `thread_local` oneDNN engine/stream when `M >= nt` and nested OpenMP is inactive
+         * (zero extra forks, full multi-core throughput), or serializes onto one thread via
+         * `#pragma omp single copyprivate` otherwise. Always finishes on a full team barrier
+         * so subsequent stages in the retained wave observe every written output element.
+         */
+        template <typename SliceFn>
+        inline bool run_onednn_retained_team_rows(int M, SliceFn &&slice_fn)
+        {
+            if (!::llaminar::v2::inLexicalWorkshare())
+                return slice_fn(0, M);
+
+            const int nt = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            if (nt <= 1 || M < nt ||
+                (omp_get_max_active_levels() > 1 &&
+                 omp_get_active_level() < omp_get_max_active_levels()))
+            {
+                bool ok = true;
+#pragma omp single copyprivate(ok)
+                {
+                    ok = (M > 0) ? slice_fn(0, M) : true;
+                }
+                return ok;
+            }
+
+            std::atomic<bool> team_ok_storage{true};
+            std::atomic<bool> *team_ok = nullptr;
+#pragma omp single copyprivate(team_ok)
+            {
+                team_ok = &team_ok_storage;
+            }
+            const int r0 = (M * tid) / nt;
+            const int r1 = (M * (tid + 1)) / nt;
+            if (!slice_fn(r0, r1 - r0))
+                team_ok->store(false, std::memory_order_relaxed);
+#pragma omp barrier
+            const bool ok = team_ok->load(std::memory_order_acquire);
+#pragma omp barrier
+            return ok;
+        }
+
+        /**
          * @brief Execute FP32 matrix multiplication using OneDNN with optional fused bias
          *
          * @param A Input matrix A [M, K] (FP32, row-major)
@@ -3884,7 +3931,7 @@ namespace llaminar2
                 LOG_ERROR("OneDNN FP32 matmul received null pointer: "
                           << "A=" << static_cast<const void *>(A)
                           << " B=" << static_cast<const void *>(B)
-                          << " C=" << static_cast<void *>(C)
+                          << " C=" << static_cast<const void *>(C)
                           << " M=" << M << " N=" << N << " K=" << K);
                 return false;
             }
@@ -3902,113 +3949,117 @@ namespace llaminar2
                 usesFixedTreeSkinnyFP32(N, K, transpose_B))
                 return run_fp32_skinny_matmul(A, B, C, M, N, K, transpose_B, alpha, beta, bias);
 
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                using tag = dnnl::memory::format_tag;
+                const float *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(K);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(N);
 
-            try
-            {
-                struct CachedFP32MatmulEntry
+                try
                 {
-                    int m = 0, n = 0, k = 0;
-                    bool transpose_b = false;
-                    bool has_bias = false;
-                    uint32_t alpha_bits = 0, beta_bits = 0;
-                    bool valid = false;
-                    dnnl::memory::desc src_md;
-                    dnnl::memory::desc weight_md;
-                    dnnl::memory::desc bias_md;
-                    dnnl::memory::desc dst_md;
-                    dnnl::matmul prim;
-                };
-                constexpr int kCacheSlots = 16;
-                static thread_local std::array<CachedFP32MatmulEntry, kCacheSlots> prim_cache{};
-                static thread_local int prim_cache_next = 0;
-
-                uint32_t alpha_bits = 0, beta_bits = 0;
-                std::memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
-                std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
-                const bool has_bias = (bias != nullptr);
-
-                CachedFP32MatmulEntry *entry = nullptr;
-                for (auto &slot : prim_cache)
-                {
-                    if (slot.valid && slot.m == M && slot.n == N && slot.k == K &&
-                        slot.transpose_b == transpose_B && slot.has_bias == has_bias &&
-                        slot.alpha_bits == alpha_bits && slot.beta_bits == beta_bits)
+                    struct CachedFP32MatmulEntry
                     {
-                        entry = &slot;
-                        break;
-                    }
-                }
-                if (!entry)
-                {
-                    entry = &prim_cache[static_cast<size_t>(prim_cache_next % kCacheSlots)];
-                    prim_cache_next = (prim_cache_next + 1) % kCacheSlots;
-                    dnnl::memory::dims src_dims = {M, K};
-                    dnnl::memory::dims weight_dims = {K, N};
-                    dnnl::memory::dims dst_dims = {M, N};
+                        int m = 0, n = 0, k = 0;
+                        bool transpose_b = false;
+                        bool has_bias = false;
+                        uint32_t alpha_bits = 0, beta_bits = 0;
+                        bool valid = false;
+                        dnnl::memory::desc src_md;
+                        dnnl::memory::desc weight_md;
+                        dnnl::memory::desc bias_md;
+                        dnnl::memory::desc dst_md;
+                        dnnl::matmul prim;
+                    };
+                    constexpr int kCacheSlots = 16;
+                    static thread_local std::array<CachedFP32MatmulEntry, kCacheSlots> prim_cache{};
+                    static thread_local int prim_cache_next = 0;
 
-                    entry->src_md = dnnl::memory::desc(src_dims, dt::f32, tag::ab);
-                    entry->weight_md = dnnl::memory::desc(weight_dims, dt::f32, transpose_B ? tag::ba : tag::ab);
-                    entry->dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+                    uint32_t alpha_bits = 0, beta_bits = 0;
+                    std::memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
+                    std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
+                    const bool has_bias = (bias != nullptr);
+
+                    CachedFP32MatmulEntry *entry = nullptr;
+                    for (auto &slot : prim_cache)
+                    {
+                        if (slot.valid && slot.m == local_m && slot.n == N && slot.k == K &&
+                            slot.transpose_b == transpose_B && slot.has_bias == has_bias &&
+                            slot.alpha_bits == alpha_bits && slot.beta_bits == beta_bits)
+                        {
+                            entry = &slot;
+                            break;
+                        }
+                    }
+                    if (!entry)
+                    {
+                        entry = &prim_cache[static_cast<size_t>(prim_cache_next % kCacheSlots)];
+                        prim_cache_next = (prim_cache_next + 1) % kCacheSlots;
+                        dnnl::memory::dims src_dims = {local_m, K};
+                        dnnl::memory::dims weight_dims = {K, N};
+                        dnnl::memory::dims dst_dims = {local_m, N};
+
+                        entry->src_md = dnnl::memory::desc(src_dims, dt::f32, tag::ab);
+                        entry->weight_md = dnnl::memory::desc(weight_dims, dt::f32, transpose_B ? tag::ba : tag::ab);
+                        entry->dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+                        if (has_bias)
+                        {
+                            dnnl::memory::dims bias_dims = {1, N};
+                            entry->bias_md = dnnl::memory::desc(bias_dims, dt::f32, tag::ab);
+                        }
+
+                        dnnl::primitive_attr attr;
+                        dnnl::post_ops ops;
+                        if (alpha != 1.0f)
+                            ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                        if (beta != 0.0f)
+                            ops.append_sum(beta);
+                        attr.set_post_ops(ops);
+
+                        dnnl::matmul::primitive_desc matmul_pd = has_bias
+                            ? dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->bias_md, entry->dst_md, attr)
+                            : dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->dst_md, attr);
+                        entry->prim = dnnl::matmul(matmul_pd);
+                        entry->m = local_m;
+                        entry->n = N;
+                        entry->k = K;
+                        entry->transpose_b = transpose_B;
+                        entry->has_bias = has_bias;
+                        entry->alpha_bits = alpha_bits;
+                        entry->beta_bits = beta_bits;
+                        entry->valid = true;
+                    }
+
+                    dnnl::memory src_mem(entry->src_md, onednn_engine(), const_cast<float *>(A_slice));
+                    dnnl::memory weight_mem(entry->weight_md, onednn_engine(), const_cast<float *>(B));
+                    dnnl::memory dst_mem(entry->dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.reserve(has_bias ? 4u : 3u);
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
                     if (has_bias)
                     {
-                        dnnl::memory::dims bias_dims = {1, N};
-                        entry->bias_md = dnnl::memory::desc(bias_dims, dt::f32, tag::ab);
+                        dnnl::memory bias_mem(entry->bias_md, onednn_engine(), const_cast<float *>(bias));
+                        args.insert({DNNL_ARG_BIAS, bias_mem});
                     }
 
-                    dnnl::primitive_attr attr;
-                    dnnl::post_ops ops;
-                    if (alpha != 1.0f)
-                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                    if (beta != 0.0f)
-                        ops.append_sum(beta);
-                    attr.set_post_ops(ops);
-
-                    dnnl::matmul::primitive_desc matmul_pd = has_bias
-                        ? dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->bias_md, entry->dst_md, attr)
-                        : dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->dst_md, attr);
-                    entry->prim = dnnl::matmul(matmul_pd);
-                    entry->m = M;
-                    entry->n = N;
-                    entry->k = K;
-                    entry->transpose_b = transpose_B;
-                    entry->has_bias = has_bias;
-                    entry->alpha_bits = alpha_bits;
-                    entry->beta_bits = beta_bits;
-                    entry->valid = true;
+                    entry->prim.execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-
-                dnnl::memory src_mem(entry->src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(entry->weight_md, onednn_engine(), const_cast<float *>(B));
-                dnnl::memory dst_mem(entry->dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.reserve(has_bias ? 4u : 3u);
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-                if (has_bias)
+                catch (const dnnl::error &e)
                 {
-                    dnnl::memory bias_mem(entry->bias_md, onednn_engine(), const_cast<float *>(bias));
-                    args.insert({DNNL_ARG_BIAS, bias_mem});
+                    LOG_ERROR("OneDNN FP32 matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR("OneDNN FP32 matmul failed: " << e.what());
+                    return false;
                 }
 
-                entry->prim.execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN FP32 matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-            catch (const std::exception &e)
-            {
-                LOG_ERROR("OneDNN FP32 matmul failed: " << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4043,54 +4094,58 @@ namespace llaminar2
                 return run_bf16_skinny_matmul(A, B, C, M, N, K, transpose_B, alpha, beta);
             }
 
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                using tag = dnnl::memory::format_tag;
+                const uint16_t *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(K);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(N);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims weight_dims = {K, N};
-                dnnl::memory::dims dst_dims = {M, N};
-
-                auto src_md = dnnl::memory::desc(src_dims, dt::bf16, tag::ab);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, transpose_B ? tag::ba : tag::ab);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
-                if (alpha != 1.0f)
+                try
                 {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims weight_dims = {K, N};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::bf16, tag::ab);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, transpose_B ? tag::ba : tag::ab);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                if (beta != 0.0f)
+                catch (const dnnl::error &e)
                 {
-                    ops.append_sum(beta);
+                    LOG_ERROR("OneDNN BF16 matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
-                attr.set_post_ops(ops);
 
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN BF16 matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4125,55 +4180,59 @@ namespace llaminar2
                 return run_fp16_skinny_matmul(A, B, C, M, N, K, transpose_B, alpha, beta);
             }
 
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                using tag = dnnl::memory::format_tag;
+                const uint16_t *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(K);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(N);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims weight_dims = {K, N};
-                dnnl::memory::dims dst_dims = {M, N};
-
-                auto src_md = dnnl::memory::desc(src_dims, dt::f16, tag::ab);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, transpose_B ? tag::ba : tag::ab);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
-                if (alpha != 1.0f)
+                try
                 {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims weight_dims = {K, N};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f16, tag::ab);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, transpose_B ? tag::ba : tag::ab);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                if (beta != 0.0f)
+                catch (const dnnl::error &e)
                 {
-                    ops.append_sum(beta);
+                    LOG_WARN("OneDNN FP16 matmul failed (likely unsupported hardware): status=" << e.status
+                                                                                                << " message=" << e.what());
+                    return false;
                 }
-                attr.set_post_ops(ops);
 
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_WARN("OneDNN FP16 matmul failed (likely unsupported hardware): status=" << e.status
-                                                                                            << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         // ========== Strided OneDNN GEMM Primitives ==========
@@ -4214,88 +4273,91 @@ namespace llaminar2
             const KernelType profile_type = (M == 1) ? KernelType::GEMV_FP32 : KernelType::GEMM_FP32;
             KERNEL_PROFILE_SCOPE(profile_type);
 
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const float *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                // Memory dimensions (logical shape)
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-
-                // Strides for row-major layout: {stride_between_rows, stride_between_cols}
-                // For row-major: stride_between_cols = 1, stride_between_rows = lda
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                // Weight dimensions and strides depend on transpose_B
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    // B is stored as [N, K] (each row is a K-vector)
-                    // We want to compute A @ B^T, so logical weight shape is [K, N]
-                    weight_dims = {K, N};
-                    // B^T: to get element at logical [k, n], we access B[n, k] = B[n * ldb + k]
-                    // OneDNN strides for transposed: {1, ldb} means:
-                    //   - stride along K (first dim) = 1
-                    //   - stride along N (second dim) = ldb
-                    weight_strides = {1, ldb};
+                    // Memory dimensions (logical shape)
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+
+                    // Strides for row-major layout: {stride_between_rows, stride_between_cols}
+                    // For row-major: stride_between_cols = 1, stride_between_rows = lda
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    // Weight dimensions and strides depend on transpose_B
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        // B is stored as [N, K] (each row is a K-vector)
+                        // We want to compute A @ B^T, so logical weight shape is [K, N]
+                        weight_dims = {K, N};
+                        // B^T: to get element at logical [k, n], we access B[n, k] = B[n * ldb + k]
+                        // OneDNN strides for transposed: {1, ldb} means:
+                        //   - stride along K (first dim) = 1
+                        //   - stride along N (second dim) = ldb
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        // B is stored as [K, N], logical shape is [K, N]
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::f32, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
+                    // This is more robust than set_scales_mask for simple scalar multiplication
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<float *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    // B is stored as [K, N], logical shape is [K, N]
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_ERROR("OneDNN FP32 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
-
-                auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f32, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
-                // This is more robust than set_scales_mask for simple scalar multiplication
-                if (alpha != 1.0f)
+                catch (const std::exception &e)
                 {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    LOG_ERROR("OneDNN FP32 strided matmul failed: " << e.what());
+                    return false;
                 }
 
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<float *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN FP32 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-            catch (const std::exception &e)
-            {
-                LOG_ERROR("OneDNN FP32 strided matmul failed: " << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4314,69 +4376,72 @@ namespace llaminar2
                                                    float alpha = 1.0f,
                                                    float beta = 0.0f)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const uint16_t *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {1, ldb};
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::bf16, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_ERROR("OneDNN BF16 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
 
-                auto src_md = dnnl::memory::desc(src_dims, dt::bf16, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN BF16 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4395,69 +4460,72 @@ namespace llaminar2
                                                    float alpha = 1.0f,
                                                    float beta = 0.0f)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const uint16_t *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {1, ldb};
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f16, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_WARN("OneDNN FP16 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
 
-                auto src_md = dnnl::memory::desc(src_dims, dt::f16, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_WARN("OneDNN FP16 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4478,70 +4546,73 @@ namespace llaminar2
                                                         float alpha = 1.0f,
                                                         float beta = 0.0f)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const float *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {1, ldb};
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    // Mixed precision: FP32 source, BF16 weights, FP32 output
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_WARN("OneDNN FP32×BF16 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
 
-                // Mixed precision: FP32 source, BF16 weights, FP32 output
-                auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_WARN("OneDNN FP32×BF16 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4562,70 +4633,73 @@ namespace llaminar2
                                                         float alpha = 1.0f,
                                                         float beta = 0.0f)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const float *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {1, ldb};
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    // Mixed precision: FP32 source, FP16 weights, FP32 output
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_WARN("OneDNN FP32×FP16 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
 
-                // Mixed precision: FP32 source, FP16 weights, FP32 output
-                auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_WARN("OneDNN FP32×FP16 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4636,44 +4710,48 @@ namespace llaminar2
          */
         inline void run_onednn_softmax(float *data, int rows, int cols, int stride)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            (void)run_onednn_retained_team_rows(rows, [&](int row_begin, int local_rows) -> bool {
+                using dt = dnnl::memory::data_type;
+                float *data_slice = data + static_cast<size_t>(row_begin) * static_cast<size_t>(stride);
 
-            try
-            {
-                // Logical dimensions: {rows, cols}
-                dnnl::memory::dims dims = {rows, cols};
+                try
+                {
+                    // Logical dimensions: {local_rows, cols}
+                    dnnl::memory::dims dims = {local_rows, cols};
 
-                // Strides: {stride, 1}
-                // OneDNN expects strides to match the memory layout
-                dnnl::memory::dims strides = {stride, 1};
+                    // Strides: {stride, 1}
+                    // OneDNN expects strides to match the memory layout
+                    dnnl::memory::dims strides = {stride, 1};
 
-                auto md = dnnl::memory::desc(dims, dt::f32, strides);
+                    auto md = dnnl::memory::desc(dims, dt::f32, strides);
 
-                // Create memory object wrapping the data
-                dnnl::memory mem(md, onednn_engine(), data);
+                    // Create memory object wrapping the data
+                    dnnl::memory mem(md, onednn_engine(), data_slice);
 
-                // Softmax primitive descriptor
-                // axis = 1 (columns)
-                auto softmax_pd = dnnl::softmax_forward::primitive_desc(
-                    onednn_engine(),
-                    dnnl::prop_kind::forward_inference,
-                    dnnl::algorithm::softmax_accurate,
-                    md,
-                    md,
-                    1);
+                    // Softmax primitive descriptor
+                    // axis = 1 (columns)
+                    auto softmax_pd = dnnl::softmax_forward::primitive_desc(
+                        onednn_engine(),
+                        dnnl::prop_kind::forward_inference,
+                        dnnl::algorithm::softmax_accurate,
+                        md,
+                        md,
+                        1);
 
-                // Execute
-                dnnl::softmax_forward(softmax_pd).execute(onednn_stream(), {
-                                                                               {DNNL_ARG_SRC, mem}, {DNNL_ARG_DST, mem} // In-place
-                                                                           });
+                    // Execute
+                    dnnl::softmax_forward(softmax_pd).execute(onednn_stream(), {
+                                                                                   {DNNL_ARG_SRC, mem}, {DNNL_ARG_DST, mem} // In-place
+                                                                               });
 
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN softmax failed: status=" << e.status << " message=" << e.what());
-            }
+                    onednn_stream().wait();
+                }
+                catch (const dnnl::error &e)
+                {
+                    LOG_ERROR("OneDNN softmax failed: status=" << e.status << " message=" << e.what());
+                    return false;
+                }
+                return true;
+            });
         }
 
         // ========== Floating-Point GEMM Kernel ==========
@@ -5713,7 +5791,7 @@ namespace llaminar2
                      * this pure value independently, so reuse changes cost but
                      * not the published arithmetic program.
                      */
-                    if (m > 1 && input_elements >= 4096u)
+                    if (::llaminar::v2::inLexicalWorkshare() || (m > 1 && input_elements >= 4096u))
                     {
                         float *const sw_dst = swiglu_scratch.data();
                         auto sw_work = [=]()
@@ -5769,7 +5847,7 @@ namespace llaminar2
                     }
                 }
 #endif
-                if (m == 1)
+                if (m == 1 && !::llaminar::v2::inLexicalWorkshare())
                 {
                     primitives::compute_swiglu_serial(
                         gate_data,

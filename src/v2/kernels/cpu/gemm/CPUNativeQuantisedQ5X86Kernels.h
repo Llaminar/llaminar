@@ -271,9 +271,10 @@ namespace llaminar2::cpu::native_quantised::q5
     inline void projectRange(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &input, const std::array<float *, Rows> &output,
         int chunk, int first, int last, bool accumulate, int subchunk = 0,
-        const std::uint8_t *next_chunk_data = nullptr)
+        const std::uint8_t *next_chunk_data = nullptr, int stream_end = -1)
     {
         static_assert(!SumPairs || Rows % 2 == 0);
+        const int pf_end = (stream_end > last) ? stream_end : last;
         using Ops = multi_scale::SIMD<Lanes>;
         using I = typename Ops::I;
         using F = typename Ops::F;
@@ -319,10 +320,10 @@ namespace llaminar2::cpu::native_quantised::q5
             for (int kb = first; kb < last; ++kb, unit += stride)
             {
                 const char *const pf_t1 = avx2_cache_plan::resolveFixedStreamPrefetchPtrAVX2(
-                    unit, next_chunk_data, kb, last, bpr, pf_dist, stride);
+                    unit, next_chunk_data, kb, pf_end, bpr, pf_dist, stride);
                 const char *const pf_t0 = use_t1
                     ? avx2_cache_plan::resolveFixedStreamPrefetchPtrAVX2(
-                          unit, next_chunk_data, kb, last, bpr, pf_l1, stride)
+                          unit, next_chunk_data, kb, pf_end, bpr, pf_l1, stride)
                     : nullptr;
                 const Q8_1Block &a = input[0][kb];
                 const float a_scale = nativeQuantisedFP16ScaleToFP32(a.d);
@@ -433,11 +434,11 @@ namespace llaminar2::cpu::native_quantised::q5
                 {
                     const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
                         unit, (Rows == 1 && !SingleSubchunk) ? next_chunk_data : nullptr,
-                        kb, last, bpr, pf_dist, stride);
+                        kb, pf_end, bpr, pf_dist, stride);
                     const char *const pf_t0 = use_t1
                         ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
                               unit, (Rows == 1 && !SingleSubchunk) ? next_chunk_data : nullptr,
-                              kb, last, bpr, pf_l1, stride)
+                              kb, pf_end, bpr, pf_l1, stride)
                         : nullptr;
                     auto emit_pf = [&](std::size_t off) noexcept {
                         if (use_t1)
@@ -672,7 +673,7 @@ namespace llaminar2::cpu::native_quantised::q5
     inline void projectPolicy(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &input, const std::array<float *, Rows> &output,
         int chunk, int first, int last, bool accumulate, int tile_blocks,
-        const std::uint8_t *next_chunk_data = nullptr)
+        const std::uint8_t *next_chunk_data = nullptr, int stream_end = -1)
     {
         if constexpr (Lanes == 8 && Rows == 1 && !SumPairs)
         {
@@ -680,7 +681,7 @@ namespace llaminar2::cpu::native_quantised::q5
                 throw std::invalid_argument("AVX2 Q5 K tiles require a positive block count");
         }
         projectRange<Lanes, Asymmetric, SumPairs, Policy>(
-            packed, input, output, chunk, first, last, accumulate, 0, next_chunk_data);
+            packed, input, output, chunk, first, last, accumulate, 0, next_chunk_data, stream_end);
     }
 
     /**
@@ -691,7 +692,7 @@ namespace llaminar2::cpu::native_quantised::q5
     inline void dispatch(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &input, const std::array<float *, Rows> &output,
         int chunk, int first, int last, bool accumulate, int tile_blocks = 0,
-        const std::uint8_t *next_chunk_data = nullptr)
+        const std::uint8_t *next_chunk_data = nullptr, int stream_end = -1)
     {
         using Policy = CPUProjectionNumericalPolicy;
         if (Lanes == 8 && Rows == 1 && !SumPairs && tile_blocks == 0)
@@ -701,15 +702,15 @@ namespace llaminar2::cpu::native_quantised::q5
         {
             if (aligned)
                 return projectPolicy<Lanes, true, SumPairs, Policy::GPUAlignedExpert>(packed, input, output, chunk,
-                    first, last, accumulate, tile_blocks, next_chunk_data);
+                    first, last, accumulate, tile_blocks, next_chunk_data, stream_end);
             return projectPolicy<Lanes, true, SumPairs, Policy::BackendNative>(packed, input, output, chunk, first,
-                last, accumulate, tile_blocks, next_chunk_data);
+                last, accumulate, tile_blocks, next_chunk_data, stream_end);
         }
         if (aligned)
             return projectPolicy<Lanes, false, SumPairs, Policy::GPUAlignedExpert>(packed, input, output, chunk, first,
-                last, accumulate, tile_blocks, next_chunk_data);
+                last, accumulate, tile_blocks, next_chunk_data, stream_end);
         return projectPolicy<Lanes, false, SumPairs, Policy::BackendNative>(packed, input, output, chunk, first, last,
-            accumulate, tile_blocks, next_chunk_data);
+            accumulate, tile_blocks, next_chunk_data, stream_end);
     }
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)

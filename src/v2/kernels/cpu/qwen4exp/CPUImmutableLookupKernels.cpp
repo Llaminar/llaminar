@@ -313,6 +313,290 @@ void q8_0Rows(const std::byte *source,int width,std::size_t stride,std::size_t c
     };
     OMP_WORKSHARE_REGION(work);
 }
+#if defined(__AVX512F__) || defined(__AVX2__)
+template<bool HasQ5HighBit>
+void q4kOrQ5kRows(const std::byte *source,int width,std::size_t stride,std::size_t count,float *output)
+{
+    using Block=std::conditional_t<HasQ5HighBit,Q5_KBlock,Q4_KBlock>;
+    constexpr TensorType kFormat=HasQ5HighBit?TensorType::Q5_K:TensorType::Q4_K;
+    const auto isa=lookupISA();
+    const auto *blocks=reinterpret_cast<const Block *>(source);
+    const auto blocksPerRow=stride/sizeof(Block);
+    const auto blockCount=count*blocksPerRow;
+    const bool completeRows=width%256==0;
+    auto work=[&] {
+#pragma omp for schedule(static)
+        for(std::size_t b=0;b<blockCount;++b)
+        {
+            const auto colBase=completeRows?0:(b%blocksPerRow)*256;
+            const int valid=completeRows?256:static_cast<int>(std::min<std::size_t>(256,std::size_t(width)-colBase));
+            auto *dst=output+(completeRows?b*256:(b/blocksPerRow)*width+colBase);
+            const auto &blk=blocks[b];
+            if(isa<ISALevel::AVX2)
+            {
+                for(int c=0;c<valid;++c)dst[c]=native_embedding::decode<kFormat>(&blk,c,{});
+                continue;
+            }
+            const float d=native_embedding::half(blk.d);
+            const float dmin=native_embedding::half(blk.dmin);
+            const __m128i mask15=_mm_set1_epi8(15);
+            for(unsigned g=0;g<8;++g)
+            {
+                const int gOff=static_cast<int>(g*32u);
+                if(gOff>=valid)break;
+                const int gValid=std::min(32,valid-gOff);
+                const unsigned sc=g<4?(blk.scales[g]&63u):((blk.scales[g+4]&15u)|((blk.scales[g-4]>>6)<<4));
+                const unsigned mn=g<4?(blk.scales[g+4]&63u):((blk.scales[g+4]>>4)|((blk.scales[g]>>6)<<4));
+                const float ds=device_fp32_contract::multiply(d,static_cast<float>(sc));
+                const float neg_dm=-device_fp32_contract::multiply(dmin,static_cast<float>(mn));
+                const std::uint8_t *qs_ptr=blk.qs+(g>>1)*32u;
+                __m128i qlo=_mm_loadu_si128(reinterpret_cast<const __m128i *>(qs_ptr));
+                __m128i qhi=_mm_loadu_si128(reinterpret_cast<const __m128i *>(qs_ptr+16));
+                if(g&1u)
+                {
+                    qlo=_mm_and_si128(_mm_srli_epi16(qlo,4),mask15);
+                    qhi=_mm_and_si128(_mm_srli_epi16(qhi,4),mask15);
+                }
+                else
+                {
+                    qlo=_mm_and_si128(qlo,mask15);
+                    qhi=_mm_and_si128(qhi,mask15);
+                }
+                if constexpr(HasQ5HighBit)
+                {
+                    const __m128i bit=_mm_set1_epi8(static_cast<char>(1u<<g));
+                    const __m128i h0=_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(blk.qh)),bit);
+                    const __m128i h1=_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(blk.qh+16)),bit);
+                    qlo=_mm_or_si128(qlo,_mm_and_si128(_mm_cmpeq_epi8(h0,bit),_mm_set1_epi8(16)));
+                    qhi=_mm_or_si128(qhi,_mm_and_si128(_mm_cmpeq_epi8(h1,bit),_mm_set1_epi8(16)));
+                }
+                float *gDst=dst+gOff;
+#if defined(__AVX512F__)
+                if(isa>=ISALevel::AVX512)
+                {
+                    const __m512 vds=_mm512_set1_ps(ds);
+                    const __m512 vndm=_mm512_set1_ps(neg_dm);
+                    const auto m0=static_cast<__mmask16>(gValid>=16?0xffffu:((1u<<gValid)-1u));
+                    __m512 p0=_mm512_mul_ps(vds,_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(qlo)));
+#if defined(__GNUC__) || defined(__clang__)
+                    asm volatile("" : "+v"(p0));
+#endif
+                    // Explicit separate mul + add (no FMA) to stay 0-ULP identical to device_fp32_contract.
+                    _mm512_mask_storeu_ps(gDst,m0,_mm512_add_ps(p0,vndm));
+                    if(gValid>16)
+                    {
+                        const auto m1=static_cast<__mmask16>((1u<<(gValid-16))-1u);
+                        __m512 p1=_mm512_mul_ps(vds,_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(qhi)));
+#if defined(__GNUC__) || defined(__clang__)
+                        asm volatile("" : "+v"(p1));
+#endif
+                        _mm512_mask_storeu_ps(gDst+16,m1,_mm512_add_ps(p1,vndm));
+                    }
+                    continue;
+                }
+#endif
+#if defined(__AVX2__)
+                const __m256 vds=_mm256_set1_ps(ds);
+                const __m256 vndm=_mm256_set1_ps(neg_dm);
+                const auto write8=[&]<int Off>(__m128i codes)
+                {
+                    if(gValid<=Off)return;
+                    __m256 p=_mm256_mul_ps(vds,_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(codes)));
+#if defined(__GNUC__) || defined(__clang__)
+                    asm volatile("" : "+x"(p));
+#endif
+                    const __m256 res=_mm256_add_ps(p,vndm);
+                    if(gValid>=Off+8)_mm256_storeu_ps(gDst+Off,res);
+                    else
+                    {
+                        const auto lanes=_mm256_setr_epi32(0,1,2,3,4,5,6,7);
+                        _mm256_maskstore_ps(gDst+Off,_mm256_cmpgt_epi32(_mm256_set1_epi32(gValid-Off),lanes),res);
+                    }
+                };
+                write8.template operator()<0>(qlo);
+                write8.template operator()<8>(_mm_srli_si128(qlo,8));
+                write8.template operator()<16>(qhi);
+                write8.template operator()<24>(_mm_srli_si128(qhi,8));
+#endif
+            }
+        }
+    };
+    OMP_WORKSHARE_REGION(work);
+}
+
+void q6kRows(const std::byte *source,int width,std::size_t stride,std::size_t count,float *output)
+{
+    const auto isa=lookupISA();
+    const auto *blocks=reinterpret_cast<const Q6_KBlock *>(source);
+    const auto blocksPerRow=stride/sizeof(Q6_KBlock);
+    const auto blockCount=count*blocksPerRow;
+    const bool completeRows=width%256==0;
+    auto work=[&] {
+#pragma omp for schedule(static)
+        for(std::size_t b=0;b<blockCount;++b)
+        {
+            const auto colBase=completeRows?0:(b%blocksPerRow)*256;
+            const int valid=completeRows?256:static_cast<int>(std::min<std::size_t>(256,std::size_t(width)-colBase));
+            auto *dst=output+(completeRows?b*256:(b/blocksPerRow)*width+colBase);
+            const auto &blk=blocks[b];
+            if(isa<ISALevel::AVX2)
+            {
+                for(int c=0;c<valid;++c)dst[c]=native_embedding::decode<TensorType::Q6_K>(&blk,c,{});
+                continue;
+            }
+            const float d=native_embedding::half(blk.d);
+            const __m128i mask15=_mm_set1_epi8(15);
+            const __m128i mask3=_mm_set1_epi8(3);
+            const __m128i bias32=_mm_set1_epi8(32);
+            for(int h=0;h<2;++h)
+            {
+                const int hOff=h*128;
+                if(hOff>=valid)break;
+                const std::uint8_t *ql_h=blk.ql+h*64;
+                const std::uint8_t *qh_h=blk.qh+h*32;
+                const std::int8_t *sc_h=blk.scales+h*8;
+                const __m128i qh0=_mm_loadu_si128(reinterpret_cast<const __m128i *>(qh_h));
+                const __m128i qh1=_mm_loadu_si128(reinterpret_cast<const __m128i *>(qh_h+16));
+                for(int s=0;s<4;++s)
+                {
+                    const int sOff=hOff+s*32;
+                    if(sOff>=valid)break;
+                    const int sValid=std::min(32,valid-sOff);
+                    const std::uint8_t *ql_s=ql_h+(s&1)*32;
+                    __m128i lo0=_mm_loadu_si128(reinterpret_cast<const __m128i *>(ql_s));
+                    __m128i lo1=_mm_loadu_si128(reinterpret_cast<const __m128i *>(ql_s+16));
+                    if(s>=2)
+                    {
+                        lo0=_mm_and_si128(_mm_srli_epi16(lo0,4),mask15);
+                        lo1=_mm_and_si128(_mm_srli_epi16(lo1,4),mask15);
+                    }
+                    else
+                    {
+                        lo0=_mm_and_si128(lo0,mask15);
+                        lo1=_mm_and_si128(lo1,mask15);
+                    }
+                    __m128i hi0=qh0,hi1=qh1;
+                    if(s==1){hi0=_mm_srli_epi16(hi0,2);hi1=_mm_srli_epi16(hi1,2);}
+                    else if(s==2){hi0=_mm_srli_epi16(hi0,4);hi1=_mm_srli_epi16(hi1,4);}
+                    else if(s==3){hi0=_mm_srli_epi16(hi0,6);hi1=_mm_srli_epi16(hi1,6);}
+                    hi0=_mm_slli_epi16(_mm_and_si128(hi0,mask3),4);
+                    hi1=_mm_slli_epi16(_mm_and_si128(hi1,mask3),4);
+                    const __m128i c0=_mm_sub_epi8(_mm_or_si128(lo0,hi0),bias32);
+                    const __m128i c1=_mm_sub_epi8(_mm_or_si128(lo1,hi1),bias32);
+                    const float ds0=device_fp32_contract::multiply(d,static_cast<float>(sc_h[s*2+0]));
+                    const float ds1=device_fp32_contract::multiply(d,static_cast<float>(sc_h[s*2+1]));
+                    float *sDst=dst+sOff;
+#if defined(__AVX512F__)
+                    if(isa>=ISALevel::AVX512)
+                    {
+                        const auto m0=static_cast<__mmask16>(sValid>=16?0xffffu:((1u<<sValid)-1u));
+                        _mm512_mask_storeu_ps(sDst,m0,_mm512_mul_ps(_mm512_set1_ps(ds0),_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c0))));
+                        if(sValid>16)
+                        {
+                            const auto m1=static_cast<__mmask16>((1u<<(sValid-16))-1u);
+                            _mm512_mask_storeu_ps(sDst+16,m1,_mm512_mul_ps(_mm512_set1_ps(ds1),_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c1))));
+                        }
+                        continue;
+                    }
+#endif
+#if defined(__AVX2__)
+                    const auto write8=[&]<int Off>(__m128i codes,__m256 vds)
+                    {
+                        if(sValid<=Off)return;
+                        const __m256 res=_mm256_mul_ps(vds,_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes)));
+                        if(sValid>=Off+8)_mm256_storeu_ps(sDst+Off,res);
+                        else
+                        {
+                            const auto lanes=_mm256_setr_epi32(0,1,2,3,4,5,6,7);
+                            _mm256_maskstore_ps(sDst+Off,_mm256_cmpgt_epi32(_mm256_set1_epi32(sValid-Off),lanes),res);
+                        }
+                    };
+                    const __m256 vds0=_mm256_set1_ps(ds0),vds1=_mm256_set1_ps(ds1);
+                    write8.template operator()<0>(c0,vds0);
+                    write8.template operator()<8>(_mm_srli_si128(c0,8),vds0);
+                    write8.template operator()<16>(c1,vds1);
+                    write8.template operator()<24>(_mm_srli_si128(c1,8),vds1);
+#endif
+                }
+            }
+        }
+    };
+    OMP_WORKSHARE_REGION(work);
+}
+
+void iq4xsRows(const std::byte *source,int width,std::size_t stride,std::size_t count,float *output)
+{
+    const auto isa=lookupISA();
+    const auto *blocks=reinterpret_cast<const IQ4_XSBlock *>(source);
+    const auto blocksPerRow=stride/sizeof(IQ4_XSBlock);
+    const auto blockCount=count*blocksPerRow;
+    const bool completeRows=width%256==0;
+    auto work=[&] {
+#pragma omp for schedule(static)
+        for(std::size_t b=0;b<blockCount;++b)
+        {
+            const auto colBase=completeRows?0:(b%blocksPerRow)*256;
+            const int valid=completeRows?256:static_cast<int>(std::min<std::size_t>(256,std::size_t(width)-colBase));
+            auto *dst=output+(completeRows?b*256:(b/blocksPerRow)*width+colBase);
+            const auto &blk=blocks[b];
+            if(isa<ISALevel::AVX2)
+            {
+                for(int c=0;c<valid;++c)dst[c]=native_embedding::decode<TensorType::IQ4_XS>(&blk,c,{});
+                continue;
+            }
+            const float d=native_embedding::half(blk.d);
+            const unsigned sh=native_embedding::word16(&blk.scales_h);
+            const __m128i grid=_mm_loadu_si128(reinterpret_cast<const __m128i *>(kvalues_iq4nl_i8));
+            const __m128i mask15=_mm_set1_epi8(15);
+            for(unsigned g=0;g<8;++g)
+            {
+                const int gOff=static_cast<int>(g*32u);
+                if(gOff>=valid)break;
+                const int gValid=std::min(32,valid-gOff);
+                const int sc=static_cast<int>(((blk.scales_l[g>>1]>>(4u*(g&1u)))&15u)|(((sh>>(2u*g))&3u)<<4))-32;
+                const float ds=device_fp32_contract::multiply(d,static_cast<float>(sc));
+                const __m128i packed=_mm_loadu_si128(reinterpret_cast<const __m128i *>(blk.qs+g*16u));
+                const __m128i low=_mm_shuffle_epi8(grid,_mm_and_si128(packed,mask15));
+                const __m128i high=_mm_shuffle_epi8(grid,_mm_and_si128(_mm_srli_epi16(packed,4),mask15));
+                float *gDst=dst+gOff;
+#if defined(__AVX512F__)
+                if(isa>=ISALevel::AVX512)
+                {
+                    const __m512 vds=_mm512_set1_ps(ds);
+                    const auto m0=static_cast<__mmask16>(gValid>=16?0xffffu:((1u<<gValid)-1u));
+                    _mm512_mask_storeu_ps(gDst,m0,_mm512_mul_ps(vds,_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(low))));
+                    if(gValid>16)
+                    {
+                        const auto m1=static_cast<__mmask16>((1u<<(gValid-16))-1u);
+                        _mm512_mask_storeu_ps(gDst+16,m1,_mm512_mul_ps(vds,_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(high))));
+                    }
+                    continue;
+                }
+#endif
+#if defined(__AVX2__)
+                const __m256 vds=_mm256_set1_ps(ds);
+                const auto write8=[&]<int Off>(__m128i codes)
+                {
+                    if(gValid<=Off)return;
+                    const __m256 res=_mm256_mul_ps(vds,_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes)));
+                    if(gValid>=Off+8)_mm256_storeu_ps(gDst+Off,res);
+                    else
+                    {
+                        const auto lanes=_mm256_setr_epi32(0,1,2,3,4,5,6,7);
+                        _mm256_maskstore_ps(gDst+Off,_mm256_cmpgt_epi32(_mm256_set1_epi32(gValid-Off),lanes),res);
+                    }
+                };
+                write8.template operator()<0>(low);
+                write8.template operator()<8>(_mm_srli_si128(low,8));
+                write8.template operator()<16>(high);
+                write8.template operator()<24>(_mm_srli_si128(high,8));
+#endif
+            }
+        }
+    };
+    OMP_WORKSHARE_REGION(work);
+}
+#endif
 /** @brief Distribute original coordinates for formats with the shared scalar source decoder.
  * @tparam Format Unchanged original quantized representation.
  * @param width Exact live row elements; @param stride Complete physical row bytes.
@@ -364,10 +648,15 @@ void decodeCPUImmutableLookupRows(TensorType format,int width,std::size_t stride
     if(format==TensorType::BF16)return floatingRows<TensorType::BF16>(rows,size,output);
     if(format==TensorType::IQ4_NL)return iq4Rows(rows,width,stride,count,output);
     if(format==TensorType::Q8_0)return q8_0Rows(rows,width,stride,count,output);
+#if defined(__AVX512F__) || defined(__AVX2__)
+    if(format==TensorType::Q4_K)return q4kOrQ5kRows<false>(rows,width,stride,count,output);
+    if(format==TensorType::Q5_K)return q4kOrQ5kRows<true>(rows,width,stride,count,output);
+    if(format==TensorType::Q6_K)return q6kRows(rows,width,stride,count,output);
+    if(format==TensorType::IQ4_XS)return iq4xsRows(rows,width,stride,count,output);
+#endif
     switch(format)
     {
 #define QFN_DECODE_CASE(F) case TensorType::F:return decodeRows<TensorType::F>(width,stride,rows,count,output);
-        QFN_DECODE_CASE(FP32) QFN_DECODE_CASE(FP16) QFN_DECODE_CASE(BF16)
         QFN_LOOKUP_QUANT_FORMATS(QFN_DECODE_CASE)
 #undef QFN_DECODE_CASE
     default:throw std::invalid_argument("Immutable lookup CPU decode source format is unsupported");

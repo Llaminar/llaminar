@@ -232,45 +232,34 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         const bool gpu_aligned = (p.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
         switch (classifyCodebookPanelAMX(p))
         {
-        case PanelCodebookKindAMX::Q2_0:
-        case PanelCodebookKindAMX::MXFP4:
-            return 6;
         case PanelCodebookKindAMX::Q8_Direct:
-            return gpu_aligned ? 32 : 8;
+            return 6;
+        case PanelCodebookKindAMX::MXFP4:
+        case PanelCodebookKindAMX::Q4_0:
+        case PanelCodebookKindAMX::IQ4_NL:
+        case PanelCodebookKindAMX::IQ4_XS:
+        case PanelCodebookKindAMX::Q4_1:
         case PanelCodebookKindAMX::Q5_0:
         case PanelCodebookKindAMX::Q5_1:
-            return gpu_aligned ? 40 : 10;
-        case PanelCodebookKindAMX::IQ3_XXS:
-            if (gpu_aligned)
-                return (p.blocks_per_row < 32) ? 0x7fffffff : 40;
-            return 40;
-        case PanelCodebookKindAMX::Q4_0:
-        case PanelCodebookKindAMX::Q4_1:
-        case PanelCodebookKindAMX::IQ4_NL:
-        case PanelCodebookKindAMX::IQ2_XXS:
-        case PanelCodebookKindAMX::IQ3_S:
-        case PanelCodebookKindAMX::IQ1_S:
-            if (gpu_aligned)
-                return (p.blocks_per_row < 32) ? 0x7fffffff : 48;
             return 8;
         case PanelCodebookKindAMX::Q4_K:
-        case PanelCodebookKindAMX::IQ4_XS:
-            if (gpu_aligned)
-                return (p.blocks_per_row < 32) ? 0x7fffffff : 48;
-            return 40;
         case PanelCodebookKindAMX::Q5_K:
-            if (gpu_aligned)
-                return (p.blocks_per_row < 32) ? 0x7fffffff : 48;
-            return 64;
+        case PanelCodebookKindAMX::Q2_0:
+            return 16;
         // 1-step delayed-drain zero-spill DualScale AMX consumers beat AVX-512 on
-        // Q6_K, Q3_K, IQ2_S, and IQ2_XS (2.21T ceiling vs 1.92T); Q2_K and IQ1_M stay
-        // on prepacked AVX-512 R=6 (1.37T / 1.00T beating AMX FP32-epilogue bounds).
+        // Q6_K, Q3_K, IQ2_S, and IQ2_XS across both BackendNative and GPUAlignedExpert
+        // (and all bpr >= 16); Q2_K and IQ1_M stay on prepacked AVX-512 R=6.
         case PanelCodebookKindAMX::Q6_K:
         case PanelCodebookKindAMX::Q3_K:
         case PanelCodebookKindAMX::IQ2_S:
-            return gpu_aligned ? 0x7fffffff : 32;
         case PanelCodebookKindAMX::IQ2_XS:
-            return (gpu_aligned || p.blocks_per_row < 32) ? 0x7fffffff : 32;
+            return gpu_aligned ? 16 : 8;
+        case PanelCodebookKindAMX::IQ3_S:
+        case PanelCodebookKindAMX::IQ2_XXS:
+            return gpu_aligned ? 28 : 16;
+        case PanelCodebookKindAMX::IQ3_XXS:
+        case PanelCodebookKindAMX::IQ1_S:
+            return 32;
         case PanelCodebookKindAMX::IQ1_M:
         case PanelCodebookKindAMX::Q2_K:
         default:
@@ -566,7 +555,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         float *dst_sum_sa,
         int32_t *dst_sum0 = nullptr,
         int32_t *dst_sum1 = nullptr,
-        std::array<float, 4> *dst_qsums = nullptr) noexcept;
+        std::array<float, 4> *dst_qsums = nullptr,
+        Q8_1Block *dst_q8_blocks = nullptr) noexcept;
 
     /**
      * @brief Single-pass 0-ULP SwiGLU(gate, up) -> AMX tile quantizer & packer for one 16-row tile.
@@ -584,7 +574,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         float *dst_sum_sa,
         int32_t *dst_sum0 = nullptr,
         int32_t *dst_sum1 = nullptr,
-        std::array<float, 4> *dst_qsums = nullptr) noexcept;
+        std::array<float, 4> *dst_qsums = nullptr,
+        Q8_1Block *dst_q8_blocks = nullptr) noexcept;
 
     /**
      * @brief Pack up to 8 `(primary[r], residual[r])` row pairs (`<= 16` interleaved rows)

@@ -141,7 +141,7 @@ namespace llaminar2::cpu::native_quantised
                         ? orderedKTileBegin(p, blocks_per_partition, kb_end) : kb_start;
                     const int last = (Tree == multi_scale::Reduction::OrderedPartitions)
                         ? std::min(first + blocks_per_partition, kb_end) : kb_end;
-                    const uint8_t *const tail_next = (p + 1 == partition_count) ? next_chunk_data : nullptr;
+                    const uint8_t *const tail_next = next_chunk_data;
                     const uint8_t *unit = chunk_base + static_cast<std::size_t>(first) * block_stride;
                     for (int kb = first; kb < last; ++kb, unit += block_stride)
                     {

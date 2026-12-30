@@ -42,6 +42,7 @@
 #include "../../../tensors/TensorKernels.h"
 #include "../../../utils/DebugEnv.h"
 #include "../../../utils/Logger.h"
+#include "../../../utils/OpenMPUtils.h"
 #include "../../../utils/PerfStatsCollector.h"
 
 #include <algorithm>
@@ -1254,13 +1255,23 @@ namespace llaminar2
                supportsPaddedPrefillRealLengthContract();
     }
 
+    void GDNRecurrenceStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        retireCPUVerifierCandidates();
+        bindKernelWorkspace();
+        (void)ensureVerifierStateCaptureWorkspaceBound();
+    }
+
     // =========================================================================
     // Main execute
     // =========================================================================
 
     bool GDNRecurrenceStage::execute(IDeviceContext *ctx)
     {
-        retireCPUVerifierCandidates();
+        if (!::llaminar::v2::inLexicalWorkshare())
+            retireCPUVerifierCandidates();
         if (!ensureContext(ctx, "GDNRecurrenceStage"))
             return false;
 
@@ -1291,18 +1302,21 @@ namespace llaminar2
         if (params_.gpu_retained_workspace) return executeRetainedInvocation();
 
         // Bind stage stream to kernel before execution.
-        bindStageStream(params_.kernel);
+        if (!::llaminar::v2::inLexicalWorkshare())
         {
-            PerfStatsCollector::ScopedTimer timer(
-                "gdn_recurrence_cpu_detail",
-                "bind_kernel_workspace",
-                "execute",
-                params_.device_id.toString(),
-                detail_tags);
-            bindKernelWorkspace();
+            bindStageStream(params_.kernel);
+            {
+                PerfStatsCollector::ScopedTimer timer(
+                    "gdn_recurrence_cpu_detail",
+                    "bind_kernel_workspace",
+                    "execute",
+                    params_.device_id.toString(),
+                    detail_tags);
+                bindKernelWorkspace();
+            }
+            if (!ensureVerifierStateCaptureWorkspaceBound())
+                return false;
         }
-        if (!ensureVerifierStateCaptureWorkspaceBound())
-            return false;
 
         auto *q_base = requireTensorBasePtr(params_.Q, "Q");
         auto *k_base = requireTensorBasePtr(params_.K, "K");
@@ -1893,10 +1907,12 @@ namespace llaminar2
                 const size_t pad_count =
                     static_cast<size_t>(params_.seq_len - kernel_seq_len) *
                     static_cast<size_t>(params_.n_heads * params_.d_v);
-                std::memset(
-                    output_data + first_pad,
-                    0,
-                    pad_count * sizeof(float));
+                OMP_SINGLE([&]() {
+                    std::memset(
+                        output_data + first_pad,
+                        0,
+                        pad_count * sizeof(float));
+                });
             }
             return true;
         }
