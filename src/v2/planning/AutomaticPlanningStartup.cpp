@@ -116,8 +116,21 @@ namespace llaminar2
             if (!std::holds_alternative<AutomaticOrchestrationRequest>(resolveOrchestrationIntent(shared)) ||
                 shared.model_path.empty() || shared.mpi_procs != count || shared.max_seq_len < 2)
                 throw std::invalid_argument("Automatic startup requires a model, discovery-sized auto intent and context >= 2");
-            workload = shared.automatic_planning.workload.value_or(
-                OrchestrationPlanningWorkload::defaultsForContext(shared.max_seq_len));
+            const int serving_concurrency = shared.servesRequests() && !shared.benchmark_mode
+                ? std::max(1, std::max(shared.parallel, shared.batch_size))
+                : 1;
+            if (shared.automatic_planning.workload)
+            {
+                const auto &w = *shared.automatic_planning.workload;
+                workload = OrchestrationPlanningWorkload(
+                    w.promptTokens(), w.generationTokens(),
+                    w.concurrentRequests() > 1 ? w.concurrentRequests() : serving_concurrency);
+                shared.automatic_planning.workload = *workload;
+            }
+            else
+            {
+                workload = OrchestrationPlanningWorkload::defaultsForContext(shared.max_seq_len, serving_concurrency);
+            }
             workload->requireFitsContext(shared.max_seq_len);
         });
 

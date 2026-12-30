@@ -470,9 +470,11 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDACastKernels.cu            # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/cuda/ops/CUDATPKVStateKernels.cu       # TP-local K/V state deinterleave for phase-split decode caches
         kernels/cuda/paged/CUDAPagedAttention.cu       # Append and attention over the serving page pool, every KV codec
+        kernels/cuda/paged/CUDAPagedQwenSparseAttention.cu # Paged Qwen4Exp sparse attention (index pool, top-512, selected attention)
         kernels/cuda/serving/CUDAServingWindow.cu      # Control kernels of a captured serving window
         kernels/cuda/serving/CUDAServingSampler.cu     # Sampler with the settings of each request
         kernels/cuda/serving/CUDAServingDrafts.cu      # Hidden rows for the predictor, and the state behind the drafts that count
+        kernels/cuda/serving/CUDAServingPLE.cu         # Qwen4Exp PLE n-gram hash, conv, and seat history commit/trace
         # Flash Attention 2 and Flash Decoding are physically sharded by family
         # and native KV type: seven complete, deterministic modules.
         kernels/cuda/attention/CUDAFlashAttentionShard0.cu
@@ -3020,6 +3022,8 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDAQuantisedGemmKernel.cpp
         kernels/cuda/ops/CUDAOpsKernels.cpp           # RMSNorm, SwiGLU, RoPE, Embedding ITensor implementations
         kernels/cuda/paged/CUDAPagedBodyRecorder.cpp  # Append and attention of one captured serving body
+        execution/compute_stages/stages/qwen4exp/CUDAPagedSparseAttentionStage.cpp # Paged CUDA QSA stage
+        execution/compute_stages/stages/qwen4exp/CUDAServingPLEStage.cpp # Paged CUDA PLE hash/conv/history stages
         execution/serving/CUDAServingWindowDevice.cpp # Memory, capture and launch of a serving window
         execution/serving/CUDAServingWindowGroup.cpp  # The windows of several cards as one
         kernels/cuda/attention/CUDAFlashAttentionKernelT.cpp  # Flash Attention ITensor implementation

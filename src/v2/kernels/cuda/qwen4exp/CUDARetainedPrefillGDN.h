@@ -133,7 +133,20 @@ namespace llaminar2::cuda::retained_prefill_gdn
         const float *A_log = nullptr;
         const float *dt_bias = nullptr;
         float *recurrence_state = nullptr;
+        const std::uint32_t *serving_seats = nullptr;
+        std::size_t conv_seat_stride = 0;
+        std::size_t rec_seat_stride = 0;
         GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous;
+#if defined(__CUDACC__)
+        __device__ __forceinline__ float *convStatePtr() const noexcept
+        {
+            return serving_seats ? conv_state + static_cast<std::size_t>(serving_seats[0]) * conv_seat_stride : conv_state;
+        }
+        __device__ __forceinline__ float *recurrenceStatePtr() const noexcept
+        {
+            return serving_seats ? recurrence_state + static_cast<std::size_t>(serving_seats[0]) * rec_seat_stride : recurrence_state;
+        }
+#endif
         float *attn_output = nullptr;
         const float *ssm_norm_gamma = nullptr;
         float ssm_norm_eps = 1e-6f;

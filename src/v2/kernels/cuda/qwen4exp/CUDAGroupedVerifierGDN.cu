@@ -101,6 +101,10 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
         !inv.ssm_norm_gamma ||
         !std::isfinite(inv.hc_eps) || inv.hc_eps <= 0.0f ||
         !std::isfinite(inv.ssm_norm_eps) || inv.ssm_norm_eps <= 0.0f ||
+        inv.serving_request_count <= 0 || inv.serving_width < 0 ||
+        (static_cast<bool>(inv.serving_conv_trace) != static_cast<bool>(inv.serving_rec_trace)) ||
+        (inv.isMultiOrDraftServing() && (inv.tree_meta != nullptr || inv.conv_state_snapshots != nullptr ||
+                                         inv.recurrence_state_snapshots != nullptr || inv.recurrence_compact_deltas != nullptr)) ||
         !inv.scratch || inv.scratch_bytes < req_scratch)
     {
         throw std::invalid_argument("CUDAGroupedVerifierGDN received invalid operands or scratch");
@@ -135,7 +139,7 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
             isFloatOrQ8Proj(inv.hc_down) && hc_up_q8_or_float && inj_q8_or_float &&
             isFloatOrQ8Proj(inv.qkv) && isFloatOrQ8Proj(inv.z) && isFloatOrQ8Proj(inv.ssm_out) &&
             alpha_q8_or_float && beta_q8_or_float;
-        if (float_q8_only)
+        if (float_q8_only && !inv.isMultiOrDraftServing())
         {
             mode = VerifierGDNCodebookMode::FloatMixed;
             entry = detail::lookupVerifierGDNShardFloatEntry();
@@ -194,6 +198,7 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
         (inv.conv_state_snapshots == nullptr) &&
         (inv.recurrence_state_snapshots == nullptr) &&
         (inv.recurrence_compact_deltas == nullptr) &&
+        !inv.isMultiOrDraftServing() &&
         (inv.tree_meta == nullptr) &&
         inj_m1_ok && ab_m1_ok;
     const bool gdn_m1_q8 = gdn_m1_geom_ok &&

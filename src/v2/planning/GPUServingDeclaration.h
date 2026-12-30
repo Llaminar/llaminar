@@ -11,6 +11,7 @@
 #include "execution/config/RuntimeConfig.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -18,6 +19,18 @@ namespace llaminar2
 {
 struct DevicePlanConfig;
 struct ModelMemoryProfile;
+
+/** @return Decode rows that the GPU serving kernels of @p profile take in one launch. */
+std::uint32_t gpuServingKernelRows(const ModelMemoryProfile &profile) noexcept;
+
+/**
+ * @brief Compute page/chunk serving geometry aligned to model serving state.
+ * @param profile Model memory profile.
+ * @param block_size Prefix-cache block size (page token granularity before model alignment).
+ * @param most_chunk_rows Optional user --prefill-max-bucket-size cap.
+ */
+ServingGeometry resolveServingGeometry(const ModelMemoryProfile &profile, int block_size,
+    std::optional<int> most_chunk_rows);
 
 /** @brief What the session is, apart from the card. */
 struct GPUServingGroupDeclaration
@@ -31,6 +44,12 @@ struct GPUServingGroupDeclaration
     bool records_logits = false;
     std::optional<std::size_t> most_bytes;   ///< Bound of the pages; zero asks for the smallest session.
 };
+
+/**
+ * @brief Add a single-GPU paged serving session to @p card, which then computes one request per graph.
+ * @throws std::invalid_argument for an unaligned page/chunk geometry.
+ */
+void declareSingleGPUServing(DevicePlanConfig &card, const GPUServingGroupDeclaration &session);
 
 /**
  * @brief Add the session to @p card, which then computes one request per graph.

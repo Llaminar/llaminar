@@ -63,6 +63,8 @@ public:
     [[nodiscard]] virtual std::string append(int layer, const float *K, const float *V, void *stream) = 0;
     /** @brief Record the attention of a layer after its append. Q and @p out are rows x query heads x width. */
     [[nodiscard]] virtual std::string attend(int layer, const float *Q, float *out, void *stream) = 0;
+    /** @brief Mark a sparse attention layer whose own kernel recorded attention after its append. */
+    [[nodiscard]] virtual std::string markSparseAttended(int layer) = 0;
     /** @return Whether each layer recorded its append, and its attention if the body attends, exactly once. */
     [[nodiscard]] virtual bool complete() const noexcept = 0;
 

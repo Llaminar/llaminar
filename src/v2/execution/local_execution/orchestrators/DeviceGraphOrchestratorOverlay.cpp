@@ -3098,14 +3098,21 @@ namespace llaminar2
 
     bool DeviceGraphOrchestrator::buildMTPWorkspaceFamilyManifest(
         std::vector<std::unique_ptr<ComputeGraph>> &
-            owned_mtp_graphs)
+            owned_mtp_graphs,
+        std::vector<WorkspaceGraphParticipantRole> *
+            owned_mtp_roles)
     {
-        if (!owned_mtp_graphs.empty())
+        if (!owned_mtp_graphs.empty() || (owned_mtp_roles && !owned_mtp_roles->empty()))
         {
             LOG_ERROR("[DGO] MTP workspace-family manifest requires an empty dedicated owner");
             return false;
         }
-        if (gpu_serving_) return declareServingPredictorBodies(owned_mtp_graphs);
+        if (gpu_serving_)
+        {
+            std::vector<WorkspaceGraphParticipantRole> local_roles;
+            auto &roles = owned_mtp_roles ? *owned_mtp_roles : local_roles;
+            return declareServingPredictorBodies(owned_mtp_graphs, roles);
+        }
         if (!graph_builder_ ||
             !retainsMTPGraphCapacity(graph_builder_->config().mtp))
             return true;
@@ -4199,8 +4206,11 @@ namespace llaminar2
 
         std::vector<std::unique_ptr<ComputeGraph>>
             owned_mtp_family_graphs;
+        std::vector<WorkspaceGraphParticipantRole>
+            owned_mtp_family_roles;
         if (!buildMTPWorkspaceFamilyManifest(
-                owned_mtp_family_graphs))
+                owned_mtp_family_graphs,
+                &owned_mtp_family_roles))
         {
             LOG_ERROR("[DGO] Eager MTP workspace-family graph materialization failed");
             return false;
@@ -4233,15 +4243,18 @@ namespace llaminar2
                             participant_index],
                 });
         }
-        for (const auto &participant :
-             owned_mtp_family_graphs)
+        for (size_t participant_index = 0;
+             participant_index < owned_mtp_family_graphs.size();
+             ++participant_index)
         {
+            const WorkspaceGraphParticipantRole role =
+                participant_index < owned_mtp_family_roles.size()
+                    ? owned_mtp_family_roles[participant_index]
+                    : WorkspaceGraphParticipantRole::GroupedVerifier;
             serial_family_graphs.push_back(
                 WorkspaceGraphParticipant{
-                    .graph = participant.get(),
-                    .role =
-                        WorkspaceGraphParticipantRole::
-                            GroupedVerifier,
+                    .graph = owned_mtp_family_graphs[participant_index].get(),
+                    .role = role,
                 });
         }
         if (device_moe_rebalance_maintenance_graph_.graph)

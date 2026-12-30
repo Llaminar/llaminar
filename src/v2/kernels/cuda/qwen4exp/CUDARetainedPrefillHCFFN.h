@@ -54,6 +54,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         ShardIQ1,
         ShardQ3X,
         ShardIQ3S,
+        ShardQ4All,
         FloatMixed,
         GeneralCompat,
     };
@@ -107,7 +108,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             if ((gu == bit(11) || gu == bit(24)) && dn == bit(5))
                 return PrefillHCFFNCodebookShard::ShardQ3X;
         }
-        if (hc_down_cb == 19 && hc_up_cb == 8 && hc_inj_q8_ok && sh_q86)
+        if (hc_down_cb == 5 && hc_up_cb == 5 && hc_inj_q8_ok &&
+            shared_gate_cb == 5 && shared_up_cb == 5 && shared_down_cb == 5 &&
+            gu == bit(5) && dn == bit(5))
+            return PrefillHCFFNCodebookShard::ShardQ4All;
+        if (hc_down_cb == 19 && (hc_up_cb == 8 || hc_up_cb == 19) && hc_inj_q8_ok && sh_q86)
         {
             if ((gu == bit(12) && dn == bit(11)) ||
                 (gu == bit(11) && dn == bit(24)) ||

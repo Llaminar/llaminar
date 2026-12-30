@@ -314,6 +314,10 @@ __global__ __launch_bounds__(kDrawLanes, 1) void drawToken(SamplerBinding b, int
     }
     if (lane == 0) b.sampled[row] = found;
 }
+__global__ void copyCompactArgmaxKernel(const float *pairs, std::int32_t *sampled)
+{
+    sampled[0] = __float_as_int(pairs[1]);
+}
 } // namespace
 
 cudaError_t recordSampler(const SamplerBinding &binding, int rows, cudaStream_t stream)
@@ -322,6 +326,13 @@ cudaError_t recordSampler(const SamplerBinding &binding, int rows, cudaStream_t 
     if (!stream || rows <= 0 || binding.vocabulary <= 0 || shards > kDrawLanes) return cudaErrorInvalidValue;
     selectCandidates<<<dim3(shards, rows), kLanes, 0, stream>>>(binding);
     drawToken<<<rows, kDrawLanes, 0, stream>>>(binding, shards);
+    return cudaGetLastError();
+}
+
+cudaError_t recordCompactArgmax(const float *pairs, std::int32_t *sampled, cudaStream_t stream)
+{
+    if (!stream || !pairs || !sampled) return cudaErrorInvalidValue;
+    copyCompactArgmaxKernel<<<1, 1, 0, stream>>>(pairs, sampled);
     return cudaGetLastError();
 }
 } // namespace llaminar2::cuda::serving

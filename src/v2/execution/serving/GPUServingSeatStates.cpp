@@ -34,7 +34,7 @@ template <class Run> bool GPUServingSeatStates::eachSpan(int seat, void *stream,
     std::size_t offset = 0;
     for (const auto &span : spans_)
     {
-        if (!run(reinterpret_cast<std::uint8_t *>(span.bank) + static_cast<std::size_t>(seat) * span.bytes, offset, span.bytes)) return false;
+        if (!run(reinterpret_cast<std::uint8_t *>(span.bank) + static_cast<std::size_t>(seat) * span.bytes, offset, span)) return false;
         offset += span.bytes;
     }
     return true;
@@ -42,22 +42,26 @@ template <class Run> bool GPUServingSeatStates::eachSpan(int seat, void *stream,
 bool GPUServingSeatStates::resetSeat(int seat, void *stream)
 {
     const int ordinal = device_.toKernelDeviceIndex();
-    return eachSpan(seat, stream, [&](void *state, std::size_t, std::size_t bytes) { return backend_->memset(state, 0, bytes, ordinal, stream); });
+    return eachSpan(seat, stream, [&](void *state, std::size_t, const Span &span) {
+        return span.reset_source
+            ? backend_->deviceCopyAsync(state, span.reset_source, span.bytes, ordinal, stream)
+            : backend_->memset(state, 0, span.bytes, ordinal, stream);
+    });
 }
 bool GPUServingSeatStates::copySeat(int seat, void *image, std::size_t bytes, void *stream) const
 {
     if (!image || bytes != seat_bytes_) return false;
     const int ordinal = device_.toKernelDeviceIndex();
-    return eachSpan(seat, stream, [&](const void *state, std::size_t offset, std::size_t size) {
-        return backend_->deviceCopyAsync(static_cast<std::uint8_t *>(image) + offset, state, size, ordinal, stream);
+    return eachSpan(seat, stream, [&](const void *state, std::size_t offset, const Span &span) {
+        return backend_->deviceCopyAsync(static_cast<std::uint8_t *>(image) + offset, state, span.bytes, ordinal, stream);
     });
 }
 bool GPUServingSeatStates::loadSeat(int seat, const void *image, std::size_t bytes, void *stream)
 {
     if (!image || bytes != seat_bytes_) return false;
     const int ordinal = device_.toKernelDeviceIndex();
-    return eachSpan(seat, stream, [&](void *state, std::size_t offset, std::size_t size) {
-        return backend_->deviceCopyAsync(state, static_cast<const std::uint8_t *>(image) + offset, size, ordinal, stream);
+    return eachSpan(seat, stream, [&](void *state, std::size_t offset, const Span &span) {
+        return backend_->deviceCopyAsync(state, static_cast<const std::uint8_t *>(image) + offset, span.bytes, ordinal, stream);
     });
 }
 

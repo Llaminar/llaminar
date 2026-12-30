@@ -362,7 +362,7 @@ namespace
                 const float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
                 const bool has_bias = (inv.conv_bias != nullptr);
                 const float bias = has_bias ? inv.conv_bias[ch] : 0.0f;
-                float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                float *cs = inv.convStatePtr() + static_cast<std::size_t>(ch) * 3u;
                 float s0 = cs[0], s1 = cs[1], s2 = cs[2];
 
                 if (inv.tree_meta == nullptr)
@@ -483,7 +483,7 @@ namespace
                     const int v_sub = static_cast<int>(warp) * 4 + static_cast<int>(lane >> 3);
                     const bool active_v = (v_sub < v_cnt);
                     const int my_vi = v_begin + v_sub;
-                    float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+                    float *S_head = inv.recurrenceStatePtr() + static_cast<std::size_t>(h) * 128u * 128u;
                     const bool is_key_major = (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous);
 
                     float st[16];
@@ -721,7 +721,7 @@ namespace
                         }
                         if (inv.recurrence_compact_deltas == nullptr)
                         {
-                            float *S_dst = inv.recurrence_state + static_cast<std::size_t>(hm) * 128u * 128u;
+                            float *S_dst = inv.recurrenceStatePtr() + static_cast<std::size_t>(hm) * 128u * 128u;
                             if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
                             {
                                 __syncthreads();
@@ -770,7 +770,7 @@ namespace
                     const int d_rbase = static_cast<int>(d_sp) * 16;
                     const int fold_src_base = static_cast<int>(lane & ~7u);
 
-                    float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+                    float *S_head = inv.recurrenceStatePtr() + static_cast<std::size_t>(h) * 128u * 128u;
                     const unsigned v_col0 = warp * 4u + static_cast<unsigned>(v_local);
                     float *st = &sh.rec.s[v_col0][d_rbase];
                     if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)

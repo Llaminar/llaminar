@@ -61,6 +61,9 @@ struct Section
     std::uint32_t value_offset;              ///< V inside a row; K starts the row.
     std::uint32_t key_head_bytes, value_head_bytes;
     std::uint32_t pages_per_request, page_rows;
+    std::uint64_t index_offset = 0;          ///< Optional sparse pooled-index section inside the same frame (0 if none).
+    std::uint32_t index_row_bytes = 0;       ///< Bytes per pooled index row (e.g. 512 for 128 FP32); 0 without sparse index.
+    std::uint32_t index_row_tokens = 0;      ///< Logical tokens represented by one pooled index row (e.g. 4); 0 without sparse index.
 
     SERVING_PAGE_RULE std::uint8_t *row(std::uint32_t request, std::uint32_t position) const
     {
@@ -79,6 +82,18 @@ struct Section
     SERVING_PAGE_RULE std::uint8_t *rowOf(serving_pages::PageEntry entry, std::uint32_t row_in_page) const
     {
         return pool + entry.index() * frame_bytes + rows_offset + static_cast<std::uint64_t>(row_in_page) * row_bytes;
+    }
+    /** @return Sparse pooled index key row for logical pool @p pool_index of @p request. */
+    SERVING_PAGE_RULE float *indexRow(std::uint32_t request, std::uint32_t pool_index) const
+    {
+        const std::uint32_t pools_per_page = page_rows / index_row_tokens;
+        const std::uint32_t page = pool_index / pools_per_page;
+        return indexRowOf(entries(request)[page], pool_index - page * pools_per_page);
+    }
+    SERVING_PAGE_RULE float *indexRowOf(serving_pages::PageEntry entry, std::uint32_t pool_in_page) const
+    {
+        return reinterpret_cast<float *>(
+            pool + entry.index() * frame_bytes + index_offset + static_cast<std::uint64_t>(pool_in_page) * index_row_bytes);
     }
 };
 

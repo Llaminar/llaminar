@@ -88,7 +88,7 @@ std::uint32_t GPUServingGeometry::buckets() const
 std::string GPUServingGeometry::refusal() const
 {
     if (!seats || seats > serving_step::kMaxSeats) return "a GPU serves 1 to " + std::to_string(serving_step::kMaxSeats) + " requests at once";
-    if (!page_rows || page_rows % 16u) return "the page size on a GPU must be a multiple of 16 tokens, it is " + std::to_string(page_rows);
+    if (page_rows < 16u || (page_rows & (page_rows - 1u)) != 0u) return "the page size on a GPU must be a power of two and at least 16 tokens, it is " + std::to_string(page_rows);
     if (!context) return "a request needs a context";
     if (!cards) return "a session needs a card";
     if (!most_chunk_rows || (most_chunk_rows & (most_chunk_rows - 1u))) return "the largest prompt chunk must be a power of two";

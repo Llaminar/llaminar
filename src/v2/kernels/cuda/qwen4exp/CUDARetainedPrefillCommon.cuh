@@ -132,11 +132,6 @@ namespace llaminar2::cuda::retained_prefill
     {
         asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
     }
-    __device__ __forceinline__ void ptxWarpBarDyn(int warp)
-    {
-        const int bar_id = warp + 1;
-        asm volatile("bar.sync %0, 32;" :: "r"(bar_id) : "memory");
-    }
     __device__ __forceinline__ void ptxWarpBar4(int w)
     {
         if (w == 0)      asm volatile("bar.sync 1, 32;" ::: "memory");
@@ -432,13 +427,16 @@ namespace llaminar2::cuda::retained_prefill
     }
 
     /**
-     * @brief Zero-CALL warp-independent warp32 blockwise Q8 quantization (`bar.sync %0, 32`, 0 CTA syncs).
+     * @brief Zero-CALL CTA-uniform warp32 blockwise Q8 quantization (`bar.sync 0`, 1 CTA barrier).
      *
-     * Under `-rdc=true`, `ptxas` lowers `shfl.sync` / `bar.warp.sync` inside loops into `CALL.ABS.NOINC`
-     * ABI stubs that clobber live accumulators (e.g. `HCUp BM=128` `sum0..sum3`). Using per-warp named
-     * barriers `bar.sync (warp+1), 32` over `1,280 B` of scratch SMEM (`s_amax[8][32]` + `s_q8[8][32]`)
-     * emits ZERO `CALL` instructions, ZERO CTA-wide stalls, keeps `0B` spills, and is 100% bit-identical
-     * (`0-ULP`) to `quantizeWarp32BlockQ8<true>`.
+     * Under `-rdc=true`, `ptxas` lowers `shfl.sync` and `bar.warp.sync` inside loops into `CALL.ABS.NOINC`
+     * ABI stubs that clobber live accumulators (e.g. `HCUp BM=128` `sum0..sum3`), while a dynamic
+     * `bar.sync %r, 32` forces `ptxas` to reserve all 16 SM barriers (`EIATTR_NUM_BARRIERS = 0x10`),
+     * physically capping occupancy to 1 CTA/SM and deadlocking 2-CTA/SM cooperative launches on
+     * `sm_86`/`sm_89`. Using barrier 0 (`bar.sync 0`) over `1,280 B` of warp-disjoint SMEM
+     * (`s_amax[8][32]` + `s_q8[8][32]`) keeps `EIATTR_NUM_BARRIERS <= 5` (safe for 2-3 CTAs/SM),
+     * emits zero `CALL` instructions, keeps `0B` spills, and is 100% bit-identical (`0-ULP`) to
+     * `quantizeWarp32BlockQ8<true>`. All threads in the CTA must execute this call uniformly.
      */
     template <bool kCheckSums = true, bool kStreamOut = false>
     __device__ __forceinline__ void quantizeWarp32BlockQ8WarpBar(
@@ -453,14 +451,14 @@ namespace llaminar2::cuda::retained_prefill
         unsigned lane)
     {
         s_amax[warp][lane] = active ? fabsf(val) : 0.0f;
-        ptxWarpBarDyn(static_cast<int>(warp));
+        asm volatile("bar.sync 0;" ::: "memory");
         if (lane < 8u)
         {
             const float m0 = fmaxf(s_amax[warp][lane], s_amax[warp][lane + 8u]);
             const float m1 = fmaxf(s_amax[warp][lane + 16u], s_amax[warp][lane + 24u]);
             s_amax[warp][lane] = fmaxf(m0, m1);
         }
-        ptxWarpBarDyn(static_cast<int>(warp));
+        asm volatile("bar.sync 0;" ::: "memory");
         const float amax = fmaxf(
             fmaxf(fmaxf(s_amax[warp][0], s_amax[warp][1]), fmaxf(s_amax[warp][2], s_amax[warp][3])),
             fmaxf(fmaxf(s_amax[warp][4], s_amax[warp][5]), fmaxf(s_amax[warp][6], s_amax[warp][7])));
@@ -468,7 +466,7 @@ namespace llaminar2::cuda::retained_prefill
         const float inv = 1.0f / scale;
         const int32_t q = active ? static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, val * inv)))) : 0;
         s_q8[warp][lane] = static_cast<int8_t>(q);
-        ptxWarpBarDyn(static_cast<int>(warp));
+        asm volatile("bar.sync 0;" ::: "memory");
         if (active)
         {
             if ((reinterpret_cast<std::uintptr_t>(dst_codes) & 3u) == 0u)

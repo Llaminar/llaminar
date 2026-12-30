@@ -427,7 +427,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     const float *cw = inv.conv_weight + static_cast<std::size_t>(ch) * 4u;
                     w0 = __ldg(cw + 0); w1 = __ldg(cw + 1); w2 = __ldg(cw + 2); w3 = __ldg(cw + 3);
                     bias = inv.conv_bias ? __ldg(inv.conv_bias + ch) : 0.0f;
-                    cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                    cs = inv.convStatePtr() + static_cast<std::size_t>(ch) * 3u;
                     if (t0 == 0)
                     {
                         s0 = cs[0]; s1 = cs[1]; s2 = cs[2];
@@ -616,7 +616,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 const int total_threads = num_ctas * 256;
                 for (int ch = cta_id * 256 + tid; ch < n_qkv; ch += total_threads)
                 {
-                    float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                    float *cs = inv.convStatePtr() + static_cast<std::size_t>(ch) * 3u;
                     cs[0] = inv.qkv_out[static_cast<std::size_t>(live_rows - 3) * n_qkv + ch];
                     cs[1] = inv.qkv_out[static_cast<std::size_t>(live_rows - 2) * n_qkv + ch];
                     cs[2] = inv.qkv_out[static_cast<std::size_t>(live_rows - 1) * n_qkv + ch];
@@ -716,7 +716,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
 
                 const int vi0 = sl * 16 + warp * 2;
                 const int vi1 = vi0 + 1;
-                float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+                float *S_head = inv.recurrenceStatePtr() + static_cast<std::size_t>(h) * 128u * 128u;
                 float4 sv0, sv1;
                 loadGDNStateSlice(S_head, inv.state_layout, sl, tid, warp, lane, sh.s_stage, sv0, sv1);
 
@@ -1814,7 +1814,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 {
                     int tid;
                     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
-                    float *S_head = inv.recurrence_state + static_cast<std::size_t>(sh.wy_tc.ctx[4]) * 128u * 128u;
+                    float *S_head = inv.recurrenceStatePtr() + static_cast<std::size_t>(sh.wy_tc.ctx[4]) * 128u * 128u;
                     loadGDNStateSlice32MMA(S_head, inv.state_layout, sh.wy_tc.ctx[5], is16, tid, tid >> 5, tid & 31,
                                            sh.wy_tc.mem.post.u_eff, s_reg0, s_reg1);
                 }
@@ -2192,7 +2192,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 {
                     int tid;
                     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
-                    float *S_head = inv.recurrence_state + static_cast<std::size_t>(sh.wy_tc.ctx[4]) * 128u * 128u;
+                    float *S_head = inv.recurrenceStatePtr() + static_cast<std::size_t>(sh.wy_tc.ctx[4]) * 128u * 128u;
                     storeGDNStateSlice32MMA(S_head, inv.state_layout, sh.wy_tc.ctx[5], is16, tid, tid >> 5, tid & 31,
                                             sh.wy_tc.mem.post.u_eff, s_reg0, s_reg1);
                 }
@@ -2279,7 +2279,11 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 for (int i = 0; i < 4; ++i)
                 {
                     const int d = i * 32 + lane;
-                    const float z = zs[i];
+                    // Select by explicit branches so sm_90's #pragma unroll 1 keeps vals/zs/gv
+                    // in registers instead of emitting a 48-byte .local frame (localSizeBytes != 0).
+                    const float v = (i == 0) ? vals[0] : (i == 1) ? vals[1] : (i == 2) ? vals[2] : vals[3];
+                    const float z = (i == 0) ? zs[0] : (i == 1) ? zs[1] : (i == 2) ? zs[2] : zs[3];
+                    const float g = (i == 0) ? gv[0] : (i == 1) ? gv[1] : (i == 2) ? gv[2] : gv[3];
                     float gate;
                     if (inv.ssm_norm_activation == GatedNormActivation::SiLU)
                         gate = z / (1.0f + expf(-z));
@@ -2287,7 +2291,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         gate = 1.0f / (1.0f + expf(-z));
                     else
                         gate = z;
-                    const float y = vals[i] * inv_rms * gv[i] * gate;
+                    const float y = v * inv_rms * g * gate;
                     if (out_q8_codes == nullptr)
                         inv.attn_output[base + d] = y;
                     if (out_q8_codes != nullptr)
@@ -2818,7 +2822,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 const int total_threads = num_ctas * 256;
                 for (int ch = cta_id * 256 + tid; ch < n_qkv; ch += total_threads)
                 {
-                    float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                    float *cs = inv.convStatePtr() + static_cast<std::size_t>(ch) * 3u;
                     cs[0] = inv.qkv_out[static_cast<std::size_t>(live_rows - 3) * n_qkv + ch];
                     cs[1] = inv.qkv_out[static_cast<std::size_t>(live_rows - 2) * n_qkv + ch];
                     cs[2] = inv.qkv_out[static_cast<std::size_t>(live_rows - 1) * n_qkv + ch];

@@ -268,6 +268,10 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 else if (w.codebook_id == 8u)  LLAMINAR_RED_SHARD(8);
                 else                           LLAMINAR_RED_SHARD(19);
             }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ4All)
+            {
+                LLAMINAR_RED_SHARD(5);
+            }
             else
             {
                 dispatchVerifierReduceTileCompatBody<Dual64>(
@@ -314,6 +318,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 return need(verifierScaleModeOf<11>()) || need(verifierScaleModeOf<24>()) || need(verifierScaleModeOf<5>()) || need(verifierScaleModeOf<19>());
             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
                 return need(verifierScaleModeOf<12>()) || need(verifierScaleModeOf<11>()) || need(verifierScaleModeOf<24>()) || need(verifierScaleModeOf<5>()) || need(verifierScaleModeOf<8>()) || need(verifierScaleModeOf<19>());
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ4All)
+                return need(verifierScaleModeOf<5>());
             else
                 return true;
         }
@@ -518,6 +524,10 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     else if (w.codebook_id == 8u)  LLAMINAR_DEC_COL_CB(8);
                     else                           LLAMINAR_DEC_COL_CB(19);
                 }
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ4All)
+            {
+                LLAMINAR_DEC_COL_CB(5);
             }
             else
             {
@@ -862,6 +872,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         return;
                     }
                 }
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ4All)
+                {
+                    if (w.codebook_id == 5u && grouped_verifier::verifierUsesPrimaryMetadataForm<5>(w))
+                    {
+                        grouped_verifier::verifierTile16BestRaw<5, false, true, true, EnableLargeQuantMma, false, false>(
+                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
+                        return;
+                    }
+                }
                 verifierTile16Dp4aRow8Fallback<Shard>(
                     w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, true, packed_rows);
             }
@@ -1170,6 +1189,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     return;
                 }
             }
+            else if constexpr (!PartitionedBps && Shard == PrefillHCFFNCodebookShard::ShardQ4All)
+            {
+                if (w.codebook_id == 5u && grouped_verifier::verifierUsesPrimaryMetadataForm<5>(w))
+                {
+                    grouped_verifier::verifierDirectDownMma256FromF32<5, true, EnableLargeQuantMma, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
+                    return;
+                }
+            }
 
             // Fallback path for non-specialized Down codebooks (uses pre-quantized Q8 when available!)
 #pragma unroll 1
@@ -1417,7 +1445,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
      * Strictly 0-ULP serial-row byte equivalent to M1 `CUDARetainedHCFFN`, with 1 single launch
      * per layer across both 48L `main_decode`/`main_verifier` and `1L` `mtp_decode_sidecar`/`chained`!
      */
-    template <PrefillHCFFNCodebookShard Shard>
+    template <PrefillHCFFNCodebookShard Shard, int HcUpSubMode = 0>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 1200)
     __global__ __launch_bounds__(256, 1)
 #else
@@ -1608,36 +1636,80 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const unsigned hd_kb = inv.hc_down.isFloating() ? 0u : static_cast<unsigned>(inv.hc_down.k_partitions);
             const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
             const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
-            constexpr bool kAllowSlowHC = kCompat || (Shard == PrefillHCFFNCodebookShard::ShardIQd);
-            const bool use_allwarp_hd = (!kAllowSlowHC) ||
+            constexpr bool kAllowSlowHC = kCompat || (Shard == PrefillHCFFNCodebookShard::ShardIQd) ||
+                (Shard == PrefillHCFFNCodebookShard::ShardQ4All);
+            constexpr bool kOnlySlowHC = (Shard == PrefillHCFFNCodebookShard::ShardQ4All);
+            const bool use_allwarp_hd = (!kOnlySlowHC) && ((!kAllowSlowHC) ||
                 ((!inv.hc_down.isFloating()) && (inv.hc_down.weights.codebook_id == 19u) &&
                  (hd_kb >= 8u) && ((static_cast<unsigned>(inv.low_rank) & 15u) == 0u) &&
-                 (hd_kb <= hd_slots0 + hd_slots1) && (num_ctas >= 1));
+                 (hd_kb <= hd_slots0 + hd_slots1) && (num_ctas >= 1)));
 
-            if (use_allwarp_hd)
+            if constexpr (!kOnlySlowHC)
             {
-                // Wave-balanced HCDown || HC_Inj: preserves HCDown's exact wave count while hiding HC_Inj 100% in P1b!
-                grouped_verifier::phaseVerifierHCDownAndInj<kCompat>(
-                    inv.hc_down, live_rows, inv.hidden, inv.low_rank,
-                    hd_slots0, inv.hc_read_logits_out, inv.route_partials, hd_slots1,
-                    has_float_inj, has_quant_inj, inv.hc_normalized_out,
-                    inv.hc_injection.floating_weights, static_cast<std::uint8_t>(inv.hc_injection.encoding),
-                    inv.hc_injection_out, inv.hc_injection_quant, norm_codes, norm_scales,
-                    sh.proj, cta_id, num_ctas);
-            }
-            else if constexpr (kAllowSlowHC)
-            {
-                const bool down_float = kCompat && inv.hc_down.isFloating();
-                const bool down_q8 = (!down_float) && (inv.hc_down.weights.codebook_id == 19u);
-                if (down_float)
+                if (use_allwarp_hd)
                 {
-                    grouped_verifier::runVerifierFloatProjection(
-                        inv.hc_normalized_out, inv.hc_down, inv.hc_down.output, nullptr,
-                        live_rows, inv.low_rank, cta_id, num_ctas, sh.norm_256);
+                    // Wave-balanced HCDown || HC_Inj: preserves HCDown's exact wave count while hiding HC_Inj 100% in P1b!
+                    grouped_verifier::phaseVerifierHCDownAndInj<kCompat>(
+                        inv.hc_down, live_rows, inv.hidden, inv.low_rank,
+                        hd_slots0, inv.hc_read_logits_out, inv.route_partials, hd_slots1,
+                        has_float_inj, has_quant_inj, inv.hc_normalized_out,
+                        inv.hc_injection.floating_weights, static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                        inv.hc_injection_out, inv.hc_injection_quant, norm_codes, norm_scales,
+                        sh.proj, cta_id, num_ctas);
                 }
-                const unsigned down_tasks = down_float ? 0u
-                    : (down_q8 ? ((static_cast<unsigned>(inv.low_rank) + 3u) >> 2)
-                               : ((static_cast<unsigned>(inv.low_rank) + 31u) >> 5));
+                else if constexpr (kAllowSlowHC)
+                {
+                    const bool down_float = kCompat && inv.hc_down.isFloating();
+                    const bool down_q8 = (!down_float) && (inv.hc_down.weights.codebook_id == 19u);
+                    if (down_float)
+                    {
+                        grouped_verifier::runVerifierFloatProjection(
+                            inv.hc_normalized_out, inv.hc_down, inv.hc_down.output, nullptr,
+                            live_rows, inv.low_rank, cta_id, num_ctas, sh.norm_256);
+                    }
+                    const unsigned down_tasks = down_float ? 0u
+                        : (down_q8 ? ((static_cast<unsigned>(inv.low_rank) + 3u) >> 2)
+                                   : ((static_cast<unsigned>(inv.low_rank) + 31u) >> 5));
+#pragma unroll 1
+                    for (unsigned task = static_cast<unsigned>(cta_id); task < inj_tasks + down_tasks; task += static_cast<unsigned>(num_ctas))
+                    {
+                        if (task < inj_tasks)
+                        {
+                            if (has_float_inj)
+                                grouped_verifier::verifierFloatingRowProjection(
+                                    inv.hc_normalized_out, inv.hc_injection.floating_weights,
+                                    static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                                    inv.hc_injection_out, live_rows, 4, inv.hidden * 4, sh.proj,
+                                    static_cast<int>(task), 4);
+                            else if constexpr (kCompat)
+                                grouped_verifier::verifierProjectTile32Dynamic(
+                                    inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
+                            else
+                                grouped_verifier::verifierProjectTile32<19, false, false>(
+                                    inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
+                        }
+                        else if (down_q8)
+                        {
+                            const unsigned tile4 = task - inj_tasks;
+                            grouped_verifier::verifierHCDownQ8SubWarp4Col(
+                                inv.hc_down, tile4 << 2, live_rows, norm_codes, norm_scales, sh.proj);
+                        }
+                        else
+                        {
+                            const unsigned tile = task - inj_tasks;
+                            if constexpr (kCompat)
+                                grouped_verifier::verifierProjectTile32Dynamic(
+                                    inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
+                            else
+                                grouped_verifier::verifierProjectTile32<4, false, false>(
+                                    inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                const unsigned down_tasks = (static_cast<unsigned>(inv.low_rank) + 31u) >> 5;
 #pragma unroll 1
                 for (unsigned task = static_cast<unsigned>(cta_id); task < inj_tasks + down_tasks; task += static_cast<unsigned>(num_ctas))
                 {
@@ -1649,28 +1721,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 static_cast<std::uint8_t>(inv.hc_injection.encoding),
                                 inv.hc_injection_out, live_rows, 4, inv.hidden * 4, sh.proj,
                                 static_cast<int>(task), 4);
-                        else if constexpr (kCompat)
-                            grouped_verifier::verifierProjectTile32Dynamic(
-                                inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
                         else
                             grouped_verifier::verifierProjectTile32<19, false, false>(
                                 inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
                     }
-                    else if (down_q8)
-                    {
-                        const unsigned tile4 = task - inj_tasks;
-                        grouped_verifier::verifierHCDownQ8SubWarp4Col(
-                            inv.hc_down, tile4 << 2, live_rows, norm_codes, norm_scales, sh.proj);
-                    }
                     else
                     {
                         const unsigned tile = task - inj_tasks;
-                        if constexpr (kCompat)
-                            grouped_verifier::verifierProjectTile32Dynamic(
-                                inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
-                        else
-                            grouped_verifier::verifierProjectTile32<4, false, false>(
-                                inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
+                        grouped_verifier::verifierProjectTile32<5, false, false>(
+                            inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
                     }
                 }
             }
@@ -1680,7 +1739,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             auto *down_p_sc    = reinterpret_cast<float *>(sb + inv.scratch_off[3]);
             auto *down_r_codes = reinterpret_cast<int8_t *>(sb + inv.scratch_off[4]);
             auto *down_r_sc    = reinterpret_cast<float *>(sb + inv.scratch_off[5]);
-            if (use_allwarp_hd)
+            if constexpr (kOnlySlowHC)
+            {
+                retained_prefill::phasePrefillHCDownSiluTwoTerm(
+                    live_rows, inv.low_rank, inv.hc_down.output, inv.hc_activated_down_out,
+                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas);
+            }
+            else if (use_allwarp_hd)
             {
                 grouped_verifier::phaseVerifierHCDownReduce2BufSiluTwoTerm(
                     live_rows, inv.low_rank, hd_kb, hd_slots0, inv.hc_read_logits_out,
@@ -1709,7 +1774,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
                 for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
-                    grouped_verifier::verifierTwoTermUpTile256<8>(
+                    grouped_verifier::verifierTwoTermUpTile256<HcUpSubMode == 0 ? 8 : 19>(
                         inv.hc_up_weights, tile << 8, lr_up,
                         down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
                 grid.sync();
@@ -1726,7 +1791,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             else if constexpr (!kAllowSlowHC && Shard != PrefillHCFFNCodebookShard::ShardIQ1 &&
                               Shard != PrefillHCFFNCodebookShard::ShardHomA1 &&
                               Shard != PrefillHCFFNCodebookShard::ShardHomB1 &&
-                              Shard != PrefillHCFFNCodebookShard::ShardHomB2)
+                              Shard != PrefillHCFFNCodebookShard::ShardHomB2 &&
+                              Shard != PrefillHCFFNCodebookShard::ShardIQ3S)
             {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 if (!apply_ffn_norm_loc &&
@@ -1778,27 +1844,38 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         act_down, inv.hc_up_float, inv.hc_read_logits_out,
                         lr_up, cta_id, num_ctas, sh.norm_256);
                 }
-                else if (!kAllowSlowHC || inv.hc_up_weights.codebook_id == 19u)
+                else if constexpr (!kOnlySlowHC)
                 {
-                    grouped_verifier::verifierTwoTermUpQ8Fast(
-                        inv.hc_up_weights, lr_up,
-                        down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.hc_read_logits_out, sh.proj, cta_id, num_ctas);
+                    if (!kAllowSlowHC || inv.hc_up_weights.codebook_id == 19u)
+                    {
+                        grouped_verifier::verifierTwoTermUpQ8Fast(
+                            inv.hc_up_weights, lr_up,
+                            down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                            inv.hc_read_logits_out, sh.proj, cta_id, num_ctas);
+                    }
+                    else if constexpr (kAllowSlowHC)
+                    {
+                        const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
+                        for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
+                        {
+                            if constexpr (kCompat)
+                                grouped_verifier::verifierTwoTermUpTile256Dynamic(
+                                    inv.hc_up_weights, tile << 8, lr_up,
+                                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
+                            else
+                                grouped_verifier::verifierTwoTermUpTile256<4>(
+                                    inv.hc_up_weights, tile << 8, lr_up,
+                                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
+                        }
+                    }
                 }
-                else if constexpr (kAllowSlowHC)
+                else
                 {
                     const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
                     for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
-                    {
-                        if constexpr (kCompat)
-                            grouped_verifier::verifierTwoTermUpTile256Dynamic(
-                                inv.hc_up_weights, tile << 8, lr_up,
-                                down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
-                        else
-                            grouped_verifier::verifierTwoTermUpTile256<4>(
-                                inv.hc_up_weights, tile << 8, lr_up,
-                                down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
-                    }
+                        grouped_verifier::verifierTwoTermUpTile256<5>(
+                            inv.hc_up_weights, tile << 8, lr_up,
+                            down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
                 }
                 grid.sync();
 
@@ -1824,10 +1901,12 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 
                 constexpr bool kUse4ColRouter =
                     (!kCompat) &&
-                    (Shard != PrefillHCFFNCodebookShard::ShardIQd);
+                    (Shard != PrefillHCFFNCodebookShard::ShardIQd) &&
+                    (Shard != PrefillHCFFNCodebookShard::ShardQ4All);
                 constexpr bool kRtrUnroll2 =
                     (Shard != PrefillHCFFNCodebookShard::ShardIQ1) &&
-                    (Shard != PrefillHCFFNCodebookShard::ShardIQd);
+                    (Shard != PrefillHCFFNCodebookShard::ShardIQd) &&
+                    (Shard != PrefillHCFFNCodebookShard::ShardQ4All);
                 const int lr_p2 = kCompat ? live_rows : sh.loop_meta[7];
                 const std::uint8_t rtr_enc = static_cast<std::uint8_t>(inv.router_weights_alt.encoding);
                 const bool use_4col_rtr = kUse4ColRouter && (lr_p2 >= 4) &&
@@ -2659,7 +2738,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
                           Shard == PrefillHCFFNCodebookShard::ShardQ45b ||
                           Shard == PrefillHCFFNCodebookShard::ShardQ6 ||
-                          Shard == PrefillHCFFNCodebookShard::ShardHomA1)
+                          Shard == PrefillHCFFNCodebookShard::ShardHomA1 ||
+                          Shard == PrefillHCFFNCodebookShard::ShardQ4All)
             {
                 if (detail::readCtaIdFresh() == static_cast<int>(gridDim.x) - 1 &&
                     ((inv.routed_gate_up_codebook_mask & ((1ULL << 5) | (1ULL << 7))) != 0u))
@@ -3140,7 +3220,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                Shard == PrefillHCFFNCodebookShard::ShardIQd ||
                                Shard == PrefillHCFFNCodebookShard::ShardHomA1 ||
                                Shard == PrefillHCFFNCodebookShard::ShardQ3X ||
-                               Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+                               Shard == PrefillHCFFNCodebookShard::ShardIQ3S ||
+                               Shard == PrefillHCFFNCodebookShard::ShardQ4All)
             {
                 if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa ||
                               Shard == PrefillHCFFNCodebookShard::ShardIQd ||
@@ -3285,6 +3366,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                              grouped_verifier::verifierUsesPrimaryMetadataForm<24>(*wu))
                                         kind = (r_cnt_gu <= 4) ? 24 : 124;
                                 }
+                                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ4All)
+                                {
+                                    if (wg->codebook_id == 5u &&
+                                        grouped_verifier::verifierUsesPrimaryMetadataForm<5>(*wg) &&
+                                        grouped_verifier::verifierUsesPrimaryMetadataForm<5>(*wu))
+                                        kind = (r_cnt_gu <= 4) ? 5 : 105;
+                                }
                                 if (kind != 0)
                                 {
                                     const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sbp + inv.scratch_off[12])[eid];
@@ -3293,7 +3381,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                         (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
                                          Shard == PrefillHCFFNCodebookShard::ShardQ45b ||
                                          Shard == PrefillHCFFNCodebookShard::ShardQ6 ||
-                                         Shard == PrefillHCFFNCodebookShard::ShardHomA1);
+                                         Shard == PrefillHCFFNCodebookShard::ShardHomA1 ||
+                                         Shard == PrefillHCFFNCodebookShard::ShardQ4All);
                                     a.wg = wg;
                                     a.wu = wu;
                                     a.packed_rows = reinterpret_cast<std::int32_t *>(sbp + inv.scratch_off[14]) + 8 + start;
@@ -3385,6 +3474,11 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             else if (kind == 105) roofline_detail::gvDual32LdmTmmaSwiGLU<5>(&sh.proj);
                             else if (kind == 6) roofline_detail::gvLargeQuantDualGateUpDp4a32<6, true>(&sh.proj);
                             else roofline_detail::gvDual32LdmTmmaSwiGLU<6>(&sh.proj);
+                        }
+                        else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ4All)
+                        {
+                            if (kind == 5) roofline_detail::gvLargeQuantDualGateUpDp4a32<5, true, true>(&sh.proj);
+                            else roofline_detail::gvDual32LdmTmmaSwiGLU<5>(&sh.proj);
                         }
                     }
                     else
@@ -3800,7 +3894,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                      Shard == PrefillHCFFNCodebookShard::ShardIQd ||
                      Shard == PrefillHCFFNCodebookShard::ShardHomA1 ||
                      Shard == PrefillHCFFNCodebookShard::ShardQ3X ||
-                     Shard == PrefillHCFFNCodebookShard::ShardIQ3S);
+                     Shard == PrefillHCFFNCodebookShard::ShardIQ3S ||
+                     Shard == PrefillHCFFNCodebookShard::ShardQ4All);
 #else
                 constexpr bool kSkippedPreQ8 = false;
 #endif
@@ -3926,7 +4021,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             constexpr bool kShardCan128 =
                 (Shard == PrefillHCFFNCodebookShard::ShardQ6 ||
                  Shard == PrefillHCFFNCodebookShard::ShardHomA2 ||
-                 Shard == PrefillHCFFNCodebookShard::ShardQ3X);
+                 Shard == PrefillHCFFNCodebookShard::ShardQ3X ||
+                 Shard == PrefillHCFFNCodebookShard::ShardQ4All);
             if (kShardCanColDownFold && (selectColDownFoldCb(detail::readLmFresh(sh.loop_meta, 7)) >= 0))
             {
                 if (roofline_detail::readTidFresh() == 0u)
@@ -4110,7 +4206,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     {
                                         if (cb == 26u) kind = 26;
                                     }
-                                    else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ3X)
+                                    else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ3X ||
+                                                       Shard == PrefillHCFFNCodebookShard::ShardQ4All)
                                     {
                                         if (cb == 5u && grouped_verifier::verifierUsesPrimaryMetadataForm<5>(*w_dn)) kind = 5;
                                     }
@@ -4145,7 +4242,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 {
                                     roofline_detail::gvDirectDownCoalesced128PreQ8<26, true>(a_ptr, &sh.proj);
                                 }
-                                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ3X)
+                                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ3X ||
+                                                   Shard == PrefillHCFFNCodebookShard::ShardQ4All)
                                 {
                                     roofline_detail::gvDirectDownCoalesced128PreQ8<5, true>(a_ptr, &sh.proj);
                                 }
@@ -4215,7 +4313,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             (Shard != PrefillHCFFNCodebookShard::ShardIQa) &&
                             (Shard != PrefillHCFFNCodebookShard::ShardIQb) &&
                             (Shard != PrefillHCFFNCodebookShard::ShardIQd) &&
-                            (Shard != PrefillHCFFNCodebookShard::ShardHomA1);
+                            (Shard != PrefillHCFFNCodebookShard::ShardHomA1) &&
+                            (Shard != PrefillHCFFNCodebookShard::ShardQ4All);
                         constexpr bool kDownPartBps =
                             (Shard == PrefillHCFFNCodebookShard::ShardIQ3S);
                         const unsigned down_bps_arg = is_sh_cur

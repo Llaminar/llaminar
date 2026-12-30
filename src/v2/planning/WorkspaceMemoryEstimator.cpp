@@ -1752,10 +1752,11 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
         // into persistent cooperative megakernels with their own overlaid
         // scratch bank, never instantiating standalone CUDAQuantisedGemmKernel
         // scratch for those layers.
+        const bool ffn_only = mtp_sidecar || geometry.paged_serving_state;
         if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
             !terminal && tensor.layer_index >= 0 &&
             tensor.name.find("ple") == std::string::npos &&
-            (!mtp_sidecar || isRoutedExpertWeight(tensor.name) ||
+            (!ffn_only || isRoutedExpertWeight(tensor.name) ||
              tensor.name.find(".ffn_") != std::string::npos))
         {
             continue;
@@ -1792,7 +1793,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
                 std::to_string(shape.input_columns) +
                 " terminal=" + (terminal ? "true" : "false"));
         const bool allow_concurrent_prefill =
-            !(geometry.cuda_qfn_persistent_megakernels && profile.flash_next);
+            !(geometry.cuda_qfn_persistent_megakernels && profile.flash_next && !geometry.paged_serving_state);
         if (!mtp_sidecar ||
             (geometry.cuda_qfn_persistent_megakernels &&
              prefill_proj_rows > terminal_rows))
@@ -1866,7 +1867,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
         if (!WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(anchor, profile, geometry))
             continue;
         if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
-            (!isRetainedMTPSidecarLayer(anchor, profile, geometry) ||
+            (!(isRetainedMTPSidecarLayer(anchor, profile, geometry) || geometry.paged_serving_state) ||
              isRoutedExpertWeight(anchor.name) ||
              anchor.name.find(".ffn_") != std::string::npos))
         {
@@ -2129,7 +2130,7 @@ size_t maximumFloatingProjectionColumns(
         if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
             tensor.layer_index >= 0 &&
             tensor.name.find("ple") == std::string::npos &&
-            (!isRetainedMTPSidecarLayer(tensor, profile, geometry) ||
+            (!(isRetainedMTPSidecarLayer(tensor, profile, geometry) || geometry.paged_serving_state) ||
              routed || tensor.name.find(".ffn_") != std::string::npos))
         {
             continue;
@@ -2204,6 +2205,7 @@ size_t gpuFloatingPointWorkspaceBytes(
         {
             if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry)) continue;
             if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+                !geometry.paged_serving_state &&
                 tensor.layer_index >= 0 &&
                 !isRetainedMTPSidecarLayer(tensor, profile, geometry))
                 continue;
@@ -3154,7 +3156,8 @@ size_t WorkspaceMemoryEstimator::estimate(
 
     size_t hybrid_row_scratch_bytes = 0u;
     if (geometry.device.is_gpu() &&
-        !((geometry.cuda_qfn_persistent_megakernels || geometry.rocm_qfn_persistent_megakernels) && profile.flash_next) &&
+        !(((geometry.cuda_qfn_persistent_megakernels && !geometry.paged_serving_state) ||
+           geometry.rocm_qfn_persistent_megakernels) && profile.flash_next) &&
         hasHybridRecurrentLayer(
             profile, geometry.first_layer, geometry.last_layer))
     {
@@ -3324,6 +3327,7 @@ size_t WorkspaceMemoryEstimator::estimate(
              * PrefillOnly blk.1.ple_key floating_projection_bytes bank.
              */
             if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+                !geometry.paged_serving_state &&
                 floating_projection_bytes > 0u)
             {
                 // Only `cuda_fp32_mapped_redirect` aliases with disjoint stage/family

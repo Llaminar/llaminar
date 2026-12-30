@@ -149,6 +149,7 @@ namespace llaminar2
          * even an otherwise valid second binding is rejected.
          */
         bool bindDraftTrace(float *trace) override { draft_trace_ = trace; return trace != nullptr; }
+        float *borrowedDraftTrace() const noexcept { return draft_trace_; }
         bool bindDeviceState(const GDNDeviceStateBinding &binding) override
         {
             if (device_state_bound_ || !binding.valid() ||

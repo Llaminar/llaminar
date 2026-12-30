@@ -12,6 +12,8 @@
 #include "backends/IWorkerGPUContext.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "execution/local_execution/graph/IRetainedGraphStorageBoundary.h"
+#include "execution/local_execution/graph/RetainedStoragePerfStats.h"
 #include "execution/serving/GPUServingSeatStates.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/serving/CUDAServingSampler.h"
@@ -24,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -75,6 +78,9 @@ struct CUDAServingWindowDevice::Impl
     std::optional<std::chrono::steady_clock::time_point> last_end; ///< Of the last window.
     std::chrono::steady_clock::time_point started;
     PeerPushBinding cards{};              ///< The exchange of a group.
+    ServingStorageBoundary storage{};     ///< Optional retained host-storage service (Qwen4Exp off-GPU n-gram).
+    RetainedStoragePerfStats storage_perf_stats;
+    std::uint64_t storage_epoch = 0;
     std::optional<PagedModelState> model_state; ///< Of a model that keeps its attention state itself.
     serving_step::State *state_at = nullptr;
     WindowBinding window{};
@@ -95,6 +101,16 @@ struct CUDAServingWindowDevice::Impl
     }
     ~Impl()
     {
+        if (storage.boundary && storage.boundary->hasActiveInterval())
+        {
+            try
+            {
+                storage.boundary->recordTerminalClose(stream);
+                finishWindow();
+                awaitAndPublishStorageTerminal();
+            }
+            catch (...) {}
+        }
         // The graphs hold addresses of everything below.
         graph.reset();
         captures.clear();
@@ -121,6 +137,16 @@ struct CUDAServingWindowDevice::Impl
     {
         if (!backend->recordEvent(done, ordinal, stream) || !backend->waitForEvent(done, ordinal)) throw std::runtime_error("the GPU did not finish a serving window");
         staged = 0;
+    }
+    /** @brief Join an active retained host-storage interval and publish its terminal PerfStats once. */
+    void awaitAndPublishStorageTerminal()
+    {
+        if (!storage.boundary || !storage.boundary->hasActiveInterval()) return;
+        std::exception_ptr failure;
+        try { storage.boundary->awaitTerminal(); } catch (...) { failure = std::current_exception(); }
+        try { storage_perf_stats.publish(storage.boundary->terminalObservation(), DeviceId::cuda(ordinal).toString()); }
+        catch (...) { if (!failure) throw; }
+        if (failure) std::rethrow_exception(failure);
     }
 
     void allocate(const GPUServingCodecParameters &codec)
@@ -219,7 +245,8 @@ struct CUDAServingWindowDevice::Impl
         auto *pool_at = static_cast<std::uint8_t *>(frames.getBuffer("frames"));
         window = {state_at, at<serving_step::Window>("window"), at<WindowOrder>("order"), at<std::int32_t>("sampled"), pool_at, g.pages.frame_bytes,
             at<CopiedSection>("sections"), static_cast<std::uint32_t>(g.pages.sections.size()),
-            {at<serving_penalty::DrySettings>("dry"), at<std::uint32_t>("matches"), at<std::uint32_t>("penalties")}, {}};
+            {at<serving_penalty::DrySettings>("dry"), at<std::uint32_t>("matches"), at<std::uint32_t>("penalties")}, {}, {},
+            storage.healthy, storage.error};
         if (g.state_spans)
             window.states = {at<StateSpan>("state_spans"), static_cast<std::uint32_t>(spans.size()), images ? static_cast<std::uint8_t *>(images->getBuffer("images")) : nullptr, g.state_bytes};
         if (g.cards > 1u) window.group = {at<serving_group::Words>("group"), at<float>("group_seen"), cards.abort, g.cards};
@@ -296,8 +323,15 @@ struct CUDAServingWindowDevice::Impl
         SamplerBinding sampler{nullptr, static_cast<int>(g.vocabulary), at<SeatSampling>("settings"), at<std::int32_t>("history"),
             window.repeats.penalties, seat_of_row, input.fed, nullptr, {at<float>("candidates"), at<int>("candidate_tokens"), at<float>("mass")}, at<std::int32_t>("sampled")};
         const std::vector<DeviceControlledLoopEntryFragment> entry{{.name = "open serving window", .capture = record("open", [&](cudaStream_t s) { return recordOpenWindow(window, s); })}};
-        const std::vector<DeviceControlledLoopEntryFragment> terminal{{.name = "close serving window",
+        std::vector<DeviceControlledLoopEntryFragment> terminal{{.name = "close serving window",
             .capture = record("close", [&](cudaStream_t s) { return recordCloseWindow(window, reporting, static_cast<int>(g.seats), s); })}};
+        if (storage.boundary)
+        {
+            terminal.push_back({.name = "close immutable storage", .capture = record("close storage", [&](cudaStream_t s) {
+                storage.boundary->recordTerminalClose(s);
+                return cudaGetLastError();
+            })});
+        }
         std::vector<DeviceControlledLoopFragment> loop{{.name = "next serving body", .capture = record("next body", [&](cudaStream_t s) {
             if (!window.group.words) return recordNextBody(window, s);
             if (const auto status = recordProposedBody(window, s); status != cudaSuccess) return status;
@@ -401,7 +435,10 @@ struct CUDAServingWindowDevice::Impl
                     const auto status = recordBodyInput(window, input, shape.rows, false, model.logits, s);
                     return status == cudaSuccess ? recordPairs(window.window, drafts, PairSource::Seats, shape.rows, s) : status;
                 });
-                add(body, {begin, model.capture, draws(model.logits, shape.rows, true)});
+                const auto *draw = model.compact_argmax
+                    ? record("compact argmax", [&](cudaStream_t s) { return recordCompactArgmax(model.logits, at<std::int32_t>("sampled"), s); })
+                    : draws(model.logits, shape.rows, true);
+                add(body, {begin, model.capture, draw});
                 continue;
             }
             // Its tokens, positions and pages are still those of the body before it.
@@ -432,7 +469,8 @@ struct CUDAServingWindowDevice::Impl
 };
 
 CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IWorkerGPUContext &context, std::shared_ptr<PhysicalMemoryAuthority> authority,
-    const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingSeatStates *recurrent, const PeerPushBinding &exchange)
+    const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingSeatStates *recurrent, const PeerPushBinding &exchange,
+    ServingStorageBoundary storage)
 {
     if (auto reason = geometry.refusal(); !reason.empty()) throw std::invalid_argument(reason);
     if (geometry.most_drafts && !geometry.block_drafts && (!recurrent || !recurrent->hidden())) throw std::invalid_argument("a session with a predictor needs the hidden rows of its seats");
@@ -443,15 +481,31 @@ CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IW
         throw std::invalid_argument("the exchange between the cards does not fit the session");
     impl_ = std::make_unique<Impl>(std::move(geometry), context, std::move(authority), recurrent);
     impl_->cards = exchange;
+    impl_->storage = std::move(storage);
     impl_->allocate(codec);
     const auto free = [&] {
         std::size_t bytes = 0, all = 0;
         return cudaMemGetInfo(&bytes, &all) == cudaSuccess ? bytes : 0u;
     };
-    const std::size_t before = free();
+    const auto nonGraphMaterialized = [&] {
+        std::size_t bytes = 0;
+        if (!impl_->authority) return bytes;
+        const auto dev = DeviceId::cuda(impl_->ordinal);
+        for (const auto &row : impl_->authority->rankAttestation())
+            if (row.identity.device == dev && row.owner != PhysicalMemoryOwner::NativeGraphExecutable)
+                bytes += row.totalMaterializedNewBytes();
+        return bytes;
+    };
+    const std::size_t before = free(), non_graph_before = nonGraphMaterialized();
     impl_->source = &source;
     impl_->capture(source);
-    if (const std::size_t after = free(); after < before) impl_->graph_bytes = before - after;
+    const std::size_t after = free(), non_graph_after = nonGraphMaterialized();
+    if (after < before)
+    {
+        const std::size_t delta = before - after;
+        const std::size_t non_graph_delta = non_graph_after > non_graph_before ? (non_graph_after - non_graph_before) : 0u;
+        impl_->graph_bytes = delta > non_graph_delta ? (delta - non_graph_delta) : 0u;
+    }
 }
 CUDAServingWindowDevice::~CUDAServingWindowDevice() = default;
 const GPUServingGeometry &CUDAServingWindowDevice::geometry() const { return impl_->g; }
@@ -658,6 +712,7 @@ bool CUDAServingWindowDevice::launch(std::string &error)
     auto &d = *impl_;
     try
     {
+        if (d.storage.boundary) d.storage.boundary->beginAdmission(++d.storage_epoch, d.stream);
         d.started = std::chrono::steady_clock::now();
         if (!d.graph->launch()) throw std::runtime_error("the serving window did not start");
         // The one thing the host reads: a small report, after everything the window did.
@@ -666,6 +721,16 @@ bool CUDAServingWindowDevice::launch(std::string &error)
     }
     catch (const std::exception &e)
     {
+        if (d.storage.boundary && d.storage.boundary->hasActiveInterval())
+        {
+            try
+            {
+                d.storage.boundary->recordTerminalClose(d.stream);
+                d.finishWindow();
+                d.awaitAndPublishStorageTerminal();
+            }
+            catch (...) {}
+        }
         error = e.what();
         return false;
     }
@@ -677,6 +742,7 @@ bool CUDAServingWindowDevice::finish(ServingWindowResult &result, std::string &e
     try
     {
         d.finishWindow();
+        d.awaitAndPublishStorageTerminal();
         const auto started = d.started;
         const auto ended = std::chrono::steady_clock::now();
         WindowReport report;

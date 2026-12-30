@@ -6,6 +6,8 @@
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingRecurrentStateBank.h"
 #include "execution/serving/GPUServingSeatStates.h"
+#include "kernels/qwen4exp/Qwen4ExpKernels.h"
+#include "kernels/qwen4exp/QwenSparseAttention.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
@@ -2658,9 +2660,26 @@ namespace llaminar2
                     std::to_string(config.head_dim) + " for " + std::to_string(gpu_serving_->pages.layers.size()) + " page sections of " +
                     std::to_string(heads.queries) + "/" + std::to_string(heads.keys) + " x " + std::to_string(heads.width));
             if (config.hasRecurrentLayers())
+            {
+                GPUServingSparseSeatState sparse{};
+                if (config.flash_next)
+                {
+                    const auto &mixers = config.flash_next->mixers();
+                    const auto &ngrams = config.flash_next->ngrams();
+                    const auto main_layers = static_cast<std::ptrdiff_t>(config.flash_next->mainLayers());
+                    sparse.sparse_layers = static_cast<int>(std::count(mixers.begin(), mixers.begin() + main_layers, Qwen4ExpMixer::SparseAttention));
+                    sparse.pool_size = static_cast<int>(config.flash_next->sparseAttention().compression_ratio);
+                    sparse.index_dim = qwen4exp::QwenSparseIndexDim;
+                    sparse.residual_width = config.residualWidth();
+                    sparse.ple_conv_history = static_cast<int>(ngrams.convolution_history);
+                    sparse.ple_token_history = 2;
+                    sparse.ple_eos = static_cast<std::int32_t>(ngrams.hash_reset_token);
+                }
                 gpu_serving_recurrent_bank_ = std::make_unique<GPUServingRecurrentStateBank>(participantHybridKVCacheConfig(config, device, 0, n_layers),
                     static_cast<int>(gpu_serving_->seats), device, explicitGPUStreamForOperation("serving_recurrent_state"), physical_memory_authority_,
-                    GPUServingDraftRows{static_cast<int>(gpu_serving_->hidden_width), gpu_serving_->most_drafts ? static_cast<int>(gpu_serving_->mostRows()) : 0});
+                    GPUServingDraftRows{static_cast<int>(gpu_serving_->hidden_width), gpu_serving_->most_drafts ? static_cast<int>(gpu_serving_->mostRows()) : 0},
+                    sparse);
+            }
         }
         else if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
         {

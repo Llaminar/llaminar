@@ -7,9 +7,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <numeric>
 #include <random>
+#include <thread>
 
 namespace
 {
@@ -31,6 +33,8 @@ public:
     }
     State state{};
     int windows = 0, most_together = 0;
+    int prompt_delay_ms = 0;
+    std::vector<std::uint32_t> requested_steps;
     std::string breaks; ///< A reason to fail the next window.
 
     int seats() const override { return static_cast<int>(seats_.size()); }
@@ -61,6 +65,7 @@ public:
     bool run(std::span<const Command> commands, std::uint32_t steps, ServingWindowResult &result, std::string &error) override
     {
         ++windows;
+        requested_steps.push_back(steps);
         if (!breaks.empty()) { error = breaks; return false; }
         std::vector<Seat> before;
         for (const auto &c : commands)
@@ -69,10 +74,12 @@ public:
             if (c.kind == Command::Kind::Admit) admitted_.insert_or_assign(c.seat, c.request.prompt_tokens);
         }
         Window w{};
+        bool ran_prompt = false;
         for (openWindow(w, steps); !w.complete;)
         {
             next(state, w);
             if (!w.rows) break;
+            if (!w.decoding) ran_prompt = true;
             most_together = std::max(most_together, w.decoding ? static_cast<int>(w.rows) : 0);
             std::vector<std::int32_t> sampled;
             for (std::uint32_t i = 0; i < (w.decoding ? w.rows : 1u); ++i)
@@ -83,6 +90,8 @@ public:
             }
             after(state, w, sampled.data());
         }
+        if (ran_prompt && prompt_delay_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(prompt_delay_ms));
         result.seats = seats_;
         for (std::uint32_t seat = 0; seat < seats_.size(); ++seat)
         {
@@ -327,6 +336,23 @@ TEST(Test__GPUServingSession, RefusalsSayWhy)
     EXPECT_EQ(heard[1].tokens.size(), 5u);
     EXPECT_EQ(heard[2].finish, ServingFinishReason::Error) << "a request that cannot start must not stop the others";
     EXPECT_EQ(heard[2].error, "not a token");
+}
+
+TEST(Test__GPUServingSession, SlowPromptPrefillDoesNotThrottlePureDecodeWindows)
+{
+    ToyDevice device(1, 20);
+    device.prompt_delay_ms = 25; // Exceeds the 20 ms streaming flush budget if wrongly fed into the decode EMA.
+    GPUServingSession session(device, 0, 8);
+    std::string error;
+    ASSERT_EQ(session.submit(requestOf(1, std::vector<std::int32_t>(50, 7), 20), error), ServingSubmissionOutcome::Direct);
+    std::map<std::uint64_t, Heard> heard;
+    listen(session, heard);
+    EXPECT_EQ(heard[1].tokens.size(), 20u);
+    EXPECT_EQ(heard[1].finish, ServingFinishReason::Length);
+    // Prompt chunks flush after 1 step; once pure decode starts, the 25 ms prompt must NOT have
+    // poisoned last_step_ms_, so pure decode runs full multi-step (8-step) windows.
+    EXPECT_TRUE(std::ranges::any_of(device.requested_steps, [](std::uint32_t s) { return s == 8u; }))
+        << "Slow prompt prefill polluted the decode EMA and throttled pure decode windows";
 }
 
 TEST(Test__GPUServingSession, AFailedWindowEndsEveryRequest)

@@ -1112,7 +1112,13 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             float (&part)[8][16][32])
         {
             const unsigned tid = threadIdx.x;
+            // Break cross-phase ptxas CSE of `or0 << 9` between P2 ShortConv and P3b recurrence (0B spills on Q5_Q5_HC6).
+#if defined(__CUDA_ARCH__)
+            unsigned or0;
+            asm volatile("shr.u32 %0, %1, 5;" : "=r"(or0) : "r"(tid)); // warp id: 0..7 (warp-uniform row!)
+#else
             const unsigned or0 = tid >> 5;   // warp id: 0..7 (warp-uniform row!)
+#endif
             const unsigned oc  = tid & 31u;  // lane id: 0..31 (column within tile)
             const int n_qkv = inv.qkv.weights.n;
             const unsigned eff_cols = (col0 < static_cast<unsigned>(n_qkv))
@@ -1128,7 +1134,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 {
                     const unsigned cc = tid / 3u;
                     const unsigned tap = tid - cc * 3u;
-                    hist[tap][cc] = inv.conv_state[static_cast<std::size_t>(col0) * 3u + tid];
+                    hist[tap][cc] = inv.convStatePtr()[static_cast<std::size_t>(col0) * 3u + tid];
                 }
                 if (oc < eff_cols)
                 {
@@ -1210,7 +1216,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 }
                 else if (is_linear && r == live_rows - 1 && col_valid)
                 {
-                    float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                    float *cs = inv.convStatePtr() + static_cast<std::size_t>(ch) * 3u;
                     cs[0] = h1;
                     cs[1] = h2;
                     cs[2] = x;
@@ -1573,26 +1579,33 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             asm volatile("shr.u32 %0, %1, 5;" : "=r"(or0) : "r"(tid));
             if constexpr (AllowConv)
             {
-                __syncthreads();
-                auto *hist = reinterpret_cast<float (*)[32]>(&sh.s32.part[0][0][0]);
-                if (tid < col_cnt * 3u)
+                const std::uint32_t *s_chk = inv.serving_seats;
+#if defined(__CUDA_ARCH__)
+                asm volatile("" : "+l"(s_chk));
+#endif
+                if (!(s_chk != nullptr && (inv.serving_request_count > 1 || inv.serving_conv_trace != nullptr)))
                 {
-                    const unsigned cc = tid / 3u;
-                    hist[tid - cc * 3u][cc] = inv.conv_state[static_cast<std::size_t>(col0) * 3u + tid];
+                    __syncthreads();
+                    auto *hist = reinterpret_cast<float (*)[32]>(&sh.s32.part[0][0][0]);
+                    if (tid < col_cnt * 3u)
+                    {
+                        const unsigned cc = tid / 3u;
+                        hist[tid - cc * 3u][cc] = inv.convStatePtr()[static_cast<std::size_t>(col0) * 3u + tid];
+                    }
+                    if (static_cast<int>(or0) < live_rows)
+                    {
+                        stGlobalCsF32(proj.output + (or0 * n + col0 + oc), o0);
+                        hist[3u + or0][oc] = o0;
+                    }
+                    if (static_cast<int>(or0 + 8u) < live_rows)
+                    {
+                        stGlobalCsF32(proj.output + ((or0 + 8u) * n + col0 + oc), o1);
+                        hist[3u + or0 + 8u][oc] = o1;
+                    }
+                    __syncthreads();
+                    shortConv1dSiluTileColsParallel<true, true>(inv, col0, col_cnt, live_rows, sh.s32.part);
+                    return;
                 }
-                if (static_cast<int>(or0) < live_rows)
-                {
-                    stGlobalCsF32(proj.output + (or0 * n + col0 + oc), o0);
-                    hist[3u + or0][oc] = o0;
-                }
-                if (static_cast<int>(or0 + 8u) < live_rows)
-                {
-                    stGlobalCsF32(proj.output + ((or0 + 8u) * n + col0 + oc), o1);
-                    hist[3u + or0 + 8u][oc] = o1;
-                }
-                __syncthreads();
-                shortConv1dSiluTileColsParallel<true, true>(inv, col0, col_cnt, live_rows, sh.s32.part);
-                return;
             }
             if (static_cast<int>(or0) < live_rows)
                 proj.output[or0 * n + col0 + oc] = o0;
@@ -2092,26 +2105,33 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 }
                 if constexpr (AllowConv)
                 {
-                    __syncthreads();
-                    auto *hist = reinterpret_cast<float (*)[32]>(&sh.s32.part[0][0][0]);
-                    if (tid < 96u)
+                    const std::uint32_t *s_chk = inv.serving_seats;
+#if defined(__CUDA_ARCH__)
+                    asm volatile("" : "+l"(s_chk));
+#endif
+                    if (!(s_chk != nullptr && (inv.serving_request_count > 1 || inv.serving_conv_trace != nullptr)))
                     {
-                        const unsigned cc = tid / 3u;
-                        hist[tid - cc * 3u][cc] = inv.conv_state[static_cast<std::size_t>(col0) * 3u + tid];
+                        __syncthreads();
+                        auto *hist = reinterpret_cast<float (*)[32]>(&sh.s32.part[0][0][0]);
+                        if (tid < 96u)
+                        {
+                            const unsigned cc = tid / 3u;
+                            hist[tid - cc * 3u][cc] = inv.convStatePtr()[static_cast<std::size_t>(col0) * 3u + tid];
+                        }
+                        if (static_cast<int>(or0) < live_rows)
+                        {
+                            stGlobalCsF32(proj.output + static_cast<std::size_t>(or0) * n + col0 + oc, o0);
+                            hist[3u + or0][oc] = o0;
+                        }
+                        if (static_cast<int>(or0 + 8u) < live_rows)
+                        {
+                            stGlobalCsF32(proj.output + static_cast<std::size_t>(or0 + 8u) * n + col0 + oc, o1);
+                            hist[3u + or0 + 8u][oc] = o1;
+                        }
+                        __syncthreads();
+                        shortConv1dSiluTileColsParallel<true, true>(inv, col0, 32u, live_rows, sh.s32.part);
+                        return;
                     }
-                    if (static_cast<int>(or0) < live_rows)
-                    {
-                        stGlobalCsF32(proj.output + static_cast<std::size_t>(or0) * n + col0 + oc, o0);
-                        hist[3u + or0][oc] = o0;
-                    }
-                    if (static_cast<int>(or0 + 8u) < live_rows)
-                    {
-                        stGlobalCsF32(proj.output + static_cast<std::size_t>(or0 + 8u) * n + col0 + oc, o1);
-                        hist[3u + or0 + 8u][oc] = o1;
-                    }
-                    __syncthreads();
-                    shortConv1dSiluTileColsParallel<true, true>(inv, col0, 32u, live_rows, sh.s32.part);
-                    return;
                 }
                 if (static_cast<int>(or0) < live_rows) proj.output[static_cast<std::size_t>(or0) * n + col0 + oc] = o0;
                 if (static_cast<int>(or0 + 8u) < live_rows) proj.output[static_cast<std::size_t>(or0 + 8u) * n + col0 + oc] = o1;
@@ -2709,7 +2729,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                             grouped_verifier::verifierTile16Dp4aRow8<19u, false, false>(
                                 proj, col_base, lr2, q8_codes, q8_scales, sh.proj);
                             __syncthreads();
-                            if (is_qkv)
+                            if (is_qkv && !inv.isMultiOrDraftServing())
                             {
                                 detail::shortConv1dSiluTileColsParallel<false>(inv, col_base, 16u, lr2, sh.s32.part);
                                 __syncthreads();
@@ -2757,9 +2777,12 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                                 grouped_verifier::verifierTile16Dp4aRow8<19u, false, false>(
                                     inv.qkv, col_base, lr2, q8_codes, q8_scales, sh.proj);
                                 __syncthreads();
-                                detail::shortConv1dSiluTileColsParallel<false>(
-                                    inv, col_base, 16u, lr2, sh.s32.part);
-                                __syncthreads();
+                                if (!inv.isMultiOrDraftServing())
+                                {
+                                    detail::shortConv1dSiluTileColsParallel<false>(
+                                        inv, col_base, 16u, lr2, sh.s32.part);
+                                    __syncthreads();
+                                }
                             }
                         }
                     }
@@ -2847,9 +2870,12 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                                     reinterpret_cast<const float *>(sb_q + inv.scratch_off[7]),
                                     sh.proj);
                                 __syncthreads();
-                                detail::shortConv1dSiluTileColsParallel<false>(
-                                    inv, col_base, 16u, lr2, sh.s32.part);
-                                __syncthreads();
+                                if (!inv.isMultiOrDraftServing())
+                                {
+                                    detail::shortConv1dSiluTileColsParallel<false>(
+                                        inv, col_base, 16u, lr2, sh.s32.part);
+                                    __syncthreads();
+                                }
                             }
                         }
                     }
@@ -2979,9 +3005,58 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             grid.sync();
         }
 
-        // Phase 3a standalone ShortConv1d + SiLU is ONLY needed for kCompat (!kCompat fused it into Phase 2!).
+        // Phase 3a standalone ShortConv1d + SiLU is needed for kCompat and multi-seat/draft serving.
         const int n_qkv = inv.qkv.isFloating() ? inv.qkv.float_n : inv.qkv.weights.n;
-        if constexpr (kCompat)
+        const bool multi_or_draft_serving = inv.isMultiOrDraftServing();
+        if (multi_or_draft_serving)
+        {
+            const unsigned tid = threadIdx.x;
+            const int req_w = (inv.serving_width > 0)
+                ? inv.serving_width
+                : (inv.serving_request_count > 0 ? (live_rows / inv.serving_request_count) : live_rows);
+            const int req_cnt = (req_w > 0) ? (live_rows / req_w) : 0;
+            if (req_w <= 0 || req_cnt <= 0 || req_cnt > inv.serving_request_count ||
+                live_rows != req_cnt * req_w)
+                __trap();
+            const std::size_t total_ch = static_cast<std::size_t>(req_cnt) * static_cast<std::size_t>(n_qkv);
+            for (std::size_t task = static_cast<std::size_t>(cta_id) * 256u + tid;
+                 task < total_ch;
+                 task += static_cast<std::size_t>(num_ctas) * 256u)
+            {
+                const int req = static_cast<int>(task / static_cast<std::size_t>(n_qkv));
+                const int ch = static_cast<int>(task - static_cast<std::size_t>(req) * static_cast<std::size_t>(n_qkv));
+                const float *cw = inv.conv_weight + static_cast<std::size_t>(ch) * 4u;
+                const float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
+                const bool has_bias = (inv.conv_bias != nullptr);
+                const float bias = has_bias ? inv.conv_bias[ch] : 0.0f;
+                const std::size_t seat = static_cast<std::size_t>(inv.serving_seats[req]);
+                float *cs = inv.conv_state + seat * inv.conv_seat_stride + static_cast<std::size_t>(ch) * 3u;
+                float s0 = cs[0], s1 = cs[1], s2 = cs[2];
+                const int row0 = req * req_w;
+                for (int lr = 0; lr < req_w; ++lr)
+                {
+                    const std::size_t idx = static_cast<std::size_t>(row0 + lr) * n_qkv + ch;
+                    const float x = inv.qkv.output[idx];
+                    float y = 0.0f;
+                    y += s0 * w0;
+                    y += s1 * w1;
+                    y += s2 * w2;
+                    y += x * w3;
+                    if (has_bias)
+                        y += bias;
+                    inv.gdn_recurrence_in[idx] = y / (1.0f + expf(-y));
+                    s0 = s1; s1 = s2; s2 = x;
+                    if (inv.serving_conv_trace != nullptr)
+                        inv.serving_conv_trace[idx] = x;
+                }
+                if (inv.serving_conv_trace == nullptr)
+                {
+                    cs[0] = s0; cs[1] = s1; cs[2] = s2;
+                }
+            }
+            grid.sync();
+        }
+        else if constexpr (kCompat)
         {
             const unsigned tid = threadIdx.x;
             for (int ch = cta_id * 256 + static_cast<int>(tid); ch < n_qkv; ch += num_ctas * 256)
@@ -2990,7 +3065,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 const float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
                 const bool has_bias = (inv.conv_bias != nullptr);
                 const float bias = has_bias ? inv.conv_bias[ch] : 0.0f;
-                float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                float *cs = inv.convStatePtr() + static_cast<std::size_t>(ch) * 3u;
                 float s0 = cs[0], s1 = cs[1], s2 = cs[2];
 
                 if (inv.tree_meta == nullptr)
@@ -3079,6 +3154,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
 
             const bool use_fast_rec16 =
                 (!kCompat) &&
+                (!multi_or_draft_serving) &&
                 (inv.tree_meta == nullptr) &&
                 (inv.recurrence_state_snapshots == nullptr) &&
                 (n_v > 0) &&
@@ -3120,7 +3196,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                         const int v_sub = static_cast<int>(warp) * 4 + static_cast<int>(lane >> 3);
                         const bool active_v = (v_sub < v_cnt);
                         const int my_vi = v_begin + v_sub;
-                        float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+                        float *S_head = inv.recurrenceStatePtr() + static_cast<std::size_t>(h) * 128u * 128u;
                         const bool is_key_major = (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous);
 
                         // Issue all 16 cold recurrence-state loads concurrently into registers FIRST.
@@ -3386,7 +3462,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                             }
                             if (inv.recurrence_compact_deltas == nullptr)
                             {
-                                float *S_dst = inv.recurrence_state + static_cast<std::size_t>(hm) * 128u * 128u;
+                                float *S_dst = inv.recurrenceStatePtr() + static_cast<std::size_t>(hm) * 128u * 128u;
                                 if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
                                 {
                                     __syncthreads();
@@ -3426,8 +3502,24 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 const unsigned tid = detail::readTidFresh();
                 const unsigned warp = tid >> 5;
                 const unsigned lane = tid & 31u;
-            for (unsigned chunk = cta3; chunk < total_chunks; chunk += gd3)
+                int req_w = live_rows;
+                int req_cnt = 1;
+                if (multi_or_draft_serving)
+                {
+                    req_w = (inv.serving_width > 0)
+                        ? inv.serving_width
+                        : (inv.serving_request_count > 0 ? (live_rows / inv.serving_request_count) : live_rows);
+                    req_cnt = (req_w > 0) ? (live_rows / req_w) : 0;
+                    if (req_w <= 0 || req_cnt <= 0 || req_cnt > inv.serving_request_count ||
+                        live_rows != req_cnt * req_w)
+                        __trap();
+                }
+                const unsigned total_req_chunks = static_cast<unsigned>(req_cnt) * total_chunks;
+            for (unsigned rc = cta3; rc < total_req_chunks; rc += gd3)
             {
+                const int req = multi_or_draft_serving ? static_cast<int>(rc / total_chunks) : 0;
+                const unsigned chunk = multi_or_draft_serving ? (rc - static_cast<unsigned>(req) * total_chunks) : rc;
+                const int row_offset = req * req_w;
                 const int h = static_cast<int>(chunk / kChunksPerHead);
                 const int c = static_cast<int>(chunk % kChunksPerHead);
                 int source_head = (h + inv.global_v_offset) % n_k;
@@ -3440,7 +3532,9 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 const int d_rbase = static_cast<int>(d_sp) * 16;
                 const int fold_src_base = static_cast<int>(lane & ~7u);
 
-                float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+                float *S_head = (multi_or_draft_serving
+                    ? (inv.recurrence_state + static_cast<std::size_t>(inv.serving_seats[req]) * inv.rec_seat_stride)
+                    : inv.recurrenceStatePtr()) + static_cast<std::size_t>(h) * 128u * 128u;
                 const unsigned v_col0 = warp * 4u + static_cast<unsigned>(v_local);
                 float *st = &sh.rec.s[v_col0][d_rbase];
                 if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
@@ -3469,15 +3563,15 @@ namespace llaminar2::cuda::grouped_verifier_gdn
 
                 int cur_state_row = -1;
 #pragma unroll 1
-                for (int r_base = 0; r_base < live_rows; r_base += 4)
+                for (int r_base = 0; r_base < req_w; r_base += 4)
                 {
-                    const int r_cnt = min(4, live_rows - r_base);
+                    const int r_cnt = min(4, req_w - r_base);
                     if (warp < 4u)
                     {
                         const int rb = static_cast<int>(warp);
                         if (rb < r_cnt)
                         {
-                            const int r = r_base + rb;
+                            const int r = row_offset + r_base + rb;
                             const float *rec_row = inv.gdn_recurrence_in + static_cast<std::size_t>(r) * n_qkv;
                             const float *q_src = rec_row + static_cast<std::size_t>(source_head) * 128u;
                             const float q0 = q_src[lane], q1 = q_src[lane + 32u], q2 = q_src[lane + 64u], q3 = q_src[lane + 96u];
@@ -3512,7 +3606,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                         const int rb = static_cast<int>(warp - 4u);
                         if (rb < r_cnt)
                         {
-                            const int r = r_base + rb;
+                            const int r = row_offset + r_base + rb;
                             const float *rec_row = inv.gdn_recurrence_in + static_cast<std::size_t>(r) * n_qkv;
                             const float *k_src = rec_row + key_span + static_cast<std::size_t>(source_head) * 128u;
                             const float k0 = k_src[lane], k1 = k_src[lane + 32u], k2 = k_src[lane + 64u], k3 = k_src[lane + 96u];
@@ -3624,7 +3718,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                             const int rb = static_cast<int>(warp);
                             if (rb < r_cnt)
                             {
-                                const int r = r_base + rb;
+                                const int r = row_offset + r_base + rb;
                                 inv.attn_output[static_cast<std::size_t>(r) * n_z + h * 128 + c * 32 + lane] = sh.rec.out_buf[rb][lane];
                                 if (inv.recurrence_compact_deltas != nullptr)
                                 {
@@ -3632,21 +3726,42 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                                         (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
                                     d_row[128 + c * 32 + lane] = sh.rec.del_buf[rb][lane];
                                 }
+                                if (inv.serving_rec_trace != nullptr)
+                                {
+                                    constexpr std::size_t kServingTraceFloats = ((128u + 1u + 128u + 15u) / 16u) * 16u;
+                                    float *t_row = inv.serving_rec_trace +
+                                        (static_cast<std::size_t>(r) * n_v + h) * kServingTraceFloats;
+                                    t_row[129 + c * 32 + lane] = sh.rec.del_buf[rb][lane];
+                                }
                             }
                         }
-                        else if (c == 0 && inv.recurrence_compact_deltas != nullptr)
+                        else if (c == 0 && (inv.recurrence_compact_deltas != nullptr || inv.serving_rec_trace != nullptr))
                         {
                             const int rb = static_cast<int>(warp - 4u);
                             if (rb < r_cnt)
                             {
-                                const int r = r_base + rb;
-                                float *d_row = inv.recurrence_compact_deltas +
-                                    (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
-                                d_row[lane]       = sh.rec.k_local[rb][lane];
-                                d_row[lane + 32u] = sh.rec.k_local[rb][lane + 32u];
-                                d_row[lane + 64u] = sh.rec.k_local[rb][lane + 64u];
-                                d_row[lane + 96u] = sh.rec.k_local[rb][lane + 96u];
-                                if (lane == 0u) d_row[256] = sh.rec.decay[rb];
+                                const int r = row_offset + r_base + rb;
+                                if (inv.recurrence_compact_deltas != nullptr)
+                                {
+                                    float *d_row = inv.recurrence_compact_deltas +
+                                        (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                                    d_row[lane]       = sh.rec.k_local[rb][lane];
+                                    d_row[lane + 32u] = sh.rec.k_local[rb][lane + 32u];
+                                    d_row[lane + 64u] = sh.rec.k_local[rb][lane + 64u];
+                                    d_row[lane + 96u] = sh.rec.k_local[rb][lane + 96u];
+                                    if (lane == 0u) d_row[256] = sh.rec.decay[rb];
+                                }
+                                if (inv.serving_rec_trace != nullptr)
+                                {
+                                    constexpr std::size_t kServingTraceFloats = ((128u + 1u + 128u + 15u) / 16u) * 16u;
+                                    float *t_row = inv.serving_rec_trace +
+                                        (static_cast<std::size_t>(r) * n_v + h) * kServingTraceFloats;
+                                    t_row[lane]       = sh.rec.k_local[rb][lane];
+                                    t_row[lane + 32u] = sh.rec.k_local[rb][lane + 32u];
+                                    t_row[lane + 64u] = sh.rec.k_local[rb][lane + 64u];
+                                    t_row[lane + 96u] = sh.rec.k_local[rb][lane + 96u];
+                                    if (lane == 0u) t_row[128] = sh.rec.decay[rb];
+                                }
                             }
                         }
                         __syncthreads();
@@ -3783,7 +3898,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     }
                 }
 
-                if (inv.recurrence_compact_deltas == nullptr && inv.tree_meta == nullptr)
+                if (inv.recurrence_compact_deltas == nullptr && inv.serving_rec_trace == nullptr && inv.tree_meta == nullptr)
                 {
                     if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
                     {

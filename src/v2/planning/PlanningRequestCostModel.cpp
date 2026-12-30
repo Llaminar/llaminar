@@ -12,6 +12,7 @@
  */
 #include "PlanningRequestCostModel.h"
 #include "AutomaticPlanningStartup.h"
+#include "GPUServingDeclaration.h"
 #include "PlanningForwardStateWork.h"
 #include "PlanningImmutableLookupWork.h"
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
@@ -651,8 +652,9 @@ namespace llaminar2
 
     PlanningRequestCostModel::InvocationCost PlanningRequestCostModel::invocation(
         const AdmittedOrchestrationCandidate &candidate, PlanningMainForwardPhase phase, int rows, double context,
-        const PlanningRoutingCalibration *calibration) const
+        const PlanningRoutingCalibration *calibration, int concurrent_seats) const
     {
+        concurrent_seats = std::max(1, concurrent_seats);
         const auto work = compilePlanningForwardWeightWork(model_, candidate, phase);
         const auto &devices = candidate.devicePlans();
         if (work.size() != devices.size()) throw std::logic_error("Request work lost compiled participant identity");
@@ -886,19 +888,19 @@ namespace llaminar2
                     });
             }
 
-            const auto state_phase = (phase == PlanningMainForwardPhase::Decode && rows > 1)
+            const int seat_rows = concurrent_seats > 1 ? std::max(1, rows / concurrent_seats) : rows;
+            const auto state_phase = (phase == PlanningMainForwardPhase::Decode && seat_rows > 1)
                 ? PlanningMainForwardPhase::Prefill : phase;
-            for (const auto &state : compilePlanningForwardStateWork(model_, devices[index], state_phase, {rows, context}))
+            for (const auto &state : compilePlanningForwardStateWork(model_, devices[index], state_phase, {seat_rows, context}))
             {
-                cost.ordinary[state.layer] += medianSeconds(participant.discovery_rank,participant.device,[&](int observed_rank,DeviceId observed) {
+                cost.ordinary[state.layer] += static_cast<double>(concurrent_seats) * medianSeconds(participant.discovery_rank,participant.device,[&](int observed_rank,DeviceId observed) {
                     const auto &fp32=std::get<PlanningFP32ArithmeticObservations>(
                         arithmetic_.serviceFor(observed_rank,observed).observation);
                     const auto &memory=std::get<PlanningMemoryBandwidthObservation>(
                         weights_.streamingEvidence().serviceFor(observed_rank,observed).observation);
                     return planningStateServiceSeconds(state,fp32,memory);
                 });
-                // Two residual additions per transformer block. Parameterized
-                // norms are already charged by their own semantic operands.
+                // Two residual additions per transformer block across all flattened rows.
                 cost.ordinary[state.layer] += scalarSeconds(participant.discovery_rank, participant.device, rows,
                     2.0 * rows * profile.d_model, 6.0 * sizeof(float) * rows * profile.d_model);
             }
@@ -1412,7 +1414,7 @@ namespace llaminar2
     }
 
     PlanningRequestCostModel::InvocationCost PlanningRequestCostModel::mtpDraftHopInvocation(
-        const AdmittedOrchestrationCandidate &candidate, double context) const
+        const AdmittedOrchestrationCandidate &candidate, double context, int concurrent_seats) const
     {
         InvocationCost result;
         const auto &profile = model_.memoryProfile();
@@ -1424,7 +1426,7 @@ namespace llaminar2
         const auto &devices = candidate.devicePlans();
         if (work.size() != devices.size()) throw std::logic_error("MTP draft-hop work lost participant identity");
         const int predictor_layers = total_layers - main_layers;
-        constexpr int rows = 1;
+        const int rows = std::max(1, concurrent_seats);
         const auto &mtp = candidate.config().mtp;
         const bool sidecar_replicated =
             mtp.sidecar_dense_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant;
@@ -1542,7 +1544,7 @@ namespace llaminar2
                 {
                     const int offset = state.layer - main_layers;
                     if (offset < 0 || offset >= predictor_layers) continue;
-                    cost.ordinary[offset] += medianSeconds(participant.discovery_rank, participant.device,
+                    cost.ordinary[offset] += static_cast<double>(rows) * medianSeconds(participant.discovery_rank, participant.device,
                         [&](int observed_rank, DeviceId observed) {
                             const auto &fp32 = std::get<PlanningFP32ArithmeticObservations>(
                                 arithmetic_.serviceFor(observed_rank, observed).observation);
@@ -1666,7 +1668,7 @@ namespace llaminar2
                 std::vector<DeviceId> endpoints;
                 for (size_t index : tail_continuation) endpoints.push_back(work[index].device);
                 result.communication += communication_.calibratedNativeAllgather(
-                    root.discovery_rank, endpoints, 2 * sizeof(float)).seconds;
+                    root.discovery_rank, endpoints, static_cast<size_t>(rows) * 2u * sizeof(float)).seconds;
             }
             else
             {
@@ -1848,17 +1850,20 @@ namespace llaminar2
             calibration.mtp_acceptance.has_value() || calibration.host_staging_stripes >= 2;
         const PlanningRoutingCalibration *cal_ptr = has_calibration ? &calibration : nullptr;
 
-        int capacity = workload.promptTokens();
+        int admitted_row_cap = std::numeric_limits<int>::max();
         for (const auto &device : candidate.devicePlans())
         {
             if (device.activation_seq_len <= 0) throw std::logic_error("Request cost has no admitted row capacity");
-            capacity = std::min(capacity, device.activation_seq_len);
+            admitted_row_cap = std::min(admitted_row_cap, device.activation_seq_len);
             if (device.serial_routed_expert_compact_rows > 0)
-                capacity = std::min(capacity, device.serial_routed_expert_compact_rows);
+                admitted_row_cap = std::min(admitted_row_cap, device.serial_routed_expert_compact_rows);
         }
         for (const auto &rank : candidate.rankPlans())
             if (rank.runtime.overlay_prefill_schedule.enabled())
-                capacity = std::min(capacity, rank.runtime.overlay_prefill_schedule.graph_row_capacity);
+                admitted_row_cap = std::min(admitted_row_cap, rank.runtime.overlay_prefill_schedule.graph_row_capacity);
+        if (admitted_row_cap <= 0 || admitted_row_cap == std::numeric_limits<int>::max())
+            throw std::logic_error("Request cost has no admitted row capacity");
+        const int capacity = std::min(workload.promptTokens(), admitted_row_cap);
         const int complete = workload.promptTokens() / capacity;
         const int tail = workload.promptTokens() % capacity;
         const auto full_chunk = invocation(candidate, PlanningMainForwardPhase::Prefill, capacity,
@@ -1887,48 +1892,189 @@ namespace llaminar2
         const double draft_hops = candidate.config().mtp.enabled && model_.memoryProfile().mtp_layer_count > 0
             ? planningMTPDraftHopsPerToken(candidate.config().mtp) : 0.0;
 
+        int admitted_seats = 1;
+        int decode_wave_row_cap = admitted_row_cap;
+        for (const auto &device : candidate.devicePlans())
+        {
+            if (device.gpu_serving_request)
+            {
+                admitted_seats = std::max(admitted_seats, device.gpu_serving_request->seats);
+                decode_wave_row_cap = std::min(decode_wave_row_cap,
+                    static_cast<int>(gpuServingKernelRows(model_.memoryProfile())));
+            }
+            else if (device.packed_cpu_serving_request)
+            {
+                admitted_seats = std::max(admitted_seats, std::max(1, device.batch_size));
+            }
+        }
+        const int requested_concurrency = workload.concurrentRequests();
+        const int effective_batch = std::min(requested_concurrency, admitted_seats);
+
+        const auto batchedDecodeWave = [&](int batch_seats, int verify_width, double verify_context) -> InvocationCost {
+            const int max_seats = std::max(1, decode_wave_row_cap / std::max(1, verify_width));
+            const int full_waves = batch_seats / max_seats;
+            const int rem_seats = batch_seats % max_seats;
+            InvocationCost total{};
+            if (full_waves > 0)
+            {
+                const auto wave = invocation(candidate, PlanningMainForwardPhase::Decode,
+                    max_seats * verify_width, verify_context, cal_ptr, max_seats);
+                total.compute += wave.compute * full_waves;
+                total.communication += wave.communication * full_waves;
+                total.qualifications.insert(wave.qualifications.begin(), wave.qualifications.end());
+            }
+            if (rem_seats > 0)
+            {
+                const auto wave = invocation(candidate, PlanningMainForwardPhase::Decode,
+                    rem_seats * verify_width, verify_context, cal_ptr, rem_seats);
+                total.compute += wave.compute;
+                total.communication += wave.communication;
+                total.qualifications.insert(wave.qualifications.begin(), wave.qualifications.end());
+            }
+            return total;
+        };
+        const auto batchedDraftHopWave = [&](int batch_seats, double hop_context) -> InvocationCost {
+            const int max_seats = std::max(1, decode_wave_row_cap);
+            const int full_waves = batch_seats / max_seats;
+            const int rem_seats = batch_seats % max_seats;
+            InvocationCost total{};
+            if (full_waves > 0)
+            {
+                const auto wave = mtpDraftHopInvocation(candidate, hop_context, max_seats);
+                total.compute += wave.compute * full_waves;
+                total.communication += wave.communication * full_waves;
+                total.qualifications.insert(wave.qualifications.begin(), wave.qualifications.end());
+            }
+            if (rem_seats > 0)
+            {
+                const auto wave = mtpDraftHopInvocation(candidate, hop_context, rem_seats);
+                total.compute += wave.compute;
+                total.communication += wave.communication;
+                total.qualifications.insert(wave.qualifications.begin(), wave.qualifications.end());
+            }
+            return total;
+        };
+
         InvocationCost decode{};
         InvocationCost mtp_hop{};
         double decode_seconds_per_token = 0.0;
         double expected_emissions = 1.0;
-        if (draft_hops > 0.0 && calibration.mtp_acceptance)
+        std::optional<int> batched_optimal_mtp_depth;
+        if (effective_batch <= 1)
         {
-            // Track 86: acceptance-adjusted effective MTP cost T_D = (V(D+1) + D * d) / E_D.
-            const int draft_depth = std::max(1, static_cast<int>(std::lround(draft_hops)));
-            const int verify_rows = std::max(1, std::min({capacity, candidate.config().max_seq_len, draft_depth + 1}));
-            const double verify_context = std::min(mean_decode_context,
-                std::max(0.0, static_cast<double>(candidate.config().max_seq_len - verify_rows)));
-            decode = invocation(candidate, PlanningMainForwardPhase::Decode, verify_rows, verify_context, cal_ptr);
-            mtp_hop = mtpDraftHopInvocation(candidate, mean_decode_context);
-            expected_emissions = calibration.mtp_acceptance->expectedEmissions(draft_depth);
-            decode_seconds_per_token = planningEffectiveMTPSecondsPerToken(
-                decode.seconds(), draft_depth, mtp_hop.seconds(), *calibration.mtp_acceptance);
-            decode.compute = (decode.compute + static_cast<double>(draft_depth) * mtp_hop.compute) / expected_emissions;
-            decode.communication = (decode.communication + static_cast<double>(draft_depth) * mtp_hop.communication) / expected_emissions;
+            if (draft_hops > 0.0 && calibration.mtp_acceptance)
+            {
+                // Track 86: acceptance-adjusted effective MTP cost T_D = (V(D+1) + D * d) / E_D.
+                const int draft_depth = std::max(1, static_cast<int>(std::lround(draft_hops)));
+                const int verify_rows = std::max(1, std::min({decode_wave_row_cap, candidate.config().max_seq_len, draft_depth + 1}));
+                const double verify_context = std::min(mean_decode_context,
+                    std::max(0.0, static_cast<double>(candidate.config().max_seq_len - verify_rows)));
+                decode = invocation(candidate, PlanningMainForwardPhase::Decode, verify_rows, verify_context, cal_ptr);
+                mtp_hop = mtpDraftHopInvocation(candidate, mean_decode_context);
+                expected_emissions = calibration.mtp_acceptance->expectedEmissions(draft_depth);
+                decode_seconds_per_token = planningEffectiveMTPSecondsPerToken(
+                    decode.seconds(), draft_depth, mtp_hop.seconds(), *calibration.mtp_acceptance);
+                decode.compute = (decode.compute + static_cast<double>(draft_depth) * mtp_hop.compute) / expected_emissions;
+                decode.communication = (decode.communication + static_cast<double>(draft_depth) * mtp_hop.communication) / expected_emissions;
+                decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
+                decode.qualifications.insert("acceptance-adjusted MTP decode cost T_D = (V(D+1) + D * d) / E_D");
+            }
+            else
+            {
+                decode = invocation(candidate, PlanningMainForwardPhase::Decode, 1, mean_decode_context, cal_ptr);
+                if (draft_hops > 0.0)
+                {
+                    mtp_hop = mtpDraftHopInvocation(candidate, mean_decode_context);
+                    decode.compute += draft_hops * mtp_hop.compute;
+                    decode.communication += draft_hops * mtp_hop.communication;
+                    decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
+                    decode.qualifications.insert("tail MTP draft-hop cost included (no assumed MTP acceptance)");
+                }
+                decode_seconds_per_token = decode.seconds();
+            }
+        }
+        else if (draft_hops > 0.0 && calibration.mtp_acceptance)
+        {
+            // Track 112: batched continuous-serving MTP cost T_k(B) = (V(B, k+1) + k * d(B)) / (B * E_k).
+            // In Dynamic/Observe mode, pick the optimal depth k* in {0..max_k} including k=0 gating.
+            const auto mode = candidate.config().mtp.depth_policy.mode;
+            const int fixed_depth = std::max(1, std::min({
+                static_cast<int>(std::lround(draft_hops)),
+                std::max(1, decode_wave_row_cap - 1),
+                std::max(1, candidate.config().max_seq_len - 1)}));
+            const bool dynamic_depth = (mode == MTPDepthPolicyMode::Dynamic || mode == MTPDepthPolicyMode::Observe);
+            const int retained_cap = std::max(fixed_depth, resolveMTPRetainedDraftCapacity(candidate.config().mtp));
+            const int max_k = std::min({retained_cap, static_cast<int>(serving_step::kMaxDrafts),
+                std::max(0, decode_wave_row_cap - 1), std::max(0, candidate.config().max_seq_len - 1)});
+            const int min_k = dynamic_depth ? 0 : fixed_depth;
+            const int hi_k = dynamic_depth ? std::max(0, max_k) : fixed_depth;
+
+            mtp_hop = batchedDraftHopWave(effective_batch, mean_decode_context);
+            double best_t = std::numeric_limits<double>::infinity();
+            int best_k = min_k;
+            InvocationCost best_wave{};
+            double best_emissions = 1.0;
+            for (int k = min_k; k <= hi_k; ++k)
+            {
+                const int verify_width = k + 1;
+                const double verify_context = std::min(mean_decode_context,
+                    std::max(0.0, static_cast<double>(candidate.config().max_seq_len - verify_width)));
+                auto wave = batchedDecodeWave(effective_batch, verify_width, verify_context);
+                const double ek = calibration.mtp_acceptance->expectedEmissions(k);
+                const double hop_total = k > 0 ? static_cast<double>(k) * mtp_hop.seconds() : 0.0;
+                const double t = (wave.seconds() + hop_total) / (static_cast<double>(effective_batch) * ek);
+                if (t < best_t)
+                {
+                    best_t = t;
+                    best_k = k;
+                    best_wave = std::move(wave);
+                    best_emissions = ek;
+                }
+            }
+            const double denom = static_cast<double>(effective_batch) * best_emissions;
+            decode.compute = (best_wave.compute + static_cast<double>(best_k) * mtp_hop.compute) / denom;
+            decode.communication = (best_wave.communication + static_cast<double>(best_k) * mtp_hop.communication) / denom;
+            decode.qualifications = std::move(best_wave.qualifications);
             decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
-            decode.qualifications.insert("acceptance-adjusted MTP decode cost T_D = (V(D+1) + D * d) / E_D");
+            decode.qualifications.insert(dynamic_depth
+                ? "batched serving dynamic MTP minimizes (V(B,k+1)+k*d(B))/(B*E_k) over k in {0..max_k}"
+                : "batched serving fixed MTP cost (V(B,D+1)+D*d(B))/(B*E_D)");
+            decode_seconds_per_token = best_t;
+            expected_emissions = best_emissions;
+            if (dynamic_depth) batched_optimal_mtp_depth = best_k;
         }
         else
         {
-            decode = invocation(candidate, PlanningMainForwardPhase::Decode, 1, mean_decode_context, cal_ptr);
+            auto wave = batchedDecodeWave(effective_batch, 1, mean_decode_context);
             if (draft_hops > 0.0)
             {
-                mtp_hop = mtpDraftHopInvocation(candidate, mean_decode_context);
-                decode.compute += draft_hops * mtp_hop.compute;
-                decode.communication += draft_hops * mtp_hop.communication;
-                decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
-                decode.qualifications.insert("tail MTP draft-hop cost included (no assumed MTP acceptance)");
+                mtp_hop = batchedDraftHopWave(effective_batch, mean_decode_context);
+                wave.compute += draft_hops * mtp_hop.compute;
+                wave.communication += draft_hops * mtp_hop.communication;
+                wave.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
+                wave.qualifications.insert("tail MTP draft-hop cost included (no assumed MTP acceptance)");
             }
+            const double denom = static_cast<double>(effective_batch);
+            decode.compute = wave.compute / denom;
+            decode.communication = wave.communication / denom;
+            decode.qualifications = std::move(wave.qualifications);
+            decode.qualifications.insert("batched serving decode amortizes shared weights over concurrent seats while scaling per-seat KV/recurrent state linearly");
             decode_seconds_per_token = decode.seconds();
         }
         std::ostringstream evidence;
         evidence << "bounded measured ranking; predictions, not model benchmarks; "
                  << (draft_hops > 0.0 && calibration.mtp_acceptance
-                         ? "acceptance-adjusted MTP decode baseline; "
-                         : "serial main-forward baseline (no assumed MTP acceptance); ")
+                         ? (effective_batch > 1 ? "batched acceptance-adjusted MTP decode baseline; "
+                                                : "acceptance-adjusted MTP decode baseline; ")
+                         : (effective_batch > 1 ? "batched continuous-serving baseline (no assumed MTP acceptance); "
+                                                : "serial main-forward baseline (no assumed MTP acceptance); "))
                  << "prefill_compute_s=" << prefill.compute << "; prefill_interconnect_s=" << prefill.communication
                  << "; mean_decode_compute_s=" << decode.compute << "; mean_decode_interconnect_s=" << decode.communication
                  << "; admitted_prefill_rows=" << capacity;
+        if (requested_concurrency > 1 || effective_batch > 1)
+            evidence << "; serving_concurrency=" << requested_concurrency
+                     << "; admitted_serving_seats=" << admitted_seats
+                     << "; effective_decode_batch=" << effective_batch;
         if (pipeline_stages >= 2u)
             evidence << "; prefill_pipeline_stages=" << pipeline_stages
                      << "; prefill_pipeline_bottleneck_s=" << prefill_pipeline_bottleneck
@@ -1939,8 +2085,12 @@ namespace llaminar2
                      << "; mtp_draft_hop_compute_s=" << mtp_hop.compute
                      << "; mtp_draft_hop_interconnect_s=" << mtp_hop.communication;
             if (calibration.mtp_acceptance)
+            {
                 evidence << "; mtp_expected_emissions=" << expected_emissions
                          << "; mtp_effective_decode_s_per_tok=" << decode_seconds_per_token;
+                if (batched_optimal_mtp_depth)
+                    evidence << "; mtp_batched_optimal_depth=" << *batched_optimal_mtp_depth;
+            }
         }
         evidence << "; mean-context roofline approximation";
         prefill.qualifications.insert(decode.qualifications.begin(), decode.qualifications.end());

@@ -550,7 +550,8 @@ TEST_F(Test__CUDAServingWindowDevice, WhatCannotWorkIsRefusedWithItsReason)
             }
             catch (const std::exception &e) { EXPECT_NE(std::string(e.what()).find(why), std::string::npos) << e.what(); }
         };
-        refused([](auto &g) { g.page_rows = 24; }, "multiple of 16");
+        refused([](auto &g) { g.page_rows = 24; }, "power of two");
+        refused([](auto &g) { g.page_rows = 48; }, "power of two");
         refused([](auto &g) { g.frames = 15; }, "one full request needs 16");
         refused([](auto &g) { g.most_chunk_rows = 48; }, "power of two");
         refused([](auto &g) { g.seats = 65; }, "1 to 64");

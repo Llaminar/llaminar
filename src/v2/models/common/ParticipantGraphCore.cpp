@@ -712,7 +712,7 @@ namespace llaminar2
             return rows;
         const auto &input = *forward_input_construction_;
         // A serving step has no padding: it is one exact prompt chunk, or one row per request.
-        const bool serving = !input.servingSeats().empty();
+        const bool serving = !input.servingSeats().empty() || input.paged_body != nullptr;
         if (input.batch_size != 1 && !serving)
             throw std::invalid_argument("Model extension requires explicit per-request row views for a padded request batch");
         if (capacity != input.seq_len * input.batch_size)
@@ -743,7 +743,7 @@ namespace llaminar2
     {
         const auto &input = modelForwardInput();
         // Every row of a serving step is live; a grouped one has one row per request.
-        if (!input.servingSeats().empty())
+        if (!input.servingSeats().empty() || input.paged_body != nullptr)
             return DeviceRowRange::fullyActive(modelExtensionRows(input.seq_len * input.batch_size, device).capacity);
         if (capacity <= 0 || input.seq_len != capacity || input.batch_size != 1 || input.device != device ||
             (input.execution_phase != ForwardExecutionPhase::Prefill && input.execution_phase != ForwardExecutionPhase::Decode) ||

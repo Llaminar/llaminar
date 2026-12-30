@@ -31,6 +31,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         Q5Fast,
         Q4Fast,
         Q6Fast_HC6,
+        Q4AllFast,
         FloatMixed,
         GeneralCompat,
     };
@@ -45,15 +46,21 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         bool query_fast_ok = true,
         bool inj_fast_ok = true) noexcept
     {
-        if (!inj_fast_ok || !key_fast_ok || !query_fast_ok ||
-            hc_down_cb != 19u || wq_cb != wk_cb || wq_cb != wv_cb)
+        if (!inj_fast_ok || !key_fast_ok || !query_fast_ok)
+            return VerifierQSACodebookMode::GeneralCompat;
+        if (hc_down_cb == 5u && hc_up_cb == 5u && wq_cb == 5u && wk_cb == 5u && wv_cb == 5u)
+            return VerifierQSACodebookMode::Q4AllFast;
+        if (hc_down_cb != 19u)
             return VerifierQSACodebookMode::GeneralCompat;
         if (hc_up_cb == 8u)
-            return (wq_cb == 8u) ? VerifierQSACodebookMode::Q6Fast_HC6 : VerifierQSACodebookMode::GeneralCompat;
+            return (wq_cb == 8u && wk_cb == 8u && wv_cb == 8u) ? VerifierQSACodebookMode::Q6Fast_HC6 : VerifierQSACodebookMode::GeneralCompat;
         if (hc_up_cb != 19u)
             return VerifierQSACodebookMode::GeneralCompat;
+        if (wq_cb == 8u && (wk_cb == 8u || wk_cb == 19u) && (wv_cb == 8u || wv_cb == 19u))
+            return VerifierQSACodebookMode::Q6Fast;
+        if (wq_cb != wk_cb || wq_cb != wv_cb)
+            return VerifierQSACodebookMode::GeneralCompat;
         if (wq_cb == 19u) return VerifierQSACodebookMode::Q8Only;
-        if (wq_cb == 8u)  return VerifierQSACodebookMode::Q6Fast;
         if (wq_cb == 7u)  return VerifierQSACodebookMode::Q5Fast;
         if (wq_cb == 5u)  return VerifierQSACodebookMode::Q4Fast;
         return VerifierQSACodebookMode::GeneralCompat;

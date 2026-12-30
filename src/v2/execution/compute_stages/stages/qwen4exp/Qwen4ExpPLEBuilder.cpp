@@ -95,17 +95,14 @@ Qwen4ExpEarlyLookupFrame::Qwen4ExpEarlyLookupFrame(ComputeGraph& graph,Immutable
     :params_(std::move(params)),handoff_(graph,std::move(producer),
         ImmutableLookupStage(params_).graphCaptureVariantSignature(),hashIdentity) {}
 
-std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publish(ComputeGraph& graph,
-    const Qwen4ExpPLEContext& c,Qwen4ExpIntInput tokens,Qwen4ExpIntBinding prior,Qwen4ExpIntBinding ids,
+std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publishWithHashStage(ComputeGraph& graph,
+    const Qwen4ExpPLEContext& c,std::unique_ptr<IComputeStage> stage,Qwen4ExpIntBinding ids,
     Qwen4ExpFloatBinding output,ImmutableLookupStage::GPUStorage storage,
     const std::vector<std::string>& hashDependencies)
 {
-    require(c.device.is_gpu() && (hashDependencies.empty() ? (graph.size()==0) : true),
+    require(c.device.is_gpu() && stage && (hashDependencies.empty() ? (graph.size()==0) : true),
         "Early current lookup must own the original empty local graph prefix");
     const auto hash=c.prefix+"hash",published=c.prefix+"publish";
-    auto stage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
-        .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
-        .operation=Qwen4ExpPrimitiveStage::NgramHash{tokens,prior,ids,c.hash}});
     const auto identity=stage->graphCaptureVariantSignature();
     ImmutableLookupStage::Params params{.device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,.ids=ids,.output=output,
         .format=c.nativeFormat,.rowElements=c.nativeRowElements,.rowBytes=c.nativeRowBytes,.storage=storage};
@@ -117,6 +114,16 @@ std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publish(Comp
         graph.addDependency(hash,dep);
     graph.addDependency(published,hash);
     return std::unique_ptr<Qwen4ExpEarlyLookupFrame>(new Qwen4ExpEarlyLookupFrame(graph,params,identity,published));
+}
+std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publish(ComputeGraph& graph,
+    const Qwen4ExpPLEContext& c,Qwen4ExpIntInput tokens,Qwen4ExpIntBinding prior,Qwen4ExpIntBinding ids,
+    Qwen4ExpFloatBinding output,ImmutableLookupStage::GPUStorage storage,
+    const std::vector<std::string>& hashDependencies)
+{
+    auto stage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
+        .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
+        .operation=Qwen4ExpPrimitiveStage::NgramHash{tokens,prior,ids,c.hash}});
+    return publishWithHashStage(graph,c,std::move(stage),ids,output,std::move(storage),hashDependencies);
 }
 void Qwen4ExpEarlyLookupFrame::requireConsumed() const
 { handoff_.requireConsumed(); }

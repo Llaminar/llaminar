@@ -112,6 +112,7 @@ namespace llaminar2
         ~CUDAShortConvolution() override = default;
 
         bool bindDraftTrace(float *trace) override { draft_trace_ = trace; return trace != nullptr; }
+        float *borrowedDraftTrace() const noexcept { return draft_trace_; }
         bool bindDeviceState(const GDNDeviceStateBinding &binding) override
         {
             if (device_state_bound_ || !binding.valid())

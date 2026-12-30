@@ -12,6 +12,7 @@
 #include "kernels/kvcache/KVStorageLayout.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace llaminar2
@@ -22,6 +23,8 @@ struct GPUServingAttention
     KVCacheFamily family = KVCacheFamily::AttentionOnly;
     KVStorageFormat format = KVStorageFormat::FP16;
     int layers = 0, query_heads = 0, kv_heads = 0, head_dim = 0;
+    int predictor_layers = 0; ///< Trailing dense predictor attention layers (never carry sparse index sections).
+    std::optional<KVPageSection> sparse_index{}; ///< Per-main-layer sparse pooled-index section (e.g. Qwen4Exp QSA).
 };
 struct GPUServingPages
 {

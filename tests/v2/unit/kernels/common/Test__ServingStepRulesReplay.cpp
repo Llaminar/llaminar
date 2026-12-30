@@ -1203,6 +1203,7 @@ TEST(Test__ServingStepRulesReplay, DynamicPolicyCapsDraftsByLiveDecodersToFitOne
     session.state.most_body_rows = 8;
     session.state.most_drafts = 5;
     session.state.block_drafts = 5;
+    session.state.batched_block_drafts = 1;
     std::vector<std::int32_t> policies(8 * kDeviceGenerationControlCount, 0);
     for (int i = 0; i < 8; ++i)
     {
@@ -1247,5 +1248,266 @@ TEST(Test__ServingStepRulesReplay, DynamicPolicyCapsDraftsByLiveDecodersToFitOne
     EXPECT_EQ(step.decode_rows, 8u);
     for (std::uint32_t i = 0; i < 8; ++i) EXPECT_EQ(step.drafts[i], 0u);
     session.state.depth_policies = nullptr;
+}
+
+TEST(Test__ServingStepRulesReplay, CalibratedBatchedDynamicPreservesTokensAndPolicies)
+{
+    using namespace llaminar2::sampling_math;
+    DeviceGenerationPolicy policy;
+    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+    policy.minimum_depth = 1;
+    policy.initial_depth = 2;
+    policy.window_size = 4;
+    policy.minimum_samples = 2;
+    policy.cooldown_steps = 0;
+    policy.promote_consecutive_windows = 1;
+    for (const bool block : {false, true})
+    {
+        for (const std::uint32_t max_drafts : block ? std::vector<std::uint32_t>{5u} : std::vector<std::uint32_t>{4u, 5u})
+        {
+            policy.maximum_depth = static_cast<int>(max_drafts);
+            ASSERT_TRUE(policy.valid());
+            for (unsigned seed = 1; seed <= 15; ++seed)
+            {
+                std::mt19937 random(seed);
+                ToySession session(8, 96, seed);
+                auto &s = session.state;
+                s.most_body_rows = block ? 8u : 16u;
+                s.most_drafts = max_drafts;
+                s.block_drafts = block ? 5u : 0u;
+                session.recurrent = seed % 2;
+                session.wrong_drafts = seed % 3 == 0 ? 1000000u : 1u + seed % 4;
+                session.choosesDepth(policy);
+                const auto requests = randomRequests(random, 8);
+                for (unsigned i = 0; i < 8; ++i) ASSERT_EQ(session.start(i + 1, requests[i], ~0u), i);
+                for (int steps = 0; session.run(); ++steps)
+                {
+                    ASSERT_LT(steps, 2000);
+                    ASSERT_EQ(s.lost_policies, 0u);
+                    ASSERT_EQ(s.pages.refused, 0u);
+                }
+                for (unsigned i = 0; i < 8; ++i)
+                {
+                    EXPECT_EQ(session.result(i).output, alone(requests[i], session.recurrent).output);
+                    EXPECT_EQ(policyOf(s, i)[kDeviceGenerationControlErrorCode], 0);
+                }
+            }
+        }
+    }
+}
+
+TEST(Test__ServingStepRulesReplay, ExactCounterfactualCensoringAndHopCounts)
+{
+    using namespace llaminar2::sampling_math;
+    for (unsigned c = 1; c <= 5; ++c)
+        for (unsigned d = 1; d <= 5; ++d)
+            for (unsigned a = 0; a <= d; ++a)
+            {
+                DeviceGenerationPolicy policy;
+                policy.mode = DeviceGenerationPolicyMode::Dynamic;
+                policy.minimum_depth = 1;
+                policy.initial_depth = static_cast<int>(c);
+                policy.maximum_depth = 5;
+                policy.window_size = 4;
+                policy.minimum_samples = 2;
+                policy.cooldown_steps = 0;
+                policy.promote_consecutive_windows = 1;
+                ToySession session(1, 10);
+                auto &s = session.state;
+                s.most_drafts = 5;
+                session.choosesDepth(policy);
+                ASSERT_TRUE(session.start(1, {{1, 2}, 90, {}}, ~0u));
+                auto *p = policyOf(s, 0);
+                auto *z = p + kDeviceGenerationControlMtp2DraftConfQ0;
+                observeHops(s, 0, d, a);
+                learnDepth(s, 0, d, a, 1u + std::min(a, c));
+                EXPECT_EQ(s.lost_policies, 0u);
+                EXPECT_EQ(p[kDeviceGenerationControlErrorCode], 0);
+                const bool censored = d < c && a == d;
+                EXPECT_EQ(p[kDeviceGenerationControlDepthWindowVerifierRuns], censored ? 0 : 1);
+                EXPECT_EQ(p[kDeviceGenerationControlDepthWindowAcceptedTokens],
+                          censored ? 0 : static_cast<int>(std::min(a, c)));
+                EXPECT_EQ(p[kDeviceGenerationControlDepthWindowRollbacks], (a < d && a < c) ? 1 : 0);
+                EXPECT_EQ(p[kDeviceGenerationControlLastTransactionEmittedTokenCount], static_cast<int>(a + 1u));
+                for (unsigned j = 0; j < 4; ++j)
+                {
+                    EXPECT_EQ(z[j], (j + 1 < d && j + 1 <= a) ? 1 : 0);
+                    EXPECT_EQ(z[j + 4], (j < a) ? 1 : 0);
+                }
+            }
+}
+
+TEST(Test__ServingStepRulesReplay, InlineDynamicHarmonizesLoadScalesAndDeduplicatesProbes)
+{
+    using namespace llaminar2::sampling_math;
+    DeviceGenerationPolicy policy;
+    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+    policy.minimum_depth = 1;
+    policy.initial_depth = 1;
+    policy.maximum_depth = 5;
+    policy.window_size = 4;
+    policy.minimum_samples = 2;
+    policy.cooldown_steps = 0;
+    policy.promote_consecutive_windows = 1;
+
+    // Inline Qwen4Exp geometry (B=16, D=5): cold prior p0=4/5=0.80 scales cleanly from N=1..16.
+    ToySession session(16, 256);
+    auto &s = session.state;
+    s.most_body_rows = 16;
+    s.most_drafts = 5;
+    session.choosesDepth(policy);
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        ASSERT_EQ(session.start(i + 1, {{1, 2}, 120, {}}, ~0u), i);
+        ASSERT_TRUE(grantAppend(s.pages, i, 2));
+        commitAppend(s.pages, i, 2);
+        auto &r = s.seats[i];
+        r.phase = Phase::Decode;
+        r.tokens = 3;
+        // Divergent per-seat drafts would fragment findTurn() without harmonization.
+        r.drafts = 1u + (i % 5u);
+        const auto live = i + 1u;
+        const auto k = commonDepth(s, live);
+        if (live == 1u) EXPECT_EQ(k, 3u);
+        else if (live == 2u) EXPECT_GE(k, 2u);
+        else if (live >= 4u && live <= 8u) EXPECT_EQ(k, 1u);
+        else if (live >= 12u) EXPECT_EQ(k, 0u);
+    }
+
+    // At N=16 (B=16), every k >= 1 is strictly dominated even at p=1.0 -> probe due still selects 0.
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 3;
+    EXPECT_EQ(commonDepth(s, 16u), 0u);
+
+    // At N=8 with staggered arrivals (clocks 7..0), oldest seat is not due -> no probe storm!
+    for (unsigned i = 8; i < 16; ++i) s.seats[i].phase = Phase::Finished;
+    for (unsigned i = 0; i < 8; ++i) policyOf(s, i)[kDeviceGenerationControlTransactionCount] = static_cast<int>(7u - i);
+    EXPECT_EQ(commonDepth(s, 8u), 1u); // seat 4 has clock=3, but max_clock=7 -> no probe burst!
+
+    // Locked seats (DRY, forced, Fixed, Observe) stay pinned while movable seats harmonize in one group.
+    s.seats[0].drafts = 0;
+    s.seats[0].finds_repeats = 1;
+    s.seats[1].forced_until = 4;
+    policyOf(s, 2)[kDeviceGenerationControlDepthPolicyMode] = static_cast<int>(DeviceGenerationPolicyMode::Fixed);
+    s.seats[2].drafts = 1;
+    policyOf(s, 3)[kDeviceGenerationControlDepthPolicyMode] = static_cast<int>(DeviceGenerationPolicyMode::Observe);
+    s.seats[3].drafts = 1;
+    for (unsigned i = 4; i < 8; ++i) policyOf(s, i)[kDeviceGenerationControlTransactionCount] = 0;
+    Step step{};
+    plan(s, step);
+    ASSERT_EQ(step.decode_rows, 8u);
+    EXPECT_EQ(step.drafts[0], 0u);
+    EXPECT_EQ(step.drafts[1], 0u);
+    EXPECT_EQ(step.drafts[2], 1u);
+    EXPECT_EQ(step.drafts[3], 1u);
+    for (unsigned i = 4; i < 8; ++i) EXPECT_EQ(step.drafts[i], step.drafts[4]);
+
+    // When oldest movable seat hits quadratic probe boundary (clock=3 -> 4), probes undominated cap.
+    policyOf(s, 4)[kDeviceGenerationControlTransactionCount] = 3;
+    const auto probed = commonDepth(s, 8u);
+    EXPECT_GT(probed, 1u);
+    EXPECT_LE(probed, 5u);
+
+    // Quadratic probe predicate check.
+    for (unsigned t = 0; t < 4096; ++t)
+    {
+        const auto root = static_cast<unsigned>(std::sqrt(t / 4u));
+        EXPECT_EQ(probeDue(t), t != 0 && t == 4u * root * root);
+    }
+}
+
+TEST(Test__ServingStepRulesReplay, IncrementalCommonDepthMatchesDirectFindTurnPricing)
+{
+    using namespace llaminar2::sampling_math;
+    std::mt19937 random(112);
+    for (const int mode : {0, 1, 2})
+    {
+        for (unsigned n = 1; n <= 32; ++n)
+        {
+            ToySession session(n, n * 10);
+            auto &s = session.state;
+            s.most_body_rows = mode ? 8u : 16u;
+            s.most_drafts = 5u;
+            s.block_drafts = mode ? 5u : 0u;
+            s.batched_block_drafts = mode == 2 ? 1u : 0u;
+            DeviceGenerationPolicy policy;
+            policy.mode = DeviceGenerationPolicyMode::Dynamic;
+            policy.minimum_depth = 1;
+            policy.initial_depth = 2;
+            policy.maximum_depth = 5;
+            policy.window_size = 4;
+            policy.minimum_samples = 2;
+            policy.cooldown_steps = 0;
+            policy.promote_consecutive_windows = 1;
+            session.choosesDepth(policy);
+            std::vector<std::vector<unsigned>> yield(n);
+            for (unsigned i = 0; i < n; ++i)
+            {
+                ASSERT_TRUE(session.start(i + 1, {{1, 2}, 120, {}}, ~0u));
+                ASSERT_TRUE(grantAppend(s.pages, i, 2));
+                commitAppend(s.pages, i, 2);
+                auto &r = s.seats[i];
+                r.phase = Phase::Decode;
+                r.tokens = 3;
+                if (i != 0 && random() % 2)
+                    policyOf(s, i)[kDeviceGenerationControlDepthPolicyMode] = static_cast<int>(DeviceGenerationPolicyMode::Observe);
+                unsigned risk[5]{}, pass[5]{};
+                for (unsigned t = 0; t < 10; ++t)
+                {
+                    const auto d = 1u + random() % s.most_drafts, a = random() % (d + 1u);
+                    observeHops(s, i, d, a);
+                    ++r.rounds;
+                    r.accepted += a;
+                    r.drafted += d;
+                    for (unsigned j = 0; j < d; ++j)
+                    {
+                        risk[j] += j <= a;
+                        pass[j] += j < a;
+                    }
+                }
+                const std::uint64_t pool_den = mode ? (3ull * r.drafted + 6ull) : (5ull * r.drafted + 10ull);
+                const std::uint64_t pool_num = mode ? (3ull * r.accepted + 4ull) : (5ull * r.accepted + 8ull);
+                const std::uint64_t p_pool = (pool_num * kUnit + pool_den / 2u) / pool_den;
+                unsigned surv = kUnit;
+                yield[i].push_back(surv);
+                for (unsigned j = 0; j < s.most_drafts; ++j)
+                {
+                    const std::uint64_t den = risk[j] + 2ull;
+                    const std::uint64_t p_j = (std::uint64_t(pass[j]) * kUnit + 2ull * p_pool + den / 2u) / den;
+                    surv = static_cast<unsigned>((std::uint64_t(surv) * p_j + kUnit / 2u) / kUnit);
+                    yield[i].push_back(yield[i].back() + surv);
+                }
+            }
+            unsigned best = 0;
+            std::uint64_t bestCost = 1, bestYield = 0;
+            for (unsigned k = 0; k <= s.most_drafts; ++k)
+            {
+                Window w{};
+                w.step.decode_rows = n;
+                std::uint64_t us = 0, reward = 0;
+                for (unsigned i = 0; i < n; ++i)
+                {
+                    w.step.drafts[i] = moving(s, i) ? k : s.seats[i].drafts;
+                    reward += yield[i][w.step.drafts[i]];
+                }
+                while (findTurn(s, w))
+                {
+                    if (w.drafting) us += mode ? 1200u + 300u * w.requests : 1200u + 400u * w.requests;
+                    else
+                    {
+                        const auto rows = w.requests * (w.turn - s.most_drafts + 1u);
+                        us += mode ? 6000u + 970u * rows : 14000u + 2900u * rows;
+                    }
+                    w.passed += w.requests;
+                }
+                if (reward * bestCost > bestYield * us)
+                {
+                    best = k;
+                    bestCost = us;
+                    bestYield = reward;
+                }
+            }
+            EXPECT_EQ(commonDepth(s, n), best);
+        }
+    }
 }
 } // namespace

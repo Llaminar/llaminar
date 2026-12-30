@@ -766,7 +766,8 @@ namespace llaminar2
         /** @return The graph of the predictor for a serving body. Its layers and buffers are those of the model's MTP block. */
         llaminar2::GraphBuildResult buildServingPredictorGraph(const ForwardInput &input);
         /** @brief Declare the memory of every predictor body of the session. */
-        bool declareServingPredictorBodies(std::vector<std::unique_ptr<ComputeGraph>> &owned);
+        bool declareServingPredictorBodies(std::vector<std::unique_ptr<ComputeGraph>> &owned,
+            std::vector<WorkspaceGraphParticipantRole> &roles);
         /** @return MTP owners of the ring route, or nothing in a session on the page pool: its window drafts and verifies itself. */
         MTPRuntimeConfig ringMTPConfig() const;
         /** @brief Capture all bodies and build the window. One card of several only gets ready: RankOrchestrator opens their windows together. */
@@ -11790,7 +11791,9 @@ namespace llaminar2
          */
         bool buildMTPWorkspaceFamilyManifest(
             std::vector<std::unique_ptr<ComputeGraph>> &
-                owned_mtp_graphs);
+                owned_mtp_graphs,
+            std::vector<WorkspaceGraphParticipantRole> *
+                owned_mtp_roles = nullptr);
 
         /**
          * @brief Return the current workspace generation for a device.

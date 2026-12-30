@@ -15,6 +15,7 @@
 #include <exception>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace llaminar2
@@ -302,13 +303,40 @@ std::vector<PooledPrefixCache::Entry *> PooledPrefixCache::victims()
 std::shared_ptr<const std::size_t> PooledPrefixCache::takeTerminalRow()
 {
     if (free_terminal_rows_.empty())
-        for (auto *entry : victims())
-            if (entry->content.terminal && entry->content.terminal.use_count() == 1)
+    {
+        const auto idle = victims();
+        struct TerminalHolders
+        {
+            std::size_t idle_refs = 0;
+            std::size_t highest_victim = 0;
+        };
+        std::unordered_map<const std::size_t *, TerminalHolders> holders;
+        for (std::size_t i = 0; i < idle.size(); ++i)
+            if (idle[i]->content.terminal)
             {
-                entry->content.terminal.reset();
-                count("pooled_terminal_drops");
+                auto &info = holders[idle[i]->content.terminal.get()];
+                ++info.idle_refs;
+                info.highest_victim = i;
+            }
+        const std::size_t *chosen = nullptr;
+        for (std::size_t i = 0; i < idle.size(); ++i)
+        {
+            const auto &terminal = idle[i]->content.terminal;
+            if (!terminal) continue;
+            const auto &info = holders.at(terminal.get());
+            if (info.highest_victim == i && info.idle_refs == static_cast<std::size_t>(terminal.use_count()))
+            {
+                chosen = terminal.get();
                 break;
             }
+        }
+        if (chosen)
+        {
+            for (auto *entry : idle)
+                if (entry->content.terminal.get() == chosen) entry->content.terminal.reset();
+            count("pooled_terminal_drops");
+        }
+    }
     if (free_terminal_rows_.empty()) return {};
     auto owned = std::make_unique<const std::size_t>(free_terminal_rows_.back());
     free_terminal_rows_.pop_back(); // The deleter owns the row from here; the list has room for every row.
@@ -340,31 +368,83 @@ PromptEnd PooledPrefixCache::terminalRow(const std::shared_ptr<const std::size_t
 bool PooledPrefixCache::dropImage(bool clean, bool for_prompt_end)
 {
     const auto idle = victims();
+    struct ImageHolders
+    {
+        std::size_t idle_refs = 0;
+        std::size_t clean_refs = 0;
+        std::size_t prompt_end_or_clean_refs = 0;
+        std::size_t highest_victim = 0;
+        bool any_non_prompt_end = false;
+    };
+    std::unordered_map<const PooledRecurrentCheckpointBank::Cell *, ImageHolders> holders;
+    for (std::size_t i = 0; i < idle.size(); ++i)
+    {
+        const auto *entry = idle[i];
+        const auto prompt_tokens = entry->content.tokens.size();
+        const bool has_earlier_boundary = entry->content.checkpoints.size() > 1;
+        for (const auto &checkpoint : entry->content.checkpoints)
+        {
+            if (!checkpoint.image) continue;
+            // After truncate() shrinks an entry to its last surviving page boundary, that
+            // boundary equals prompt_tokens; only treat it as a disposable prompt-end when
+            // an earlier boundary exists to preserve the entry's reuse.
+            const bool is_prompt_end = has_earlier_boundary && static_cast<std::size_t>(checkpoint.tokens) == prompt_tokens;
+            auto &info = holders[checkpoint.image.get()];
+            ++info.idle_refs;
+            if (checkpoint.stored) ++info.clean_refs;
+            if (checkpoint.stored || is_prompt_end) ++info.prompt_end_or_clean_refs;
+            if (!is_prompt_end) info.any_non_prompt_end = true;
+            info.highest_victim = i;
+        }
+    }
+    const PooledRecurrentCheckpointBank::Cell *chosen = nullptr;
     // The state of a prompt end serves only the same prompt again, which the
     // page boundary before it also serves for less than one page of prefill.
     for (const bool prompt_end : {true, false})
     {
         if (!prompt_end && !clean && for_prompt_end) break;
-        for (auto *entry : idle)
+        for (std::size_t i = 0; i < idle.size() && !chosen; ++i)
         {
-            auto &checkpoints = entry->content.checkpoints;
-            // Among page boundaries the shortest saves the least work.
-            const auto victim = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto &checkpoint) {
-                return checkpoint.image && checkpoint.image.use_count() == 1 && (checkpoint.stored || !clean) &&
-                    (static_cast<std::size_t>(checkpoint.tokens) == entry->content.tokens.size()) == prompt_end;
-            });
-            if (victim == checkpoints.end()) continue;
-            if (victim->stored) victim->image.reset();
-            else
+            const auto *entry = idle[i];
+            for (const auto &checkpoint : entry->content.checkpoints)
             {
-                checkpoints.erase(victim);
-                count("pooled_checkpoint_drops");
-                if (!entry->onDisk()) truncate(*entry);
+                if (!checkpoint.image) continue;
+                const auto *raw = checkpoint.image.get();
+                const auto &info = holders.at(raw);
+                // Multi-turn entries share earlier checkpoint images by reference. Evict once
+                // victim-order reaches the highest-ranked idle holder and every live reference
+                // belongs to an idle entry (no running seat, pinned entry, load, or disk save).
+                if (info.highest_victim != i) continue;
+                if ((!info.any_non_prompt_end) != prompt_end) continue;
+                const auto refs = static_cast<std::size_t>(checkpoint.image.use_count());
+                const std::size_t releasable = clean
+                    ? info.clean_refs
+                    : (for_prompt_end ? info.prompt_end_or_clean_refs : info.idle_refs);
+                if (releasable != refs) continue;
+                chosen = raw;
+                break;
             }
-            return true;
+        }
+        if (chosen) break;
+    }
+    if (!chosen) return false;
+    std::size_t dropped = 0;
+    for (auto *entry : idle)
+    {
+        auto &checkpoints = entry->content.checkpoints;
+        const auto victim = std::find_if(checkpoints.begin(), checkpoints.end(),
+            [&](const auto &checkpoint) { return checkpoint.image.get() == chosen; });
+        if (victim == checkpoints.end()) continue;
+        if (victim->stored) victim->image.reset();
+        else
+        {
+            checkpoints.erase(victim);
+            ++dropped;
+            if (!entry->onDisk()) truncate(*entry);
         }
     }
-    return false;
+    if (dropped) count("pooled_checkpoint_drops", dropped);
+    return true;
 }
 
 bool PooledPrefixCache::capture(PrefixContent &content, int tokens, int seat)
@@ -405,14 +485,55 @@ void PooledPrefixCache::expectImages(std::size_t wanted)
 {
     if (!store_ || !recurrent_) return;
     auto free = recurrent_->available();
-    (void)visitVictims([&](Entry &entry) {
-        if (free >= wanted) return true;
-        std::size_t held = 0;
-        for (const auto &checkpoint : entry.content.checkpoints)
-            held += checkpoint.image && (entry.saving || checkpoint.image.use_count() == 1);
-        if (held && (entry.onDisk() || entry.saving || (!entry.unsavable && save(entry)))) free += held;
-        return false;
-    });
+    if (free >= wanted) return;
+    const auto idle = victims();
+    struct ImageState
+    {
+        std::size_t idle_refs = 0;
+        std::size_t saving_refs = 0;
+        std::size_t covered = 0;
+        bool freeable = false;
+    };
+    std::unordered_map<const PooledRecurrentCheckpointBank::Cell *, ImageState> images;
+    std::vector<std::uint64_t> ids;
+    ids.reserve(idle.size());
+    for (const auto *entry : idle)
+    {
+        ids.push_back(entry->id);
+        for (const auto &checkpoint : entry->content.checkpoints)
+            if (checkpoint.image)
+            {
+                auto &state = images[checkpoint.image.get()];
+                ++state.idle_refs;
+                if (entry->saving) ++state.saving_refs;
+            }
+    }
+    for (const auto *entry : idle)
+        for (const auto &checkpoint : entry->content.checkpoints)
+            if (checkpoint.image)
+            {
+                auto &state = images.at(checkpoint.image.get());
+                state.freeable = (state.idle_refs + state.saving_refs == static_cast<std::size_t>(checkpoint.image.use_count()));
+            }
+    for (const auto id : ids)
+    {
+        if (free >= wanted) break;
+        auto *entry = this->entry(id);
+        if (!entry) continue;
+        const bool has_freeable = std::any_of(entry->content.checkpoints.begin(), entry->content.checkpoints.end(),
+            [&](const auto &checkpoint) {
+                if (!checkpoint.image) return false;
+                const auto it = images.find(checkpoint.image.get());
+                return it != images.end() && it->second.freeable;
+            });
+        if (!has_freeable || !(entry->onDisk() || entry->saving || (!entry->unsavable && save(*entry)))) continue;
+        for (const auto &checkpoint : entry->content.checkpoints)
+        {
+            if (!checkpoint.image) continue;
+            auto &state = images.at(checkpoint.image.get());
+            if (state.freeable && ++state.covered == state.idle_refs) ++free;
+        }
+    }
 }
 
 PooledPrefixCache::Room PooledPrefixCache::imageRoom(const Entry &entry, PrefixMatch match)

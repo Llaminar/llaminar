@@ -1437,11 +1437,8 @@ if(HAVE_CUDA)
                 --release-owner $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                 --workload ${LLAMINAR_TEST_DSV4_RETAINED_WORKLOAD}
                 --engine-argv ${LLAMINAR_TEST_DSV4_RETAINED_ENGINE_ARGV}
-            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;TP;Devices2;GraphCapture;Replay;Regression"
+            LABELS "V2;Integration;CUDA;DeepSeekV4;TP;Devices2;GraphCapture;Replay;Regression"
             MPI_PROCS 1 CUDA_DEVICES 2 NO_MPI NO_MODELS TIMEOUT 260)
-        if(TEST V2_Integration_CUDA_DeepSeek4RetainedDecodeReplay)
-            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeek4RetainedDecodeReplay)
-        endif()
     endif()
     if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
         foreach(replay IN ITEMS GeneralPreSumReplay GeneralCompressedPreSumReplay VerifierPreSumReplay)
@@ -7302,6 +7299,33 @@ foreach(tu_limit_gate IN ITEMS Unit Integration)
         TIMEOUT 30
     )
 endforeach()
+
+# Enforce the ProductionTestPreflight (0, 120]s timeout cap statically across all backends.
+add_test(NAME V2_Unit_ProductionPreflightTimeoutPolicySelfTest
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/check_production_preflight_timeout_policy.py
+            --self-test
+)
+set_tests_properties(V2_Unit_ProductionPreflightTimeoutPolicySelfTest PROPERTIES
+    LABELS "V2;Unit;CPU;DeviceFree;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+foreach(preflight_timeout_gate IN ITEMS Unit Integration)
+    add_test(NAME V2_${preflight_timeout_gate}_ProductionPreflightTimeoutPolicy
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/check_production_preflight_timeout_policy.py
+                --repo-root ${CMAKE_SOURCE_DIR}/../..
+    )
+    set(preflight_timeout_labels "V2;${preflight_timeout_gate};CPU;DeviceFree;SourcePolicy;Regression")
+    if(preflight_timeout_gate STREQUAL "Integration")
+        list(APPEND preflight_timeout_labels "ProductionTestPreflight")
+    endif()
+    set_tests_properties(V2_${preflight_timeout_gate}_ProductionPreflightTimeoutPolicy PROPERTIES
+        LABELS "${preflight_timeout_labels}"
+        TIMEOUT 30
+    )
+endforeach()
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ProductionPreflightTimeoutPolicy)
 
 add_test(NAME V2_Unit_KVStateLifecyclePolicySelfTest
     COMMAND ${Python3_EXECUTABLE}
@@ -31697,6 +31721,29 @@ if(HAVE_CUDA)
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ContinuousBatchingCUDA_${_case})
     endforeach()
+    # Qwen4Exp (GDN + sparse QSA + PLE + routed MoE + MTP) on the single-GPU CUDA page pool.
+    add_executable(v2_integration_continuous_batching_cuda_qwen4exp
+        integration/serving/Test__ContinuousBatchingCUDAQwen4Exp.cpp
+        integration/mpi_gtest_main.cpp
+        ${_reduced_qwen4exp_dir}/models/qwen4exp/Qwen4ExpConfig.cpp
+        ${_reduced_qwen4exp_dir}/planning/ModelMemoryProfile.cpp)
+    target_compile_definitions(v2_integration_continuous_batching_cuda_qwen4exp PRIVATE
+        LLAMINAR_TEST_QWEN4EXP_LAYERS=${_reduced_qwen4exp_layers}
+        LLAMINAR_TEST_QWEN4EXP_EXPERTS=${_reduced_qwen4exp_experts})
+    target_include_directories(v2_integration_continuous_batching_cuda_qwen4exp PRIVATE
+        ${CMAKE_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${_production_dir}/models/qwen4exp
+        ${_production_dir}/planning)
+    target_link_libraries(v2_integration_continuous_batching_cuda_qwen4exp llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    foreach(_case IN ITEMS RequestsTogetherEqualTheirRunAlone AShortPieceEqualsSingleDecodes AReusedPrefixEqualsAColdRun LongContextRankingEqualsRunAlone DraftsEqualSingleTokens HostProviderRamNgramEqualsSingleTokens HostProviderMmapNgramMatchesAlone Q8KVCodecMatchesAlone SuspendedRequestsEqualTheirRunAlone PromptsComeBackFromRamAndDisk)
+        add_v2_test(V2_Integration_ContinuousBatchingCUDAQwen4Exp_${_case}
+            COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cuda_qwen4exp> --gtest_filter=*.${_case}
+            LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;PagedKV;CUDA;MoE;Lifecycle;Regression"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 120
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ContinuousBatchingCUDAQwen4Exp_${_case})
+    endforeach()
     add_v2_test(V2_Integration_CUDA_MoEArrivalFirstReplayAfterRequestReset
         COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
             --gtest_filter=Test__CUDAGraphCapture.FirstArrivalReplayAfterRequestResetUsesNewGrid
@@ -46599,6 +46646,20 @@ foreach(V2_PREFLIGHT_TEST IN LISTS V2_REGISTERED_PREFLIGHT_CANDIDATES)
             TEST ${V2_PREFLIGHT_TEST} PROPERTY TIMEOUT SET)
         if(NOT V2_PREFLIGHT_HAS_TIMEOUT)
             set_tests_properties(${V2_PREFLIGHT_TEST} PROPERTIES TIMEOUT 120)
+        else()
+            get_property(V2_PREFLIGHT_TIMEOUT
+                TEST ${V2_PREFLIGHT_TEST} PROPERTY TIMEOUT)
+            if(NOT V2_PREFLIGHT_TIMEOUT MATCHES "^[0-9]+(\\.[0-9]+)?$")
+                message(FATAL_ERROR
+                    "Production test preflight timeout is not numeric: "
+                    "${V2_PREFLIGHT_TEST} (${V2_PREFLIGHT_TIMEOUT})")
+            endif()
+            if(V2_PREFLIGHT_TIMEOUT MATCHES "^0+(\\.0+)?$" OR
+               V2_PREFLIGHT_TIMEOUT VERSION_GREATER "120")
+                message(FATAL_ERROR
+                    "Production test preflight timeout must be in (0, 120] seconds: "
+                    "${V2_PREFLIGHT_TEST} has ${V2_PREFLIGHT_TIMEOUT}")
+            endif()
         endif()
     endif()
 endforeach()

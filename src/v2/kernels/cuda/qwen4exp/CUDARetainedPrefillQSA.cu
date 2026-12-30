@@ -85,14 +85,21 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
     const std::size_t req_scratch = populateCUDAPrefillQSAPreScratchOffsets(
         inv.row_capacity, inv.hidden, inv.low_rank, inv.scratch_off);
+    const bool has_ring_kv = (inv.d_ring_head != nullptr);
+    const bool ring_kv_ok = has_ring_kv
+        ? (inv.d_cached_tokens != nullptr && inv.kv_token_capacity > 0 &&
+           inv.kv_keys_data != nullptr && inv.kv_values_data != nullptr &&
+           inv.replay_out != nullptr && inv.row_params_out != nullptr)
+        : (inv.d_cached_tokens == nullptr && inv.kv_keys_data == nullptr &&
+           inv.kv_values_data == nullptr && inv.replay_out == nullptr &&
+           inv.row_params_out == nullptr && !inv.qsa_query_ranking_only && !inv.terminal_row_only);
     if (inv.row_capacity <= 1 || inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
         inv.local_q_heads <= 0 || inv.local_kv_heads <= 0 ||
         !inv.trunk_out || !inv.norm_gain || !inv.normalized_out ||
         !inv.raw_down_out || !inv.read_logits_out || !inv.mixed_out ||
         !inv.Q || !inv.fa_gate || !inv.K || !inv.V || !inv.qsa_key_out ||
-        !inv.d_ring_head || !inv.d_cached_tokens || inv.kv_token_capacity <= 0 ||
-        !inv.kv_keys_data || !inv.kv_values_data || !inv.replay_out || !inv.row_params_out ||
+        !ring_kv_ok ||
         !validOperand(inv.hc_down, inv.low_rank, 4 * inv.hidden, true) ||
         !validOperand(inv.hc_up, 4 * inv.hidden, inv.low_rank, true) ||
         !validOperand(inv.wq, inv.local_q_heads * 512, inv.hidden, true) ||
@@ -105,7 +112,7 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
         throw std::invalid_argument("CUDARetainedPrefillQSAPre received invalid operands or scratch");
     }
 
-    if (inv.kv_is_q8_1)
+    if (has_ring_kv && inv.kv_is_q8_1)
     {
         constexpr std::size_t kQ81HeadBytes =
             (256u / static_cast<std::size_t>(Q8_1Block::BLOCK_SIZE)) * sizeof(Q8_1Block);
@@ -145,7 +152,7 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
             isFloatOrQ8OrAbsent(inv.wk) && isFloatOrQ8OrAbsent(inv.wv) &&
             isFloatOrQ8OrAbsent(inv.qsa_key) &&
             (!inv.qsa_query_out || isFloatOrQ8OrAbsent(inv.qsa_query));
-        if (float_q8_only)
+        if (float_q8_only && has_ring_kv)
         {
             mode = PrefillQSAPreCodebookMode::FloatMixed;
             entry = detail::lookupPrefillQSAPreShardFloatEntry(inv.skip_hc_prefix);
@@ -174,7 +181,11 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
 
         entry = detail::lookupPrefillQSAPreShard1Entry(mode, inv.skip_hc_prefix);
         if (!entry) entry = detail::lookupPrefillQSAPreShard2Entry(mode, inv.skip_hc_prefix);
-        if (!entry) entry = detail::lookupPrefillQSAPreShardCompatEntry(inv.skip_hc_prefix);
+        if (!entry)
+        {
+            mode = PrefillQSAPreCodebookMode::GeneralCompat;
+            entry = detail::lookupPrefillQSAPreShardCompatEntry(inv.skip_hc_prefix);
+        }
     }
 
     if (isPrefillQSAPreCompatCodebookMode(mode))
@@ -254,7 +265,11 @@ PrefillQSAPostAdmission prepareCUDARetainedPrefillQSAPost(
     {
         mode = selectPrefillQSAPostCodebookMode(wo_cb);
         entry = detail::lookupPrefillQSAPostShard1Entry(mode);
-        if (!entry) entry = detail::lookupPrefillQSAPostShardCompatEntry();
+        if (!entry)
+        {
+            mode = PrefillQSAPostCodebookMode::GeneralCompat;
+            entry = detail::lookupPrefillQSAPostShardCompatEntry();
+        }
     }
 
     if (isPrefillQSAPostCompatCodebookMode(mode))

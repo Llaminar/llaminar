@@ -1331,3 +1331,52 @@ TEST(AutomaticOrchestrationPlanner, Track87NoiseRobustFrontierInvarianceAndZeroJ
         EXPECT_EQ(d0 < 2, d1 < 2) << "Relative frontier F_{2/199} must recover same-switch clique under 0.4% jitter!";
     }
 }
+
+/**
+ * @test AutomaticPlanningStartup propagates --parallel serving concurrency into
+ *       OrchestrationPlanningWorkload for serve and plan, while keeping non-serving at 1.
+ */
+TEST(AutomaticOrchestrationPlanner, StartupSearchPropagatesServingConcurrencyToWorkload)
+{
+    test::PlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto observed = inventory(DeviceType::CUDA);
+
+    const auto runWith = [&](OrchestrationConfig config, int expected_concurrency) {
+        int seen_prep_concurrency = 0;
+        int seen_eval_concurrency = 0;
+        const auto startup = AutomaticPlanningStartup::run(config, observed, {},
+            [&](const AutomaticPlanningPreparation &context)
+                -> std::optional<AutomaticOrchestrationPlanner::Evaluate> {
+                seen_prep_concurrency = context.workload().concurrentRequests();
+                return [&](const auto &cand, const auto &work) {
+                    seen_eval_concurrency = work.concurrentRequests();
+                    return OrchestrationCostEstimate(work, smaller(cand) ? 1.0 : 2.0, 0.01, "concurrency oracle");
+                };
+            },
+            collectPlanningHostServiceBudgets,
+            [](const AutomaticPlanningPreparation &context) { return nativeBudgets(context.inventory()); });
+        ASSERT_TRUE(startup.root_selection.has_value());
+        EXPECT_EQ(seen_prep_concurrency, expected_concurrency);
+        EXPECT_EQ(seen_eval_concurrency, expected_concurrency);
+        EXPECT_EQ(startup.root_selection->cost().workload().concurrentRequests(), expected_concurrency);
+    };
+
+    // Serving with --parallel 4 propagates concurrency 4 into default and explicit workloads.
+    auto serve_cfg = request(source, DeviceType::CUDA);
+    serve_cfg.serve_mode = true;
+    serve_cfg.parallel = 4;
+    serve_cfg.batch_size = 4;
+    serve_cfg.max_seq_len = 256;
+    serve_cfg.prefill_max_bucket_size = 64;
+    runWith(serve_cfg, 4);
+
+    serve_cfg.automatic_planning.workload = OrchestrationPlanningWorkload(64, 32);
+    runWith(serve_cfg, 4);
+
+    // Non-serving keeps concurrency 1 even if parallel was set elsewhere.
+    auto run_cfg = request(source, DeviceType::CUDA);
+    run_cfg.max_seq_len = 256;
+    run_cfg.prefill_max_bucket_size = 64;
+    runWith(run_cfg, 1);
+}

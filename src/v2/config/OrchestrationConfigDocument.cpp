@@ -355,7 +355,12 @@ namespace
         else if constexpr (std::same_as<T, ExecutionRankSelection>)
             return encode(value.discoveryRanks(), path);
         else if constexpr (std::same_as<T, OrchestrationPlanningWorkload>)
-            return Json{{"prompt_tokens", value.promptTokens()}, {"generation_tokens", value.generationTokens()}};
+        {
+            Json out{{"prompt_tokens", value.promptTokens()}, {"generation_tokens", value.generationTokens()}};
+            if (value.concurrentRequests() > 1)
+                out["concurrent_requests"] = value.concurrentRequests();
+            return out;
+        }
         else if constexpr (Shape<T>::kind == 1 || Shape<T>::kind == 2)
             return value ? encode(*value, path) : Json(nullptr);
         else if constexpr (Shape<T>::kind == 3)
@@ -429,11 +434,13 @@ namespace
         else if constexpr (std::same_as<T, OrchestrationPlanningWorkload>)
         {
             Reader reader{.json = json, .path = path};
-            int prompt = 0, generation = 0;
+            int prompt = 0, generation = 0, concurrent = 1;
             reader("prompt_tokens", prompt);
             reader("generation_tokens", generation);
+            if (json.is_object() && json.contains("concurrent_requests"))
+                reader("concurrent_requests", concurrent);
             reader.finish();
-            return OrchestrationPlanningWorkload(prompt, generation);
+            return OrchestrationPlanningWorkload(prompt, generation, concurrent);
         }
         else if constexpr (Shape<T>::kind == 1)
         {

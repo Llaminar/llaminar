@@ -111,8 +111,12 @@ private:
   std::size_t partialKeysOffset(int sparseIndex,int sequence) const;
   /** @brief Selected attention over the pages of the requests of a CPU serving step. */
   std::string addServingAttention(ComputeGraph &graph,const AttentionConsumerBinding &binding);
+  /** @brief Selected attention over the pages of a CUDA serving body. */
+  std::string addGPUServingAttention(ComputeGraph &graph,const AttentionConsumerBinding &binding);
   /** @brief N-gram input of a CPU serving step, with the histories of its requests. */
   std::string addServingLayerInput(ComputeGraph &graph,const ForwardInput &input,DeviceId device,const std::string &dependency);
+  /** @brief N-gram input of a CUDA serving body, with per-seat device history banks. */
+  std::string addGPUServingLayerInput(ComputeGraph &graph,const ForwardInput &input,DeviceId device,const std::string &dependency,Qwen4ExpEarlyLookupFrame *early=nullptr);
   const qwen4exp::QwenSparseAttentionArithmetic sparse_attention_arithmetic_; ///< Existing explicit base arithmetic snapshot.
   const qwen4exp::QwenSparseAttentionPhaseSchedule sparse_attention_phase_schedule_; ///< Canonical immutable setup scalar shared with arena planning; no DebugEnv reread.
   /**
