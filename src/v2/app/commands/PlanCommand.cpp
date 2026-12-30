@@ -159,7 +159,11 @@ namespace llaminar2
                           << "Candidates: " << selected.counts().evaluated << " admitted ("
                           << selected.counts().capacity_rejected << " capacity-rejected)\n"
                           << "Expected workload: " << selected.cost().workload().promptTokens()
-                          << " prefill + " << selected.cost().workload().generationTokens() << " generated tokens\n"
+                          << " prefill + " << selected.cost().workload().generationTokens() << " generated tokens"
+                          << (selected.cost().workload().concurrentRequests() > 1
+                                  ? " (concurrency " + std::to_string(selected.cost().workload().concurrentRequests()) + ")"
+                                  : std::string{})
+                          << '\n'
                           << "Estimated request seconds: " << selected.cost().requestSeconds() << '\n'
                           << "Cost evidence: " << selected.cost().evidence() << "\n\n"
                           << selected.candidate().physicalAdmission().plan().summary() << '\n';

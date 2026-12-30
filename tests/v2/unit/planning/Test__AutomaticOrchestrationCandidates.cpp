@@ -2398,3 +2398,92 @@ TEST(AutomaticOrchestrationCandidates, MappedCUDAPlusCPUOverlayAdmitsBoundedMega
     });
     EXPECT_GT(checked, 0u);
 }
+
+/**
+ * @test Serving or planning with --parallel > 1 filters out placements that cannot open
+ *       a paged continuous-batching pool (e.g. CPU+GPU ExpertOverlay, GPU PipelineParallel,
+ *       multi-GPU qwen4exp TP, or ROCm), while keeping single-GPU CUDA and single-CPU paged
+ *       candidates and leaving --parallel 1 and --benchmark unaffected.
+ */
+TEST(AutomaticOrchestrationCandidates, ParallelServingFiltersNonContinuousBatchingPlacementsForQwen4Exp)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    auto observed = hosts(1);
+    cards(observed, 0, DeviceType::CUDA, 2);
+    cards(observed, 0, DeviceType::ROCm, 1);
+    for (auto &gpu : observed.ranks[0].gpus)
+        if (gpu.type == DeviceType::CUDA) gpu.native_isa = "sm_89";
+
+    const auto collect = [&](const OrchestrationConfig &cfg) {
+        std::vector<AutomaticOrchestrationCandidate> out;
+        visitAutomaticOrchestrationCandidates(cfg, qfn, observed,
+            [&](auto proposal) { out.push_back(std::move(proposal)); });
+        return out;
+    };
+
+    // 1. Both serve_mode and local_requests (plan) with --parallel 4 keep ONLY single-GPU CUDA and single-CPU.
+    for (const bool is_serve : {true, false})
+    {
+        OrchestrationConfig cfg;
+        cfg.serve_mode = is_serve;
+        cfg.local_requests = !is_serve;
+        cfg.parallel = 4;
+        cfg.batch_size = 4;
+        cfg.mtp.enabled = false;
+        const auto proposals = collect(cfg);
+        ASSERT_FALSE(proposals.empty());
+        int cuda_single = 0, cpu_single = 0;
+        for (const auto &proposal : proposals)
+        {
+            EXPECT_EQ(proposal.strategy, OrchestrationStrategy::SingleDevice)
+                << "Non-batchable strategy " << orchestrationStrategyName(proposal.strategy)
+                << " leaked into --parallel 4 serving search";
+            ASSERT_TRUE(proposal.config.device_for_this_rank.has_value());
+            const auto type = proposal.config.device_for_this_rank->device_type;
+            EXPECT_NE(type, DeviceType::ROCm) << "ROCm lacks GPU paged serving and must be filtered for --parallel 4";
+            if (type == DeviceType::CUDA) ++cuda_single;
+            if (type == DeviceType::CPU) ++cpu_single;
+        }
+        EXPECT_EQ(cuda_single, 2);
+        EXPECT_EQ(cpu_single, 1);
+    }
+
+    // 2. Forcing a non-batchable strategy (ExpertOverlay) with --parallel 4 fails with an explicit continuous-batching error.
+    {
+        OrchestrationConfig cfg;
+        cfg.serve_mode = true;
+        cfg.parallel = 4;
+        cfg.batch_size = 4;
+        cfg.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::ExpertOverlay};
+        try
+        {
+            (void)collect(cfg);
+            FAIL() << "ExpertOverlay should have been rejected for --parallel 4 serving on qwen4exp";
+        }
+        catch (const std::invalid_argument &error)
+        {
+            const std::string msg = error.what();
+            EXPECT_NE(msg.find("--parallel 4 requests continuous batching"), std::string::npos) << msg;
+        }
+    }
+
+    // 3. --parallel 1 serving AND --benchmark --parallel 4 retain ExpertOverlay and PipelineParallel placements.
+    for (const bool bench : {false, true})
+    {
+        OrchestrationConfig cfg;
+        cfg.serve_mode = !bench;
+        cfg.benchmark_mode = bench;
+        cfg.parallel = bench ? 4 : 1;
+        cfg.batch_size = bench ? 4 : 1;
+        const auto proposals = collect(cfg);
+        const bool has_overlay = std::ranges::any_of(proposals,
+            [](const auto &p) { return p.strategy == OrchestrationStrategy::ExpertOverlay; });
+        const bool has_pp = std::ranges::any_of(proposals,
+            [](const auto &p) { return p.strategy == OrchestrationStrategy::PipelineParallel; });
+        EXPECT_TRUE(has_overlay) << "bench=" << bench;
+        EXPECT_TRUE(has_pp) << "bench=" << bench;
+    }
+}

@@ -21,6 +21,7 @@
 #include "execution/moe/MoEOverlayHostServiceContract.h"
 #include "backends/NativeOrderingEventGroup.h"
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
+#include "planning/GPUServingDeclaration.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "execution/serving/GPUServingGeometry.h"
@@ -729,7 +730,7 @@ std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile) { return p
 /** @return Decode rows that the GPU kernels of the model take in one launch. */
 std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
 {
-    return profile.flash_next ? 16u : serving_step::kMaxBodyRows;
+    return gpuServingKernelRows(profile);
 }
 /** @return Rows of the largest body of a GPU serving session for several requests. */
 std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const GPUServingRequest &request)
@@ -1206,7 +1207,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
 {
     MemoryPlan result;
     result.devices.reserve(device_configs.size());
-    int packed_kv_heads = 0, packed_mtp_kv_heads = 0; ///< Heads whose K and V the pages of a packed serving participant hold.
+    std::vector<std::pair<int, int>> packed_heads_per_device(device_configs.size(), {0, 0}); ///< (main_kv_heads, mtp_kv_heads) per packed CPU participant.
     std::optional<GPUServingAttention> gpu_serving_attention; ///< What the pages of a serving session on a GPU hold.
     std::optional<ModelServingState> gpu_serving_own_state;   ///< Instead of it, for a model that keeps its attention state itself.
     GPUServingSparseSeatState gpu_sparse_seat_state{};        ///< Sparse QSA/PLE per-seat state (Qwen4Exp) alongside GDN.
@@ -2333,8 +2334,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     !modelCapabilitiesOf(profile.architecture).packed_cpu_kv ||
                     (cfg.total_shards == 1 && local_kv_heads != profile.n_kv_heads))
                     throw std::invalid_argument("Packed CPU serving plan differs from the geometry of its participant");
-                packed_kv_heads = local_kv_heads;
-                packed_mtp_kv_heads = mtp_local_kv_heads;
+                const std::size_t cfg_index = static_cast<std::size_t>(&cfg - device_configs.data());
+                packed_heads_per_device[cfg_index] = {local_kv_heads, mtp_local_kv_heads};
                 // No ring placeholder: the packed owner is sized once all mandatory
                 // host services and the response pool have reached the same physical BOM.
                 // A hybrid model keeps its recurrent line, with one local GDN payload
@@ -3643,9 +3644,16 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
     }
 
 
-    if (device_configs.size() == 1 && device_configs.front().packed_cpu_serving_request)
+    for (std::size_t cfg_index = 0; cfg_index < device_configs.size(); ++cfg_index)
     {
-        const auto &cfg = device_configs.front();
+        const auto &cfg = device_configs[cfg_index];
+        if (!cfg.packed_cpu_serving_request) continue;
+        const int same_rank = static_cast<int>(std::count_if(device_configs.begin(), device_configs.end(),
+            [&](const DevicePlanConfig &other) { return other.world_rank == cfg.world_rank; }));
+        if (same_rank != 1)
+            throw std::invalid_argument("Packed serving requires one original CPU continuation per rank");
+        const int packed_kv_heads = packed_heads_per_device[cfg_index].first;
+        const int packed_mtp_kv_heads = packed_heads_per_device[cfg_index].second;
         const auto &request = *cfg.packed_cpu_serving_request;
         const auto allocator = std::find_if(result.devices.begin(), result.devices.end(),
             [&](const DeviceMemoryPlan &row) { return row.bom().resource().sameAllocator(cfg.deviceResource()); });
@@ -3755,12 +3763,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             packed->recurrent_image_bytes = seat_bytes;
             packed->retained_state_bytes = terminal_bytes + image_bytes;
             complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
-            result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
+            if (device_configs.size() == 1)
+                result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
             if (shifted)
             {
                 shifted->mtp_state = servingMTPState(profile, cfg);
                 complete.add(PhysicalMemoryOwner::KVCache, shifted->total_bytes);
-                result.packed_cpu_serving_shifted_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*shifted));
+                if (device_configs.size() == 1)
+                    result.packed_cpu_serving_shifted_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*shifted));
             }
         }
         *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());
@@ -4168,6 +4178,8 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
      * contract. Keep the smallest failed plan for a useful hard-failure
      * diagnostic when even the minimum captured graph cannot be resident.
      */
+    std::exception_ptr last_capacity_error;
+    int last_evaluated_rows = 0;
     for (const int candidate : candidates)
     {
         /*
@@ -4188,22 +4200,52 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
                     retained_graph_rows,
                     std::max(1, config.mtp_target_query_rows));
             }
+            if (usesResidentGraphRows(config) && config.gpu_serving_request)
+            {
+                const int serving_min_rows = std::max(
+                    config.gpu_serving_request->geometry.page_tokens,
+                    static_cast<int>(servingCountedPieces(profile)));
+                retained_graph_rows = std::max(retained_graph_rows, serving_min_rows);
+            }
         }
+        if (retained_graph_rows == last_evaluated_rows)
+            continue;
+        last_evaluated_rows = retained_graph_rows;
 
         std::vector<DevicePlanConfig> evaluated = device_configs;
         for (auto& config : evaluated)
         {
             if (usesResidentGraphRows(config))
+            {
                 config.activation_seq_len = retained_graph_rows;
+                if (config.gpu_serving_request)
+                {
+                    auto &geom = config.gpu_serving_request->geometry;
+                    const int bounded = static_cast<int>(std::bit_floor(static_cast<unsigned>(
+                        std::min(geom.chunk_tokens, retained_graph_rows))));
+                    if (bounded >= geom.page_tokens && bounded % geom.page_tokens == 0)
+                        geom.chunk_tokens = bounded;
+                }
+            }
         }
 
-        MemoryPlan candidate_plan = plan(profile, evaluated);
-        selection.resident_graph_rows = retained_graph_rows;
-        selection.memory_plan = std::move(candidate_plan);
-        selection.device_inputs = std::move(evaluated);
-        if (selection.memory_plan.fits())
-            return selection;
+        try
+        {
+            MemoryPlan candidate_plan = plan(profile, evaluated);
+            selection.resident_graph_rows = retained_graph_rows;
+            selection.memory_plan = std::move(candidate_plan);
+            selection.device_inputs = std::move(evaluated);
+            if (selection.memory_plan.fits())
+                return selection;
+        }
+        catch (const PhysicalMemoryCapacityExhausted &)
+        {
+            last_capacity_error = std::current_exception();
+        }
     }
+
+    if (selection.resident_graph_rows == 0 && last_capacity_error)
+        std::rethrow_exception(last_capacity_error);
 
     return selection;
 }

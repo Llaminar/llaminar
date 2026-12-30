@@ -188,13 +188,17 @@ namespace llaminar2
     private:
         /** @brief Request-local estimate and protocol qualifications, never a persistent runtime ledger. */
         struct InvocationCost;
-        /** @return One phase invocation using live rows/context and compiled ownership. */
+        /** @return One phase invocation using live rows/context and compiled ownership.
+         * @param concurrent_seats Number of independent serving seats sharing the flattened @p rows (>= 1).
+         *        Shared weight/communication work runs over @p rows while per-seat KV/recurrent state scales by @p concurrent_seats.
+         */
         InvocationCost invocation(const AdmittedOrchestrationCandidate &candidate,
             PlanningMainForwardPhase phase, int rows, double context,
-            const PlanningRoutingCalibration *calibration = nullptr) const;
-        /** @return One M=1 MTP draft-hop invocation on admitted tail-stage participants. */
+            const PlanningRoutingCalibration *calibration = nullptr,
+            int concurrent_seats = 1) const;
+        /** @return One batched (or M=1) MTP draft-hop invocation on admitted tail-stage participants. */
         InvocationCost mtpDraftHopInvocation(const AdmittedOrchestrationCandidate &candidate,
-            double context) const;
+            double context, int concurrent_seats = 1) const;
         /** @return Source-native or canonically promoted bytes for logical parameter reads only. */
         double parameterBytes(const PlanningWeightOperand &weight) const;
         /** @return Qualified FP32/streaming roofline for explicitly supplied non-weight work. */

@@ -3725,3 +3725,140 @@ TEST(PlanningRequestCostModel, Track86MultiTierTensorShardedAndReplicatedSkewedP
         EXPECT_GT(mid_est.prefillSeconds(), hot_est.prefillSeconds());
     }
 }
+
+/**
+ * @test Concurrency-aware batched serving cost model:
+ *   1) B=1 is bit-for-bit identical to the 2-arg serial workload;
+ *   2) Batched GPU serving (seats=8) amortizes shared weights across seats (T_tok(8) < T_tok(1))
+ *      while scaling per-seat KV scan linearly with B (8*T_tok(8) > T_tok(1) and long_ctx > short_ctx);
+ *   3) At concurrency B=8, a paged-batched candidate strictly beats an otherwise identical serial (seats=1) candidate;
+ *   4) Calibrated dynamic MTP minimizes (V(B, k+1) + k*d(B)) / (B*E_k) over k in {0..max_k} and gates to k=0 under low acceptance.
+ */
+TEST(PlanningRequestCostModel, BatchedServingCostModelAmortizesWeightsScalesPerSeatStateAndOptimalDynamicMTP)
+{
+    const auto cluster = requestInventory(false);
+    const OrchestrationCandidateMemoryPolicy mem_policy{
+        .prefill_bucket_rows = {64},
+        .minimum_prefill_sequence_rows = 1,
+        .maximum_cached_prefill_buckets = 8,
+        .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform(),
+    };
+
+    // Part A: Single-GPU CUDA paged serving (seats=8) vs non-serving serial (seats=1).
+    {
+        PlanningGGUFFixture file(true, false, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+            PlanningGGUFFixture::Geometry::FullAttentionGraph, 2, 8);
+        PlanningModelSource source(file.path());
+        const PlanningRequestCostModel costs(source.metadata(), cluster,
+            requestWeights(source, cluster), requestArithmetic(cluster),
+            PlanningCommunicationCost(cluster, {}, {}));
+
+        const auto admitCuda = [&](bool serve, int parallel) {
+            OrchestrationConfig cfg;
+            cfg.model_path = source.path();
+            cfg.max_seq_len = 4096;
+            cfg.prefill_max_bucket_size = 64;
+            cfg.serve_mode = serve;
+            cfg.parallel = parallel;
+            cfg.batch_size = parallel;
+            cfg.mtp.enabled = false;
+            cfg.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+            cfg.automatic_planning.only_backends = std::vector{DeviceType::CUDA};
+            cfg.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::SingleDevice};
+            std::optional<AdmittedOrchestrationCandidate> out;
+            visitAutomaticOrchestrationCandidates(cfg, source.metadata(), cluster, [&](auto cand) {
+                if (!out && cand.membership.discoveryRanks() == std::vector<int>{0})
+                    out = AdmittedOrchestrationCandidate::admit(std::move(cand), source, mem_policy);
+            });
+            return out;
+        };
+
+        const auto batched = admitCuda(/*serve=*/true, /*parallel=*/8);
+        const auto serial = admitCuda(/*serve=*/false, /*parallel=*/1);
+        ASSERT_TRUE(batched.has_value());
+        ASSERT_TRUE(serial.has_value());
+        ASSERT_TRUE(batched->devicePlans().front().gpu_serving_request.has_value());
+        EXPECT_EQ(batched->devicePlans().front().gpu_serving_request->seats, 8);
+        EXPECT_FALSE(serial->devicePlans().front().gpu_serving_request.has_value());
+
+        // 1. B=1 explicit matches 2-arg default bit-for-bit.
+        const auto b1_default = costs.evaluate(*batched, {64, 16});
+        const auto b1_explicit = costs.evaluate(*batched, {64, 16, 1});
+        EXPECT_DOUBLE_EQ(b1_default.prefillSeconds(), b1_explicit.prefillSeconds());
+        EXPECT_DOUBLE_EQ(b1_default.decodeSecondsPerToken(), b1_explicit.decodeSecondsPerToken());
+
+        // 2. Weight amortization at B=8 vs non-trivial wave growth (KV/state + batch compute scale with B).
+        const auto b8_short = costs.evaluate(*batched, {64, 16, 8});
+        const auto b8_long = costs.evaluate(*batched, {2048, 16, 8});
+        EXPECT_LT(b8_short.decodeSecondsPerToken(), b1_default.decodeSecondsPerToken());
+        EXPECT_GT(8.0 * b8_short.decodeSecondsPerToken(), b1_default.decodeSecondsPerToken());
+        EXPECT_GT(b8_long.decodeSecondsPerToken(), b8_short.decodeSecondsPerToken());
+        EXPECT_NE(b8_short.evidence().find("serving_concurrency=8; admitted_serving_seats=8; effective_decode_batch=8"),
+                  std::string::npos) << b8_short.evidence();
+
+        // 3. Under concurrency B=8, paged-batched candidate beats serial (effective_decode_batch=1) candidate.
+        const auto serial_b8 = costs.evaluate(*serial, {64, 16, 8});
+        EXPECT_NE(serial_b8.evidence().find("serving_concurrency=8; admitted_serving_seats=1; effective_decode_batch=1"),
+                  std::string::npos) << serial_b8.evidence();
+        EXPECT_LT(b8_short.decodeSecondsPerToken(), serial_b8.decodeSecondsPerToken());
+        EXPECT_LT(b8_short.requestSeconds(), serial_b8.requestSeconds());
+    }
+
+    // Part B: Packed CPU serving with MTP + Track 112 optimal batched dynamic MTP (including k=0 gating).
+    {
+        PlanningGGUFFixture file(true, true, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+            PlanningGGUFFixture::Geometry::FullAttentionGraph, 2, 8);
+        PlanningModelSource source(file.path());
+        const PlanningRequestCostModel costs(source.metadata(), cluster,
+            requestWeights(source, cluster), requestArithmetic(cluster),
+            PlanningCommunicationCost(cluster, {}, {}));
+
+        const auto admitCpu = [&](MTPDepthPolicyMode mode, int fixed_depth) {
+            OrchestrationConfig cfg;
+            cfg.model_path = source.path();
+            cfg.max_seq_len = 4096;
+            cfg.prefill_max_bucket_size = 64;
+            cfg.serve_mode = true;
+            cfg.parallel = 8;
+            cfg.batch_size = 8;
+            cfg.prefix_cache.enabled = true;
+            cfg.prefix_cache.ram_budget_bytes = 4ull << 30;
+            cfg.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+            cfg.mtp.enabled = true;
+            cfg.mtp.graph_capacity_draft_tokens = 7;
+            cfg.mtp.depth_policy.mode = mode;
+            cfg.mtp.depth_policy.max_depth = 7;
+            cfg.mtp.draft_tokens = fixed_depth;
+            cfg.automatic_planning.only_backends = std::vector{DeviceType::CPU};
+            cfg.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::SingleDevice};
+            std::optional<AdmittedOrchestrationCandidate> out;
+            visitAutomaticOrchestrationCandidates(cfg, source.metadata(), cluster, [&](auto cand) {
+                if (!out && cand.membership.discoveryRanks() == std::vector<int>{0})
+                    out = AdmittedOrchestrationCandidate::admit(std::move(cand), source, mem_policy);
+            });
+            return out;
+        };
+
+        const auto cpu_dyn = admitCpu(MTPDepthPolicyMode::Dynamic, 3);
+        const auto cpu_fix = admitCpu(MTPDepthPolicyMode::Fixed, 3);
+        ASSERT_TRUE(cpu_dyn.has_value());
+        ASSERT_TRUE(cpu_fix.has_value());
+        ASSERT_TRUE(cpu_dyn->devicePlans().front().packed_cpu_serving_request.has_value());
+
+        // Under low acceptance (r=0.05), optimal batched dynamic MTP must gate down to k=0 and beat fixed k=3!
+        PlanningRoutingCalibration low_acc;
+        low_acc.mtp_acceptance = PlanningMTPAcceptanceProfile::geometric(0.05, 7);
+        const auto dyn_low = costs.evaluateCalibrated(*cpu_dyn, {64, 16, 8}, low_acc);
+        const auto fix_low = costs.evaluateCalibrated(*cpu_fix, {64, 16, 8}, low_acc);
+        EXPECT_NE(dyn_low.evidence().find("mtp_batched_optimal_depth=0"), std::string::npos) << dyn_low.evidence();
+        EXPECT_LT(dyn_low.decodeSecondsPerToken(), fix_low.decodeSecondsPerToken());
+
+        // Under high acceptance (r=0.90), dynamic MTP beats or matches fixed k=3 and reports optimal depth.
+        PlanningRoutingCalibration high_acc;
+        high_acc.mtp_acceptance = PlanningMTPAcceptanceProfile::geometric(0.90, 7);
+        const auto dyn_high = costs.evaluateCalibrated(*cpu_dyn, {64, 16, 8}, high_acc);
+        const auto fix_high = costs.evaluateCalibrated(*cpu_fix, {64, 16, 8}, high_acc);
+        EXPECT_NE(dyn_high.evidence().find("mtp_batched_optimal_depth="), std::string::npos) << dyn_high.evidence();
+        EXPECT_LE(dyn_high.decodeSecondsPerToken(), fix_high.decodeSecondsPerToken() + 1e-12);
+    }
+}

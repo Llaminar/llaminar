@@ -54,14 +54,16 @@ namespace llaminar2
     class OrchestrationPlanningWorkload final
     {
     public:
-        /** @brief Seal positive request lengths; reject a missing phase. */
-        OrchestrationPlanningWorkload(int prompt_tokens, int generation_tokens);
+        /** @brief Seal positive request lengths and serving concurrency; reject non-positive values. */
+        OrchestrationPlanningWorkload(int prompt_tokens, int generation_tokens, int concurrent_requests = 1);
         /** @return Balanced default horizon bounded by the available context. */
-        static OrchestrationPlanningWorkload defaultsForContext(int context_tokens);
+        static OrchestrationPlanningWorkload defaultsForContext(int context_tokens, int concurrent_requests = 1);
         /** @return Number of newly prefilled tokens, not KV allocation capacity. */
         int promptTokens() const noexcept { return prompt_tokens_; }
         /** @return Number of generated tokens priced after the prompt. */
         int generationTokens() const noexcept { return generation_tokens_; }
+        /** @return Concurrent serving requests priced per batched decode wave (>= 1). */
+        int concurrentRequests() const noexcept { return concurrent_requests_; }
         /** @brief Reject a horizon exceeding context without overflowing token arithmetic. */
         void requireFitsContext(int context_tokens) const;
         /** @brief Exact workload identity accompanies every cost observation. */
@@ -69,6 +71,7 @@ namespace llaminar2
     private:
         int prompt_tokens_;
         int generation_tokens_;
+        int concurrent_requests_ = 1;
     };
 
     /**

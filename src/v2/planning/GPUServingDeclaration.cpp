@@ -15,6 +15,49 @@
 
 namespace llaminar2
 {
+std::uint32_t gpuServingKernelRows(const ModelMemoryProfile &profile) noexcept
+{
+    return profile.flash_next ? 16u : serving_step::kMaxBodyRows;
+}
+
+ServingGeometry resolveServingGeometry(const ModelMemoryProfile &profile, int block_size,
+    std::optional<int> most_chunk_rows)
+{
+    ServingGeometry geometry{
+        .page_tokens = block_size,
+        .chunk_tokens = most_chunk_rows.value_or(kDefaultPrefillGraphMaxBucketSize)};
+    if (const auto state = profile.servingState())
+        for (const auto &kept : {state->sections, state->predictor})
+            geometry.page_tokens = servingPageTokens(geometry.page_tokens, kept);
+    if (const auto sparse = profile.sparseServingState())
+        geometry.page_tokens = servingPageTokens(geometry.page_tokens, {&sparse->index, 1});
+    return geometry;
+}
+
+void declareSingleGPUServing(DevicePlanConfig &card, const GPUServingGroupDeclaration &session)
+{
+    ServingGeometry geometry = resolveServingGeometry(session.profile, session.block_size, session.most_chunk_rows);
+    if (std::string error; !geometry.aligned(&error))
+        throw std::invalid_argument("Serving on the GPU is refused: " + error);
+    // Clamp chunk_tokens to card activation row cap when the planning ladder sits below the default chunk ceiling.
+    if (card.activation_seq_len > 0 && card.activation_seq_len < geometry.chunk_tokens)
+    {
+        geometry.chunk_tokens = static_cast<int>(std::bit_floor(static_cast<unsigned>(card.activation_seq_len)));
+        if (std::string error; !geometry.aligned(&error))
+            throw std::invalid_argument("Serving on the GPU is refused: " + error);
+    }
+    card.gpu_serving_request = GPUServingRequest{
+        .seats = session.seats,
+        .geometry = geometry,
+        .window_steps = kGPUServingWindowSteps,
+        .drafts = session.drafts,
+        .lower_tier = session.lower_tier,
+        .records_logits = session.records_logits,
+        .most_bytes = session.most_bytes,
+    };
+    card.batch_size = 1;
+}
+
 std::string declareGPUServingGroup(DevicePlanConfig &card, const GPUServingGroupDeclaration &session, int cards)
 {
     if (!deepseek4::requiresGroupedRoutedPrefillWorkspace(card.deepseek_v4_resolved_routed_prefill_arithmetic))

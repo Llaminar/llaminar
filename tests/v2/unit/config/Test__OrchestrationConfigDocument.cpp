@@ -300,9 +300,24 @@ TEST(OrchestrationConfigDocument, WorkloadRoundTripRejectsPartialObjectsAndNumer
     const auto valid = Json::parse(encoded);
     EXPECT_EQ(deserializeOrchestrationConfig(encoded).automatic_planning.workload,
         config.automatic_planning.workload);
+    // Default concurrency==1 omits concurrent_requests for backward compatibility; >1 round-trips losslessly.
+    EXPECT_FALSE(valid["configuration"]["automatic_planning"]["workload"].contains("concurrent_requests"));
+    {
+        OrchestrationConfig batched = config;
+        batched.automatic_planning.workload = OrchestrationPlanningWorkload(512, 384, 4);
+        const auto batched_encoded = serializeOrchestrationConfig(batched);
+        const auto batched_json = Json::parse(batched_encoded);
+        EXPECT_EQ(batched_json["configuration"]["automatic_planning"]["workload"]["concurrent_requests"], 4);
+        const auto restored = deserializeOrchestrationConfig(batched_encoded);
+        EXPECT_EQ(restored.automatic_planning.workload, OrchestrationPlanningWorkload(512, 384, 4));
+        EXPECT_EQ(serializeOrchestrationConfig(restored), batched_encoded);
+    }
     for (const Json &bad : std::vector<Json>{
         Json::object(), Json{{"prompt_tokens", 512}}, Json{{"generation_tokens", 384}},
         Json{{"prompt_tokens", 512}, {"generation_tokens", 384}, {"typo", 1}},
+        Json{{"prompt_tokens", 512}, {"generation_tokens", 384}, {"concurrent_requests", 0}},
+        Json{{"prompt_tokens", 512}, {"generation_tokens", 384}, {"concurrent_requests", -1}},
+        Json{{"prompt_tokens", 512}, {"generation_tokens", 384}, {"concurrent_requests", "4"}},
         Json{{"prompt_tokens", 0}, {"generation_tokens", 384}},
         Json{{"prompt_tokens", 512}, {"generation_tokens", -1}},
         Json{{"prompt_tokens", 512.0}, {"generation_tokens", 384}},

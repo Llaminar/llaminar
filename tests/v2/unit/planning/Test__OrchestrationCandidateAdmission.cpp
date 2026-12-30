@@ -14,6 +14,7 @@
 #include <set>
 #include "config/OrchestrationConfigDocument.h"
 #include "../../utils/PlanningGGUFFixture.h"
+#include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include <gtest/gtest.h>
 #include "fixtures/backends/NativeGraphObjectGeometryRecordedAccess.h"
 
@@ -385,4 +386,157 @@ TEST(OrchestrationCandidateAdmission, CountsOnlyAdmitsGlobalMoEPipelineAlongside
     pipeline->membership = ExecutionRankMembership(too_small, pipeline->membership.discoveryRanks());
     EXPECT_THROW((void)AdmittedOrchestrationCandidate::admit(*pipeline, source, memory),
                  PhysicalMemoryCapacityExhausted);
+}
+
+/**
+ * @test Single-GPU CUDA serving admission prices Qwen4Exp through GPUServingRequest
+ *       (with most_bytes=0 mandatory session sizing) so --parallel 4 -c 65536 fits on a single
+ *       card where the old 4x ring-KV formula exhausts VRAM.
+ */
+TEST(OrchestrationCandidateAdmission, SingleGPUCUDAQwen4ExpServingAdmitsPagedPoolWithinSingleCardBudget)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+
+    ClusterInventory observed;
+    observed.world_size = 1;
+    RankInventory rank;
+    rank.rank = 0;
+    rank.node_id = 0;
+    rank.local_rank = 0;
+    rank.hostname = "l4-host";
+    rank.cpu.numa_node = 0;
+    rank.cpu.memory_bytes = 64ull << 30;
+    rank.cpu.free_memory_bytes = 48ull << 30;
+    rank.cpu.compute_units = rank.cpu_cores = 12;
+    rank.cpu_worker_threads = 12;
+    rank.numa_nodes = 1;
+    // Qwen4ExpPlanningGGUFFixture encodes the full 48-layer, 512-expert Q4_0 QFN geometry (~68 GiB weights).
+    // Admit on a spacious card first to measure exact paged-serving GPU BOM, then tighten VRAM to just
+    // 256 MiB above that BOM and prove paged serving still fits while 4-seat ring-KV overflows.
+    DeviceInfo gpu;
+    gpu.type = DeviceType::CUDA;
+    gpu.local_device_id = 0;
+    gpu.memory_bytes = 128ull << 30;
+    gpu.free_memory_bytes = 120ull << 30;
+    gpu.compute_units = 58;
+    gpu.uuid = "l4-card";
+    gpu.numa_node = 0;
+    gpu.compute_capability_major = 8;
+    gpu.compute_capability_minor = 9;
+    gpu.native_isa = "sm_89";
+    rank.gpus.push_back(std::move(gpu));
+    observed.ranks.push_back(std::move(rank));
+    observed.buildNodeAggregations();
+
+    OrchestrationConfig request;
+    request.model_path = source.path();
+    request.serve_mode = true;
+    request.parallel = 4;
+    request.batch_size = 4;
+    request.max_seq_len = 65536;
+    request.kv_cache_precision = "q8_1";
+    request.mtp.enabled = false;
+    request.prefix_cache.enabled = true;
+    request.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+    request.prefix_cache.ram_budget_bytes = 16ull << 30;
+    request.prefix_cache.disk_budget_bytes = 16ull << 30;
+    request.ngram_table_policy.storage = ImmutableRowStoragePreference::MemoryMapped;
+    request.automatic_planning.only_backends = std::vector{DeviceType::CUDA};
+    request.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::SingleDevice};
+
+    std::optional<AutomaticOrchestrationCandidate> proposal;
+    visitAutomaticOrchestrationCandidates(request, source.metadata(), observed, [&](auto value) {
+        proposal = std::move(value);
+    });
+    ASSERT_TRUE(proposal.has_value());
+
+    auto mem_policy = policy();
+    mem_policy.prefill_bucket_rows = {64, 128, 256, 512};
+
+    const auto wide_admitted = AdmittedOrchestrationCandidate::admit(*proposal, source, mem_policy);
+    const auto *wide_gpu_bom = wide_admitted.physicalAdmission().plan().find({0, DeviceId::cuda(0)});
+    ASSERT_NE(wide_gpu_bom, nullptr);
+    const std::size_t tight_vram = wide_gpu_bom->totalBytes() + (256ull << 20);
+
+    auto tight_inventory = observed;
+    tight_inventory.ranks[0].gpus[0].free_memory_bytes = tight_vram;
+    tight_inventory.ranks[0].gpus[0].memory_bytes = tight_vram + (1ull << 30);
+    tight_inventory.buildNodeAggregations();
+    auto tight_proposal = *proposal;
+    tight_proposal.membership = ExecutionRankMembership(tight_inventory, {0});
+
+    const auto admitted = AdmittedOrchestrationCandidate::admit(tight_proposal, source, mem_policy);
+    ASSERT_EQ(admitted.devicePlans().size(), 1u);
+    const auto &dev = admitted.devicePlans().front();
+    ASSERT_TRUE(dev.gpu_serving_request.has_value());
+    EXPECT_EQ(dev.gpu_serving_request->seats, 4);
+    EXPECT_EQ(dev.gpu_serving_request->geometry.page_tokens, 64);
+    EXPECT_EQ(dev.gpu_serving_request->most_bytes, std::optional<std::size_t>{0u});
+    EXPECT_TRUE(dev.gpu_serving_request->lower_tier.has_value());
+    EXPECT_EQ(dev.batch_size, 1);
+    EXPECT_TRUE(admitted.physicalAdmission().plan().fits());
+
+    // Contrast: identical 4-seat non-serving ring-KV admission overflows the exact same tight VRAM!
+    auto ring_proposal = tight_proposal;
+    ring_proposal.config.serve_mode = false;
+    ring_proposal.config.local_requests = false;
+    ring_proposal.config.prefix_cache.enabled = false;
+    EXPECT_THROW((void)AdmittedOrchestrationCandidate::admit(std::move(ring_proposal), source, mem_policy),
+                 PhysicalMemoryCapacityExhausted);
+
+    // Unsupported GPU lower-tier storage mode (disk without RAM) is rejected as invalid_argument, not capacity exhaustion.
+    auto bad_disk = *proposal;
+    bad_disk.config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disk;
+    try
+    {
+        (void)AdmittedOrchestrationCandidate::admit(std::move(bad_disk), source, mem_policy);
+        FAIL() << "Disk-only GPU prefix storage should have been refused";
+    }
+    catch (const PhysicalMemoryCapacityExhausted &)
+    {
+        FAIL() << "Unsupported GPU prefix storage mode must not be misclassified as capacity exhaustion";
+    }
+    catch (const std::invalid_argument &error)
+    {
+        EXPECT_NE(std::string(error.what()).find("--prefix-cache-storage disk"), std::string::npos) << error.what();
+    }
+}
+
+/**
+ * @test Single-CPU serving admission declares PackedCPUServingRequest with MTP shifted pool support.
+ */
+TEST(OrchestrationCandidateAdmission, SingleCPUServingAdmitsPackedCPUPagedPool)
+{
+    test::PlanningGGUFFixture file(true, true);
+    PlanningModelSource source(file.path());
+
+    OrchestrationConfig request;
+    request.model_path = source.path();
+    request.serve_mode = true;
+    request.parallel = 4;
+    request.batch_size = 4;
+    request.max_seq_len = 2048;
+    request.mtp.enabled = true;
+    request.mtp.graph_capacity_draft_tokens = 15;
+    request.mtp.depth_policy.mode = MTPDepthPolicyMode::Dynamic;
+    request.mtp.depth_policy.max_depth = 15;
+    request.prefix_cache.enabled = true;
+    request.prefix_cache.ram_budget_bytes = 4ull << 30;
+    request.automatic_planning.only_backends = std::vector{DeviceType::CPU};
+    request.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::SingleDevice};
+
+    std::optional<AutomaticOrchestrationCandidate> proposal;
+    visitAutomaticOrchestrationCandidates(request, source.metadata(), inventory(DeviceType::CPU), [&](auto value) {
+        proposal = std::move(value);
+    });
+    ASSERT_TRUE(proposal.has_value());
+
+    const auto admitted = AdmittedOrchestrationCandidate::admit(std::move(*proposal), source, policy());
+    ASSERT_EQ(admitted.devicePlans().size(), 1u);
+    const auto &dev = admitted.devicePlans().front();
+    ASSERT_TRUE(dev.packed_cpu_serving_request.has_value());
+    EXPECT_GT(dev.packed_cpu_serving_request->mtp_verifier_rows, 0);
+    EXPECT_EQ(dev.batch_size, 4);
+    EXPECT_TRUE(admitted.physicalAdmission().plan().fits());
 }
