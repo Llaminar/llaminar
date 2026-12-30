@@ -27,6 +27,7 @@ namespace llaminar2
     // Forward declarations
     class ActivationRotation;
     class ITensorAttention;
+    class PooledKVBlockForward;
     class TurboQuantContext;
 
     /**
@@ -102,6 +103,10 @@ namespace llaminar2
             IKVCache *kv_cache = nullptr;
             int layer_idx = -1;
 
+            /** @brief Original staged CPU block transactions, in compact query-row order. */
+            std::vector<PooledKVBlockForward *> pooled_forwards;
+            int pooled_layer = -1; ///< Named layer written by the preceding packed append node(s).
+
             /**
              * @brief Device-owned logical query width for a scalar GPU graph.
              *
@@ -132,6 +137,8 @@ namespace llaminar2
         };
 
         explicit AttentionComputeStage(Params params);
+        /** @brief Release setup-owned transient native attention operands. */
+        ~AttentionComputeStage() override;
 
         WorkspaceRequirements getWorkspaceRequirements(int m, int n = 0, int k = 0) const override;
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
@@ -264,6 +271,10 @@ namespace llaminar2
         TensorType nativePrefillKVFormat() const;
 
         Params params_;
+        struct PooledOperands;
+        std::unique_ptr<PooledOperands> pooled_operands_; ///< Fixed graph-local grouped operand cells.
+        /** @brief Consume the exact pre-admitted CPU layer without entering ring dispatch. */
+        bool executePooled();
 
         /** @return The one physical read policy used by execution and diagnostics. */
         IKVCache::DeviceReadStorageKind deviceCacheReadKind() const;
@@ -300,6 +311,9 @@ namespace llaminar2
         /// host materialization; attention execute() never performs D2H reads.
         mutable const ITensor *debug_effective_k_tensor_ = nullptr;
         mutable const ITensor *debug_effective_v_tensor_ = nullptr;
+        /// Stable diagnostic names of the sequences of a CPU cache.
+        std::vector<std::string> cpu_cache_k_dump_names_;
+        std::vector<std::string> cpu_cache_v_dump_names_;
         mutable size_t debug_effective_k_rows_ = 0;
         mutable size_t debug_effective_k_cols_ = 0;
         mutable size_t debug_effective_v_rows_ = 0;

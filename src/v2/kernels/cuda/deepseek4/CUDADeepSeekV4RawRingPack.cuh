@@ -57,12 +57,13 @@ namespace llaminar2::deepseek4::cuda_detail
     };
 
     /** @brief Publish one surviving row to its original ring location. */
+    template <bool Piece = false>
     __device__ __forceinline__ void packRawRingRow(const RawStoreArgs &a, int r, int pos, RawRingPackScratch &scratch)
     {
         const float *src = a.kv + static_cast<std::size_t>(r) * a.format.headDim;
         for (int c = threadIdx.x; c < a.format.headDim; c += kRawPackThreads) scratch.vec[c] = src[c];
         __syncthreads();
         packKVShared(a.format, scratch.vec, scratch.exponents,
-            a.ring + static_cast<std::size_t>(pos % a.window) * a.format.entryBytes());
+            a.ring + ((Piece ? a.paged.skip(a.window) : 0u) + static_cast<std::size_t>(pos % a.window)) * a.format.entryBytes());
     }
 }

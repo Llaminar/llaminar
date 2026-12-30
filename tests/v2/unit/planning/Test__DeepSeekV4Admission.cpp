@@ -53,8 +53,15 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/MemoryPlanner.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
+#include "planning/PagedKVInstancePlan.h"
 #include "planning/CollectiveMemoryEstimator.h"
 #include "execution/config/RuntimeConfig.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingSeatStates.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
@@ -217,6 +224,174 @@ TEST(DeepSeekV4Admission, ArenaRegistersNoInheritedRootsTheGraphNeverBinds)
     // Release geometry at 512 rows: the whole arena stays below 720 MiB
     // (it was 1.18 GiB with the inherited roots).
     EXPECT_LT(linearRootBytes(layout, false), 720ull << 20);
+}
+
+/**
+ * @test A serving session on two cards: every card pays the same pages, seats and tables, the smaller card gives the size, and a page
+ * in RAM holds the frames of both.
+ */
+TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
+{
+#if !defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    GTEST_SKIP() << "the grouped verifier rows need the Hopper split object library linked into this build";
+#endif
+    auto directory = test::deepSeekV4MetadataFixture(512, {4096, 64, 512, 1024, 8, 1024, 64, 128, 2048}); // Widths of the published model: the FP8 planes need whole blocks.
+    for (auto &tensor : directory.tensors)
+        if (tensor.name.ends_with("ffn_gate_tid2eid.weight")) tensor.type = GGUFTensorType::I32;
+        else if (deepseek4::ProjectionFP8Identity::parse(tensor.name) || tensor.name.ends_with("_shexp.weight"))
+        {
+            tensor.type = GGUFTensorType::BF16;
+            tensor.size_bytes /= 2;
+        }
+    const auto sources = directory.tensors;
+    for (const auto &tensor : sources)
+        if (tensor.name.ends_with(".indexer_compressor_kv.weight"))
+        {
+            auto gate = tensor;
+            gate.name.replace(gate.name.size() - std::string_view("kv.weight").size(), std::string_view("kv.weight").size(), "gate.weight");
+            directory.tensors.push_back(std::move(gate));
+        }
+    const auto profile = ModelMemoryProfile::fromGGUF(directory);
+    const std::vector<DeviceId> devices{DeviceId::cuda(0), DeviceId::cuda(1)};
+    const auto assignment = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2).bindParticipants(devices, profile.d_ff, profile.vocab_size);
+    constexpr std::size_t GiB = std::size_t{1} << 30;
+    const auto cardsWith = [&](std::size_t first, std::size_t second, bool lower) {
+        std::vector<DevicePlanConfig> cards;
+        for (const auto &shard : assignment.assignments())
+        {
+            auto &cfg = cards.emplace_back();
+            cfg.device = shard.device;
+            cfg.device_compute_units = 132;
+            cfg.device_total_bytes = cfg.device_free_bytes = shard.local_rank ? second : first;
+            // 64K already shows the session against full-context banks, and
+            // still fits the fabricated 40 GiB smaller card: the state of a
+            // 1M context with several seats needs more card memory than this
+            // fixture hosts.
+            cfg.max_seq_len = 65536;
+            cfg.activation_seq_len = 512;
+            cfg.local_tp_backend = CollectiveBackendType::NCCL;
+            cfg.total_shards = assignment.worldSize();
+            cfg.shard_index = shard.local_rank;
+            cfg.prefix_cache = PrefixCacheRuntimeConfig{};
+            cfg.associated_host_memory = PhysicalMemoryResource{.world_rank = -1, .device = DeviceId::cpu(), .total_bytes = 512 * GiB, .admission_available_bytes = 512 * GiB};
+            cfg.bindTensorParallelAssignment(shard);
+            cfg.deepseek_v4_resolved_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16;
+            cfg.observed_cuda = ObservedCUDAArchitecture{.device = shard.device, .sm_major = 9, .sm_minor = 0};
+            cfg.gpu_serving_request = GPUServingRequest{.seats = 4, .geometry = {.page_tokens = 256, .chunk_tokens = 512}, .window_steps = 8};
+            if (lower) cfg.gpu_serving_request->lower_tier = PagedKVTierLimits{.pool_cap_bytes = 8 * GiB};
+        }
+        return cards;
+    };
+    const auto rowOf = [](const MemoryPlan &plan, DeviceId device) -> const PhysicalMemoryBOM & {
+        return std::ranges::find_if(plan.devices, [&](const auto &row) { return row.device() == device; })->bom();
+    };
+    using Owner = PhysicalMemoryOwner;
+    const auto plan = MemoryPlanner::plan(profile, cardsWith(64 * GiB, 40 * GiB, true));
+    const auto session = plan.gpuServing();
+    ASSERT_TRUE(session);
+    EXPECT_EQ(session->cards, 2u);
+    EXPECT_EQ(session->most_body_rows, static_cast<std::uint32_t>(deepseek4::decode_flow::kMaxServingBodyRows)) << "rows that the decode kernels take at once";
+    EXPECT_EQ(session->mostRows(), 4u);
+    EXPECT_EQ(session->refusal(), "");
+    const auto state = profile.deepseek_v4->withIndexerStorage(deepseek4::indexerStorage(deepseek4::CountedRoutedArithmetic::GroupedBF16)).servingState();
+    EXPECT_EQ(session->pages.sections.size(), state.sections.size());
+    EXPECT_EQ(session->state_spans, state.regions.size());
+    EXPECT_TRUE(session->pages.layers.empty());
+    std::size_t seat = 0;
+    for (const auto floats : state.regions) seat += floats * sizeof(float);
+    EXPECT_EQ(session->state_bytes, seat);
+    for (const auto device : devices)
+    {
+        const auto &bom = rowOf(plan, device);
+        EXPECT_EQ(bom.bytes(Owner::KVCache), session->frameBytes());
+        EXPECT_EQ(bom.bytes(Owner::RecurrentLiveState), GPUServingRegionBank::physicalBytes(state.regions, 4));
+        EXPECT_GE(bom.bytes(Owner::SequenceMetadata), session->controlBytes());
+        EXPECT_EQ(bom.bytes(Owner::RecurrentCheckpointState), session->checkpointBytes());
+    }
+    EXPECT_TRUE(plan.fits()) << plan.renderTable();
+    const auto lower = plan.gpuServingLowerTier();
+    ASSERT_TRUE(lower);
+    // A page in RAM holds the rows of both cards. It has no gaps behind the sections, which a card needs.
+    const auto joined = session->joinedPages();
+    ASSERT_EQ(joined.sections.size(), 2 * session->pages.sections.size());
+    EXPECT_EQ(joined.frame_bytes, 2 * session->pages.frame_bytes);
+    std::size_t rows = 0, end = 0;
+    for (const auto &section : joined.sections)
+    {
+        EXPECT_GE(section.offset, end) << "sections overlap";
+        const std::size_t bytes = section.lead_bytes + std::size_t(session->page_rows / section.row_tokens) * section.row_bytes;
+        end = section.offset + bytes;
+        rows += bytes;
+    }
+    EXPECT_LE(end, joined.frame_bytes);
+    EXPECT_GE(lower->pool_geometry.page.bytes(), rows);
+    EXPECT_EQ(lower->recurrent_image_bytes, 2 * session->state_bytes);
+
+    // The smaller card decides, whichever it is.
+    const auto swapped = MemoryPlanner::plan(profile, cardsWith(40 * GiB, 64 * GiB, true));
+    EXPECT_EQ(swapped.gpuServing()->frames, session->frames);
+
+    // The pools of the arena keep their smallest size: the context is in the pages.
+    auto ring = cardsWith(64 * GiB, 64 * GiB, false);
+    for (auto &cfg : ring) cfg.gpu_serving_request.reset();
+    const auto old = MemoryPlanner::plan(profile, ring);
+    EXPECT_FALSE(old.gpuServing());
+    EXPECT_LT(rowOf(plan, devices[0]).bytes(Owner::ActivationArena), rowOf(old, devices[0]).bytes(Owner::ActivationArena));
+
+    // The session has its own pages for prefixes. It does not pay for the tiers of the ring's prefix cache, which nothing allocates beside it.
+    const auto tiered = [&](std::vector<DevicePlanConfig> cards) {
+        for (auto &cfg : cards)
+        {
+            cfg.prefix_cache.enabled = true;
+            cfg.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+            cfg.prefix_cache.device_budget_bytes = cfg.prefix_cache.ram_budget_bytes = 4 * GiB;
+        }
+        return cards;
+    };
+    const auto priced = MemoryPlanner::plan(profile, tiered(cardsWith(64 * GiB, 64 * GiB, false)));
+    const auto ring_tiers = MemoryPlanner::plan(profile, tiered(ring));
+    for (const auto device : devices)
+    {
+        EXPECT_GT(rowOf(ring_tiers, device).bytes(Owner::PrefixDeviceTier), 0u);
+        EXPECT_EQ(rowOf(priced, device).bytes(Owner::PrefixDeviceTier), 0u);
+        EXPECT_EQ(rowOf(priced, device).bytes(Owner::PrefixArchiveStaging), priced.gpuServing()->stagingBytes());
+    }
+
+    // Owners planned later, such as experts, need room: first learn how much, then give the session no more.
+    auto limited = cardsWith(64 * GiB, 64 * GiB, true);
+    for (auto &cfg : limited) cfg.gpu_serving_request->most_bytes = 0;
+    const auto probe = MemoryPlanner::plan(profile, limited).gpuServing();
+    EXPECT_EQ(probe->frames, probe->pagesPerRequest());
+    EXPECT_EQ(probe->checkpoints, 0u);
+    const auto takes = [](const GPUServingGeometry &g) { return g.frameBytes() + g.controlBytes() + g.checkpointBytes() + g.stagingBytes(); };
+    const std::size_t most = takes(*probe) + 100 * probe->pages.frame_bytes;
+    for (auto &cfg : limited) cfg.gpu_serving_request->most_bytes = most;
+    const auto bounded = MemoryPlanner::plan(profile, limited).gpuServing();
+    EXPECT_GT(bounded->frames, probe->frames);
+    EXPECT_LE(takes(*bounded), most);
+
+    // Rows of more requests in one body: the arena grows by exactly what the graph will register.
+    const auto rowsFor = [&](DeviceId device, int rows) {
+        return deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4, {.device = device, .rows = rows, .context = static_cast<int>(session->context), .cards = 2,
+            .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16})->bytes();
+    };
+    auto fewer = cardsWith(64 * GiB, 64 * GiB, false);
+    for (auto &cfg : fewer) cfg.gpu_serving_request->seats = 2;
+    const auto two = MemoryPlanner::plan(profile, fewer), four = MemoryPlanner::plan(profile, cardsWith(64 * GiB, 64 * GiB, false));
+    for (const auto device : devices)
+    {
+        EXPECT_GT(rowsFor(device, 4), rowsFor(device, 2));
+        EXPECT_EQ(rowOf(four, device).bytes(Owner::ActivationArena) - rowOf(two, device).bytes(Owner::ActivationArena),
+            rowsFor(device, 4) - rowsFor(device, 2) + 2 * profile.vocab_size * sizeof(float)) << "with the complete logits, which the session owns";
+    }
+    EXPECT_THROW((void)rowsFor(devices[0], deepseek4::decode_flow::kMaxServingBodyRows + 1), std::invalid_argument) << "more rows than a launch takes";
+
+    auto different = cardsWith(64 * GiB, 64 * GiB, false);
+    different[1].gpu_serving_request->seats = 3;
+    EXPECT_THROW((void)MemoryPlanner::plan(profile, different), std::invalid_argument);
+    different = cardsWith(64 * GiB, 64 * GiB, false);
+    different[1].gpu_serving_request.reset();
+    EXPECT_ANY_THROW((void)MemoryPlanner::plan(profile, different)) << "one card without the session";
 }
 
 /** @test The native FP32 contract retains the graph fence, not context-wide FP16 conversion. */

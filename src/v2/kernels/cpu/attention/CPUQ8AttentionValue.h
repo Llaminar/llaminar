@@ -12,6 +12,7 @@
 #include "tensors/BlockStructures.h"
 #include "tensors/FP16Utils.h"
 #include "utils/CPUFeatures.h"
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -93,7 +94,7 @@ inline void accumulateValueBlock(std::span<float>output,const Q8_1Block&block,fl
     case ISALevel::Scalar:
     {
         const float combined=weight*scale;
-        for(int c=0;c<32;++c)output[c]+=combined*float(block.qs[c]);
+        for(int c=0;c<32;++c)output[c]=std::fma(combined,float(block.qs[c]),output[c]);
         return;
     }
     default:throw std::runtime_error("Q8 attention value ISA has no matching compiled native implementation");

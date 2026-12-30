@@ -1380,7 +1380,12 @@ namespace llaminar2
             });
 
         // Build forward graph via host callback
-        GraphBuildResult build_result = host.buildForwardGraph(effective_input);
+        auto build_result = [&] {
+            PerfStatsCollector::ScopedTimer timer("forward_graph", "graph_build",
+                effective_input.execution_phase == ForwardExecutionPhase::Decode ? "decode" : "prefill",
+                effective_input.device.toString());
+            return host.buildForwardGraph(effective_input);
+        }();
 
         if (!build_result)
         {
@@ -1395,12 +1400,17 @@ namespace llaminar2
         // publishes validity. Failure erasure retires segment/source borrowers
         // before graph destruction (ForwardGraphCache declaration order).
         // Uncached execution retains its original stack allocation/lifetime.
+        // Only a verifier outlives it: its stages own the state after each row
+        // until the orchestrator has published the accepted one.
         std::optional<ComputeGraph> uncached_graph;
         if (should_cache && build_cache)
             build_cache->graph = std::make_unique<ComputeGraph>(build_result.takeGraph());
+        else if (effective_input.execution_role == ForwardExecutionRole::GroupedMTPVerifier)
+            uncached_verifier_graph_ = std::make_unique<ComputeGraph>(build_result.takeGraph());
         else
             uncached_graph.emplace(build_result.takeGraph());
-        ComputeGraph &graph = should_cache && build_cache ? *build_cache->graph : *uncached_graph;
+        ComputeGraph &graph = should_cache && build_cache ? *build_cache->graph
+            : uncached_graph ? *uncached_graph : *uncached_verifier_graph_;
 
         // Native pipeline transport is an explicit graph operation. The
         // surrounding chunk/verifier prelude still owns local positions/real lengths;
@@ -1669,7 +1679,8 @@ namespace llaminar2
         const WorkspaceGraphParticipantRole workspace_role =
             workspaceParticipantRole(
                 effective_input.execution_role,
-                is_decode);
+                // A piece of a prompt is captured like a decode, but it has the memory of a prompt.
+                is_decode && effective_input.execution_phase == ForwardExecutionPhase::Decode);
         if (!host.ensureDeviceWorkspaceAllocated(
                 graph,
                 effective_input.seq_len,

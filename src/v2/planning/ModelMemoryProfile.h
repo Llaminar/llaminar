@@ -11,6 +11,7 @@
 #pragma once
 #include "models/qwen4exp/Qwen4ExpPredictorPolicy.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/nemochonk/NemoChonkMemoryGeometry.h"
 #include "loaders/SharedPredictorGGUFSource.h"
 #include <string>
 #include <vector>
@@ -83,6 +84,8 @@ namespace llaminar2
         std::vector<uint32_t> sparse_decoder_layers;
         /** @brief Project the validated immutable model config into this metadata-only contract. */
         [[nodiscard]] static Qwen4ExpMemoryGeometry fromConfig(const Qwen4ExpConfig &config);
+        /** @return Index keys of every complete pool; raw keys of the incomplete ones and the n-gram histories. */
+        [[nodiscard]] SparseServingState servingState(int main_layers) const;
         bool operator==(const Qwen4ExpMemoryGeometry &) const = default;
     };
 
@@ -113,6 +116,21 @@ namespace llaminar2
         std::optional<Qwen4ExpMemoryGeometry> flash_next;
         /** Validated DeepSeek-V4 metadata; absent for every other model family. */
         std::optional<DeepSeekV4MemoryGeometry> deepseek_v4;
+        /** Validated NemoChonk metadata; absent for every other model family. */
+        std::optional<NemoChonkMemoryGeometry> nemochonk;
+
+        /** @return What a serving request keeps, for models that do not keep K and V in a selectable codec. */
+        std::optional<ModelServingState> servingState() const
+        {
+            if (deepseek_v4) return deepseek_v4->servingState();
+            return nemochonk ? std::optional(nemochonk->servingState()) : std::nullopt;
+        }
+
+        /** @return What a serving request keeps beside K and V, for models with sparse attention. */
+        std::optional<SparseServingState> sparseServingState() const
+        {
+            return flash_next ? std::optional(flash_next->servingState(n_layers)) : std::nullopt;
+        }
 
         /** @brief Number of routed experts addressable by each MoE router. */
         int expert_count = 0;

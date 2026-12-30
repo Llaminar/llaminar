@@ -1,0 +1,29 @@
+pma-private-pages-v1 3 128 4 3 empty-zero-generations
+admit Exporter 1 | accepted
+assign Exporter | 0:1
+plan W Exporter 0 9 | ready
+copy W 010203040506070809 | copied
+commit W P0 | published
+share SH0 P0 | 1:9
+read P0 | 1:010203040506070809
+borrow SH1 SH0 | 1:9
+borrow SH2 SH1 | 1:9
+drop-shared SH0 | released
+drop-request Exporter | retired
+read P0 | 1:010203040506070809
+admit Full 3 | refused
+admit Writer 2 | accepted
+assign Writer | 1:1
+assign Writer | 2:1
+admit Late 1 | refused
+share SH3 P0 | 1:9
+drop-shared SH1 | released
+drop-shared SH2 | released
+drop-page P0 | released
+admit Late 1 | refused
+drop-shared SH3 | released
+admit Late 1 | accepted
+assign Late | 0:2
+drop-request Late | retired
+drop-request Writer | retired
+end | idle

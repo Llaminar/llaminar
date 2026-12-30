@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include "execution/serving/JoinedServingSeatState.h"
 #include "DeviceGraphExecutor.h"
 #include "ForwardGraphSubmissionIntent.h"
 #include "execution/mtp/MTPSidecarCaptureLayout.h"
 #include "DeviceDecodePositionBinding.h"
+#include "kernels/common/ServingDraftTypes.h"
 #include "kernels/common/SparseQueryExecutionProgram.h"
 #include "DeviceRequestQueryBinding.h"
 #include "models/qwen4exp/Qwen4ExpReplicatedPLEQuery.h"
@@ -44,6 +46,11 @@
 namespace llaminar2
 {
     class PhysicalMemoryAuthority;
+    class PooledKVBlockForward;
+    class CPUServingStateBank;
+    class IGDNLiveStateSource;
+    namespace serving_step { struct Window; }
+    class IPagedBodyRecorder;
     // Forward declarations
     class TensorBase;
     class ICPUKVCache;
@@ -759,6 +766,83 @@ namespace llaminar2
         void *device_state_publication_stream = nullptr;
         DeviceId device = DeviceId::cpu(); ///< Target device
         IKVCache *kv_cache = nullptr;      ///< KV cache (optional)
+        /**
+         * @brief P2 pooled decode binding (CPU single-row, production caller).
+         *
+         * When non-null the graph uses pooled append+attention pages for this
+         * forward instead of the ring cache. The binding is owned by the
+         * runner and must outlive the graph. It supports only dense CPU
+         * single-row decode; any other combination refuses during
+         * construction (never falls back to the ring).
+         */
+        PooledKVBlockForward *pooled_kv = nullptr;
+        /**
+         * @brief P2 GROUPED pooled decode: N bindings, one graph (CPU decode).
+         *
+         * When non-empty and @p pooled_kv is null, the graph builds N
+         * per-request pooled append stages per layer (each with its own ref
+         * cell, prior and step grant) and ONE attention stage that consumes
+         * all N publications through the grouped pooled kernel entry. This is
+         * the genuine grouped-decode contract (design §13.2): one graph, N
+         * refs — never N separate graphs or a stage-level row-replay loop.
+         * All bindings must share the SAME pool and table (one PMA instance).
+         */
+        const std::vector<PooledKVBlockForward *> *pooled_kv_group = nullptr;
+        /**
+         * @brief Rows of each seat of a CPU verifier, or null if every seat has @p seq_len rows.
+         *
+         * When set, the forward is one list of rows: `batch_size` is 1, `seq_len` counts the rows of all seats, and
+         * the rows of a seat follow those of the seat before it. Requests with different numbers of drafts share a
+         * verifier this way without padding rows.
+         */
+        const std::vector<int> *serving_row_counts = nullptr;
+        /** @brief Fixed-size state of the serving seats of a model that lays it out itself, or null. */
+        CPUServingStateBank *serving_state = nullptr;
+        /** @return The seats of a serving step in row order, one per request; empty outside serving. */
+        std::vector<PooledKVBlockForward *> servingSeats() const
+        {
+            if (pooled_kv) return {pooled_kv};
+            return pooled_kv_group ? *pooled_kv_group : std::vector<PooledKVBlockForward *>{};
+        }
+        /**
+         * @brief Live recurrent (GDN) state when it is not owned by @p kv_cache.
+         *
+         * Set only on the pooled serving route of a hybrid model, where the
+         * page pool holds the attention layers and the serving recurrent
+         * state bank holds each request's recurrent state. Null otherwise:
+         * a hybrid ring cache supplies its own recurrent state. The runner
+         * owns the bank; the graph borrows it for this construction only.
+         */
+        IGDNLiveStateSource *gdn_live_state = nullptr;
+        /** @brief Seat in @p gdn_live_state of each request row; set together with it on a CPU. */
+        const std::vector<int> *gdn_live_seats = nullptr;
+        /**
+         * @brief GPU: the page pool as one captured serving body uses it.
+         *
+         * The graph records its appends and attention through this recorder instead of a ring cache. The rows are
+         * exact, so the input has no lengths: either batch_size requests with one row each, or one request with
+         * seq_len rows. Seats and positions are device data. The runner owns the recorder; it must outlive the graph.
+         */
+        IPagedBodyRecorder *paged_body = nullptr;
+        /** Live rows of a prompt piece whose model keeps its attention state itself: a word that the serving window writes on the device. See prefillRowsOwner(). */
+        const int32_t *serving_piece_rows_device = nullptr;
+        /** @brief Which graph of the predictor this is, instead of one of the model. Only for a serving body. */
+        enum class ServingPredictor : std::uint8_t
+        {
+            None,
+            Drafts, ///< Logits and hidden rows for one row of each request.
+            KV,     ///< Only the KV rows.
+        };
+        ServingPredictor serving_predictor = ServingPredictor::None;
+        /** @brief Device operands for a block-drafter serving predictor body (DSpark). */
+        struct ServingBlockDrafterInput
+        {
+            const serving_step::Window *window = nullptr;
+            std::int32_t *sampled = nullptr;
+            serving_drafts::KeptRows kept{};
+            int proposals = 0;
+        };
+        ServingBlockDrafterInput serving_block_drafter{};
 
         // ----- Pipeline Parallelism -----
 
@@ -965,6 +1049,20 @@ namespace llaminar2
     }
 
     /**
+     * @brief The device word with the live rows of a prompt chunk, whoever materializes the chunk.
+     * @return Null unless every row input belongs to that owner: either a chunk of the ring, or a piece that a serving window has planned.
+     */
+    [[nodiscard]] inline const int32_t *prefillRowsOwner(const ForwardInput &input) noexcept
+    {
+        if (input.device_prefill_chunk)
+            return !input.serving_piece_rows_device && devicePrefillChunkOwnsInput(input) ? input.device_prefill_chunk->chunk_real_rows_device : nullptr;
+        const bool piece = input.serving_piece_rows_device && input.device.is_gpu() && input.batch_size == 1 && input.seq_len > 0 && !input.kv_cache &&
+            !input.token_ids && input.token_ids_device && !input.position_ids && input.position_ids_device &&
+            input.position_policy == ForwardPositionPolicy::ExplicitRows && input.sequence_lengths_device == input.serving_piece_rows_device;
+        return piece ? input.serving_piece_rows_device : nullptr;
+    }
+
+    /**
      * @brief Resolve the exact completion scope declared by one forward input.
      *
      * Presence of the immutable shifted-prefill binding changes graph topology;
@@ -1129,6 +1227,9 @@ namespace llaminar2
          */
         virtual void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
         { (void)cache; (void)publicationStream; }
+
+        /** @return Fixed-size state that a serving seat keeps in the arena, beside the seat banks. */
+        virtual std::vector<ServingSeatPiece> servingSeatPieces() const { return {}; }
 
         /** @brief Admitted arena roots that receive a request's prompt-embedding replacement rows. */
         struct PromptEmbeddingBank
@@ -1376,6 +1477,8 @@ namespace llaminar2
          * producing the terminal hidden state consumed by the first draft
          * sidecar.
          */
+        /** @return Whether a CPU verifier may be one list of rows, see ForwardInput::serving_row_counts. */
+        virtual bool servesVerifierRowList() const { return false; }
         virtual bool setGroupedMTPVerifier(bool enabled)
         {
             (void)enabled;

@@ -221,18 +221,17 @@ TEST(Test__CompletionMode, RootRankShutsDownWorkersOnSuccess)
 
     EXPECT_CALL(*h.runner, setMPICoordinatedMode(true)).Times(1);
     EXPECT_CALL(*h.tokenizer, encode("Hello", false, false)).WillOnce(Return(std::vector<int>{1, 2}));
-    EXPECT_CALL(*h.runner, setSamplingParams(_))
-        .InSequence(request_admission);
     EXPECT_CALL(*h.tokenizer, stop_tokens())
         .InSequence(request_admission)
         .WillOnce(Return(std::vector<int>{99, 100}));
+    EXPECT_CALL(*h.runner, setSamplingParams(_))
+        .InSequence(request_admission);
     EXPECT_CALL(*h.runner, setStopTokens(ElementsAre(99, 100)))
         .InSequence(request_admission);
     EXPECT_CALL(*h.runner, prefill(ElementsAre(1, 2)))
         .InSequence(request_admission)
         .WillOnce(Return(true));
     EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult(42)));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(42)).Times(1).WillRepeatedly(Return(false));
     EXPECT_CALL(*h.tokenizer, decode_token(42)).WillOnce(Return(" answer"));
     EXPECT_CALL(*h.runner, flushStageTimeline()).Times(1);
     EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(1);
@@ -258,7 +257,7 @@ TEST(Test__CompletionMode, RootRankShutsDownWorkersOnTokenizationFailure)
     EXPECT_EQ(mode.execute(h.ctx), 1);
 }
 
-TEST(Test__CompletionMode, RootRankShutsDownWorkersOnPrefillFailure)
+TEST(Test__CompletionMode, RootRankAbortsWorkersOnPrefillFailure)
 {
     ModeHarness h(/*rank=*/0, /*world_size=*/2);
 
@@ -267,7 +266,9 @@ TEST(Test__CompletionMode, RootRankShutsDownWorkersOnPrefillFailure)
     EXPECT_CALL(*h.runner, prefill(ElementsAre(1))).WillOnce(Return(false));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep()).Times(0);
-    EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(1);
+    // A follower can still be inside the command that went wrong.
+    EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(0);
+    EXPECT_CALL(*h.runner, abortMPIWorkers(_)).Times(1);
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
     CompletionMode mode;
@@ -284,16 +285,15 @@ TEST(Test__CompletionMode, RootRankShutsDownWorkersWhenPrefillThrows)
         .WillOnce(Throw(std::runtime_error("prefill threw")));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep()).Times(0);
-    EXPECT_CALL(*h.runner, flushStageTimeline()).Times(0);
     EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(0);
-    EXPECT_CALL(*h.runner, abortMPIWorkers("prefill threw")).Times(1);
+    EXPECT_CALL(*h.runner, abortMPIWorkers(HasSubstr("prefill threw"))).Times(1);
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
     CompletionMode mode;
     EXPECT_EQ(mode.execute(h.ctx), 1);
 }
 
-TEST(Test__CompletionMode, RootRankShutsDownWorkersOnDecodeFailure)
+TEST(Test__CompletionMode, RootRankAbortsWorkersOnDecodeFailure)
 {
     ModeHarness h(/*rank=*/0, /*world_size=*/2);
 
@@ -302,7 +302,9 @@ TEST(Test__CompletionMode, RootRankShutsDownWorkersOnDecodeFailure)
     EXPECT_CALL(*h.runner, prefill(ElementsAre(1))).WillOnce(Return(true));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(errorResult("decode failed")));
-    EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(1);
+    // A follower can still be inside the command that went wrong.
+    EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(0);
+    EXPECT_CALL(*h.runner, abortMPIWorkers(_)).Times(1);
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
     CompletionMode mode;
@@ -319,9 +321,8 @@ TEST(Test__CompletionMode, RootRankShutsDownWorkersWhenDecodeThrows)
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep())
         .WillOnce(Throw(std::runtime_error("decode threw")));
-    EXPECT_CALL(*h.runner, flushStageTimeline()).Times(0);
     EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(0);
-    EXPECT_CALL(*h.runner, abortMPIWorkers("decode threw")).Times(1);
+    EXPECT_CALL(*h.runner, abortMPIWorkers(HasSubstr("decode threw"))).Times(1);
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
     CompletionMode mode;
@@ -339,7 +340,6 @@ TEST(Test__CompletionMode, SingleRankUsesDirectExecutionWithoutWorkerCoordinatio
     EXPECT_CALL(*h.runner, prefill(ElementsAre(1))).WillOnce(Return(true));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult(42)));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(42)).Times(1).WillRepeatedly(Return(false));
     EXPECT_CALL(*h.tokenizer, decode_token(42)).WillOnce(Return(" answer"));
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
@@ -355,19 +355,33 @@ TEST(Test__CompletionMode, EmitsAllTokensReturnedByMultiTokenDecodeStep)
     EXPECT_CALL(*h.tokenizer, encode("Hello", false, false)).WillOnce(Return(std::vector<int>{1}));
     EXPECT_CALL(*h.runner, prefill(ElementsAre(1))).WillOnce(Return(true));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
-    EXPECT_CALL(*h.runner, setDecodeStepTokenBudget(2)).Times(1);
-    EXPECT_CALL(*h.runner, setDecodeStepTokenBudget(0)).Times(1);
-    EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult({10, 11, 12})));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(10)).WillOnce(Return(false));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(11)).WillOnce(Return(false));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(12)).Times(0);
+    EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult({10, 11})));
     EXPECT_CALL(*h.tokenizer, decode_token(10)).WillOnce(Return("A"));
     EXPECT_CALL(*h.tokenizer, decode_token(11)).WillOnce(Return("B"));
-    EXPECT_CALL(*h.tokenizer, decode_token(12)).Times(0);
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
     CompletionMode mode;
     EXPECT_EQ(mode.execute(h.ctx), 0);
+}
+
+/** @test The stop token ends the text and is not part of it, and the state of the request goes with it. */
+TEST(Test__CompletionMode, StopTokenIsNotPrinted)
+{
+    ModeHarness h(/*rank=*/0, /*world_size=*/1);
+    h.ctx.config.n_predict = -1;
+    ON_CALL(*h.tokenizer, encode(_, _, _)).WillByDefault(Return(std::vector<int>{1}));
+    ON_CALL(*h.tokenizer, stop_tokens()).WillByDefault(Return(std::vector<int>{99}));
+    ON_CALL(*h.runner, prefill(_)).WillByDefault(Return(true));
+    EXPECT_CALL(*h.runner, decodeStep())
+        .WillOnce(Return(tokenResult(10)))
+        .WillOnce(Return(tokenResult({11, 99}, true)));
+    EXPECT_CALL(*h.tokenizer, decode_token(10)).WillOnce(Return("A"));
+    EXPECT_CALL(*h.tokenizer, decode_token(11)).WillOnce(Return("B"));
+    EXPECT_CALL(*h.tokenizer, decode_token(99)).Times(0);
+    EXPECT_CALL(*h.runner, clearCache()).Times(1);
+    testing::internal::CaptureStdout();
+    EXPECT_EQ(CompletionMode().execute(h.ctx), 0);
+    EXPECT_THAT(testing::internal::GetCapturedStdout(), HasSubstr("Response:\nAB\n"));
 }
 
 TEST(Test__CompletionMode, UserTextStaysOnStdoutAndInfoLogsUseStderr)
@@ -381,11 +395,7 @@ TEST(Test__CompletionMode, UserTextStaysOnStdoutAndInfoLogsUseStderr)
         .WillOnce(Return(std::vector<int>{1}));
     EXPECT_CALL(*h.runner, prefill(ElementsAre(1))).WillOnce(Return(true));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
-    EXPECT_CALL(*h.runner, setDecodeStepTokenBudget(2)).Times(1);
-    EXPECT_CALL(*h.runner, setDecodeStepTokenBudget(0)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult({10, 11})));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(10)).WillOnce(Return(false));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(11)).WillOnce(Return(false));
     EXPECT_CALL(*h.tokenizer, decode_token(10)).WillOnce(Return(" smooth"));
     EXPECT_CALL(*h.tokenizer, decode_token(11)).WillOnce(Return(" flow"));
     EXPECT_CALL(*h.runner, flushStageTimeline()).Times(1);
@@ -433,18 +443,17 @@ TEST(Test__SingleShotChatMode, RootRankShutsDownWorkersOnSuccess)
     EXPECT_CALL(*h.runner, setMPICoordinatedMode(true)).Times(1);
     EXPECT_CALL(*h.tokenizer, hasChatTemplate()).WillOnce(Return(true));
     EXPECT_CALL(*h.tokenizer, encodeChat(_, true, "")).WillOnce(Return(std::vector<int>{7, 8}));
-    EXPECT_CALL(*h.runner, setSamplingParams(_))
-        .InSequence(request_admission);
     EXPECT_CALL(*h.tokenizer, stop_tokens())
         .InSequence(request_admission)
         .WillOnce(Return(std::vector<int>{99, 100}));
+    EXPECT_CALL(*h.runner, setSamplingParams(_))
+        .InSequence(request_admission);
     EXPECT_CALL(*h.runner, setStopTokens(ElementsAre(99, 100)))
         .InSequence(request_admission);
     EXPECT_CALL(*h.runner, prefill(ElementsAre(7, 8)))
         .InSequence(request_admission)
         .WillOnce(Return(true));
     EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult(42)));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(42)).Times(1).WillRepeatedly(Return(false));
     EXPECT_CALL(*h.tokenizer, decode_token(42)).WillOnce(Return(" answer"));
     EXPECT_CALL(*h.runner, flushStageTimeline()).Times(1);
     EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(1);
@@ -482,9 +491,8 @@ TEST(Test__SingleShotChatMode, RootRankShutsDownWorkersWhenPrefillThrows)
         .WillOnce(Throw(std::runtime_error("chat prefill threw")));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep()).Times(0);
-    EXPECT_CALL(*h.runner, flushStageTimeline()).Times(0);
     EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(0);
-    EXPECT_CALL(*h.runner, abortMPIWorkers("chat prefill threw")).Times(1);
+    EXPECT_CALL(*h.runner, abortMPIWorkers(HasSubstr("chat prefill threw"))).Times(1);
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
     SingleShotChatMode mode;
@@ -503,9 +511,8 @@ TEST(Test__SingleShotChatMode, RootRankShutsDownWorkersWhenDecodeThrows)
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep())
         .WillOnce(Throw(std::runtime_error("chat decode threw")));
-    EXPECT_CALL(*h.runner, flushStageTimeline()).Times(0);
     EXPECT_CALL(*h.runner, shutdownMPIWorkers()).Times(0);
-    EXPECT_CALL(*h.runner, abortMPIWorkers("chat decode threw")).Times(1);
+    EXPECT_CALL(*h.runner, abortMPIWorkers(HasSubstr("chat decode threw"))).Times(1);
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
     SingleShotChatMode mode;
@@ -525,7 +532,6 @@ TEST(Test__SingleShotChatMode, SingleRankUsesDirectExecutionWithoutWorkerCoordin
     EXPECT_CALL(*h.runner, prefill(ElementsAre(7))).WillOnce(Return(true));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult(42)));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(42)).Times(1).WillRepeatedly(Return(false));
     EXPECT_CALL(*h.tokenizer, decode_token(42)).WillOnce(Return(" answer"));
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
@@ -543,15 +549,9 @@ TEST(Test__SingleShotChatMode, EmitsAllTokensReturnedByMultiTokenDecodeStep)
     EXPECT_CALL(*h.tokenizer, encodeChat(_, true, "")).WillOnce(Return(std::vector<int>{7}));
     EXPECT_CALL(*h.runner, prefill(ElementsAre(7))).WillOnce(Return(true));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
-    EXPECT_CALL(*h.runner, setDecodeStepTokenBudget(2)).Times(1);
-    EXPECT_CALL(*h.runner, setDecodeStepTokenBudget(0)).Times(1);
-    EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult({20, 21, 22})));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(20)).WillOnce(Return(false));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(21)).WillOnce(Return(false));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(22)).Times(0);
+    EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult({20, 21})));
     EXPECT_CALL(*h.tokenizer, decode_token(20)).WillOnce(Return("H"));
     EXPECT_CALL(*h.tokenizer, decode_token(21)).WillOnce(Return("i"));
-    EXPECT_CALL(*h.tokenizer, decode_token(22)).Times(0);
     EXPECT_CALL(*h.runner, shutdown()).Times(1);
 
     SingleShotChatMode mode;
@@ -570,11 +570,7 @@ TEST(Test__SingleShotChatMode, UserTextStaysOnStdoutAndInfoLogsUseStderr)
     EXPECT_CALL(*h.tokenizer, encodeChat(_, true, "")).WillOnce(Return(std::vector<int>{7}));
     EXPECT_CALL(*h.runner, prefill(ElementsAre(7))).WillOnce(Return(true));
     EXPECT_CALL(*h.runner, setSamplingParams(_)).Times(1);
-    EXPECT_CALL(*h.runner, setDecodeStepTokenBudget(2)).Times(1);
-    EXPECT_CALL(*h.runner, setDecodeStepTokenBudget(0)).Times(1);
     EXPECT_CALL(*h.runner, decodeStep()).WillOnce(Return(tokenResult({20, 21})));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(20)).WillOnce(Return(false));
-    EXPECT_CALL(*h.tokenizer, is_stop_token(21)).WillOnce(Return(false));
     EXPECT_CALL(*h.tokenizer, decode_token(20)).WillOnce(Return(" Once"));
     EXPECT_CALL(*h.tokenizer, decode_token(21)).WillOnce(Return(" there"));
     EXPECT_CALL(*h.runner, flushStageTimeline()).Times(1);

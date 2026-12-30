@@ -9,6 +9,7 @@
  */
 #pragma once
 #include "../../execution/moe/DeviceMoERuntimeABI.h"
+#include <cstddef>
 #include <cstdint>
 
 namespace llaminar2::moe_grouped_directory
@@ -22,6 +23,19 @@ namespace llaminar2::moe_grouped_directory
     /** Largest admitted route count; also prevents the unused-entry sentinel. */
     inline constexpr std::uint32_t kMaximumRows = UINT32_MAX >> kExpertBits;
     static_assert(kMaximumExperts > moe_runtime_abi::kMaxExperts);
+
+    /** Rows of one work item in the dense tile layout. */
+    inline constexpr int kDenseTileRows = 16;
+    /** Marks an entry without work. */
+    inline constexpr std::uint32_t kUnusedEntry = UINT32_MAX;
+    /** @return Most tiles that @p slots routes over @p experts experts can need. */
+    [[nodiscard]] constexpr std::size_t denseTileCapacity(std::size_t slots, std::size_t experts) noexcept
+    {
+        // Each expert with routes has at most one tile that is not full.
+        const std::size_t partial = slots < experts ? slots : experts;
+        const std::size_t tiles = slots / kDenseTileRows + partial;
+        return tiles < slots ? tiles : slots;
+    }
 
     /** @brief Retain the existing directory launch width until the shared expert requires more. */
     [[nodiscard]] constexpr std::uint32_t directoryThreads(std::uint32_t experts) noexcept

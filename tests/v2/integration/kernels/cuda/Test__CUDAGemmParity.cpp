@@ -2797,14 +2797,16 @@ TEST_F(Test__CUDAGemmParity, NativeQuantisedPrefillActiveRowsAllFormatsByteExact
                                      gpu_device_.cuda_ordinal()), cudaSuccess);
     ASSERT_GT(sm_count, 0);
     auto geometries = nativeQuantisedPrefillAllFormatGeometryEquivalenceCases();
-    // Two waves of 128x128 blocks exercise the automatic 512-thread tile on
-    // both mobile and full-size GPUs. One simple codebook suffices for this
-    // grid-fill boundary; the shared geometries still cover every codebook.
+    // One wave of 128x128 blocks exercises the automatic 256-thread tile and two
+    // waves the 512-thread one, on mobile and full-size GPUs: the choice follows
+    // the number of SMs, so fixed shapes miss it on a larger GPU. One simple codebook
+    // suffices for this grid-fill boundary; the shared geometries still cover every codebook.
+    const std::size_t shared_geometries = geometries.size();
     constexpr int rows = 512;
     constexpr int row_tiles = rows / 128;
-    const int column_tiles = (std::max(56, 2 * sm_count) + row_tiles - 1) / row_tiles;
-    const auto &wide_tile_witness = geometries.emplace_back(NativeQuantisedPrefillGeometryEquivalenceCase{
-        "two_waves_128x128", column_tiles * 128 - 1, 2304, {{rows, rows}}});
+    const auto columns = [&](int blocks) { return (blocks + row_tiles - 1) / row_tiles * 128 - 1; };
+    geometries.push_back({"one_wave_128x128", columns(sm_count), 512, {{rows, rows}}});
+    geometries.push_back({"two_waves_128x128", columns(std::max(56, 2 * sm_count)), 2304, {{rows, rows}}});
     for (const auto &geometry : geometries)
     {
         SCOPED_TRACE(geometry.label);
@@ -2823,7 +2825,7 @@ TEST_F(Test__CUDAGemmParity, NativeQuantisedPrefillActiveRowsAllFormatsByteExact
 
         for (const auto &format : cudaSmallMNativeFormats())
         {
-            if (&geometry == &wide_tile_witness && std::string_view(format.name) != "Q8_0")
+            if (&geometry >= geometries.data() + shared_geometries && std::string_view(format.name) != "Q8_0")
                 continue;
             SCOPED_TRACE(format.name);
 

@@ -256,7 +256,8 @@ namespace llaminar2
                         (void)deepseek4::DenseCUDADomain::bind(*plan, geometry);
                         // --mmproj is admitted: rank admission seals rooted image
                         // publication from the original continuation member.
-                        if (config.batch_size != 1 || config.tp_allreduce_precision_override != "fp32")
+                        // A server can take more requests in one session, so its rank plan checks their number (DenseTPAdmission).
+                        if ((config.batch_size != 1 && !config.servesRequests()) || config.tp_allreduce_precision_override != "fp32")
                             throw std::invalid_argument("DeepSeek-V4 dense TP requires one request and FP32 collective precision");
                     }
                 }

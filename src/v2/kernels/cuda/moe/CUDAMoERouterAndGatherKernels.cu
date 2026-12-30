@@ -5,7 +5,10 @@
 #include "CUDAMoEDecodeRouterBody.cuh"
 #include "CUDAScoredRouterRow.cuh"
 #include "CUDAOriginalRouterTopK.cuh"
+#include "CUDAExpertQ8Activation.cuh"
 #include "CUDAOriginalBF16RouterLogits.cuh"
+#include "kernels/common/PublishedActivationQ8.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include <mma.h>
 
 namespace
@@ -672,31 +675,32 @@ namespace
     // Tile geometry: BM=64 tokens × BN=64 experts per block, BK=16 along d_model.
     // Block = 16×16 = 256 threads, each thread computes a TM×TN = 4×4 output micro-tile.
     // Decode (seq_len == 1) still uses the warp-reduction kernel above for SM coverage.
-    template <int BM, int BN, int BK, int TM, int TN, bool Partitioned = false>
-    __global__ void route_logits_tiled_kernel(
-        const float *__restrict__ hidden,       // A: [seq_len, d_model] row-major
-        const float *__restrict__ gate_weights, // B: [num_experts, d_model] row-major
-        float *__restrict__ logits,             // C: [seq_len, num_experts] row-major
-        int seq_len, int d_model, int num_experts,
-        const int *live_rows = nullptr, llaminar2::DeviceRowPartition partition = {})
+    /** @brief Shared operand tiles of one router block. */
+    template <int BM, int BN, int BK>
+    struct RouteLogitsTiles
     {
-        if constexpr (Partitioned)
-        {
-            // Retain the exact increasing-K FMA sequence. Only complete input
-            // rows change owner; no expert/K partials enter a new reduction.
-            const auto rows = partition.resolve(seq_len, live_rows);
-            hidden += static_cast<size_t>(rows.first) * d_model;
-            seq_len = rows.count;
-            if (static_cast<int>(blockIdx.y) * BM >= seq_len) return;
-        }
-        // Shared tiles, stored K-major so the compute loop reads a full column of
+        // Stored K-major so the compute loop reads a full column of
         // BM (resp. BN) values contiguously for each k step.
-        __shared__ float As[BK * BM]; // As[k * BM + m] = hidden[blockM + m, kk + k]
-        __shared__ float Bs[BK * BN]; // Bs[k * BN + n] = gate  [blockN + n, kk + k]
+        float hidden[BK * BM]; // [k * BM + m] = hidden[blockM + m, kk + k]
+        float gate[BK * BN];   // [k * BN + n] = gate  [blockN + n, kk + k]
+    };
 
-        // Origin of this block's output tile in (token, expert) space.
-        const int blockM = blockIdx.y * BM;
-        const int blockN = blockIdx.x * BN;
+    /**
+     * @brief Compute the logits of BM tokens and BN experts from one origin.
+     *
+     * Every lane of a 256-lane block calls this. Each output accumulates k = 0, 1, ...
+     * whatever the tile and the origin are, so they cannot change a byte.
+     */
+    template <int BM, int BN, int BK, int TM, int TN>
+    __device__ __forceinline__ void route_logits_tile(
+        const float *__restrict__ hidden,
+        const float *__restrict__ gate_weights,
+        float *__restrict__ logits,
+        int seq_len, int d_model, int num_experts,
+        int blockM, int blockN, RouteLogitsTiles<BM, BN, BK> &tiles)
+    {
+        float *const As = tiles.hidden;
+        float *const Bs = tiles.gate;
 
         // 16×16 thread grid; each thread owns a TM×TN micro-tile of the output.
         const int threadRow = threadIdx.x / (BN / TN); // 0..15
@@ -902,6 +906,28 @@ namespace
         }
     }
 
+    template <int BM, int BN, int BK, int TM, int TN, bool Partitioned = false>
+    __global__ void route_logits_tiled_kernel(
+        const float *__restrict__ hidden,       // A: [seq_len, d_model] row-major
+        const float *__restrict__ gate_weights, // B: [num_experts, d_model] row-major
+        float *__restrict__ logits,             // C: [seq_len, num_experts] row-major
+        int seq_len, int d_model, int num_experts,
+        const int *live_rows = nullptr, llaminar2::DeviceRowPartition partition = {})
+    {
+        if constexpr (Partitioned)
+        {
+            // Retain the exact increasing-K FMA sequence. Only complete input
+            // rows change owner; no expert/K partials enter a new reduction.
+            const auto rows = partition.resolve(seq_len, live_rows);
+            hidden += static_cast<size_t>(rows.first) * d_model;
+            seq_len = rows.count;
+            if (static_cast<int>(blockIdx.y) * BM >= seq_len) return;
+        }
+        __shared__ RouteLogitsTiles<BM, BN, BK> tiles;
+        route_logits_tile<BM, BN, BK, TM, TN>(hidden, gate_weights, logits, seq_len, d_model, num_experts,
+            blockIdx.y * BM, blockIdx.x * BN, tiles);
+    }
+
     /**
      * @brief Submit one compile-time router geometry to an explicit stream.
      *
@@ -1072,6 +1098,132 @@ namespace
             .max_active_blocks_per_sm = active_blocks,
         };
         return active_blocks > 0;
+    }
+
+
+    /** @return Live rows of a prefill chunk. Zero is an ordinary empty replay, not a batch of one. */
+    __device__ __forceinline__ int live_router_rows(int seq_len, const int *live_rows)
+    {
+        if (!live_rows) return seq_len;
+        const int raw = *live_rows;
+        return raw < 0 ? 0 : (raw > seq_len ? seq_len : raw);
+    }
+
+    /** @brief Four operands from column @p k on. Rows of another alignment or width load one by one; columns behind the end are zero. */
+    __device__ __forceinline__ float4 router_operands(const float *row, int k, int width, bool vectors)
+    {
+        if (vectors) return *reinterpret_cast<const float4 *>(row + k);
+        return make_float4(k < width ? row[k] : 0.0f, k + 1 < width ? row[k + 1] : 0.0f,
+                           k + 2 < width ? row[k + 2] : 0.0f, k + 3 < width ? row[k + 3] : 0.0f);
+    }
+
+    /**
+     * @brief Route a prefill chunk: logits, probabilities and top-k of whole tokens in one kernel.
+     *
+     * A block owns Rows tokens. It computes their logits for all experts and then
+     * selects the routes of each token. The next step needs only the tokens of this
+     * block, so no second kernel has to wait for all of them. Logits have the bytes of
+     * the separate kernels, and the selection runs their body.
+     *
+     * The routed experts read the same hidden rows as INT8. The block that owns a
+     * token writes them as well, so the experts do not have to quantize them.
+     * @param hidden_codes,hidden_scales Destination of those rows, or null.
+     */
+    template <int Rows>
+    __global__ __launch_bounds__(kThreads) void route_prefill_topk_kernel(
+        const float *__restrict__ hidden,
+        const float *__restrict__ gate_weights,
+        float *__restrict__ logits,
+        float *__restrict__ expert_indices,
+        float *__restrict__ expert_weights,
+        int seq_len, int d_model, int num_experts, int top_k,
+        bool normalize_weights,
+        const int *__restrict__ effective_seq_len_ptr,
+        std::int8_t *__restrict__ hidden_codes,
+        float *__restrict__ hidden_scales)
+    {
+        using llaminar2::cuda::moe::OriginalRouterTopKScratch;
+        __shared__ OriginalRouterTopKScratch<kMaxExperts, kMaxTopK, kThreads> scratch;
+
+        const int first = blockIdx.x * Rows;
+        const int live = live_router_rows(seq_len, effective_seq_len_ptr);
+        const int rows = live - first < Rows ? live - first : Rows;
+        if (rows > 0)
+        {
+            // A lane owns one expert at a time and all tokens of the block. All lanes read the same hidden values, so
+            // these come from the L1 cache. Operands of kStep * 4 columns are in flight together.
+            constexpr int kStep = 16 / Rows;
+            const bool vectors = d_model % (4 * kStep) == 0 && !(reinterpret_cast<uintptr_t>(hidden) & 15u) &&
+                                 !(reinterpret_cast<uintptr_t>(gate_weights) & 15u);
+            for (int expert = threadIdx.x; expert < num_experts; expert += kThreads)
+            {
+                const float *gate = gate_weights + static_cast<std::size_t>(expert) * d_model;
+                float sum[Rows];
+#pragma unroll
+                for (int row = 0; row < Rows; ++row) sum[row] = 0.0f;
+                for (int k = 0; k < d_model; k += 4 * kStep)
+                {
+                    float4 g[kStep], h[Rows][kStep];
+#pragma unroll
+                    for (int step = 0; step < kStep; ++step) g[step] = router_operands(gate, k + 4 * step, d_model, vectors);
+#pragma unroll
+                    for (int row = 0; row < Rows; ++row)
+#pragma unroll
+                        for (int step = 0; step < kStep; ++step)
+                            h[row][step] = router_operands(hidden + static_cast<std::size_t>(first + (row < rows ? row : 0)) * d_model,
+                                                           k + 4 * step, d_model, vectors);
+#pragma unroll
+                    for (int step = 0; step < kStep; ++step)
+#pragma unroll
+                        for (int row = 0; row < Rows; ++row)
+                        {
+                            // Columns in ascending order, as in the kernels that only compute logits.
+                            sum[row] += h[row][step].x * g[step].x;
+                            sum[row] += h[row][step].y * g[step].y;
+                            sum[row] += h[row][step].z * g[step].z;
+                            sum[row] += h[row][step].w * g[step].w;
+                        }
+                }
+#pragma unroll
+                for (int row = 0; row < Rows; ++row)
+                    if (row < rows) logits[static_cast<std::size_t>(first + row) * num_experts + expert] = sum[row];
+            }
+            __syncthreads(); // The selection reads the logits of all lanes.
+        }
+
+        const int last = first + Rows < seq_len ? first + Rows : seq_len;
+        for (int token = first; token < last; ++token)
+        {
+            const auto out = static_cast<std::size_t>(token) * top_k;
+            if (token < live)
+            {
+                llaminar2::cuda::moe::publishOriginalRouterTopKRow<kMaxExperts, kMaxTopK, kThreads, true>(
+                    logits + static_cast<std::size_t>(token) * num_experts, num_experts, top_k, normalize_weights,
+                    scratch, [&](int k, int expert, float probability) {
+                        expert_indices[out + k] = static_cast<float>(expert);
+                        expert_weights[out + k] = probability;
+                    });
+                if (hidden_codes)
+                {
+                    const int lane = threadIdx.x % 32, blocks = d_model / 32;
+                    for (int block = threadIdx.x / 32; block < blocks; block += kThreads / 32)
+                    {
+                        const auto packet = static_cast<std::size_t>(token) * blocks + block;
+                        llaminar2::cuda::moe::publishExpertK32(
+                            hidden[static_cast<std::size_t>(token) * d_model + block * 32 + lane],
+                            hidden_codes + packet * 32u, hidden_scales + packet, lane);
+                    }
+                }
+                continue;
+            }
+            if (threadIdx.x < static_cast<unsigned>(top_k))
+            {
+                expert_indices[out + threadIdx.x] = -1.0f;
+                expert_weights[out + threadIdx.x] = 0.0f;
+            }
+            for (int expert = threadIdx.x; expert < num_experts; expert += blockDim.x)
+                logits[static_cast<std::size_t>(token) * num_experts + expert] = 0.0f;
+        }
     }
 
     /**
@@ -2660,8 +2812,10 @@ bool cudaMoE_internal_quantize_hidden_blockwise(
             if (!llaminar2::router_hadamard_q8::launch(
                     hidden, hidden_q8, hidden_scales, seq_len, d_model, stream, live_rows)) return false;
         }
-        else
+        else if (live_rows || !llaminar2::PublishedActivationQ8::take(hidden, hidden_q8, hidden_scales, nullptr, seq_len, d_model, stream,
+                                 llaminar2::ActivationQ8Format::Expert))
         {
+            // Otherwise the norm in front of the router has written these rows with the same quantizer.
             grouped_hidden_quantize_blockwise_rows_kernel<<<dim3(blocks_per_row, seq_len), 32, 0, cuda_stream>>>(
             hidden, hidden_q8, hidden_scales, seq_len, d_model, live_rows);
         }
@@ -2947,6 +3101,42 @@ bool cudaMoE_internal_quantize_hidden_blockwise(
             hidden, static_cast<const __nv_bfloat16 *>(gate_weights), logits,
             seq_len, d_model, num_experts);
         return finishLaunch("cudaMoE_route_logits_bf16");
+    }
+
+    /**
+     * @brief Route a prefill chunk of an FP32 gate in one kernel.
+     * @param logits Scratch [seq_len, num_experts]; holds the probabilities afterwards.
+     * @param device_effective_seq_len Optional device count of live rows; the others get no routes.
+     * @param hidden_codes,hidden_scales Where the live hidden rows go as INT8 for the experts; null for neither.
+     * @return False for invalid arguments or a failed launch.
+     */
+    bool cudaMoE_route_prefill_topk(const float *hidden, const float *gate_weights, float *logits,
+                                    float *expert_indices, float *expert_weights,
+                                    int seq_len, int d_model, int num_experts, int top_k, bool normalize_weights,
+                                    const int *device_effective_seq_len, int8_t *hidden_codes, float *hidden_scales,
+                                    int device_idx, void *stream)
+    {
+        if (!hidden || !gate_weights || !logits || !expert_indices || !expert_weights || !stream || seq_len <= 1 ||
+            !hidden_codes != !hidden_scales || (hidden_codes && d_model % 32) ||
+            d_model <= 0 || num_experts <= 0 || num_experts > kMaxExperts || top_k <= 0 || top_k > kMaxTopK ||
+            top_k > num_experts || cudaSetDevice(device_idx) != cudaSuccess)
+        {
+            std::fprintf(stderr, "[cudaMoE_route_prefill_topk] invalid arguments: rows=%d width=%d experts=%d top_k=%d\n",
+                seq_len, d_model, num_experts, top_k);
+            return false;
+        }
+        const auto launch = [&](auto kernel, int rows) {
+            kernel<<<(seq_len + rows - 1) / rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+                hidden, gate_weights, logits, expert_indices, expert_weights, seq_len, d_model, num_experts, top_k,
+                normalize_weights, device_effective_seq_len, hidden_codes, hidden_scales);
+        };
+        // The tokens of a block run one after another: take no more than it needs to give every processor a block.
+        // With more than four, the lanes spend longer on loads than they save.
+        const int processors = llaminar2::cudaHardwareMetadata().at(device_idx).sm_count;
+        if (seq_len <= processors) launch(route_prefill_topk_kernel<1>, 1);
+        else if (seq_len <= 2 * processors) launch(route_prefill_topk_kernel<2>, 2);
+        else launch(route_prefill_topk_kernel<4>, 4);
+        return finishLaunch("cudaMoE_route_prefill_topk");
     }
 
     bool cudaMoE_softmax_topk(float *logits, float *expert_indices, float *expert_weights,

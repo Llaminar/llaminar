@@ -27,6 +27,7 @@
 #include <cstring>
 #include <vector>
 #include <omp.h>
+#include <stdexcept>
 namespace llaminar2::test {
 namespace {
 using cpu::moe::CanonicalRouteDownPartialRows;
@@ -212,7 +213,7 @@ std::vector<float> preparedRouteRows(const Engines& engines,int intermediate,
 /** @brief Exercise complete native sources without inventing CPU device ordinal1. */
 void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& create,
     const std::array<ExpertWeightFormat,3>& format,int hidden_columns=H,int intermediate=F,
-    bool requireFileDensity=false,bool packedCollectiveReplay=false) {
+    bool requireFileDensity=false,bool packedCollectiveReplay=false,size_t recordedFragmentBytes=0) {
     const int H=hidden_columns,F=intermediate;
     MoEOverlayLayerWeightManifest manifest{3,{{{ExpertTierWeightProjection::Gate,F,H,format[0]},
         {ExpertTierWeightProjection::Up,F,H,format[1]},{ExpertTierWeightProjection::Down,H,F,format[2]}}}};
@@ -229,6 +230,7 @@ void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& cr
     ASSERT_EQ(cohort.participants()[0].address.numa_node,0);ASSERT_EQ(cohort.participants()[1].address.numa_node,1);
     ASSERT_EQ(cohort.participants()[0].address.device_ordinal,0);ASSERT_EQ(cohort.participants()[1].address.device_ordinal,0);
     std::array<Engines,2> shards;
+    std::array<std::array<size_t,2>,2> observedBytes{};
     std::array<std::array<std::array<std::shared_ptr<ITensorGemm>,3>,2>,2> handles;
     for(size_t expert=0;expert<2;++expert)for(size_t projection=0;projection<3;++projection) {
         auto source=create[projection](projection==2?std::vector<size_t>{H,F}:std::vector<size_t>{F,H},uint32_t(71+expert*11+projection));
@@ -253,6 +255,20 @@ void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& cr
             EXPECT_EQ(physical.format,format[projection]);
             if(physical.cpu_packed) {
                 const auto& packed=*physical.cpu_packed;
+                // No-rotation precondition, asserted on the actual roots for
+                // the closed-form QFN codebooks only: other representations
+                // in the all-format matrix may legitimately own payload or
+                // int8 roots, so the single-root contract is scoped to the
+                // codebooks the oracle covers.
+                const bool closed_form_qfn =
+                    format[projection].native_quantised.codebook_id==5 ||
+                    format[projection].native_quantised.codebook_id==7 ||
+                    format[projection].native_quantised.codebook_id==19;
+                if(closed_form_qfn)
+                {
+                    ASSERT_EQ(packed.payload.allocationBytes(),size_t{0});
+                    ASSERT_EQ(packed.int8_flat.allocationBytes(),size_t{0});
+                }
                 const auto actual=packed.native_interleaved.allocationBytes()+packed.payload.allocationBytes()+packed.int8_flat.allocationBytes();
                 // The geometry is the page-aligned slot bound. Heap-packed
                 // fragments below one host page round to cache lines, so the
@@ -271,6 +287,7 @@ void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& cr
                     EXPECT_EQ(packed.preparedBytes(), sourcePayloadBytes);
                     EXPECT_EQ(actual, CPUStoragePlacement::local().physicalBytes<uint8_t>(sourcePayloadBytes));
                 }
+                observedBytes[participant][expert]+=actual;
             }
             EXPECT_EQ(std::memcmp(source->raw_data(),original.data(),original.size()),0);
         }
@@ -279,6 +296,72 @@ void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& cr
     }
     for(size_t participant=0;participant<2;++participant)for(size_t expert=0;expert<2;++expert)
         shards[participant][expert]={handles[participant][expert][0],handles[participant][expert][1],handles[participant][expert][2]};
+    if(recordedFragmentBytes)
+    {
+        // Master retains GGUF file density. Derive bytes from native block
+        // sizes independently of the packer. Codebook 7 denotes both Q5_K
+        // (superblock) and Q5_1 (plain block), with different metadata.
+        const auto codebook=[](const ExpertWeightFormat& f)
+        { return f.native_quantised.codebook_id; };
+        const auto logical=[&](const ExpertWeightFormat& f,size_t n,size_t k)
+        {
+            const bool super=f.native_quantised.is_superblock;
+            const size_t width=super?256u:32u;
+            if(k%width) throw std::invalid_argument("Unaligned QFN fragment");
+            const size_t blocks=n*(k/width);
+            if(codebook(f)==5 && super) return blocks*144u;
+            if(codebook(f)==7) return blocks*(super?176u:24u);
+            if(codebook(f)==19 && !super) return blocks*34u;
+            throw std::invalid_argument("Unknown QFN fragment encoding");
+        };
+        const auto root=[&](const ExpertWeightFormat& f,size_t n,size_t k,size_t page)
+        {
+            const size_t bytes=logical(f,n,k);
+            // Full Heap allocation rule: below one host page the physical
+            // extent rounds to the 64-byte allocation alignment; at or above
+            // it rounds to whole host pages. Page sizes below the largest
+            // proved envelope (64 KiB) only.
+            if(page!=4096u&&page!=16384u&&page!=65536u)
+                throw std::invalid_argument("QFN oracle page outside the proved envelope");
+            const size_t alignment=bytes<page?64u:page;
+            return (bytes+alignment-1)/alignment*alignment;
+        };
+        // The cohort rectangles are bound to the derivation: disjoint 320-row
+        // (Gate/Up) and 320-column (Down) participant windows over H=2560.
+        for(size_t participant=0;participant<2;++participant)
+            for(const auto role:{WeightRole::MoEExpertGate,WeightRole::MoEExpertUp})
+            {
+                const auto rectangle=cohort.ownership(participant).projection(role);
+                EXPECT_EQ(rectangle.rows,size_t(F)/2u);
+                EXPECT_EQ(rectangle.columns,size_t(H));
+            }
+        {
+            const auto rectangle=cohort.ownership(0).projection(WeightRole::MoEExpertDown);
+            EXPECT_EQ(rectangle.rows,size_t(H));
+            EXPECT_EQ(rectangle.columns,size_t(F)/2u);
+        }
+        const std::array<size_t,3> fragment_n{size_t(F)/2u,size_t(F)/2u,size_t(H)};
+        const std::array<size_t,3> fragment_k{size_t(H),size_t(H),size_t(F)/2u};
+        const auto expected_total=[&](size_t page)
+        {
+            size_t total=0;
+            for(size_t projection=0;projection<3;++projection)
+                total+=root(format[projection],fragment_n[projection],
+                    fragment_k[projection],page);
+            return total;
+        };
+        // Exact recorded 4 KiB-page anchors, then the live host-page contract,
+        // plus the 16 KiB page-family control: per-root rounding is summed,
+        // never the rounding of a summed total.
+        EXPECT_EQ(expected_total(4096u),recordedFragmentBytes);
+        // At 16 and 64 KiB, round each of the three physical roots separately.
+        const bool q4=codebook(format[0])==5, q5down=codebook(format[2])==7;
+        EXPECT_EQ(expected_total(16384u),2u*(q4?475136u:573440u)+(q5down?622592u:884736u));
+        EXPECT_EQ(expected_total(65536u),2u*(q4?524288u:589824u)+(q5down?655360u:917504u));
+        for(const auto& participant:observedBytes)
+            for(size_t bytes:participant)
+                EXPECT_EQ(bytes,expected_total(llaminar2::hostPageBytes()));
+    }
     std::vector<float> hidden(8*H);
     for(size_t i=0;i<hidden.size();++i)hidden[i]=std::sin(float(i)*0.013f)*0.1f;
     for(int rows:{8,3,1,3}) {
@@ -363,7 +446,7 @@ TEST(CPUExpertShardExecution, PreparedNativeSourceAllFormatsAndSerialRows) {
 namespace llaminar2::test {
 namespace {
 /** @brief Execute an observed QFN source class with density-exact native fragments. */
-void qfnOriginalClass(TensorType gateType,TensorType downType,bool packed=false) {
+void qfnOriginalClass(TensorType gateType,TensorType downType,size_t fragmentBytes,bool packed=false) {
     if(!hasCPUBackend())initCPUBackend(-1);
     TeamScope team(1);
     const auto& formats=quantizedMoEVerifierFormats();
@@ -375,20 +458,20 @@ void qfnOriginalClass(TensorType gateType,TensorType downType,bool packed=false)
     const auto& gate=find(gateType);const auto& down=find(downType);
     const auto gateFormat=ExpertWeightFormat::nativeQuantised({gate.source_codebook_id,gate.source_is_superblock,true});
     const auto downFormat=ExpertWeightFormat::nativeQuantised({down.source_codebook_id,down.source_is_superblock,true});
-    preparedNativeMatrix({gate.create,gate.create,down.create},{gateFormat,gateFormat,downFormat},2560,640,true,packed);
+    preparedNativeMatrix({gate.create,gate.create,down.create},{gateFormat,gateFormat,downFormat},2560,640,true,packed,fragmentBytes);
 }
 }
 /** @test The43-layer original Q4_K/Q5_1 class executes native320+320 fragments. */
 TEST(CPUExpertShardExecution, QFNOriginalMixedFormatsAndNative320Cuts) {
-    recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q5_1);
+    recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q5_1,1540096);
 }
 /** @test The4-layer original Q4_K/Q8_0 class retains its distinct physical representation. */
 TEST(CPUExpertShardExecution, QFNOriginalQ4KQ8_0Native320Cuts) {
-    recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0);
+    recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0,1798144);
 }
 /** @test The1-layer original Q5_K/Q8_0 class prices its own source cuts. */
 TEST(CPUExpertShardExecution, QFNOriginalQ5KQ8_0Native320Cuts) {
-    recordReplayScope();qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0);
+    recordReplayScope();qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0,2002944);
 }
 } // namespace llaminar2::test
 
@@ -415,9 +498,9 @@ TEST(CPUExpertShardExecution, PreparedPackedSourceRecordsAllFormatsAndPhases) {
 }
 TEST(CPUExpertShardExecution, PreparedPackedQFNMixedClasses) {
     recordReplayScope();
-    qfnOriginalClass(TensorType::Q4_K,TensorType::Q5_1,true);
-    qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0,true);
-    qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0,true);
+    qfnOriginalClass(TensorType::Q4_K,TensorType::Q5_1,1540096,true);
+    qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0,1798144,true);
+    qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0,2002944,true);
 }
 } // namespace llaminar2::test
 

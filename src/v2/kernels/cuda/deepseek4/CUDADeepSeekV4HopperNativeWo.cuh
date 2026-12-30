@@ -89,7 +89,7 @@ namespace
         for (auto r = first + blockIdx.x; r < rows; r += gridDim.x)
         {
             const auto start = cuda_detail::contiguousStart(raw.positions, int(r));
-            cuda_detail::packRawRingRow(raw, int(r), start + int(r), pack);
+            cuda_detail::packRawRingRow<true>(raw, int(r), start + int(r), pack);
             __syncthreads();
         }
         auto &projection = *reinterpret_cast<output::PrefillOutputScratch *>(aligned);

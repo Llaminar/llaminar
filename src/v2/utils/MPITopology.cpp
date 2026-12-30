@@ -174,6 +174,7 @@ namespace llaminar2
             for (const auto &bridge : info.pcie_upstream_bdfs) writeString(buffer, bridge);
             writeValue(buffer, static_cast<uint64_t>(info.last_level_cache_bytes));
             writeValue(buffer, static_cast<uint8_t>(info.memory_backing));
+            writeValue(buffer, static_cast<uint64_t>(info.native_collective_held_bytes));
         }
 
         // Deserialize a single DeviceInfo
@@ -213,6 +214,7 @@ namespace llaminar2
             info.memory_backing = physicalMemoryBackingFromWire(readValue<uint8_t>(ptr, end));
             if (info.memory_backing == PhysicalMemoryBacking::RankHostPool && !info.isGPU())
                 throw std::invalid_argument("Rank host pool backing requires a GPU device record");
+            info.native_collective_held_bytes = readValue<uint64_t>(ptr, end);
             return info;
         }
     } // anonymous namespace

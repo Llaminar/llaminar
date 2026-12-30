@@ -277,6 +277,7 @@ namespace llaminar2::deepseek4::cuda
         std::span<float> expertHiddenScales;
         std::span<float> combined;
         HCWriteArgs terminal;
+        PeerPushBinding routedSum{}; ///< Optional peer sum of routed output when experts are split across two cards.
     };
 
     /** @brief Sealed native whole-draft post phase, never sharing mutable runtime expert authority. */

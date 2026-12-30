@@ -35,71 +35,16 @@ namespace
 {
     namespace backend = cuda_detail;
     using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
+    using namespace ingress;
 
-    /** @brief Exact original positive-count domain; positions are a chunk-owned contiguous publication. */
-    struct AttentionRows
+    /** @brief Local counted sparse-attention entry calling the shared device body. */
+    template<class AttentionArgs = SparseAttentionArgs>
+    __global__ __launch_bounds__(backend::kThreads, backend::kCountedSparseMinBlocksPerSM)
+    void countedSparseAttentionKernel(AttentionArgs a)
     {
-        DeviceRowRange rows;
-        const std::int32_t *positions;
-        unsigned groups, window;
-        unsigned decodedRatio = 0, decodedResident = 0;
-        unsigned windowResident = 0;
-    };
-    static_assert(offsetof(AttentionRows,windowResident)==sizeof(DeviceRowRange)+sizeof(void*)+4u*sizeof(unsigned));
-    static_assert(sizeof(AttentionRows)==sizeof(DeviceRowRange)+sizeof(void*)+6u*sizeof(unsigned));
-
-    /** @brief A bounded score window, including rows that need a shortlist but not scores. */
-    struct CompetitiveShortlist
-    {
-        IndexerTopKArgs indexer;
-        OrderedVisibleTileWork work; ///< Fixed-row decode keeps its original score tile domain.
-        unsigned firstCompetitivePosition;
-        counted_indexer::TileLayout tile; ///< Only for counted prefill's adjacent row groups.
-        IndexerArithmetic arithmetic = IndexerArithmetic::Exact;
-    };
-
-    /** @brief Reject foreign original position/count pairs before any unsigned prefix arithmetic. */
-    __device__ __forceinline__ unsigned checkedStart(const std::int32_t *positions, unsigned rows)
-    {
-        const int start = positions[0];
-        if (start < 0 || static_cast<unsigned>(start) > static_cast<unsigned>(INT_MAX) - rows)
-            backend::invalidDeviceState();
-        return static_cast<unsigned>(start);
+        backend::sparseAttentionBody<true>(a, backend::SparseFP32Publication{});
     }
 
-    /** @brief Derive the same compact slab view in the launch selector and resident body. */
-    __device__ __forceinline__ CountedIndexerPass countedScorePass(const CompetitiveShortlist &s,
-        unsigned start, unsigned rows)
-    {
-        return CountedIndexerPass::forChunk(start, rows, s.work.interval, s.indexer.topK,
-            s.indexer.poolRows, s.indexer.scoreRows);
-    }
-
-    __device__ __forceinline__ CountedIndexerKeyRanges countedScoreRanges(const CompetitiveShortlist &s,
-        OrderedVisibleTileSpan span)
-    {
-        return {span.first, span.rows, s.tile.rows, s.work.interval, s.tile.keys(),
-            static_cast<unsigned>(s.indexer.poolRows)};
-    }
-
-    /** @brief Peak live work occurs in the deepest full pass or the ragged tail. */
-    __device__ __forceinline__ unsigned countedScoreBlocks(const CompetitiveShortlist &s, unsigned start,
-        unsigned rows, CountedIndexerPass pass, unsigned resident)
-    {
-        if (s.arithmetic != IndexerArithmetic::Exact)
-            return min(resident, min(rows, pass.rows)); // One radix owner per live pass row.
-        if (!rows || !pass.pitch || pass.rows >= resident) return pass.blocks(resident);
-        const auto bound = [&](unsigned base, unsigned count) {
-            const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
-            return CountedIndexerOwnership{countedScoreRanges(s, span), resident}.scoreBlocks();
-        };
-        const unsigned full = rows / pass.rows, tail = rows % pass.rows;
-        const auto fullWork = bound((full - 1u) * pass.rows, pass.rows);
-        const auto tailWork = tail ? bound(full * pass.rows, tail) : 0u;
-        const auto scorePeak = fullWork > tailWork ? fullWork : tailWork;
-        const auto peak = scorePeak > pass.rows ? scorePeak : pass.rows;
-        return peak < resident ? static_cast<unsigned>(peak) : resident;
-    }
 
     /** @brief Resident row-group × key-range scoring and original ordered radix selection.
      * A joined projection can have more work than a score pass. Its caller
@@ -178,17 +123,6 @@ namespace
         const auto r = rows - keep + blockIdx.x;
         backend::packRawRingRow(a, static_cast<int>(r), static_cast<int>(checkedStart(a.positions, rows) + r));
     }
-
-    /** @brief All ordinary M1 sparse roles share one CTA scratch bank and the original partial arena. */
-    struct ResidentSparseDecode
-    {
-        SparseAttentionArgs attention;
-        RawStoreArgs raw;
-        CompetitiveShortlist shortlist;
-        unsigned groups;
-        int admittedContext;
-        GridVisit visit{};
-    };
 
     /** @return Resident work is sized to the widest *live* score or split wave, never its capacity. */
     template<bool Selected>
@@ -301,21 +235,6 @@ namespace
     }
 
 #if CUDART_VERSION >= 13000
-    /** @brief Zero native geometry means disable, never submit a sentinel CTA. */
-    __device__ __forceinline__ void setAttentionWork(cudaGraphDeviceNode_t handle, unsigned blocks)
-    {
-        if (blocks && cudaGraphKernelNodeSetGridDim(handle, dim3(blocks)) != cudaSuccess) __trap();
-        if (cudaGraphKernelNodeSetEnabled(handle, blocks != 0u) != cudaSuccess) __trap();
-    }
-
-    /** @brief Selector and resident body use the same live-work equation. */
-    __device__ __forceinline__ unsigned sparsePrefillBlocks(const AttentionRows &a, unsigned first, unsigned rows)
-    {
-        if (a.windowResident) return min(a.windowResident, rows * a.groups);
-        return a.decodedResident ? prefillDecodedKVGrid(prefillDecodedKVWork(first, rows, a.decodedRatio, a.window),
-            a.groups, backend::kWarps, a.decodedResident) : rows * a.groups;
-    }
-
     /** @brief W/HCA use the exact same row publication for attention and surviving raw writes. */
     __global__ void selectPrefillWindowGrids(cudaGraphDeviceNode_t attention, cudaGraphDeviceNode_t raw, AttentionRows a)
     {
@@ -371,45 +290,6 @@ namespace
 #include "CUDADeepSeekV4GeneralPreSum.inc"
 #include "CUDADeepSeekV4PortablePreSum.inc"
 namespace llaminar2::deepseek4::cuda {
-struct NativeAttentionProgram::PreSumCut {
-    const DecodeIngressBinding &ingress;
-    const AttentionOutputPartialBinding &projection;
-    DecodeAttentionLayout layout;
-};
-
-/** @brief Cold-bound original operand image, including a real CSA function admission when present. */
-struct NativeAttentionProgram::Impl
-{
-    AttentionRows rows;
-    SparseAttentionArgs attention;
-    RawStoreArgs raw;
-    std::optional<CompetitiveShortlist> indexed;
-    std::optional<NativeCooperativeKernelAdmission> cooperative;
-    std::optional<NativeCooperativeKernelAdmission> countedSparse;
-    std::optional<NativeCooperativeKernelAdmission> decode;
-    std::variant<std::monostate, PreSumArguments, GeneralPreSumArguments> preSum;
-    std::optional<backend::CountedPredecodedSparseArgs> predecoded;
-    struct FusedWo
-    {
-        split_output::FusedWoArguments arguments;
-        split_output::Descriptors maps;
-    };
-    std::optional<FusedWo> fusedWo;
-    std::optional<post_attention::PrefillProjectionTiles> originalWo;
-    post_attention::tiles::BorrowedResidentBK64IQ woIQ{}; ///< Device-link-local view of the prepared Wo-B codebook.
-    std::uint64_t generation;
-    NativeAttentionPhase phase;
-    IndexQueryImage queryImage = IndexQueryImage::FloatHeads;
-    SparseQueryImage sparseImage = SparseQueryImage::FloatHeads;
-    NativeAttentionDecodeMode decodeMode = NativeAttentionDecodeMode::NotDecode;
-    GridVisit visit{};
-    int admittedContext = 0;
-    unsigned liveOutputBlocks = 0;
-    decode_flow::PreAttentionBank *flow = nullptr; ///< Bound for the dataflow only.
-    decode_flow::PreAttentionWeights exact{};
-    std::optional<pre_attention::Ingress> joined; ///< Residual and sum contract, sealed before capture.
-    std::optional<PeerPushPrefixBinding> exchange; ///< Original participant-local endpoint, never a new communicator.
-};
 
 NativeAttentionDecodeMode nativeAttentionDecodeMode(DeviceId device, NativeAttentionPhase phase,
     const SparseSpreadGeometry &geometry)
@@ -484,7 +364,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             identity.count || m != 1 || a.keyChunks != kDeepSeekV4SparseAttentionChunks || !a.partial) ||
         identity.first_physical_row != 0 || identity.repeats_per_row != 1 || !same(a.extent) || !same(raw.extent) ||
         !a.positions || raw.positions != a.positions || !a.query || !a.chunkKV || raw.kv != a.chunkKV || !a.rawRing ||
-        raw.ring != a.rawRing || !a.output || !a.sinks || !a.format.valid() || a.format.headDim > kMaxHeadDim ||
+        raw.ring != a.rawRing || raw.paged.seat != a.paged.seat || (a.paged.seat && (!prefill || (a.pool && !a.paged.entries.table))) ||
+        (b.indexer && (b.indexer->paged.seat != a.paged.seat || (a.paged.seat && !b.indexer->paged.entries.table))) || !a.output || !a.sinks || !a.format.valid() || a.format.headDim > kMaxHeadDim ||
         a.format.ropeDim != a.rope.ropeDim || raw.format.headDim != a.format.headDim || raw.format.ropeDim != a.format.ropeDim ||
         a.window <= 0 || raw.window != a.window || a.heads <= 0 ||
         (a.access != CompressedAccess::None && (!a.pool || a.ratio <= 0)) ||
@@ -536,7 +417,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     if (b.originalWo)
     {
         const auto &output = *b.originalWo;
-        if (!output.raw || !same(output.raw->extent) || output.raw->ring != raw.ring || output.raw->kv != raw.kv ||
+        if (!output.raw || !same(output.raw->extent) || output.raw->ring != raw.ring || output.raw->paged.seat != raw.paged.seat || output.raw->kv != raw.kv ||
             output.raw->window != raw.window || output.raw->positions != raw.positions ||
             output.raw->format.headDim != raw.format.headDim || output.raw->format.ropeDim != raw.format.ropeDim ||
             !output.splitPlanes.empty() || output.lowRank.input != a.output ||
@@ -594,7 +475,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         const auto &out = f->projection;
         if (out.bf16Sum != packedSum ||
             out.rows.captureIdentity() != identity || out.raw.positions != raw.positions ||
-            out.raw.ring != raw.ring || out.raw.kv != raw.kv || out.raw.window != raw.window ||
+            out.raw.ring != raw.ring || out.raw.paged.seat != raw.paged.seat || out.raw.kv != raw.kv || out.raw.window != raw.window ||
             out.stripe.input != a.output || f->stripeActivation != reinterpret_cast<std::uint16_t *>(a.output) ||
             reinterpret_cast<std::uintptr_t>(f->stripeActivation) % kSplitOutputAlignment ||
             !out.stripe.groups || std::uint64_t(out.stripe.groups)*out.stripe.reduction !=
@@ -623,7 +504,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 (a.ratio == 4 ? a.access != CompressedAccess::Selected :
                     a.access != (a.ratio ? CompressedAccess::All : CompressedAccess::None)))
                 throw std::invalid_argument("DeepSeek-V4 decoded KV bank lost its compiled stride, pool, or capture capacity");
-            const void *entry = reinterpret_cast<const void *>(backend::sparseAttentionKernel<true, backend::CountedPredecodedSparseArgs>);
+            const void *entry = reinterpret_cast<const void *>(countedSparseAttentionKernel<backend::CountedPredecodedSparseArgs>);
             auto shared = backend::decodedSparseTilesSharedBytes(a.format.headDim);
             if (nativeWo)
             {
@@ -685,7 +566,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             throw std::invalid_argument("DeepSeek-V4 fused window Wo is absent from the compiled member");
 #endif
         }
-        else p.countedSparse.emplace(Native::prepare(device, reinterpret_cast<const void *>(backend::sparseAttentionKernel<true>),
+        else p.countedSparse.emplace(Native::prepare(device, reinterpret_cast<const void *>(countedSparseAttentionKernel<>),
             backend::kThreads, backend::countedSparsePackedBytes(a.format), generation, NativeResidentLaunchPolicy::Ordinary));
     }
     if (b.indexer)
@@ -1049,4 +930,3 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
 #endif
 }
 }
-#include "CUDADeepSeekV4PreAttentionRowsFlow.inc"

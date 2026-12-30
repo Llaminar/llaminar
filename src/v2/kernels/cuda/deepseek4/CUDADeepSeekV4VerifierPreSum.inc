@@ -77,6 +77,8 @@ namespace llaminar2::deepseek4::cuda
 {
 namespace
 {
+    using namespace ingress;
+    using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
     /** @brief Operands after the ingress. An operation that the layer does not have keeps zero rows. */
     struct VerifierPreSumArguments
     {

@@ -348,14 +348,12 @@ ALLOWANCES: tuple[Allowance, ...] = (
         "host_dispatch",
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::observeDeviceGenerationDispatchTicket", "backend_event", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp", "DeviceGraphOrchestrator::observeDeviceMoERebalanceDispatchTicket", "backend_event", 1),
-        # DeepSeek-V4 speculation with CPU experts: the target forward is already cut at
-        # the declared CPU boundary, so the host reads the controller row and the selected
-        # width once per transaction to pick the next retained graph. All-GPU targets
-        # iterate in the device-controlled parent and never call this.
-        ("src/v2/models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp", "DeepSeekV4DSparkCUDAGeneration::observeTicket", "backend_event", 1),
     ),
     *reviewed(
         "host_result",
+        # A window of the GPU serving session is one captured launch. The host waits once for its
+        # small report (design_continuous_batching_20261201.md, 10.1), never inside the window.
+        ("src/v2/execution/serving/CUDAServingWindowDevice.cpp", "finishWindow", "backend_event", 1),
         # All participant copies/events are enqueued before this terminal-only
         # observation of independent KV positions. The second lexical site is
         # the exceptional-exit RAII fence retaining accepted copy destinations;
@@ -382,12 +380,6 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # controller, then copy only the populated transaction trace. This one
         # additional terminal wait never belongs to generation or dispatch.
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::observeMTPDepthTransactionTraceTerminal", "backend_event", 1),
-        # DeepSeek-V4 CUDA DSpark: the one terminal host boundary per decode
-        # window, after the device-controlled WHILE parent retired. The first
-        # wait reads the fixed controller row and anchor; only an authenticated
-        # retirement admits the second, which reads exactly the new response
-        # interval [first, last). Nothing inside the window waits on the host.
-        ("src/v2/models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp", "DeepSeekV4DSparkCUDAGeneration::observeTerminal", "worker_stream", 2),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp", "DeviceGraphOrchestrator::forwardMTPBatchAndSampleGreedy", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp", "DeviceGraphOrchestrator::forwardMTPBatchFromLastDraftAndSampleGreedy", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorInternal.h", "sampleGreedyCandidateFromTensor", "backend_sync_compute", 2),

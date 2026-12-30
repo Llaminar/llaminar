@@ -26,7 +26,7 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
         const int start = participant * (8 / degree) + std::min(participant, 8 % degree);
         DeepSeekV4AttentionShard local{participant, start, count, 8 * start, 8 * count};
         DeepSeekV4StateLayout state{.window = 128, .csaPoolRows = (context + 3) / 4, .hcaPoolRows = (context + 127) / 128,
-            .indexerScoreRows = 1,
+            .csaBlocks = (context + 3) / 4, .indexerScoreRows = 1,
             .kv = {512, 64}, .indexer = {128, format}};
         auto layout = [&](int ratio, int major = 9, int minor = 0, HopperIngressKernel ingress = HopperIngressKernel::HotBF16,
                           TensorType a = TensorType::BF16, TensorType b = TensorType::BF16, int sms = 132, bool exact = true) {
@@ -70,7 +70,9 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
         EXPECT_EQ(layout(128), dataflow);
         ++state.indexerScoreRows;
         --state.csaPoolRows;
+        --state.csaBlocks;
         EXPECT_FALSE(layout(4));
+        ++state.csaBlocks;
         ++state.csaPoolRows;
         state.indexer.headDim = 64;
         EXPECT_FALSE(layout(4));

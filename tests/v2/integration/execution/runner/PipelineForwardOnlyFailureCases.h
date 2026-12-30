@@ -145,7 +145,6 @@ TEST_P(PipelineForwardOnlyFailure, ForwardedTerminalEnqueueErrorRetiresBeforeRet
     config.max_seq_len = 1024;
     config.prefill_max_bucket_size = 256;
     config.prefix_cache.enabled = false;
-    config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
     RankExecutionPlan plan;
     plan.primary_device = GlobalDeviceAddress::fromLocalDeviceId(stages.back()->primaryDeviceId());
     plan.runtime.max_seq_len = 1024;

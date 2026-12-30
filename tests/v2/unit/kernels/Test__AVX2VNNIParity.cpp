@@ -780,7 +780,8 @@ TEST(CPUNativeQuantisedThreadTotality, PolicyCacheRetainsFullRuntimeRowIdentity)
                             : generated::CPUNativeQuantisedRuntimeISA::AVX2;
                         generated::CPUNativeQuantisedVerifierRowsPolicy expected{};
                         ASSERT_TRUE(generated::selectCPUNativeQuantisedVerifierRowsGeneratedPolicy(
-                            build, runtime, threads, codebook, m, 512, 256, k_tiles, expected));
+                            // Source identities such as Q8_1 (20) run with the policy of their execution codebook.
+                            build, runtime, threads, llaminar2::nativeQuantisedPolicyCodebook(codebook), m, 512, 256, k_tiles, expected));
                         const auto actual = selectVerifierRowsPolicy(
                             packed, m, 512, 256, isa, threads, k_tiles);
                         ASSERT_EQ(actual, verifierRowsPolicyFromGenerated(expected))

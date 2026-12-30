@@ -1311,8 +1311,9 @@ namespace llaminar2
 
         namespace
         {
-            struct SyntheticQwen4ExpFusedGGUFSpec
+            struct SyntheticFusedGGUFSpec
             {
+                std::string architecture = "qwen4exp";
                 bool include_metadata = true;
                 uint64_t hc_attn_rows = 36;
                 uint64_t hc_attn_cols = 128;
@@ -1333,9 +1334,9 @@ namespace llaminar2
                 std::vector<uint8_t> bytes;
             };
 
-            void writeSyntheticQwen4ExpFusedGGUF(
+            void writeSyntheticFusedGGUF(
                 const std::filesystem::path &path,
-                const SyntheticQwen4ExpFusedGGUFSpec &spec,
+                const SyntheticFusedGGUFSpec &spec,
                 std::vector<SyntheticTensorBlob> &out_blobs)
             {
                 auto makeBlob = [](std::string name, uint64_t rows, uint64_t cols, GGUFTensorType type, uint8_t seed) {
@@ -1360,12 +1361,16 @@ namespace llaminar2
                     return blob;
                 };
 
+                const bool hyper_connected = spec.architecture == "qwen4exp";
                 out_blobs.clear();
-                out_blobs.push_back(makeBlob("blk.0.hc_attn_down_inject.weight", spec.hc_attn_rows, spec.hc_attn_cols, GGUFTensorType::Q8_0, 1));
-                out_blobs.push_back(makeBlob("blk.0.hc_ffn_down_inject.weight", spec.hc_ffn_rows, spec.hc_ffn_cols, GGUFTensorType::IQ4_NL, 2));
                 out_blobs.push_back(makeBlob("blk.0.attn_qkv_gate.weight", spec.qkv_gate_rows, spec.qkv_gate_cols, GGUFTensorType::Q8_0, 3));
                 out_blobs.push_back(makeBlob("blk.0.ssm_beta_alpha.weight", spec.beta_alpha_rows, spec.beta_alpha_cols, GGUFTensorType::Q8_0, 4));
-                out_blobs.push_back(makeBlob("blk.0.hc_attn_up.weight", 128, 32, GGUFTensorType::Q8_0, 5));
+                out_blobs.push_back(makeBlob("blk.0.ssm_out.weight", 128, 32, GGUFTensorType::Q8_0, 5));
+                if (hyper_connected)
+                {
+                    out_blobs.push_back(makeBlob("blk.0.hc_attn_down_inject.weight", spec.hc_attn_rows, spec.hc_attn_cols, GGUFTensorType::Q8_0, 1));
+                    out_blobs.push_back(makeBlob("blk.0.hc_ffn_down_inject.weight", spec.hc_ffn_rows, spec.hc_ffn_cols, GGUFTensorType::IQ4_NL, 2));
+                }
                 if (spec.add_colliding_canonical_split)
                 {
                     out_blobs.push_back(makeBlob("blk.0.ssm_beta.weight", 4, 64, GGUFTensorType::Q8_0, 6));
@@ -1376,7 +1381,7 @@ namespace llaminar2
 
                 constexpr uint32_t kTypeUInt32 = 4;
                 constexpr uint32_t kTypeString = 8;
-                const uint64_t kv_count = spec.include_metadata ? 7u : 1u;
+                const uint64_t kv_count = !spec.include_metadata ? 1u : hyper_connected ? 7u : 5u;
 
                 stream.write("GGUF", 4);
                 writeScalar(stream, uint32_t{3});
@@ -1385,7 +1390,7 @@ namespace llaminar2
 
                 writeString(stream, "general.architecture");
                 writeScalar(stream, kTypeString);
-                writeString(stream, "qwen4exp");
+                writeString(stream, spec.architecture);
 
                 if (spec.include_metadata)
                 {
@@ -1396,12 +1401,15 @@ namespace llaminar2
                     };
                     // R=32, B=4 => hc_down+inject = 36 rows
                     // n_k=2, d_k=32, n_v=4, d_v_total=128 => N_qkv=2*2*32+128=256, N_z=128 => qkv_gate=384 rows, beta_alpha=8 rows
-                    writeU32Meta("qwen4exp.hyper_connection.low_rank", 32u);
-                    writeU32Meta("qwen4exp.hyper_connection.count", 4u);
-                    writeU32Meta("qwen4exp.ssm.group_count", 2u);
-                    writeU32Meta("qwen4exp.ssm.state_size", 32u);
-                    writeU32Meta("qwen4exp.ssm.time_step_rank", 4u);
-                    writeU32Meta("qwen4exp.ssm.inner_size", 128u);
+                    if (hyper_connected)
+                    {
+                        writeU32Meta(spec.architecture + ".hyper_connection.low_rank", 32u);
+                        writeU32Meta(spec.architecture + ".hyper_connection.count", 4u);
+                    }
+                    writeU32Meta(spec.architecture + ".ssm.group_count", 2u);
+                    writeU32Meta(spec.architecture + ".ssm.state_size", 32u);
+                    writeU32Meta(spec.architecture + ".ssm.time_step_rank", 4u);
+                    writeU32Meta(spec.architecture + ".ssm.inner_size", 128u);
                 }
 
                 uint64_t running_offset = 0;
@@ -1442,12 +1450,15 @@ namespace llaminar2
             }
         } // namespace
 
-        TEST(ModelLoaderQwen4ExpFusedTensorsTest, NormalizesAllFourFusedTensorsToExactDisjointRowSlices)
+        class ModelLoaderFusedTensorsOfArchitectureTest : public ::testing::TestWithParam<const char *> {};
+
+        TEST_P(ModelLoaderFusedTensorsOfArchitectureTest, NormalizesFusedTensorsToExactDisjointRowSlices)
         {
+            const bool hyper_connected = std::string(GetParam()) == "qwen4exp";
             const auto path = std::filesystem::temp_directory_path() /
-                              "llaminar_qwen4exp_fused_normalize_pos.gguf";
+                              (std::string("llaminar_fused_normalize_pos_") + GetParam() + ".gguf");
             std::vector<SyntheticTensorBlob> blobs;
-            writeSyntheticQwen4ExpFusedGGUF(path, {}, blobs);
+            writeSyntheticFusedGGUF(path, {.architecture = GetParam()}, blobs);
             struct Cleanup { std::filesystem::path p; ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); } } cleanup{path};
 
             auto mpi_ctx = std::make_shared<MPIContext>(0, 1, MPI_COMM_NULL);
@@ -1460,7 +1471,8 @@ namespace llaminar2
             EXPECT_EQ(model.findTensor("blk.0.hc_ffn_down_inject.weight"), nullptr);
             EXPECT_EQ(model.findTensor("blk.0.attn_qkv_gate.weight"), nullptr);
             EXPECT_EQ(model.findTensor("blk.0.ssm_beta_alpha.weight"), nullptr);
-            ASSERT_NE(model.findTensor("blk.0.hc_attn_up.weight"), nullptr);
+            ASSERT_NE(model.findTensor("blk.0.ssm_out.weight"), nullptr);
+            EXPECT_EQ(model.tensors.size(), hyper_connected ? 9u : 5u);
 
             auto verifyPair = [&](const std::string &first_name, uint64_t first_rows,
                                   const std::string &second_name, uint64_t second_rows,
@@ -1486,20 +1498,26 @@ namespace llaminar2
                 EXPECT_EQ(std::memcmp(loaded1->raw_data(), src.bytes.data() + t0->size_bytes, t1->size_bytes), 0);
             };
 
-            verifyPair("blk.0.hc_attn_down.weight", 32, "blk.0.hc_attn_inject.weight", 4, 128, blobs[0]);
-            verifyPair("blk.0.hc_ffn_down.weight", 32, "blk.0.hc_ffn_inject.weight", 4, 128, blobs[1]);
-            verifyPair("blk.0.attn_qkv.weight", 256, "blk.0.attn_gate.weight", 128, 64, blobs[2]);
-            verifyPair("blk.0.ssm_beta.weight", 4, "blk.0.ssm_alpha.weight", 4, 64, blobs[3]);
+            verifyPair("blk.0.attn_qkv.weight", 256, "blk.0.attn_gate.weight", 128, 64, blobs[0]);
+            verifyPair("blk.0.ssm_beta.weight", 4, "blk.0.ssm_alpha.weight", 4, 64, blobs[1]);
+            if (!hyper_connected)
+                return;
+            verifyPair("blk.0.hc_attn_down.weight", 32, "blk.0.hc_attn_inject.weight", 4, 128, blobs[3]);
+            verifyPair("blk.0.hc_ffn_down.weight", 32, "blk.0.hc_ffn_inject.weight", 4, 128, blobs[4]);
         }
 
-        TEST(ModelLoaderQwen4ExpFusedTensorsTest, RejectsInvalidFusedTensorGeometryAndCollisionsFailClosed)
+        INSTANTIATE_TEST_SUITE_P(QwenHybrids, ModelLoaderFusedTensorsOfArchitectureTest,
+                                 ::testing::Values("qwen4exp", "qwen35", "qwen35moe"),
+                                 [](const auto &info) { return std::string(info.param); });
+
+        TEST(ModelLoaderFusedTensorsTest, RejectsInvalidFusedTensorGeometryAndCollisionsFailClosed)
         {
-            auto expectReject = [](const char *tag, const SyntheticQwen4ExpFusedGGUFSpec &spec) {
+            auto expectReject = [](const char *tag, const SyntheticFusedGGUFSpec &spec) {
                 SCOPED_TRACE(tag);
                 const auto path = std::filesystem::temp_directory_path() /
-                                  (std::string("llaminar_qwen4exp_fused_neg_") + tag + ".gguf");
+                                  (std::string("llaminar_fused_neg_") + tag + ".gguf");
                 std::vector<SyntheticTensorBlob> blobs;
-                writeSyntheticQwen4ExpFusedGGUF(path, spec, blobs);
+                writeSyntheticFusedGGUF(path, spec, blobs);
                 struct Cleanup { std::filesystem::path p; ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); } } cleanup{path};
 
                 auto mpi_ctx = std::make_shared<MPIContext>(0, 1, MPI_COMM_NULL);
@@ -1509,22 +1527,24 @@ namespace llaminar2
             };
 
             {
-                SyntheticQwen4ExpFusedGGUFSpec s;
+                SyntheticFusedGGUFSpec s;
                 s.include_metadata = false;
                 expectReject("missing_metadata", s);
+                s.architecture = "qwen35";
+                expectReject("missing_metadata_qwen35", s);
             }
             {
-                SyntheticQwen4ExpFusedGGUFSpec s;
+                SyntheticFusedGGUFSpec s;
                 s.hc_attn_rows = 35; // != 32 + 4
                 expectReject("row_sum_mismatch", s);
             }
             {
-                SyntheticQwen4ExpFusedGGUFSpec s;
+                SyntheticFusedGGUFSpec s;
                 s.qkv_gate_cols = 48; // not divisible by Q8_0 block size 32
                 expectReject("unaligned_cols", s);
             }
             {
-                SyntheticQwen4ExpFusedGGUFSpec s;
+                SyntheticFusedGGUFSpec s;
                 s.add_colliding_canonical_split = true;
                 expectReject("canonical_collision", s);
             }

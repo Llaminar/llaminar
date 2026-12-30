@@ -52,5 +52,7 @@ struct CUDADraftHeadPlane
      * @throws std::invalid_argument For incomplete operands. @throws std::runtime_error When the launch is refused.
      */
     void record(const float *hidden, int rows, float *logits, int processors, void *stream) const;
+    /** @brief Batched projection for @p requests requests x @p proposals rows (strided by @p blockStride in @p hidden, dense [requests*proposals, columns] in @p logits). */
+    void recordBatch(const float *hidden, int requests, int proposals, int blockStride, float *logits, int processors, void *stream) const;
 };
 } // namespace llaminar2::deepseek4

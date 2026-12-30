@@ -27,6 +27,7 @@ namespace llaminar2::deepseek4::decode_flow
      * @brief Scratch of one post-attention row, in this order: codes of the hidden row and of the routed middle rows (bytes), then FP32 words:
      *        their block scales and the gate and up rows of the shared expert.
      */
+    inline constexpr unsigned kMaxServingBodyRows = 32u;
     inline constexpr std::size_t kPostRowHidden = 4096, kPostRowMiddle = 6u * 1024u, kPostRowShared = 1024;
     inline constexpr std::size_t kPostRowScratchBytes = kPostRowHidden + kPostRowMiddle +
         (kPostRowHidden / 32u + kPostRowMiddle / 32u + 2u * kPostRowShared) * sizeof(float);
@@ -45,14 +46,19 @@ namespace llaminar2::deepseek4::decode_flow
      */
     struct PostAttentionRowsSchedule
     {
-        static constexpr unsigned kMaxRows = 6;
+        static constexpr unsigned kMaxRows = 8;
         static constexpr unsigned kGrid = PostAttentionSchedule::kGrid, kStripes = PostAttentionSchedule::kStripes;
         static constexpr unsigned kRouters = PostAttentionSchedule::kRouters, kRowsPerRouter = PostAttentionSchedule::kRowsPerRouter;
         static constexpr unsigned kPackers = PostAttentionSchedule::kPackers, kTiles = PostAttentionSchedule::kTiles;
         static constexpr unsigned kFirstStripe = 1, kFirstRouter = kFirstStripe + kStripes, kFirstSingle = kFirstRouter + kRouters;
         static constexpr unsigned kWorkers = kStripes + kRouters;
-        /** Kinds of single jobs. Block kFirstSingle + kind * kMaxRows + row does job `kind` of `row`. */
-        static constexpr unsigned kRanker = 0, kFirstPacker = 1, kSwiGLU = kFirstPacker + kPackers, kCoefficients = kSwiGLU + 1, kClerk = kCoefficients + 1, kKinds = kClerk + 1;
+        /**
+         * Kinds of single jobs. Block kFirstSingle + kind * kMaxRows + row does job `kind` of `row`.
+         * To fit 8 rows in the 396-block H100 grid (53 single blocks left), kClerk runs on the kRanker block after
+         * Ranked, and kSwiGLU runs on the first kPacker block after Packed.
+         */
+        static constexpr unsigned kRanker = 0, kFirstPacker = 1, kSwiGLU = kFirstPacker, kClerk = kRanker,
+            kCoefficients = kFirstPacker + kPackers, kKinds = kCoefficients + 1;
         static constexpr unsigned kJobsPerRow = 2u * kTiles; ///< Gate and Up half of every tile.
         static_assert(kResidualWorkers * kMaxRows <= kStripes && kFirstSingle + kKinds * kMaxRows <= kGrid);
         static_assert(kWorkers <= kJobsPerRow); // The first half tile of every worker exists with one row already.
@@ -192,8 +198,20 @@ namespace llaminar2::deepseek4::decode_flow
         alignas(128) std::uint8_t limbs[kBlocks][kBytes]; ///< In the order of rows_panel::storeWide().
         alignas(128) float query[1024];                   ///< Query A, normalized for the readers of query B.
     };
+    struct PreAttentionRowArrivals
+    {
+        PreAttentionRowInputs::Arrival arrival[PreAttentionRowInputs::kBlocks];
+    };
+    struct PreAttentionRowScratch
+    {
+        alignas(128) std::uint8_t limbs[PreAttentionRowInputs::kBlocks][PreAttentionRowInputs::kBytes]; ///< In the order of rows_panel::storeWide().
+        alignas(128) float query[1024];                                                                   ///< Query A, normalized for the readers of query B.
+        alignas(128) float extraKept[64][6u * decode_flow::kThreads]; ///< Overflow KeptValues slot for a block's 4th value job when kMaxRows > 6.
+    };
     /** @brief Memory of one row. An allocation for R rows has R banks and then the inputs of R rows; narrower launches use the same places. */
     inline constexpr std::size_t kPreRowBytes = sizeof(PreAttentionBank) + sizeof(PreAttentionRowInputs);
     static_assert(sizeof(PreAttentionBank) % 128u == 0u);
+    static_assert(sizeof(PreAttentionRowArrivals) % 128u == 0u);
+    static_assert(sizeof(PreAttentionRowScratch) % 128u == 0u);
 }
 #undef DSV4_ROWS_HD

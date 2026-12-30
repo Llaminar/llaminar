@@ -355,7 +355,7 @@ TEST(OrchestrationPlanConfig, YamlCarriesModelWorkloadClusterAndCompactTiers)
     const auto config = OrchestrationConfigParser{}.parseYamlString(R"(
 model_path: models/model.gguf
 max_seq_len: 8192
-batch_size: 1
+parallel: 2
 hostfile: cluster.hosts
 mpi_procs: 4
 expert_tiers:
@@ -365,7 +365,7 @@ kv_cache_precision: fp16
 )");
     EXPECT_EQ(config.model_path, "models/model.gguf");
     EXPECT_EQ(config.max_seq_len, 8192);
-    EXPECT_EQ(config.batch_size, 1);
+    EXPECT_EQ(config.parallel, 2);
     EXPECT_EQ(config.hostfile, "cluster.hosts");
     EXPECT_EQ(config.mpi_procs, 4);
     ASSERT_TRUE(config.moe_routed_expert_plan);

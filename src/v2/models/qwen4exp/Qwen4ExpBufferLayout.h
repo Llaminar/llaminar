@@ -30,6 +30,7 @@ struct Qwen4ExpBufferDimensions
     int compute_width = 0; ///< GEMM width, independent of the widened residual trunk.
     int context_tokens = 0; ///< Admitted per-request context capacity.
     int request_capacity = 0; ///< Independent retained request slots; never inferred from row capacity.
+    bool paged_serving_state = false; ///< Index keys lie in serving pages; their banks hold one pool each.
     int flattened_rows = 0; ///< Exact maximum resident graph rows across requests.
     int local_query_heads = 0; ///< Physical participant-local attention heads.
     int retained_mtp_candidate_rows = 0; ///< Canonical flattened verifier envelope; zero omits the retained bank.

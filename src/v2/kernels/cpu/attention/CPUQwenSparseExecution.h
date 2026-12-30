@@ -151,11 +151,12 @@ class Invocation final
 public:
     /** @brief Seal original replay, addresses, exclusions and native program before collective execution.
      * @param p Existing arena/cache-owned public kernel bindings.
+     * @param pagedKeys K of every token in the serving pages of the request, instead of the bank. @param pagedValues Its V.
      * @return Synchronous invocation descriptor, never a capacity/lease or host device-state shadow.
      * @throws std::invalid_argument Before stores for unsupported policy/ISA, malformed
      * replay/ring/selected indices, wrapping metadata or conflicting publications.
      */
-    [[nodiscard]] static Invocation bind(const QwenSparseAttention&p)
+    [[nodiscard]] static Invocation bind(const QwenSparseAttention&p,const CPUPagedRows*pagedKeys=nullptr,const CPUPagedRows*pagedValues=nullptr)
     {
         validateQwenSparseAttentionArithmetic(p.arithmetic,DeviceType::CPU);validateQwenSparseAttention(p);
         const auto isa=activeISALevel();native::requireNativeProgram(isa);
@@ -171,8 +172,12 @@ public:
                p.kv_rotation->total_dim()!=QwenSparseHeadDim||p.kv_rotation->block_dim()!=QwenSparseHeadDim)
                 throw std::invalid_argument("CPU Qwen sparse attention: kv_rotation requires Q16_1 K/V with exact 256-dim rotation");
         }
-        const auto keys=native_bank::Binding::bind(p.kv.keys,detail::BankRole::Key,p.kv_heads,p.token_capacity);
-        const auto values=native_bank::Binding::bind(p.kv.values,detail::BankRole::Value,p.kv_heads,p.token_capacity);
+        const auto bank=[&](const QwenSparseNativeBank&original,detail::BankRole role,const CPUPagedRows*pages) {
+            return pages?native_bank::Binding::bindPages(original,role,p.kv_heads,*pages):
+                native_bank::Binding::bind(original,role,p.kv_heads,p.token_capacity);
+        };
+        const auto keys=bank(p.kv.keys,detail::BankRole::Key,pagedKeys);
+        const auto values=bank(p.kv.values,detail::BankRole::Value,pagedValues);
         const auto rowHeads=std::size_t(p.row_capacity)*p.query_heads;
         const auto output=range(p.output,rowHeads*256);exclude(p,keys,values,output,true);
         if(p.observations)

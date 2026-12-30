@@ -118,7 +118,7 @@ TEST(Test__PrefixMTPConfig, PrefixRestoreDefaultsToBoundedTieredStorage)
     EXPECT_EQ(
         config.prefix_cache.disk_dir,
         (std::filesystem::path(home) / ".llaminar" / "kvcache").string());
-    EXPECT_EQ(config.prefix_cache.terminal_state, PrefixCacheTerminalStateMode::Auto);
+    EXPECT_EQ(config.prefix_cache.terminal_state, PrefixCacheTerminalStateMode::On);
     EXPECT_EQ(config.prefix_cache.moe_policy, PrefixCacheMoEPolicy::PlacementFingerprint);
 
     EXPECT_EQ(config.mtp_activation_policy, MTPActivationPolicy::Automatic);
@@ -567,12 +567,11 @@ TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)
         "--prefix-cache-ram-budget-mb", "2048",
         "--prefix-cache-disk-budget-mb", "512",
         "--prefix-cache-disk-dir", "/tmp/llaminar-prefix",
-        "--prefix-cache-terminal-state", "always",
+        "--prefix-cache-terminal-state", "on",
         "--prefix-cache-moe-policy", "invalidate-on-rebalance",
         "--mtp",
         "--mtp-draft-tokens", "2",
         "--mtp-graph-capacity-draft-tokens", "15",
-        "--mtp-max-request-batch", "4",
         "--mtp-verify-mode", "speculative-sampling",
         "--mtp-sidecar-dense-policy", "tensor-parallel",
         "--mtp-terminal-head-policy", "mirrored-full-vocabulary",
@@ -599,13 +598,12 @@ TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)
     EXPECT_EQ(config.prefix_cache.ram_budget_bytes, 2048ull * 1024ull * 1024ull);
     EXPECT_EQ(config.prefix_cache.disk_budget_bytes, 512ull * 1024ull * 1024ull);
     EXPECT_EQ(config.prefix_cache.disk_dir, "/tmp/llaminar-prefix");
-    EXPECT_EQ(config.prefix_cache.terminal_state, PrefixCacheTerminalStateMode::Always);
+    EXPECT_EQ(config.prefix_cache.terminal_state, PrefixCacheTerminalStateMode::On);
     EXPECT_EQ(config.prefix_cache.moe_policy, PrefixCacheMoEPolicy::InvalidateOnRebalance);
 
     EXPECT_TRUE(config.mtp.enabled);
     EXPECT_EQ(config.mtp.draft_tokens, 2);
     EXPECT_EQ(config.mtp.graph_capacity_draft_tokens, 15);
-    EXPECT_EQ(config.mtp.max_request_batch, 4);
     EXPECT_EQ(config.mtp.verify_mode, MTPVerifyMode::SpeculativeSampling);
     EXPECT_EQ(
         config.mtp.sidecar_dense_policy,
@@ -1049,6 +1047,21 @@ TEST(Test__PrefixMTPConfig, ParserRejectsInvalidPrefixAndMTPEnums)
         auto parser = createOrchestrationConfigParser();
         EXPECT_THROW(parser->parseArgs(args.argc(), args.argv()), std::invalid_argument);
     }
+    for (const char *retired : {"auto", "always"})
+    {
+        // The retired spellings both meant 'on'; they refuse with a pointer.
+        ArgvHelper args({"llaminar2", "--prefix-cache-terminal-state", retired});
+        auto parser = createOrchestrationConfigParser();
+        try
+        {
+            parser->parseArgs(args.argc(), args.argv());
+            ADD_FAILURE() << retired << " must refuse";
+        }
+        catch (const std::invalid_argument &e)
+        {
+            EXPECT_NE(std::string(e.what()).find("'on'"), std::string::npos) << e.what();
+        }
+    }
     {
         ArgvHelper args({"llaminar2", "--prefix-cache-moe-policy", "reuse-anyway"});
         auto parser = createOrchestrationConfigParser();
@@ -1071,11 +1084,6 @@ TEST(Test__PrefixMTPConfig, ParserRejectsInvalidPrefixAndMTPEnums)
     }
     {
         ArgvHelper args({"llaminar2", "--mtp-initial-draft-tokens", "-1"});
-        auto parser = createOrchestrationConfigParser();
-        EXPECT_THROW(parser->parseArgs(args.argc(), args.argv()), std::invalid_argument);
-    }
-    {
-        ArgvHelper args({"llaminar2", "--mtp-max-request-batch", "0"});
         auto parser = createOrchestrationConfigParser();
         EXPECT_THROW(parser->parseArgs(args.argc(), args.argv()), std::invalid_argument);
     }
@@ -1120,7 +1128,6 @@ mtp:
   enabled: true
   draft_tokens: 3
   graph_capacity_draft_tokens: 15
-  max_request_batch: 2
   verify_mode: greedy
   terminal_head_policy: mirrored-full-vocabulary
   require_terminal_hidden_for_full_hit: false
@@ -1153,7 +1160,6 @@ mtp:
     EXPECT_TRUE(config.mtp.enabled);
     EXPECT_EQ(config.mtp.draft_tokens, 3);
     EXPECT_EQ(config.mtp.graph_capacity_draft_tokens, 15);
-    EXPECT_EQ(config.mtp.max_request_batch, 2);
     EXPECT_EQ(config.mtp.verify_mode, MTPVerifyMode::Greedy);
     EXPECT_EQ(
         config.mtp.terminal_head_policy,
@@ -1183,7 +1189,7 @@ TEST(Test__PrefixMTPConfig, RuntimeConfigSurvivesPlanRunnerAndGraphCopies)
     source.prefix_cache.device_budget_bytes = 77;
     source.prefix_cache.disk_budget_bytes = 55;
     source.prefix_cache.disk_dir = "/tmp/unit-prefix";
-    source.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Always;
+    source.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
     source.prefix_cache.moe_policy = PrefixCacheMoEPolicy::InvalidateOnRebalance;
     source.mtp.enabled = true;
     source.mtp.draft_tokens = 2;
@@ -1232,7 +1238,7 @@ TEST(Test__PrefixMTPConfig, RuntimeConfigSurvivesPlanRunnerAndGraphCopies)
     EXPECT_EQ(graph_config.prefix_cache.device_budget_bytes, 77u);
     EXPECT_EQ(graph_config.prefix_cache.disk_budget_bytes, 55u);
     EXPECT_EQ(graph_config.prefix_cache.disk_dir, "/tmp/unit-prefix");
-    EXPECT_EQ(graph_config.prefix_cache.terminal_state, PrefixCacheTerminalStateMode::Always);
+    EXPECT_EQ(graph_config.prefix_cache.terminal_state, PrefixCacheTerminalStateMode::On);
     EXPECT_EQ(graph_config.prefix_cache.moe_policy, PrefixCacheMoEPolicy::InvalidateOnRebalance);
 
     EXPECT_TRUE(graph_config.mtp.enabled);
@@ -1259,7 +1265,7 @@ TEST(Test__PrefixMTPConfig, ExplanationIncludesResolvedPrefixCacheAndMTPSettings
     config.prefix_cache.device_budget_bytes = 77;
     config.prefix_cache.disk_budget_bytes = 55;
     config.prefix_cache.disk_dir = "/tmp/unit-prefix";
-    config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Always;
+    config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
     config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::InvalidateOnRebalance;
     config.mtp.enabled = true;
     config.mtp.draft_tokens = 2;
@@ -1283,7 +1289,7 @@ TEST(Test__PrefixMTPConfig, ExplanationIncludesResolvedPrefixCacheAndMTPSettings
     EXPECT_NE(explanation.find("device_budget_bytes: 77"), std::string::npos);
     EXPECT_NE(explanation.find("disk_budget_bytes: 55"), std::string::npos);
     EXPECT_NE(explanation.find("disk_dir: /tmp/unit-prefix"), std::string::npos);
-    EXPECT_NE(explanation.find("terminal_state: always"), std::string::npos);
+    EXPECT_NE(explanation.find("terminal_state: on"), std::string::npos);
     EXPECT_NE(explanation.find("moe_policy: invalidate-on-rebalance"), std::string::npos);
     EXPECT_NE(explanation.find("mtp:"), std::string::npos);
     EXPECT_NE(explanation.find("draft_tokens: 2"), std::string::npos);

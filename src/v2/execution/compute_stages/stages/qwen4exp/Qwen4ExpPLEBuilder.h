@@ -48,6 +48,12 @@ struct Qwen4ExpPLEWeights
     Qwen4ExpPreparedProjection key,value;
     Qwen4ExpImmutableWeightBinding keyNorm,queryNorm,convolutionNorm,convolution;
 };
+/** @brief What one request of a serving step remembers of its earlier rows. */
+struct Qwen4ExpPLERequestHistory
+{
+    Qwen4ExpIntBinding tokens;
+    Qwen4ExpFloatBinding convolution;
+};
 /** @brief All scratch and immutable request history comes from the admitted arena. */
 struct Qwen4ExpPLEBuffers
 {
@@ -55,6 +61,8 @@ struct Qwen4ExpPLEBuffers
     Qwen4ExpIntBinding priorTokens,ids;
     Qwen4ExpFloatBinding embedding,key,value,query,gated,normalized;
     Qwen4ExpFloatBinding priorConvolution,trunk;
+    /** The requests of a serving step in row order, with the same number of rows each. Empty: one request, with the prior banks above. */
+    std::vector<Qwen4ExpPLERequestHistory> requests;
 };
 /** @brief Exact original split-native source domain, canonical controller and token-count authority. */
 struct Qwen4ExpPooledLookupStorage {

@@ -59,6 +59,9 @@ public:
         DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed, int members = 1,
         DeepSeekV4VerifierRows rows = DeepSeekV4VerifierRows::TentativeBanks, int member = 0);
 
+    /** @return Paged GPU serving is the sole DeepSeek-V4 CUDA DSpark path. */
+    [[nodiscard]] static constexpr bool serving() noexcept { return true; }
+
     /** @return Participants of the target's local tensor-parallel domain; 1 for a whole target. */
     [[nodiscard]] int members() const noexcept { return members_; }
     /** @return Frozen allocator identity, including original MPI rank. */

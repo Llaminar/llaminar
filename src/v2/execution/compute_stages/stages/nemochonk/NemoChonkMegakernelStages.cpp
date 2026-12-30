@@ -4,6 +4,7 @@
  *        cooperative megakernels (GDP, MQA+DSA, FFN/MoE, Head/MTP).
  */
 #include "NemoChonkMegakernelStages.h"
+#include "../PooledKVBlockForward.h"
 
 #include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
 #ifdef HAVE_CUDA
@@ -278,10 +279,18 @@ namespace llaminar2
         const std::size_t conv_stride = 3 * local_ch;
         const std::size_t ssm_stride = static_cast<std::size_t>(params_.h_local) * params_.d_k * params_.d_v;
 
-        inv_.conv_state = resolveMutableFloatPtr(params_.conv_state, dev) +
-                          static_cast<std::size_t>(params_.gdp_layer_ordinal) * conv_stride;
-        inv_.ssm_state = resolveMutableFloatPtr(params_.ssm_state, dev) +
-                         static_cast<std::size_t>(params_.gdp_layer_ordinal) * ssm_stride;
+        if (params_.requests.empty())
+        {
+            inv_.conv_state = resolveMutableFloatPtr(params_.conv_state, dev) +
+                              static_cast<std::size_t>(params_.gdp_layer_ordinal) * conv_stride;
+            inv_.ssm_state = resolveMutableFloatPtr(params_.ssm_state, dev) +
+                             static_cast<std::size_t>(params_.gdp_layer_ordinal) * ssm_stride;
+        }
+        else
+        {
+            inv_.conv_state = params_.requests.front().conv_state;
+            inv_.ssm_state = params_.requests.front().ssm_state;
+        }
         if (params_.save_mtp_snapshot && params_.conv_snapshot && params_.ssm_snapshot)
         {
             const std::size_t slots = static_cast<std::size_t>(std::max(1, params_.snapshot_slots));
@@ -331,6 +340,33 @@ namespace llaminar2
         mixHash(h, static_cast<std::uint64_t>(params_.prev_epilogue.kind));
         mixHash(h, static_cast<std::uint64_t>(params_.save_mtp_snapshot ? 1 : 0));
         return h;
+    }
+
+    bool NemoChonkGDPMegakernelStage::planCPUVerifierStateRestoreRows(
+        const int *rows, int requests, std::vector<CPUVerifierStateRestorePlan> &plans)
+    {
+        if (!device().is_cpu() || !params_.save_mtp_snapshot || !rows || requests <= 0 ||
+            static_cast<std::size_t>(requests) != std::max<std::size_t>(1, params_.requests.size()))
+            return false;
+        if (!bound_) bindInvocation();
+        if (!inv_.save_mtp_snapshot || !inv_.conv_state || !inv_.ssm_state) return false;
+        const std::size_t q_dim = static_cast<std::size_t>(params_.h_local) * params_.d_k;
+        const std::size_t v_dim = static_cast<std::size_t>(params_.h_local) * params_.d_v;
+        // Every request gets the state after its last accepted row.
+        for (int request = 0; request < requests; ++request)
+        {
+            const auto *own = params_.requests.empty() ? nullptr : &params_.requests[static_cast<std::size_t>(request)];
+            const int first = own ? own->first_row : 0, count = own ? own->rows : params_.max_rows, row = rows[request];
+            if (row < 0) continue;
+            if (row < first || row >= first + count) return false;
+            const auto copy = [&](float *live, const float *saved, std::size_t floats) {
+                plans.push_back({.status = CPUVerifierStateRestorePlanStatus::Ready, .destination = live,
+                                 .source = saved + static_cast<std::size_t>(row) * floats, .bytes = floats * sizeof(float)});
+            };
+            copy(own ? own->conv_state : inv_.conv_state, inv_.conv_snapshot, 3 * (q_dim + 3 * (q_dim + v_dim)));
+            copy(own ? own->ssm_state : inv_.ssm_state, inv_.ssm_snapshot, q_dim * static_cast<std::size_t>(params_.d_v));
+        }
+        return true;
     }
 
     bool NemoChonkGDPMegakernelStage::restoreVerifierStateCaptureRow(int row, void *stream)
@@ -435,7 +471,8 @@ namespace llaminar2
             bindInvocation();
         if (ctx->backendType() == ComputeBackendType::CPU)
         {
-            cpu::nemochonk::executeGDP(inv_);
+            if (params_.requests.empty()) cpu::nemochonk::executeGDP(inv_);
+            else cpu::nemochonk::executeGDP(inv_, params_.requests);
             return true;
         }
 #ifdef HAVE_CUDA
@@ -508,6 +545,8 @@ namespace llaminar2
         inv_.idx_k = resolveNemoChonkMatrixDesc(params_.idx_k, params_.prepared_store, dev);
         inv_.idx_proj = resolveNemoChonkMatrixDesc(params_.idx_proj, params_.prepared_store, dev);
 
+        if (params_.seats.empty())
+        {
         const std::size_t kv_layer_stride = static_cast<std::size_t>(params_.max_seq_len) * params_.head_dim;
         const std::size_t idx_layer_stride = static_cast<std::size_t>(params_.max_seq_len) * params_.idx_dim;
         inv_.kv_k_cache = resolveMutableFloatPtr(params_.kv_k_cache, dev) +
@@ -516,6 +555,7 @@ namespace llaminar2
                           static_cast<std::size_t>(params_.mqa_layer_ordinal) * kv_layer_stride;
         inv_.idx_k_cache = resolveMutableFloatPtr(params_.idx_k_cache, dev) +
                            static_cast<std::size_t>(params_.mqa_layer_ordinal) * idx_layer_stride;
+        }
 
         inv_.d_model = params_.d_model;
         inv_.local_q_heads = params_.local_q_heads;
@@ -579,7 +619,30 @@ namespace llaminar2
             bindInvocation();
         if (ctx->backendType() == ComputeBackendType::CPU)
         {
-            cpu::nemochonk::executeMQADSA(inv_);
+            if (params_.seats.empty())
+            {
+                cpu::nemochonk::executeMQADSA(inv_);
+                return true;
+            }
+            const PhysicalPagePool::FrameSection keys_values{static_cast<std::size_t>(params_.section)};
+            const PhysicalPagePool::FrameSection index{keys_values.index + 1};
+            const int rows = params_.max_rows / static_cast<int>(params_.seats.size());
+            const auto width = static_cast<std::size_t>(params_.head_dim) * sizeof(float);
+            std::vector<cpu::nemochonk::MQARequest> requests;
+            for (auto *seat : params_.seats)
+            {
+                const auto kv = seat->openRows(keys_values);
+                requests.push_back({.first_row = static_cast<int>(requests.size()) * rows, .rows = rows,
+                    .key = kv.part(0, width), .value = kv.part(width, width), .index = seat->openRows(index)});
+                if (kv.rows() - kv.firstFresh() != rows)
+                    throw std::logic_error("NemoChonk serving seats and graph rows disagree");
+            }
+            cpu::nemochonk::executeMQADSA(inv_, requests);
+            for (auto *seat : params_.seats)
+            {
+                seat->completeRows(keys_values);
+                seat->completeRows(index);
+            }
             return true;
         }
 #ifdef HAVE_CUDA

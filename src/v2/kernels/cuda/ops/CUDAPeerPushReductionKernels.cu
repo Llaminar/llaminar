@@ -2291,7 +2291,13 @@ namespace llaminar2
         if (a > UINTPTR_MAX - elements * sizeof(float) || b > UINTPTR_MAX - elements * sizeof(float) ||
             (a != b && a < b + elements * sizeof(float) && b < a + elements * sizeof(float)))
             return false;
-        const std::size_t needed_blocks = PeerPushLayout::blocksFor(elements);
+        // A bulk block carries twice the values of a packet block. With a live count the kernel chooses between the two paths on
+        // the device, and the packet path does not loop: the grid must then hold the largest payload of that path as well.
+        constexpr std::size_t kBulkBlockValues = 2u * PeerPushLayout::elements_per_block;
+        const bool bulk = elements >= kBulk128MinFP16Elements;
+        const std::size_t bulk_blocks = (elements + kBulkBlockValues - 1u) / kBulkBlockValues;
+        const std::size_t packet_blocks = PeerPushLayout::blocksFor(bulk ? kBulk128MinFP16Elements - 1u : elements);
+        const std::size_t needed_blocks = !bulk || (live_rows && packet_blocks > bulk_blocks) ? packet_blocks : bulk_blocks;
         const std::size_t grid = (needed_blocks < binding.layout.blocks) ? needed_blocks : binding.layout.blocks;
         cudaPeerPushFP32ViaFP16Kernel<<<dim3(grid),
             dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(

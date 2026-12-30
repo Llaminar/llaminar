@@ -241,6 +241,25 @@ namespace llaminar2
         bool isBound() const noexcept { return allocation_ != nullptr; }
         const DeviceId &sourceDevice() const noexcept { return source_device_; }
         size_t allocationBytes() const noexcept { return allocation_bytes_; }
+        /**
+         * @brief Host address of the isolated GPU-to-host publication word.
+         *
+         * Read-only diagnostic observation, not an authority: the returned
+         * pointer conveys no ownership, no lifetime and no write right. The
+         * publication cache line stays owned by @ref publication_region_
+         * exactly as before; layout proofs (for example proving the word
+         * lies outside a protected payload interior) need the actual address
+         * rather than a geometric inference about it. The observation never
+         * mutates state and is stable for the bound ticket's lifetime.
+         *
+         * @return Non-owning address of byte zero of the publication region,
+         *     or nullptr for declaration-only and host-owned CPU tickets,
+         *     which have no mapped publication word.
+         */
+        [[nodiscard]] const void *publicationTimelineAddress() const noexcept
+        {
+            return publication_timeline_;
+        }
         /** @return The physical ticket; declaration-only access is a fatal contract error. */
         MoEOverlayDispatchTicket &ticket();
         /** @return The physical ticket; declaration-only access is a fatal contract error. */
@@ -306,11 +325,28 @@ namespace llaminar2
             void *stream,
             std::string *error = nullptr) noexcept;
 
+        /** @brief Result of one non-blocking poll of a captured mapped publication word. */
+        enum class CapturedPublicationPollStatus : std::uint8_t
+        {
+            Pending,   ///< Producer has not yet system-released the ticket for this replay.
+            Published, ///< Payload is visible (or the ticket is CPU-sourced).
+            Error,     ///< Invalid contract or publication timeline exceeded its fixed replay value.
+        };
+
         /**
-         * @brief Acquire the exact captured payload publication on the host.
+         * @brief Non-blockingly inspect a captured mapped publication edge.
          *
-         * This bounded wait observes only the isolated timeline word. It never
-         * synchronizes a GPU stream or device, so later GPU work remains
+         * Intended for cooperative host poll loops (such as interleaving
+         * hosted CPU expert service with round-robin GPU serving window polling)
+         * without blocking the caller thread.
+         *
+         * @param error Optional protocol diagnostic populated only on @c Error.
+         * @return Current publication state.
+         */
+        [[nodiscard]] CapturedPublicationPollStatus pollCapturedPublication(std::string *error = nullptr) const noexcept;
+
+        /**
+         * @brief Wait for a captured mapped publication edge to become visible
          * concurrent with CPU expert execution.
          *
          * @param error Optional timeout or protocol diagnostic.

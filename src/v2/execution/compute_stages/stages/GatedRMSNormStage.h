@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "../ActivationQ8ProducerStage.h"
 #include "../IComputeStage.h"
 #include "../StageParamsBase.h"
 #include "../../../memory/BufferId.h"
@@ -32,7 +33,7 @@ namespace llaminar2
      *
      * When subtract_one=true, gamma_effective = 1.0 + gamma_stored.
      */
-    class GatedRMSNormStage : public IComputeStage
+    class GatedRMSNormStage : public IComputeStage, public ActivationQ8ProducerStage
     {
     public:
         struct Params
@@ -46,6 +47,10 @@ namespace llaminar2
 
             float eps = 1e-6f;         ///< Epsilon for numerical stability
             bool subtract_one = false; ///< gamma_effective = 1.0 + gamma_stored
+
+            /// Also write the output as INT8 blocks for the quantized projection right after this
+            /// stage. CUDA prefill only; the FP32 output does not change.
+            bool publish_q8 = false;
             int seq_len = 0;           ///< Explicit sequence length
             int feature_dim = 0;       ///< Active row width when the backing buffer is wider
 
@@ -82,6 +87,9 @@ namespace llaminar2
                        ? CPURetainedTeamMode::CollectiveTeam
                        : CPURetainedTeamMode::None;
         }
+
+        /** @return Whether the recorded kernel also writes INT8 rows. */
+        uint64_t graphCaptureVariantSignature() const override { return publishes() ? 0x5138524f57530001ull : 0u; }
 
         const Params &getParams() const { return params_; }
 

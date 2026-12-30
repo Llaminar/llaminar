@@ -43,6 +43,7 @@ namespace llaminar2
      * @param model_ctx Already loaded, rank-owned model authority.
      * @param mpi_ctx Exact world context retained by the enclosing runner.
      * @param stage_bindings Every actual local expert stage, already jointly admitted; empty for dense models.
+     * @param packed_cpu_serving_kv This rank's admitted serving pool, or null without one.
      * @return Global graph with participant-local stages and explicit transfers.
      * @throws std::invalid_argument for incomplete construction dependencies.
      * @throws std::runtime_error for invalid topology or stage construction.
@@ -55,5 +56,6 @@ namespace llaminar2
         const std::shared_ptr<ModelContext> &model_ctx,
         const std::shared_ptr<IMPIContext> &mpi_ctx,
         std::span<const std::shared_ptr<const MoEOverlayPipelineStageBinding>> stage_bindings = {},
-        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_local_tp_contexts = nullptr);
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_local_tp_contexts = nullptr,
+        std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv = nullptr);
 }

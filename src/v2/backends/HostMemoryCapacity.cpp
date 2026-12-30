@@ -219,6 +219,11 @@ namespace llaminar2
         if (observation.valid())
             return observation;
 
+        // A kernel without NUMA support exposes no node directory at all: the
+        // single implicit node 0 owns the whole machine's memory.
+        if (nonNUMAKernelSingleNode(numa_node))
+            return observeSystemMemoryCapacity();
+
         if (numa_available() < 0)
             return {};
         long long free_bytes = 0;

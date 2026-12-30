@@ -4,7 +4,8 @@
  *
  * Unlike the grouped verifier operands (DeepSeekV4VerifierSparseAttention.h and its neighbours) nothing here is tentative: every row
  * writes the ring, the pools and the carries of the layer as a decode step does, and DeepSeekV4VerifierUndo.h restores what rows that
- * are not committed replaced. Activations are [rows, width] banks; row r of each belongs to the row at position positions[r].
+ * are not committed replaced. For rows of different requests all committed addresses are null: their state is that of their seats
+ * (PreAttentionSeats). Activations are [rows, width] banks; row r of each belongs to the row at position positions[r].
  */
 #pragma once
 

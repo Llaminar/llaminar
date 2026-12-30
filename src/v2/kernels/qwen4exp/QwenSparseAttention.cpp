@@ -171,14 +171,14 @@ void validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode mode)
     }
     throw std::invalid_argument("QSA decode screening mode is unknown");
 }
-void validateQwenSparseIndexer(const QwenSparseIndexer &p)
+void validateQwenSparseIndexer(const QwenSparseIndexer &p, bool paged_pools)
 {
     const bool noRanking = p.query_demand == QwenSparseQueryDemand::ProvenNoRanking;
     validateQwenSparseSelection(p);
     validateQwenSparseDecodeScreenMode(p.decode_screen_mode);
     if(p.transaction_prior && (p.replay!=&p.transaction_prior->replay || p.partial_keys!=p.transaction_prior->partial))
         throw std::invalid_argument("QSA indexer immutable prior codec does not own its replay and raw tail");
-    if (!p.replay || !p.raw_keys || !p.partial_keys || !p.pooled_keys || !p.key_norm ||
+    if (!p.replay || !p.raw_keys || !p.partial_keys || !p.pooled_keys == !paged_pools || !p.key_norm ||
         !p.selected || !p.selected_count ||
         (!noRanking && (!p.query || !p.query_norm || !p.prepared_query || !p.scores)))
         throw std::invalid_argument("Qwen sparse indexer: every persistent binding is required");
@@ -214,7 +214,7 @@ void validateQwenSparseIndexer(const QwenSparseIndexer &p)
         std::size_t(p.position_capacity)>SIZE_MAX/std::size_t(p.rotary_dim/2))
         throw std::invalid_argument("QSA preparation element-count product overflows");
     const auto queries=noRanking ? Span{0,0} : span(p.prepared_query,rows*512,sizeof(float));
-    const auto pools=span(p.pooled_keys,std::size_t(p.block_capacity)*128,sizeof(float));
+    const auto pools=paged_pools ? Span{0,0} : span(p.pooled_keys,std::size_t(p.block_capacity)*128,sizeof(float));
     if(overlaps(queries,pools))throw std::invalid_argument("QSA concurrent preparation outputs overlap");
     const Span query_reads[]{noRanking ? Span{0,0} : span(p.query,rows*512,sizeof(float)),
         noRanking ? Span{0,0} : span(p.query_norm,128,sizeof(float))};

@@ -84,6 +84,9 @@ namespace llaminar2
                     "Apply the result with: llaminar2 serve --config plan.json");
                 return 0;
             }
+            // A plan is applied by serve: price a serving session with the same request slots. The command that applies it sets its own mode.
+            request.local_requests = true;
+            request.bindParallelToRunner(/*planning=*/true);
             const auto errors = request.validate();
             if (!errors.empty())
             {

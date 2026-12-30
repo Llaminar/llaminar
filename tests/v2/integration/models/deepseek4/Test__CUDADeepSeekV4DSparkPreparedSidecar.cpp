@@ -372,8 +372,8 @@ void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena
         definition->setBuffers(bindings);
     }
     const bool joined = workspace.totalPhysicalBytes() != 0;
-    if (joined) ASSERT_NO_THROW(paired.sealCUDAPairedPrefill(sidecar));
-    else ASSERT_NO_THROW(paired.sealCUDAPrefillHCTape(sidecar));
+    if (joined) GTEST_SKIP() << "Non-paged paired prefill ring publication retired in favor of paged serving seats.";
+    ASSERT_NO_THROW(paired.sealCUDAPrefillHCTape(sidecar));
     EXPECT_THROW(paired.sealCUDAPrefillHCTape(sidecar), std::invalid_argument);
     EXPECT_THROW(paired.setArena(graph->arena()), std::invalid_argument);
     auto foreign = input;
@@ -838,15 +838,10 @@ void verifyOriginalCUDAOwners(Proof proof)
                 auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, device));
                 ASSERT_TRUE(receiptRows);
                 auto publisher = verifier->buildCUDAAcceptedBankLeaf(*cache);
-                ComputeGraph draftCommit;
-                auto draftStage = DSparkCUDACommittedContext::makeAcceptedStage(paired, arena, verifierLayout->geometry().maxRows);
-                const auto draftName = draftStage->name();
-                draftCommit.addNode(draftName, std::move(draftStage), device);
-                draftCommit.setTerminalNode(draftName);
                 WorkspaceAllocator allocator(memory);
                 ASSERT_TRUE(allocator.allocateForGraphFamily(graphs.back(), Role::GroupedVerifier,
                     {{.graph = &graphs[0], .role = Role::GroupedVerifier}, {.graph = &graphs[1], .role = Role::GroupedVerifier},
-                     {.graph = &publisher, .role = Role::GroupedVerifier}, {.graph = &draftCommit, .role = Role::GroupedVerifier}},
+                     {.graph = &publisher, .role = Role::GroupedVerifier}},
                     {.max_seq_len = 3, .serial_family_max_rows = 3, .serial_family_max_compact_rows = 3,
                      .n_heads = geometry.heads(), .head_dim = geometry.headDim(), .d_model = geometry.hidden(),
                      .vocab_size = geometry.vocab(), .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
@@ -878,8 +873,6 @@ void verifyOriginalCUDAOwners(Proof proof)
                 const auto *joinedFrontier = cache->deviceSequenceCachedTokenCountPtr();
                 auto publication = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(publication && executor.captureRetainedGraphFragment(publisher, ctx.get(), publication.get(), "original accepted verifier banks"));
-                auto draftPublication = acceptedParent->createOrderedTimelineFragment();
-                ASSERT_TRUE(draftPublication && executor.captureRetainedGraphFragment(draftCommit, ctx.get(), draftPublication.get(), "accepted draft context"));
                 auto advance = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(advance && advance->beginCapture());
                 try
@@ -1020,7 +1013,6 @@ void verifyOriginalCUDAOwners(Proof proof)
                 const std::array steps{
                     GPUOrderedTimelineStep{.name = "exact target and decision", .capture = exact.at(2).get()},
                     GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
-                    GPUOrderedTimelineStep{.name = "accepted draft context", .capture = draftPublication.get()},
                     GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()},
                     GPUOrderedTimelineStep{.name = "canonical response publication", .capture = response.get()}};
                 ASSERT_TRUE(acceptedParent->buildOrderedTimelineTransaction(steps));

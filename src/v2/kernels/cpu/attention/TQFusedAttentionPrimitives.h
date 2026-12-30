@@ -118,7 +118,7 @@ namespace llaminar2
         const uint8_t *indices = tq8_block + 8;
         float dot = 0.0f;
         for (int i = 0; i < head_dim; ++i)
-            dot += Q_rot[i] * TQ8_CENTROIDS[indices[i]];
+            dot = std::fma(Q_rot[i], TQ8_CENTROIDS[indices[i]], dot);
         return dot * source_norm;
     }
 
@@ -153,7 +153,7 @@ namespace llaminar2
         }
         float dot = avx2::hsum_ps(acc);
         for (; i < head_dim; ++i)
-            dot += Q_rot[i] * TQ8_CENTROIDS[indices[i]];
+            dot = std::fma(Q_rot[i], TQ8_CENTROIDS[indices[i]], dot);
         return dot * source_norm;
     }
 #endif
@@ -189,7 +189,7 @@ namespace llaminar2
         }
         float dot = _mm512_reduce_add_ps(acc);
         for (; i < head_dim; ++i)
-            dot += Q_rot[i] * TQ8_CENTROIDS[indices[i]];
+            dot = std::fma(Q_rot[i], TQ8_CENTROIDS[indices[i]], dot);
         return dot * source_norm;
     }
 #endif
@@ -240,7 +240,7 @@ namespace llaminar2
                 const uint8_t centroid =
                     low_indices[lane] |
                     static_cast<uint8_t>(high_indices[lane] << 3);
-                dot += Q_rot[i + lane] * TQ4_CENTROIDS[centroid];
+                dot = std::fma(Q_rot[i + lane], TQ4_CENTROIDS[centroid], dot);
             }
         }
         return dot * source_norm;
@@ -362,7 +362,7 @@ namespace llaminar2
                 const uint8_t centroid =
                     low_indices[lane] |
                     static_cast<uint8_t>(high_indices[lane] << 3);
-                dot += Q_rot[i + lane] * TQ4_CENTROIDS[centroid];
+                dot = std::fma(Q_rot[i + lane], TQ4_CENTROIDS[centroid], dot);
             }
         }
         return dot * source_norm;
@@ -403,7 +403,7 @@ namespace llaminar2
         const float combined_weight = weight * reconstruction_norm;
         const uint8_t *indices = tq8_block + 8;
         for (int i = 0; i < head_dim; ++i)
-            accum[i] += combined_weight * TQ8_CENTROIDS[indices[i]];
+            accum[i] = std::fma(combined_weight, TQ8_CENTROIDS[indices[i]], accum[i]);
     }
 
 #if defined(__AVX2__)
@@ -439,7 +439,7 @@ namespace llaminar2
                 _mm256_fmadd_ps(centroids, weighted_norm, previous));
         }
         for (; i < head_dim; ++i)
-            accum[i] += weight * reconstruction_norm * TQ8_CENTROIDS[indices[i]];
+            accum[i] = std::fma(weight * reconstruction_norm, TQ8_CENTROIDS[indices[i]], accum[i]);
     }
 #endif
 
@@ -476,7 +476,7 @@ namespace llaminar2
                 _mm512_fmadd_ps(centroids, weighted_norm, previous));
         }
         for (; i < head_dim; ++i)
-            accum[i] += weight * reconstruction_norm * TQ8_CENTROIDS[indices[i]];
+            accum[i] = std::fma(weight * reconstruction_norm, TQ8_CENTROIDS[indices[i]], accum[i]);
     }
 #endif
 
@@ -540,7 +540,7 @@ namespace llaminar2
             for (int j = 0; j < 8; ++j)
             {
                 const uint8_t idx4 = idx8[j] | static_cast<uint8_t>(hb[j] << 3);
-                accum[i + j] += combined_weight * TQ4_CENTROIDS[idx4];
+                accum[i + j] = std::fma(combined_weight, TQ4_CENTROIDS[idx4], accum[i + j]);
             }
         }
     }

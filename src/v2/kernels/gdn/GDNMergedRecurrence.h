@@ -39,6 +39,7 @@ struct MergedRecurrenceInput final
     int snapshot_stride_floats; ///< Admitted snapshot row stride.
     int max_snapshot_rows; ///< Admitted physical snapshot row capacity.
     GDNRecurrenceStateLayout recurrence_layout=GDNRecurrenceStateLayout::KeyMajorValueContiguous; ///< One immutable physical state-bank authority.
+    float *trace=nullptr; ///< A serving body with drafts: what each row does to the state, which stays as it is. See ServingDraftTypes.h.
 
     /**
      * @brief Prove original merged reads and output writes have disjoint physical bytes.

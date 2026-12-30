@@ -9,7 +9,6 @@
 
 #include "app/modes/InteractiveChatMode.h"
 #include "app/AppContext.h"
-#include "app/InferenceRunnerAdapter.h"
 #include "utils/Logger.h"
 #include "utils/ChatUI.h"
 
@@ -81,8 +80,7 @@ namespace llaminar2
             chat_config.top_k = config.top_k;
             chat_config.top_p = config.top_p;
 
-            auto adapter = std::make_shared<InferenceRunnerAdapter>(runner.get());
-            ChatUI chat_ui(tokenizer, adapter, chat_config);
+            ChatUI chat_ui(tokenizer, *runner, chat_config);
             int result = chat_ui.run();
 
             // Release followers from the coordinated command loop.

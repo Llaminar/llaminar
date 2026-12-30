@@ -181,6 +181,60 @@
         "reason": "DeepSeek-V4 persistent prefill post-attention, draft-post and attention-ingress megakernels; each entry carries the complete routed and shared codebook set (measured sm_90 max 847.50 KB, sm_80/86/89 max 748.88 KB, sm_120/121 max 818.50 KB, 0 B private)."
       },
       {
+        "pattern": "CUDADeepSeekV4PreAttentionRowsFlow.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "SM90 multi-row pre-attention dataflow split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
+        "pattern": "CUDADeepSeekV4NativeAttention.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "Counted/decode attention, pre-sum and single-row pre-attention dataflow split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
+        "pattern": "CUDADeepSeekV4PrefillGridControl.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "Dense TP prefill grid-control selectors split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
+        "pattern": "CUDADeepSeekV4DecodeIngress.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "Fixed-row cooperative decode ingress split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
+        "pattern": "CUDADeepSeekV4PrefillIngress.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "Counted/draft/verifier prefill ingress split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
+        "pattern": "CUDADeepSeekV4VerifierPreSum.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "Verifier first-half persistent pre-sum split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
+        "pattern": "CUDADeepSeekV4PrefillPostAttentionProgram.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "Counted prefill post-attention and partial projection split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
+        "pattern": "CUDADeepSeekV4DraftPostAttention.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "Static DSpark draft post-attention split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
+        "pattern": "CUDADeepSeekV4PackedDecodePostAttention.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "Decode post-attention and multi-row post host binder split from CUDADeepSeekV4Kernels.cu."
+      },
+      {
         "pattern": "CUDADeepSeekV4PrefillIngressHopper.cu",
         "max_text_bytes": 655360,
         "forbid_private_memory": true,

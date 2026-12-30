@@ -6,9 +6,11 @@
  */
 
 #include "Sampler.h"
+#include "kernels/common/ServingPenaltyRules.h"
 #include "kernels/cpu/sampling/CPUSamplerPrimitives.h"
 #include "kernels/common/SamplingMath.h"
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 
 namespace llaminar2
@@ -30,6 +32,47 @@ namespace llaminar2
         {
             rng_.seed(seed);
         }
+    }
+
+    Sampler::State Sampler::exportState() const
+    {
+        State state;
+        // Serialize the exact std::mt19937 engine words (state AND position)
+        // verbatim; restoring through operator>> reproduces the exact draw
+        // position, including any partially-consumed stream.
+        std::stringstream stream;
+        stream << rng_;
+        std::uint32_t word;
+        while (stream >> word)
+            state.engine_words.push_back(word);
+        state.token_counts.reserve(token_counts_.size());
+        for (const auto &[token, count] : token_counts_)
+            state.token_counts.emplace_back(token, count);
+        state.dry_history = dry_token_history_;
+        state.dry_capacity = dry_history_capacity_;
+        state.dry_breakers.reserve(dry_breakers_.size());
+        for (const auto &[head, tails] : dry_breakers_)
+            state.dry_breakers.emplace_back(head, tails);
+        state.dry_breakers_initialized = dry_breakers_initialized_;
+        return state;
+    }
+
+    void Sampler::importState(const State &state)
+    {
+        // Deserialize the exact engine words back into rng_.
+        std::stringstream stream;
+        for (const std::uint32_t word : state.engine_words)
+            stream << word << ' ';
+        stream >> rng_;
+        token_counts_.clear();
+        for (const auto &[token, count] : state.token_counts)
+            token_counts_[token] = count;
+        dry_token_history_ = state.dry_history;
+        dry_history_capacity_ = state.dry_capacity;
+        dry_breakers_.clear();
+        for (const auto &[head, tails] : state.dry_breakers)
+            dry_breakers_.emplace(head, tails);
+        dry_breakers_initialized_ = state.dry_breakers_initialized;
     }
 
     int Sampler::sample(const std::vector<float> &logits, const SamplingParams &params)
@@ -572,14 +615,23 @@ namespace llaminar2
     void Sampler::initDryBreakers(const std::vector<std::string> &breaker_strings,
                                    const TokenizeFunc &tokenize)
     {
-        dry_breakers_.clear();
+        std::vector<std::vector<int>> sequences;
         for (const auto &s : breaker_strings)
+            sequences.push_back(tokenize(s));
+        installDryBreakers(sequences);
+    }
+
+    void Sampler::installDryBreakers(const std::vector<std::vector<int>> &sequences)
+    {
+        dry_breakers_.clear();
+        for (const auto &tokens : sequences)
         {
-            auto tokens = tokenize(s);
             if (tokens.empty())
                 continue;
-            int head = tokens.back(); // Match from end of history
-            std::vector<int> tail(tokens.begin(), tokens.end() - 1);
+            // The search visits the history from its end, so it meets the first token of a sequence last
+            // and compares the tail with the newer tokens that follow it.
+            int head = tokens.front();
+            std::vector<int> tail(tokens.begin() + 1, tokens.end());
             dry_breakers_.emplace(head, std::move(tail));
         }
         dry_breakers_initialized_ = true;
@@ -594,6 +646,11 @@ namespace llaminar2
         const auto &history = dry_token_history_;
         if (history.empty())
             return;
+        if (params.dry_breaker_tokens != dry_breaker_tokens_)
+        {
+            installDryBreakers(params.dry_breaker_tokens);
+            dry_breaker_tokens_ = params.dry_breaker_tokens;
+        }
 
         int history_size = static_cast<int>(history.size());
 
@@ -688,13 +745,7 @@ namespace llaminar2
                 dry_max_token_repeat[penalty_token] = repeat_len;
         }
 
-        // Step 4: Apply penalties, with overflow protection and breaker exemption
-        // Prevent pow() overflow by clamping exponent
-        static const float FLOAT_MAX_LOG = 88.7228391f;
-        int max_exponent = 0;
-        if (params.dry_base > 1.000001f)
-            max_exponent = static_cast<int>(FLOAT_MAX_LOG / std::log(params.dry_base));
-
+        // Step 4: Apply penalties, with breaker exemption
         for (const auto &[token, repeat_len] : dry_max_token_repeat)
         {
             // Exempt single-token sequence breakers from penalty (aligned with llama.cpp)
@@ -714,12 +765,8 @@ namespace llaminar2
                     continue;
             }
 
-            int repeat_exp = repeat_len - params.dry_allowed_length;
-            if (max_exponent > 0 && repeat_exp > max_exponent)
-                repeat_exp = max_exponent;
-
-            float penalty = params.dry_multiplier *
-                            std::pow(params.dry_base, static_cast<float>(repeat_exp));
+            const float penalty = serving_penalty::dryPenalty(
+                params.dry_multiplier, params.dry_base, repeat_len - params.dry_allowed_length);
 
             // Add DRY penalty on top of any existing presence/frequency penalty
             auto it = penalty_map.find(token);

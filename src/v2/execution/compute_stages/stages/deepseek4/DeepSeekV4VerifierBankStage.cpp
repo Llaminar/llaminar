@@ -208,23 +208,27 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Decode
     const auto values = rows * op.heads * op.format.headDim * sizeof(float);
     add(arena, op.query, values, Access::Read);
     add(arena, op.currentKeys, rows * op.format.headDim * sizeof(float), Access::Read);
-    require(op.ring.buffer == B::DSV4_RAW_RING, "decode rows write the committed raw ring");
-    add(arena, op.ring, static_cast<std::size_t>(frame_.window) * op.format.entryBytes(), Access::InOut);
+    require(!op.ring || op.ring->buffer == B::DSV4_RAW_RING, "decode rows write the committed raw ring");
+    if (op.ring) add(arena, *op.ring, static_cast<std::size_t>(frame_.window) * op.format.entryBytes(), Access::InOut);
     const auto carry = [&](const DecodeRows::Carry &c, bool indexer) {
         const auto &g = c.geometry;
         require(g.ratio == op.ratio && g.headDim > 0 && g.headDim <= kMaxHeadDim && g.poolRows >= frame_.contextLimit / g.ratio &&
             std::isfinite(c.epsilon) && c.epsilon > 0.0f && g.stream == (indexer ? CompressedStream::Indexer : CompressedStream::Attention) &&
             c.projectedKV.buffer == (indexer ? B::DSPARK_VERIFY_PENDING_IDX_KV : B::DSPARK_VERIFY_PENDING_ATTN_KV) &&
             c.projectedScore.buffer == (indexer ? B::DSPARK_VERIFY_PENDING_IDX_SCORE : B::DSPARK_VERIFY_PENDING_ATTN_SCORE) &&
-            c.committedKV.buffer == (indexer ? B::DSV4_IDX_RING_KV : B::DSV4_COMP_RING_KV) &&
-            c.committedScore.buffer == (indexer ? B::DSV4_IDX_RING_SCORE : B::DSV4_COMP_RING_SCORE) &&
-            c.committedPool.buffer == (indexer ? B::DSV4_IDX_POOL : B::DSV4_COMP_POOL), "decode rows name a foreign compressor bank");
+            c.committedKV.has_value() == op.ring.has_value() && c.committedScore.has_value() == op.ring.has_value() && c.committedPool.has_value() == op.ring.has_value() &&
+            (!op.ring || (c.committedKV->buffer == (indexer ? B::DSV4_IDX_RING_KV : B::DSV4_COMP_RING_KV) &&
+            c.committedScore->buffer == (indexer ? B::DSV4_IDX_RING_SCORE : B::DSV4_COMP_RING_SCORE) &&
+            c.committedPool->buffer == (indexer ? B::DSV4_IDX_POOL : B::DSV4_COMP_POOL))), "decode rows name a foreign compressor bank");
         const auto width = static_cast<std::size_t>(g.projectionWidth());
         add(arena, c.projectedKV, rows * width * sizeof(float), Access::Read);
         add(arena, c.projectedScore, rows * width * sizeof(float), Access::InOut);
-        add(arena, c.committedKV, g.stateRows() * width * sizeof(float), Access::InOut);
-        add(arena, c.committedScore, g.stateRows() * width * sizeof(float), Access::InOut);
-        add(arena, c.committedPool, static_cast<std::size_t>(frame_.contextLimit / g.ratio) * g.entryBytes(), Access::InOut);
+        if (op.ring)
+        {
+            add(arena, *c.committedKV, g.stateRows() * width * sizeof(float), Access::InOut);
+            add(arena, *c.committedScore, g.stateRows() * width * sizeof(float), Access::InOut);
+            add(arena, *c.committedPool, static_cast<std::size_t>(frame_.contextLimit / g.ratio) * g.entryBytes(), Access::InOut);
+        }
         add(c.ape, g.ratio * width);
         add(c.gain, g.headDim);
     };
@@ -356,12 +360,13 @@ DeepSeekV4VerifierBankStage::NativeOperation DeepSeekV4VerifierBankStage::native
 {
     DeepSeekV4CUDAVerifierDecodeRows out{.rows = frame_.rows, .contextLimit = frame_.contextLimit, .window = frame_.window, .heads = op.heads,
         .ratio = op.ratio, .format = op.format, .scale = op.scale, .rope = op.rope, .query = address<const float>(op.query),
-        .currentKeys = address<const float>(op.currentKeys), .sinks = address(op.sinks), .ring = address<std::uint8_t>(op.ring),
+        .currentKeys = address<const float>(op.currentKeys), .sinks = address(op.sinks), .ring = op.ring ? address<std::uint8_t>(*op.ring) : nullptr,
         .output = address<float>(op.output), .partial = address<float>(op.partial), .attentionCarry = op.attention.has_value(),
         .indexerCarry = op.indexer.has_value(), .index = op.index.has_value(), .attention = {}, .indexer = {}, .shortlist = {}};
     const auto carry = [&](const DecodeRows::Carry &c) {
         return DeepSeekV4CUDADecodeRowsCarry{c.geometry, c.epsilon, c.rope, address<float>(c.projectedKV), address<float>(c.projectedScore),
-            address(c.ape), address(c.gain), address<float>(c.committedKV), address<float>(c.committedScore), address<std::uint8_t>(c.committedPool)};
+            address(c.ape), address(c.gain), c.committedKV ? address<float>(*c.committedKV) : nullptr, c.committedScore ? address<float>(*c.committedScore) : nullptr,
+            c.committedPool ? address<std::uint8_t>(*c.committedPool) : nullptr};
     };
     if (op.attention) out.attention = carry(*op.attention);
     if (op.indexer) out.indexer = carry(*op.indexer);
@@ -484,7 +489,7 @@ std::uint64_t DeepSeekV4VerifierBankStage::graphCaptureVariantSignature() const
         }
         else if constexpr (std::is_same_v<T, DecodeRows>)
         {
-            mix(op.heads); mix(op.ratio); mix(op.format.headDim); mix(op.format.ropeDim); scalar(op.scale); rope(op.rope);
+            mix(op.heads); mix(op.ratio); mix(op.format.headDim); mix(op.format.ropeDim); scalar(op.scale); rope(op.rope); mix(op.ring.has_value());
             for (const auto *c : {op.attention ? &*op.attention : nullptr, op.indexer ? &*op.indexer : nullptr})
                 if (c)
                 {

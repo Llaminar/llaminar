@@ -75,7 +75,7 @@ const std::vector<Qwen4ExpBufferDeclaration> declarations{
     {BufferId::QFN_QSA_PARTIALS, {"qfn_qsa_partials", {"qfn_partial_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseGPU},
     {BufferId::QFN_QSA_OBSERVATIONS, {"qfn_qsa_observations", {"seq_len", "qfn_observation_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
     {BufferId::QFN_QSA_REPLAY, {"qfn_qsa_replay", {"qfn_replay_words"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_POOLED_KEYS, {"qfn_qsa_pooled_keys", {"qfn_qsa_requests", "qfn_pools", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
+    {BufferId::QFN_QSA_POOLED_KEYS, {"qfn_qsa_pooled_keys", {"qfn_qsa_requests", "qfn_banked_pools", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
     {BufferId::QFN_QSA_PARTIAL_KEYS, {"qfn_qsa_partial_keys", {"qfn_qsa_requests", "4", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
     {BufferId::QFN_QSA_POOLED_KEYS_Q8, {"qfn_qsa_pooled_keys_q8", {"qfn_qsa_requests", "qfn_pools", "34"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::SparseQ8},
     {BufferId::QFN_QSA_QUERY_Q8_META, {"qfn_qsa_query_q8_meta", {"seq_len", "224"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseQ8},
@@ -178,6 +178,7 @@ Qwen4ExpBufferDimensions dimensionsFor(const GraphConfig &model, int flattened_r
     return {.main_layers = static_cast<int>(model.flash_next->mainLayers()),
         .first_layer = model.pp_layer_offset, .layer_count = model.n_layers, .compute_width = model.d_model,
         .context_tokens = model.max_seq_len, .request_capacity = model.max_request_count,
+        .paged_serving_state = model.paged_serving_state,
         .flattened_rows = flattened_rows, .local_query_heads = model.local_n_heads,
         .retained_mtp_candidate_rows = retainsMTPGraphCapacity(model.mtp)
             ? resolveMTPRetainedTargetQueryRows(model.mtp) : 0,
@@ -341,6 +342,8 @@ void applyQwen4ExpBufferGeometry(GraphResolverConfig &resolver, const Qwen4ExpMe
     resolver.custom_formulas["qfn_requests"] = requests;
     resolver.custom_formulas["qfn_pools"] = context / geometry.compression_ratio +
         (context % geometry.compression_ratio != 0);
+    resolver.custom_formulas["qfn_banked_pools"] = dimensions.paged_serving_state
+        ? std::size_t{1} : resolver.custom_formulas.at("qfn_pools");
     resolver.custom_formulas["qfn_qsa_layers"] = sparse_layers;
     resolver.custom_formulas["qfn_qsa_prior_words"] = sizeof(qwen4exp::QwenSparseTransactionPrior)/sizeof(std::int32_t);
     resolver.custom_formulas["qfn_mtp_candidate_rows"] = static_cast<std::size_t>(dimensions.retained_mtp_candidate_rows);

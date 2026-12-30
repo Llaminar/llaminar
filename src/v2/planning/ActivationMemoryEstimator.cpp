@@ -23,6 +23,8 @@
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
+#include "models/nemochonk/NemoChonkBufferLayout.h"
+#include "models/nemochonk/NemoChonkSchema.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
 #include "models/qwen/Qwen2Schema.h"
 #include "config/GDNHeadAssignment.h"
@@ -107,6 +109,7 @@ std::pair<GraphResolverConfig, Qwen4ExpBufferDimensions> qwenLookupGeometry(
         // the production factory projects from ordinary runtime batch size.
         // MTP request/seed capacity is a separate retained storage contract.
         .request_capacity = geometry.batch_size,
+        .paged_serving_state = geometry.paged_serving_state,
         .flattened_rows = static_cast<int>(flattened), .local_query_heads = geometry.local_n_heads,
         .retained_mtp_candidate_rows = geometry.retained_mtp_candidate_rows,
         .device = device, .attention_phase_schedule=geometry.attention_phase_schedule, .ngram_lookup = geometry.ngram_lookup,
@@ -285,6 +288,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
     const bool hybrid = !profile.deepseek_v4 && (profile.flash_next ||
         hasHybridRecurrentLayer(profile, 0, std::max(0, profile.n_layers - 1)));
     GraphSchema schema = profile.deepseek_v4 ? DeepSeekV4SchemaFactory{}.createSchema()
+        : profile.nemochonk ? NemoChonkSchemaFactory{}.createSchema()
         : !hybrid ? Qwen2SchemaFactory{}.createSchema()
         : profile.expert_count > 0 ? Qwen35MoESchemaFactory{}.createSchema() : Qwen35SchemaFactory{}.createSchema();
     if (hybrid)
@@ -341,6 +345,18 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         fragments.bindSchema(schema);
         fragments.bindResolver(resolver);
     }
+    if (profile.nemochonk)
+    {
+        if (geometry.context_tokens <= 0)
+            throw std::invalid_argument("NemoChonk activation admission requires explicit runtime context capacity");
+        const auto &model = *profile.nemochonk;
+        applyNemoChonkBufferLayout(schema);
+        applyNemoChonkBufferGeometry(resolver, model, {.shards = geometry.total_shards,
+            .context_tokens = geometry.context_tokens, .rows = static_cast<int>(resolver.seq_len),
+            .gdp_layers = static_cast<int>(model.gdp_layers), .mqa_layers = static_cast<int>(model.mqa_layers),
+            .snapshot_slots = nemoChonkSnapshotSlots(static_cast<int>(geometry.retained_mtp_candidate_rows)),
+            .paged_state = geometry.paged_serving_state});
+    }
     if (profile.deepseek_v4)
     {
         if (geometry.context_tokens <= 0)
@@ -358,16 +374,18 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
                 throw std::invalid_argument("DeepSeek-V4 arena admission requires its original TP participant");
             const auto layout = profile.deepseek_v4->withIndexerStorage(geometry.indexer_storage);
             const auto partition = DeepSeekV4TensorParallelGeometry::partition(layout, geometry.total_shards);
-            applyDeepSeekV4BufferGeometry(resolver, layout, resolver.seq_len, geometry.context_tokens,
+            applyDeepSeekV4BufferGeometry(resolver, layout, resolver.seq_len, deepSeekV4BankContext(geometry.paged_serving_state, geometry.context_tokens),
                                          partition.shardForAssignment(*assignment));
         }
         else
-            applyDeepSeekV4BufferGeometry(resolver, *profile.deepseek_v4, resolver.seq_len, geometry.context_tokens);
+            applyDeepSeekV4BufferGeometry(resolver, *profile.deepseek_v4, resolver.seq_len,
+                deepSeekV4BankContext(geometry.paged_serving_state, geometry.context_tokens));
+        applyDeepSeekV4RequestContext(resolver, *profile.deepseek_v4, resolver.seq_len, geometry.context_tokens);
     }
     const bool retained_mtp = geometry.retained_mtp_candidate_rows > 0;
     auto layout = GraphArenaStorageLayout::resolve(schema, resolver, {
         .full_prefill_kv_handoff = geometry.replicated_dense_decode,
-        .terminal_hidden_rows = retained_mtp ? std::max(static_cast<size_t>(geometry.batch_size), target_rows) : 0,
+        .terminal_hidden_rows = retained_mtp ? std::max({static_cast<size_t>(geometry.batch_size), target_rows, static_cast<size_t>(std::max(0, geometry.serving_pair_rows))}) : 0,
         .terminal_hidden_columns = retained_mtp ? (profile.flash_next
             ? static_cast<size_t>(profile.flash_next->residual_width)
             : profile.deepseek_v4 ? static_cast<size_t>(profile.deepseek_v4->hc) * profile.d_model
@@ -752,7 +770,10 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
         checkedMultiply(profile.deepseek_v4->hc - 1u, profile.deepseek_v4->hidden, "trunk"), "trunk") * sizeof(float);
     const auto banks = profile.deepseek_v4->withIndexerStorage(geometry.indexer_storage);
     const auto partition = DeepSeekV4TensorParallelGeometry::partition(banks, geometry.total_shards);
-    if (dsv4 + trunk != partition.participantArenaExtensionBytes(geometry.shard_index, rows, geometry.context_tokens,
+    // A serving session keeps its pools in pages, so those of the arena have their smallest size.
+    const std::size_t in_pages = deepSeekV4PersistentPoolBytes(banks, geometry.context_tokens) -
+        deepSeekV4PersistentPoolBytes(banks, deepSeekV4BankContext(geometry.paged_serving_state, geometry.context_tokens));
+    if (dsv4 + trunk + in_pages != partition.participantArenaExtensionBytes(geometry.shard_index, rows, geometry.context_tokens,
             promptEmbeddingPublication(geometry)))
         throw std::logic_error("DeepSeek-V4 schema roots disagree with the declared extension inventory");
     if (geometry.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)

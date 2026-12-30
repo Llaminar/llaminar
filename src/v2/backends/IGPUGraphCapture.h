@@ -48,6 +48,12 @@ namespace llaminar2
         /** Execute when BOTH the bound device word is non-zero AND selector >= minimum_selector. */
         IfDeviceWordNonZeroAndSelectorAtLeast,
         /**
+         * One of several alternatives: execute when the bound device word equals case_index. Consecutive
+         * fragments with the same word form one group with cases 0, 1, 2 and so on; a word without a
+         * case runs none of them. Consecutive fragments of one case run one after another. The limit of kernels in a graph counts the largest alternative, not their sum.
+         */
+        CaseOfDeviceWord,
+        /**
          * One branch of a run of consecutive fragments of which at most one executes. Their condition words must be
          * consecutive in device memory and at most one may be non-zero. CUDA lowers the run into one native SWITCH.
          * Only the native device-controlled WHILE accepts it.
@@ -236,6 +242,8 @@ namespace llaminar2
          * gate, keeping word and selector policies disjoint by construction.
          */
         int minimum_selector = -1;
+        /** Value of the device word that selects this fragment, for @ref CaseOfDeviceWord only. */
+        int case_index = -1;
 
         /** @brief Verify that the fragment carries complete diagnostic identity. */
         [[nodiscard]] bool valid() const noexcept
@@ -263,9 +271,14 @@ namespace llaminar2
                 condition_binding_valid = condition_word_device != nullptr &&
                                           minimum_selector >= 0;
                 break;
+            case DeviceControlledLoopFragmentExecution::CaseOfDeviceWord:
+                condition_binding_valid = condition_word_device != nullptr &&
+                                          minimum_selector < 0;
+                break;
             }
             return name != nullptr && name[0] != '\0' && capture != nullptr &&
-                   condition_binding_valid;
+                   condition_binding_valid &&
+                   (case_index >= 0) == (execution == DeviceControlledLoopFragmentExecution::CaseOfDeviceWord);
         }
 
         /**
@@ -280,7 +293,7 @@ namespace llaminar2
         {
             return capture == other.capture && execution == other.execution &&
                    condition_word_device == other.condition_word_device &&
-                   minimum_selector == other.minimum_selector;
+                   minimum_selector == other.minimum_selector && case_index == other.case_index;
         }
     };
 
@@ -389,8 +402,9 @@ namespace llaminar2
                 IfDeviceWordNonZeroAndSelectorAtLeast:
                 return next_iteration_admitted && !suffix_active &&
                        selector >= fragment.minimum_selector;
+            case DeviceControlledLoopFragmentExecution::CaseOfDeviceWord:
             case DeviceControlledLoopFragmentExecution::ExclusiveDeviceWordBranch:
-                break; // Needs a native SWITCH. The hosted ticket path rejects such a branch before selecting.
+                break; // Need a native SWITCH. The hosted ticket path rejects such a branch before selecting.
             }
             return false;
         }

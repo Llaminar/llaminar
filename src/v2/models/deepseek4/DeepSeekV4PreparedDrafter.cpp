@@ -12,9 +12,11 @@
 #include "backends/IWorkerGPUContext.h"
 #include "backends/NativeContextPreparation.h"
 #include "loaders/ExpertGemmRegistry.h"
+#include "loaders/PreparedOverlaySourceRetirement.h"
 #include "loaders/gpu_pipeline/ReleasedWeightLoadStaging.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "transfer/TransferEngine.h"
+#include "utils/Logger.h"
 
 namespace llaminar2::deepseek4
 {
@@ -101,10 +103,22 @@ DeepSeekV4PreparedDrafter DeepSeekV4PreparedDrafter::materialize(std::shared_ptr
     {
         auto *backend = getBackendFor(device);
         if (!backend) throw std::logic_error("DeepSeek-V4 drafter halves have no CUDA backend");
-        prepared.halves_ = DrafterHalves::load(prepared, *quote.half(), *backend, memory); // The matrices still have their host source.
+        prepared.halves_ = DrafterHalves::load(prepared, *quote.half(), *backend, memory, hasDrafterHalves(prepared.manifest())); // The matrices still have their host source.
     }
     if (!prepared.manager_->prepareWeightsForDevice(prepared.frozen_, device, /*include_expert_jobs=*/!prepared.halves_)) // The halves hold this participant's part of the experts.
         throw std::runtime_error("DeepSeek-V4 drafter native paired weight preparation failed");
+    if (cuda)
+    {
+        // All CUDA raw operands, FP8/MXFP4 halves, and prepared matrices are now device-resident;
+        // retire the host source roots so the drafter does not retain duplicate multi-GB copies in RAM.
+        if (const auto *metadata = prepared.manager_->weightMetadataRegistry())
+        {
+            const auto retired = retireMaterializedParticipantSources(prepared.frozen_, *metadata);
+            if (retired > 0)
+                LOG_INFO("[DeepSeekV4PreparedDrafter] retired " << (retired >> 20)
+                         << " MiB of host source weights after CUDA upload on " << device.toString());
+        }
+    }
     return prepared;
 }
 

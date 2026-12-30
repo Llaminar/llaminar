@@ -17,8 +17,10 @@
 #include "../../execution/compute_stages/stages/LMHeadStage.h"
 #include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
+#include "../../execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "../../execution/compute_stages/stages/nemochonk/NemoChonkMegakernelStages.h"
 #include "../../execution/mtp/MTPForwardConstruction.h"
+#include "../../execution/serving/CPUServingStateBank.h"
 #include "../../loaders/IModelLoader.h"
 #include "../../loaders/ModelContext.h"
 #include "../../loaders/PreparedWeightStore.h"
@@ -42,7 +44,7 @@ namespace llaminar2
     {
         NemoChonkSchemaFactory factory;
         GraphSchema schema = factory.createSchema();
-        applyNemoChonkBufferLayout(schema, core_.config());
+        applyNemoChonkBufferLayout(schema);
         return schema;
     }
 
@@ -367,6 +369,8 @@ namespace llaminar2
                                  : ((!device.is_gpu() && input.kv_cache)
                                         ? static_cast<int>(input.kv_cache->sequenceState(core_.config().pp_layer_offset, 0).cached_tokens)
                                         : 0);
+        // A decode graph is used again for the next token, whose position the CPU stages must see.
+        const std::int32_t *live_position = device.is_cpu() ? input.position_ids : nullptr;
         // Only prefill bucket / grouped MTP verifier graphs carry live row count in
         // sequence_lengths_device; M=1 decode carries total cached sequence length there.
         const std::int32_t *live_rows_dev =
@@ -378,12 +382,18 @@ namespace llaminar2
         const int *seq_cached_ptr =
             input.kv_cache ? input.kv_cache->deviceSequenceCachedTokenCountPtr(0) : nullptr;
         const std::int32_t *past_len_dev =
-            seq_cached_ptr
+            live_position ? live_position
+            : seq_cached_ptr
                 ? seq_cached_ptr
                 : (input.position_ids_device
                        ? static_cast<const std::int32_t *>(input.position_ids_device)
                        : nullptr);
         const bool is_mtp_verifier = (input.execution_role == ForwardExecutionRole::GroupedMTPVerifier);
+        // The requests of a serving step follow each other with equally many rows.
+        const auto seats = input.servingSeats();
+        if (!seats.empty() && (!device.is_cpu() || !input.serving_state || input.kv_cache || tp_size != 1 ||
+                               total_tokens % static_cast<int>(seats.size()) != 0))
+            throw std::invalid_argument("NemoChonk serving pages need one CPU participant, its seat state and equal rows");
         int *seq_cached_mut = nullptr;
         int *seq_ring_head_mut = nullptr;
         if (!is_mtp_verifier && device.is_gpu() && input.kv_cache && seq_cached_ptr)
@@ -465,6 +475,11 @@ namespace llaminar2
                 p.ssm_norm_w = findTensor(lp + "ssm_norm.weight", nc.gdp.ssm_norm);
                 p.conv_state = gdp_conv_state;
                 p.ssm_state = gdp_ssm_state;
+                const int rows_per_request = seats.empty() ? 0 : total_tokens / static_cast<int>(seats.size());
+                for (std::size_t request = 0; request < seats.size(); ++request)
+                    p.requests.push_back({.first_row = static_cast<int>(request) * rows_per_request, .rows = rows_per_request,
+                        .conv_state = input.serving_state->region(seats[request]->slot(), 2 * static_cast<std::size_t>(p.gdp_layer_ordinal)),
+                        .ssm_state = input.serving_state->region(seats[request]->slot(), 2 * static_cast<std::size_t>(p.gdp_layer_ordinal) + 1)});
                 p.conv_snapshot = gdp_conv_snap;
                 p.ssm_snapshot = gdp_ssm_snap;
                 p.snapshot_slots = nemoChonkGDPSnapshotSlots(core_.config().mtp);
@@ -486,6 +501,8 @@ namespace llaminar2
             {
                 NemoChonkMQADSAMegakernelStage::Params p;
                 p.layer_idx = layer;
+                p.seats = seats;
+                p.section = 2 * mqa_ordinal;
                 p.mqa_layer_ordinal = mqa_ordinal++;
                 p.device = device;
                 p.prepared_store = core_.preparedWeightStore();
@@ -835,7 +852,7 @@ namespace llaminar2
                 ? (input.position_ids_device
                        ? static_cast<const std::int32_t *>(input.position_ids_device)
                        : (input.kv_cache ? input.kv_cache->deviceSequenceCachedTokenCountPtr(0) : nullptr))
-                : nullptr;
+                : input.position_ids; // The graph is used again for the next draft.
         int *mtp_kv_cached_mut = nullptr;
         int *mtp_kv_ring_head_mut = nullptr;
         if (device.is_gpu() && input.kv_cache)
@@ -928,6 +945,9 @@ namespace llaminar2
         {
             NemoChonkMQADSAMegakernelStage::Params p;
             p.layer_idx = source_layer;
+            // Pages of its own hold the predictor alone.
+            if (input.pooled_kv) p.seats = {input.pooled_kv};
+            else if (input.pooled_kv_group) p.seats = *input.pooled_kv_group;
             p.mqa_layer_ordinal = mqa_mtp_ordinal;
             p.device = device;
             p.prepared_store = core_.preparedWeightStore();

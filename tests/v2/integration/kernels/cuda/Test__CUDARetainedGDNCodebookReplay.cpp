@@ -423,7 +423,8 @@ namespace
         const std::vector<float> &init_rec_h,
         GDNRecurrenceStateLayout state_layout,
         bool force_compat,
-        gv::VerifierGDNCodebookMode expected_mode)
+        gv::VerifierGDNCodebookMode expected_mode,
+        const std::vector<int> &parents = {}) ///< Of each row, -1 for a root. Empty: one chain without a tree.
     {
         const std::size_t M = static_cast<std::size_t>(rows);
         DeviceArray<int> d_live_rows(1);
@@ -502,6 +503,29 @@ namespace
         inv.scratch = d_scratch.ptr;
         inv.scratch_bytes = scratch_bytes;
 
+        const std::size_t conv_floats = static_cast<std::size_t>(kNQkv) * 3u;
+        DeviceArray<llaminar2::cuda::grouped_verifier::VerifierTreeMeta> d_tree(1);
+        DeviceArray<float> d_deltas(parents.empty() ? 1u : M * kNVHeads * gv::kCompactRecurrenceDeltaFloatsPerHead);
+        DeviceArray<float> d_conv_rows(parents.empty() ? 1u : M * conv_floats);
+        if (!parents.empty())
+        {
+            EXPECT_EQ(parents.size(), M);
+            llaminar2::cuda::grouped_verifier::VerifierTreeMeta tree{};
+            tree.is_leaf_mask = static_cast<std::uint16_t>((1u << M) - 1u);
+            for (int row = 0; row < rows; ++row)
+            {
+                const int parent = parents[row];
+                tree.parent_row[row] = static_cast<std::int8_t>(parent);
+                tree.logical_depth[row] = parent < 0 ? 0u : tree.logical_depth[parent] + 1u;
+                tree.ancestor_mask[row] = static_cast<std::uint16_t>((1u << row) | (parent < 0 ? 0u : tree.ancestor_mask[parent]));
+                if (parent >= 0) tree.is_leaf_mask &= static_cast<std::uint16_t>(~(1u << parent));
+            }
+            d_tree.upload(std::vector{tree}, stream);
+            inv.tree_meta = d_tree.ptr;
+            inv.recurrence_compact_deltas = d_deltas.ptr;
+            inv.conv_state_snapshots = d_conv_rows.ptr;
+        }
+
         const double compat_before = sumPerfCounter("cuda_verifier_gdn_compat_codebook_dispatches");
         constexpr std::uint64_t kGen = 0x51500001u;
         const auto adm = gv::prepareCUDAGroupedVerifierGDN(device, inv, kGen);
@@ -540,6 +564,20 @@ namespace
             d_scratch.zero(stream);
             requireCUDA(cudaGraphLaunch(cap.exec, stream), "GraphLaunch GV");
             requireCUDA(cudaStreamSynchronize(stream), "Sync GV");
+            // The state after each row of a tree: its deltas along the path from the root, applied to the first state.
+            std::vector<float> tree_states;
+            for (int row = 0; row < static_cast<int>(parents.size()); ++row)
+            {
+                if (row == 0) expectBitwiseEqual(d_rec_state.download(stream), init_rec_h, "a tree leaves the state as it was");
+                d_rec_state.upload(init_rec_h, stream);
+                EXPECT_TRUE(gv::launchCUDAGroupedVerifierGDNRestoreRecurrenceCompactHostRow(
+                    d_rec_state.ptr, d_deltas.ptr, row, rows, kNVHeads, device.ordinal, stream, state_layout, d_tree.ptr));
+                const auto state = d_rec_state.download(stream);
+                tree_states.insert(tree_states.end(), state.begin(), state.end());
+            }
+            if (!parents.empty())
+                return {d_qkv.download(stream), d_z.download(stream), d_alpha.download(stream), d_beta.download(stream), d_rec_in.download(stream),
+                    d_attn_out.download(stream), d_ssm_out.download(stream), d_conv_rows.download(stream), std::move(tree_states)};
             return {
                 d_qkv.download(stream),
                 d_z.download(stream),
@@ -1018,6 +1056,47 @@ namespace
                 expectBitwiseEqual(fast.rec_state, compat.rec_state, "GV MigrationReusable rec_state");
             }
         }
+    }
+
+    /** @test Several requests in one launch: a root for each, and its drafts as a chain below it. Each row has the bytes of its chain alone. */
+    TEST(Test__CUDARetainedGDNCodebookReplay, GroupedVerifierGDN_TreePathsEqualSingleRows)
+    {
+        const DeviceId device = DeviceId::cuda(selectVisibleCUDA0());
+        ScopedCUDAStream stream;
+        const auto pack = GDNWeightPack::create("Q8_0", "Q6_K", "Q8_0", device, stream.stream, 7300u, GPUPreparedWeightPoolLayout::SourceNative);
+        const auto conv = makeDeterministicFloats(static_cast<std::size_t>(kNQkv) * 3u, 7350u, 0.1f);
+        const auto state = makeDeterministicFloats(static_cast<std::size_t>(kNVHeads) * 128u * 128u, 7360u, 0.05f);
+        const std::vector<std::vector<int>> trees{
+            {-1}, {-1, -1}, {-1, -1, -1, -1, -1, -1, -1, -1}, std::vector<int>(16, -1), // A token of each request.
+            {-1, 0, 1, 2}, {-1, 0, 1, 2, -1, 4, 5, 6}, {-1, -1, 1, -1, 3, 4, -1}};      // Drafts of one, two and four requests.
+        for (const auto layout : {GDNRecurrenceStateLayout::KeyMajorValueContiguous, GDNRecurrenceStateLayout::ValueMajorKeyContiguous})
+            for (const auto &parents : trees)
+            {
+                const int rows = static_cast<int>(parents.size());
+                SCOPED_TRACE("rows " + std::to_string(rows) + " roots " + std::to_string(std::ranges::count(parents, -1)) + " layout " + std::to_string(static_cast<int>(layout)));
+                const auto trunk = makeDeterministicFloats(static_cast<std::size_t>(rows) * 4u * kHidden, 7300u + static_cast<std::uint32_t>(rows), 0.35f);
+                const auto tree = runGroupedVerifierCaptured(device, stream.stream, pack, rows, trunk, conv, state, layout,
+                    /*force_compat=*/false, gv::VerifierGDNCodebookMode::Q8_Q6_Q8, parents);
+                for (int row = 0; row < rows; ++row)
+                {
+                    SCOPED_TRACE("row " + std::to_string(row));
+                    std::vector<int> path;
+                    for (int at = row; at >= 0; at = parents[at]) path.insert(path.begin(), at);
+                    std::vector<float> alone_trunk;
+                    for (const int at : path) alone_trunk.insert(alone_trunk.end(), trunk.begin() + at * 4 * kHidden, trunk.begin() + (at + 1) * 4 * kHidden);
+                    const auto alone = runRetainedM1SerialCaptured(device, stream.stream, pack, static_cast<int>(path.size()), alone_trunk, conv, state, layout,
+                        m1::RetainedGDNCodebookMode::Q8_Q6_Q8);
+                    const auto equal = [&](const std::vector<float> &got, const std::vector<float> &want, const char *what) {
+                        const std::size_t width = got.size() / rows, last = want.size() - width;
+                        expectBitwiseEqual(std::vector<float>(got.begin() + row * width, got.begin() + (row + 1) * width), std::vector<float>(want.begin() + last, want.end()), what);
+                    };
+                    equal(tree.rec_in, alone.rec_in, "convolution");
+                    equal(tree.attn_out, alone.attn_out, "recurrence");
+                    equal(tree.ssm_out, alone.ssm_out, "output");
+                    equal(tree.conv_state, alone.conv_state, "convolution state after the row");
+                    equal(tree.rec_state, alone.rec_state, "recurrent state after the row");
+                }
+            }
     }
 
     TEST(Test__CUDARetainedGDNCodebookReplay, RetainedGDN_M1_Q8Q6Q8_And_Q8Q6_BothLayoutsZeroUlpReplay)

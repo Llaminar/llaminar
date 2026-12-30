@@ -539,4 +539,26 @@ enum class TeamPlacement
         int original_threads_;
     };
 
+    /**
+     * @brief The OpenMP team settings of the thread that creates this object.
+     *
+     * OpenMP keeps them per thread. A new std::thread starts with the defaults of the process, not
+     * with what omp_set_num_threads() (--threads) set in its creator, and workspaces that depend on
+     * the team size would not fit there.
+     */
+    class OpenMPTeamSettings
+    {
+    public:
+        /** @brief Use them on the calling thread. */
+        void adopt() const
+        {
+            omp_set_dynamic(dynamic_);
+            omp_set_num_threads(threads_);
+        }
+
+    private:
+        int threads_ = omp_get_max_threads();
+        int dynamic_ = omp_get_dynamic();
+    };
+
 } // namespace llaminar::v2

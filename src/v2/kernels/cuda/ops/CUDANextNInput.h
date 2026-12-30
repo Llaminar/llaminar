@@ -82,6 +82,43 @@ void recordCUDANextNCarry(const std::int32_t *count, int capacity, const float *
 /** @brief Copy the committed ring into the proposal ring, so proposals never write committed records. */
 void recordCUDANextNRingCopy(const void *ring, void *pending, std::size_t bytes, void *exactStream);
 
+/**
+ * @brief Copy one serving seat's committed ring (plus trailing carry) into the scratch ring and proposal ring.
+ * @param rings Base pointer to contiguous per-seat rings, each @p ringBytes bytes.
+ * @param seat Device pointer to the active seat index.
+ * @param ringBytes Stride between consecutive seat rings (stageBytes + carryBytes).
+ * @param ringOut Scratch full ring receiving @p ringBytes.
+ * @param pendingOut Optional scratch proposal ring receiving the leading @p stageBytes (may be null).
+ * @param stageBytes Leading packed-record bytes copied into @p pendingOut.
+ */
+void recordCUDANextNSeatRingCopy(const void *rings, const std::uint32_t *seat, std::size_t ringBytes,
+    void *ringOut, void *pendingOut, std::size_t stageBytes, void *exactStream,
+    const std::int32_t *liveCount = nullptr);
+
+/** @brief Write the updated scratch ring (plus trailing carry) back into the active serving seat's slot.
+ *  When @p liveCount is non-null and <= 0, the store is skipped so inactive slices never touch any seat. */
+void recordCUDANextNSeatRingStore(const void *ringIn, std::size_t ringBytes,
+    void *rings, const std::uint32_t *seat, void *exactStream, const std::int32_t *liveCount = nullptr);
+
+/** @brief Device outputs describing one accepted request extracted from a serving decode window. */
+struct CUDANextNServingSlice
+{
+    std::int32_t *count = nullptr;     ///< [1] Accepted rows for this request (0 if request >= settled).
+    std::int32_t *tokens = nullptr;    ///< [width] Accepted token IDs.
+    std::int32_t *positions = nullptr; ///< [width] Accepted positions.
+    std::uint32_t *seat = nullptr;     ///< [1] Serving seat index for this request.
+    float *residuals = nullptr;        ///< [width * hcWidth] Accepted 4-stream residuals.
+};
+
+/**
+ * @brief Extract request @p requestIndex's accepted rows from a serving decode window into scratch.
+ * @details Sets *slice.count = 0 when @p requestIndex >= *settledCount so downstream counted launches skip cleanly.
+ */
+void recordCUDANextNServingSlice(const std::uint32_t *settledCount, const std::uint32_t *settleRow,
+    const std::uint32_t *settleSeat, const std::uint32_t *settleWidth, const std::uint32_t *windowPositions,
+    const std::int32_t *windowTokens, const float *windowResiduals, std::uint32_t requestIndex,
+    int maxWidth, int totalRows, std::size_t hcWidth, CUDANextNServingSlice out, void *exactStream);
+
 /** @brief One greedy proposal and its acceptance estimate. */
 struct CUDANextNProposal
 {

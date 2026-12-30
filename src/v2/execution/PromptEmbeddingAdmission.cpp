@@ -97,7 +97,7 @@ bool admitPromptEmbeddingBankOnStream(PromptEmbeddingStaging &staging, const Pro
     // is a pure function of inputs every member shares, so all members reach
     // the same verdict; a member that still fails later aborts its peers.
     std::optional<PromptEmbeddingPeerTransfer> transfer;
-    if (bank.peer)
+    if (bank.peer && (!staged || staged->source() != PromptEmbeddingRowSource::Host))
     {
         try
         {
@@ -139,7 +139,7 @@ bool admitPromptEmbeddingBankOnStream(PromptEmbeddingStaging &staging, const Pro
         if (!encodeDeviceRows(*staged, bank, device, stream))
             return false;
     }
-    else if (!bank.peer && staged && !staged->rows.empty() &&
+    else if (staged && staged->source() == PromptEmbeddingRowSource::Host && !staged->rows.empty() &&
              !backend.hostToDeviceOnStream(bank.rows->gpu_data_ptr(), staged->rows.data(),
                                            staged->rows.size() * sizeof(float), ordinal, stream))
         return false;

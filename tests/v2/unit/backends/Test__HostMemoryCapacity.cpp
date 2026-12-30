@@ -13,6 +13,7 @@
 
 #include "backends/HostMemoryCapacity.h"
 #include "backends/HardwareInventory.h"
+#include "backends/PCIDeviceLocality.h"
 #include "utils/NUMATopology.h"
 
 #include <cstddef>
@@ -465,3 +466,26 @@ namespace llaminar2::test
         EXPECT_EQ(describeAllowedMemoryNodes(allowed), "0-1,3,5-7");
     }
 } // namespace llaminar2::test
+
+/**
+ * @test WSL2 has no sysfs entry for its GPU. The CUDA inventory then reported an
+ * unknown node even on a host with one node, and no server could own the GPU.
+ */
+TEST(PCIDeviceLocality, UnknownNodeIsTheOnlyNodeOrStaysUnknown)
+{
+    const auto path = std::filesystem::temp_directory_path() / ("llaminar_numa_node_" + std::to_string(::getpid()));
+    std::filesystem::remove(path);
+    EXPECT_EQ(llaminar2::pciDeviceNUMANode(path.string(), 1), 0) << "no entry";
+    EXPECT_EQ(llaminar2::pciDeviceNUMANode(path.string(), 2), -1) << "no entry, two nodes";
+    const auto with = [&](const char *text, int nodes) {
+        std::ofstream(path) << text;
+        return llaminar2::pciDeviceNUMANode(path.string(), nodes);
+    };
+    EXPECT_EQ(with("-1\n", 1), 0);
+    EXPECT_EQ(with("-1\n", 2), -1);
+    EXPECT_EQ(with("", 1), 0);
+    EXPECT_EQ(with("", 2), -1);
+    EXPECT_EQ(with("0\n", 2), 0);
+    EXPECT_EQ(with("1\n", 2), 1);
+    std::filesystem::remove(path);
+}

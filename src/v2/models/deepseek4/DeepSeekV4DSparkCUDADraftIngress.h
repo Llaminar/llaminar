@@ -36,7 +36,15 @@ public:
      * @return Position, token ID, gathered vector and HC trunk roots in declaration order.
      */
     [[nodiscard]] static std::array<GraphArenaStorageEntry, 4> declareOutputs(
-        const DeepSeekV4DrafterManifest &manifest, DeviceId device);
+        const DeepSeekV4DrafterManifest &manifest, DeviceId device, int maxRequests = 1);
+
+    /** @brief Device frontier and anchor words owned by a paged GPU serving window. */
+    struct ServingSource
+    {
+        const std::int32_t *frontier = nullptr;
+        const std::int32_t *anchor = nullptr;
+        int requests = 1;
+    };
 
     /**
      * @brief Authenticate the original target embedding and borrow canonical request controls.
@@ -49,5 +57,10 @@ public:
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(
         std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache);
+
+    /** @brief Serving variant reading frontier and anchor from the session's device window instead of IKVCache / MTP_CONDITION_TOKEN. */
+    [[nodiscard]] static std::unique_ptr<IComputeStage> makeServingStage(
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        const FrozenModelWeightSet &target, BufferArena &arena, ServingSource source);
 };
 } // namespace llaminar2::deepseek4

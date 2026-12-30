@@ -3533,11 +3533,9 @@ namespace llaminar2::test::parity::qwen36
         config.activation_precision = "fp32";
         config.kv_cache_precision = test_case.kv_cache_precision;
         config.prefix_cache.enabled = enable_prefix_cache;
-        config.prefix_cache.storage_mode = enable_prefix_cache
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = block_size;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
         config.mtp.enabled = enable_mtp;
         config.mtp_activation_policy = enable_mtp

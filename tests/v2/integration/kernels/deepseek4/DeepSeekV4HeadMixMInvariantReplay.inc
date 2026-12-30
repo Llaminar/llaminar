@@ -73,11 +73,7 @@ TEST_F(DeepSeekV4CUDAKernels, HeadMixM256M768FixedOrderByteIdentity)
         const float *hostA[]{dA.data};
         const float *hostB[]{dB.data};
         float *hostC[]{dC.data};
-        DeviceBuffer<const float *> aRefs(1), bRefs(1);
-        DeviceBuffer<float *> cRefs(1);
-        ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
-            hostA, hostB, hostC, 1, 0, stream_));
-        ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+        ASSERT_TRUE(cudaFp32_tiny_batched_projection(hostA, hostB, hostC,
             m, n, k, 1, 0, stream_));
         out.resize(static_cast<size_t>(m) * n);
         EXPECT_EQ(cudaMemcpyAsync(out.data(), dC.data, out.size() * sizeof(float),

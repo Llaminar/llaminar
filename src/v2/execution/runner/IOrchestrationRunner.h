@@ -22,6 +22,7 @@
 #pragma once
 #include "../PromptEmbeddingRows.h"
 #include "snapshots/SnapshotInfo.h"
+#include "execution/serving/ServingBatch.h"
 
 #include "execution/prefix_cache/PrefixCacheTelemetry.h"
 #include "../../backends/DeviceId.h"
@@ -49,6 +50,8 @@
 
 namespace llaminar2
 {
+    class IServingTraceRecorder;
+    class PhysicalMemorySuballocationLease;
     class ITokenizer;          // Forward declaration
     class IMPIContext;         // Forward declaration
     class IModelContext;       // Forward declaration
@@ -649,11 +652,126 @@ namespace llaminar2
          *
          * @param request_batch Number of active logical requests.
          */
+        /** @brief Shared physical-memory authority (null when unbacked). */
+        virtual std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const = 0;
+
         virtual GenerationBatchResult decodeStepBatch(int request_batch)
         {
             (void)request_batch;
             return GenerationBatchResult{{}, "decodeStepBatch unsupported"};
         }
+
+        // =================================================================
+        // Continuous-batching serving session (runner-owned lifecycle)
+        // =================================================================
+
+        /**
+         * @brief Maximum resident requests of a serving session, or 0 when
+         *        this runner cannot serve continuous batches.
+         */
+        virtual int servingBatchCapacity() const { return 0; }
+
+        /**
+         * @brief Open the serving session with @p capacity resident slots.
+         *
+         * @param decision_storage PMA claim (ServingResponsePool) that backs the
+         *        session's per-slot decision-logits store; HTTP serving always
+         *        supplies it. Callers without an admitted serving pool (direct
+         *        runner use, tests) pass null and the store is unadmitted heap.
+         * @param wakeup Called on another thread when servingBatchHasRunnableWork()
+         *        can have become true without a command, because the disk tier
+         *        finished something. It must not call into the runner. Empty for
+         *        callers that step until the session is idle.
+         * @return false (with lastError()) when unsupported, over capacity or
+         *         when the claim does not cover the store.
+         */
+        bool beginServingBatch(int capacity) { return beginServingBatch(capacity, nullptr, {}); }
+
+        virtual bool beginServingBatch(int /*capacity*/,
+                                       std::shared_ptr<PhysicalMemorySuballocationLease> /*decision_storage*/,
+                                       std::function<void()> /*wakeup*/)
+        {
+            return false;
+        }
+
+        /** @brief Queue one immutable prepared request for admission. */
+        virtual bool submitServingRequest(ServingBatchRequest request)
+        {
+            (void)request;
+            return false;
+        }
+
+        /** @brief Request cancellation; the request retires at the next step. */
+        virtual void cancelServingRequest(std::uint64_t id) { (void)id; }
+
+        /** @brief Allow a paced request to produce @p tokens more tokens. */
+        virtual void grantServingTokens(std::uint64_t id, int tokens)
+        {
+            (void)id;
+            (void)tokens;
+        }
+
+        /**
+         * @brief Commit @p token as the request's next output token instead of
+         *        sampling (reasoning-budget injection). Forced tokens advance
+         *        model and history state exactly like a sampled token.
+         */
+        virtual void forceServingToken(std::uint64_t id, int32_t token)
+        {
+            (void)id;
+            (void)token;
+        }
+
+        /**
+         * @brief Run one shared execution step over every resident request.
+         *
+         * Admits queued requests into free slots, advances all resident
+         * rows in one forward, and retires finished/cancelled rows. Events
+         * carry each request's newly committed tokens and terminal outcome.
+         */
+        virtual std::vector<ServingBatchEvent> stepServingBatch() { return {}; }
+
+        /** @brief Why the serving session sealed after a failed shared forward; empty while healthy. */
+        virtual std::string servingBatchFailure() const { return {}; }
+
+        /**
+         * @brief Diagnostic: observe the serving session (trace recording for
+         *        recorded-input replay). Applies to the open and later sessions.
+         */
+        virtual void setServingTraceRecorder(std::shared_ptr<IServingTraceRecorder> /*recorder*/) {}
+
+        /** @brief Current session occupancy (owning thread only). */
+        virtual ServingBatchOccupancy servingBatchOccupancy() const { return {}; }
+
+        /** @brief Why servingBatchCapacity() is zero; empty when serving is supported. */
+        virtual std::string servingBatchUnsupportedReason() const { return "unsupported runner"; }
+        /**
+         * @brief Why this runner must not serve one request after the other; empty when that is allowed.
+         *
+         * A block drafter (DSpark) drafts from per-seat rings that only a paged serving session owns. The serial decode path has no admitted
+         * drafter request in a server, so serving it there would fail on the first request: refuse at startup instead.
+         */
+        virtual std::string oneAtATimeServingRefusal() const { return {}; }
+        /**
+         * @brief Diagnostic: let requests ask for the logits behind their outputs. Call it before initialize().
+         *
+         * On a GPU they never leave the device otherwise, and keeping them needs memory and a kernel in the graph.
+         */
+        virtual void recordServingLogits() {}
+
+        /** @brief True when no request is resident or queued. */
+        virtual bool servingBatchIdle() const { return true; }
+
+        /**
+         * @brief True when the next step would make progress: a queued
+         *        request can enter, a prompt is streaming in, or a resident
+         *        request may decide/feed (unpaced, granted, forced, cancelled).
+         *        False means every request waits for a grant or for disk work.
+         */
+        virtual bool servingBatchHasRunnableWork() const { return false; }
+
+        /** @brief Close the session; every resident row must already be retired. */
+        virtual void endServingBatch() {}
 
         /**
          * @brief Full generation loop
@@ -920,14 +1038,7 @@ namespace llaminar2
          */
         virtual DeviceId primaryDeviceId() const { return DeviceId::cpu(); }
 
-        /**
-         * @brief Rank-bound physical-memory authority published at initialization.
-         * @return The same ledger that admitted this runner's plan, or null for
-         *         runners without an admitted plan (tests, adapters). Startup
-         *         owners outside the runner (the --mmproj device vision tower)
-         *         claim their admitted lines through it; never a second ledger.
-         */
-        virtual std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const { return nullptr; }
+
 
         // =====================================================================
         // Advanced
@@ -938,7 +1049,8 @@ namespace llaminar2
          *
          * Returns raw logits before sampling. Shape: [vocab_size]
          *
-         * @return Pointer to logits, or nullptr if not available
+         * @return Pointer to logits, or nullptr if the last step did not compute them all: a greedy step on the
+         * CPU finds its token alone, unless setSkipLogitsGatherDecode(false) asks for the logits
          */
         virtual const float *lastLogits() const = 0;
 

@@ -18,6 +18,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include "../../utils/IQ3SOriginalEquationSource.h"
 #include "kernels/PackedWeightsSerialization.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedWeightPacker.h"
 #include "loaders/gpu_pipeline/GpuPackedWeightsFormat.h"
 #include "execution/moe/ExpertTierWeightDeviceLayout.h"
 

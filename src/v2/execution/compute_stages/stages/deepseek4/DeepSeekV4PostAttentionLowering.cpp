@@ -446,6 +446,12 @@ namespace
                     binding.raw = RawStoreArgs{e, raw_->format, raw_->window, pos->data,
                         fp32(raw_->kv.tensor, raw_->kv.byteOffset, m * raw_->format.headDim),
                         static_cast<std::uint8_t *>(retain(*raw_->ring.tensor, raw_->ring.tensor->size_bytes())) + raw_->ring.byteOffset};
+                    if (p && p->seats)
+                    {
+                        requirePost(p->seats->seat && p->seats->ring, "DeepSeek-V4 prompt piece lacks the raw window of its request");
+                        binding.raw->ring = p->seats->ring;
+                        binding.raw->paged = p->seats->pieceRing();
+                    }
                 }
                 if (capture_ == Capture::Fused)
                 {
@@ -539,6 +545,7 @@ namespace
             {
                 h = (h ^ p->bf16Trunk) * 1099511628211ull;
                 h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
+                if (p->seats) p->seats->identify([&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; });
             }
             if (fusedCut_) h = mixPrefillScratchAddress(mixPrefillScratchAddress(h, fusedCut_->stripeActivation), fusedCut_->projection.sum.receive);
             if (sumSource_) h = mixPrefillScratchAddress(h, sum_.endpoints);
@@ -818,12 +825,24 @@ namespace
 
             if (declaresFlow()) requirements_.buffers.push_back(decodeFlowDescriptor<decode_flow::PostAttentionBank>(kPostAttentionFlowBank));
             if (const auto *rows = decodeRows())
-                requirePost(flowShape() && rows->root && rows->root->home_device() == device && static_cast<unsigned>(e.rows) <= decode_flow::PostAttentionRowsSchedule::kMaxRows &&
+            {
+                requirePost(flowShape() && rows->root && rows->root->home_device() == device && static_cast<unsigned>(e.rows) <= serving_step::kMaxBodyRows &&
                     rows->scratchOffset + rows->scratchBytes <= rows->root->size_bytes() &&
                     rows->banksOffset + rows->banksBytes <= rows->root->size_bytes() &&
                     rows->scratchBytes >= static_cast<std::size_t>(e.rows) * decode_flow::kPostRowScratchBytes &&
                     rows->banksBytes >= (static_cast<std::size_t>(e.rows) + 1u) * sizeof(decode_flow::PostAttentionBank),
                     "DeepSeek-V4 verifier rows as decode rows need the dataflow shape of the layer and their admitted memory");
+                if (static_cast<unsigned>(e.rows) >= backend::PackedDecodePostAttentionRowsProgram::kGroupedMinRows)
+                {
+                    servingWideTableName_ = "dsv4_post_wide_table_" + std::to_string(e.rows) + "_" + cut.terminal.name();
+                    requirements_.buffers.push_back({servingWideTableName_,
+                        static_cast<std::size_t>(e.rows) * 2048u, 256u, true, WorkspaceExecutionRegime::Any,
+                        WorkspaceContentLifetime::SerialGraphFamily});
+                    requirements_.buffers.push_back({"dsv4_post_grouped_scratch",
+                        backend::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes, 256u, true,
+                        WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily});
+                }
+            }
 
             GraphArenaDependencyTracker external;
             for (const auto &name : cut.local)
@@ -982,7 +1001,8 @@ namespace
             if (localDemand()) expert_.moe_runtime_table->recordDecodeHistogramProducerStream(execution.nativeStream());
             if (const auto *p = prefill(); p && p->denseGrid)
                 p->denseGrid->record(backend::DenseTPPrefillGridControl::Role::Post, execution.nativeStream(), generation_);
-            else std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
+            else
+                std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
             if (visit_) execution.publish(visit_->owner());
             for (auto *p : outputs_) execution.publish(p);
             return true;
@@ -1305,6 +1325,7 @@ namespace
         std::vector<TensorBase *> outputs_;
         std::optional<ResidentExpertPrefillWorkspace> prefillWorkspace_;
         std::optional<Program> program_;
+        std::string servingWideTableName_; ///< Per-(rows, layer) immutable table name for 9..32-row wide RowsFlow.
     };
 
     void RetainedPackedPost::bindNativeProgram(IDeviceContext &ctx, void *stream)
@@ -1660,7 +1681,19 @@ namespace
                         .shared = rowShared, .canonical = {}, .routed = routed.subspan(r * width, width), .combined = combined.subspan(r * width, width),
                         .terminal = slice(finalHC, r), .boundary = endpoints, .visit = GridVisit{}, .flow = banks + r, .ffnSum = channel(boundFFNSum_)});
                 }
-                program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, sealCoResidentProcessors());
+                void *wideTable = nullptr;
+                std::size_t wideTableBytes = 0u;
+                void *groupedScratch = nullptr;
+                std::size_t groupedScratchBytes = 0u;
+                if (!servingWideTableName_.empty())
+                {
+                    wideTable = workspace_->getBuffer(servingWideTableName_);
+                    wideTableBytes = m * 2048u;
+                    groupedScratch = workspace_->getBuffer("dsv4_post_grouped_scratch");
+                    groupedScratchBytes = backend::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes;
+                }
+                program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, sealCoResidentProcessors(),
+                    wideTable, wideTableBytes, stream, groupedScratch, groupedScratchBytes);
                 return;
             }
             auto *const flow = declaresFlow() && admitsPostAttentionFlow(published)
@@ -1788,6 +1821,7 @@ std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph
 std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph &graph,
     const ExactPrefillIngressRows &rows, const AttentionProjectionFrontier &frontier)
 {
+    rows.requireOwnState();
     const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier,
         rows.bf16AttentionBlock ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor);
     requirePost(cut.sum && cut.raw && rows.denseGrid,
@@ -1809,6 +1843,7 @@ std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph
 void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRows rows,
     const AttentionProjectionFrontier &frontier)
 {
+    rows.requireOwnState();
     const auto device = rows.device;
     const auto cut = originalAttentionProjectionCut(graph, device, frontier);
     requirePost(!cut.sum && cut.raw, "DeepSeek-V4 whole local output cannot consume a collective or lose raw publication");

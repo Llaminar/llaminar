@@ -56,7 +56,12 @@ __global__ __launch_bounds__(cuda_detail::kThreads) void packCommittedDSparkKVKe
     const auto *positions = a.source.targetPositions + full - rows;
     const int first = a.source.targetPositions[0];
     const int position = positions[row];
-    if (first < 0 || first > a.source.contextLimit - full || position != first + (full - rows) + row) __trap();
+    const auto &seats = a.source.seats;
+    // Rows of several requests each have a place of their own. All others are one run of positions.
+    if (seats.eachRow ? position < 0 || position >= a.source.contextLimit || full != rows
+                      : first < 0 || first > a.source.contextLimit - full || position != first + (full - rows) + row) __trap();
+    const std::uint32_t seat = seats.seat ? seats.seat[seats.eachRow ? row : 0] : 0u;
+    if (seat >= static_cast<std::uint32_t>(seats.count)) __trap();
     const int dim = a.format.headDim;
     __shared__ float vec[kMaxHeadDim];
     __shared__ float scratch[cuda_detail::kThreads];
@@ -73,7 +78,7 @@ __global__ __launch_bounds__(cuda_detail::kThreads) void packCommittedDSparkKVKe
     const HeadNormRopeArgs projection{.headDim = dim, .normalize = true, .eps = a.eps,
         .gain = a.gain[layer], .rope = a.rope, .positions = positions};
     cuda_detail::normalizeAndRotateHead(vec, scratch, projection, row);
-    auto *entry = a.ring[layer] + static_cast<std::size_t>(position % a.source.window) * a.format.entryBytes();
+    auto *entry = a.ring[layer] + (static_cast<std::size_t>(seat) * a.source.window + position % a.source.window) * a.format.entryBytes();
     cuda_detail::packKVShared(a.format, vec, exponents, entry);
 }
 
@@ -198,6 +203,8 @@ int requireSource(DSparkCommittedSuffixSource source)
         throw std::invalid_argument("DeepSeek-V4 DSpark requires a bounded original chunk and committed window");
     requireDisjoint(interval(source.liveRows, sizeof(std::int32_t), alignof(std::int32_t)),
         {interval(source.targetPositions, static_cast<std::size_t>(source.capacity) * sizeof(std::int32_t), alignof(std::int32_t))});
+    if (source.seats.count <= 0 || (!source.seats.seat && (source.seats.count != 1 || source.seats.eachRow)) || (source.seats.eachRow && source.capacity > source.window))
+        throw std::invalid_argument("DeepSeek-V4 DSpark context has rings of several requests without their seats, or more rows of them than it keeps");
     return std::min(source.capacity, source.window);
 }
 
@@ -252,11 +259,12 @@ void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommitted
     {
         const auto &b = layers[l];
         if (b.source.liveRows != a.source.liveRows || b.source.targetPositions != a.source.targetPositions || b.source.capacity != a.source.capacity ||
-            b.source.window != a.source.window || b.source.contextLimit != a.source.contextLimit || !sameKVPolicy(b, a) ||
+            b.source.window != a.source.window || b.source.contextLimit != a.source.contextLimit || b.source.seats.seat != a.source.seats.seat ||
+            b.source.seats.count != a.source.seats.count || b.source.seats.eachRow != a.source.seats.eachRow || !sameKVPolicy(b, a) ||
             b.projectionPlanes != a.projectionPlanes)
             throw std::invalid_argument("DeepSeek-V4 DSpark KV epilogue joins only layers with one source and one format");
         if (b.gain.size() != static_cast<std::size_t>(a.format.headDim) || b.projected.size() != plane * a.projectionPlanes ||
-            b.ring.size() != static_cast<std::size_t>(a.source.window) * a.format.entryBytes())
+            b.ring.size() != static_cast<std::size_t>(a.source.seats.count) * a.source.window * a.format.entryBytes())
             throw std::invalid_argument("DeepSeek-V4 DSpark KV epilogue received incomplete planes, gain or packed ring");
         const auto ring = interval(b.ring.data(), b.ring.size_bytes(), alignof(std::uint32_t));
         requireDisjoint(ring, {interval(a.source.liveRows, sizeof(int), alignof(int)),

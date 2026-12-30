@@ -112,6 +112,8 @@ namespace llaminar2
         int local_device_id = 0;      ///< Device index within this rank (0, 1, 2, ...)
         size_t memory_bytes = 0;      ///< Total device memory (VRAM for GPU, RAM for CPU)
         size_t free_memory_bytes = 0; ///< Available memory at discovery time
+        /// What the native collective library already held then; free_memory_bytes does not contain it any more.
+        size_t native_collective_held_bytes = 0;
         /// RankHostPool: an integrated GPU whose free_memory_bytes samples the rank host pool.
         PhysicalMemoryBacking memory_backing = PhysicalMemoryBacking::Dedicated;
 

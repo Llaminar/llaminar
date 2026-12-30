@@ -27,7 +27,7 @@ extern "C" bool cudaGDN_gated_rmsnorm(
     float *output,
     int seq_len, int d_model, int norm_dim, int gamma_period,
     float eps, bool subtract_one, llaminar2::GatedNormActivation gate_activation,
-    int device_idx, void *stream);
+    int device_idx, void *stream, const llaminar2::ActivationQ8Target *q8);
 #endif
 #ifdef HAVE_ROCM
 extern "C" bool rocmGDN_gated_rmsnorm(
@@ -503,6 +503,12 @@ namespace llaminar2
     {
         if (!validGatedNormActivation(params_.gate_activation))
             throw std::invalid_argument("GatedRMSNormStage requires an explicit supported gate activation");
+        if (params_.publish_q8)
+        {
+            if (!params_.device_id.is_cuda() || !params_.output || params_.output->native_type() != TensorType::FP32)
+                throw std::invalid_argument("GatedRMSNormStage publishes INT8 rows from FP32 on CUDA only");
+            publishQ8(params_.seq_len, params_.feature_dim);
+        }
     }
 
     bool GatedRMSNormStage::execute(IDeviceContext *ctx)
@@ -586,12 +592,15 @@ namespace llaminar2
 #ifdef HAVE_CUDA
             if (params_.device_id.is_cuda())
             {
+                const ActivationQ8Target q8 = q8Target();
                 bool ok = cudaGDN_gated_rmsnorm(
                     inp_gpu, gate_gpu, gamma_gpu, out_gpu,
                     seq_len, static_cast<int>(d_model),
                     static_cast<int>(norm_dim), static_cast<int>(gamma_period),
                     eps, subtract_one, gate_activation,
-                    dev_idx, stream);
+                    dev_idx, stream, publishes() ? &q8 : nullptr);
+                if (ok && publishes())
+                    PublishedActivationQ8::publish(out_gpu, q8, stream);
                 if (!ok)
                 {
                     LOG_ERROR("[GatedRMSNormStage] CUDA kernel failed");

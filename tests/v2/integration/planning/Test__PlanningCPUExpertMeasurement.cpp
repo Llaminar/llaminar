@@ -104,10 +104,12 @@ TEST(PlanningExecutionMeasurementIntegration, CPU_PreparedExpertSamples)
                 {static_cast<const uint8_t *>(tensor->raw_data()), tensor->size_bytes()});
         }
         PlanningModelSource source(fixture.path());
-        auto memory = memoryFor(source, sample);
         for (int workers : {1, 3})
         {
             FixedWorkers budget(workers);
+            // The invocation workspace is sized for the admitted team. Quote
+            // each geometry under the same worker scope that consumes it.
+            auto memory = memoryFor(source, sample);
             const auto observed = PlanningCPUExpertMeasurement::measure(source, sample, DeviceId::cpu(), memory);
             EXPECT_EQ(observed.worker_threads, workers);
             EXPECT_EQ(observed.input_width, 256u);

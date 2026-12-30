@@ -9,7 +9,6 @@
 #include "app/modes/HttpProcessStats.h"
 #include "app/modes/ServerMode.h"
 #include "app/modes/ChatCompletionHandler.h"
-#include "app/modes/SerializedInferenceExecutor.h"
 #include "mocks/MockOrchestrationRunner.h"
 #include "mocks/MockTokenizer.h"
 #include "httplib.h"
@@ -59,10 +58,9 @@ TEST(Test__HttpProcessStatsEndpoint, ConcurrentGETAndPUTNeverTriggerOrWaitForOSR
     testing::NiceMock<MockTokenizer> tokenizer;
     runner.simulateInitialized();
     ChatCompletionHandler handler(runner, tokenizer, "fixture-model");
-    SerializedInferenceExecutor executor;
     httplib::Server server;
-    configureInferenceHttpServer(server, executor);
-    registerRuntimeStatsEndpoint(server, handler, executor, "fixture-model",
+    configureInferenceHttpServer(server, 4);
+    registerRuntimeStatsEndpoint(server, handler, [] { return json::object(); }, "fixture-model",
         {{"topology", json::object()}, {"configuration", json::object()}}, {}, sampler);
     const int port = server.bind_to_any_port("127.0.0.1");
     ASSERT_GT(port, 0);

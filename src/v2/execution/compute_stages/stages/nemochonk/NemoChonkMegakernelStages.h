@@ -23,8 +23,11 @@
 #include <string>
 #include <vector>
 
+#include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
+
 namespace llaminar2
 {
+    class PooledKVBlockForward;
     /** @brief Matrix operand reference resolved before capture (direct ITensorGemm, PreparedWeightStore, or TensorBase). */
     struct NemoChonkMatrixRef
     {
@@ -106,6 +109,8 @@ namespace llaminar2
             TensorBase *ssm_snapshot = nullptr;
             bool save_mtp_snapshot = false;
             int snapshot_slots = 1;
+            /** The requests of a CPU serving step with their own state; it then replaces conv_state and ssm_state. */
+            std::vector<cpu::nemochonk::GDPRequest> requests;
 
             int d_model = 3072;
             int h_local = 0;
@@ -130,6 +135,9 @@ namespace llaminar2
         bool hasVerifierStateCapture() const override { return params_.save_mtp_snapshot; }
         bool requiresVerifierStateCaptureForPublication() const override { return params_.save_mtp_snapshot; }
         bool restoreVerifierStateCaptureRow(int row, void *stream = nullptr) override;
+        /** @brief Plan the copies that give the live state back the saved state after its last accepted row. */
+        bool planCPUVerifierStateRestoreRows(const int *rows, int requests,
+                                             std::vector<CPUVerifierStateRestorePlan> &plans) override;
         bool restoreVerifierStateCaptureRowFromDeviceIndex(std::span<const int> device_row_index_view, void *stream) override;
         void clearVerifierStateCaptureBindingAfterPublication() override {}
 
@@ -149,6 +157,10 @@ namespace llaminar2
     public:
         struct Params
         {
+            /** The requests of a CPU serving step, one seat each with the same number of rows; their
+             * pages then replace the cache banks. */
+            std::vector<PooledKVBlockForward *> seats;
+            int section = 0; ///< Page section with K and V of this layer; the indexer keys are in the next one.
             int layer_idx = 0;
             int mqa_layer_ordinal = 0;
             DeviceId device;

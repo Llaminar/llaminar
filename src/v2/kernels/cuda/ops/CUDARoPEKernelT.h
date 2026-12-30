@@ -244,6 +244,10 @@ namespace llaminar2
                 return success;
             }
 
+            /** @copydoc ITensorRoPE::apply_attention_input */
+            bool apply_attention_input(const AttentionInput &input, TensorBase *Q, TensorBase *K, int rows, int n_heads, int n_kv_heads,
+                int head_dim, float rope_theta, int device_idx, int rotary_dim) override;
+
             static constexpr ActivationPrecision precision() { return ActivationPrecision::FP32; }
             static const char *precision_name() { return "FP32"; }
 

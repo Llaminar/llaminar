@@ -12,11 +12,13 @@
  */
 #pragma once
 #include "QwenSparseMath.h"
+#include "kernels/cpu/attention/CPUPagedRows.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -111,6 +113,16 @@ public:
         const auto range=Range::bind(bank.data,total,alignment);
         return Binding(bank,role,heads,tokens,bytes,range);
     }
+    /** @brief Bind the rows that a request keeps in its serving pages.
+     * @param bank Codec, head stride and tables; its data is the first row.
+     * @param rows K or V of every token, all heads.
+     */
+    [[nodiscard]] static Binding bindPages(const QwenSparseNativeBank&bank,detail::BankRole role,int heads,const CPUPagedRows&rows)
+    {
+        auto binding=bind(bank,role,heads,1);
+        binding.tokens_=rows.rows();binding.pages_=rows;
+        return binding;
+    }
     /** @brief Resolve one original selected head; no codec conversion or allocation occurs.
      * @param physical Already resolved canonical physical row.
      * @param head Original participant-local KV head.
@@ -121,6 +133,7 @@ public:
     [[nodiscard]] std::span<const unsigned char> head(int physical,int head)const noexcept
     {
         if(physical<0||physical>=tokens_||head<0||head>=heads_)rejectCoordinates();
+        if(pages_)return {reinterpret_cast<const unsigned char*>((*pages_)(physical))+std::size_t(head)*bank_.head_stride_bytes,head_bytes_};
         return {static_cast<const unsigned char*>(bank_.data)+std::size_t(physical)*bank_.token_stride_bytes+
             std::size_t(head)*bank_.head_stride_bytes,head_bytes_};
     }
@@ -184,5 +197,6 @@ private:
         return a+b;
     }
     QwenSparseNativeBank bank_;detail::BankRole role_;int heads_,tokens_;std::size_t head_bytes_;Range range_;
+    std::optional<CPUPagedRows> pages_; ///< Where the rows lie if they are not in one bank.
 };
 } // namespace llaminar2::qwen4exp::native_bank

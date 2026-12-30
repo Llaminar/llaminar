@@ -12,14 +12,14 @@
 
 #include "ChatTemplate.h"
 #include "Tokenizer.h"
-#include "Sampler.h"
-#include "../execution/local_execution/orchestrators/IInferenceRunner.h"
+#include "app/modes/LocalRequests.h"
 
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/screen_interactive.hpp>
 #include <ftxui/dom/elements.hpp>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <functional>
@@ -78,11 +78,11 @@ namespace llaminar2
          * @brief Construct ChatUI
          *
          * @param tokenizer Tokenizer for encoding/decoding (must have chat template)
-         * @param runner Inference runner for executing forward passes
+         * @param runner Runs the requests of the conversation; it outlives the UI
          * @param config UI and generation configuration
          */
         ChatUI(std::shared_ptr<ITokenizer> tokenizer,
-               std::shared_ptr<IInferenceRunner> runner,
+               IOrchestrationRunner &runner,
                const ChatUIConfig &config = {});
 
         /**
@@ -143,7 +143,8 @@ namespace llaminar2
 
         // Dependencies
         std::shared_ptr<ITokenizer> tokenizer_;
-        std::shared_ptr<IInferenceRunner> runner_;
+        IOrchestrationRunner &runner_;
+        std::optional<LocalRequests> requests_; ///< Open while the UI runs.
         ChatUIConfig config_;
 
         // FTXUI
@@ -170,25 +171,5 @@ namespace llaminar2
         // Scroll state
         int scroll_offset_ = 0;
     };
-
-    /**
-     * @brief Run a single-shot chat inference
-     *
-     * Applies chat template to a single user prompt and generates a response.
-     * Used for --chat-single mode (non-interactive).
-     *
-     * @param tokenizer Tokenizer with chat template
-     * @param runner Inference runner for executing forward passes
-     * @param prompt User prompt
-     * @param system_prompt Optional system prompt
-     * @param config Generation configuration
-     * @return Generated response text
-     */
-    std::string runSingleShotChat(
-        std::shared_ptr<ITokenizer> tokenizer,
-        std::shared_ptr<IInferenceRunner> runner,
-        const std::string &prompt,
-        const std::string &system_prompt = "",
-        const ChatUIConfig &config = {});
 
 } // namespace llaminar2

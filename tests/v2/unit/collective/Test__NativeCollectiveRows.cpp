@@ -106,6 +106,36 @@ namespace
             CollectiveOp::ALLREDUCE_SUM, 2, 0, opaque(1)));
     }
 
+    /** @test A piece of a serving window has its own count, and never shares an input with a chunk of the ring. */
+    TEST(NativeCollectiveRows, ServingPieceOwnsItsCountAlone)
+    {
+        std::array<std::int32_t, 4> words{};
+        ForwardInput piece;
+        piece.device = DeviceId::cuda(0);
+        piece.batch_size = 1;
+        piece.seq_len = 256;
+        piece.token_ids_device = &words[0];
+        piece.position_ids_device = &words[1];
+        piece.position_policy = ForwardPositionPolicy::ExplicitRows;
+        EXPECT_EQ(prefillRowsOwner(piece), nullptr) << "nobody owns the rows";
+        piece.sequence_lengths_device = piece.serving_piece_rows_device = &words[2];
+        ASSERT_EQ(prefillRowsOwner(piece), &words[2]);
+        const auto reject = [&](auto mutation) {
+            auto invalid = piece;
+            mutation(invalid);
+            EXPECT_EQ(prefillRowsOwner(invalid), nullptr);
+        };
+        reject([](auto &v) { v.device = DeviceId::cpu(); });
+        reject([](auto &v) { v.batch_size = 2; });
+        reject([](auto &v) { v.seq_len = 0; });
+        reject([&](auto &v) { v.token_ids = words.data(); });
+        reject([](auto &v) { v.position_ids_device = nullptr; });
+        reject([](auto &v) { v.position_policy = ForwardPositionPolicy::ContiguousOffset; });
+        reject([&](auto &v) { v.sequence_lengths_device = &words[3]; });
+        reject([](auto &v) { v.kv_cache = static_cast<IKVCache *>(opaque(1)); });
+        reject([](auto &v) { v.device_prefill_chunk.emplace(); });
+    }
+
     TEST(NativeCollectiveRows, PrefillCountRequiresCompleteMaterializerOwnership)
     {
         std::array<std::int32_t, 8> tokens{};
@@ -134,10 +164,12 @@ namespace
         ASSERT_TRUE(devicePrefillChunkOwnsInput(input));
         input.device = DeviceId::cuda(0);
         EXPECT_TRUE(devicePrefillChunkOwnsInput(input));
+        EXPECT_EQ(prefillRowsOwner(input), binding.chunk_real_rows_device);
         const auto reject = [&](auto mutation) {
             auto invalid = input;
             mutation(invalid);
             EXPECT_FALSE(devicePrefillChunkOwnsInput(invalid));
+            EXPECT_EQ(prefillRowsOwner(invalid), nullptr);
         };
         reject([](auto &v) { v.device = DeviceId::cpu(); });
         reject([](auto &v) { v.device_prefill_chunk.reset(); });

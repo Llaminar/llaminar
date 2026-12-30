@@ -101,13 +101,13 @@ __device__ __forceinline__ void stageCountedSparseRecords(const SparseAttentionA
         if (index < rawCount)
         {
             const int pos = rawFirst + index;
-            if (pos < start) source = a.rawRing + static_cast<std::size_t>(pos % a.window) * entryBytes;
+            if (pos < start) source = a.rawRing + (a.paged.skip(a.window) + static_cast<std::size_t>(pos % a.window)) * entryBytes;
         }
         else
         {
             int record = index - rawCount;
             if (a.access == CompressedAccess::Selected) record = a.selected[static_cast<std::size_t>(r) * a.topK + record];
-            if (record >= 0) source = a.pool + static_cast<std::size_t>(record) * entryBytes;
+            if (record >= 0) source = a.paged.entry(a.pool, static_cast<std::uint32_t>(record), entryBytes);
         }
         if (source)
         {
@@ -592,7 +592,7 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
                         }
                         else
                         {
-                            const auto *entry = a.ring + static_cast<std::size_t>(index) * entryBytes;
+                            const auto *entry = a.ring + (static_cast<std::size_t>(a.seat ? *a.seat : 0u) * a.window + index) * entryBytes;
                             x = qat::decodeKVChannel(a.format, entry, d);
                             y = qat::decodeKVChannel(a.format, entry, d + 1);
                         }

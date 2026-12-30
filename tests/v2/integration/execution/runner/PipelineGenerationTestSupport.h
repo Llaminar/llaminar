@@ -33,6 +33,7 @@
 #include "execution/compute_stages/stages/EmbeddingStage.h"
 #include "execution/compute_stages/stages/KVCacheAppendStage.h"
 #include "execution/compute_stages/stages/HiddenStateRowSelectStage.h"
+#include "execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "execution/compute_stages/stages/MTPSpeculativeStatePublicationStage.h"
 #include "execution/compute_stages/stages/MTPVerifierPreparationStage.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -364,6 +365,24 @@ public:
                 distribution.output = buffers_.logits;
                 distribution.output_buffer_id = BufferId::LOGITS;
                 graph.addNode("ordinary_terminal_row", std::make_unique<EmbeddingStage>(distribution), input.device);
+            }
+            else if (input.ordinary_compact_shard_argmax)
+            {
+                // The greedy loop then reads (value, token) pairs from the logits bank, not a row of logits.
+                const auto &binding = *input.ordinary_compact_shard_argmax;
+                if (!binding.valid() || input.seq_len != 1)
+                    throw std::logic_error("Ordinary compact argmax needs one row and its bound scratch");
+                ShardLocalArgmaxStage::Params best;
+                best.device_id = input.device;
+                best.local_logits = buffers_.current_hidden;
+                best.pairs_output = buffers_.logits;
+                best.local_vocabulary = kTableWidth;
+                best.argmax_partial_values_device = binding.argmax_partial_values_device;
+                best.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                best.argmax_partial_capacity = binding.argmax_partial_capacity;
+                best.input_id = BufferId::HIDDEN_STATE;
+                best.output_id = BufferId::LOGITS;
+                graph.addNode("ordinary_terminal_row", std::make_unique<ShardLocalArgmaxStage>(std::move(best)), input.device);
             }
             else
                 graph.addNode("ordinary_terminal_row", std::make_unique<HiddenStateRowSelectStage>(select), input.device);

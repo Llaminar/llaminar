@@ -67,7 +67,7 @@ struct DeepSeekV4VerifierBankProducers
  * @param model Authenticated original target configuration.
  * @param modelLayer Layer ordinal in that configuration; distinct from the original global ID.
  * @param participantLayer Layer ordinal in this participant's pending layout.
- * @param original Borrowed layer regions declared by the ordinary target cache owner.
+ * @param original Borrowed layer regions declared by the ordinary target cache owner. With @p decodeRows its banks may be absent: a serving session has none.
  * @param weights Original target compressor roles from its frozen layer binding.
  * @param store Original target, not draft, prepared GEMM owner.
  * @param liveRows Exact fixed child width, including the anchor.
@@ -183,6 +183,10 @@ struct DeepSeekV4VerifierBankProducers
         require(device.is_cuda() && partial.has_value(), "decode rows exist on CUDA only");
         DeepSeekV4VerifierBankProducers out{{}, prefix + "attention", std::nullopt, std::nullopt};
         std::vector<std::string> ready{inputs.keyReady, query.queryReady};
+        // A layer without banks belongs to a serving session. Its rows find their state through their seats.
+        const auto ofRequest = [&](const auto &bind, const DeepSeekV4AuxiliaryState::ReadBank &bank, BufferId id) {
+            return original.ring.tensor ? std::optional{bind(bank, id)} : std::nullopt;
+        };
         const auto carryOf = [&](CompressedStream stream, const DeepSeekV4CompressorWeights<const WeightBinding *> &w, std::string previous) {
             const bool indexer = stream == CompressedStream::Indexer;
             const std::string stem = indexer ? "indexer_compressor" : "attn_compressor";
@@ -200,13 +204,13 @@ struct DeepSeekV4VerifierBankProducers
             ready.push_back(edges->score);
             return Stage::DecodeRows::Carry{geometry, policy.rope, model.normEps(), pendingFloat(kv), pendingFloat(score),
                 ImmutableWeightBinding(*weight(w.ape, stem + "_ape.weight").tensor), ImmutableWeightBinding(*weight(w.norm, stem + "_norm.weight").tensor),
-                indexer ? carry(original.idxKV, BufferId::DSV4_IDX_RING_KV) : carry(original.compKV, BufferId::DSV4_COMP_RING_KV),
-                indexer ? carry(original.idxScore, BufferId::DSV4_IDX_RING_SCORE) : carry(original.compScore, BufferId::DSV4_COMP_RING_SCORE),
-                indexer ? records(original.idxPool, BufferId::DSV4_IDX_POOL) : records(original.compPool, BufferId::DSV4_COMP_POOL)};
+                ofRequest(carry, indexer ? original.idxKV : original.compKV, indexer ? BufferId::DSV4_IDX_RING_KV : BufferId::DSV4_COMP_RING_KV),
+                ofRequest(carry, indexer ? original.idxScore : original.compScore, indexer ? BufferId::DSV4_IDX_RING_SCORE : BufferId::DSV4_COMP_RING_SCORE),
+                ofRequest(records, indexer ? original.idxPool : original.compPool, indexer ? BufferId::DSV4_IDX_POOL : BufferId::DSV4_COMP_POOL)};
         };
         Stage::DecodeRows state{.heads = layout.geometry().heads, .ratio = policy.ratio, .format = format,
             .scale = 1.f / std::sqrt(static_cast<float>(model.headDim())), .rope = policy.rope, .query = query.query, .currentKeys = inputs.currentKey,
-            .sinks = ImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor), .ring = records(original.ring, BufferId::DSV4_RAW_RING),
+            .sinks = ImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor), .ring = ofRequest(records, original.ring, BufferId::DSV4_RAW_RING),
             .attention = std::nullopt, .indexer = std::nullopt, .index = std::nullopt, .output = query.output, .partial = *partial};
         if (policy.ratio != 0) state.attention = carryOf(CompressedStream::Attention, weights.compressor, inputs.normalizedReady);
         if (policy.ratio == 4)

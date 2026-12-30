@@ -602,6 +602,19 @@ namespace llaminar2
         const float *logits() const override;
         int vocab_size() const override;
         void clear_cache() override;
+
+        // Continuous batching. This rank's seats are in the runner of its stage.
+        std::string servingRowsUnsupportedReason() const override;
+        int batch_size() const override; ///< Seats of the pool; without one, one request.
+        std::string servingRowError() const override;
+        bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override;
+        const float *servingRowLogits(int row) const override;
+        bool resetServingRow(int slot) override;
+        void setPooledServingGroup(const std::vector<PooledKVBlockForward *> &bindings) override;
+        void setPooledServingBinding(PooledKVBlockForward *binding) override;
+        bool declareServingWorkspace(const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted) override;
+        IServingSeatState *servingSeatState() override;
+        IServingMTPExecutor *servingMTPExecutor() override;
         /** @copydoc IInferenceRunner::purgePrefixCache */
         bool purgePrefixCache() override;
         /** @copydoc IInferenceRunner::collectPrefixCacheShutdown */
@@ -1093,6 +1106,7 @@ namespace llaminar2
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
         /** @copydoc IInferenceRunner::setCPUOrdinaryGreedyShadowArgmaxEnabled */
         void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override;
+        bool mainLogitsComplete() const override;
         /** @copydoc IInferenceRunner::commitMTPInitialShiftedRowFromDeviceOutcome */
         bool commitMTPInitialShiftedRowFromDeviceOutcome(const PrefixStateSnapshot &checkpoint,
             const DeviceSpeculativeOutcomeHandle &outcome,
@@ -1513,6 +1527,8 @@ namespace llaminar2
         bool publishOriginalRankAdmission(const DeviceGenerationAdmissionRequest &request);
         /** @return Exact local original tail; execution on a follower is a fatal ownership error. */
         IInferenceRunner &generationTail();
+        /** @return The runner that has the serving seats, or null when this rank does not run exactly one stage. */
+        IInferenceRunner *servingStage() const;
         /** @return Read-only original tail authority for capability/state observations. */
         const IInferenceRunner &generationTail() const;
         std::array<uint8_t, 12> rank_tail_capabilities_{}; ///< Source-authenticated static graph capabilities only.

@@ -41,4 +41,38 @@ __device__ __forceinline__ CudaArgmaxPair bestOfParticipants(const PeerPushBindi
             if (argmax_better(all[2u * r], static_cast<int>(all[2u * r + 1u]), best.value, best.index)) best = {all[2u * r], static_cast<int>(all[2u * r + 1u])};
     return best;
 }
+
+/** @brief Batched bestOfParticipants() for @p requests concurrent requests in ONE peer exchange (2 * members * requests words <= 256). */
+__device__ __forceinline__ void bestOfParticipantsBatch(const PeerPushBinding &peer, int requests, const CudaArgmaxPair *own, CudaArgmaxPair *out, float *all)
+{
+    namespace inlined = ::llaminar2::cuda::inline_rank_sum;
+    const unsigned t = threadIdx.x, members = peer.layout.participants, perReq = 2u * members, words = perReq * static_cast<unsigned>(requests);
+    if (t < static_cast<unsigned>(requests))
+    {
+        all[2u * t] = own[t].value;
+        all[2u * t + 1u] = static_cast<float>(own[t].index);
+    }
+    __syncthreads();
+    const unsigned req = t / perReq, sub = t % perReq;
+    const float mine = t < words && sub / 2u == unsigned(peer.rank) ? all[2u * req + (sub & 1u)] : 0.f;
+    __syncthreads();
+    if (t < words)
+    {
+        const unsigned epoch = inlined::epochOf(peer, t);
+        inlined::send(peer, t, mine, epoch);
+        all[t] = inlined::receive(peer, t, mine, epoch);
+    }
+    __syncthreads();
+    inlined::retire(peer, words);
+    if (t < static_cast<unsigned>(requests))
+    {
+        CudaArgmaxPair best{-FLT_MAX, INT_MAX};
+        const unsigned base = t * perReq;
+        for (unsigned r = 0; r < members; ++r)
+            if (argmax_better(all[base + 2u * r], static_cast<int>(all[base + 2u * r + 1u]), best.value, best.index))
+                best = {all[base + 2u * r], static_cast<int>(all[base + 2u * r + 1u])};
+        out[t] = best;
+    }
+    __syncthreads();
+}
 } // namespace llaminar2::deepseek4

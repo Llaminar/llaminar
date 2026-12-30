@@ -18,6 +18,7 @@
 
 #include "kernels/common/GDNRecurrenceStateLayout.h"
 #include "kernels/CPUGDNStateLayout.h"
+#include "kernels/IGDNLiveStateSource.h"
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -118,7 +119,7 @@ namespace llaminar2
      * for hybrid models (e.g., Qwen 3.5) that mix full-attention
      * and GDN layers.
      */
-    class IHybridKVCache
+    class IHybridKVCache : public IGDNLiveStateSource
     {
     public:
         virtual ~IHybridKVCache() = default;
@@ -177,9 +178,7 @@ namespace llaminar2
         // GDN State Access
         // =====================================================================
 
-        /// Get full GDN state for a layer (nullptr if FA layer)
-        virtual HybridGDNLayerState *getGDNState(int layer) = 0;
-        virtual const HybridGDNLayerState *getGDNState(int layer) const = 0;
+        // getGDNState() and getGDNSequenceState() come from IGDNLiveStateSource.
 
         /// Get CPU-owned complete phase/checkpoint/history state (CPUGDNStateLayout).
         /// Returns nullptr for FA layers and every GPU cache.

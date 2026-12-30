@@ -147,6 +147,22 @@ inline bool usesRetainedCPUMegakernels(bool selected, DeviceId device,
 }
 
 /**
+ * @brief Whether the grouped CPU verifier kernels give the bytes of serial rows on this target (AGENTS.md rule 17).
+ *
+ * On ARM64 they do not, so a request would get other logits with MTP than without. These tests show it:
+ * RetainedCPUMegakernelReplay.ParallelExactSoftmaxRowFP32ZeroUlpReplay and
+ * .CPUGroupedVerifierQSAQueryRowWorkAfterSnapshotPriorReplay, CPUMTP0SidecarReplay.ShadowScreenAllCodebooksExactCertified0ULPReplay
+ * and .MultiRowExactCertifiedAllCodebooksAndRowsReplay, CPUMTP0ShiftedKVMultiRowReplay.TwoRankTPShardedAndNonReplicatedKVCacheBitExact.
+ * When they pass there, ARM64 qualifies. Until then LLAMINAR_QFN_RETAINED_CPU_MEGAKERNELS=1 selects the kernels for that work.
+ */
+inline constexpr bool kGroupedCPUVerifierEqualsSerialRows =
+#if defined(__aarch64__)
+    false;
+#else
+    true;
+#endif
+
+/**
  * @brief Resolve CPU two-megakernel-per-layer selection from diagnostic override or qualified default.
  * @param qualified Whether the local CPU layer stages qualify for single-OMP contraction.
  * @return Explicit LLAMINAR_QFN_RETAINED_CPU_MEGAKERNELS override or qualified default.

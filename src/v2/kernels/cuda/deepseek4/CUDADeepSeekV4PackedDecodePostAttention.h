@@ -135,6 +135,11 @@ namespace llaminar2::deepseek4::cuda
     class PackedDecodePostAttentionRowsProgram final
     {
     public:
+        /** @brief Device scratch bytes required by the 4-CTA/SM grouped unique-expert megakernel (shared serially across layers). */
+        static constexpr std::size_t kGroupedScratchBytes = 40u * 6u * 4096u * sizeof(float) + 32768u;
+        /** @brief Minimum row count that uses the grouped unique-expert megakernel when scratch is supplied. */
+        static constexpr unsigned kGroupedMinRows = 4u;
+
         /**
          * @param rows One binding per row. Each names its own bank in `flow`, and the banks follow each other in memory. Rows share weights and
          *             policies and differ in their operands, results and inline sums.
@@ -142,7 +147,9 @@ namespace llaminar2::deepseek4::cuda
          */
         [[nodiscard]] static PackedDecodePostAttentionRowsProgram prepare(DeviceId device,
             std::span<const PackedDecodePostAttentionBinding> rows,
-            std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+            std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(),
+            void *wideTableDevice = nullptr, std::size_t wideTableBytes = 0u, void *stream = nullptr,
+            void *groupedScratchDevice = nullptr, std::size_t groupedScratchBytes = 0u);
         /** @brief Record exactly one native cooperative compute definition for all rows. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
         [[nodiscard]] unsigned rows() const noexcept;

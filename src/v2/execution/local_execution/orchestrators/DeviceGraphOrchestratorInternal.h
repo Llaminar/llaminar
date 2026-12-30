@@ -32,6 +32,10 @@
 #include "execution/local_execution/graph/RetainedHostServiceDeclarations.h"
 #include "execution/diagnostics/QueryKVGeometryObservation.h"
 #include "DeviceGraphOrchestrator.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "execution/serving/CPUServingMTPState.h"
+#include "execution/config/PackedCPUServingSelection.h"
+#include "planning/PagedKVInstancePlan.h"
 #include "execution/mtp/MTPDynamicPolicy2.h"
 #include "execution/qwen4exp/QwenSparseQueryProgramObservation.h"
 #include "loaders/ModelContext.h"
@@ -89,6 +93,7 @@
 #include "../../moe/MoERebalanceController.h"
 #include "../../moe/RoutedExpertOwnerAssignment.h"
 #include "../../mtp/MTPCheckpointPolicy.h"
+#include "../../mtp/MTPForwardConstruction.h"
 #include "../../mtp/MTPDeviceGenerationPolicy.h"
 #include "../../mtp/MTPServingForwardCaptureGeometry.h"
 #include "../../mtp/MTPSpecKVPublisher.h"
@@ -190,6 +195,66 @@ namespace llaminar2
 
     namespace
     {
+        /**
+         * @brief Layer map and GDN geometry of one participant's hybrid state.
+         *
+         * The one construction of recurrent-state geometry, shared by the
+         * hybrid ring cache and the pooled serving recurrent bank, so both
+         * owners hold byte-identical state shapes and layouts.
+         * @param config Resolved graph configuration.
+         * @param device Participant device (selects the recurrence layout).
+         * @param first_layer_index First global layer of the participant.
+         * @param num_layers Layers the participant owns.
+         */
+        HybridKVCacheConfig participantHybridKVCacheConfig(
+            const GraphConfig &config, DeviceId device, int first_layer_index, int num_layers)
+        {
+            HybridKVCacheConfig hybrid;
+            // Freeze the physical recurrence format before bank allocation.
+            // Every graph, snapshot and prefix payload consumes that owner;
+            // execution never rereads this diagnostic environment policy.
+            hybrid.recurrence_layout = gdnRecurrenceStateLayoutForDevice(
+                device, debugEnv().execution.cuda_gdn_state_layout,
+                debugEnv().execution.rocm_gdn_state_layout);
+            hybrid.first_layer_index = first_layer_index;
+            const int first_layer = std::max(0, first_layer_index);
+            const int layer_count = std::max(0, num_layers);
+            if (first_layer < static_cast<int>(config.layer_types.size()) &&
+                layer_count > 0 &&
+                first_layer + layer_count <= static_cast<int>(config.layer_types.size()))
+            {
+                hybrid.layer_types.assign(
+                    config.layer_types.begin() + first_layer,
+                    config.layer_types.begin() + first_layer + layer_count);
+            }
+            else
+            {
+                hybrid.first_layer_index = 0;
+                hybrid.layer_types = config.layer_types;
+            }
+            hybrid.gdn_conv_kernel_size = config.gdn.conv_kernel_size;
+            hybrid.gdn_state_size = config.gdn.state_size;
+            hybrid.gdn_inner_size = config.gdn.inner_size;
+            hybrid.gdn_group_count = config.gdn.group_count;
+            hybrid.gdn_time_step_rank = config.gdn.time_step_rank;
+            hybrid.n_heads = config.n_heads;
+            hybrid.local_n_heads = config.local_n_heads;
+            /*
+             * GraphConfig owns the resolved dense head interval.  In an
+             * ExpertOverlay graph tp_device_idx can identify a sparse
+             * collective participant while dense weights and GDN state
+             * remain fully replicated.  Reconstructing an offset from
+             * that participant index therefore invents a second, false
+             * dense-sharding authority (participant 1 would begin after
+             * the end of the full head range).  Assignment builders set
+             * head_start for genuinely sharded graphs and full-dimension
+             * builders set it to zero, so consume that typed interval
+             * directly for both regimes.
+             */
+            hybrid.local_head_start = config.head_start;
+            return hybrid;
+        }
+
         /**
          * @brief Persistent backend event closing one calibration sample.
          *

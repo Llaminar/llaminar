@@ -2548,9 +2548,100 @@ namespace llaminar2
         return nullptr;
     }
 
+    bool GlobalOrchestrator::mainLogitsComplete() const
+    {
+        const IInferenceRunner *runner = is_pipeline_tail_ ? stage_runners_.pipelineTailRunner() : nullptr;
+        return !runner || runner->mainLogitsComplete();
+    }
+
     int GlobalOrchestrator::vocab_size() const
     {
         return config_.vocab_size;
+    }
+
+    IInferenceRunner *GlobalOrchestrator::servingStage() const
+    {
+        return rank_plan_.executeStages().size() == 1 ? const_cast<StageRunnerRegistry &>(stage_runners_).defaultRunner() : nullptr;
+    }
+
+    std::string GlobalOrchestrator::servingRowsUnsupportedReason() const
+    {
+        const auto *stage = servingStage();
+        return stage ? stage->servingRowsUnsupportedReason()
+                     : "continuous batching needs exactly one pipeline stage on every rank";
+    }
+
+    int GlobalOrchestrator::batch_size() const
+    {
+        const auto *stage = servingStage();
+        return stage && stage->servingRowsUnsupportedReason().empty() ? stage->batch_size() : 1;
+    }
+
+    std::string GlobalOrchestrator::servingRowError() const
+    {
+        const auto *stage = servingStage();
+        return stage ? stage->servingRowError() : std::string{};
+    }
+
+    bool GlobalOrchestrator::forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows)
+    {
+        auto *stage = servingStage();
+        if (!stage || rows.empty()) return false;
+        // Without padding: one prompt chunk of one request, or one row for each of several.
+        std::size_t live = 0;
+        for (const auto &row : rows) live += row.size();
+        last_seq_len_ = static_cast<int>(live);
+        const auto phase = rows.size() == 1 && live > 1 ? ForwardExecutionPhase::Prefill : ForwardExecutionPhase::Decode;
+        for (const auto &step : rank_plan_.steps)
+            if (step.type == GlobalPPRankPlan::Step::Type::EXECUTE_STAGE)
+            {
+                if (step.stage_action.role == RankStageAction::Role::EXECUTE && !stage->forwardServingRows(slots, rows))
+                    return false;
+            }
+            else if (step.transfer_action.direction != RankTransferAction::Direction::NONE &&
+                     !executeTransfer(step.transfer_action, phase))
+                return false;
+        return true;
+    }
+
+    const float *GlobalOrchestrator::servingRowLogits(int row) const
+    {
+        const auto *stage = is_pipeline_tail_ ? servingStage() : nullptr;
+        return stage ? stage->servingRowLogits(row) : nullptr;
+    }
+
+    bool GlobalOrchestrator::resetServingRow(int slot)
+    {
+        auto *stage = servingStage();
+        return stage && stage->resetServingRow(slot);
+    }
+
+    void GlobalOrchestrator::setPooledServingGroup(const std::vector<PooledKVBlockForward *> &bindings)
+    {
+        if (auto *stage = servingStage()) stage->setPooledServingGroup(bindings);
+    }
+
+    void GlobalOrchestrator::setPooledServingBinding(PooledKVBlockForward *binding)
+    {
+        if (auto *stage = servingStage()) stage->setPooledServingBinding(binding);
+    }
+
+    bool GlobalOrchestrator::declareServingWorkspace(const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted)
+    {
+        auto *stage = servingStage();
+        return stage && stage->declareServingWorkspace(seats, shifted);
+    }
+
+    IServingSeatState *GlobalOrchestrator::servingSeatState()
+    {
+        auto *stage = servingStage();
+        return stage ? stage->servingSeatState() : nullptr;
+    }
+
+    IServingMTPExecutor *GlobalOrchestrator::servingMTPExecutor()
+    {
+        auto *stage = servingStage();
+        return stage ? stage->servingMTPExecutor() : nullptr;
     }
 
     void GlobalOrchestrator::clear_cache()
@@ -3569,28 +3660,8 @@ namespace llaminar2
 
     int GlobalOrchestrator::findTailRank() const
     {
-        std::optional<int> owner;
-        for (const auto &stage : config_.topology.stages)
-        {
-            if (stage.has_lm_head)
-            {
-                if (owner)
-                    throw std::invalid_argument("GlobalOrchestrator: multiple vocabulary-head stages");
-                if (stage.is_global_tp)
-                {
-                    // The domain leader is shared by all ranks' resolved plan;
-                    // it is not necessarily the last physical rank in the job.
-                    if (stage.participating_ranks.empty())
-                        throw std::invalid_argument("GlobalOrchestrator: vocabulary domain has no participants");
-                    owner = stage.participating_ranks.front();
-                }
-                else
-                    owner = stage.owning_rank;
-            }
-        }
-        if (!owner || *owner < 0 || *owner >= config_.world_size)
-            throw std::invalid_argument("GlobalOrchestrator: no valid vocabulary-head request authority");
-        return *owner;
+        // SINGLE SOURCE: the same helper the memory-plan authority seal uses.
+        return llaminar2::requestAuthorityRank(config_.topology);
     }
 
     /** @copydoc StageRunnerRegistry::collectPrefixCacheShutdownAll */

@@ -24,6 +24,7 @@
 #include <limits>
 #include <span>
 #include <vector>
+#include "utils/NUMATopology.h"
 #include <numa.h>
 #include <sched.h>
 #include <omp.h>
@@ -88,7 +89,8 @@ void expectAQ8Words(const FP32Tensor&output,std::span<const float>expected)
 TEST(CPUFlashAttentionAQ8, NativeTensorAndRequestEntriesRetainSerialBytes)
 {
     const int cpu=sched_getcpu();ASSERT_GE(cpu,0);
-    const int node=numa_node_of_cpu(cpu);ASSERT_GE(node,0);
+    const int node = nonNUMAKernelSingleNode(0) ? 0 : numa_node_of_cpu(cpu);
+    ASSERT_GE(node, 0);
     initCPUBackend(node);
     constexpr int positions=17,rows=3,requests=2,heads=4,kv_heads=2;
     MPIContext mpi(0,1,MPI_COMM_WORLD);

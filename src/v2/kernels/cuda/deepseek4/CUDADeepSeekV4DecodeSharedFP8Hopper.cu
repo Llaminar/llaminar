@@ -9,9 +9,8 @@
 
 namespace llaminar2::deepseek4::cuda_detail {
 #include "kernels/deepseek4/DeepSeekV4GroupedProjectionTileDevice.inc"
-void require(bool condition, const char *message);
 }
-#include "CUDADeepSeekV4DecodeOutput.inc"
+#include "CUDADeepSeekV4DecodeOutputCommon.cuh"
 #include "CUDADeepSeekV4PrefillPostAttentionPrefix.cuh"
 #include "CUDADeepSeekV4PackedDecodePostAttention.inc"
 #include "CUDADeepSeekV4PostAttentionRows.inc"

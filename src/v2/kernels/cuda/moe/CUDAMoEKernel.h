@@ -1312,6 +1312,21 @@ namespace llaminar2
             int num_active,
             const int **device_expert_ids,
             const float **device_expert_weights);
+        /**
+         * @brief Sort the routes of a chunk by expert into the bound grouping buffers.
+         * @param expert_mask Experts of this participant, or null for all.
+         * @param tiles Directory to fill with the tiles of these routes, or null.
+         */
+        bool groupRoutedSlots(const float *indices, const float *weights, const uint8_t *expert_mask,
+                              int seq_len, int num_experts, int top_k, void *stream,
+                              const MoEGroupingPackedDirectory *tiles = nullptr);
+        /** @return The tile directory of the bound grouping buffers, checked for this geometry. */
+        MoEGroupingPackedDirectory groupingTileDirectory(int seq_len, int num_experts, int top_k, void *stream) const;
+        /**
+         * @return Whether the current grouping also wrote its tile directory.
+         * @throws std::logic_error When it wrote one for other buffers or another geometry.
+         */
+        bool groupingPublishedTiles(int seq_len, int num_experts, int top_k, void *stream) const;
         bool groupTokensByExpertDeviceMapped(
             const int *d_routing_indices,
             const float *d_routing_weights,
@@ -1429,6 +1444,8 @@ namespace llaminar2
             bool recorded_during_capture,
             RouterQ8Basis router_basis) noexcept;
 
+        /** @return Whether quantized expert tables of this kernel can read the routed rows as INT8. */
+        bool routesFeedQuantizedExperts(int d_model) const noexcept;
         /**
          * @brief Return whether the following expert stage may consume the publication.
          *
@@ -1619,13 +1636,11 @@ namespace llaminar2
         bool route_logits_workspace_bound_ = false;
         uint64_t bound_workspace_id_ = 0;
 
-        int *d_group_int_indices_ = nullptr;
         int *d_group_offsets_ = nullptr;
         int *d_group_counts_ = nullptr;
         int *d_group_token_indices_ = nullptr;
         int *d_group_original_to_grouped_ = nullptr;
         int *d_group_original_expert_ids_ = nullptr;
-        int *d_group_write_heads_ = nullptr;
         float *d_group_weights_ = nullptr;
         int *d_group_active_expert_ids_ = nullptr;
         uint8_t *d_group_expert_mask_ = nullptr;

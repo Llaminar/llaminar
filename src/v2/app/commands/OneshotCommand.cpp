@@ -62,6 +62,7 @@ namespace llaminar2
             return 1;
         }
 
+        config.local_requests = true;
         if (!command_validation::printConfigErrors(config))
         {
             return 1;

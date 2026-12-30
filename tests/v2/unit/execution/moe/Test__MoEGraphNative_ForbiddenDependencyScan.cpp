@@ -5903,28 +5903,23 @@ namespace llaminar2::test
                   std::string::npos)
             << "Generation epilogues must not publish a second placement authority.";
 
-        const size_t chat_rebalance_helper =
-            chat.find("bool runChatMoERebalanceMaintenance(");
-        ASSERT_NE(chat_rebalance_helper, std::string::npos)
-            << "Chat serving should funnel all MoE maintenance through one committed-boundary helper.";
-        const size_t chat_rebalance_helper_end =
-            chat.find("    }", chat_rebalance_helper);
-        ASSERT_NE(chat_rebalance_helper_end, std::string::npos);
-        const std::string chat_rebalance_helper_body =
-            chat.substr(chat_rebalance_helper,
-                        chat_rebalance_helper_end - chat_rebalance_helper);
-        const size_t chat_helper_host_maintenance =
-            chat_rebalance_helper_body.find(
-                "runner.maybeApplyMoERebalance(committed_tokens)");
-        ASSERT_NE(chat_helper_host_maintenance, std::string::npos);
-        EXPECT_EQ(chat_rebalance_helper_body.find("device_side_moe_rebalance"),
-                  std::string::npos)
-            << "The shared boundary hook chooses captured-device versus host-prepared maintenance internally.";
-        EXPECT_EQ(chat.find("last_decode_window_had_moe_maintenance"), std::string::npos)
-            << "Chat serving should retire each complete transaction exactly once instead of repairing a tail flag.";
-        EXPECT_NE(chat.find("runChatMoERebalanceMaintenance("),
-                  std::string::npos)
-            << "Chat decode loops and epilogues must use the shared committed-boundary hook.";
+        // Serving: the session step runs the maintenance after the decode and before it
+        // releases a finished request; the HTTP layer never calls it.
+        const std::string session = readFile(root / "src/v2/execution/serving/SingleRequestSession.cpp");
+        const size_t session_decode = session.find("result = runner_.decodeStep();");
+        const size_t session_maintenance = session.find("!runner_.maybeApplyMoERebalance(event.tokens.size())");
+        const size_t session_release = session.find("if (event.finished()) release(request);");
+        ASSERT_NE(session_decode, std::string::npos);
+        ASSERT_NE(session_maintenance, std::string::npos);
+        ASSERT_NE(session_release, std::string::npos);
+        EXPECT_LT(session_decode, session_maintenance);
+        EXPECT_LT(session_maintenance, session_release);
+        const size_t serving_step = runner.find("std::vector<ServingBatchEvent> OrchestrationRunner::stepServingBatch()");
+        ASSERT_NE(serving_step, std::string::npos);
+        EXPECT_NE(runner.substr(serving_step, 900).find("!maybeApplyMoERebalance(committed)"), std::string::npos)
+            << "A session on the page pool gets its maintenance from the runner's step.";
+        EXPECT_EQ(chat.find("maybeApplyMoERebalance"), std::string::npos);
+        EXPECT_EQ(readFile(root / "src/v2/app/modes/ServingBatchDriver.h").find("maybeApplyMoERebalance"), std::string::npos);
         const size_t maintenance_boundary_start = runner.find(
             "bool OrchestrationRunner::maybeApplyMoERebalance(",
             generate_end);

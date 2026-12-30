@@ -8,12 +8,16 @@
  * exhaustion permits another graph-row candidate; invalid geometry, overflow
  * and unsupported codebooks remain their original errors.
  */
+#include "execution/config/ServingCapacity.h"
+#include "collective/NativeCollectiveQualifiedLimits.h"
+#include "execution/config/ServingPoolMemoryDemand.h"
 #include "planning/OrchestrationCandidateAdmission.h"
 #include "execution/mtp/MTPWeightManifest.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "planning/PlanningAdmissionPreparation.h"
 #include "config/OrchestrationStartupPolicy.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "planning/GPUServingDeclaration.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
@@ -21,6 +25,7 @@
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "loaders/ModelLoader.h"
 #include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include <algorithm>
@@ -33,6 +38,26 @@ namespace llaminar2
 {
     namespace
     {
+        /** @return The bound for the communicators of @p rank: one for each LocalTP stage of a pipeline, or the one of plain LocalTP. */
+        std::vector<NativeCollectiveDeviceMemory> candidateCollectiveBounds(const ResolvedRankOrchestration &rank)
+        {
+            std::vector<std::vector<DeviceId>> communicators;
+            const auto add = [&](const std::vector<GlobalDeviceAddress> &members) {
+                auto &group = communicators.emplace_back();
+                for (const auto &member : members) group.push_back(member.toLocalDeviceId());
+            };
+            const auto &plan = rank.rankPlan();
+            if (!rank.pipelineStages().empty())
+            {
+                for (const auto &stage : rank.pipelineStages())
+                    if (stage.rankPlan().usesLocalTP()) add(stage.rankPlan().local_tp_devices);
+            }
+            else if (plan.usesLocalPP())
+                for (const auto &stage : plan.local_pp_stage_tp_info) add(stage.devices);
+            else if (plan.usesLocalTP()) add(plan.local_tp_devices);
+            return nativeCollectiveBounds(communicators);
+        }
+
         /** @brief Project final per-rank table inputs from already frozen graph geometry.
          * @param profile Complete original source directory and immutable model metadata.
          * @param ranks Compiled execution ranks carrying the lossless requested policy.
@@ -197,6 +222,9 @@ namespace llaminar2
         candidate.config = compiled.front().config();
         note = compiled.front().speculationNote();
         const auto &config = candidate.config;
+        // No communicator exists yet: a candidate gets the bound, so that the automatic choice and the admission agree.
+        for (std::size_t rank = 0; rank < ranks.size(); ++rank)
+            ranks[rank].runtime.native_collective_memory = candidateCollectiveBounds(compiled[rank]);
         if (!compiled.front().pipelineStages().empty())
         {
             if (std::any_of(compiled.begin(), compiled.end(), [](const auto &rank) {
@@ -215,7 +243,8 @@ namespace llaminar2
                 budgets.push_back({
                     .host = projectPlanningHostServiceBudget(policy.retained_host_services, candidate.membership, rank.rank),
                     .native_contexts = native != policy.native_context_budgets.end()
-                        ? native->second : std::vector<PlanningNativeContextDeclaration>{}});
+                        ? native->second : std::vector<PlanningNativeContextDeclaration>{},
+                    .native_collective_memory = rank.runtime.native_collective_memory});
             }
             auto pipeline = std::make_shared<const AdmittedMoEPipelineMemory>(AdmittedMoEPipelineMemory::admit(
                 compiled.front(), model, loader, inventory, {
@@ -270,7 +299,13 @@ namespace llaminar2
                     .native_source_placement = loader.nativeWeightSourcePlacement(),
                     .captured_prefill_buckets = policy.prefill_bucket_rows,
                     .max_gpu_memory_bytes = config.memoryLimitBytes(DeviceType::CUDA),
-                    .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU)});
+                    .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU),
+                    .serving_pool_demand_bytes = config.serve_mode
+                        ? std::optional<std::uint64_t>{servingPoolMemoryDemand(
+                              resolveInstalledServingCapacity(config.servingCapacityRequest()),
+                              ServingPoolPerResponseBudget::defaultPolicy(),
+                              ServingSlotDecisionGeometry::forVocabulary(profile.vocab_size))}
+                        : std::nullopt});
                 if (rank.speculation)
                 {
                     if (local.size() != 1) throw std::logic_error("DeepSeek-V4 speculation requires one participant");
@@ -406,6 +441,23 @@ namespace llaminar2
                             deepseek4::declareSpeculativeMemory(source.drafterLoader(), model, *ranks[index].speculation,
                                 config.top_k, member, members);
                         };
+                    // A server opens one session over these GPUs: price it as the runner will.
+                    if (const auto &serving = ranks[index].runtime; serving.gpu_serving_group_seats > 0)
+                    {
+                        std::optional<PagedKVTierLimits> lower_tier;
+                        if (const std::string refusal = gpuServingLowerTierLimits(serving.prefix_cache, config.benchmark_mode, lower_tier); !refusal.empty())
+                            throw std::invalid_argument(refusal);
+                        const auto *drafter = ranks[index].speculation ? &*ranks[index].speculation : nullptr;
+                        const int drafts = drafter && (drafter->method() == DrafterMethod::DSparkBlock || drafter->method() == DrafterMethod::LearnedNextN)
+                            ? gpuServingDrafts(drafter->comparisons()) : 0;
+                        inputs.local_capacity.declare_serving = [&, lower_tier, drafts](DevicePlanConfig &card, int cards) {
+                            // Price the smallest session (one context, zero checkpoints) so routed experts fit first;
+                            // runtime admission then gives the remaining device memory to the shared pool.
+                            (void)declareGPUServingGroup(card, {.profile = profile, .seats = serving.gpu_serving_group_seats,
+                                .block_size = serving.prefix_cache.block_size, .most_chunk_rows = config.prefill_max_bucket_size,
+                                .drafts = drafts, .lower_tier = lower_tier, .most_bytes = std::size_t{0}}, cards);
+                        };
+                    }
                     local.push_back(MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity));
                     segments.push_back(inputs.prefill_segment_rows);
                     budgets.insert(budgets.end(), local.back().physical_budgets.begin(), local.back().physical_budgets.end());

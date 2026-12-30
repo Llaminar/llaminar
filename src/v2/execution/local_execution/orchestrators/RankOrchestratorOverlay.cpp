@@ -589,6 +589,12 @@ namespace llaminar2
         }
     }
 
+    bool RankOrchestrator::mainLogitsComplete() const
+    {
+        const auto complete = [](const auto &runner) { return !runner || runner->mainLogitsComplete(); };
+        return std::ranges::all_of(device_runners_, complete) && std::ranges::all_of(pp_stage_runners_, complete);
+    }
+
     void RankOrchestrator::applyLogitsGatherSkipFlags()
     {
         if (logits_gatherer_)

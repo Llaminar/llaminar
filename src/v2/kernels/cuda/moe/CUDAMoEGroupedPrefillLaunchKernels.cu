@@ -1666,6 +1666,7 @@ extern "C"
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule
             imma_gateup_schedule,
         int imma_down_tile_rows,
+        bool directory_published,
         int device_idx,
         void *stream,
         const llaminar2::MoEPrefillProjectionExecution &execution,
@@ -1824,7 +1825,7 @@ extern "C"
 
             if (use_grouped_imma)
             {
-                if (!cudaMoEGroupedImma_buildDirectory(
+                if (!directory_published && !cudaMoEGroupedImma_buildDirectory(
                         d_group_counts,
                         d_group_work_directory,
                         num_experts,
@@ -2171,7 +2172,7 @@ extern "C"
         // which may differ from the owner-only gate/up grouping before exchange.
         // Rebuild only that phase's directory; no host observes live route counts.
         if (use_grouped_imma && !executes_gateup &&
-            !cudaMoEGroupedImma_buildDirectory(
+            !directory_published && !cudaMoEGroupedImma_buildDirectory(
                 d_group_counts, d_group_work_directory, num_experts,
                 total_slots, group_work_directory_entries, imma_down_tile_rows,
                 device_idx, stream))

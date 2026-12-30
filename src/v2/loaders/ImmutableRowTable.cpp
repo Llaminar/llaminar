@@ -385,7 +385,12 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
     if (state.ram == MAP_FAILED)
         ioError("anonymous mmap", state.source.path);
 #ifdef MADV_HUGEPAGE
-    if (physical >= 4u * 1024u * 1024u)
+    // Only task policy may carry the hint. Some kernels (seen on 4.18 el8)
+    // satisfy a hinted fault with a huge page from another node once the bound
+    // node has no free one, even under strict MPOL_BIND. A hint given after
+    // certification is no alternative: khugepaged could rebuild the pages and
+    // nobody would check their node again. AlignedVector follows the same rule.
+    if (!host_placement.numaNode() && physical >= 4u * 1024u * 1024u)
         (void)::madvise(state.ram, physical, MADV_HUGEPAGE);
 #endif
     // Exact-node locality uses the existing first-touch/certification authority

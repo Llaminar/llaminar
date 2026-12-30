@@ -81,9 +81,9 @@ class DraftIngress final : public IComputeStage
 public:
     /** @brief Pin all owners while executable definitions borrow their raw native addresses. */
     DraftIngress(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, TargetEmbedding source,
-        Roots roots, const IKVCache &cache)
+        Roots roots, const IKVCache *cache, std::optional<DSparkCUDADraftIngress::ServingSource> serving)
         : IComputeStage(owner->device()), owner_(std::move(owner)), source_(std::move(source)),
-          roots_(std::move(roots)), cache_(cache), storage_(device(), rootAddresses()), bound_(image()) {}
+          roots_(std::move(roots)), cache_(cache), serving_(serving), storage_(device(), rootAddresses()), bound_(image()) {}
 
     /** @brief Validate the sealed physical image before native recording; no transfers take place here. */
     bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
@@ -102,7 +102,7 @@ public:
         const auto exec = gpuExecution();
         verify(exec.nativeStream() == stream_, "draft ingress lost its exact recording stream");
         validateImage();
-        exec.requirePreparedInput(roots_.back().get());
+        if (roots_.back()) exec.requirePreparedInput(roots_.back().get());
         if (!source_.ref) exec.requirePreparedInput(source_.tensor.get());
         for (auto i = 0u; i < roots_.size() - 1; ++i) exec.requirePreparedOutput(roots_[i].get());
         runCUDADSparkDraftInput(bound_, stream_);
@@ -123,8 +123,9 @@ public:
     /** @return Anchor and exact embedding source precede positions, IDs, embeddings and trunk. */
     StageBufferContract bufferContract() const override
     {
-        auto out = StageBufferContract::build().addInput(B::MTP_CONDITION_TOKEN, "INT32")
-            .addOutput(B::DSPARK_POSITIONS, "INT32").addOutput(B::DSPARK_BLOCK_IDS, "INT32")
+        auto out = StageBufferContract::build();
+        if (!serving_) out.addInput(B::MTP_CONDITION_TOKEN, "INT32");
+        out.addOutput(B::DSPARK_POSITIONS, "INT32").addOutput(B::DSPARK_BLOCK_IDS, "INT32")
             .addOutput(B::DSPARK_EMBEDDING, "FP32").addOutput(B::DSPARK_TRUNK, "FP32");
         if (source_.ref) out.addPreparedWeight(source_.tensor.get(), source_.store.get(), *source_.ref);
         else out.addWeight(source_.tensor.get());
@@ -140,11 +141,11 @@ public:
         const auto ptr = [&](const void *p) { mix(reinterpret_cast<std::uintptr_t>(p)); };
         const auto &b = bound_.inputs;
         const auto &t = bound_.tables;
-        ptr(owner_.get()); ptr(&cache_); ptr(source_.tensor.get()); ptr(source_.store.get());
+        ptr(owner_.get()); ptr(cache_); ptr(source_.tensor.get()); ptr(source_.store.get());
         ptr(b.committedFrontier); ptr(b.anchor); ptr(bound_.embeddingSource);
         ptr(b.positions); ptr(b.tokens); ptr(bound_.embedding); ptr(bound_.trunk);
         ptr(t.iq3s); ptr(t.iq3xxs); ptr(t.iq2s); ptr(t.iq2xs); ptr(t.iq2xxs); ptr(t.iq1s);
-        mix(device().ordinal); mix(b.blockRows); mix(b.contextLimit); mix(b.vocab); mix(b.noiseToken);
+        mix(device().ordinal); mix(b.blockRows); mix(b.requests); mix(b.contextLimit); mix(b.vocab); mix(b.noiseToken);
         mix(bound_.hidden); mix(bound_.hc); mix(static_cast<std::uint64_t>(bound_.sourceType));
         mix(bound_.packedLayout.row_stride_bytes); mix(bound_.packedLayout.byte_size);
         if (source_.ref) mix(source_.ref->binding_id);
@@ -160,7 +161,7 @@ private:
     std::vector<TensorBase *> rootAddresses() const
     {
         std::vector<TensorBase *> roots;
-        for (const auto &t : roots_) roots.push_back(t.get());
+        for (const auto &t : roots_) if (t) roots.push_back(t.get());
         if (!source_.ref) roots.push_back(source_.tensor.get());
         return roots;
     }
@@ -169,9 +170,10 @@ private:
     {
         const auto &m = owner_->manifest();
         const auto type = source_.tensor->native_type();
-        CUDADSparkDraftInput args{.inputs = {.blockRows = m.blockSize(), .contextLimit = m.contextLimit(),
-                .vocab = m.block().vocab, .noiseToken = m.noiseToken(), .committedFrontier = cache_.deviceSequenceCachedTokenCountPtr(),
-                .anchor = static_cast<const std::int32_t *>(roots_[4]->gpu_data_ptr()),
+        CUDADSparkDraftInput args{.inputs = {.blockRows = m.blockSize(), .requests = serving_ ? serving_->requests : 1, .contextLimit = m.contextLimit(),
+                .vocab = m.block().vocab, .noiseToken = m.noiseToken(),
+                .committedFrontier = serving_ ? serving_->frontier : cache_->deviceSequenceCachedTokenCountPtr(),
+                .anchor = serving_ ? serving_->anchor : static_cast<const std::int32_t *>(roots_[4]->gpu_data_ptr()),
                 .positions = static_cast<std::int32_t *>(roots_[0]->gpu_data_ptr()),
                 .tokens = static_cast<std::int32_t *>(roots_[1]->gpu_data_ptr())},
             .hidden = m.hidden(), .hc = m.block().hc, .sourceType = type,
@@ -217,7 +219,8 @@ private:
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const TargetEmbedding source_;
     const Roots roots_;
-    const IKVCache &cache_;
+    const IKVCache *const cache_;
+    const std::optional<DSparkCUDADraftIngress::ServingSource> serving_;
     PreparedStorage storage_;
     const CUDADSparkDraftInput bound_;
     void *stream_ = nullptr;
@@ -225,10 +228,10 @@ private:
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 4> DSparkCUDADraftIngress::declareOutputs(const DeepSeekV4DrafterManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 4> DSparkCUDADraftIngress::declareOutputs(const DeepSeekV4DrafterManifest &m, DeviceId device, int maxRequests)
 {
-    verify(device.is_cuda() && device.is_valid(), "output roots require an admitted CUDA participant");
-    const auto rows = static_cast<std::size_t>(m.blockSize());
+    verify(device.is_cuda() && device.is_valid() && maxRequests > 0, "output roots require an admitted CUDA participant");
+    const auto rows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests);
     const auto root = [&](B id, std::size_t cols, BufferTensorType type) -> GraphArenaStorageEntry {
         return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::OUTPUT, .shape = {rows, cols},
             .tensor_type = type, .device = device}};
@@ -268,9 +271,41 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftIngress::makeStage(std::shared_ptr
         roots[i] = std::move(t);
     }
     return std::make_unique<DraftIngress>(owner, resolveEmbedding(owner->manifest(), device, target, owner->target_store_),
-        std::move(roots), cache);
+        std::move(roots), &cache, std::nullopt);
 #else
     (void)owner; (void)target; (void)arena; (void)cache;
+    throw std::invalid_argument("DeepSeek-V4 draft ingress requires the native CUDA backend");
+#endif
+}
+
+std::unique_ptr<IComputeStage> DSparkCUDADraftIngress::makeServingStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+    const FrozenModelWeightSet &target, BufferArena &arena, ServingSource source)
+{
+#ifdef HAVE_CUDA
+    verify(owner && owner->device().is_cuda() && arena.isAllocated() && source.frontier && source.anchor && source.frontier != source.anchor && source.requests > 0,
+        "expected the original admitted CUDA pair, arena and serving window controls");
+    const auto device = owner->device();
+    const auto native = owner->target_->nativeContextPreparation();
+    verify(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "expected original target arena authority");
+    Roots roots;
+    const auto declared = declareOutputs(owner->manifest(), device, source.requests);
+    for (std::size_t i = 0; i < declared.size(); ++i)
+    {
+        auto t = arena.getSharedTensor(declared[i].id);
+        verify(t && t->transferStorageOwner() == t.get() && !t->is_view(), "expected one stable canonical root per output");
+        const auto &d = declared[i].descriptor;
+        verify(t->shape().size() == d.shape.size() && t->shape()[0] >= d.shape[0] && t->shape()[1] == d.shape[1] &&
+            t->size_bytes() >= d.sizeBytes() && t->native_type() ==
+            (d.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32), "original draft output geometry changed");
+        TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), device);
+        for (std::size_t j = 0; j < i; ++j)
+            verify(roots[j]->gpu_data_ptr() != t->gpu_data_ptr(), "aliased draft publication");
+        roots[i] = std::move(t);
+    }
+    return std::make_unique<DraftIngress>(owner, resolveEmbedding(owner->manifest(), device, target, owner->target_store_),
+        std::move(roots), nullptr, source);
+#else
+    (void)owner; (void)target; (void)arena; (void)source;
     throw std::invalid_argument("DeepSeek-V4 draft ingress requires the native CUDA backend");
 #endif
 }

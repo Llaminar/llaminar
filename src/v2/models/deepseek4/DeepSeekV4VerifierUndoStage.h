@@ -13,9 +13,15 @@
 
 #include <memory>
 
+namespace llaminar2::serving_step { struct Window; }
+
 namespace llaminar2::deepseek4
 {
 /** @return The stage. CUDA only. @param registry Filled by the verifier graphs of this participant before this stage is prepared. */
 [[nodiscard]] std::unique_ptr<IComputeStage> makeDeepSeekV4VerifierUndoStage(BufferArena &arena, const DeepSeekV4VerifierWorkspace &workspace,
     std::shared_ptr<const VerifierUndoRegistry> registry, DeepSeekV4VerifierBankReceipt receipt);
+
+/** @return The stage restoring rejected rows across seats of a serving decode body. CUDA only. */
+[[nodiscard]] std::unique_ptr<IComputeStage> makeDeepSeekV4ServingVerifierUndoStage(BufferArena &arena, const DeepSeekV4VerifierWorkspace &workspace,
+    std::shared_ptr<const VerifierUndoRegistry> registry, DeviceId owner, unsigned perSeatRows, const serving_step::Window *window);
 } // namespace llaminar2::deepseek4

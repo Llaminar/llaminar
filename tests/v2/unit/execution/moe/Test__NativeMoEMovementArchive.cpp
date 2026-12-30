@@ -307,11 +307,9 @@ namespace llaminar2::test
         OrchestrationConfig config;
         config.device_for_this_rank = GlobalDeviceAddress::cpu(0);
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         RankExecutionPlan plan;
         plan.primary_device = *config.device_for_this_rank;
         plan.runtime.prefix_cache.enabled = false;
-        plan.runtime.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         OrchestrationRunner runner(config, plan, std::move(rank));
         EXPECT_EQ(runner.moeOptimizationStatus().authority, MoEOptimizationAuthority::Device);
         EXPECT_EQ(runner.moeOptimizationStatus().completed_movement.physical_bytes, 6000);

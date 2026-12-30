@@ -450,14 +450,20 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     {
         return i.pool + std::size_t(k < visible ? k : 0u) * 132; // a dead row reads row zero and is masked
     }
+    template <class Key> __device__ __forceinline__ void stageScoreKeys(const Key &key, unsigned first, ScoreBank &s);
     /** @brief Load the 160 keys of one task with their scales. They exist before this launch does. */
     __device__ __forceinline__ void stageScoreKeys(const IndexerTopKArgs &i, unsigned visible, unsigned first, ScoreBank &s)
+    {
+        stageScoreKeys([&](unsigned k) { return indexKeyRow(i, visible, k); }, first, s);
+    }
+    /** @param key Address of a key; for one that is not visible, that of any readable key. */
+    template <class Key> __device__ __forceinline__ void stageScoreKeys(const Key &key, unsigned first, ScoreBank &s)
     {
         const unsigned tid = flow::again(threadIdx.x); // Every call computes its addresses itself; kept from an earlier one, they would occupy registers.
         unsigned word[20];
 #pragma unroll
-        for (unsigned k = 0; k < 20; ++k) word[k] = issueWord(indexKeyRow(i, visible, first + ((tid + 256u * k) >> 5)) + (tid & 31u) * 4u);
-        const unsigned scale = issueWord(indexKeyRow(i, visible, first + (tid < 160u ? tid : 0u)) + 128);
+        for (unsigned k = 0; k < 20; ++k) word[k] = issueWord(key(first + ((tid + 256u * k) >> 5)) + (tid & 31u) * 4u);
+        const unsigned scale = issueWord(key(first + (tid < 160u ? tid : 0u)) + 128);
 #pragma unroll
         for (unsigned k = 0; k < 20; ++k) s.key[(tid + 256u * k) >> 5][tid & 31u] = word[k];
         if (tid < 160u) s.keys[tid] = __uint_as_float(scale);

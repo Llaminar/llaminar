@@ -45,6 +45,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <optional>
 #include <vector>
 
 namespace llaminar2
@@ -587,6 +588,18 @@ namespace llaminar2
 
         // Initialization/cleanup on coordinator thread
         void initializeOnThread();
+        /**
+         * @brief Run a sum and a gather through every communicator outside any graph.
+         *
+         * NCCL connects its peers and takes their device buffers with the first collective, not with the communicator.
+         * Without this call that memory would be taken while the first graph is recorded and would be charged to that graph.
+         * @return False with last_error_ set. After a missed deadline the communicators are aborted, never waited for.
+         */
+        bool connectCommunicatorsOnThread();
+        /** @return Free bytes of every card, or nothing with last_error_ set. */
+        std::optional<std::vector<long long>> freeBytesOnThread();
+        /** @brief Record what this creation took on every card. @return False when a card then holds nothing. */
+        bool chargeSetupMemoryOnThread();
         void cleanupOnThread();
 
         // Internal collective implementations (called ON coordinator thread)
@@ -622,6 +635,8 @@ namespace llaminar2
 
         // State
         std::vector<int> device_ordinals_;
+        std::vector<long long> setup_free_bytes_;       ///< Free bytes before the communicators; empty when already charged or never read.
+        std::vector<std::size_t> charged_setup_bytes_;  ///< What NativeCollectiveProcessMemory holds for this coordinator.
         int num_devices_ = 0;
         NCCLCommunicatorPolicy communicator_policy_; ///< Owns immutable communicator tuning identity.
         std::atomic<bool> initialized_{false};

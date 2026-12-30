@@ -247,6 +247,13 @@ extern "C" bool rocmGemm_native_quantised_fp32_with_policy_ex(
         gsk_partials_bytes,
         d_live_rows);
 
+    if (!launched)
+        std::fprintf(stderr,
+            "[rocmGemm_native_quantised_fp32] no kernel was launched: codebook=%u policy=%u M=%d N=%d K=%d "
+            "live_rows=%s coded=%d device=%d\n",
+            static_cast<unsigned>(codebook_id), static_cast<unsigned>(arithmetic_policy_codebook_id),
+            M, N, K, d_live_rows ? "device" : "all", d_meta.coded() ? 1 : 0, device_id);
+
     if (launched &&
         llaminar2::PerfStatsCollector::isDomainEnabled("kernel"))
     {

@@ -10,7 +10,6 @@
  */
 #include "DeviceGraphOrchestrator.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
-#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "MTPGraphPolicyScopes.h"
 #include "PipelineForwardGraphEdges.h"
 #include "backends/BackendManager.h"
@@ -494,6 +493,17 @@ namespace llaminar2
             LOG_ERROR(
                 "[DeviceGraphOrchestrator] Serving graph setup could not materialize its complete workspace family");
             return false;
+        }
+
+        if (gpu_serving_)
+        {
+            // The window has every graph of this runner.
+            ServingGraphMaterializationPhaseTrace phase(state_.device_id, "serving_window");
+            if (!openGPUServingWindow())
+                return false;
+            serving_graph_family_lifecycle_ = ServingGraphFamilyLifecycle::Sealed;
+            materialized_serving_snapshot_identities_.insert(snapshot_identity);
+            return true;
         }
 
         if (state_.device_id.is_cpu())
@@ -1067,9 +1077,6 @@ namespace llaminar2
                 << " background_copy_submissions="
                 << progress_stats.copy_submissions);
         }
-        // A CUDA DSpark pair shares the sealed serial workspace; capture its
-        // device-controlled parent now, still without launching anything.
-        captureDSparkCUDAProgram();
         serving_graph_family_lifecycle_ =
             ServingGraphFamilyLifecycle::Sealed;
         materialized_serving_snapshot_identities_.insert(snapshot_identity);

@@ -49,15 +49,19 @@ void require(bool ok, const char *why)
 struct Shape
 {
     std::size_t rows, heads, dim, hidden, groups, experts, routes;
-    explicit Shape(const DeepSeekV4DrafterManifest &m)
-        : rows(m.blockSize()), heads(m.block().heads / kHalves), dim(m.kvFormat().headDim), hidden(m.hidden()),
+    explicit Shape(const DeepSeekV4DrafterManifest &m, int requests = 1)
+        : rows(static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests)),
+          heads(m.block().heads / kHalves), dim(m.kvFormat().headDim), hidden(m.hidden()),
           groups(m.block().outputGroups / kHalves), experts(m.block().experts), routes(m.block().selectedExperts) {}
     [[nodiscard]] std::size_t partial() const { return deepSeekV4SparseAttentionPartialElements(heads, dim); }
 };
 
-constexpr const char *kPreBanks = "dspark_layer_pre_banks", *kPreInputs = "dspark_layer_pre_banks_inputs", *kPostBanks = "dspark_layer_post_banks", *kPartial = "dspark_layer_partial",
-                     *kPostScratch = "dspark_layer_post_scratch", *kLogits = "dspark_layer_logits";
+constexpr const char *kPreBanks = "dspark_layer_pre_banks", *kPreInputs = "dspark_layer_pre_banks_inputs", *kPreScratch = "dspark_layer_pre_inputs_scratch", *kPostBanks = "dspark_layer_post_banks", *kPartial = "dspark_layer_partial",
+                     *kPostScratch = "dspark_layer_post_scratch", *kLogits = "dspark_layer_logits", *kPostGroupedScratch = "dspark_layer_post_grouped_scratch";
 std::string expertsOf(std::size_t layer) { return "dspark_layer_experts_" + std::to_string(layer); }
+std::string preWideOf(std::size_t layer, int requests) { return "dspark_layer_pre_wide_" + std::to_string(layer) + "_" + std::to_string(requests); }
+std::string postWideOf(std::size_t layer, int requests) { return "dspark_layer_post_wide_" + std::to_string(layer) + "_" + std::to_string(requests); }
+enum class LayerPhase { Both, Pre, Post };
 
 #ifdef HAVE_CUDA
 using Root = std::shared_ptr<TensorBase>;
@@ -75,11 +79,12 @@ constexpr TensorType rawFormat(S role) { return role == S::Router || role == S::
 class DraftLayer final : public IComputeStage, public IWorkspaceConsumer
 {
 public:
-    DraftLayer(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer, std::array<Root, kRoots.size()> a, Root ring, InlineSum sum)
-        : IComputeStage(owner->device()), owner_(std::move(owner)), layer_(layer), a_(std::move(a)), ring_(std::move(ring)), sumSource_(std::move(sum)),
-          storage_(device(), roots()) {}
+    DraftLayer(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer, std::array<Root, kRoots.size()> a, Root ring,
+        std::optional<InlineSum> sum, std::optional<PreAttentionSeats> seats, LayerPhase phase = LayerPhase::Both, int requests = 1)
+        : IComputeStage(owner->device()), owner_(std::move(owner)), layer_(layer), a_(std::move(a)), ring_(std::move(ring)), seats_(seats),
+          sumSource_(std::move(sum)), phase_(phase), requests_(requests), storage_(device(), roots()) {}
 
-    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override { return DSparkCUDADraftLayer::quoteWorkspace(owner_->manifest(), layer_); }
+    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override { return DSparkCUDADraftLayer::quoteWorkspace(owner_->manifest(), layer_, requests_); }
     void bindWorkspace(DeviceWorkspaceManager *workspace) override
     {
         require(!stream_ || workspace_ == workspace, "cannot replace a sealed workspace");
@@ -90,58 +95,94 @@ public:
     DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
-    bool isGraphCapturable() const override { return post_.has_value(); }
+    bool isGraphCapturable() const override { return phase_ == LayerPhase::Pre ? pre_.has_value() : post_.has_value(); }
     bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
     ComputeStageType type() const override { return ComputeStageType::MTP_VERIFIER_PREPARATION; }
-    std::string name() const override { return recurrent() ? "nextn_cuda_draft_layer" : "dspark_cuda_draft_layer"; }
+    std::string name() const override { return recurrent() ? "nextn_cuda_draft_layer" : (phase_ == LayerPhase::Pre ? "dspark_cuda_draft_pre" : phase_ == LayerPhase::Post ? "dspark_cuda_draft_post" : "dspark_cuda_draft_layer"); }
 
     bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
     {
         require(ctx && ctx->deviceId() == device() && reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive() &&
             (!stream_ || stream_ == stream), "capture lost its original CUDA lane");
-        if (post_) { validate(stream); return true; }
+        if (isGraphCapturable()) { validate(stream); return true; }
         require(workspace_ && workspace_->isAllocated() && workspace_->id(), "missing the serial workspace");
         storage_.seal();
         generation_ = workspace_->id();
-        sum_ = sumSource_.bind(device());
-        const Shape s(owner_->manifest());
-        require(sum_.layout.participants == int(kHalves) && sum_.rank == int(owner_->halves()->half()) && std::size_t(sum_.channels) >= s.rows,
-            "the communicator does not join the two halves of this drafter with one channel per row");
-        preparePre(s, stream);
-        preparePost(s, stream);
+        const Shape s(owner_->manifest(), requests_);
+        if (sumSource_)
+        {
+            sum_ = sumSource_->bind(device());
+            require(sum_.layout.participants == int(kHalves) && sum_.rank == int(owner_->halves()->half()) && std::size_t(sum_.channels) >= s.rows,
+                "the communicator does not join the two halves of this drafter with one channel per row");
+        }
+        if (phase_ != LayerPhase::Post) preparePre(s, stream);
+        if (phase_ != LayerPhase::Pre) preparePost(s, stream);
         stream_ = stream;
         return true;
     }
 
     bool execute(IDeviceContext *ctx) override
     {
-        require(ctx && ctx->deviceId() == device() && post_ && isGraphCaptureActive(), "requires retained CUDA recording");
+        require(ctx && ctx->deviceId() == device() && isGraphCapturable() && isGraphCaptureActive(), "requires retained CUDA recording");
         const auto exec = gpuExecution();
         validate(exec.nativeStream());
-        for (auto *input : {a_[Trunk].get(), a_[Positions].get(), ring_.get()}) exec.requirePreparedInput(input);
-        if (layer_)
-            for (auto i : {Post, Comb, Combined}) exec.requirePreparedInput(a_[i].get());
+        if (phase_ != LayerPhase::Post)
+        {
+            for (auto *input : {a_[Trunk].get(), a_[Positions].get()}) exec.requirePreparedInput(input);
+            if (ring_) exec.requirePreparedInput(ring_.get());
+            if (layer_)
+                for (auto i : {Post, Comb, Combined}) exec.requirePreparedInput(a_[i].get());
+        }
+        else
+        {
+            for (auto i : {Trunk, Post, Comb, Out}) exec.requirePreparedInput(a_[i].get());
+        }
+        const auto isOutput = [&](std::size_t i) -> bool {
+            if (phase_ == LayerPhase::Pre) return i == Trunk || (i >= Mix && i <= Out);
+            if (phase_ == LayerPhase::Post) return i == Trunk || i == Mix || i == Post || i == Comb || i == Normalized || i >= RouteIds;
+            return i != Positions;
+        };
         for (const auto role : kRaw) exec.requirePreparedInput(raw(role));
         for (std::size_t i = 0; i < a_.size(); ++i)
-            if (i != Positions) exec.requirePreparedOutput(a_[i].get());
-        if (recurrent())
+            if (isOutput(i)) exec.requirePreparedOutput(a_[i].get());
+        if (phase_ != LayerPhase::Post)
         {
-            exec.requirePreparedOutput(ring_.get());
-            step_->record(stream_, generation_);
-            exec.publish(ring_.get());
+            if (recurrent())
+            {
+                exec.requirePreparedOutput(ring_.get());
+                step_->record(stream_, generation_);
+                exec.publish(ring_.get());
+            }
+            else pre_->record(stream_, generation_);
         }
-        else pre_->record(stream_, generation_);
-        post_->record(stream_, generation_);
+        if (phase_ != LayerPhase::Pre) post_->record(stream_, generation_);
         for (std::size_t i = 0; i < a_.size(); ++i)
-            if (i != Positions) exec.publish(a_[i].get());
+            if (isOutput(i)) exec.publish(a_[i].get());
         return true;
     }
 
     StageBufferContract bufferContract() const override
     {
+        if (phase_ == LayerPhase::Pre)
+        {
+            auto out = StageBufferContract::build().addInOut(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_POSITIONS, "INT32");
+            if (layer_)
+                for (auto i : {Post, Comb, Combined}) out.addInput(kRoots[i], "FP32");
+            for (auto i : {Mix, Post, Comb, Normalized, QueryRank, Query, KV, Attention, OutRank, Out}) out.addOutput(kRoots[i], "FP32");
+            for (const auto role : kRaw) out.addWeight(raw(role));
+            return out;
+        }
+        if (phase_ == LayerPhase::Post)
+        {
+            auto out = StageBufferContract::build().addInOut(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_OUT, "FP32")
+                .addInOut(B::DSPARK_HC_POST, "FP32").addInOut(B::DSPARK_HC_COMB, "FP32");
+            for (auto i : {Mix, Normalized, RouteIds, RouteWeights, Routed, Shared, Combined}) out.addOutput(kRoots[i], "FP32");
+            for (const auto role : kRaw) out.addWeight(raw(role));
+            return out;
+        }
         auto out = StageBufferContract::build().addInput(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_POSITIONS, "INT32");
         if (recurrent()) out.addInOut(B::NEXTN_PENDING_RAW, "INT32");
-        else out.addInput(B::DSPARK_RING, "INT32");
+        else if (!seats_) out.addInput(B::DSPARK_RING, "INT32");
         if (layer_) // The FFN partial of the previous layer and the coefficients of its update.
             for (auto i : {Post, Comb, Combined}) out.addInput(kRoots[i], "FP32");
         for (std::size_t i = 0; i < a_.size(); ++i)
@@ -153,13 +194,16 @@ public:
     std::uint64_t graphCaptureVariantSignature() const override
     {
         storage_.validateIfSealed();
-        if (post_) validate(stream_);
+        if (isGraphCapturable()) validate(stream_);
         std::uint64_t h = 1469598103934665603ULL;
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
         mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
         mix(layer_);
+        mix(static_cast<std::uint64_t>(phase_));
+        mix(static_cast<std::uint64_t>(requests_));
         mix(generation_);
         mix(reinterpret_cast<std::uintptr_t>(sum_.endpoints));
+        if (seats_) seats_->identify(mix);
         for (auto *t : roots()) { mix(reinterpret_cast<std::uintptr_t>(t)); mix(reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr())); }
         for (const auto &l : leases_) mix(reinterpret_cast<std::uintptr_t>(l->data()));
         return h ? h : 1;
@@ -176,19 +220,20 @@ private:
     /** @return Row @p r of an activation with @p width values per row. */
     float *at(Index i, std::size_t r, std::size_t width) const { return static_cast<float *>(a_[i]->gpu_data_ptr()) + r * width; }
 
-    std::array<TensorBase *, kRoots.size() + 1 + kRaw.size()> roots() const
+    std::vector<TensorBase *> roots() const
     {
-        std::array<TensorBase *, kRoots.size() + 1 + kRaw.size()> all{};
-        auto to = std::transform(a_.begin(), a_.end(), all.begin(), [](const Root &r) { return r.get(); });
-        *to++ = ring_.get();
-        std::transform(kRaw.begin(), kRaw.end(), to, [&](S role) { return raw(role); });
+        std::vector<TensorBase *> all;
+        all.reserve(kRoots.size() + 1 + kRaw.size());
+        for (const auto &r : a_) all.push_back(r.get());
+        if (ring_) all.push_back(ring_.get());
+        for (const auto role : kRaw) all.push_back(raw(role));
         return all;
     }
     void validate(void *stream) const
     {
         storage_.validate();
         require(stream_ && stream == stream_ && workspace_ && workspace_->id() == generation_, "lost the original stream or workspace");
-        sumSource_.verify(device(), sum_);
+        if (sumSource_) sumSource_->verify(device(), sum_);
     }
     template <class T> std::span<T> bank(const std::string &name, std::size_t count)
     {
@@ -244,7 +289,7 @@ private:
             halves.matrix(layer_, P::OutputA), halves.matrix(layer_, P::OutputB)};
         auto *const banks = clearedBanks<decode_flow::PreAttentionBank>(kPreBanks, s.rows, stream);
         const auto partial = bank<float>(kPartial, s.rows * s.partial());
-        auto *const ring = static_cast<std::uint8_t *>(ring_->gpu_data_ptr()) + layer_ * m.contextLayout().stageBytes();
+        auto *const ring = seats_ ? seats_->ring : static_cast<std::uint8_t *>(ring_->gpu_data_ptr()) + layer_ * m.contextLayout().stageBytes();
         const auto *const sinks = gain(S::AttentionSinks) + half * s.heads;
         using F = cuda::FloatingDecodeProjection;
         std::vector<cuda::NativeAttentionProgram> rows;
@@ -262,7 +307,7 @@ private:
                 .queryFinish = {kOneRow, int(s.heads), int(s.dim), true, m.normEps(), nullptr, m.rope(), false, ActivationQuant::None, position, query},
                 .rawKV = {matrix(S::KV, 0u, int(s.dim), m.hidden()), key, int(s.dim)},
                 .rawFinish = {kOneRow, 1, int(s.dim), true, m.normEps(), gain(S::KVNorm), m.rope(), false, ActivationQuant::FP8NopeBF16Rope, position, key}};
-            if (layer_) first.priorFFN = cuda::IngressFFN{.write = writeOf(r, Combined), .sum = sum_.channel(r)};
+            if (layer_) first.priorFFN = cuda::IngressFFN{.write = writeOf(r, Combined), .sum = sumSource_ ? sum_.channel(r) : PeerPushBinding{}};
             auto *const attention = at(Attention, r, queryWidth);
             cuda::NativeAttentionBinding native{DeviceRowRange::fullyActive(1),
                 SparseAttentionArgs{.extent = kOneRow, .heads = int(s.heads), .format = m.kvFormat(), .window = m.window(), .ratio = 0, .topK = 0,
@@ -279,12 +324,26 @@ private:
                 .lowRank = {kOneRow, int(s.groups), g.outputRank, groupWidth, WeightFormat::BF16,
                     static_cast<const std::uint16_t *>(raw(S::AttentionOutputA)->gpu_data_ptr()) + half * lowWidth * std::size_t(groupWidth), attention, at(OutRank, r, lowWidth)},
                 .outputWeights = wide, .partial = {at(Out, r, m.hidden()), s.hidden}, .columns = m.hidden(), .codes = {}, .scales = {}, .raw = native.raw,
-                .sum = sum_.channel(r)};
+                .sum = sumSource_ ? sum_.channel(r) : PeerPushBinding{}};
             rows.push_back(cuda::NativeAttentionProgram::preparePreSum(device(), first, native, last, generation_, NativeCoResidencyReservation::none(),
                 DecodeAttentionLayout::HopperFlow));
         }
         if (recurrent()) step_.emplace(std::move(rows.front()));
-        else pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, clearedBanks<decode_flow::PreAttentionRowInputs>(kPreInputs, s.rows, stream), generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock));
+        else if (requests_ > 1)
+        {
+            const auto wideTable = bank<std::byte>(preWideOf(layer_, requests_), s.rows * cuda::NativeAttentionRowsGrid::kWideTableRowBytes);
+            auto *const arrivals = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(clearedBanks<decode_flow::PreAttentionRowArrivals>(kPreInputs, s.rows, stream));
+            auto *const rowScratch = bank<decode_flow::PreAttentionRowScratch>(kPreScratch, s.rows).data();
+            pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, arrivals,
+                generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftSeats, seats_ ? &*seats_ : nullptr,
+                static_cast<unsigned>(m.blockSize()), wideTable.data(), wideTable.size_bytes(), stream, rowScratch));
+        }
+        else
+        {
+            auto *const arrivals = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(clearedBanks<decode_flow::PreAttentionRowArrivals>(kPreInputs, s.rows, stream));
+            auto *const rowScratch = bank<decode_flow::PreAttentionRowScratch>(kPreScratch, s.rows).data();
+            pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, arrivals, generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock, seats_ ? &*seats_ : nullptr, 1, nullptr, 0u, nullptr, rowScratch));
+        }
     }
 
     /** @return The device table of this participant's part of the experts of this layer, uploaded once per workspace. */
@@ -339,7 +398,7 @@ private:
             const std::span gate{middleScales.data() + middleScales.size(), decode_flow::kPostRowShared}, up{gate.data() + gate.size(), decode_flow::kPostRowShared};
             const auto row = [&](Index i, std::size_t width) { return std::span<float>{at(i, r, width), width}; };
             rows.push_back({
-                .attention = cuda::ReducedAttentionHCBinding{writeOf(r, Out), {}, {}, sum_.channel(r)},
+                .attention = cuda::ReducedAttentionHCBinding{writeOf(r, Out), {}, {}, sumSource_ ? sum_.channel(r) : PeerPushBinding{}},
                 .ffnMix = {F{F::Encoding::FP32, gain(S::HCFFNFn), g.hcMix, g.hcWidth}, at(Mix, r, g.hcMix), g.hcMix},
                 .ffnRead = readOf(r, S::HCFFNScale, S::HCFFNBase, S::FFNNorm),
                 .router = {.gate = std::span{static_cast<const std::uint16_t *>(raw(S::Router)->gpu_data_ptr()), s.experts * s.hidden}, .experts = g.experts,
@@ -352,16 +411,26 @@ private:
                     DeviceMoEWeightFormat::BF16, policy.shared, gate, up, row(Shared, s.hidden), halves.shared(layer_)},
                 .routed = row(Routed, s.hidden), .combined = row(Combined, s.hidden), .terminal = HCWriteArgs{.hidden = m.hidden()},
                 .boundary = cuda::DeviceOnlyPostAttention{cuda::NativePrefillLocalOwnership::CompleteReplica}, .flow = banks + r,
-                .ffnSum = layer_ + 1u < m.stages() ? sum_.channel(r) : PeerPushBinding{}, .staticExperts = experts});
+                .ffnSum = (sumSource_ && layer_ + 1u < m.stages()) ? sum_.channel(r) : PeerPushBinding{}, .staticExperts = experts});
         }
-        post_.emplace(cuda::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_));
+        if (requests_ > 1)
+        {
+            const auto widePost = bank<std::byte>(postWideOf(layer_, requests_), s.rows * 2048u);
+            const auto groupedScratch = bank<std::byte>(kPostGroupedScratch, cuda::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes);
+            post_.emplace(cuda::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, NativeCoResidencyReservation::none(),
+                widePost.data(), widePost.size_bytes(), stream, groupedScratch.data(), groupedScratch.size_bytes()));
+        }
+        else post_.emplace(cuda::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_));
     }
 
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::size_t layer_;
     const std::array<Root, kRoots.size()> a_;
     const Root ring_;
-    const InlineSum sumSource_;
+    const std::optional<PreAttentionSeats> seats_;
+    const std::optional<InlineSum> sumSource_;
+    const LayerPhase phase_;
+    const int requests_;
     PeerPushBinding sum_{};
     PreparedStorage storage_;
     DeviceWorkspaceManager *workspace_ = nullptr;
@@ -383,8 +452,8 @@ class DraftExitStage final : public IComputeStage
     using Roots = std::array<TensorBase *, kIn.size() + kOut.size() + kWeights.size()>;
 
 public:
-    DraftExitStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena)
-        : IComputeStage(owner->device()), owner_(std::move(owner)), activations_(bindActivations(arena)), storage_(device(), roots()) {}
+    DraftExitStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int requests = 1)
+        : IComputeStage(owner->device()), owner_(std::move(owner)), requests_(requests), activations_(bindActivations(arena)), storage_(device(), roots()) {}
 
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
@@ -412,7 +481,7 @@ public:
         for (std::size_t i = kIn.size() + kOut.size(); i < all.size(); ++i) exec.requirePreparedInput(all[i]);
         for (std::size_t i = kIn.size(); i < kIn.size() + kOut.size(); ++i) exec.requirePreparedOutput(all[i]);
         const auto &m = owner_->manifest();
-        recordCUDADraftExit({.rows = m.blockSize(), .block = values(0), .post = values(1), .comb = values(2), .trunk = values(3), .mixer = values(6), .scale = values(7),
+        recordCUDADraftExit({.rows = m.blockSize() * requests_, .block = values(0), .post = values(1), .comb = values(2), .trunk = values(3), .mixer = values(6), .scale = values(7),
             .base = values(8), .gain = values(9), .normEps = m.normEps(), .hcEps = m.block().hcEps, .outputEps = m.normEps(), .raw = values(4), .normalized = values(5)}, stream_);
         for (std::size_t i = kIn.size(); i < kIn.size() + kOut.size(); ++i) exec.publish(all[i]);
         return true;
@@ -430,6 +499,7 @@ public:
         std::uint64_t h = 1469598103934665603ULL;
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
         mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
+        mix(static_cast<std::uint64_t>(requests_));
         for (auto *t : roots()) { mix(reinterpret_cast<std::uintptr_t>(t)); mix(reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr())); }
         return h ? h : 1;
     }
@@ -441,7 +511,7 @@ private:
     std::array<Root, kIn.size() + kOut.size()> bindActivations(BufferArena &arena) const
     {
         const auto &m = owner_->manifest();
-        const auto rows = static_cast<std::size_t>(m.blockSize()), hidden = static_cast<std::size_t>(m.hidden()), hc = static_cast<std::size_t>(m.block().hc);
+        const auto rows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests_), hidden = static_cast<std::size_t>(m.hidden()), hc = static_cast<std::size_t>(m.block().hc);
         const std::array<std::size_t, kIn.size() + kOut.size()> cells{rows * hidden, rows * hc, rows * hc * hc, rows * hc * hidden, rows * hidden, rows * hidden};
         std::array<Root, kIn.size() + kOut.size()> out;
         for (std::size_t i = 0; i < out.size(); ++i)
@@ -460,6 +530,7 @@ private:
         return all;
     }
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
+    const int requests_;
     const std::array<Root, kIn.size() + kOut.size()> activations_;
     PreparedStorage storage_;
     void *stream_ = nullptr;
@@ -481,11 +552,11 @@ bool DSparkCUDADraftLayer::admits(const DeepSeekV4DrafterManifest &m)
     return true;
 }
 
-WorkspaceRequirements DSparkCUDADraftLayer::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer)
+WorkspaceRequirements DSparkCUDADraftLayer::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer, int maxRequests)
 {
 #ifdef HAVE_CUDA
-    require(layer < m.stages(), "foreign draft layer");
-    const Shape s(m);
+    require(layer < m.stages() && maxRequests > 0, "foreign draft layer");
+    const Shape s(m, maxRequests);
     WorkspaceRequirements out;
     const auto add = [&](const std::string &name, std::size_t bytes, WorkspaceContentLifetime lifetime) {
         out.buffers.emplace_back(name, bytes, 256u, true, WorkspaceExecutionRegime::Any, lifetime);
@@ -493,12 +564,26 @@ WorkspaceRequirements DSparkCUDADraftLayer::quoteWorkspace(const DeepSeekV4Draft
     using L = WorkspaceContentLifetime;
     // Banks carry the number of their last launch, so no other graph may write there. The layers run one after the other and share them.
     add(kPreBanks, s.rows * sizeof(decode_flow::PreAttentionBank), L::SerialGraphFamily);
-    if (m.method() != DrafterMethod::LearnedNextN) add(kPreInputs, s.rows * sizeof(decode_flow::PreAttentionRowInputs), L::SerialGraphFamily);
+    if (m.method() != DrafterMethod::LearnedNextN)
+    {
+        add(kPreInputs, s.rows * sizeof(decode_flow::PreAttentionRowArrivals), L::SerialGraphFamily);
+        add(kPreScratch, s.rows * sizeof(decode_flow::PreAttentionRowScratch), L::ParticipantExecution);
+    }
     add(kPostBanks, s.rows * sizeof(decode_flow::PostAttentionBank), L::SerialGraphFamily);
     add(expertsOf(layer), s.experts * sizeof(DeviceMoEExpertDescriptor), L::SerialGraphFamily);
     add(kPartial, s.rows * s.partial() * sizeof(float), L::ParticipantExecution);
     add(kPostScratch, s.rows * decode_flow::kPostRowScratchBytes, L::ParticipantExecution);
     add(kLogits, s.rows * s.experts * sizeof(float), L::ParticipantExecution);
+    if (maxRequests > 1)
+    {
+        for (int req = 2; req <= maxRequests; ++req)
+        {
+            const std::size_t reqRows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(req);
+            add(preWideOf(layer, req), reqRows * cuda::NativeAttentionRowsGrid::kWideTableRowBytes, L::SerialGraphFamily);
+            add(postWideOf(layer, req), reqRows * 2048u, L::SerialGraphFamily);
+        }
+        add(kPostGroupedScratch, cuda::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes, L::ParticipantExecution);
+    }
     return out;
 #else
     (void)m; (void)layer;
@@ -506,11 +591,13 @@ WorkspaceRequirements DSparkCUDADraftLayer::quoteWorkspace(const DeepSeekV4Draft
 #endif
 }
 
-std::unique_ptr<IComputeStage> DSparkCUDADraftLayer::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, std::size_t layer, InlineSum sum)
+std::unique_ptr<IComputeStage> DSparkCUDADraftLayer::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, std::size_t layer, InlineSum sum, std::optional<PreAttentionSeats> seats)
 {
 #ifdef HAVE_CUDA
     require(owner && owner->device().is_cuda() && owner->halves() && arena.isAllocated() && layer < owner->manifest().stages() && admits(owner->manifest()),
         "requires a prepared drafter with FP8 halves");
+    const bool nextn = owner->manifest().method() == DrafterMethod::LearnedNextN;
+    require(!seats || (!nextn && seats->seat && seats->ring), "seat-indexed draft layer requires a DSpark block with seat word and ring");
     const auto device = owner->device();
     std::vector<const void *> addresses;
     const auto root = [&](B id) {
@@ -522,28 +609,93 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftLayer::makeStage(std::shared_ptr<c
     };
     std::array<Root, kRoots.size()> a;
     std::transform(kRoots.begin(), kRoots.end(), a.begin(), root);
-    auto ring = root(owner->manifest().method() == DrafterMethod::LearnedNextN ? B::NEXTN_PENDING_RAW : B::DSPARK_RING);
+    Root ring;
+    if (!seats) ring = root(nextn ? B::NEXTN_PENDING_RAW : B::DSPARK_RING);
     for (const auto role : kRaw)
     {
         const auto &w = owner->stage(layer, role);
         require(w.tensor && w.immutable && w.tensor->gpu_data_ptr() && w.tensor->current_device() == device &&
             w.tensor->native_type() == rawFormat(role), "missing original immutable weight");
     }
-    return std::make_unique<DraftLayer>(std::move(owner), layer, std::move(a), std::move(ring), std::move(sum));
+    return std::make_unique<DraftLayer>(std::move(owner), layer, std::move(a), std::move(ring), std::move(sum), seats);
 #else
-    (void)owner; (void)arena; (void)layer; (void)sum;
+    (void)owner; (void)arena; (void)layer; (void)sum; (void)seats;
+    throw std::invalid_argument("DeepSeek-V4 CUDA draft layer needs a CUDA build");
+#endif
+}
+
+std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADraftLayer::makeBatchedStages(
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, std::size_t layer,
+    DraftTensorParallel split, PreAttentionSeats seats, int requests, const std::string &prefix)
+{
+#ifdef HAVE_CUDA
+    require(owner && owner->device().is_cuda() && owner->halves() && arena.isAllocated() && layer < owner->manifest().stages() &&
+        admits(owner->manifest()) && split.communicator && seats.seat && seats.ring && requests > 1 && requests <= 8,
+        "batched draft layer requires prepared halves, communicator, serving seats and 2..8 requests");
+    const auto device = owner->device();
+    const auto &m = owner->manifest();
+    std::vector<const void *> addresses;
+    const auto root = [&](B id) {
+        auto t = arena.getSharedTensor(id);
+        require(t && !t->is_view() && t->gpu_data_ptr() && t->current_device() == device, "missing activation root");
+        require(std::find(addresses.begin(), addresses.end(), t->gpu_data_ptr()) == addresses.end(), "activation roots alias");
+        addresses.push_back(t->gpu_data_ptr());
+        return t;
+    };
+    std::array<Root, kRoots.size()> a;
+    std::transform(kRoots.begin(), kRoots.end(), a.begin(), root);
+    for (const auto role : kRaw)
+    {
+        const auto &w = owner->stage(layer, role);
+        require(w.tensor && w.immutable && w.tensor->gpu_data_ptr() && w.tensor->current_device() == device &&
+            w.tensor->native_type() == rawFormat(role), "missing original immutable weight");
+    }
+    const std::size_t count = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests) * static_cast<std::size_t>(m.hidden());
+    std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
+    out.emplace_back(prefix + ".pre", std::make_unique<DraftLayer>(owner, layer, a, Root{}, std::nullopt, seats, LayerPhase::Pre, requests));
+    {
+        TPAllreduceStage::Params sum;
+        sum.device_id = device;
+        sum.tp_ctx = split.communicator;
+        sum.tensor = a[Out].get();
+        sum.count = count;
+        sum.stage_name = prefix + ".attn_sum";
+        sum.precision = "fp32";
+        sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
+        sum.tensor_buffer_id = B::DSPARK_OUT;
+        sum.sideband_device_index = split.participant;
+        out.emplace_back(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
+    }
+    out.emplace_back(prefix + ".post", std::make_unique<DraftLayer>(owner, layer, a, Root{}, std::nullopt, seats, LayerPhase::Post, requests));
+    if (layer + 1u < m.stages())
+    {
+        TPAllreduceStage::Params sum;
+        sum.device_id = device;
+        sum.tp_ctx = split.communicator;
+        sum.tensor = a[Combined].get();
+        sum.count = count;
+        sum.stage_name = prefix + ".ffn_sum";
+        sum.precision = "fp32";
+        sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
+        sum.tensor_buffer_id = B::DSPARK_COMBINED;
+        sum.sideband_device_index = split.participant;
+        out.emplace_back(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
+    }
+    return out;
+#else
+    (void)owner; (void)arena; (void)layer; (void)split; (void)seats; (void)requests; (void)prefix;
     throw std::invalid_argument("DeepSeek-V4 CUDA draft layer needs a CUDA build");
 #endif
 }
 
 std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADraftLayer::makeCompletion(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    BufferArena &arena, DraftTensorParallel split, const std::string &prefix)
+    BufferArena &arena, DraftTensorParallel split, const std::string &prefix, int requests)
 {
-    require(owner && split.communicator, "a split drafter needs the communicator of its participants");
+    require(owner && split.communicator && requests > 0, "a split drafter needs the communicator of its participants");
     const auto &m = owner->manifest();
     const auto &g = m.block();
     const auto device = owner->device();
-    const int rows = m.blockSize(), hc = g.hc, hidden = m.hidden();
+    const int rows = m.blockSize() * requests, hc = g.hc, hidden = m.hidden();
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
     const auto combined = f(B::DSPARK_COMBINED), trunk = f(B::DSPARK_TRUNK);
     TPAllreduceStage::Params sum;
@@ -561,7 +713,7 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
 #ifdef HAVE_CUDA
     if (CUDADraftExit::admits(hidden, hc) && owner->global(DrafterGlobalWeight::HCHeadFn).tensor->native_type() == TensorType::FP32)
     {
-        out.emplace_back(prefix + ".exit", std::make_unique<DraftExitStage>(std::move(owner), arena));
+        out.emplace_back(prefix + ".exit", std::make_unique<DraftExitStage>(std::move(owner), arena, requests));
         return out;
     }
 #endif
