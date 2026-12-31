@@ -450,7 +450,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     {
         // Behind the powers of two. Read anew for every pass, or the address stays in registers over the product.
         constexpr unsigned kBlock = Forward<Wide>::kCap;
-        static_assert(kBlock < sizeof(s.peak) / sizeof(s.peak[0]) && kWideMaxRows * sizeof(RowInputs) < 0x80000000u);
+        static_assert(kBlock < sizeof(s.peak) / sizeof(s.peak[0]) && kWideMaxRows * sizeof(RowScratch) < 0x80000000u);
         if (threadIdx.x == kBlock) s.peak[kBlock] = block;
         if (const unsigned r = threadIdx.x; r < all.rows)
         {

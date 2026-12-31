@@ -141,8 +141,12 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         }
     };
     DeviceBuffer<std::int32_t> positions(most);
-    DeviceBuffer<std::uint8_t> banks(most * sizeof(Bank)), inputs(most * sizeof(decode_flow::PreAttentionRowInputs));
-    auto *const rowInputs = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(inputs.data);
+    // Banks, arrivals and scratch of all rows as in the verifier workspace, and behind them bytes that no launch may touch.
+    constexpr std::size_t rowBytes = most * decode_flow::kPreRowBytes, guardBytes = sizeof(decode_flow::PreAttentionRowScratch);
+    constexpr std::uint8_t dirty = 0xa5u;
+    DeviceBuffer<std::uint8_t> storage(rowBytes + guardBytes);
+    const auto rowStorage = decode_flow::PreAttentionRowStorage::at(storage.data, most);
+    const auto rowMemory = rowStorage.rows;
     DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes());
 
     for (const int ratio : {0, 128, 4})
@@ -242,7 +246,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                                                  indexerCarry->pool.data, row.scores.data, row.ids.data};
                 sparse.admittedContext = context;
             }
-            sparse.flow = reinterpret_cast<Bank *>(banks.data) + r;
+            sparse.flow = rowStorage.banks + r;
             sparse.exact = {queryA.operand(), rawKV.operand(), queryB.operand(), indexQuery.operand(), outputA.operand(), outputB.operand()};
             const backend::AttentionOutputPartialBinding output{
                 {one, groups, rank, hidden, WeightFormat::BF16, outputA.wide.data, row.attention.data, row.low.data},
@@ -250,8 +254,12 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             programs.push_back(backend::NativeAttentionProgram::preparePreSum(device, inv, sparse, output, generation,
                 llaminar2::NativeCoResidencyReservation::none(), DecodeAttentionLayout::HopperFlow));
         }
-        upload(banks, std::vector<std::uint8_t>(banks.count, 0u));
-        upload(inputs, std::vector<std::uint8_t>(inputs.count, 0u));
+        {
+            // Only the banks and the arrivals are cleared, as in production.
+            std::vector<std::uint8_t> image(storage.count, dirty);
+            std::fill_n(image.begin(), reinterpret_cast<std::uint8_t *>(rowMemory.scratch) - storage.data, std::uint8_t{0});
+            upload(storage, image);
+        }
         std::vector<std::unique_ptr<llaminar2::CUDAGraphCapture>> serial;
         for (unsigned r = 0; r < most; ++r)
         {
@@ -309,7 +317,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             if (ratio) break; // A draft layer has a raw window only.
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto draft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+            const auto draft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock);
             llaminar2::CUDAGraphCapture block(stream_, ordinal);
             ASSERT_TRUE(block.beginCapture());
@@ -421,11 +429,11 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 const backend::PreAttentionSeats draftSeatsArg{.seat = draftSeatWord.data, .ring = draftSeatRings.data};
                 backend::PreAttentionSeats badRing = draftSeatsArg;
                 badRing.ring = nullptr;
-                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                     llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &badRing), std::invalid_argument);
-                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                     llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &draftSeatsArg, 2u), std::invalid_argument);
-                const auto seatedDraft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                const auto seatedDraft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                     llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &draftSeatsArg);
                 llaminar2::CUDAGraphCapture seatedBlock(stream_, ordinal);
                 ASSERT_TRUE(seatedBlock.beginCapture());
@@ -508,7 +516,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                             std::memcpy(q.pool[i].data() + e * entryBytes[i], poolSeeds[i].data() + (e + seat * 131u) % 1024u % std::size_t(pitch) * entryBytes[i], entryBytes[i]);
                     }
             }
-            const auto rowInputsAt = [&](unsigned r, int position) {
+            const auto rowMemoryAt = [&](unsigned r, int position) {
                 auto &row = *rows[r];
                 for (int j = 0; j < RegionCount; ++j)
                     upload(*row.regions[j], std::vector<float>(row.regions[j]->count, ratio && (j == Post || j == Comb) ? 0.25f : unwritten));
@@ -535,18 +543,18 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             };
             const auto sameFloats = [](const std::vector<float> &x, const std::vector<float> &y) { return x.size() == y.size() && !std::memcmp(x.data(), y.data(), x.size() * sizeof(float)); };
             const auto patch = [](auto &image, std::size_t offset, const auto *from, std::size_t count) { std::copy_n(from, count, image.begin() + std::ptrdiff_t(offset)); };
-            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, 0u), std::invalid_argument);
-            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, 3u), std::invalid_argument);
-            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Verifier, nullptr, 2u), std::invalid_argument);
             struct Shape { unsigned count, width; };
             for (const auto [count, width] : std::array<Shape, 9>{{{1u, 1u}, {3u, 1u}, {4u, 1u}, {most, 1u}, {2u, 2u}, {4u, 2u}, {most, 2u}, {most, 3u}, {most, most}}})
             {
                 SCOPED_TRACE("count=" + std::to_string(count) + " width=" + std::to_string(width));
                 CUDA_OK(cudaStreamSynchronize(stream_));
-                const auto body = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                const auto body = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                     llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, width);
                 llaminar2::CUDAGraphCapture served(stream_, ordinal);
                 ASSERT_TRUE(served.beginCapture());
@@ -609,7 +617,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                                 CUDA_OK(cudaMemcpy(carry->pool.data, q.pool[i].data(), std::min(q.pool[i].size(), carry->pool.count), cudaMemcpyHostToDevice));
                             }
                         upload(positions, at);
-                        rowInputsAt(r, at[r]);
+                        rowMemoryAt(r, at[r]);
                         CUDA_OK(cudaStreamSynchronize(stream_));
                         ASSERT_TRUE(serial[r]->launch());
                         CUDA_OK(cudaStreamSynchronize(stream_));
@@ -654,7 +662,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                     for (unsigned g = 0; g < count / width; ++g) requestSeats[g] = c.seat[g * width];
                     upload(seatOfRow, requestSeats);
                     upload(positions, at);
-                    for (unsigned r = 0; r < count; ++r) rowInputsAt(r, at[r]);
+                    for (unsigned r = 0; r < count; ++r) rowMemoryAt(r, at[r]);
                     CUDA_OK(cudaStreamSynchronize(stream_));
                     ASSERT_TRUE(served.launch());
                     CUDA_OK(cudaStreamSynchronize(stream_));
@@ -704,7 +712,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         {
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count), rowInputs,
+            const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count), rowMemory,
                 std::span<std::byte>{reinterpret_cast<std::byte *>(saved.data), saved.count}, generation);
             ASSERT_EQ(program.rows(), count);
             // The first layer of a forward saves for all layers. Here there is one, and a second descriptor of the same layer with its own bank.
@@ -823,6 +831,8 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 if (count == 1u) ASSERT_NO_FATAL_FAILURE(time(*serial[0]));
             }
         }
+        const auto image = download(storage);
+        ASSERT_TRUE(std::all_of(image.begin() + std::ptrdiff_t(rowBytes), image.end(), [](std::uint8_t v) { return v == dirty; })) << "a launch wrote behind the memory of its rows";
     }
 }
 

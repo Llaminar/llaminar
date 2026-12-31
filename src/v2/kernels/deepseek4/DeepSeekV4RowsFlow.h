@@ -183,7 +183,8 @@ namespace llaminar2::deepseek4::decode_flow
      *
      * A row meets the weights as two E4M3 limbs times one power of two (CUDADeepSeekV4FlowPanel.cuh). They depend on the row and on the weight factors, which
      * 128 neighbouring output columns share. One block writes them, and all holders of these columns read 8 KB instead of loading, scaling and rounding 16 KB
-     * each. The arrival carries the launch number, so the memory must be zero before the first launch, like a bank.
+     * each. The arrival carries the launch number, so PreAttentionRowArrivals must be zero before the first launch, like a bank. The rounded
+     * inputs themselves are in PreAttentionRowScratch.
      */
     struct PreAttentionRowInputs
     {
@@ -194,9 +195,6 @@ namespace llaminar2::deepseek4::decode_flow
             Packet scale;  ///< Power of two of the products. Published last.
             float inverse; ///< Factor that normalized the hidden row.
         };
-        Arrival arrival[kBlocks];
-        alignas(128) std::uint8_t limbs[kBlocks][kBytes]; ///< In the order of rows_panel::storeWide().
-        alignas(128) float query[1024];                   ///< Query A, normalized for the readers of query B.
     };
     struct PreAttentionRowArrivals
     {
@@ -208,8 +206,33 @@ namespace llaminar2::deepseek4::decode_flow
         alignas(128) float query[1024];                                                                   ///< Query A, normalized for the readers of query B.
         alignas(128) float extraKept[64][6u * decode_flow::kThreads]; ///< Overflow KeptValues slot for a block's 4th value job when kMaxRows > 6.
     };
-    /** @brief Memory of one row. An allocation for R rows has R banks and then the inputs of R rows; narrower launches use the same places. */
-    inline constexpr std::size_t kPreRowBytes = sizeof(PreAttentionBank) + sizeof(PreAttentionRowInputs);
+    /** @brief Memory in which the rows of a launch exchange their rounded inputs, one element of each array per row. A launch needs both arrays. */
+    struct PreAttentionRowMemory
+    {
+        PreAttentionRowArrivals *arrivals; ///< Cleared together with the banks.
+        PreAttentionRowScratch *scratch;   ///< Needs no initial value.
+        /** @return Whether both arrays exist and are aligned. */
+        [[nodiscard]] bool valid() const noexcept
+        {
+            const auto aligned = [](const auto *p) { return p && reinterpret_cast<std::uintptr_t>(p) % alignof(decltype(*p)) == 0u; };
+            return aligned(arrivals) && aligned(scratch);
+        }
+    };
+    /** @brief Memory of one row in an allocation that PreAttentionRowStorage lays out. */
+    inline constexpr std::size_t kPreRowBytes = sizeof(PreAttentionBank) + sizeof(PreAttentionRowArrivals) + sizeof(PreAttentionRowScratch);
+    /** @brief One allocation for R rows: R banks, then R arrivals, then R scratch areas. Narrower launches use the same places. */
+    struct PreAttentionRowStorage
+    {
+        PreAttentionBank *banks;
+        PreAttentionRowMemory rows;
+        /** @param base At least @p capacity * kPreRowBytes bytes with the alignment of a bank. @param capacity R, for a launch of any width. */
+        [[nodiscard]] static PreAttentionRowStorage at(void *base, std::size_t capacity) noexcept
+        {
+            auto *const banks = static_cast<PreAttentionBank *>(base);
+            auto *const arrivals = reinterpret_cast<PreAttentionRowArrivals *>(banks + capacity);
+            return {banks, {arrivals, reinterpret_cast<PreAttentionRowScratch *>(arrivals + capacity)}};
+        }
+    };
     static_assert(sizeof(PreAttentionBank) % 128u == 0u);
     static_assert(sizeof(PreAttentionRowArrivals) % 128u == 0u);
     static_assert(sizeof(PreAttentionRowScratch) % 128u == 0u);

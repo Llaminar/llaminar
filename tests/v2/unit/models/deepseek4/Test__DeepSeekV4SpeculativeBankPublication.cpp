@@ -344,4 +344,24 @@ TEST(DeepSeekV4VerifierWorkspaceContract, EmptyPhysicalBanksAreNotRegistered)
     EXPECT_THROW((DeepSeekV4VerifierWorkspace(incomplete, {DeviceId::cpu(), 1, 2, 128, 0})), std::invalid_argument);
     EXPECT_THROW((DeepSeekV4VerifierWorkspace(incomplete, {DeviceId::rocm(0), 1, 2, 128, 11})), std::invalid_argument);
 }
+
+/** @test The first grid lays out its rows with PreAttentionRowStorage. The admitted bank holds the last byte of the last row wherever the root lies. */
+TEST(DeepSeekV4VerifierWorkspaceContract, PreAttentionRowsStayInTheirBank)
+{
+    using namespace deepseek4;
+    for (const int rows : {1, 2, 6, 8, 40})
+    {
+        SCOPED_TRACE(rows);
+        const DeepSeekV4VerifierWorkspace workspace(fixtureGeometry(), {DeviceId::cuda(0), rows, 5, 128, 11, true});
+        const auto bank = workspace.preBank();
+        const auto last = [&] {
+            const auto storage = decode_flow::PreAttentionRowStorage::at(reinterpret_cast<void *>(std::uintptr_t{4096}), static_cast<std::size_t>(rows));
+            return reinterpret_cast<std::uintptr_t>(storage.rows.scratch + rows) - 4096u;
+        }();
+        EXPECT_GE(bank.bytes, last + 255u); // The stage aligns the first bank to 256 bytes.
+        const auto root = std::ranges::find(workspace.entries(), BufferId::DSPARK_VERIFY_DECODE_ROWS, &GraphArenaStorageEntry::id);
+        ASSERT_NE(root, workspace.entries().end());
+        EXPECT_GE(root->descriptor.shape[1] * sizeof(std::uint32_t), bank.byteOffset + bank.bytes);
+    }
+}
 } // namespace llaminar2::test
