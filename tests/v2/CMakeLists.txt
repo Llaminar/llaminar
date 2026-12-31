@@ -11476,6 +11476,13 @@ add_v2_test(V2_Unit_DeepSeekV41EngramLookup
     COMMAND $<TARGET_FILE:v2_test_deepseek41_engram_lookup>
     LABELS "V2;Unit;DeepSeekV41;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_engram_planning unit/models/deepseek41/Test__DeepSeekV41EngramPlanning.cpp)
+target_include_directories(v2_test_deepseek41_engram_planning PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_deepseek41_engram_planning llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41EngramPlanning
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_engram_planning>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Planning;PhysicalMemoryAuthority"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 # A complete tiny decoder over the production CPU primitives: reference logits, and identical bytes for any
 # chunking, for decode, for the bounded prefill suffix and for any thread count.
 add_executable(v2_test_deepseek41_cpu_kernels unit/models/deepseek41/Test__DeepSeekV41CPUKernels.cpp)

@@ -7,12 +7,15 @@
  */
 #include "backends/BackendManager.h"
 #include "execution/runner/IOrchestrationRunner.h"
+#include "interfaces/IModelContext.h"
+#include "loaders/HostImmutableRowProvider.h"
 #include "utils/TestOrchestrationHelper.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,11 +31,12 @@ using Logits = std::vector<float>;
 
 std::vector<std::int32_t> prompt(int length) { return {kTokens, kTokens + length}; }
 
-std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model)
+std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, const std::function<void(OrchestrationConfig &)> &adjust = {})
 {
     if (!hasCPUBackend()) initCPUBackend(0);
     auto config = TestOrchestrationHelper::buildSimpleConfig(model, DeviceId::cpu(), kContext);
     config.prefix_cache.enabled = false;
+    if (adjust) adjust(config);
     auto runner = TestOrchestrationHelper::create(config);
     if (!runner || !runner->initialize()) throw std::runtime_error(runner ? runner->lastError() : "no runner");
     return runner;
@@ -63,4 +67,18 @@ TEST(DeepSeekV41Engine, MatchesTheReferenceDecoder)
     }
     RecordProperty("worst", std::to_string(worst));
     EXPECT_LT(worst, 2e-4f);
+}
+
+/** @brief The table that the plan admitted is the one the graph reads, in RAM or mapped, with the same values. */
+TEST(DeepSeekV41Engine, EngramTableLivesWhereItWasAdmitted)
+{
+    const auto run = [](ImmutableRowStoragePreference requested, ImmutableRowStorage expected) {
+        const auto runner = makeRunner(DEEPSEEK41_TINY_MODEL, [&](auto &config) { config.ngram_table_policy.storage = requested; });
+        const auto *context = runner->modelContextForDiagnostics();
+        if (!context || !context->hostImmutableRowProvider()) throw std::runtime_error("the engine holds no Engram table");
+        EXPECT_EQ(context->hostImmutableRowProvider()->wholeStorage(), expected);
+        return prefill(*runner, prompt(9));
+    };
+    EXPECT_EQ(run(ImmutableRowStoragePreference::Automatic, ImmutableRowStorage::RAM),
+              run(ImmutableRowStoragePreference::MemoryMapped, ImmutableRowStorage::MemoryMapped));
 }

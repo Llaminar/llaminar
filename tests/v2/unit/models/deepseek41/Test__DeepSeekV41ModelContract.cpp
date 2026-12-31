@@ -126,6 +126,24 @@ TEST(DeepSeekV41ModelContract, ConfigBuilderPublishesTheDirectory)
               modelCapabilitiesOf(kDeepSeekV41Architecture).pipeline_parallel_message);
 }
 
+/** @brief Automatic storage means RAM for this model; a file-backed table must be asked for. */
+TEST(DeepSeekV41ModelContract, EngramTableStaysInRAMUnlessAMappingIsRequested)
+{
+    const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture()), 10);
+    ExecutionPlanBuilder builder;
+    const auto cluster = inventory(true);
+    const auto storage = [&](std::vector<std::string> arguments) {
+        arguments.insert(arguments.begin(), {"llaminar2", "-m", "tiny.gguf", "--device", "cpu:0", "--no-prefix-cache"});
+        std::vector<char *> argv;
+        for (auto &argument : arguments) argv.push_back(argument.data());
+        const auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        return ResolvedRankOrchestration::resolve(config, metadata, cluster, builder, 0).rankPlan().runtime.ngram_table_policy.storage;
+    };
+    EXPECT_EQ(storage({}), ImmutableRowStoragePreference::RAM);
+    EXPECT_EQ(storage({"--ngram-storage", "auto"}), ImmutableRowStoragePreference::RAM);
+    EXPECT_EQ(storage({"--ngram-storage", "mmap"}), ImmutableRowStoragePreference::MemoryMapped);
+}
+
 TEST(DeepSeekV41ModelContract, AdmitsOneCPUParticipantAndNamesEveryOtherRequest)
 {
     constexpr auto caps = modelCapabilitiesOf(kDeepSeekV41Architecture);
