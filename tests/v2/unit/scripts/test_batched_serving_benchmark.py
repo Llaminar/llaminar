@@ -55,13 +55,21 @@ class _StubServer:
                 if self.path == "/stats":
                     if owner.phase == "before":
                         body = {
-                            "requests": {"active": 0, "total": 10},
-                            "tokens": {"prompt": 1000, "completion": 500, "cached": 200},
+                            "object": "llaminar.stats",
+                            "schema_version": 1,
+                            "requests": {"active": 0, "completed": 10},
+                            "tokens": {"prompt": 1000, "completion": 500},
+                            "prefix_cache": {"lookups": 10, "full_hits": 2, "partial_hits": 4, "misses": 4, "bypassed": 0, "requested_tokens": 1000, "matched_tokens": 200},
+                            "mtp": {"draft_tokens": 400, "accepted_tokens": 250},
                         }
                     else:
                         body = {
-                            "requests": {"active": owner.active_after, "total": 42},
-                            "tokens": {"prompt": 15000, "completion": 6500, "cached": 9200},
+                            "object": "llaminar.stats",
+                            "schema_version": 1,
+                            "requests": {"active": owner.active_after, "completed": 42},
+                            "tokens": {"prompt": 15000, "completion": 6500},
+                            "prefix_cache": {"lookups": 42, "full_hits": 12, "partial_hits": 24, "misses": 6, "bypassed": 0, "requested_tokens": 15000, "matched_tokens": 9200},
+                            "mtp": {"draft_tokens": 6000, "accepted_tokens": 4250},
                         }
                     payload = json.dumps(body).encode("utf-8")
                     self.send_response(200)
@@ -108,15 +116,15 @@ class BatchedServingBenchmarkTests(unittest.TestCase):
     def test_resolve_suites(self):
         self.assertEqual(
             bsb.resolve_suites("all", False),
-            ["parity", "scaling", "late_admission", "early_dropout"],
+            ["parity", "scaling", "late_admission", "early_dropout", "tool_prefix_cache"],
         )
         self.assertEqual(
             bsb.resolve_suites("all", True),
-            ["parity", "scaling", "late_admission", "early_dropout", "opencode_stress"],
+            ["parity", "scaling", "late_admission", "early_dropout", "tool_prefix_cache", "opencode_stress"],
         )
         self.assertEqual(
             bsb.resolve_suites("full", False),
-            ["parity", "scaling", "late_admission", "early_dropout", "opencode_stress"],
+            ["parity", "scaling", "late_admission", "early_dropout", "tool_prefix_cache", "opencode_stress"],
         )
         self.assertEqual(
             bsb.resolve_suites("opencode_stress,parity,opencode_stress", False),
@@ -312,7 +320,7 @@ class BatchedServingBenchmarkTests(unittest.TestCase):
                 }
             )
         rendered = buf.getvalue()
-        self.assertIn("[5] MULTI-SESSION OPENCODE STRESS (1.18.34-llaminar.1): PASS", rendered)
+        self.assertIn("[6] MULTI-SESSION OPENCODE STRESS (1.18.34-llaminar.1): PASS", rendered)
         self.assertIn("tools=100 err=1 [1.00%]", rendered)
 
     def test_opencode_stress_protocol_gate_fallback_aggregation(self):
@@ -334,6 +342,298 @@ class BatchedServingBenchmarkTests(unittest.TestCase):
 
         failed_gate, _ = self._run_stubbed_opencode(gate_passed=False, rc=1)
         self.assertFalse(failed_gate["passed"])
+
+    def test_vllm_prometheus_metrics_and_flavor_detection(self):
+        prom_sample = """
+# HELP vllm:num_requests_running Number of requests currently running on GPU.
+vllm:num_requests_running{model_name="Qwen4"} 2.0
+vllm:request_success_total{finished_reason="stop"} 15
+vllm:request_success_total{finished_reason="length"} 5
+vllm:prompt_tokens_total{model_name="Qwen4"} 12000
+vllm:generation_tokens_total{model_name="Qwen4"} 4000
+vllm:prefix_cache_queries_total{model_name="Qwen4"} 12000
+vllm:prefix_cache_hits_total{model_name="Qwen4"} 9000
+vllm:spec_decode_num_draft_tokens_total{model_name="Qwen4"} 3000
+vllm:spec_decode_num_accepted_tokens_total{model_name="Qwen4"} 2100
+vllm:kv_cache_usage_perc{model_name="Qwen4"} 0.425
+"""
+        parsed = bsb.parse_prometheus_text(prom_sample)
+        self.assertEqual(parsed["vllm:request_success_total"], 20.0)
+        self.assertEqual(parsed["vllm:prefix_cache_hits_total"], 9000.0)
+
+        class VllmHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/metrics":
+                    data = prom_sample.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), VllmHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            flavor = bsb.detect_server_flavor("127.0.0.1", srv.server_port)
+            self.assertEqual(flavor, "vllm")
+            snap = bsb.fetch_server_metrics_snapshot("127.0.0.1", srv.server_port, flavor)
+            self.assertEqual(snap["requests_active"], 2)
+            self.assertEqual(snap["requests_completed"], 20)
+            self.assertEqual(snap["prefix_cache_hits"], 9000)
+            self.assertEqual(snap["spec_accepted_tokens"], 2100)
+            self.assertAlmostEqual(snap["kv_cache_usage_pct"], 42.5, places=2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_analyze_opencode_efficiency_cross_seat_wire_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for s in range(2):
+                sdir = root / f"session-{s:04d}-webapp"
+                sdir.mkdir()
+                # Exchange 0: cold first turn (2000 prompt, 0 cached)
+                sse0 = (
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"write","arguments":"{}"}}]},"finish_reason":null}]}\n\n'
+                    'data: {"choices":[],"usage":{"prompt_tokens":2000,"completion_tokens":120,"prompt_tokens_details":{"cached_tokens":0}}}\n\n'
+                    "data: [DONE]\n\n"
+                )
+                # Exchange 1: continuation turn (3000 prompt, 2400 cached -> 80% hit!)
+                sse1 = (
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"read","arguments":"{}"}}]},"finish_reason":null}]}\n\n'
+                    'data: {"choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":80,"prompt_tokens_details":{"cached_tokens":2400}}}\n\n'
+                    "data: [DONE]\n\n"
+                )
+                (sdir / "exchange-0000.json").write_text(
+                    json.dumps({"started": 10.0, "elapsed_seconds": 2.0, "response": {"body": sse0}}), encoding="utf-8"
+                )
+                (sdir / "exchange-0001.json").write_text(
+                    json.dumps({"started": 12.5, "elapsed_seconds": 1.0, "response": {"body": sse1}}), encoding="utf-8"
+                )
+            eff = bsb.analyze_opencode_efficiency(root, wall_s=10.0)
+            self.assertAlmostEqual(eff["prefix_cache"]["continuation_cache_hit_rate"], 0.80, places=4)
+            self.assertEqual(eff["prefix_cache"]["min_session_continuation_hit_rate"], 0.80)
+            self.assertEqual(eff["tool_efficiency"]["total_tool_calls_emitted"], 4)
+            self.assertAlmostEqual(eff["tool_efficiency"]["tool_calls_per_minute"], 24.0, places=2)
+            self.assertAlmostEqual(eff["tool_efficiency"]["agg_output_tok_s"], 40.0, places=2)
+
+    def _run_tool_prefix_stub(self, *, merged_cache_works: bool, seat1_thrash: bool = False):
+        import asyncio
+
+        call_counter = [0]
+
+        class ToolSseHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/stats":
+                    body = {
+                        "object": "llaminar.stats",
+                        "schema_version": 1,
+                        "requests": {"active": 0, "completed": call_counter[0]},
+                        "tokens": {"prompt": call_counter[0] * 1000, "completion": call_counter[0] * 32},
+                        "prefix_cache": {"lookups": call_counter[0], "requested_tokens": call_counter[0] * 1000, "matched_tokens": call_counter[0] * 600},
+                        "mtp": {"draft_tokens": 0, "accepted_tokens": 0},
+                    }
+                    data = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                msgs = req.get("messages") or []
+                call_counter[0] += 1
+                n_msgs = len(msgs)
+                user_text = msgs[1]["content"] if len(msgs) > 1 else ""
+                is_probe = "Seat 101" in user_text
+                is_seat1 = "Seat 1 " in user_text
+                # Detect merged multi-step message (assistant with >=2 tool_calls)
+                has_merged = any(
+                    m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) >= 2
+                    for m in msgs
+                )
+                prompt_tok = 900 + (n_msgs - 2) * 200
+                if is_probe:
+                    cached_tok = 720
+                elif n_msgs <= 2:
+                    cached_tok = 0
+                elif has_merged and not merged_cache_works:
+                    cached_tok = 0
+                elif seat1_thrash and is_seat1:
+                    cached_tok = 0
+                else:
+                    cached_tok = int(prompt_tok * 0.78)
+
+                cid = f"call_{call_counter[0]:016x}_0"
+                chunks = [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": cid,
+                                            "type": "function",
+                                            "function": {"name": "read_file", "arguments": '{"path":'},
+                                        }
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ]
+                    },
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "function": {"arguments": '"src/a.py"}'},
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    },
+                    {
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": prompt_tok,
+                            "completion_tokens": 24,
+                            "prompt_tokens_details": {"cached_tokens": cached_tok},
+                        },
+                    },
+                ]
+                sse = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+                raw = sse.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ToolSseHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            args = bsb.parse_args(
+                [
+                    "--base-url",
+                    f"http://127.0.0.1:{srv.server_port}",
+                    "--parallel",
+                    "2",
+                    "--suites",
+                    "tool_prefix_cache",
+                    "--tool-prefix-seats",
+                    "2",
+                    "--tool-prefix-steps",
+                    "4",
+                ]
+            )
+            return asyncio.run(
+                bsb.run_tool_prefix_cache_suite(
+                    "127.0.0.1", srv.server_port, "test-model", 2, args, _DummyTelemetry(), server_flavor="llaminar"
+                )
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_tool_prefix_cache_passes_and_catches_pr150_and_thrashing(self):
+        ok = self._run_tool_prefix_stub(merged_cache_works=True)
+        self.assertTrue(ok["passed"], ok["failures"])
+        self.assertTrue(ok["merged_prefix_cache_preserved"])
+        self.assertGreaterEqual(ok["interleaved_continuation_hit_rate"], 0.70)
+        self.assertGreaterEqual(ok["merged_continuation_hit_rate"], 0.70)
+        self.assertGreaterEqual(ok["shared_prefix_hit_rate"], 0.70)
+        self.assertEqual(ok["merged"]["step_scoped_id_rate"], 1.0)
+
+        pr150_bug = self._run_tool_prefix_stub(merged_cache_works=False)
+        self.assertFalse(pr150_bug["passed"])
+        self.assertFalse(pr150_bug["merged_prefix_cache_preserved"])
+        self.assertTrue(any("PR #150 pattern" in f for f in pr150_bug["failures"]), pr150_bug["failures"])
+
+        thrash = self._run_tool_prefix_stub(merged_cache_works=True, seat1_thrash=True)
+        self.assertFalse(thrash["passed"])
+        self.assertTrue(any("cross-seat prefix-cache thrashing" in f for f in thrash["failures"]), thrash["failures"])
+
+    def test_compare_reports_vllm_vs_llaminar(self):
+        with tempfile.TemporaryDirectory() as td:
+            p_base = Path(td) / "vllm.json"
+            p_cand = Path(td) / "llaminar.json"
+            base_doc = {
+                "meta": {"backend_label": "vllm", "model_id": "Qwen4"},
+                "scaling": {
+                    "primary": {
+                        "rows": [
+                            {
+                                "wave": "cold",
+                                "batch_size": 4,
+                                "agg_output_tok_s": 100.0,
+                                "ttft_ms": {"p50": 150.0},
+                                "tpot_ms": {"p50": 40.0},
+                                "itl_ms": {"p99": 55.0},
+                                "goodput_req_s": 0.80,
+                            }
+                        ]
+                    }
+                },
+                "tool_prefix_cache": {
+                    "interleaved_continuation_hit_rate": 0.72,
+                    "merged_continuation_hit_rate": 0.10,
+                    "shared_prefix_hit_rate": 0.75,
+                },
+            }
+            cand_doc = {
+                "meta": {"backend_label": "llaminar", "model_id": "Qwen4"},
+                "scaling": {
+                    "mtp": {
+                        "rows": [
+                            {
+                                "wave": "cold",
+                                "batch_size": 4,
+                                "agg_output_tok_s": 160.0,
+                                "ttft_ms": {"p50": 120.0},
+                                "tpot_ms": {"p50": 25.0},
+                                "itl_ms": {"p99": 34.0},
+                                "goodput_req_s": 1.25,
+                            }
+                        ]
+                    }
+                },
+                "tool_prefix_cache": {
+                    "interleaved_continuation_hit_rate": 0.81,
+                    "merged_continuation_hit_rate": 0.79,
+                    "shared_prefix_hit_rate": 0.84,
+                },
+            }
+            p_base.write_text(json.dumps(base_doc), encoding="utf-8")
+            p_cand.write_text(json.dumps(cand_doc), encoding="utf-8")
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                cmp_res = bsb.compare_reports(p_base, p_cand)
+            self.assertEqual(cmp_res["scaling"][0]["output_speedup"], 1.6)
+            self.assertIn("CROSS-ENGINE BATCHED SERVING COMPARISON: vllm (baseline) vs llaminar (candidate)", buf.getvalue())
 
 
 if __name__ == "__main__":
