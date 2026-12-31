@@ -1171,6 +1171,74 @@ namespace llaminar2
         return true;
     }
 
+    bool OrchestrationRunner::maybeExportRoutingPriorOnIdle()
+    {
+        if (!initialization_lifecycle_.readyForInference() ||
+            !config_.moe_startup_seeding ||
+            config_.moe_startup_seeding->export_prior_path.empty() ||
+            !(config_.moe_startup_seeding->export_interval_seconds > 0.0) ||
+            !moe_expert_overlay_decode_histogram_ ||
+            !config_.moe_routed_expert_plan)
+        {
+            return false;
+        }
+        if (mpi_ctx_ && mpi_ctx_->rank() != mpi_coordinated_root_rank_)
+            return false;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (!has_routing_prior_export_clock_)
+        {
+            last_routing_prior_export_at_ = now;
+            has_routing_prior_export_clock_ = true;
+            return false;
+        }
+
+        const double elapsed_seconds =
+            std::chrono::duration<double>(now - last_routing_prior_export_at_).count();
+        if (elapsed_seconds < config_.moe_startup_seeding->export_interval_seconds)
+            return false;
+
+        try
+        {
+            (void)moe_expert_overlay_decode_histogram_->syncRuntimeHistograms();
+            int main_layers = -1;
+            if (model_ctx_)
+            {
+                const auto meta = resolveMoERoutedExpertModelMetadataForModel(
+                    *model_ctx_, retainedMTPConfig());
+                main_layers = meta.main_inference_layer_count;
+            }
+            const auto observed = computeObservedTierZeroHitRate(
+                *moe_expert_overlay_decode_histogram_,
+                *config_.moe_routed_expert_plan,
+                main_layers);
+            if (!moeRoutedExpertPeriodicExportDue(
+                    config_.moe_startup_seeding->export_interval_seconds,
+                    elapsed_seconds,
+                    observed.total_activations,
+                    last_exported_routing_prior_activations_))
+            {
+                return false;
+            }
+
+            (void)exportMoERoutedExpertRoutingPriorFromHistogram(
+                *moe_expert_overlay_decode_histogram_,
+                *config_.moe_routed_expert_plan,
+                *config_.moe_startup_seeding,
+                main_layers);
+            last_routing_prior_export_at_ = now;
+            last_exported_routing_prior_activations_ = observed.total_activations;
+            return true;
+        }
+        catch (const std::exception &error)
+        {
+            LOG_WARN("[MoEStartupSeeding] Periodic idle routing prior export failed (will retry after next interval): "
+                     << error.what());
+            last_routing_prior_export_at_ = now;
+            return false;
+        }
+    }
+
     void OrchestrationRunner::shutdown()
     {
         if(finite_device_placement_submission_!=FiniteDevicePlacementSubmission::Inactive)
@@ -1212,6 +1280,11 @@ namespace llaminar2
                 << model_context_reuse_seal_error_);
         }
 
+        if (has_routing_prior_export_clock_)
+        {
+            has_routing_prior_export_clock_ = false;
+            last_exported_routing_prior_activations_ = 0;
+        }
         std::string routing_prior_export_error;
         if (was_inference_ready &&
             (!mpi_ctx_ || mpi_ctx_->rank() == mpi_coordinated_root_rank_))

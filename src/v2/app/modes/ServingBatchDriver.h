@@ -493,6 +493,11 @@ namespace llaminar2
                     queued_.store(occupancy.queued);
                     suspended_.store(occupancy.suspended);
                     suspensions_.store(occupancy.suspensions);
+                    if (!runnable_ && occupancy.resident == 0 &&
+                        occupancy.queued == 0 && occupancy.suspended == 0)
+                    {
+                        (void)runner_.maybeExportRoutingPriorOnIdle();
+                    }
                 }
                 catch (const std::exception &error)
                 {
