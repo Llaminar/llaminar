@@ -1,0 +1,201 @@
+/**
+ * @file DeepSeekV41GridAdmission.cpp
+ * @brief Device-free admission of the DeepSeek-V4.1 GPU grids and their backend selection.
+ */
+#include "DeepSeekV41Grids.h"
+
+#include "tensors/TensorKernels.h"
+#include "tensors/Tensors.h"
+
+#include <initializer_list>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace llaminar2::deepseek41
+{
+namespace
+{
+[[noreturn]] void refuse(const std::string &message) { throw std::invalid_argument("DeepSeek-V4.1 GPU grid: " + message); }
+
+using Operand = std::pair<const char *, const void *>;
+using Matrix = std::pair<const char *, const GridMatrix *>;
+
+/** @brief Vector loads read sixteen bytes; a GPU traps on any other address. */
+void require(std::initializer_list<Operand> operands, std::size_t alignment)
+{
+    for (const auto &[name, address] : operands)
+    {
+        if (!address) refuse(std::string(name) + " is not bound");
+        if (reinterpret_cast<std::uintptr_t>(address) % alignment) refuse(std::string(name) + " is not aligned to " + std::to_string(alignment) + " bytes");
+    }
+}
+void requireMatrices(std::initializer_list<Matrix> matrices)
+{
+    for (const auto &[name, matrix] : matrices)
+    {
+        if (!*matrix) refuse(std::string(name) + " is not bound");
+        if (matrix->format == MatrixFormat::Q8Blocks) refuse(std::string(name) + " needs prepared Q8_0 planes");
+        require({{name, matrix->values}}, 16);
+        if (matrix->format == MatrixFormat::Q8Planes) require({{name, matrix->scales}}, 2);
+    }
+}
+void requireNone(bool condition, const char *role, const char *kind)
+{
+    if (!condition) refuse(std::string(role) + " has no use in a " + kind + " layer");
+}
+void requireExtents(const LiveExtents &extents)
+{
+    require({{"positions", extents.position}}, 4);
+    if (extents.capacity != 1) refuse("the decode grids compute one row, not " + std::to_string(extents.capacity));
+    if (extents.inputLimit < 0 || extents.queryLimit < 0 || (extents.inputLimit > 0 && (extents.queryLimit == 0 || extents.queryLimit > extents.inputLimit)))
+        refuse("the queries of a layer must be among its inputs");
+}
+void requireMixer(const GridMixer &m, float normEps, float hcEps, int iterations)
+{
+    require({{"mixer matrix", m.weight}, {"mixer products", m.products}}, 16);
+    require({{"mixer scale", m.scale}, {"mixer base", m.base}, {"read weights", m.pre}, {"write weights", m.post}, {"stream mixing", m.comb}}, 4);
+    if (!(normEps >= 0) || !(hcEps >= 0) || iterations <= 0) refuse("mixer policy is invalid");
+}
+} // namespace
+
+GridGeometry admitGridGeometry(const GridShape &shape)
+{
+    if (shape == GridShape::of<ReleaseGeometry>()) return GridGeometry::Release;
+    if (shape == GridShape::of<TinyGeometry>()) return GridGeometry::Tiny;
+    constexpr auto release = GridShape::of<ReleaseGeometry>();
+    constexpr std::pair<const char *, int GridShape::*> dimensions[]{
+        {"hidden", &GridShape::hidden}, {"heads", &GridShape::heads}, {"head width", &GridShape::headDim}, {"rotary width", &GridShape::ropeDim},
+        {"query rank", &GridShape::queryRank}, {"output groups", &GridShape::outputGroups}, {"output rank", &GridShape::outputRank}, {"window", &GridShape::window},
+        {"index heads", &GridShape::indexHeads}, {"index width", &GridShape::indexDim}, {"shortlist", &GridShape::topK},
+        {"candidate blocks", &GridShape::candidateBlocks}, {"candidate block size", &GridShape::candidateBlockSize}, {"experts", &GridShape::experts},
+        {"routes", &GridShape::routes}, {"expert width", &GridShape::expertWidth}, {"n-gram row width", &GridShape::engramInputs}};
+    for (const auto &[name, member] : dimensions)
+        if (shape.*member != release.*member)
+            refuse(std::string("no grid is compiled for ") + name + " " + std::to_string(shape.*member) + "; the released model has " + std::to_string(release.*member));
+    refuse("no grid is compiled for this geometry");
+}
+
+MatrixFormat admitDenseFormat(std::string_view tensor, TensorType type, bool grouped)
+{
+    switch (type)
+    {
+    case TensorType::FP32: return MatrixFormat::FP32;
+    case TensorType::BF16: return MatrixFormat::BF16;
+    case TensorType::Q8_0: return grouped ? MatrixFormat::Q8Blocks : MatrixFormat::Q8Planes;
+    default: refuse(std::string(tensor) + " is " + tensorTypeName(type) + "; dense matrices need FP32, BF16 or Q8_0");
+    }
+}
+
+void admitExpertFormat(std::string_view tensor, TensorType type)
+{
+    if (type != TensorType::MXFP4) refuse(std::string(tensor) + " is " + tensorTypeName(type) + "; routed experts need MXFP4");
+}
+
+void admitPreGrid(const PreGridArguments &a)
+{
+    requireExtents(a.extents);
+    require({{"streams", a.trunk}, {"stream read", a.normalized}}, 16);
+    require({{"read gain", a.normGain}, {"read weights", a.mixer.pre}}, 4);
+    const auto &p = a.prologue;
+    if (p.embedding)
+    {
+        require({{"embedding", p.embedding}}, 4);
+        if (p.slots || p.shared || p.routeWeights) refuse("the first layer has no previous FFN");
+    }
+    else
+        require({{"route outputs", p.slots}, {"route weights", p.routeWeights}, {"shared expert output", p.shared}, {"FFN write weights", p.post},
+                 {"FFN stream mixing", p.comb}}, 4);
+    if (a.kind == PreGridKind::Head) return;
+
+    requireMixer(a.mixer, a.normEps, a.hcEps, a.sinkhornIters);
+    if (a.engram)
+    {
+        requireMatrices({{"engram_kv", &a.engram}});
+        require({{"n-gram rows", a.engramRows}, {"n-gram projection", a.engramProjected}}, 16);
+        require({{"engram_gate", a.engramWeight}}, 4);
+        if (a.extents.inputLimit) refuse("n-gram layers behind the last KV source are not supported");
+    }
+    requireMatrices({{"attn_kv", &a.windowKV}, {"attn_q_a", &a.queryDown}, {"attn_q_b", &a.queryUp}, {"attn_output_b", &a.outputUp}});
+    if (!a.outputDown || a.outputDown.format == MatrixFormat::Q8Planes) refuse("attn_output_a needs FP32, BF16 or the published Q8_0 blocks");
+    require({{"attn_output_a", a.outputDown.values}}, a.outputDown.format == MatrixFormat::Q8Blocks ? 2 : 16);
+    require({{"window KV", a.kv}, {"window ring", a.ring}, {"query rank row", a.queryLow}, {"query", a.query}, {"attention output", a.attended},
+             {"output rank row", a.outputLow}, {"attention partial", a.output}, {"attention weights", a.attentionWeights}}, 16);
+    require({{"attn_kv_a_norm", a.kvGain}, {"attn_q_a_norm", a.queryGain}, {"attn_sinks", a.sinks}}, 4);
+
+    const bool owns = a.kind == PreGridKind::Source, selects = owns || a.kind == PreGridKind::Select;
+    if (a.kind == PreGridKind::Window)
+    {
+        requireNone(a.ratio == 0 && !a.kvPool && !a.shortlist, "compressed KV", "window");
+        return;
+    }
+    if ((a.ratio != 1 && a.ratio != 2) || a.poolRows <= 0) refuse("compressed KV needs ratio 1 or 2 and a pool");
+    require({{"compressed KV", a.kvPool}}, 16);
+    require({{"shortlist", a.shortlist}}, 4);
+    if (owns)
+    {
+        requireMatrices({{"attn_compressor_kv", &a.compressorKV}, {"indexer.attn_k", &a.indexKey}});
+        require({{"compressor KV", a.compressorKVRow}, {"latent", a.latent}, {"index key", a.indexKeyRow}}, 16);
+        require({{"attn_compressor_norm", a.latentGain}, {"indexer.k_norm", a.indexKeyGain}}, 4);
+        if (a.ratio > 1)
+        {
+            requireMatrices({{"attn_compressor_gate", &a.compressorScore}});
+            require({{"compressor score", a.compressorScoreRow}, {"KV carry", a.carryKV}, {"score carry", a.carryScore}}, 4);
+        }
+        else requireNone(!a.compressorScore, "attn_compressor_gate", "ratio 1");
+    }
+    else requireNone(!a.compressorKV && !a.compressorScore && !a.indexKey, "a compressor", selects ? "selecting" : "reusing");
+    if (selects)
+    {
+        requireMatrices({{"indexer.attn_q_b", &a.indexQuery}, {"indexer.proj", &a.indexWeights}});
+        require({{"index query", a.indexQueryRow}}, 16);
+        require({{"index keys", a.indexPool}, {"index weights", a.indexWeightRow}, {"scores", a.scores}, {"selection counts", a.selection}}, 4);
+        if (a.candidateUse != CandidateUse::None) require({{"candidates", a.candidates}}, 4);
+        if (a.candidateUse == CandidateUse::Publish)
+        {
+            if (!owns) refuse("only a KV source publishes candidate blocks");
+            require({{"block scores", a.blockScores}}, 4);
+        }
+    }
+    else requireNone(!a.indexQuery && !a.indexWeights && a.candidateUse == CandidateUse::None, "an index query", "reusing");
+}
+
+void admitPostGrid(const PostGridArguments &a)
+{
+    requireExtents(a.extents);
+    requireMixer(a.mixer, a.normEps, a.hcEps, a.sinkhornIters);
+    require({{"streams", a.trunk}, {"stream read", a.normalized}, {"expert input codes", a.inputCodes}, {"expert activation codes", a.activationCodes},
+             {"shared Gate row", a.sharedGateRow}, {"shared Up row", a.sharedUpRow}}, 16);
+    require({{"attention output", a.attention}, {"attention write weights", a.attentionPost}, {"attention stream mixing", a.attentionComb},
+             {"ffn_norm", a.normGain}, {"exp_probs_b", a.routerBias}, {"router logits", a.routerLogits}, {"route ids", a.routeIds},
+             {"route weights", a.routeWeights}, {"expert input scales", a.inputScales}, {"expert activation scales", a.activationScales},
+             {"route outputs", a.slots}, {"shared expert output", a.shared}}, 4);
+    require({{"expert placement", a.runtime}, {"selected experts", a.experts}}, 8);
+    requireMatrices({{"ffn_gate_inp", &a.router}, {"ffn_gate_shexp", &a.sharedGate}, {"ffn_up_shexp", &a.sharedUp}, {"ffn_down_shexp", &a.sharedDown}});
+    if (!(a.routeScale > 0) || !(a.routedLimit >= 0) || !(a.sharedLimit >= 0)) refuse("route scale and operand limits are invalid");
+    if (a.extents.inputLimit != a.extents.queryLimit) refuse("a post grid reads and writes the same rows");
+}
+
+#if defined(HAVE_CUDA)
+std::unique_ptr<const IGridProgram> prepareCUDAPreGrid(DeviceId device, GridGeometry geometry, const PreGridArguments &arguments);
+std::unique_ptr<const IGridProgram> prepareCUDAPostGrid(DeviceId device, GridGeometry geometry, const PostGridArguments &arguments);
+#endif
+
+std::unique_ptr<const IGridProgram> preparePreGrid(DeviceId device, [[maybe_unused]] GridGeometry geometry, const PreGridArguments &arguments)
+{
+    admitPreGrid(arguments);
+#if defined(HAVE_CUDA)
+    if (device.is_cuda()) return prepareCUDAPreGrid(device, geometry, arguments);
+#endif
+    refuse("no grid exists for " + device.to_string());
+}
+
+std::unique_ptr<const IGridProgram> preparePostGrid(DeviceId device, [[maybe_unused]] GridGeometry geometry, const PostGridArguments &arguments)
+{
+    admitPostGrid(arguments);
+#if defined(HAVE_CUDA)
+    if (device.is_cuda()) return prepareCUDAPostGrid(device, geometry, arguments);
+#endif
+    refuse("no grid exists for " + device.to_string());
+}
+} // namespace llaminar2::deepseek41

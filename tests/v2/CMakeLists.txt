@@ -11509,6 +11509,12 @@ add_v2_test(V2_Unit_DeepSeekV41EngramPlanning
     COMMAND $<TARGET_FILE:v2_test_deepseek41_engram_planning>
     LABELS "V2;Unit;DeepSeekV41;DeviceFree;Planning;PhysicalMemoryAuthority"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_grid_admission unit/models/deepseek41/Test__DeepSeekV41GridAdmission.cpp)
+target_link_libraries(v2_test_deepseek41_grid_admission llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41GridAdmission
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_grid_admission>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Contract"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 # A complete tiny decoder over the production CPU primitives: reference logits, and identical bytes for any
 # chunking, for decode, for the bounded prefill suffix and for any thread count.
 add_executable(v2_test_deepseek41_cpu_kernels unit/models/deepseek41/Test__DeepSeekV41CPUKernels.cpp)
@@ -11560,6 +11566,24 @@ foreach(test V2_Integration_DeepSeekV41Engine V2_Integration_DeepSeekV41RowIndep
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${test})
     endif()
 endforeach()
+
+if(HAVE_CUDA)
+    # The grids of one layer, replayed stage by stage against the CPU primitives and FP64.
+    add_executable(v2_integration_cuda_deepseek41_grids
+        integration/kernels/deepseek41/Test__CUDADeepSeekV41Grids.cpp
+        integration/kernels/deepseek41/CUDADeepSeekV41RecordReplay.cu)
+    set_target_properties(v2_integration_cuda_deepseek41_grids PROPERTIES
+        CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON)
+    target_include_directories(v2_integration_cuda_deepseek41_grids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(v2_integration_cuda_deepseek41_grids PRIVATE llaminar2_core v2_test_utils CUDA::cudart GTest::gtest_main)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41Grids
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids>
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV41;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Grids)
+endif()
 
 add_v2_test(V2_Unit_DeepSeekV4ImagePreprocess
     COMMAND $<TARGET_FILE:v2_test_deepseek4_image_preprocess>

@@ -686,6 +686,27 @@ if(HAVE_CUDA)
     target_link_libraries(cuda_tensor_prefill PRIVATE CUDA::cudart)
     target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_tensor_prefill>)
 
+    # The DeepSeek-V4.1 grids call no device function of another unit either.
+    add_library(cuda_deepseek41_grids OBJECT
+        kernels/cuda/deepseek41/CUDADeepSeekV41PreGridRelease.cu
+        kernels/cuda/deepseek41/CUDADeepSeekV41PreGridTiny.cu
+        kernels/cuda/deepseek41/CUDADeepSeekV41PostGridRelease.cu
+        kernels/cuda/deepseek41/CUDADeepSeekV41PostGridTiny.cu)
+    set_target_properties(cuda_deepseek41_grids PROPERTIES
+        CUDA_SEPARABLE_COMPILATION OFF
+        CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+        CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_EXTENSIONS ON
+        POSITION_INDEPENDENT_CODE ON
+        LLAMINAR_GPU_FORBID_PRIVATE_MEMORY ON)
+    target_include_directories(cuda_deepseek41_grids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(cuda_deepseek41_grids PRIVATE CUDA::cudart)
+    target_sources(cuda_backend PRIVATE
+        kernels/cuda/deepseek41/CUDADeepSeekV41Grids.cpp
+        $<TARGET_OBJECTS:cuda_deepseek41_grids>)
+
     # Resolve CUDA device symbols at library build time so downstream executables
     # (500+ test binaries) don't each need their own nvcc device-link step.
     set_target_properties(cuda_backend PROPERTIES
@@ -2440,6 +2461,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierPreSumLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp
     kernels/cpu/deepseek41/CPUDeepSeekV41Kernels.cpp
+    kernels/deepseek41/DeepSeekV41GridAdmission.cpp
     models/deepseek41/DeepSeekV41Config.cpp
     models/deepseek41/DeepSeekV41GraphConfigBuilder.cpp
     models/deepseek41/DeepSeekV41MemoryGeometry.cpp
