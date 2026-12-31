@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card decodes both with two grids per layer; GPU prefill does not exist, so users are refused and only tests reach the grids. No expert tier, prefix archive or full-model run exists yet.**
+contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model, with `--no-prefix-cache`. The full model does not fit one card. No expert tier, TP, prefix archive or full-model run exists yet.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -118,6 +118,10 @@ row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and th
 
 - Results must not depend on rows per chunk. Every sum feeding a stored record has one fixed order. The engine can
   then require bounded and full prefill to be **byte identical**, which the reference itself cannot reach.
+- On CUDA a chunk computes BF16 dense products, attention logits and values on the tensor cores: each FP32 value is split into three BF16 pieces,
+  and the parts are added in a fixed order. Rows per chunk change no byte. A decode step computes the dense products with FP32 instructions,
+  which take 13-32% less time per grid for one row. **A BF16 dense row of decode may therefore differ from prefill, by less than 1e-6 of its
+  largest value per product.** Routed experts, scores, FP32 and Q8_0 weights give equal bytes in both.
 - Exact score ties occur (all heads rectified to zero). Order: higher score, then lower position.
 - Q8_0 matrices round activations to Q8. The dense projections and the shared expert use the dense rule of the CPU engines (codes from
   `127 / max`), the routed experts the expert contract. The two give different codes, so a kernel must not mix them.
@@ -149,8 +153,8 @@ Each step ends with its own proof; later steps do not start on a red one.
 2. Config, schema, records, Engram hash and table: device-free tests against the oracle.
 3. CPU graph on a layer slice, then the CPU expert tier. This is the second oracle for CUDA.
 4. CUDA tiles for the V4.1 geometry in `kernels/cuda/deepseek41/`, replayed one by one against the CPU primitives.
-5. Decode grids (four kinds + post): done for one card. Then prefill grids, replayed against step 3.
-6. TP2, mixed `2xCUDA + 2xCPU`, bounded suffix, prefix archive.
+5. Decode and prefill grids (four kinds + post) with the bounded suffix: done for one card.
+6. TP2, mixed `2xCUDA + 2xCPU`, prefix archive.
 7. Verification on the full model: KLD panel, terminal-row comparison, grid census (exactly 40 pre + 40 post per
    forward on each card), reset replay, zero spills, then Release timing against a measured roofline.
 
