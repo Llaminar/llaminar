@@ -550,7 +550,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Verifier, nullptr, 2u), std::invalid_argument);
             struct Shape { unsigned count, width; };
-            for (const auto [count, width] : std::array<Shape, 9>{{{1u, 1u}, {3u, 1u}, {4u, 1u}, {most, 1u}, {2u, 2u}, {4u, 2u}, {most, 2u}, {most, 3u}, {most, most}}})
+            for (const auto [count, width] : std::array<Shape, 9>{{{1u, 1u}, {3u, 1u}, {4u, 1u}, {most, 1u}, {2u, 2u}, {4u, 2u}, {most, 2u}, {6u, 3u}, {most, most}}})
             {
                 SCOPED_TRACE("count=" + std::to_string(count) + " width=" + std::to_string(width));
                 CUDA_OK(cudaStreamSynchronize(stream_));
@@ -563,15 +563,13 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 ASSERT_EQ(served.computeNodeCount(), 1u);
                 ASSERT_TRUE(served.instantiate());
                 struct Case { std::array<int, most> position; std::array<std::uint32_t, most> seat; };
-                const auto runsOf = [&](std::initializer_list<int> starts, std::initializer_list<std::uint32_t> chosenSeats) {
+                const auto runsOf = [&](const std::vector<int> &starts, const std::vector<std::uint32_t> &chosenSeats) {
                     Case c{};
-                    auto ps = starts.begin();
-                    auto ss = chosenSeats.begin();
                     for (unsigned r = 0; r < most; ++r)
                     {
                         const unsigned g = r / width, k = r % width;
-                        c.position[r] = ps[g] + int(k);
-                        c.seat[r] = ss[g];
+                        c.position[r] = starts.at(g) + int(k);
+                        c.seat[r] = chosenSeats.at(g);
                     }
                     return c;
                 };
@@ -579,26 +577,30 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 if (width == 1u)
                 {
                     cases = {
-                        {{0, 2047, 5, 32767, 2048, 127}, {3, 0, 7, 1, 6, 2}},
-                        {{3, 3, 3, 3, 3, 3}, {5, 4, 3, 2, 1, 0}},               // Every row completes an entry.
-                        {{65663, 700, 65535, 127, 2051, 65662}, {0, 1, 2, 3, 4, 5}}, // Rows with one and with two waves of keys, the longer one first.
-                        {{127, 65663, 255, 65791, 1, 66000}, {7, 6, 5, 4, 3, 2}},
-                        {{2050, 40003, 10000, 0, 32765, 126}, {2, 7, 1, 4, 0, 6}},
+                        {{0, 2047, 5, 32767, 2048, 127, 255, 65663}, {3, 0, 7, 1, 6, 2, 5, 4}},
+                        {{3, 3, 3, 3, 3, 3, 3, 3}, {5, 4, 3, 2, 1, 0, 7, 6}}, // Every row completes an entry.
+                        {{65663, 700, 65535, 127, 2051, 65662, 65791, 2047}, {0, 1, 2, 3, 4, 5, 6, 7}}, // Rows with one and with two waves of keys, the longer one first.
+                        {{127, 65663, 255, 65791, 1, 66000, 2046, 32764}, {7, 6, 5, 4, 3, 2, 1, 0}},
+                        {{2050, 40003, 10000, 0, 32765, 126, 3, 65535}, {2, 7, 1, 4, 0, 6, 3, 5}},
                     };
                 }
                 else
                 {
                     // Multi-row requests: unranked (no scoring, late index commit) and ranked, crossing mod-4, mod-128 and multi-wave boundaries.
                     cases = {
-                        runsOf({2, 126, 254}, {5, 2, 7}),
-                        runsOf({0, 3, 127}, {1, 4, 0}),
-                        runsOf({2047, 32766, 65662}, {3, 0, 6}),
-                        runsOf({65662, 2, 2046}, {7, 1, 4}),
+                        runsOf({2, 126, 254, 700}, {5, 2, 7, 0}),
+                        runsOf({0, 3, 127, 2}, {1, 4, 0, 6}),
+                        runsOf({2047, 32766, 65662, 125}, {3, 0, 6, 5}),
+                        runsOf({65662, 2, 2046, 32765}, {7, 1, 4, 2}),
                     };
                 }
                 for (const auto &c : cases)
                 {
                     SCOPED_TRACE(c.position[0]);
+                    // Two requests never share a seat. A list that is shorter than the rows of the schedule would repeat seat zero.
+                    std::vector<unsigned> requestsOf(seats);
+                    for (unsigned r = 0; r < count; r += width) ++requestsOf.at(c.seat[r]);
+                    ASSERT_TRUE(std::all_of(requestsOf.begin(), requestsOf.end(), [](unsigned n) { return n <= 1u; })) << "this case gives one seat to two requests";
                     bool ranked = false;
                     for (unsigned r = 0; r < count; ++r) ranked |= (c.position[r] + 1) / 4 > topK;
                     const std::vector<std::int32_t> at(c.position.begin(), c.position.end());
@@ -695,7 +697,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 }
                 else
                 {
-                    const auto timingCase = runsOf({32764, 700, 2048}, {0, 1, 2});
+                    const auto timingCase = runsOf({32764, 700, 2048, 127}, {0, 1, 2, 3});
                     upload(seatOfRow, std::vector<std::uint32_t>(timingCase.seat.begin(), timingCase.seat.end()));
                     upload(positions, std::vector<std::int32_t>(timingCase.position.begin(), timingCase.position.end()));
                     CUDA_OK(cudaStreamSynchronize(stream_));
@@ -818,8 +820,10 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             }
             // Mean time of a launch with the operands of the last replay. Every launch repeats the same work on the state that it left. The first positions are those
             // of short prompts, where no row scores its pool; the grid orders its work differently there.
-            for (const auto &at : {std::vector<std::int32_t>{700, 701, 702, 703, 704, 705}, std::vector<std::int32_t>{32764, 32765, 32766, 32767, 32768, 32769}})
+            for (const std::int32_t from : {700, 32764})
             {
+                std::vector<std::int32_t> at(most);
+                std::iota(at.begin(), at.end(), from);
                 upload(positions, at);
                 CUDA_OK(cudaStreamSynchronize(stream_));
                 const auto time = [&](auto &graph) {
