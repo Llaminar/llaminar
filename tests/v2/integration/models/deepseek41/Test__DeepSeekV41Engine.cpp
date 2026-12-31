@@ -142,6 +142,24 @@ TEST(DeepSeekV41Engine, EngramTableLivesWhereItWasAdmitted)
               run(ImmutableRowStoragePreference::MemoryMapped, ImmutableRowStorage::MemoryMapped));
 }
 
+/** @brief A separate drafter is refused with the reason, for any file and also while MTP is off. */
+TEST(DeepSeekV41Engine, RefusesASeparateDrafter)
+{
+    for (const auto policy : {MTPActivationPolicy::Disabled, MTPActivationPolicy::Automatic})
+        try
+        {
+            (void)makeRunner(DEEPSEEK41_TINY_MODEL, [&](auto &config) {
+                config.shared_predictor.emplace(DEEPSEEK41_TINY_MODEL_BF16);
+                config.mtp_activation_policy = policy;
+            });
+            ADD_FAILURE() << "accepted";
+        }
+        catch (const std::runtime_error &error)
+        {
+            EXPECT_NE(std::string(error.what()).find("drafters are not implemented; remove --mtp-model"), std::string::npos) << error.what();
+        }
+}
+
 /** @brief Middle chunks run the attention of the layers up to the last KV source, and nothing that the last logits do not need. */
 TEST(DeepSeekV41Engine, MiddleChunksLeaveOutTheRestOfTheModel)
 {
