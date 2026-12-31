@@ -11458,6 +11458,21 @@ add_v2_test(V2_Unit_DeepSeekV41Config
     COMMAND $<TARGET_FILE:v2_test_deepseek41_config>
     LABELS "V2;Unit;DeepSeekV41;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+# A complete tiny decoder over the production CPU primitives: reference logits, and identical bytes for any
+# chunking, for decode, for the bounded prefill suffix and for any thread count.
+add_executable(v2_test_deepseek41_cpu_kernels unit/models/deepseek41/Test__DeepSeekV41CPUKernels.cpp)
+target_link_libraries(v2_test_deepseek41_cpu_kernels llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41CPUKernels
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_cpu_kernels>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Numerics"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_v2_test(V2_Integration_DeepSeekV41CPUKernels
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_cpu_kernels>
+    LABELS "V2;Integration;ProductionTestPreflight;DeepSeekV41;DeviceFree;Numerics;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+if(TEST V2_Integration_DeepSeekV41CPUKernels)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41CPUKernels)
+endif()
 
 add_v2_test(V2_Unit_DeepSeekV4ImagePreprocess
     COMMAND $<TARGET_FILE:v2_test_deepseek4_image_preprocess>

@@ -2438,6 +2438,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierPreSumLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp
+    kernels/cpu/deepseek41/CPUDeepSeekV41Kernels.cpp
     models/deepseek41/DeepSeekV41Config.cpp
     models/deepseek4/DeepSeekV4DrafterManifest.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.cpp

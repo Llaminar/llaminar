@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: reference, design, directory parser, records and Engram hash. No graph or kernel exists yet.**
+contracts stay backend neutral. **Status: reference, design, directory parser, records, Engram hash and the CPU primitives. No graph and no GPU kernel exists yet; the engine cannot load the model.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -14,6 +14,7 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | The shortlist works on real weights | 2,900 tokens: each of the 8 selecting layers takes 512 of 1,450 or 2,900 visible entries; mean NLL 0.89-1.55 in every 500-token span. The candidate filter needs more than 16,384 entries to exclude anything and is covered by the tiny model only |
 | Prefill may stop early in layers 20-39 | Real weights, 2,900 tokens, rounding of stored state off: bounded against full recompute KL 4.6e-12, largest logit difference 1.1e-5. A suffix 127 rows too short: 1.4 |
 | With rounding on, equivalent runs of the reference differ | Bounded, bounded plus 37 or 300 spare rows, and full: KL 2.0e-4 to 1.2e-3, logits up to 0.40, same top token. Batch-shape noise of 1e-7 flips E4M3/E2M1 steps. A KLD panel cannot resolve less than this against a reference with free summation order |
+| The CPU primitives meet the byte rule | A complete tiny decoder over them: logits within 3e-6 of the reference, and identical bytes for every chunking, for decode, for bounded prefill followed by decode, and for 1, 3 and 8 threads |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
