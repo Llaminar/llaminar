@@ -82,6 +82,8 @@ namespace llaminar2
         const bool gpu_serving_rows = device.is_gpu() && core_.config().servingDecodeRows() && !mtp_sidecar_context;
         const bool grouped_main_rows = gpu_serving_rows ||
             (core_.config().grouped_mtp_verifier && core_.config().compute_all_position_logits && !mtp_sidecar_context);
+        // A model with row-exact arithmetic computes a prompt chunk with the kernels that give a row its decode bytes.
+        const bool row_exact_cpu_rows = device.is_cpu() && core_.config().row_exact_arithmetic && !mtp_sidecar_context;
         const MoEOverlayServicePhaseHint routed_service_phase =
             mtp_sidecar_context || core_.config().grouped_mtp_verifier ||
                     core_.config().live_mtp_request_batch_condition
@@ -349,15 +351,16 @@ namespace llaminar2
             const bool gpu_grouped_verifier_rows =
                 (candidate.is_cuda() || candidate.is_rocm()) && total_tokens > 1;
             return (candidate.is_cpu() || gpu_grouped_verifier_rows) &&
-                   total_tokens >= 1 && grouped_main_rows;
+                   total_tokens >= 1 && (grouped_main_rows || row_exact_cpu_rows);
         };
         auto forceDecodeEquivalentMoEVerifier = [&](DeviceId candidate)
         {
             return candidate.is_cpu() &&
                    total_tokens >= 1 &&
-                   core_.config().grouped_mtp_verifier &&
-                   core_.config().compute_all_position_logits &&
-                   !mtp_sidecar_context;
+                   (row_exact_cpu_rows ||
+                    (core_.config().grouped_mtp_verifier &&
+                     core_.config().compute_all_position_logits &&
+                     !mtp_sidecar_context));
         };
         LayerWeightBindings layer_bindings = predictor ? predictor->weights().fa_block
                                                        : core_.layerWeightBindingsForGraph(layer_idx);

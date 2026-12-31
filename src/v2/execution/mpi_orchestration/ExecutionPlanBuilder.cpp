@@ -544,6 +544,17 @@ namespace llaminar2
                 return !caps.compute.admits(device.device_type);
             }))
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        if (caps.single_participant_only)
+        {
+            std::optional<GlobalDeviceAddress> first;
+            const bool second = any_device([&](const GlobalDeviceAddress &device) {
+                if (!first) first = device;
+                return device.device_type != first->device_type || device.device_ordinal != first->device_ordinal ||
+                    (device.hasValidNuma() && first->hasValidNuma() && device.numa_node != first->numa_node);
+            });
+            if (plans.size() != 1u || second) throw std::invalid_argument(std::string(caps.single_participant_message));
+            if (config.batch_size != 1 || config.parallel > 1) throw std::invalid_argument(std::string(caps.single_request_message));
+        }
         if (caps.rocm_whole_model_only)
         {
             std::optional<GlobalDeviceAddress> rocm;

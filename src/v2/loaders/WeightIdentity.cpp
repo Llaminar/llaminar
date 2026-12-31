@@ -159,7 +159,7 @@ namespace llaminar2
             return WeightRole::FFNUp;
         if (stem == "ffn_latent_up.weight")
             return WeightRole::FFNDown;
-        if (stem == "ple_key.weight" || stem == "ple_value.weight")
+        if (stem == "ple_key.weight" || stem == "ple_value.weight" || stem == "engram_kv.weight")
             return WeightRole::PerLayerEmbeddingProjection;
         if (stem == "ple_norm_key.weight" || stem == "ple_norm_query.weight" || stem == "ple_norm_conv.weight")
             return WeightRole::PerLayerEmbeddingNorm;
@@ -167,7 +167,7 @@ namespace llaminar2
             return WeightRole::PerLayerEmbeddingConvolution;
         if (stem == "nextn.eh_proj.weight") return WeightRole::PredictorProjection;
         if (stem == "attn_compressor_ape.weight" || stem == "indexer_compressor_ape.weight" ||
-            stem == "attn_sinks.weight" || isHyperConnectionGainStem(stem) ||
+            stem == "attn_sinks.weight" || stem == "engram_gate.weight" || isHyperConnectionGainStem(stem) ||
             stem == "exp_probs_b" || stem == "exp_probs_b.bias" || stem == "exp_probs_b_vl.bias")
             return WeightRole::DeepSeekV4Operator;
         if (stem == "ffn_gate_tid2eid.weight") return WeightRole::DeepSeekV4HashTable;

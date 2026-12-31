@@ -1,0 +1,99 @@
+/**
+ * @file DeepSeekV41GraphConfigBuilder.cpp
+ * @brief Populate GraphConfig and weight views from an authenticated deepseek41 GGUF.
+ */
+#include "DeepSeekV41GraphConfigBuilder.h"
+
+#include "../GraphTypes.h"
+#include "../ModelCapabilities.h"
+#include "../common/RankPlanGraphConfigProjector.h"
+#include "../../interfaces/IModelContext.h"
+#include "../../loaders/IModelLoader.h"
+#include "../../loaders/ModelLoader.h"
+#include "DeepSeekV41Config.h"
+
+#include <stdexcept>
+
+namespace llaminar2
+{
+GraphConfigBuildResult DeepSeekV41GraphConfigBuilder::buildConfig(const RankExecutionPlan &plan, const ModelConfig &model_config,
+                                                                 IWeightManager & /*weight_manager*/)
+{
+    return RankPlanGraphConfigProjector::buildConfig(plan, model_config);
+}
+
+bool DeepSeekV41GraphConfigBuilder::buildGraphConfig(const RankExecutionPlan &plan, const ModelConfig &model_config,
+                                                    IWeightManager & /*weight_manager*/, GraphConfig &config)
+{
+    return RankPlanGraphConfigProjector::buildGraphConfig(plan, model_config, config);
+}
+
+bool DeepSeekV41GraphConfigBuilder::populateFromModelContext(IModelContext &ctx, GraphConfig &config)
+{
+    const auto loader = ctx.loader();
+    if (!loader || !loader->ggufDirectory()) throw std::invalid_argument("DeepSeek-V4.1 requires an exact GGUF directory");
+    config.n_layers = ctx.blockCount();
+    populateFromDirectory(*loader->ggufDirectory(), config);
+    return true;
+}
+
+void DeepSeekV41GraphConfigBuilder::populateFromDirectory(const GGUFModel &model, GraphConfig &config)
+{
+    auto exact = std::make_shared<const DeepSeekV41Config>(model);
+    const auto caps = modelCapabilitiesOf(model.architecture);
+    // A shortlist and the KV behind it cross layers, so a partial layer range has no meaning without a transport for them.
+    if (config.pp_layer_offset != 0) throw std::invalid_argument(std::string(caps.pipeline_parallel_message));
+    config.n_layers = config.total_n_layers = exact->layers;
+    config.d_model = exact->hidden;
+    config.n_heads = exact->heads;
+    config.n_kv_heads = 1;
+    config.head_dim = exact->headDim;
+    config.d_ff = exact->expertIntermediate;
+    config.vocab_size = exact->vocab;
+    config.rms_norm_eps = exact->normEps;
+    config.rope_theta = exact->layer(0).rope.base;
+    config.partial_rotary_factor = static_cast<float>(exact->ropeDim) / static_cast<float>(exact->headDim);
+    const auto layers = static_cast<std::size_t>(exact->layers);
+    config.layer_types.assign(layers, "full_attention");
+    config.layer_head_dim.assign(layers, exact->headDim);
+    config.attention_state_owner = caps.attention_state;
+    // Stored attention state is rounded coarsely; see GraphConfig::row_exact_arithmetic.
+    config.row_exact_arithmetic = true;
+    config.moe.num_experts = exact->experts;
+    config.moe.top_k = exact->expertsUsed;
+    config.moe.intermediate_size = exact->expertIntermediate;
+    config.moe.shared_intermediate_size = exact->expertIntermediate;
+    config.moe.has_shared_expert = true;
+    config.moe.norm_topk_prob = true;
+    config.moe.shared_expert_gate = false;
+    config.moe.decode_histogram_token_boundary_layer = exact->layers - 1;
+    config.deepseek_v41 = std::move(exact);
+}
+
+ModelWeights DeepSeekV41GraphConfigBuilder::buildWeights(WeightAccessor get_weight)
+{
+    ModelWeights weights;
+    weights.embedding_table = get_weight("token_embd.weight").get();
+    weights.final_norm = get_weight("output_norm.weight").get();
+    weights.lm_head = get_weight("output.weight").get();
+    if (!weights.embedding_table || !weights.final_norm || !weights.lm_head)
+        throw std::invalid_argument("DeepSeek-V4.1 requires token embedding, output norm and vocabulary head");
+    weights.get_layer_weights = [get_weight](int index) {
+        const std::string prefix = "blk." + std::to_string(index) + ".";
+        const auto get = [&](const std::string &name) { return get_weight(prefix + name).get(); };
+        LayerWeights layer;
+        layer.attn_norm = get("attn_norm.weight");
+        layer.ffn_norm = get("ffn_norm.weight");
+        layer.moe_gate = get("ffn_gate_inp.weight");
+        layer.moe_gate_exps = get("ffn_gate_exps.weight");
+        layer.moe_up_exps = get("ffn_up_exps.weight");
+        layer.moe_down_exps = get("ffn_down_exps.weight");
+        layer.shared_expert_gate = get("ffn_gate_shexp.weight");
+        layer.shared_expert_up = get("ffn_up_shexp.weight");
+        layer.shared_expert_down = get("ffn_down_shexp.weight");
+        layer.deepseek_v41 = loadDeepSeekV41LayerWeights(get);
+        return layer;
+    };
+    return weights;
+}
+} // namespace llaminar2

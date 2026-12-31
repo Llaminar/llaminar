@@ -34,6 +34,9 @@ namespace llaminar2
 /** @brief GGUF `general.architecture` of DeepSeek-V4; identity, not capability. */
 inline constexpr std::string_view kDeepSeekV4Architecture = "deepseek4";
 
+/** @brief GGUF `general.architecture` of DeepSeek-V4.1; identity, not capability. */
+inline constexpr std::string_view kDeepSeekV41Architecture = "deepseek41";
+
 /** @brief GGUF `general.architecture` of NemoChonk; identity, not capability. */
 inline constexpr std::string_view kNemoChonkArchitecture = "nemochonk";
 
@@ -72,6 +75,7 @@ enum class ModelPredictorPairing : std::uint8_t
 {
     LearnedSidecar, ///< Learned MTP layers resolved through the target's sidecar manifest.
     TargetOwnedDrafter, ///< DeepSeek-V4 drafter directory (DSpark or NextN), embedded or external; validated as a pair.
+    None,           ///< No separate predictor exists; `--mtp-model` is an error with drafter_message.
 };
 
 /** @brief Dense tensor-parallel contract of the main layers. */
@@ -129,6 +133,15 @@ struct ModelCapabilities
     bool rocm_whole_model_only = false;
     /** @brief Admission diagnostic for a ROCm participant beside any other one. */
     std::string_view rocm_whole_model_message{};
+    /**
+     * @brief One participant computes the whole model, experts included, for one request at a time.
+     * Tensor and pipeline splits, expert tiers and several requests are rejected at admission.
+     */
+    bool single_participant_only = false;
+    /** @brief Admission diagnostic for a second participant of any kind. */
+    std::string_view single_participant_message{};
+    /** @brief Admission diagnostic for a second concurrent request. */
+    std::string_view single_request_message{};
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -244,6 +257,25 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};
         caps.prompt_images_message = "DeepSeek V4: image prompts (--mmproj) are implemented on CPU and CUDA "
                                      "continuations only";
+        return caps;
+    }
+    if (architecture == kDeepSeekV41Architecture)
+    {
+        ModelCapabilities caps;
+        caps.attention_state = AttentionStateOwner::ModelBanks;
+        caps.compute = {.cpu = true, .cuda = false, .rocm = false};
+        caps.unsupported_backend_message = "DeepSeek V4.1: only the CPU backend is implemented; CUDA and ROCm are not";
+        caps.single_participant_only = true;
+        caps.single_participant_message = "DeepSeek V4.1: one CPU participant runs the whole model; tensor parallelism, "
+                                          "pipeline parallelism and expert tiers are not implemented";
+        caps.single_request_message = "DeepSeek V4.1: one request at a time; --parallel above 1 is not implemented";
+        caps.pipeline_parallel = false;
+        caps.pipeline_parallel_message = caps.single_participant_message;
+        caps.learned_mtp = false;
+        caps.learned_mtp_message = "DeepSeek V4.1: speculative decoding is not implemented; remove --mtp";
+        caps.predictor_pairing = ModelPredictorPairing::None;
+        caps.drafter_message = "DeepSeek V4.1: drafters are not implemented; remove --mtp-model";
+        caps.prompt_images_message = "DeepSeek V4.1: image prompts (--mmproj) are not implemented";
         return caps;
     }
     if (architecture == kNemoChonkArchitecture)

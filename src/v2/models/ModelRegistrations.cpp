@@ -28,6 +28,8 @@
 #include "deepseek4/DeepSeekV4Graph.h"
 #include "deepseek4/DeepSeekV4GraphConfigBuilder.h"
 #include "deepseek4/DeepSeekV4Schema.h"
+#include "deepseek41/DeepSeekV41GraphConfigBuilder.h"
+#include "deepseek41/DeepSeekV41Schema.h"
 #include "nemochonk/NemoChonkGraph.h"
 #include "nemochonk/NemoChonkGraphConfigBuilder.h"
 #include "nemochonk/NemoChonkSchema.h"
@@ -58,6 +60,12 @@ namespace llaminar2
         GraphConfigBuilderRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
                                                     []()
                                                     { return std::make_unique<DeepSeekV4GraphConfigBuilder>(); });
+
+        // DeepSeek-V4.1 (single-pass hyper-connections, compressed KV and shortlists shared between layers, Engram)
+        SchemaFactoryRegistry::registerFactory(std::string(kDeepSeekV41Architecture),
+                                               [] { return std::make_unique<DeepSeekV41SchemaFactory>(); });
+        GraphConfigBuilderRegistry::registerFactory(std::string(kDeepSeekV41Architecture),
+                                                    [] { return std::make_unique<DeepSeekV41GraphConfigBuilder>(); });
 
         // =================================================================
         // Qwen2 (also serves Qwen3 which reuses QwenStandardGraph)

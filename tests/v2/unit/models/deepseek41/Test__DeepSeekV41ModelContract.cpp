@@ -1,0 +1,155 @@
+/**
+ * @file Test__DeepSeekV41ModelContract.cpp
+ * @brief Device-free schema, graph configuration and admission contracts of deepseek41.
+ */
+#include "DeepSeekV41MetadataFixture.h"
+#include "backends/GlobalDeviceAddress.h"
+#include "config/OrchestrationConfigParser.h"
+#include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
+#include "loaders/WeightIdentity.h"
+#include "models/GraphTypes.h"
+#include "models/ModelCapabilities.h"
+#include "models/deepseek41/DeepSeekV41Config.h"
+#include "models/deepseek41/DeepSeekV41GraphConfigBuilder.h"
+#include "models/deepseek41/DeepSeekV41Schema.h"
+#include "planning/PlanningModelMetadata.h"
+#include "planning/ResolvedRankOrchestration.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <set>
+
+using namespace llaminar2;
+using namespace llaminar2::test;
+
+namespace
+{
+/** @return The message of the std::invalid_argument that @p action throws, or empty. */
+template <class Action> std::string rejection(Action action)
+{
+    try { action(); }
+    catch (const std::invalid_argument &error) { return error.what(); }
+    return {};
+}
+
+/** @brief One rank with two CPU sockets, or with one socket and one card of each GPU backend. */
+ClusterInventory inventory(bool cards)
+{
+    ClusterInventory cluster;
+    cluster.world_size = 1;
+    RankInventory rank;
+    rank.rank = rank.local_rank = rank.node_id = 0;
+    rank.hostname = "node";
+    rank.numa_nodes = 2;
+    rank.cpu.numa_node = cards ? 0 : -1;
+    rank.cpu_cores = rank.cpu_worker_threads = 8;
+    for (const int socket : {0, 1})
+        if (!cards) rank.cpu_socket_info.emplace_back().numa_node = socket;
+    for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
+    {
+        if (!cards) break;
+        DeviceInfo card;
+        card.type = backend;
+        card.local_device_id = 0;
+        card.numa_node = 0;
+        card.uuid = deviceTypeToString(backend);
+        rank.gpus.push_back(card);
+    }
+    rank.p2p_cuda_count = rank.p2p_rocm_count = cards;
+    rank.p2p_cuda.assign(cards, false);
+    rank.p2p_rocm.assign(cards, false);
+    cluster.ranks.push_back(rank);
+    cluster.buildNodeAggregations();
+    return cluster;
+}
+} // namespace
+
+TEST(DeepSeekV41ModelContract, SchemaNamesEveryTensorOfTheDirectoryOnce)
+{
+    const DeepSeekV41SchemaFactory schema;
+    const auto suffixes = schema.layerWeightSuffixes();
+    const std::set<std::string> known(suffixes.begin(), suffixes.end());
+    EXPECT_EQ(known.size(), suffixes.size());
+    const auto model = deepSeekV41MetadataFixture();
+    for (const auto &tensor : model.tensors)
+    {
+        if (!tensor.name.starts_with("blk.")) continue;
+        EXPECT_TRUE(known.contains(tensor.name.substr(tensor.name.find('.', 4) + 1))) << tensor.name;
+    }
+    // A role that some layer lacks must be optional; a role that every layer has must not be.
+    for (const auto &suffix : suffixes)
+    {
+        const auto owners = std::ranges::count_if(model.tensors, [&](const auto &t) { return t.name.starts_with("blk.") && t.name.ends_with("." + suffix); });
+        if (owners < 10) EXPECT_TRUE(schema.isWeightOptional("blk.0." + suffix)) << suffix;
+        else if (!suffix.ends_with("_exps.weight")) EXPECT_FALSE(schema.isWeightOptional("blk.0." + suffix)) << suffix;
+    }
+}
+
+TEST(DeepSeekV41ModelContract, AttentionOperandsAreReplicatedAndExpertsAreNot)
+{
+    const auto sharding = DeepSeekV41SchemaFactory{}.getWeightShardingConfig();
+    for (const auto &suffix : DeepSeekV41SchemaFactory{}.layerWeightSuffixes())
+    {
+        const bool expert = suffix.ends_with("_exps.weight"), shared = suffix.ends_with("_shexp.weight");
+        const auto mode = sharding.getMode("blk.3." + suffix);
+        if (expert) EXPECT_EQ(mode, WeightShardingMode::ExpertIdApportioned) << suffix;
+        else if (!shared) EXPECT_EQ(mode, WeightShardingMode::Replicate) << suffix;
+    }
+    EXPECT_TRUE(isImmutableFP32WeightRole(inferWeightRole("blk.1.engram_gate.weight")));
+    EXPECT_TRUE(isFlashNextProjectionRole(inferWeightRole("blk.1.engram_kv.weight")));
+    EXPECT_EQ(inferWeightRole("per_layer_token_embd.weight"), WeightRole::ImmutableRowTable);
+}
+
+TEST(DeepSeekV41ModelContract, ConfigBuilderPublishesTheDirectory)
+{
+    GraphConfig config;
+    DeepSeekV41GraphConfigBuilder::populateFromDirectory(deepSeekV41MetadataFixture(), config);
+    ASSERT_TRUE(config.deepseek_v41);
+    EXPECT_EQ(config.n_layers, 10);
+    EXPECT_EQ(config.d_model, 64);
+    EXPECT_EQ(config.residualWidth(), 256);
+    EXPECT_EQ(config.n_kv_heads, 1);
+    EXPECT_EQ(config.moe.num_experts, 6);
+    EXPECT_EQ(config.moe.top_k, 2);
+    EXPECT_FALSE(config.moe.shared_expert_gate);
+    EXPECT_TRUE(config.usesResidualTrunk());
+    EXPECT_TRUE(config.row_exact_arithmetic);
+    EXPECT_TRUE(config.usesMTPGroupedDecodeEquivalentRows());
+    EXPECT_EQ(config.attention_state_owner, AttentionStateOwner::ModelBanks);
+    config.d_model = 65;
+    EXPECT_THROW((void)config.residualWidth(), std::invalid_argument);
+
+    GraphConfig stage;
+    stage.pp_layer_offset = 4;
+    EXPECT_EQ(rejection([&] { DeepSeekV41GraphConfigBuilder::populateFromDirectory(deepSeekV41MetadataFixture(), stage); }),
+              modelCapabilitiesOf(kDeepSeekV41Architecture).pipeline_parallel_message);
+}
+
+TEST(DeepSeekV41ModelContract, AdmitsOneCPUParticipantAndNamesEveryOtherRequest)
+{
+    constexpr auto caps = modelCapabilitiesOf(kDeepSeekV41Architecture);
+    static_assert(caps.compute.cpu && !caps.compute.cuda && !caps.compute.rocm);
+    static_assert(caps.single_participant_only && !caps.pipeline_parallel && !caps.learned_mtp);
+    static_assert(!caps.dspark.any() && !caps.nextn.any() && !caps.prompt_images.any());
+    static_assert(!caps.packed_cpu_kv && !caps.paged_gpu_kv && !caps.paged_gpu_group && !caps.paged_gpu_predictor);
+    static_assert(!modelCapabilitiesOf("qwen35moe").single_participant_only && !modelCapabilitiesOf(kDeepSeekV4Architecture).single_participant_only);
+    const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture()), 10);
+    ExecutionPlanBuilder builder;
+    const auto verdict = [&](std::vector<std::string> arguments, bool cards = true) {
+        const auto cluster = inventory(cards);
+        arguments.insert(arguments.begin(), {"llaminar2", "-m", "tiny.gguf"});
+        std::vector<char *> argv;
+        for (auto &argument : arguments) argv.push_back(argument.data());
+        const auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        return rejection([&] { (void)ResolvedRankOrchestration::resolve(config, metadata, cluster, builder, 0); });
+    };
+    EXPECT_EQ(verdict({"--device", "cpu:0"}), "");
+    EXPECT_EQ(verdict({"--device", "cuda:0"}), caps.unsupported_backend_message);
+    EXPECT_EQ(verdict({"--device", "rocm:0"}), caps.unsupported_backend_message);
+    EXPECT_EQ(verdict({"--device", "cpu:0", "--mmproj", "/nonexistent.gguf"}), caps.prompt_images_message);
+    EXPECT_EQ(verdict({"--expert-tier", "continuation=cpu:0;priority=0", "--expert-tier", "gpu=cuda:0;priority=10"}), caps.unsupported_backend_message);
+    EXPECT_EQ(verdict({"--expert-tier", "continuation=cpu:0;priority=0", "--expert-tier", "cold=cpu:1;priority=10"}, false), caps.single_participant_message);
+    EXPECT_EQ(verdict({"--tp-devices", "cpu:0,cpu:1"}, false), caps.single_participant_message);
+    EXPECT_EQ(verdict({"--device", "cpu:0", "--parallel", "2", "--serve"}), caps.single_request_message);
+}

@@ -1236,7 +1236,10 @@ namespace llaminar2
             throw std::logic_error("Shared predictor binding requires one loaded, unbound, unmaterialized target");
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
-        const bool target_owned = modelCapabilitiesOf(model_.architecture).predictor_pairing == ModelPredictorPairing::TargetOwnedDrafter;
+        const auto capabilities = modelCapabilitiesOf(model_.architecture);
+        if (capabilities.predictor_pairing == ModelPredictorPairing::None)
+            throw std::invalid_argument(std::string(capabilities.drafter_message));
+        const bool target_owned = capabilities.predictor_pairing == ModelPredictorPairing::TargetOwnedDrafter;
         auto candidate = std::make_unique<ModelLoader>(factory_);
         // Disabled DSpark authenticates metadata and keeps the file identity, not a payload mapping.
         candidate->setUseMmap(use_mmap_ && (!target_owned || materialization == SharedPredictorMaterialization::Active));

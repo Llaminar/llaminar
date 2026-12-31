@@ -48,6 +48,7 @@
 #include "../utils/ToolCallTypes.h"
 #include "qwen4exp/Qwen4ExpWeights.h"
 #include "deepseek4/DeepSeekV4Weights.h"
+#include "deepseek41/DeepSeekV41Weights.h"
 #include "nemochonk/NemoChonkWeights.h"
 #include "../execution/serving/ModelServingState.h"
 #include <algorithm>
@@ -74,6 +75,7 @@ namespace llaminar2
     class ReadAheadNativeResourceFamily;
     class Qwen4ExpConfig;
     class DeepSeekV4Config;
+    class DeepSeekV41Config;
     namespace deepseek4 { class DeepSeekV4VerifierWorkspace; class DeepSeekV4ServingRows; }
     class NemoChonkConfig;
     class ResolvedImmutableRowTablePlacement;
@@ -148,6 +150,9 @@ namespace llaminar2
         /** Memory for the decode bodies of a serving session on GPUs. The graph builds them with a builder of its own. */
         std::shared_ptr<const deepseek4::DeepSeekV4ServingRows> deepseek_v4_serving_rows;
 
+        /// Exact DeepSeek-V4.1 metadata contract (shared compressed KV, single-pass hyper-connections, Engram).
+        std::shared_ptr<const DeepSeekV41Config> deepseek_v41;
+
         /// Exact NemoChonk metadata contract. Null for non-NemoChonk models.
         std::shared_ptr<const NemoChonkConfig> nemochonk;
         /// Serving requests keep their attention state in pages and seats; the arena has no bank for it.
@@ -170,7 +175,7 @@ namespace llaminar2
             PrefillProjectionArithmetic::Ordinary;
 
         /** @return Whether the residual stream is a widened multi-branch trunk. */
-        [[nodiscard]] bool usesResidualTrunk() const noexcept { return flash_next || deepseek_v4; }
+        [[nodiscard]] bool usesResidualTrunk() const noexcept { return flash_next || deepseek_v4 || deepseek_v41; }
 
         /// Owner of every layer's attention state (ModelCapabilities::attention_state). ModelBanks
         /// builds a frontier-only canonical cache of `model_state` layers.
@@ -596,6 +601,14 @@ namespace llaminar2
          */
         bool serving_prompt_piece = false;
 
+        /**
+         * @brief Every row of every forward has the bytes that a decode of that row alone gives.
+         *
+         * A model declares it when it rounds stored state so coarsely that one differing bit upstream becomes a
+         * visible error. Its chunk split and its decode then use the kernels whose rows are independent.
+         */
+        bool row_exact_arithmetic = false;
+
         /** @return Whether each row of this serving graph is computed like a decoded one. */
         bool servingDecodeRows() const noexcept { return serving_group_decode || serving_prompt_piece; }
 
@@ -616,7 +629,7 @@ namespace llaminar2
              * that an enabled lease will later capture; the runtime still
              * consults `mtp.enabled` before launching either transaction.
              */
-            return servingDecodeRows() ||
+            return servingDecodeRows() || row_exact_arithmetic ||
                    (retainsMTPGraphCapacity(mtp) &&
                     (compute_all_position_logits ||
                      live_mtp_request_batch_condition));
@@ -1175,6 +1188,7 @@ namespace llaminar2
     {
         Qwen4ExpLayerWeights<TensorBase *> flash_next; ///< Typed branch, indexer and PLE views.
         DeepSeekV4LayerWeights<TensorBase *> deepseek_v4; ///< DeepSeek-V4 extension views.
+        DeepSeekV41LayerWeights<TensorBase *> deepseek_v41; ///< DeepSeek-V4.1 extension views.
         NemoChonkLayerWeights nemochonk;               ///< Typed GDP, MQA+DSA, Wide-Res, and Latent Shortcut MoE views.
         // Attention weights (Full Attention layers)
         TensorBase *wq = nullptr;        ///< Query projection
@@ -1243,6 +1257,7 @@ namespace llaminar2
     {
         Qwen4ExpLayerWeights<const WeightBinding *> flash_next; ///< Frozen extension identities.
         DeepSeekV4LayerWeights<const WeightBinding *> deepseek_v4; ///< Frozen DeepSeek-V4 identities.
+        DeepSeekV41LayerWeights<const WeightBinding *> deepseek_v41; ///< Frozen DeepSeek-V4.1 identities.
         // Attention weights (Full Attention layers)
         const WeightBinding *wq = nullptr;
         const WeightBinding *wk = nullptr;
@@ -1475,6 +1490,7 @@ namespace llaminar2
         LayerWeights weights;
         weights.flash_next = mapQwen4ExpLayerWeights(bindings.flash_next, legacyTensor);
         weights.deepseek_v4 = mapDeepSeekV4LayerWeights(bindings.deepseek_v4, legacyTensor);
+        weights.deepseek_v41 = mapDeepSeekV41LayerWeights(bindings.deepseek_v41, legacyTensor);
         weights.wq = legacyTensor(bindings.wq);
         weights.wk = legacyTensor(bindings.wk);
         weights.wv = legacyTensor(bindings.wv);
@@ -1798,6 +1814,7 @@ namespace llaminar2
             layer.shared_expert_gate_inp = get("ffn_gate_inp_shexp.weight");
             layer.flash_next = loadQwen4ExpLayerWeights(get);
             layer.deepseek_v4 = loadDeepSeekV4LayerWeights(get);
+            layer.deepseek_v41 = loadDeepSeekV41LayerWeights(get);
             return layer;
         };
         return bindings;
