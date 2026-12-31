@@ -148,8 +148,9 @@ class GGUFShards:
         else:
             block = raw.reshape(n, -1, 17)
             scale = np.ldexp(np.float32(1), block[..., :1].astype(np.int32) - 127).astype(np.float32)
-            codes = np.concatenate([block[..., 1:] & 15, block[..., 1:] >> 4], axis=-1)
-            out = (_E2M1[codes] * scale).reshape(n, width)
+            packed = torch.from_numpy(np.ascontiguousarray(block[..., 1:]))
+            codes = torch.cat([packed & 15, packed >> 4], -1).int()
+            return (torch.from_numpy(_E2M1)[codes] * torch.from_numpy(scale)).reshape(n, width)
         tensor = torch.from_numpy(out.reshape(n, width))
         return tensor[0] if len(dims) == 1 else tensor
 
@@ -501,30 +502,47 @@ class DeepSeekV41Reference:
         return post.unsqueeze(-1) * y.unsqueeze(-2) + torch.einsum("sij,sid->sjd", comb, h)
 
     @torch.inference_mode()
+    def start(self, tokens: Sequence[int]) -> Dict[str, object]:
+        """State before layer 0. ``step`` returns a new state, so a caller may branch between layers."""
+        c = self.c
+        h = self.w.rows("token_embd.weight", np.asarray(tokens)).unsqueeze(1).repeat(1, c.hc, 1)
+        pre = torch.zeros(len(tokens), c.hc)
+        pre[:, 0] = 1
+        return {"h": h, "pre": pre, "positions": torch.arange(len(tokens)), "shared": {},
+                "engram": self.engram_rows(tokens) if c.engram_layers else None}
+
+    @torch.inference_mode()
+    def step(self, state: Dict[str, object], layer: int, outputs: int) -> Dict[str, object]:
+        """Run one layer for its last ``outputs`` rows; the state must hold every input row they need."""
+        c, h, pre, shared = self.c, state["h"], state["pre"], dict(state["shared"])
+        if layer in c.engram_layers:
+            h = self._engram(h, layer, state["engram"][-len(h):, c.engram_layers.index(layer)])
+        x = self._norm((pre.unsqueeze(-1) * h).sum(1), f"blk.{layer}.attn_norm.weight")
+        h, positions = h[-outputs:], state["positions"][-len(x):]
+        pre, post, comb = self._mix(h, layer, "attn")
+        h = self._write(self._attention(x, layer, positions, outputs, shared), h, post, comb)
+        y = self._norm((pre.unsqueeze(-1) * h).sum(1), f"blk.{layer}.ffn_norm.weight")
+        pre, post, comb = self._mix(h, layer, "ffn")
+        h = self._write(self._moe(y, layer), h, post, comb)
+        self.capture(f"L{layer}.out", h)
+        return {**state, "h": h, "pre": pre, "shared": shared}
+
+    @torch.inference_mode()
+    def finish(self, state: Dict[str, object]) -> torch.Tensor:
+        """Logits of every row the state holds."""
+        x = (state["pre"].unsqueeze(-1) * state["h"]).sum(1)
+        return self._lin(self._norm(x, "output_norm.weight"), "output.weight")
+
+    def outputs(self, layer: int, length: int, bounded: bool) -> int:
+        """Rows layer @p layer must produce."""
+        if not bounded:
+            return length
+        return 1 if layer + 1 == self.c.n_layer else self.c.suffix_inputs(layer + 1, length)
+
     def forward(self, tokens: Sequence[int], *, bounded: bool = False) -> torch.Tensor:
         """Logits of every evaluated output row (the last row only when ``bounded``)."""
-        c = self.c
-        length = len(tokens)
-        h = self.w.rows("token_embd.weight", np.asarray(tokens)).unsqueeze(1).repeat(1, c.hc, 1)
-        pre = torch.zeros(length, c.hc)
-        pre[:, 0] = 1
-        positions = torch.arange(length)
-        rows = self.engram_rows(tokens) if c.engram_layers else None
-        shared: Dict[str, torch.Tensor] = {}
-        self.layer_rows = []
-        for layer in range(c.n_layer):
-            if layer in c.engram_layers:
-                h = self._engram(h, layer, rows[-len(h):, c.engram_layers.index(layer)])
-            outputs = length
-            if bounded:
-                outputs = 1 if layer + 1 == c.n_layer else c.suffix_inputs(layer + 1, length)
-            self.layer_rows.append(outputs)
-            x = self._norm((pre.unsqueeze(-1) * h).sum(1), f"blk.{layer}.attn_norm.weight")
-            h, tail = h[-outputs:], positions[-len(x):]
-            pre, post, comb = self._mix(h, layer, "attn")
-            h = self._write(self._attention(x, layer, tail, outputs, shared), h, post, comb)
-            y = self._norm((pre.unsqueeze(-1) * h).sum(1), f"blk.{layer}.ffn_norm.weight")
-            pre, post, comb = self._mix(h, layer, "ffn")
-            h = self._write(self._moe(y, layer), h, post, comb)
-            self.capture(f"L{layer}.out", h)
-        return self._lin(self._norm((pre.unsqueeze(-1) * h).sum(1), "output_norm.weight"), "output.weight")
+        state = self.start(tokens)
+        self.layer_rows = [self.outputs(layer, len(tokens), bounded) for layer in range(self.c.n_layer)]
+        for layer, rows in enumerate(self.layer_rows):
+            state = self.step(state, layer, rows)
+        return self.finish(state)

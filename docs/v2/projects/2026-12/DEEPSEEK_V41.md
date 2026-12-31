@@ -11,8 +11,8 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | Fact | Evidence |
 |---|---|
 | Our reading of the architecture is right at short context | The oracle runs all 40 layers of the original weights on a 25-token chat prompt: "The capital of France is" -> " Paris", then end of turn; mean NLL of the 7 answer tokens 0.096 |
-| The sparse path is **not** yet proven on real weights | 25 tokens give at most 24 compressed entries, below top-512, so nothing was ever excluded |
-| Prefill may stop early in layers 20-39 | Tiny-model test: bounded suffix equals full recompute; one row fewer does not |
+| The shortlist works on real weights | 2,900 tokens: each of the 8 selecting layers takes 512 of 1,450 or 2,900 visible entries; mean NLL 0.89-1.55 in every 500-token span. The candidate filter needs more than 16,384 entries to exclude anything and is covered by the tiny model only |
+| Prefill may stop early in layers 20-39: **open** | Tiny model: equal to full recompute; one row fewer is not. Real weights, 2,900 tokens: same top five, but KL 1.2e-3 and logits differ by up to 0.40. Whether this is rounding or a missing dependency is under test |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
