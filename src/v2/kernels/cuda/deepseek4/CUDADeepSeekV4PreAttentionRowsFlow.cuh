@@ -485,8 +485,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     {
         using held::TeamScratch;
         static_assert(TeamScratch::kUnits == 2u * TeamScratch::kRound); // A round of columns fills the ring.
-        constexpr unsigned kColumns = 2u * TeamScratch::kRound, kRows = 3u, kPart = kColumns / kRows;
-        (void)KRows; (void)KPart;
+        constexpr unsigned kColumns = 2u * TeamScratch::kRound, kRows = KRows, kPart = KPart;
+        static_assert(kRows * kPart <= 8u && kColumns % kPart == 0u);
         const auto chain = [] { const unsigned t = held::thread(), lane = t & 31u; return (t & ~31u) + 8u * (lane & 3u) + (lane >> 2); };
         // The address that this lane contributes: row 2q + e of matrix m begins at chain 8 (4 warp + q) of step 2m + e, and lane 4i + q receives column i of rows 2q and 2q + 1.
         const auto place = [] {
@@ -515,22 +515,20 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 {
                     float x[kRows][16];
                     {
-                        float scale[16];
 #pragma unroll
                         for (unsigned r = 0; r < kRows; ++r)
                         {
                             const float *const from = hidden(min(first + r, rows - 1u)) + chain();
-#pragma unroll
-                            for (unsigned k = 0; k < 16; ++k) x[r][k] = __uint_as_float(issueWord(from + 256u * k));
-                        }
-#pragma unroll
-                        for (unsigned k = 0; k < 16; ++k) scale[k] = __uint_as_float(issueWord(gain + chain() + 256u * k));
-#pragma unroll
-                        for (unsigned r = 0; r < kRows; ++r)
-                        {
                             const float f = inverse(min(first + r, rows - 1u));
 #pragma unroll
-                            for (unsigned k = 0; k < 16; ++k) x[r][k] = x[r][k] * f * scale[k];
+                            for (unsigned k = 0; k < 16; ++k) x[r][k] = __uint_as_float(issueWord(from + 256u * k)) * f;
+                        }
+#pragma unroll
+                        for (unsigned k = 0; k < 16; ++k)
+                        {
+                            const float sc = __uint_as_float(issueWord(gain + chain() + 256u * k));
+#pragma unroll
+                            for (unsigned r = 0; r < kRows; ++r) x[r][k] *= sc;
                         }
                     }
 #pragma unroll 1
@@ -713,10 +711,18 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
 #pragma unroll
             for (int k = 0; k < 5; ++k)
             {
-                id[k] = from + k < count ? s.slot[from + k][i] : kDead;
-                const std::uint8_t *const e = entryOf<Seats, Block>(a, all, r, id[k]);
-                word[k][0] = issueWord(e + (slice == 7 ? 448 + j * 8 : d));
-                word[k][1] = issueWord(e + (slice == 7 ? 452 + j * 8 : 576 + (slice & 4)));
+                if (from + k < count)
+                {
+                    id[k] = s.slot[from + k][i];
+                    const std::uint8_t *const e = entryOf<Seats, Block>(a, all, r, id[k]);
+                    word[k][0] = issueWord(e + (slice == 7 ? 448 + j * 8 : d));
+                    word[k][1] = issueWord(e + (slice == 7 ? 452 + j * 8 : 576 + (slice & 4)));
+                }
+                else
+                {
+                    id[k] = kDead;
+                    word[k][0] = word[k][1] = 0u;
+                }
             }
 #pragma unroll
             for (int k = 0; k < 5; ++k)

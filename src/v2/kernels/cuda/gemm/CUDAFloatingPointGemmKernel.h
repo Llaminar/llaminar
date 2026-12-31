@@ -179,6 +179,25 @@ namespace llaminar2
             FloatingActivationOperandPrecision floatingActivationOperandPrecision() const noexcept override
             { return operand_precision_; }
 
+            /** @return Whether this BF16 kernel supports the batch-invariant 3-limb Tensor-Core LM-head path. */
+            bool canUseBF16ExactTCLMHead(const TensorBase *A, const TensorBase *C,
+                int m, int n, int k, const TensorBase *bias) const noexcept;
+
+            /**
+             * @brief Enqueue batch-invariant 3-limb exact BF16 Tensor-Core LM-head (`0-ULP M=1 == M=2..N`).
+             * @param A FP32 input activations (offset by @p activation_row_offset rows).
+             * @param C FP32 output logits `[m, n]`.
+             * @param m Physical rows. @param n Vocabulary columns. @param k Hidden width.
+             * @param activation_row_offset Starting row offset in @p A.
+             * @param row_range Optional borrowed prefix range. @param request_rows Optional request holes.
+             */
+            bool multiply_bf16_exact_tc_lmhead(
+                const TensorBase *A, TensorBase *C,
+                int m, int n, int k,
+                int activation_row_offset = 0,
+                const DeviceRowRange *row_range = nullptr,
+                const DeviceRequestRowRanges *request_rows = nullptr);
+
             /**
              * @brief Select the same fixed-order arithmetic for serial and live verifier rows.
              * @param rows Optional controller-owned verifier geometry.

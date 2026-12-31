@@ -744,18 +744,25 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         }
         if (whole)
         {
-            float x[10];
-#pragma unroll
-            for (int k = 0; k < 10; ++k)
+#pragma unroll 1
+            for (int baseK = 0; baseK < count; baseK += 5)
             {
-                // One base and small offsets. Ten complete addresses would need twenty registers at the tightest place of this kernel.
-                // A tile that does not exist reads the first one; its values are masked below.
-                const unsigned tile = k < count ? unsigned(chunk * width + k) : 0u;
-                const float *const bank = tile < 32u ? wave.attention : wave.lowRank;
-                x[k] = __uint_as_float(issueWord(bank + (((tile & 31u) * wave.heads + (liveHead ? unsigned(group) : 0u) * 16u) * 16u + threadIdx.x)));
-            }
+                float x[5];
 #pragma unroll
-            for (int k = 0; k < 10; ++k) s.logits[k][i][j] = liveHead ? x[k] : 0.f;
+                for (int k = 0; k < 5; ++k)
+                {
+                    if (baseK + k < count)
+                    {
+                        const unsigned tile = unsigned(chunk * width + baseK + k);
+                        const float *const bank = tile < 32u ? wave.attention : wave.lowRank;
+                        x[k] = __uint_as_float(issueWord(bank + (((tile & 31u) * wave.heads + (liveHead ? unsigned(group) : 0u) * 16u) * 16u + threadIdx.x)));
+                    }
+                    else x[k] = 0.f;
+                }
+#pragma unroll
+                for (int k = 0; k < 5; ++k)
+                    if (baseK + k < count) s.logits[baseK + k][i][j] = liveHead ? x[k] : 0.f;
+            }
             if (!j)
             {
                 s.carry[0][i] = m;

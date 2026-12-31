@@ -455,11 +455,11 @@ namespace
      * A CTA copies all live rows once and then streams weights, column after column, without a new launch. Every weight is read once for all rows.
      * @tparam HeldRows Physical rows. @param row_range Device-owned live rows. Rows behind them are neither read nor written.
      */
-    template <int WeightDtype, bool HalfActivation, int HeldRows, bool Joint>
+    template <int WeightDtype, bool HalfActivation, int HeldRows, bool Joint, class Rows = llaminar2::FloatingProjectionPrefixRows>
     __global__ __launch_bounds__(TINY_FP32_BLOCK, HeldRowsSchedule<HeldRows, Joint>::residents)
     void floating_tiny_block_held_rows_projection_kernel(
         const __grid_constant__ Fp32BatchedProjectionPointers operands, int N, int K,
-        const __grid_constant__ llaminar2::FloatingProjectionPrefixRows row_range)
+        const __grid_constant__ Rows row_range)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         using Schedule = HeldRowsSchedule<HeldRows, Joint>;
@@ -538,9 +538,9 @@ namespace
     }
 
     /** @return Whether the held-row schedule was submitted. A failed call stays in cudaGetLastError(), which every public bridge checks after the launch. */
-    template <int WeightDtype, bool HalfActivation, int HeldRows, bool Joint = false>
+    template <int WeightDtype, bool HalfActivation, int HeldRows, bool Joint = false, class Rows = llaminar2::FloatingProjectionPrefixRows>
     bool launch_held_rows(const Fp32BatchedProjectionPointers &operands, int n, int k, int batches, cudaStream_t stream,
-                          llaminar2::FloatingProjectionPrefixRows row_range)
+                          Rows row_range)
     {
         using Schedule = HeldRowsSchedule<HeldRows, Joint>;
         int device = 0;
@@ -548,24 +548,38 @@ namespace
         const auto &hardware = ::llaminar2::cudaHardwareMetadata().at(device);
         const int processors = hardware.sm_count;
         if (hardware.sm_major != 9 || hardware.sm_minor != 0 || !Schedule::admits(n, k, processors)) return false;
-        const auto kernel = floating_tiny_block_held_rows_projection_kernel<WeightDtype, HalfActivation, HeldRows, Joint>;
+        const auto kernel = floating_tiny_block_held_rows_projection_kernel<WeightDtype, HalfActivation, HeldRows, Joint, Rows>;
         if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::sharedBytes(k)) != cudaSuccess) return true;
         kernel<<<dim3(Schedule::blocks(n, processors), 1, batches), TINY_FP32_BLOCK, Schedule::sharedBytes(k), stream>>>(operands, n, k, row_range);
         return true;
     }
 
+    /** @brief Exact 256-lane warp-32 reduction tree matching `floating_tiny_block_projection_kernel` (0-ULP). */
+    __device__ __forceinline__ float reduce_tiny_block_256_warp(const float *p, int lane)
+    {
+        const float low = (p[lane] + p[lane + 128]) +
+                          (p[lane + 64] + p[lane + 192]);
+        const float high = (p[lane + 32] + p[lane + 160]) +
+                           (p[lane + 96] + p[lane + 224]);
+        float result = low + high;
+        #pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1)
+            result += __shfl_down_sync(0xffffffffu, result, stride);
+        return result;
+    }
+
     /**
      * @brief Tiled Hopper held-row streaming schedule for wider decode/serving LM-head batches (`M >= 7`, 0-ULP).
      *
-     * Holds `TileRows` (`6` -> 96 KB SMEM, `kColumns=3, kSteps=4` matching `HeldRowsSchedule<6>`; or `8` -> 128 KB SMEM,
-     * `kColumns=3, kSteps=2`) FP32 activation rows in Hopper dynamic SMEM so `A` is read once per SM per tile while streaming
-     * `3` BF16/FP16 output columns per warp (`24` cols/round) in exact 0-ULP stride-256 8-chain FP32 reduction order.
+     * Holds `TileRows` (`6` -> 96 KB SMEM, `kColumns=3, kSteps=4` matching `HeldRowsSchedule<6>`) FP32 activation rows
+     * in Hopper dynamic SMEM so `A` is read once per SM per tile while streaming `3` BF16/FP16 output columns per warp
+     * (`24` cols/round) in exact 0-ULP stride-256 8-chain FP32 reduction order.
      */
-    template <int WeightDtype, bool HalfActivation, int TileRows>
+    template <int WeightDtype, bool HalfActivation, int TileRows, class Rows = llaminar2::FloatingProjectionPrefixRows>
     __global__ __launch_bounds__(TINY_FP32_BLOCK, 1)
     void floating_tiny_block_held_rows_tiled_projection_kernel(
         const __grid_constant__ Fp32BatchedProjectionPointers operands, int M, int N, int K,
-        const __grid_constant__ llaminar2::FloatingProjectionPrefixRows row_range)
+        const __grid_constant__ Rows row_range)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         static_assert(TileRows == 6 || TileRows == 8);
@@ -663,9 +677,9 @@ namespace
 #endif
     }
 
-    template <int WeightDtype, bool HalfActivation, int TileRows>
+    template <int WeightDtype, bool HalfActivation, int TileRows, class Rows>
     bool launch_held_rows_tiled(const Fp32BatchedProjectionPointers &operands, int m, int n, int k, int batches, cudaStream_t stream,
-                                llaminar2::FloatingProjectionPrefixRows row_range)
+                                Rows row_range)
     {
         constexpr int kColumns = 3;
         constexpr int kSteps = (TileRows == 6) ? 4 : 2;
@@ -679,7 +693,7 @@ namespace
         if (n / (4 * kRoundColumns) < processors) return false;
         const int smem = TileRows * k * static_cast<int>(sizeof(float));
         const int max_smem = TileRows * TINY_PROJECTION_HELD_ROW * static_cast<int>(sizeof(float));
-        const auto kernel = floating_tiny_block_held_rows_tiled_projection_kernel<WeightDtype, HalfActivation, TileRows>;
+        const auto kernel = floating_tiny_block_held_rows_tiled_projection_kernel<WeightDtype, HalfActivation, TileRows, Rows>;
         if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_smem) != cudaSuccess) return true;
         const int rounds = (n + kRoundColumns - 1) / kRoundColumns;
         const int blocks = rounds < processors ? rounds : processors;
@@ -687,18 +701,252 @@ namespace
         return true;
     }
 
-    /** @brief Exact 256-lane warp-32 reduction tree matching `floating_tiny_block_projection_kernel` (0-ULP). */
-    __device__ __forceinline__ float reduce_tiny_block_256_warp(const float *p, int lane)
+    /** @brief Split one FP32 activation into 3 exact BF16 limbs (21-bit mantissa, < 5e-7 rel error vs FP32). */
+    __device__ __forceinline__ void split3_bf16_limbs(float v, uint16_t &h0, uint16_t &h1, uint16_t &h2)
     {
-        const float low = (p[lane] + p[lane + 128]) +
-                          (p[lane + 64] + p[lane + 192]);
-        const float high = (p[lane + 32] + p[lane + 160]) +
-                           (p[lane + 96] + p[lane + 224]);
-        float result = low + high;
+        const __nv_bfloat16 b0 = __float2bfloat16_rn(v);
+        const float r1 = v - __bfloat162float(b0);
+        const __nv_bfloat16 b1 = __float2bfloat16_rn(r1);
+        const float r2 = r1 - __bfloat162float(b1);
+        const __nv_bfloat16 b2 = __float2bfloat16_rn(r2);
+        h0 = __bfloat16_as_ushort(b0);
+        h1 = __bfloat16_as_ushort(b1);
+        h2 = __bfloat16_as_ushort(b2);
+    }
+
+    /**
+     * @brief Batch-invariant sm_80+ 3-limb exact BF16 Tensor-Core LM-head (`BM=32, BN=128, BK=64`, 4-stage B `cp.async`, 256 threads).
+     *
+     * Computes `C[M, N] = A_fp32[M, K] @ B_bf16[N, K]^T` via `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
+     * with 3-limb BF16 activation decomposition (21-bit mantissa, exact 7-bit BF16 weights, FP32 accumulation) in
+     * fixed ascending `BK=64` (128-byte coalesced HBM3 cache-line) order. Keeping 2 full 16 KB `B` stages in flight
+     * across 2 CTAs/SM on Hopper puts 64 KB/SM (~8.4 MB GPU-wide) in flight while cutting `A` reads and `split3`
+     * work 2x vs `BN=64`, preserving 0-ULP `M=1 == M=2..32` equivalence.
+     */
+    constexpr int kExact3LimbTCLMHeadSmemBytes = (4 * 128 * 72 + 2 * 3 * 32 * 72) * static_cast<int>(sizeof(uint16_t)); // 101,376 B (2 CTAs/SM on H100)
+
+    template <class Rows>
+    __global__ __launch_bounds__(256, 2)
+    void fp32_x_bf16_exact_3limb_tc_lmhead_kernel(
+        const float *__restrict__ A,
+        const uint16_t *__restrict__ B_bf16,
+        float *__restrict__ C,
+        int M, int N, int K,
+        const __grid_constant__ Rows row_range)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        constexpr int BM = 32;
+        constexpr int BN = 128;
+        constexpr int BK = 64;
+        constexpr int kStride = 72; // 144 B = 9 * 16 B: 16B aligned for cp.async AND 0-way bank conflict for m16n8k16!
+        constexpr int kStagesB = 4;
+
+        const int m_base = static_cast<int>(blockIdx.y) * BM;
+        const int n_base = static_cast<int>(blockIdx.x) * BN;
+        if (m_base >= M || n_base >= N) return;
+
+        const int rem_m = M - m_base;
+        const int tile_m = rem_m < BM ? rem_m : BM;
+        uint32_t active_mask = 0u;
         #pragma unroll
-        for (int stride = 16; stride > 0; stride >>= 1)
-            result += __shfl_down_sync(0xffffffffu, result, stride);
-        return result;
+        for (int rb = 0; rb < BM; rb += 8)
+        {
+            if (rb < tile_m)
+            {
+                const auto sub = row_range.template nativeTile<8>(m_base + rb, m_base + tile_m);
+                if (!sub.empty())
+                {
+                    const int lim = (rb + 8 <= tile_m) ? 8 : (tile_m - rb);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        if (r < lim && sub.contains(r)) active_mask |= (1u << (rb + r));
+                }
+            }
+        }
+        if (active_mask == 0u) return;
+        const bool has_hi = (active_mask >> 16) != 0u;
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int group_id = lane >> 2;
+        const int tid_in_group = lane & 3;
+        const int warp_n = warp * 16; // 8 warps x 16 cols = 128 cols (16 FP32 acc regs/thread!)
+
+        extern __shared__ __align__(16) uint16_t smem_raw[];
+        uint16_t (*const smem_b)[BN][kStride] = reinterpret_cast<uint16_t (*)[BN][kStride]>(smem_raw);
+        uint16_t (*const smem_a)[3][BM][kStride] = reinterpret_cast<uint16_t (*)[3][BM][kStride]>(smem_raw + kStagesB * BN * kStride);
+
+        const int b_row0 = tid >> 3;        // 0..31 (8 threads per row -> exact 128-byte coalesced HBM3 line!)
+        const int b_col = (tid & 7) * 8;    // 0, 8, 16, ..., 56
+        const int a_row0 = tid >> 4;        // 0..15 (16 threads per row -> exact 256-byte coalesced L2 load!)
+        const int a_col = (tid & 15) * 4;   // 0, 4, 8, ..., 60
+        const size_t k_sz = static_cast<size_t>(K);
+        const int num_tiles = K / BK;
+
+        const auto issue_b_stage = [&](int tile_idx, int stage) {
+            const int k0 = tile_idx * BK;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q)
+            {
+                const int row = b_row0 + q * 32;
+                const int gc = n_base + row;
+                uint16_t *const dst = &smem_b[stage][row][b_col];
+                if (gc < N)
+                {
+                    const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+                    const void *const src = B_bf16 + static_cast<size_t>(gc) * k_sz + static_cast<size_t>(k0 + b_col);
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src) : "memory");
+                }
+                else
+                {
+                    *reinterpret_cast<uint4 *>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        };
+
+        const auto load_a_stage = [&](int tile_idx, int stage) {
+            const int k0 = tile_idx * BK;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half)
+            {
+                if (half == 1 && !has_hi) break;
+                const int r = a_row0 + half * 16;
+                if ((active_mask >> r) & 1u)
+                {
+                    const float4 va = __ldg(reinterpret_cast<const float4 *>(
+                        A + static_cast<size_t>(m_base + r) * k_sz + static_cast<size_t>(k0 + a_col)));
+                    uint16_t h0[4], h1[4], h2[4];
+                    split3_bf16_limbs(va.x, h0[0], h1[0], h2[0]);
+                    split3_bf16_limbs(va.y, h0[1], h1[1], h2[1]);
+                    split3_bf16_limbs(va.z, h0[2], h1[2], h2[2]);
+                    split3_bf16_limbs(va.w, h0[3], h1[3], h2[3]);
+                    *reinterpret_cast<uint2 *>(&smem_a[stage][0][r][a_col]) =
+                        make_uint2(uint32_t(h0[0]) | (uint32_t(h0[1]) << 16), uint32_t(h0[2]) | (uint32_t(h0[3]) << 16));
+                    *reinterpret_cast<uint2 *>(&smem_a[stage][1][r][a_col]) =
+                        make_uint2(uint32_t(h1[0]) | (uint32_t(h1[1]) << 16), uint32_t(h1[2]) | (uint32_t(h1[3]) << 16));
+                    *reinterpret_cast<uint2 *>(&smem_a[stage][2][r][a_col]) =
+                        make_uint2(uint32_t(h2[0]) | (uint32_t(h2[1]) << 16), uint32_t(h2[2]) | (uint32_t(h2[3]) << 16));
+                }
+                else
+                {
+                    *reinterpret_cast<uint2 *>(&smem_a[stage][0][r][a_col]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2 *>(&smem_a[stage][1][r][a_col]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2 *>(&smem_a[stage][2][r][a_col]) = make_uint2(0u, 0u);
+                }
+            }
+        };
+
+        // Prime 2 stages of B (4-stage ring -> tile-1, tile, tile+1, tile+2 all disjoint: zero WAR race, 1 sync/tile!)
+        issue_b_stage(0, 0);
+        if (num_tiles > 1) issue_b_stage(1, 1);
+        load_a_stage(0, 0);
+
+        float acc[2][2][4];
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni)
+                #pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    acc[mi][ni][e] = 0.0f;
+
+        const int nc0 = warp_n + group_id;
+        const int nc1 = nc0 + 8;
+#pragma unroll 1
+        for (int tile = 0; tile < num_tiles; ++tile)
+        {
+            const int b_stage = tile & 3;
+            const int a_stage = tile & 1;
+            if (tile + 2 < num_tiles) issue_b_stage(tile + 2, (tile + 2) & 3);
+            const int rem = num_tiles - 1 - tile;
+            if (rem >= 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+            else if (rem == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+
+            if (tile + 1 < num_tiles) load_a_stage(tile + 1, (tile + 1) & 1);
+
+            #pragma unroll
+            for (int ks = 0; ks < BK; ks += 16)
+            {
+                const int k_lo = ks + tid_in_group * 2;
+                const int k_hi = k_lo + 8;
+                const uint32_t b0_lo = *reinterpret_cast<const uint32_t *>(&smem_b[b_stage][nc0][k_lo]);
+                const uint32_t b0_hi = *reinterpret_cast<const uint32_t *>(&smem_b[b_stage][nc0][k_hi]);
+                const uint32_t b1_lo = *reinterpret_cast<const uint32_t *>(&smem_b[b_stage][nc1][k_lo]);
+                const uint32_t b1_hi = *reinterpret_cast<const uint32_t *>(&smem_b[b_stage][nc1][k_hi]);
+
+                #pragma unroll
+                for (int limb = 0; limb < 3; ++limb)
+                {
+                    const int mr0 = group_id;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr0][k_lo]);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr0 + 8][k_lo]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr0][k_hi]);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr0 + 8][k_hi]);
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[0][0][0]), "+f"(acc[0][0][1]), "+f"(acc[0][0][2]), "+f"(acc[0][0][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_lo), "r"(b0_hi));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[0][1][0]), "+f"(acc[0][1][1]), "+f"(acc[0][1][2]), "+f"(acc[0][1][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b1_lo), "r"(b1_hi));
+                    if (has_hi)
+                    {
+                        const int mr1 = 16 + group_id;
+                        const uint32_t p0 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr1][k_lo]);
+                        const uint32_t p1 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr1 + 8][k_lo]);
+                        const uint32_t p2 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr1][k_hi]);
+                        const uint32_t p3 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr1 + 8][k_hi]);
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[1][0][0]), "+f"(acc[1][0][1]), "+f"(acc[1][0][2]), "+f"(acc[1][0][3])
+                            : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(b0_lo), "r"(b0_hi));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[1][1][0]), "+f"(acc[1][1][1]), "+f"(acc[1][1][2]), "+f"(acc[1][1][3])
+                            : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(b1_lo), "r"(b1_hi));
+                    }
+                }
+            }
+        }
+
+        const size_t n_sz = static_cast<size_t>(N);
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+        {
+            if (mi == 1 && !has_hi) break;
+            const int r0 = mi * 16 + group_id;
+            const int r1 = r0 + 8;
+            const bool act0 = ((active_mask >> r0) & 1u) != 0u;
+            const bool act1 = ((active_mask >> r1) & 1u) != 0u;
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni)
+            {
+                const int c0 = n_base + warp_n + ni * 8 + tid_in_group * 2;
+                const int c1 = c0 + 1;
+                if (act0)
+                {
+                    if (c0 < N) C[static_cast<size_t>(m_base + r0) * n_sz + c0] = acc[mi][ni][0];
+                    if (c1 < N) C[static_cast<size_t>(m_base + r0) * n_sz + c1] = acc[mi][ni][1];
+                }
+                if (act1)
+                {
+                    if (c0 < N) C[static_cast<size_t>(m_base + r1) * n_sz + c0] = acc[mi][ni][2];
+                    if (c1 < N) C[static_cast<size_t>(m_base + r1) * n_sz + c1] = acc[mi][ni][3];
+                }
+            }
+        }
+#else
+        __trap();
+#endif
     }
 
     /**
@@ -1318,24 +1566,25 @@ namespace
     {
         if (m < TINY_PROJECTION_PREFILL_MIN_ROWS)
         {
-            if constexpr (WeightDtype != TINY_PROJECTION_WEIGHT_FP32 && std::is_same_v<Rows, llaminar2::FloatingProjectionPrefixRows>)
+            constexpr bool kCompactRows = std::is_same_v<Rows, llaminar2::FloatingProjectionPrefixRows> ||
+                                          std::is_same_v<Rows, llaminar2::FloatingProjectionRequestRows>;
+            if constexpr (WeightDtype != TINY_PROJECTION_WEIGHT_FP32 && kCompactRows)
             {
                 // Vocabulary heads of grouped decode rows: few rows, many columns. Four long rows are the streams of a joint projection.
                 const auto held = [&]<int HeldRows>() {
-                    return m == HeldRows && launch_held_rows<WeightDtype, HalfActivation, HeldRows>(operands, n, k, batches, stream, row_range);
+                    return m == HeldRows && launch_held_rows<WeightDtype, HalfActivation, HeldRows, false, Rows>(operands, n, k, batches, stream, row_range);
                 };
-                if (m == 4 && launch_held_rows<WeightDtype, HalfActivation, 4, true>(operands, n, k, batches, stream, row_range)) return;
+                if (m == 4 && launch_held_rows<WeightDtype, HalfActivation, 4, true, Rows>(operands, n, k, batches, stream, row_range)) return;
                 if (held.template operator()<2>() || held.template operator()<3>() || held.template operator()<4>() ||
                     held.template operator()<5>() || held.template operator()<6>()) return;
-                if (m >= 7 && launch_held_rows_tiled<WeightDtype, HalfActivation, 6>(operands, m, n, k, batches, stream, row_range))
+                if (m >= 7 && launch_held_rows_tiled<WeightDtype, HalfActivation, 6, Rows>(operands, m, n, k, batches, stream, row_range))
                     return;
             }
             if (m > 1 && n >= 64)
             {
                 constexpr int kCols = std::is_same_v<Rows, llaminar2::FloatingProjectionRows> ? 4 : 6;
                 const int grid_cols = (n + kCols - 1) / kCols;
-                if constexpr (WeightDtype == TINY_PROJECTION_WEIGHT_BF16 && !HalfActivation &&
-                              std::is_same_v<Rows, llaminar2::FloatingProjectionPrefixRows>)
+                if constexpr (WeightDtype == TINY_PROJECTION_WEIGHT_BF16 && !HalfActivation && kCompactRows)
                 {
                     if (m == 12)
                     {
@@ -1877,4 +2126,44 @@ extern "C" bool cudaFp32xBf16_prefill_tc_gemm(
     fp32_x_bf16_prefill_tc_gemm_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         d_A, static_cast<const uint16_t *>(d_B_bf16), d_C, M, N, K);
     return cudaGetLastError() == cudaSuccess;
+}
+
+/** @brief Enqueue batch-invariant 3-limb exact BF16 Tensor-Core LM-head projection (sm_80+, 0-ULP M=1 == M=2..N). */
+extern "C" bool cudaFp32xBf16_exact_3limb_tc_lmhead(
+    const float *d_A,
+    const void *d_B_bf16,
+    float *d_C,
+    int M,
+    int N,
+    int K,
+    int device_id,
+    void *stream,
+    const llaminar2::DeviceRowRange *row_range,
+    const llaminar2::DeviceRequestRowRanges *request_rows)
+{
+    if (!d_A || !d_B_bf16 || !d_C || M <= 0 || N <= 0 || K < 64 || (K & 63) != 0 || !stream ||
+        (reinterpret_cast<uintptr_t>(d_A) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_B_bf16) & 15u) != 0u ||
+        (row_range && request_rows) ||
+        (row_range && row_range->physicalRows() != M) ||
+        (request_rows && request_rows->physicalRows() != M))
+        return false;
+    if (cudaSetDevice(device_id) != cudaSuccess)
+        return false;
+    const auto &hardware = ::llaminar2::cudaHardwareMetadata().at(device_id);
+    if (hardware.sm_major < 8)
+        return false;
+    return llaminar2::FloatingProjectionRows::dispatchNative(M, row_range, request_rows, [&](auto rows) {
+        using Rows = decltype(rows);
+        const auto kernel = fp32_x_bf16_exact_3limb_tc_lmhead_kernel<Rows>;
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kExact3LimbTCLMHeadSmemBytes) != cudaSuccess)
+            return false;
+        (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        const dim3 grid((static_cast<unsigned>(N) + 127u) / 128u,
+                        (static_cast<unsigned>(M) + 31u) / 32u,
+                        1u);
+        kernel<<<grid, 256, kExact3LimbTCLMHeadSmemBytes, static_cast<cudaStream_t>(stream)>>>(
+            d_A, static_cast<const uint16_t *>(d_B_bf16), d_C, M, N, K, rows);
+        return cudaGetLastError() == cudaSuccess;
+    });
 }

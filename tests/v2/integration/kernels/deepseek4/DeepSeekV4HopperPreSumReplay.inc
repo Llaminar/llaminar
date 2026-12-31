@@ -1720,7 +1720,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
         DeviceBuffer<float> A(std::size_t(kCap) * K), C(std::size_t(kCap) * N), Cref(std::size_t(kCap) * N);
         {
             std::vector<std::uint16_t> hW(W.count);
-            for (std::size_t i = 0; i < hW.size(); ++i) hW[i] = static_cast<std::uint16_t>(0x3b80u + ((i * 2654435761u) >> 24));
+            for (std::size_t i = 0; i < hW.size(); ++i) hW[i] = static_cast<std::uint16_t>(0x3b80u + (((i * 2654435761u) >> 24) & 0xffu));
             upload(W, hW);
             upload(A, randomVector(A.count, 7711, 0.25f));
         }
@@ -1750,6 +1750,38 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
             ASSERT_EQ(std::memcmp(got.data(), refAll.data(), std::size_t(M) * N * sizeof(float)), 0) << "LMHead_BF16 0-ULP mismatch at M=" << M;
             const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return cap.launch(); });
             std::printf("BREAKDOWN LMHead_BF16 M=%2d N=%d K=%d warm=%.1f us cold=%.1f us (0-ULP PASS)\n", M, N, K, warm, cold);
+        }
+        // 1b. Batch-invariant 3-limb exact BF16 Tensor-Core LMHead: 0-ULP M=1 == M=4..32 + max err vs FP32
+        {
+            DeviceBuffer<float> CtcRef(std::size_t(kCap) * N);
+            for (int r = 0; r < 32; ++r)
+                ASSERT_TRUE(cudaFp32xBf16_exact_3limb_tc_lmhead(
+                    A.data + std::size_t(r) * K, W.data, CtcRef.data + std::size_t(r) * N, 1, N, K, ordinal, stream_));
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto tcRefAll = download(CtcRef);
+            float maxAbsErr = 0.f, maxRef = 0.f;
+            for (std::size_t i = 0; i < std::size_t(24) * N; ++i)
+            {
+                maxAbsErr = std::max(maxAbsErr, std::fabs(tcRefAll[i] - refAll[i]));
+                maxRef = std::max(maxRef, std::fabs(refAll[i]));
+            }
+            for (int M : {1, 4, 8, 12, 16, 24, 32})
+            {
+                CUDA_OK(cudaMemsetAsync(C.data, 0, std::size_t(M) * N * sizeof(float), stream_));
+                llaminar2::CUDAGraphCapture cap(stream_, ordinal);
+                ASSERT_TRUE(cap.beginCapture());
+                ASSERT_TRUE(cudaFp32xBf16_exact_3limb_tc_lmhead(A.data, W.data, C.data, M, N, K, ordinal, stream_));
+                ASSERT_TRUE(cap.endCapture());
+                ASSERT_TRUE(cap.instantiate());
+                ASSERT_TRUE(cap.launch());
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                const auto got = download(C);
+                ASSERT_EQ(std::memcmp(got.data(), tcRefAll.data(), std::size_t(M) * N * sizeof(float)), 0)
+                    << "LMHead_BF16_3LimbTC 0-ULP mismatch vs M=1 at M=" << M;
+                const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return cap.launch(); });
+                std::printf("BREAKDOWN LMHead_3LimbTC M=%2d N=%d K=%d warm=%.1f us cold=%.1f us (0-ULP M=1 PASS, maxAbs=%.2e maxRef=%.3f ref0=%.5f tc0=%.5f)\n",
+                            M, N, K, warm, cold, maxAbsErr, maxRef, refAll[0], tcRefAll[0]);
+            }
         }
         DeviceBuffer<std::byte> planeBuf(llaminar2::deepseek4::CUDADraftHeadPlane::bytes(N, K));
         const auto plane = llaminar2::deepseek4::CUDADraftHeadPlane::encode(
