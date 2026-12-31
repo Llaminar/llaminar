@@ -911,9 +911,9 @@ namespace llaminar2
             return false;
         }
 
-        const bool publishes_hidden =
-            pp_stage_config_.has_value() &&
-            !pp_stage_config_->has_lm_head;
+        const bool publishes_hidden = output.without_head ||
+            (pp_stage_config_.has_value() &&
+             !pp_stage_config_->has_lm_head);
         TensorBase *const result =
             publishes_hidden ? output.hidden : output.logits;
         if (!result)

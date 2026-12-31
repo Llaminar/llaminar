@@ -1171,6 +1171,8 @@ namespace llaminar2
             }
             if (lhs.all_position_logit_rows != rhs.all_position_logit_rows)
                 return lhs.all_position_logit_rows < rhs.all_position_logit_rows;
+            if (lhs.prompt_rows_after != rhs.prompt_rows_after)
+                return lhs.prompt_rows_after < rhs.prompt_rows_after;
             return lhs.batch_size < rhs.batch_size;
         }
     }

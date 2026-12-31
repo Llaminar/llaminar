@@ -6,6 +6,7 @@
  * (make_tiny_model_golden.py). Both use the weights of tiny_model.py.
  */
 #include "backends/BackendManager.h"
+#include "execution/local_execution/graph/IGraphExecutor.h"
 #include "execution/runner/IOrchestrationRunner.h"
 #include "interfaces/IModelContext.h"
 #include "loaders/HostImmutableRowProvider.h"
@@ -47,13 +48,18 @@ std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, const
     return runner;
 }
 
+Logits lastRow(IOrchestrationRunner &runner)
+{
+    const float *logits = runner.lastLogits();
+    if (!logits) throw std::runtime_error("no logits");
+    return {logits, logits + kVocab};
+}
+
 Logits prefill(IOrchestrationRunner &runner, const std::vector<std::int32_t> &tokens)
 {
     runner.clearCache();
     if (!runner.prefill(tokens)) throw std::runtime_error(runner.lastError());
-    const float *logits = runner.lastLogits();
-    if (!logits) throw std::runtime_error("no logits");
-    return {logits, logits + kVocab};
+    return lastRow(runner);
 }
 
 /** @brief Largest number of prompt rows per forward of the runners made during its life. */
@@ -64,13 +70,26 @@ struct ChunkRows
     std::vector<int> before = debugEnv().execution.prefill_graph_bucket_sizes;
 };
 
-/** @brief Logits after every prefix of the test tokens, each prefilled in one forward. */
-std::vector<Logits> wholePrompts(const std::string &model)
+void feed(IOrchestrationRunner &runner, std::int32_t token)
 {
-    const ChunkRows chunk(kContext);
+    if (const auto result = runner.forceDecodeToken(token); !result.error.empty()) throw std::runtime_error(result.error);
+}
+
+/**
+ * @brief Logits of every test token, fed one by one.
+ * @details Every layer then computes every row, which makes this the full recompute that a bounded prefill must equal.
+ */
+std::vector<Logits> rowByRow(const std::string &model)
+{
     const auto runner = makeRunner(model);
-    std::vector<Logits> rows;
-    for (int length = 1; length <= kLength; ++length) rows.push_back(prefill(*runner, prompt(length)));
+    std::vector<Logits> rows{prefill(*runner, prompt(1))};
+    feed(*runner, kTokens[1]);
+    // A fed token waits for the next one, so the logits after token n + 1 belong to row n.
+    for (int next = 2; next <= kLength; ++next)
+    {
+        feed(*runner, next < kLength ? kTokens[next] : 0);
+        rows.push_back(lastRow(*runner));
+    }
     return rows;
 }
 
@@ -83,15 +102,11 @@ void expectSameBytes(const Logits &actual, const Logits &expected, const std::st
 void expectRowsOf(IOrchestrationRunner &runner, int length, const std::vector<Logits> &expected, const std::string &what)
 {
     expectSameBytes(prefill(runner, prompt(length)), expected[length - 1], what + ", prompt " + std::to_string(length));
-    // A forced token waits for the next one, so the logits after token n + 1 belong to row n.
     for (int next = length; next < kLength; ++next)
     {
-        const auto result = runner.forceDecodeToken(kTokens[next]);
-        ASSERT_TRUE(result.error.empty()) << result.error;
-        if (next == length) continue;
-        const float *logits = runner.lastLogits();
-        ASSERT_NE(logits, nullptr);
-        expectSameBytes({logits, logits + kVocab}, expected[next - 1], what + ", prompt " + std::to_string(length) + ", decoded row " + std::to_string(next - 1));
+        feed(runner, kTokens[next]);
+        if (next > length)
+            expectSameBytes(lastRow(runner), expected[next - 1], what + ", prompt " + std::to_string(length) + ", decoded row " + std::to_string(next - 1));
     }
 }
 } // namespace
@@ -127,6 +142,31 @@ TEST(DeepSeekV41Engine, EngramTableLivesWhereItWasAdmitted)
               run(ImmutableRowStoragePreference::MemoryMapped, ImmutableRowStorage::MemoryMapped));
 }
 
+/** @brief Middle chunks run the attention of the layers up to the last KV source, and nothing that the last logits do not need. */
+TEST(DeepSeekV41Engine, MiddleChunksLeaveOutTheRestOfTheModel)
+{
+    const ChunkRows chunk(8);
+    struct CountStages
+    {
+        CountStages() { mutableDebugEnv().execution.executor_profiling = true; }
+        ~CountStages() { mutableDebugEnv().execution.executor_profiling = false; }
+    } count;
+    const auto runner = makeRunner(DEEPSEEK41_TINY_MODEL);
+    runner->resetExecutorStats();
+    (void)prefill(*runner, prompt(32));
+    const auto *stats = runner->executorStats();
+    ASSERT_NE(stats, nullptr);
+    const auto ran = [&](const char *stage) { const auto found = stats->stage_type_counts.find(stage); return found == stats->stage_type_counts.end() ? std::size_t{0} : found->second; };
+    // Window 4, last KV source 4: layers 5 to 7 read the last 10, 7 and 4 prompt rows, so the second to last chunk runs
+    // only layer 5 behind the source, and only its attention half: layer 6 starts one row later.
+    EXPECT_EQ(ran("DEEPSEEK_V41_PRE_ATTENTION"), 5u + 5u + 6u + 8u);
+    // The FFN of the last source has rows to compute only when layer 5 reads some.
+    EXPECT_EQ(ran("DEEPSEEK_V41_ENTER_FFN"), 4u + 4u + 5u + 8u);
+    EXPECT_EQ(ran("DEEPSEEK_V41_WRITE_FFN"), 4u + 4u + 5u + 8u);
+    EXPECT_EQ(ran("DEEPSEEK_V41_HEAD_READ"), 1u);
+    EXPECT_EQ(ran("LM_HEAD"), 1u);
+}
+
 /**
  * @brief Chunk split, decode, request order and thread count change no byte, in every encoding.
  * @details Stored state is rounded coarsely, so one differing bit upstream can move an entry by a whole step.
@@ -135,15 +175,15 @@ class DeepSeekV41EngineBytes : public ::testing::TestWithParam<const char *>
 {
 };
 
-TEST_P(DeepSeekV41EngineBytes, ChunksAndDecodeGiveTheRowsOfOneForward)
+TEST_P(DeepSeekV41EngineBytes, BoundedChunksAndDecodeGiveTheRowsOfAFullRecompute)
 {
-    const auto expected = wholePrompts(GetParam());
-    for (const int rows : {1, 2, 3, 7, 32})
+    const auto expected = rowByRow(GetParam());
+    for (const int rows : {1, 2, 3, 7, 32, kContext})
     {
         const ChunkRows chunk(rows);
         const auto runner = makeRunner(GetParam());
         // Long requests first: a later short one must not see their state.
-        for (const int length : {45, 30, 14, 13, 10, 3, 1})
+        for (const int length : {kLength, 45, 30, 14, 13, 10, 3, 1})
         {
             expectRowsOf(*runner, length, expected, "chunks of " + std::to_string(rows));
             if (HasFatalFailure()) return;
@@ -153,7 +193,7 @@ TEST_P(DeepSeekV41EngineBytes, ChunksAndDecodeGiveTheRowsOfOneForward)
 
 TEST_P(DeepSeekV41EngineBytes, ThreadCountDoesNotMatter)
 {
-    const auto expected = wholePrompts(GetParam());
+    const auto expected = rowByRow(GetParam());
     const int before = omp_get_max_threads();
     for (const int threads : {1, 3, 8})
     {

@@ -57,6 +57,7 @@ public:
     bool setComputeRowIndexedAllPositionLogits(bool enabled, int row_count) override { return core_.setComputeRowIndexedAllPositionLogits(enabled, row_count); }
     bool setRowIndexedAllPositionLogitRows(const std::vector<int> &selected_rows) override { return core_.setRowIndexedAllPositionLogitRows(selected_rows); }
 
+    int relevantPromptRowsAfter(int rows) const override;
     void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream) override;
 
     ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
@@ -85,10 +86,14 @@ public:
 private:
     MoERoutedModelPolicy makeMoEPolicy();
     ParticipantForwardHooks makeForwardHooks();
-    /** @return Rows of a chunk of @p chunk rows that a layer reads and computes. */
+    /**
+     * @brief Rows of the current chunk that a layer reads and computes.
+     * @details Logits for every position need every row. Otherwise the head reads the last prompt row, and layers behind the
+     * last KV source compute the suffix that this row depends on.
+     */
     deepseek41::LayerRows rowsOf(int layer, int chunk) const;
-    /** @return Rows of the chunk that the vocabulary head reads. */
-    int headRows(int chunk) const;
+    /** @return Trailing rows of the current chunk that a layer reads; the layer count names the vocabulary head. */
+    int inputRows(int layer, int chunk) const;
     std::shared_ptr<const DeepSeekV41EngramLookup> engramLookup();
 
     ParticipantGraphCore core_;

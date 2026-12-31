@@ -104,6 +104,28 @@ TEST(DeepSeekV41Config, SuffixAndStateBytes)
     EXPECT_EQ(c.compressedStateBytes(1000), (500 + 500 + 1000) * (72u + 36u));
 }
 
+/** @brief However a prompt is split, a layer reads exactly the trailing rows that the last logits depend on. */
+TEST(DeepSeekV41Config, ChunksShareOnePromptSuffix)
+{
+    const DeepSeekV41Config c(deepSeekV41MetadataFixture());
+    for (const int prompt : {1, 3, 16, 17, 40})
+        for (const int rows : {1, 4, 7, 40})
+            for (int layer = 0; layer <= c.layers; ++layer)
+            {
+                int computed = 0;
+                for (int first = 0; first < prompt; first += rows)
+                {
+                    const int chunk = std::min(rows, prompt - first), inputs = c.chunkInputs(layer, chunk, prompt - first - chunk);
+                    // A row is an input exactly when it lies in the suffix.
+                    EXPECT_EQ(inputs, std::max(0, first + chunk - std::max(first, prompt - c.suffixInputs(layer, prompt))));
+                    computed += inputs;
+                }
+                EXPECT_EQ(computed, c.suffixInputs(layer, prompt)) << "layer " << layer << " prompt " << prompt << " chunks of " << rows;
+            }
+    EXPECT_EQ(c.chunkInputs(10, 8, 0), 1); // The vocabulary head.
+    EXPECT_EQ(c.chunkInputs(10, 8, 1), 0);
+}
+
 TEST(DeepSeekV41Config, RejectsUnsupportedOrMalformedDirectories)
 {
     const auto expectReject = [](const std::string &fragment, const std::function<void(GGUFModel &)> &edit) {
@@ -125,5 +147,6 @@ TEST(DeepSeekV41Config, RejectsUnsupportedOrMalformedDirectories)
     expectReject("token-id routing", [](auto &m) { m.metadata["deepseek41.hash_layer_count"] = dsv4Scalar(GGUFValueType::UINT32, 1u); });
     expectReject("blk.7.indexer.proj.weight", [](auto &m) { std::erase_if(m.tensors, [](const auto &t) { return t.name == "blk.7.indexer.proj.weight"; }); });
     expectReject("per_layer_token_embd.weight", [](auto &m) { m.findTensor("per_layer_token_embd.weight")->dimensions = {179, 32}; });
+    expectReject("reads FP32, BF16 and Q8_0 only", [](auto &m) { m.findTensor("blk.6.attn_output_a.weight")->type = GGUFTensorType::Q4_K; });
     expectReject("on every layer", [](auto &m) { m.tensors.push_back({.name = "blk.0.exp_probs_b_vl.bias", .dimensions = {6}, .type = GGUFTensorType::F32}); });
 }

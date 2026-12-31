@@ -139,10 +139,14 @@ void DeepSeekV41PreAttentionStage::bindCompressedKV(const DeepSeekV41PreAttentio
     if (selects)
         call_.indexPool = records(BufferId::DSV41_INDEX_POOL, layout.indexPoolOffset(source + 1) - layout.indexPoolOffset(source), access, "index_keys",
                                   layout.indexPoolOffset(source));
-    call_.topK = m.indexerTopK;
-    call_.shortlist = i32(BufferId::DSV41_SHORTLIST, count(params_.rows.chunk), count(m.indexerTopK), selects ? Access::Write : Access::Read, "shortlist");
-    if (selects) bindShortlist(scratch);
-    if (!owns) return;
+    call_.indexDim = m.indexerHeadDim;
+    if (params_.rows.queries > 0)
+    {
+        call_.topK = m.indexerTopK;
+        call_.shortlist = i32(BufferId::DSV41_SHORTLIST, count(params_.rows.chunk), count(m.indexerTopK), selects ? Access::Write : Access::Read, "shortlist");
+        if (selects) bindShortlist(scratch);
+    }
+    if (!owns) return; // Without queries a source still compresses and indexes its rows for later chunks.
     call_.compressorKV = project(w.compressor_kv, inputs, BufferId::NORMALIZED, 0, m.hidden, BufferId::DSV41_SCRATCH, scratch.compressorKV, m.headDim,
                                  "attn_compressor_kv");
     call_.compressorKVRows = f32(BufferId::DSV41_SCRATCH, count(inputs), count(m.headDim), Access::Write, "compressor_kv", scratch.compressorKV);
@@ -168,9 +172,7 @@ void DeepSeekV41PreAttentionStage::bindShortlist(const DeepSeekV41PreAttentionSc
 {
     const auto &m = *params_.model;
     const auto &rows = params_.rows;
-    if (rows.queries == 0) return;
     call_.indexHeads = m.indexerHeads;
-    call_.indexDim = m.indexerHeadDim;
     call_.indexQuery = project(params_.weights.index_q_b, rows.queries, BufferId::DSV41_SCRATCH, scratch.queryRank, m.qLoraRank, BufferId::DSV41_SCRATCH,
                                scratch.indexQuery, m.indexerHeads * m.indexerHeadDim, "indexer.attn_q_b");
     call_.indexQueryRows = f32(BufferId::DSV41_SCRATCH, count(rows.queries), count(m.indexerHeads, m.indexerHeadDim), Access::Write, "index_query",

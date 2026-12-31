@@ -299,6 +299,7 @@ namespace llaminar2
         bool pp_has_lm_head = false;
         bool is_bucketed_prefill = false;
         int bucket_seq_len = 0;
+        int prompt_rows_after = 0; ///< ForwardInput::prompt_rows_after: it decides how many rows late layers compute.
         bool rehydrate_prefix_runtime_on_device = false;
         /** Placement changes can change embedded expert-slot addresses; an old capture is never relabeled. */
         uint64_t moe_placement_epoch = 0;
@@ -370,6 +371,7 @@ namespace llaminar2
                    pp_has_lm_head == other.pp_has_lm_head &&
                    is_bucketed_prefill == other.is_bucketed_prefill &&
                    bucket_seq_len == other.bucket_seq_len &&
+                   prompt_rows_after == other.prompt_rows_after &&
                    rehydrate_prefix_runtime_on_device ==
                        other.rehydrate_prefix_runtime_on_device &&
                    moe_placement_epoch == other.moe_placement_epoch &&
@@ -701,6 +703,7 @@ namespace llaminar2
             h ^= (std::hash<bool>{}(sig.pp_has_lm_head) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.is_bucketed_prefill) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<int>{}(sig.bucket_seq_len) + 0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<int>{}(sig.prompt_rows_after) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.rehydrate_prefix_runtime_on_device) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(sig.moe_placement_epoch) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(

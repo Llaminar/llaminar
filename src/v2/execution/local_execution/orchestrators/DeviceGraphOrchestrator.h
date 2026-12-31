@@ -4968,6 +4968,8 @@ namespace llaminar2
          * @param sequence_lengths_device_override Resident request-length bank.
          * @param request_real_lengths Immutable logical row extents for this invocation.
          * @param remote_prefill_geometry Authenticated remote CPU-prefill transport width.
+         * @param prompt_rows_after Prompt rows that follow this chunk. A model that needs them for the last logits only may
+         *        leave later layers out, and then has no logits for the chunk.
          * @return nullopt on execution failure; otherwise an engaged result whose
          *         pointer is null exactly when this participant has no logits.
          *         A successful PP follower publishes activations and completion,
@@ -4985,7 +4987,8 @@ namespace llaminar2
             const int32_t *sequence_lengths_device_override = nullptr,
             std::span<const int> request_real_lengths = {},
             std::optional<RemotePrefillTransactionGeometry>
-                remote_prefill_geometry = std::nullopt);
+                remote_prefill_geometry = std::nullopt,
+            int prompt_rows_after = 0);
 
         /**
          * @brief Execute a host-token rectangular batch under an explicit role.

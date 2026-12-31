@@ -18,6 +18,7 @@
 #include "../../tensors/Tensors.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -157,25 +158,46 @@ ParticipantForwardHooks DeepSeekV41Graph::makeForwardHooks()
     };
     hooks.add_final_norm = [this, stream](ComputeGraph &graph, TensorBase *, TensorBase *, const std::string &dependency, int rows, DeviceId device,
                                           BufferId, const int32_t *) {
-        return stream(graph, "final_norm", dependency, rows, headRows(rows), device, DeepSeekV41StreamStage::ReadHead{.norm = core_.modelFinalNorm()});
+        return stream(graph, "final_norm", dependency, rows, inputRows(core_.numLayers(), rows), device,
+                      DeepSeekV41StreamStage::ReadHead{.norm = core_.modelFinalNorm()});
     };
     return hooks;
 }
 
-int DeepSeekV41Graph::headRows(int chunk) const { return chunk; }
+int DeepSeekV41Graph::relevantPromptRowsAfter(int rows) const
+{
+    // Behind this many rows no layer after the last KV source has anything to compute, however long the prompt is.
+    const auto &model = *core_.config().deepseek_v41;
+    return std::min(rows, model.suffixInputs(model.lastKVSource() + 1, std::numeric_limits<int>::max()));
+}
 
-deepseek41::LayerRows DeepSeekV41Graph::rowsOf(int, int chunk) const { return {.chunk = chunk, .inputs = chunk, .queries = chunk}; }
+int DeepSeekV41Graph::inputRows(int layer, int chunk) const
+{
+    if (core_.config().compute_all_position_logits) return chunk;
+    return core_.config().deepseek_v41->chunkInputs(layer, chunk, core_.modelForwardInput().prompt_rows_after);
+}
+
+deepseek41::LayerRows DeepSeekV41Graph::rowsOf(int layer, int chunk) const
+{
+    return {.chunk = chunk, .inputs = inputRows(layer, chunk), .queries = inputRows(layer + 1, chunk)};
+}
 
 ComputeGraph DeepSeekV41Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
 {
     if (input.batch_size != 1) throw std::invalid_argument(std::string(modelCapabilitiesOf(kDeepSeekV41Architecture).single_request_message));
     if (input.execution_role != ForwardExecutionRole::MainInference || !input.token_ids || !input.position_ids || input.servingSeats().size())
         throw std::invalid_argument("DeepSeek-V4.1 forward needs one ordinary request with host tokens and positions");
-    return core_.buildForwardGraph(input, output, makeForwardHooks());
+    if (input.prompt_rows_after < 0 || (input.prompt_rows_after > 0 && core_.config().compute_all_position_logits))
+        throw std::invalid_argument("DeepSeek-V4.1 leaves rows out of a prompt chunk only when the head reads the last prompt row");
+    auto graph = core_.buildForwardGraph(input, output, makeForwardHooks());
+    output.without_head = input.prompt_rows_after > 0;
+    return graph;
 }
 
 ComputeGraph DeepSeekV41Graph::buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output)
 {
+    // A chunk with prompt rows behind it has no row for the head.
+    if (input.prompt_rows_after > 0) return core_.buildPartialForwardGraph(input, output, 0, core_.numLayers(), true, false, makeForwardHooks());
     return core_.buildFullForwardGraph(input, output, makeForwardHooks());
 }
 

@@ -96,6 +96,13 @@ public:
      * and including that source need every row, because the source compresses all of them.
      */
     int suffixInputs(int layer, int length) const noexcept;
+    /**
+     * @brief Rows of one prompt chunk that a layer must read for the logits of the last prompt token.
+     * @param layer A layer, or the layer count for the vocabulary head.
+     * @param rowsAfter Prompt rows that follow the chunk.
+     * @return Trailing rows of the chunk; 0 when the layer has nothing to do yet.
+     */
+    int chunkInputs(int layer, int chunk, int rowsAfter) const noexcept;
     /** @brief Context-proportional bytes of compressed KV and index keys for @p positions tokens. */
     std::uint64_t compressedStateBytes(std::uint64_t positions) const noexcept;
 

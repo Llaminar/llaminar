@@ -691,6 +691,14 @@ namespace llaminar2
         int token_offset = 0;
         int prefill_chunk_index = 0;       ///< Stable chunk ordinal for chunked graph-captured prefill.
         /**
+         * @brief Prompt rows that follow this prefill chunk, as far as the graph's extents depend on them.
+         *
+         * The caller promises that exactly these rows follow before anyone reads logits. 0 is always correct: the chunk then
+         * computes everything that a continuation at its end needs. The value is graph identity, so the orchestrator
+         * passes it through IGraphBuilder::relevantPromptRowsAfter() first.
+         */
+        int prompt_rows_after = 0;
+        /**
          * @brief Monotonic request generation for graph-native MoE sparse collectives.
          *
          * This scalar is published by @c OrchestrationRunner to every overlay
@@ -1122,6 +1130,8 @@ namespace llaminar2
         TensorBase *logits = nullptr; ///< Output logits [batch_size * seq_len, vocab_size]
         TensorBase *hidden = nullptr; ///< Optional: final hidden states
         ForwardExecutionProvenance execution; ///< Ordering owner for this invocation's outputs.
+        /** @brief The builder left the vocabulary head out, because ForwardInput::prompt_rows_after gives it no row to read. */
+        bool without_head = false;
 
         virtual ~ForwardOutput() = default;
     };
@@ -1216,6 +1226,17 @@ namespace llaminar2
         virtual void bindReadAheadNativeResources(std::shared_ptr<ReadAheadNativeResourceFamily> resources)
         {if(resources)throw std::logic_error("Graph builder has no selected read-ahead construction policy");}
 
+
+        /**
+         * @brief Reduce the number of prompt rows behind a chunk to what this model's extents depend on.
+         * @param rows Rows of the prompt that follow the chunk.
+         * @return 0 for a model that computes every row of every chunk; distinct results select distinct graphs.
+         */
+        virtual int relevantPromptRowsAfter(int rows) const
+        {
+            (void)rows;
+            return 0;
+        }
 
         /**
          * @brief Attach model-specific retained state before cache admission or prefix layout queries.
