@@ -425,7 +425,7 @@ vllm:kv_cache_usage_perc{model_name="Qwen4"} 0.425
             self.assertAlmostEqual(eff["tool_efficiency"]["tool_calls_per_minute"], 24.0, places=2)
             self.assertAlmostEqual(eff["tool_efficiency"]["agg_output_tok_s"], 40.0, places=2)
 
-    def _run_tool_prefix_stub(self, *, merged_cache_works: bool, seat1_thrash: bool = False):
+    def _run_tool_prefix_stub(self, *, merged_cache_mode: str = "full", seat1_thrash: bool = False):
         import asyncio
 
         call_counter = [0]
@@ -460,22 +460,30 @@ vllm:kv_cache_usage_perc{model_name="Qwen4"} 0.425
                 user_text = msgs[1]["content"] if len(msgs) > 1 else ""
                 is_probe = "Seat 101" in user_text
                 is_seat1 = "Seat 1 " in user_text
-                # Detect merged multi-step message (assistant with >=2 tool_calls)
+                # Count tool result messages to track step index identically in interleaved & merged modes.
+                tool_results = sum(1 for m in msgs if m.get("role") == "tool")
                 has_merged = any(
                     m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) >= 2
                     for m in msgs
                 )
-                prompt_tok = 900 + (n_msgs - 2) * 200
+                base_prompt = 1950
+                step_delta = 700
+                prompt_tok = base_prompt + tool_results * step_delta
+                prev_prompt = base_prompt + max(0, tool_results - 1) * step_delta
                 if is_probe:
-                    cached_tok = 720
-                elif n_msgs <= 2:
+                    cached_tok = 1500
+                elif tool_results == 0:
                     cached_tok = 0
-                elif has_merged and not merged_cache_works:
+                elif has_merged and merged_cache_mode == "none":
                     cached_tok = 0
+                elif has_merged and merged_cache_mode == "frozen_prefix":
+                    # Realistic PR #150 failure: static system+user stays cached (>50% total),
+                    # but merged tool steps add ZERO incremental cached tokens (0% step_inc!).
+                    cached_tok = base_prompt
                 elif seat1_thrash and is_seat1:
                     cached_tok = 0
                 else:
-                    cached_tok = int(prompt_tok * 0.78)
+                    cached_tok = prev_prompt
 
                 cid = f"call_{call_counter[0]:016x}_0"
                 chunks = [
@@ -560,22 +568,57 @@ vllm:kv_cache_usage_perc{model_name="Qwen4"} 0.425
             t.join(timeout=2.0)
 
     def test_tool_prefix_cache_passes_and_catches_pr150_and_thrashing(self):
-        ok = self._run_tool_prefix_stub(merged_cache_works=True)
+        ok = self._run_tool_prefix_stub(merged_cache_mode="full")
         self.assertTrue(ok["passed"], ok["failures"])
         self.assertTrue(ok["merged_prefix_cache_preserved"])
         self.assertGreaterEqual(ok["interleaved_continuation_hit_rate"], 0.70)
         self.assertGreaterEqual(ok["merged_continuation_hit_rate"], 0.70)
+        self.assertEqual(ok["interleaved_incremental_step_cache_rate"], 1.0)
+        self.assertEqual(ok["merged_incremental_step_cache_rate"], 1.0)
         self.assertGreaterEqual(ok["shared_prefix_hit_rate"], 0.70)
         self.assertEqual(ok["merged"]["step_scoped_id_rate"], 1.0)
 
-        pr150_bug = self._run_tool_prefix_stub(merged_cache_works=False)
-        self.assertFalse(pr150_bug["passed"])
-        self.assertFalse(pr150_bug["merged_prefix_cache_preserved"])
-        self.assertTrue(any("PR #150 pattern" in f for f in pr150_bug["failures"]), pr150_bug["failures"])
+        # Case 1: full miss on merged steps
+        pr150_zero = self._run_tool_prefix_stub(merged_cache_mode="none")
+        self.assertFalse(pr150_zero["passed"])
+        self.assertFalse(pr150_zero["merged_prefix_cache_preserved"])
+        self.assertEqual(pr150_zero["merged_incremental_step_cache_rate"], 0.0)
+        self.assertTrue(any("PR #150 pattern" in f for f in pr150_zero["failures"]), pr150_zero["failures"])
 
-        thrash = self._run_tool_prefix_stub(merged_cache_works=True, seat1_thrash=True)
+        # Case 2: realistic Qwen4/PR #150 pattern where static system+user prefix stays cached (>50% total)
+        # while merged tool turns add 0 incremental cached tokens!
+        pr150_frozen = self._run_tool_prefix_stub(merged_cache_mode="frozen_prefix")
+        self.assertGreater(pr150_frozen["merged_continuation_hit_rate"], 0.50)
+        self.assertEqual(pr150_frozen["merged_incremental_step_cache_rate"], 0.0)
+        self.assertFalse(pr150_frozen["passed"])
+        self.assertFalse(pr150_frozen["merged_prefix_cache_preserved"])
+        self.assertTrue(any("PR #150 pattern" in f for f in pr150_frozen["failures"]), pr150_frozen["failures"])
+
+        thrash = self._run_tool_prefix_stub(merged_cache_mode="full", seat1_thrash=True)
         self.assertFalse(thrash["passed"])
         self.assertTrue(any("cross-seat prefix-cache thrashing" in f for f in thrash["failures"]), thrash["failures"])
+
+    def test_parse_args_accepts_dash_prefixed_extra_args(self):
+        args = bsb.parse_args(
+            [
+                "--binary",
+                "/tmp/llaminar2",
+                "--model",
+                "/tmp/model.gguf",
+                "--server-extra-args",
+                "--kv-cache-precision q8_1 --ngram-storage mmap",
+                "--mtp-extra-args",
+                "--mtp",
+                "--no-mtp-extra-args",
+                "--prefix-cache",
+                "--tool-prefix-max-tokens",
+                "1024",
+            ]
+        )
+        self.assertEqual(args.server_extra_args, "--kv-cache-precision q8_1 --ngram-storage mmap")
+        self.assertEqual(args.mtp_extra_args, "--mtp")
+        self.assertEqual(args.no_mtp_extra_args, "--prefix-cache")
+        self.assertEqual(args.tool_prefix_max_tokens, 1024)
 
     def test_compare_reports_vllm_vs_llaminar(self):
         with tempfile.TemporaryDirectory() as td:

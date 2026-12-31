@@ -1805,13 +1805,37 @@ async def _run_tool_prefix_mode(
     cont_cached = sum(st["cached_tokens"] for st in cont_steps)
     cont_hit_rate = round(cont_cached / cont_prompt, 4) if cont_prompt > 0 else 0.0
 
-    # Per-seat continuation hit rate detects cross-seat prefix-cache eviction / thrashing!
+    # Step-over-step incremental caching for steps >= 3: measures what fraction of
+    # prior tool-turn prompt growth was actually cached on the next turn.
+    # Invariant to static system-prompt length: catches PR #150 collapsed tool-step
+    # breaks (where cached_tokens freezes at system+user -> 0.0% incremental reuse)
+    # even when the static system+user prefix alone exceeds 50% of total tokens.
+    inc_added_prompt = 0
+    inc_added_cached = 0
+    for idx in range(2, len(step_summaries)):
+        prev_growth = max(0, step_summaries[idx - 1]["prompt_tokens"] - step_summaries[idx - 2]["prompt_tokens"])
+        cache_growth = max(0, step_summaries[idx]["cached_tokens"] - step_summaries[idx - 1]["cached_tokens"])
+        inc_added_prompt += prev_growth
+        inc_added_cached += min(prev_growth, cache_growth) if prev_growth > 0 else 0
+    inc_step_cache_rate = round(inc_added_cached / inc_added_prompt, 4) if inc_added_prompt > 0 else 0.0
+
+    # Per-seat continuation & incremental step hit rates detect cross-seat cache thrashing!
     per_seat_cont_rates: List[float] = []
+    per_seat_inc_rates: List[float] = []
     for s in range(seats):
         s_rows = [row for row in seat_step_rows[s] if row["step"] >= cont_start]
         sp = sum(row["prompt_tokens"] for row in s_rows)
         sc = sum(row["cached_tokens"] for row in s_rows)
         per_seat_cont_rates.append(round(sc / sp, 4) if sp > 0 else 0.0)
+        s_all = seat_step_rows[s]
+        s_inc_p = 0
+        s_inc_c = 0
+        for idx in range(2, len(s_all)):
+            pg = max(0, s_all[idx - 1]["prompt_tokens"] - s_all[idx - 2]["prompt_tokens"])
+            cg = max(0, s_all[idx]["cached_tokens"] - s_all[idx - 1]["cached_tokens"])
+            s_inc_p += pg
+            s_inc_c += min(pg, cg) if pg > 0 else 0
+        per_seat_inc_rates.append(round(s_inc_c / s_inc_p, 4) if s_inc_p > 0 else 0.0)
 
     step2_ttft = step_summaries[1]["ttft_ms"]["p50"] if len(step_summaries) >= 2 else 0.0
     last_ttft = step_summaries[-1]["ttft_ms"]["p50"] if step_summaries else 0.0
@@ -1830,9 +1854,15 @@ async def _run_tool_prefix_mode(
         "continuation_prompt_tokens": cont_prompt,
         "continuation_cached_tokens": cont_cached,
         "continuation_cache_hit_rate": cont_hit_rate,
+        "incremental_step_prompt_tokens": inc_added_prompt,
+        "incremental_step_cached_tokens": inc_added_cached,
+        "incremental_step_cache_rate": inc_step_cache_rate,
         "per_seat_continuation_hit_rates": per_seat_cont_rates,
         "min_seat_continuation_hit_rate": min(per_seat_cont_rates) if per_seat_cont_rates else 0.0,
         "max_seat_continuation_hit_rate": max(per_seat_cont_rates) if per_seat_cont_rates else 0.0,
+        "per_seat_incremental_step_rates": per_seat_inc_rates,
+        "min_seat_incremental_step_rate": min(per_seat_inc_rates) if per_seat_inc_rates else 0.0,
+        "max_seat_incremental_step_rate": max(per_seat_inc_rates) if per_seat_inc_rates else 0.0,
         "ttft_growth_ratio_last_vs_step2": ttft_growth_ratio,
         "tool_calls_expected": total_calls_expected,
         "tool_calls_emitted": total_calls_emitted,
@@ -1863,7 +1893,7 @@ async def run_tool_prefix_cache_suite(
     """Verify multi-seat tool-calling efficiency and prefix-cache continuity (interleaved + merged)."""
     seats = args.tool_prefix_seats if args.tool_prefix_seats > 0 else (max(2, min(parallel, 4)) if parallel >= 2 else 1)
     steps = max(3, int(args.tool_prefix_steps))
-    max_tokens = 256
+    max_tokens = max(64, int(getattr(args, "tool_prefix_max_tokens", 1024)))
     tools = build_tool_prefix_tools()
     run_salt = f"r{int(time.time()) % 100000}"
 
@@ -1878,6 +1908,8 @@ async def run_tool_prefix_cache_suite(
 
     inter_hit = interleaved["continuation_cache_hit_rate"]
     merged_hit = merged["continuation_cache_hit_rate"]
+    inter_inc = interleaved["incremental_step_cache_rate"]
+    merged_inc = merged["incremental_step_cache_rate"]
     merged_vs_inter = round(merged_hit / inter_hit, 3) if inter_hit > 0.0 else 0.0
 
     failures: List[str] = []
@@ -1896,6 +1928,11 @@ async def run_tool_prefix_cache_suite(
             f"interleaved continuation_cache_hit_rate={inter_hit*100:.1f}% "
             f"< {args.min_tool_prefix_reuse*100:.1f}%"
         )
+    if inter_inc < args.min_tool_prefix_reuse:
+        failures.append(
+            f"interleaved incremental_step_cache_rate={inter_inc*100:.1f}% "
+            f"< {args.min_tool_prefix_reuse*100:.1f}% (tool steps not incrementally cached)"
+        )
     if seats >= 2 and args.min_tool_prefix_reuse > 0.0:
         min_seat_floor = min(0.25, args.min_tool_prefix_reuse * 0.5)
         if interleaved["min_seat_continuation_hit_rate"] < min_seat_floor:
@@ -1903,11 +1940,18 @@ async def run_tool_prefix_cache_suite(
                 f"cross-seat prefix-cache thrashing detected: min_seat_hit={interleaved['min_seat_continuation_hit_rate']*100:.1f}% "
                 f"< {min_seat_floor*100:.1f}% (max={interleaved['max_seat_continuation_hit_rate']*100:.1f}%)"
             )
-    if merged_hit < args.min_merged_tool_prefix_reuse:
+    merged_preserved = (
+        merged_hit >= args.min_merged_tool_prefix_reuse
+        and merged_inc >= args.min_merged_tool_prefix_reuse
+    )
+    if not merged_preserved:
         failures.append(
             f"merged multi-step tool-call prefix cache miss (PR #150 pattern): "
-            f"merged_hit={merged_hit*100:.1f}% < {args.min_merged_tool_prefix_reuse*100:.1f}% "
-            f"(interleaved={inter_hit*100:.1f}%, step_scoped_id_rate={merged['step_scoped_id_rate']*100:.1f}%)"
+            f"merged_hit={merged_hit*100:.1f}%, merged_step_inc={merged_inc*100:.1f}% "
+            f"< {args.min_merged_tool_prefix_reuse*100:.1f}% "
+            f"(interleaved_hit={inter_hit*100:.1f}%, interleaved_step_inc={inter_inc*100:.1f}%, "
+            f"step_scoped_id_rate={merged['step_scoped_id_rate']*100:.1f}%, "
+            f"ttft_growth={merged['ttft_growth_ratio_last_vs_step2']:.2f}x vs {interleaved['ttft_growth_ratio_last_vs_step2']:.2f}x)"
         )
 
     probe = interleaved.get("shared_prefix_probe") or {}
@@ -1920,9 +1964,11 @@ async def run_tool_prefix_cache_suite(
         "min_tool_emission_rate": args.min_tool_emission_rate,
         "interleaved_continuation_hit_rate": inter_hit,
         "merged_continuation_hit_rate": merged_hit,
+        "interleaved_incremental_step_cache_rate": inter_inc,
+        "merged_incremental_step_cache_rate": merged_inc,
         "merged_vs_interleaved_cache_ratio": merged_vs_inter,
         "shared_prefix_hit_rate": probe.get("cache_hit_rate", 0.0),
-        "merged_prefix_cache_preserved": merged_hit >= args.min_merged_tool_prefix_reuse,
+        "merged_prefix_cache_preserved": merged_preserved,
         "failures": failures,
         "interleaved": interleaved,
         "merged": merged,
@@ -2454,8 +2500,10 @@ def print_summary(report: Dict[str, Any]) -> None:
         print(
             f"\n[5] TOOL-CALLING & PREFIX-CACHE EFFICIENCY (seats={tp['seats']}, steps={tp['steps']}): "
             f"{'PASS' if tp['passed'] else 'FAIL'} "
-            f"(interleaved_hit={tp['interleaved_continuation_hit_rate']*100:.1f}%, "
-            f"merged_hit={tp['merged_continuation_hit_rate']*100:.1f}%, "
+            f"(interleaved_hit={tp['interleaved_continuation_hit_rate']*100:.1f}% "
+            f"[step_inc={tp.get('interleaved_incremental_step_cache_rate', 0.0)*100:.1f}%], "
+            f"merged_hit={tp['merged_continuation_hit_rate']*100:.1f}% "
+            f"[step_inc={tp.get('merged_incremental_step_cache_rate', 0.0)*100:.1f}%], "
             f"shared_probe={tp['shared_prefix_hit_rate']*100:.1f}%, "
             f"merged_preserved={tp['merged_prefix_cache_preserved']})"
         )
@@ -2463,6 +2511,7 @@ def print_summary(report: Dict[str, Any]) -> None:
             m = tp.get(mname) or {}
             print(
                 f"  [{mname:11s}] cont_hit={m.get('continuation_cache_hit_rate', 0.0)*100:5.1f}% "
+                f"step_inc={m.get('incremental_step_cache_rate', 0.0)*100:5.1f}% "
                 f"(seats min={m.get('min_seat_continuation_hit_rate', 0.0)*100:4.1f}% / "
                 f"max={m.get('max_seat_continuation_hit_rate', 0.0)*100:4.1f}%) | "
                 f"tool_emit={m.get('tool_call_emission_rate', 0.0)*100:5.1f}% "
@@ -2589,6 +2638,10 @@ def compare_reports(base_path: Path, cand_path: Path) -> Dict[str, Any]:
             f"{ct['merged_continuation_hit_rate']*100:5.1f}%"
         )
         print(
+            f"  Merged step inc      : {bt.get('merged_incremental_step_cache_rate', 0.0)*100:5.1f}% -> "
+            f"{ct.get('merged_incremental_step_cache_rate', 0.0)*100:5.1f}%"
+        )
+        print(
             f"  Shared-prefix probe  : {bt['shared_prefix_hit_rate']*100:5.1f}% -> "
             f"{ct['shared_prefix_hit_rate']*100:5.1f}%"
         )
@@ -2620,6 +2673,23 @@ def compare_reports(base_path: Path, cand_path: Path) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 def parse_int_list(raw: str) -> List[int]:
     return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+
+def _normalize_dash_value_flags(argv: Sequence[str]) -> List[str]:
+    """Allow `--server-extra-args "--foo"` without requiring `=` when the value starts with `-`."""
+    dash_value_flags = {"--server-extra-args", "--mtp-extra-args", "--no-mtp-extra-args"}
+    out: List[str] = []
+    i = 0
+    raw = list(argv)
+    while i < len(raw):
+        tok = raw[i]
+        if tok in dash_value_flags and i + 1 < len(raw):
+            out.append(f"{tok}={raw[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -2684,6 +2754,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                    help="Concurrent seats for tool_prefix_cache suite (default: max(2, min(parallel, 4)) when parallel>=2).")
     p.add_argument("--tool-prefix-steps", type=int, default=4,
                    help="Sequential tool-call turns per seat in tool_prefix_cache (default: 4, min 3).")
+    p.add_argument("--tool-prefix-max-tokens", type=int, default=1024,
+                   help="Max output tokens per tool-call turn in tool_prefix_cache (default: 1024; generous for thinking models).")
     p.add_argument("--min-tool-prefix-reuse", type=float, default=0.50,
                    help="Minimum continuation prefix-cache hit rate required for interleaved tool steps (default: 0.50).")
     p.add_argument("--min-merged-tool-prefix-reuse", type=float, default=0.50,
@@ -2713,7 +2785,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--opencode-output-dir", type=Path, default=None,
                    help="Output directory for raw OpenCode artifacts (default: <log-dir>/opencode_stress_<ts>).")
 
-    args = p.parse_args(argv)
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    args = p.parse_args(_normalize_dash_value_flags(raw_argv))
     if args.compare_json:
         return args
     if not args.base_url and not (args.binary and args.model):
