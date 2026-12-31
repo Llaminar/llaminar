@@ -33,11 +33,11 @@ struct PostGridImage
     DenseTask dense[kPostWaves][kPostDensePerWave];
 };
 
-template <class G> struct PostScratch
+template <class G, bool Chunk> struct PostScratch
 {
     union
     {
-        DenseScratch<(G::hidden > G::expertWidth ? G::hidden : G::expertWidth)> dense;
+        DenseScratch<(G::hidden > G::expertWidth ? G::hidden : G::expertWidth), Chunk> dense;
         double sums[kWarps];
         struct
         {
@@ -72,7 +72,7 @@ template <class G> __device__ __forceinline__ llaminar2::cuda::moe::ResidentDeco
  * @brief Select the routes of one row, publish their weights and look up who holds them, or enter the row into the sets; one block.
  * @details Score s = sqrt(softplus(logit)); the bias only takes part in the choice. Higher s + bias first, then the lower expert.
  */
-template <class G, bool Chunk> __device__ __forceinline__ void dispatchTile(const PostGridArguments &a, int row, PostScratch<G> &scratch)
+template <class G, bool Chunk> __device__ __forceinline__ void dispatchTile(const PostGridArguments &a, int row, PostScratch<G, Chunk> &scratch)
 {
     auto &s = scratch.route;
     const float *const logits = atRow(a.routerLogits, row, G::experts);
@@ -213,7 +213,7 @@ template <class G> inline constexpr int kPostRowTiles = G::routes * G::expertWid
 template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PostGrid(const __grid_constant__ PostGridImage image)
 {
     const PostGridArguments &a = image.a;
-    __shared__ PostScratch<G> scratch;
+    auto &scratch = gridScratch<PostScratch<G, Chunk>>();
     auto grid = cooperative_groups::this_grid();
     const LiveSpan span = liveSpan<Chunk>(a.extents);
     const RowRange rows{span.firstInput(), span.inputs};
@@ -271,7 +271,8 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
             break;
         case PostWave::GateUp:
             if constexpr (Chunk)
-                expertTiles(G::expertWidth / 32, [&](const ExpertTile &tile, int column) { expertGateUpTile<G>(a, scratch.experts.held, tile, column * 32, scratch.experts.tile); });
+                expertTiles((G::expertWidth + kGateColumns - 1) / kGateColumns,
+                            [&](const ExpertTile &tile, int column) { expertGateUpTile<G>(a, scratch.experts.held, tile, column * kGateColumns, scratch.experts.tile); });
             else
             {
                 __syncthreads(); // The dense tiles of this block have left the shared memory.
@@ -280,8 +281,8 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
             break;
         case PostWave::Down:
             if constexpr (Chunk)
-                expertTiles(G::hidden / kExpertTileColumns,
-                            [&](const ExpertTile &tile, int column) { expertDownTile<G>(a, scratch.experts.held, tile, column * kExpertTileColumns, scratch.experts.tile); });
+                expertTiles((G::hidden + kDownColumns - 1) / kDownColumns,
+                            [&](const ExpertTile &tile, int column) { expertDownTile<G>(a, scratch.experts.held, tile, column * kDownColumns, scratch.experts.tile); });
             else forBlockTiles(G::routes * G::hidden / 32, [&](unsigned tile) { downTile<G>(a, tile, scratch.partial); });
             break;
         default: break;

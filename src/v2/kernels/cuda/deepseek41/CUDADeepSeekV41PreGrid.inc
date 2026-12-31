@@ -37,9 +37,9 @@ template <class G> std::unique_ptr<const IGridProgram> preGridProgram(DeviceId d
     const auto image = preGridImage<G>(a);
     const auto make = [&]<PreGridKind Kind, bool Engram>() -> std::unique_ptr<const IGridProgram> {
         const bool chunk = a.extents.chunk;
-        return std::make_unique<const CooperativeGrid<PreGridImage>>(device, chunk ? &deepSeekV41PreGrid<G, Kind, Engram, true> : &deepSeekV41PreGrid<G, Kind, Engram, false>, image,
-                                                                     LaunchWork{.denseTiles = widestDenseWave(image.dense), .denseRows = chunk ? kDenseRows<true> : 1,
-                                                                                .rowTiles = kPreRowTiles<G, Kind == PreGridKind::Head>});
+        return std::make_unique<const CooperativeGrid<PreGridImage>>(device, chunk ? &deepSeekV41PreGrid<G, Kind, Engram, true> : &deepSeekV41PreGrid<G, Kind, Engram, false>,
+                                                                     chunk ? sizeof(PreScratch<G, true>) : sizeof(PreScratch<G, false>), image,
+                                                                     chunk ? denseWork<true>(image.dense, kPreRowTiles<G, Kind == PreGridKind::Head>) : denseWork<false>(image.dense, kPreRowTiles<G, Kind == PreGridKind::Head>));
     };
     switch (a.kind)
     {

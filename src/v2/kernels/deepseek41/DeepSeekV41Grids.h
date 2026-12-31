@@ -172,10 +172,12 @@ struct SelectionScratch
     static constexpr int kMaxGrid = 1024, kDigits = 4, kBins = 256;
     static constexpr int kWordsPerJob = kDigits * kBins + 2 * kMaxGrid, kWords = 2 * kWordsPerJob;
 };
+/** @return Elements from the attention weights of one head to those of the next: whole vectors of four. */
+DSV4_HD constexpr int attentionWeightStride(int window, int topK) noexcept { return (window + topK + 3) / 4 * 4; }
 /** @return Elements of the attention weight scratch of one row. */
-constexpr std::size_t attentionWeightElements(int heads, int window, int topK) noexcept
+DSV4_HD constexpr std::size_t attentionWeightElements(int heads, int window, int topK) noexcept
 {
-    return static_cast<std::size_t>(heads) * static_cast<std::size_t>(window + topK);
+    return static_cast<std::size_t>(heads) * static_cast<std::size_t>(attentionWeightStride(window, topK));
 }
 
 /** @brief Every operand of one pre grid. All pointers are device addresses. */

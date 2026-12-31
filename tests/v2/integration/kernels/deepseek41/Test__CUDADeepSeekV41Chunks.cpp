@@ -8,6 +8,7 @@
  */
 #include "DeepSeekV41GridFixture.h"
 
+#include <cstdlib>
 #include <iostream>
 
 using namespace llaminar2;
@@ -46,11 +47,37 @@ template <class T> void advance(T *&pointer, int row, std::size_t width)
 {
     if (pointer) pointer += static_cast<std::size_t>(row) * width;
 }
-/** @brief The decode grid's view of one row of a chunk. */
-template <class G> PreGridArguments rowOf(PreGridArguments a, int r)
+using Snapshot = std::map<std::string, std::vector<std::uint8_t>>;
+/** @brief Largest difference of FP32 rows [from, to), relative to the largest value of each row. */
+double distance(const Snapshot &actual, const Snapshot &expected, const std::string &name, std::size_t columns, int from, int to)
+{
+    const auto *a = reinterpret_cast<const float *>(actual.at(name).data()), *b = reinterpret_cast<const float *>(expected.at(name).data());
+    double worst = 0;
+    for (int row = from; row < to; ++row)
+    {
+        double top = 1e-30, step = 0;
+        for (std::size_t i = row * columns; i < (row + 1) * columns; ++i)
+        {
+            top = std::max(top, std::abs(static_cast<double>(b[i])));
+            step = std::max(step, std::abs(static_cast<double>(a[i]) - b[i]));
+        }
+        worst = std::max(worst, step / top);
+    }
+    return worst;
+}
+/**
+ * @brief Extents of row @p r alone: of a decode step, or of a chunk of one row when @p one points to a one.
+ * @details BF16 products run on the tensor cores for a chunk and with FP32 instructions for a step, where a tile has a single row. The two
+ * round differently, so the exact reference of a BF16 chunk is a chunk of one row, and a step has a tolerance. All other arithmetic is one.
+ */
+LiveExtents rowExtents(const LiveExtents &a, int r, const std::int32_t *one) { return {.position = a.position + r, .rows = one, .capacity = 1, .chunk = one != nullptr}; }
+constexpr double kDenseTolerance = 1e-6; ///< Of one dense product whose input is the same.
+
+/** @brief The view that a grid of one row has of row @p r of a chunk. */
+template <class G> PreGridArguments rowOf(PreGridArguments a, int r, const std::int32_t *one = nullptr)
 {
     constexpr std::size_t kHidden = G::hidden, kWidth = G::heads * G::headDim, kLow = G::outputGroups * G::outputRank;
-    a.extents = {.position = a.extents.position + r, .capacity = 1};
+    a.extents = rowExtents(a.extents, r, one);
     advance(a.prologue.embedding, r, kHidden); advance(a.prologue.slots, r, G::routes * kHidden); advance(a.prologue.routeWeights, r, G::routes);
     advance(a.prologue.shared, r, kHidden); advance(a.prologue.post, r, 4); advance(a.prologue.comb, r, 16);
     advance(a.trunk, r, 4 * kHidden); advance(a.normalized, r, kHidden);
@@ -64,7 +91,33 @@ template <class G> PreGridArguments rowOf(PreGridArguments a, int r)
     return a;
 }
 
-template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int poolRows)
+/** @brief Time one grid on the device; with DEEPSEEK41_WAVES also what instrumented waves left behind the size word. */
+void timeGrid(GridFixture &f, const IGridProgram &program, int rows, const std::map<std::string, std::vector<std::uint8_t>> &before)
+{
+    cudaEvent_t start, stop;
+    cudaOk(cudaEventCreate(&start));
+    cudaOk(cudaEventCreate(&stop));
+    std::vector<float> times;
+    for (int repeat = 0; repeat < 15; ++repeat)
+    {
+        if (repeat < 5) f.restore(before);
+        cudaOk(cudaEventRecord(start, f.stream));
+        program.record(f.stream, rows);
+        cudaOk(cudaEventRecord(stop, f.stream));
+        cudaOk(cudaEventSynchronize(stop));
+        cudaOk(cudaEventElapsedTime(&times.emplace_back(), start, stop));
+    }
+    std::ranges::sort(times);
+    std::cout << "    time " << times[7] << " ms";
+    const auto waves = f.read<std::uint64_t>("blocks");
+    if (std::getenv("DEEPSEEK41_WAVES"))
+        for (std::size_t w = 5, last = 4; w < waves.size(); ++w)
+            if (waves[w] != 0xa5a5a5a5a5a5a5a5ull) std::cout << " | " << w - 4 << ": " << static_cast<double>(waves[w] - waves[std::exchange(last, w)]) * 1e-6;
+    std::cout << "\n";
+}
+
+/** @param timed Only time the chunk grid. */
+template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int poolRows, bool timed = false)
 {
     SCOPED_TRACE(std::string(c.name) + ", rows " + std::to_string(c.rows) + " from " + std::to_string(c.first) + ", " + tensorTypeName(dense));
     GridFixture f(1000 + static_cast<unsigned>(c.rows * 7 + c.first));
@@ -76,8 +129,9 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
     a.kind = c.kind;
     a.normEps = a.hcEps = 1e-6f;
     a.sinkhornIters = 20;
+    const std::int32_t *const one = f.upload("one", std::vector<std::int32_t>{1});
     a.extents = {.position = f.upload("position", positions), .rows = f.upload("rows", std::vector{c.rows}), .rowsAfter = f.upload("rows_after", std::vector{c.rowsAfter}),
-                 .capacity = c.rows + 3, .inputLimit = c.queryLimit && !owns ? c.queryLimit + G::window - 1 : 0, .queryLimit = c.queryLimit, .chunk = true};
+                 .blocks = f.buffer<std::int32_t>("blocks", 64), .capacity = c.rows + 3, .inputLimit = c.queryLimit && !owns ? c.queryLimit + G::window - 1 : 0, .queryLimit = c.queryLimit, .chunk = true};
     if (head) a.extents.inputLimit = a.extents.queryLimit = 1;
     const int inputs = trailingRows(a.extents.inputLimit, c.rows, c.rowsAfter), queries = trailingRows(a.extents.queryLimit, c.rows, c.rowsAfter);
     ASSERT_GT(inputs, 0);
@@ -185,10 +239,11 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
                 std::vector<std::int32_t> candidates(R * G::candidateBlocks, -1);
                 for (int r = 0; r < c.rows && c.use == CandidateUse::Restrict; ++r)
                 {
-                    // Every second block and the newest one; every row has its own.
+                    // Every block while they fit, as a selection leaves them; then every second one and the newest one, different for every row.
                     const int blocks = (c.first + r + 1 + G::candidateBlockSize - 1) / G::candidateBlockSize;
                     int used = 0;
-                    for (int b = (blocks + r) % 2; b < blocks && used < G::candidateBlocks; b += blocks > G::candidateBlocks ? 2 : 1) candidates[r * G::candidateBlocks + used++] = b;
+                    const bool fits = blocks <= G::candidateBlocks;
+                    for (int b = fits ? 0 : (blocks + r) % 2; b < blocks && used < G::candidateBlocks; b += fits ? 1 : 2) candidates[r * G::candidateBlocks + used++] = b;
                     if (!used) used = 1;
                     candidates[r * G::candidateBlocks + used - 1] = blocks - 1;
                 }
@@ -216,10 +271,21 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
 
     const auto geometry = admitGridGeometry(GridShape::of<G>());
     const auto before = f.snapshot();
-    for (int r = c.rows - inputs; r < c.rows; ++r) preparePreGrid(DeviceId::cuda(0), geometry, rowOf<G>(a, r))->record(f.stream);
-    cudaOk(cudaStreamSynchronize(f.stream));
-    const auto expected = f.snapshot();
-    f.restore(before);
+    if (timed)
+    {
+        timeGrid(f, *preparePreGrid(DeviceId::cuda(0), geometry, a), inputs, before);
+        std::cout << "    decode";
+        return timeGrid(f, *preparePreGrid(DeviceId::cuda(0), geometry, rowOf<G>(a, 0)), 1, before);
+    }
+    const auto rowByRow = [&](const std::int32_t *one) {
+        f.restore(before);
+        for (int r = c.rows - inputs; r < c.rows; ++r) preparePreGrid(DeviceId::cuda(0), geometry, rowOf<G>(a, r, one))->record(f.stream);
+        cudaOk(cudaStreamSynchronize(f.stream));
+        auto rows = f.snapshot();
+        f.restore(before);
+        return rows;
+    };
+    const auto expected = rowByRow(dense == TensorType::BF16 ? one : nullptr);
     const auto program = preparePreGrid(DeviceId::cuda(0), geometry, a);
     const auto resources = program->resources();
     EXPECT_EQ(resources.privateBytes, 0u);
@@ -227,6 +293,7 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
               << " blocks, " << resources.registers << " registers, " << resources.sharedBytes << " shared bytes\n";
     f.run(*program, inputs);
     const auto actual = f.snapshot();
+    EXPECT_EQ(f.read<std::int32_t>("blocks").front(), program->work().blocks(inputs));
 
     const int firstInput = c.rows - inputs, firstQuery = c.rows - queries;
     expectRows(actual, expected, "trunk", 16 * kHidden, 0, c.rows);
@@ -256,6 +323,18 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
             expectRows(actual, expected, "carry_score", 4 * G::headDim, 0, 1);
         }
     }
+    if (dense == TensorType::BF16 && !head && queries)
+    {
+        const auto step = rowByRow(nullptr);
+        // The projection of n-gram rows is a dense product in front of the stream read.
+        if (!c.engram)
+        {
+            expectRows(step, expected, "normalized", 4 * kHidden, 0, c.rows);
+            const double low = distance(step, expected, "query_low", G::queryRank, firstQuery, c.rows);
+            std::cout << "    decode against prefill: query_low " << low << "\n";
+            EXPECT_LT(low, kDenseTolerance);
+        }
+    }
     f.expectGuards();
     for (int repeat = 0; repeat < 2; ++repeat)
     {
@@ -266,7 +345,7 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
 }
 
 enum class Routes { Mixed, Skewed };
-template <class G> void replayPostChunk(int rows, Routes routes, TensorType dense, int limit = 0, int rowsAfter = 0)
+template <class G> void replayPostChunk(int rows, Routes routes, TensorType dense, int limit = 0, int rowsAfter = 0, bool timed = false)
 {
     SCOPED_TRACE("post, rows " + std::to_string(rows) + ", " + tensorTypeName(dense));
     GridFixture f(static_cast<unsigned>(rows));
@@ -279,8 +358,9 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
     a.routedLimit = a.sharedLimit = 0.4f;
     std::vector<std::int32_t> positions(R);
     for (int r = 0; r < rows; ++r) positions[r] = 17 + r;
+    const std::int32_t *const one = f.upload("one", std::vector<std::int32_t>{1});
     a.extents = {.position = f.upload("position", positions), .rows = f.upload("rows", std::vector{rows}), .rowsAfter = f.upload("rows_after", std::vector{rowsAfter}),
-                 .capacity = rows + 5, .inputLimit = limit, .queryLimit = limit, .chunk = true};
+                 .blocks = f.buffer<std::int32_t>("blocks", 64), .capacity = rows + 5, .inputLimit = limit, .queryLimit = limit, .chunk = true};
     const int inputs = trailingRows(limit, rows, rowsAfter), firstRow = rows - inputs;
     a.trunk = f.upload("trunk", f.uniform(R * 4 * kHidden, 3));
     a.attention = f.upload("attention", f.uniform(R * kHidden));
@@ -321,19 +401,31 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
 
     const auto geometry = admitGridGeometry(GridShape::of<G>());
     const auto before = f.snapshot();
-    for (int r = firstRow; r < rows; ++r)
+    if (timed)
     {
-        auto one = a;
-        one.extents = {.position = a.extents.position + r, .capacity = 1};
-        advance(one.trunk, r, 4 * kHidden); advance(one.attention, r, kHidden); advance(one.attentionPost, r, 4); advance(one.attentionComb, r, 16); advance(one.normalized, r, kHidden);
-        advance(one.mixer.products, r, kMixStride); advance(one.mixer.pre, r, 4); advance(one.mixer.post, r, 4); advance(one.mixer.comb, r, 16);
-        advance(one.routerLogits, r, G::experts); advance(one.routeIds, r, kRoutes); advance(one.routeWeights, r, kRoutes); advance(one.slots, r, kRoutes * kHidden);
-        advance(one.sharedGateRow, r, kInner); advance(one.sharedUpRow, r, kInner); advance(one.shared, r, kHidden);
-        preparePostGrid(DeviceId::cuda(0), geometry, one)->record(f.stream);
+        timeGrid(f, *preparePostGrid(DeviceId::cuda(0), geometry, a), inputs, before);
+        a.extents = {.position = a.extents.position, .capacity = 1};
+        std::cout << "    decode";
+        return timeGrid(f, *preparePostGrid(DeviceId::cuda(0), geometry, a), 1, before);
     }
-    cudaOk(cudaStreamSynchronize(f.stream));
-    const auto expected = f.snapshot();
-    f.restore(before);
+    const auto rowByRow = [&](const std::int32_t *single) {
+        f.restore(before);
+        for (int r = firstRow; r < rows; ++r)
+        {
+            auto one = a;
+            one.extents = rowExtents(a.extents, r, single);
+            advance(one.trunk, r, 4 * kHidden); advance(one.attention, r, kHidden); advance(one.attentionPost, r, 4); advance(one.attentionComb, r, 16); advance(one.normalized, r, kHidden);
+            advance(one.mixer.products, r, kMixStride); advance(one.mixer.pre, r, 4); advance(one.mixer.post, r, 4); advance(one.mixer.comb, r, 16);
+            advance(one.routerLogits, r, G::experts); advance(one.routeIds, r, kRoutes); advance(one.routeWeights, r, kRoutes); advance(one.slots, r, kRoutes * kHidden);
+            advance(one.sharedGateRow, r, kInner); advance(one.sharedUpRow, r, kInner); advance(one.shared, r, kHidden);
+            preparePostGrid(DeviceId::cuda(0), geometry, one)->record(f.stream);
+        }
+        cudaOk(cudaStreamSynchronize(f.stream));
+        auto snapshot = f.snapshot();
+        f.restore(before);
+        return snapshot;
+    };
+    const auto expected = rowByRow(dense == TensorType::BF16 ? one : nullptr);
     const auto program = preparePostGrid(DeviceId::cuda(0), geometry, a);
     const auto resources = program->resources();
     EXPECT_EQ(resources.privateBytes, 0u);
@@ -359,6 +451,18 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
     }
     EXPECT_EQ(entry, inputs * G::routes);
     if (routes == Routes::Skewed) EXPECT_EQ(used, G::routes);
+    if (dense == TensorType::BF16)
+    {
+        const auto step = rowByRow(nullptr);
+        // The experts read the same stream, so their bytes stay.
+        for (const auto &[name, width] : std::initializer_list<std::pair<const char *, std::size_t>>{{"normalized", kHidden}, {"ids", kRoutes}, {"slots", kRoutes * kHidden}})
+            expectRows(step, expected, name, 4 * width, 0, rows);
+        const double logits = distance(step, expected, "logits", G::experts, firstRow, rows), shared = distance(step, expected, "shared", kHidden, firstRow, rows);
+        std::cout << "    decode against prefill: logits " << logits << ", shared " << shared << "\n";
+        EXPECT_LT(logits, kDenseTolerance);
+        // Three products behind each other.
+        EXPECT_LT(shared, 3 * kDenseTolerance);
+    }
     f.expectGuards();
     f.restore(before);
     f.run(*program, inputs);
@@ -413,3 +517,21 @@ TEST_P(CUDADeepSeekV41ReleaseChunks, PostGrids)
     for (const auto routes : {Routes::Mixed, Routes::Skewed}) replayPostChunk<ReleaseGeometry>(GetParam(), routes, TensorType::BF16);
 }
 INSTANTIATE_TEST_SUITE_P(Rows, CUDADeepSeekV41ReleaseChunks, ::testing::Values(1, 2, 63, 512, 513, 2048), [](const auto &info) { return "R" + std::to_string(info.param); });
+
+/** @brief Device time of every grid for the largest chunk of a release layer. */
+TEST(CUDADeepSeekV41Chunks, DISABLED_ReleaseGridTimes)
+{
+    using enum PreGridKind;
+    const char *rows = std::getenv("DEEPSEEK41_CHUNK");
+    const int R = rows ? std::atoi(rows) : 2048;
+    for (ChunkCase c : {ChunkCase{"window", Window, 0, 4096, R}, {"window, n-gram rows", Window, 0, 4096, R, true}, {"source", Source, 2, 4096, R},
+                        {"source of candidates", Source, 1, 4096, R, false, false, CandidateUse::Publish}, {"selection", Select, 1, 4096, R, false, false, CandidateUse::Restrict},
+                        {"reuse", Reuse, 2, 4096, R}})
+    {
+        c.scoreRows = c.attentionRows = 512;
+        std::cout << "  " << c.name << ", rows " << R << "\n";
+        replayPreChunk<ReleaseGeometry>(c, TensorType::BF16, 8192, true);
+    }
+    std::cout << "  post, rows " << R << "\n";
+    replayPostChunk<ReleaseGeometry>(R, Routes::Mixed, TensorType::BF16, 0, 0, true);
+}

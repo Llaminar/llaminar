@@ -11616,6 +11616,7 @@ if(HAVE_CUDA)
             "StagesBF16C1;Models/*EveryRowMatchesTheCPUEngine/BF16_C1" "StagesBF16C8;Models/*EveryRowMatchesTheCPUEngine/BF16_C8"
             "StagesBF16C64;Models/*EveryRowMatchesTheCPUEngine/BF16_C64" "StagesQ8C1;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C1"
             "StagesQ8C8;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C8" "StagesQ8C64;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C64"
+            "StagesBF16Decode;Models/*EveryRowMatchesTheCPUEngine/BF16_Decode" "StagesQ8Decode;Models/*EveryRowMatchesTheCPUEngine/Q8_0_Decode"
             "BytesBF16C1;Models/*FullRecompute/BF16_C1" "BytesBF16C2;Models/*FullRecompute/BF16_C2" "BytesBF16C3;Models/*FullRecompute/BF16_C3"
             "BytesBF16C7;Models/*FullRecompute/BF16_C7" "BytesBF16C32;Models/*FullRecompute/BF16_C32" "BytesBF16C64;Models/*FullRecompute/BF16_C64"
             "BytesQ8C1;Models/*FullRecompute/Q8_0_C1" "BytesQ8C2;Models/*FullRecompute/Q8_0_C2" "BytesQ8C3;Models/*FullRecompute/Q8_0_C3"

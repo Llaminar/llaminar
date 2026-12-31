@@ -218,7 +218,8 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
     const auto milliseconds = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
     prefill(*runner, work.longPrompt(300));
     (void)logitsOf(*runner, work.vocab);
-    for (const std::size_t rows : {300u, 1600u, 8000u})
+    const auto decoded = work.longPrompt(200);
+    for (const std::size_t rows : {16u, 300u, 1399u, 1600u, 8000u})
     {
         const auto tokens = work.longPrompt(rows);
         std::vector<double> times;
@@ -235,7 +236,7 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
         for (int n = 0; n < 200; ++n)
         {
             const auto start = now();
-            feed(*runner, tokens[static_cast<std::size_t>(n)]);
+            feed(*runner, decoded[static_cast<std::size_t>(n)]);
             (void)logitsOf(*runner, work.vocab);
             steps.push_back(milliseconds(start, now()));
         }

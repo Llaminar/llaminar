@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV41IntegerDot.cuh"
 #include "CUDADeepSeekV41Tiles.cuh"
 
 namespace llaminar2::deepseek41::cuda_grid
@@ -117,6 +118,119 @@ template <class G> __device__ __forceinline__ void scoreWave(const PreGridArgume
     if (blockIdx.x >= tiles) return;
     loadScoreWeights<G>(a, 0, scratch);
     forBlockTiles(tiles, [&](unsigned tile) { scoreTile<G>(a, entries, 0, static_cast<int>(tile), a.scores, scratch); });
+}
+
+/** @brief Shared memory of a tile of 16 rows and 128 entries. */
+template <class G> struct alignas(16) ScoreBlockScratch
+{
+    static constexpr int kRows = 16, kEntries = 128, kBlocks = G::indexDim / IndexKeyFormat::kBlock, kHeads = 8; ///< Heads whose queries are held at once.
+    std::uint32_t keys[kBlocks][kEntries * 8];
+    float keyScales[kBlocks][kEntries];
+    std::uint32_t queries[kHeads][kBlocks][kRows * 8];
+    float queryScales[kHeads][kBlocks][kRows];
+    float weights[kRows][kHeads];
+};
+/**
+ * @brief Scores of sixteen rows for 128 adjacent entries that all rows score; one block.
+ * @details The chains of scoreTile. A block of 32 products is a sum of at most 13 bits times a power of two, so the tensor cores give it
+ * exactly; everything after it has the same operations in the same order.
+ * @param rows At most sixteen rows. @param visible `visible(row)` is the number of entries of a row. @param scoresOf Address of a row's scores.
+ */
+template <class G, class Visible, class ScoresOf>
+__device__ __forceinline__ void scoreBlockTile(const PreGridArguments &a, const RowRange &rows, int firstEntry, int entries, ScoreBlockScratch<G> &scratch, Visible visible, ScoresOf scoresOf)
+{
+    namespace team = ::llaminar2::cuda::moe::routed_imma_team;
+    using Scratch = ScoreBlockScratch<G>;
+    constexpr int kBlock = IndexKeyFormat::kBlock, kBlocks = Scratch::kBlocks, kColumns = Scratch::kEntries / static_cast<int>(kWarps) / 8;
+    constexpr IndexKeyFormat format{G::indexDim};
+    const int thread = static_cast<int>(freshThread()), lane = thread % 32, warp = thread / 32;
+    __syncthreads();
+    // Twice the E2M1 value as a byte: 0, 1, 2, 3, 4, 6, 8, 12 and their negatives.
+#pragma unroll 1
+    for (int item = thread; item < Scratch::kEntries * kBlocks * 4; item += static_cast<int>(kThreads))
+    {
+        const int entry = min(firstEntry + item / (kBlocks * 4), entries - 1), b = item / 4 % kBlocks, word = item % 4;
+        const std::uint8_t *record = a.indexPool + static_cast<std::size_t>(entry) * format.bytes();
+        const std::uint32_t codes = reinterpret_cast<const std::uint32_t *>(record)[(b * kBlock / 2) / 4 + word];
+        std::uint32_t bytes[2] = {};
+#pragma unroll
+        for (int n = 0; n < 8; ++n)
+        {
+            const int code = static_cast<int>(codes >> 4 * n & 15u), m = code & 7, magnitude = m < 4 ? m : (4 + 2 * (m & 1)) << ((m >> 1) - 2);
+            bytes[n / 4] |= static_cast<std::uint32_t>((code & 8 ? -magnitude : magnitude) & 255) << 8 * (n % 4);
+        }
+        const int column = item / (kBlocks * 4);
+        scratch.keys[b][team::swizzled(column, 2 * word)] = bytes[0];
+        scratch.keys[b][team::swizzled(column, 2 * word + 1)] = bytes[1];
+        if (word == 0) scratch.keyScales[b][column] = v4qat::exp2i(static_cast<int>(record[format.scaleOffset() + b]) - 127);
+    }
+    __syncthreads();
+    std::uint32_t key[kBlocks][kColumns][2];
+#pragma unroll
+    for (int b = 0; b < kBlocks; ++b)
+#pragma unroll
+        for (int j = 0; j < kColumns; ++j) team::readB(key[b][j], scratch.keys[b] + (warp * kColumns + j) * 64, lane);
+    float score[kColumns][4] = {};
+    const int row0 = lane / 4, column0 = warp * kColumns * 8 + 2 * (lane % 4);
+    const float headScale = divide(1.0f, __fsqrt_rn(static_cast<float>(G::indexHeads * G::indexDim)));
+#pragma unroll 1
+    for (int base = 0; base < G::indexHeads; base += Scratch::kHeads)
+    {
+        const int heads = min(Scratch::kHeads, G::indexHeads - base);
+        __syncthreads();
+#pragma unroll 1
+        for (int packet = warp; packet < rows.count * heads * kBlocks; packet += static_cast<int>(kWarps))
+        {
+            const int b = packet % kBlocks, h = packet / kBlocks % heads, r = packet / kBlocks / heads;
+            const float q = atRow(a.indexQueryRow, rows.first + r, G::indexHeads * G::indexDim)[(base + h) * G::indexDim + b * kBlock + lane];
+            float top = fabsf(q);
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) top = fmaxf(top, __shfl_xor_sync(kFullWarp, top, mask));
+            // The values are rounded already, so this exponent represents them exactly, also when it is one below that of their record.
+            const int k = v4qat::fp4ScaleExponent(top), code = static_cast<int>(v4qat::mulRn(2.0f, v4qat::mulRn(q, v4qat::exp2i(-k))));
+            reinterpret_cast<std::int8_t *>(scratch.queries[h][b])[team::swizzled(r, lane / 4) * 4 + lane % 4] = static_cast<std::int8_t>(code);
+            // Both operands are doubled.
+            if (lane == 0) scratch.queryScales[h][b][r] = v4qat::mulRn(0.25f, v4qat::exp2i(k));
+        }
+        for (int i = thread; i < rows.count * heads; i += static_cast<int>(kThreads))
+            scratch.weights[i / heads][i % heads] = v4qat::mulRn(atRow(a.indexWeightRow, rows.first + i / heads, G::indexHeads)[base + i % heads], headScale);
+        __syncthreads();
+#pragma unroll 1
+        for (int h = 0; h < heads; ++h)
+        {
+            float dot[kColumns][4] = {};
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b)
+            {
+                std::uint32_t x[4];
+                team::readA(x, scratch.queries[h][b], lane);
+                const float scale0 = scratch.queryScales[h][b][row0], scale1 = scratch.queryScales[h][b][row0 + 8];
+#pragma unroll
+                for (int j = 0; j < kColumns; ++j)
+                {
+                    std::int32_t d[4];
+                    multiplyBiased(d, x, key[b][j][0], key[b][j][1]);
+                    const float key0 = scratch.keyScales[b][column0 + 8 * j], key1 = scratch.keyScales[b][column0 + 8 * j + 1];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) dot[j][e] = v4qat::fmaRn(v4qat::mulRn(unbiased(d[e]), e / 2 ? scale1 : scale0), e % 2 ? key1 : key0, dot[j][e]);
+                }
+            }
+            const float weight0 = scratch.weights[row0][h], weight1 = scratch.weights[row0 + 8][h];
+#pragma unroll
+            for (int j = 0; j < kColumns; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) score[j][e] = v4qat::fmaRn(v4qat::reluBits(dot[j][e]), e / 2 ? weight1 : weight0, score[j][e]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < kColumns; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+        {
+            const int r = row0 + e / 2 * 8, entry = firstEntry + column0 + 8 * j + e % 2;
+            if (r < rows.count && entry < visible(rows.first + r)) scoresOf(rows.first + r)[entry] = score[j][e];
+        }
+    __syncthreads();
 }
 
 /** @brief One selection: keep the best @c keep of @c count scores. */
@@ -246,7 +360,8 @@ template <class Entry> __device__ __forceinline__ void selectBest(const Selectio
 {
     if (job.count <= job.keep)
     {
-        for (unsigned i = blockIdx.x * kThreads + threadIdx.x; i < static_cast<unsigned>(job.keep); i += gridDim.x * kThreads)
+#pragma unroll 1
+        for (unsigned i = blockIdx.x * kThreads + freshThread(); i < static_cast<unsigned>(job.keep); i += gridDim.x * kThreads)
             job.output[i] = static_cast<int>(i) < job.count ? entry(static_cast<int>(i)) : -1;
         return;
     }
@@ -257,7 +372,8 @@ template <class Entry> __device__ __forceinline__ void selectBest(const Selectio
     for (int step = 0; step < SelectionScratch::kDigits; ++step)
     {
         countDigits(job, step, thresholdAfter(job, step).bits, first, last, scratch);
-        for (unsigned b = threadIdx.x; b < SelectionScratch::kBins; b += kThreads)
+#pragma unroll 1
+        for (unsigned b = freshThread(); b < SelectionScratch::kBins; b += kThreads)
             if (scratch.bins[b]) atomicAdd(job.words + step * SelectionScratch::kBins + b, scratch.bins[b]);
         grid.sync();
     }
@@ -272,7 +388,8 @@ template <class Entry> __device__ __forceinline__ void selectBest(const Selectio
     }
     grid.sync();
     Passed before;
-    for (unsigned b = threadIdx.x & 31u; b < blockIdx.x; b += 32) { before.greater += greaterOf[b]; before.equal += equalOf[b]; }
+#pragma unroll 1
+    for (unsigned b = freshThread() & 31u; b < blockIdx.x; b += 32) { before.greater += greaterOf[b]; before.equal += equalOf[b]; }
     before.greater = foldWarpToAll(before.greater);
     before.equal = foldWarpToAll(before.equal);
     (void)walkScores(job, threshold, first, last, before, true, scratch, entry);

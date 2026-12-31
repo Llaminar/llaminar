@@ -8,15 +8,15 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV41IntegerDot.cuh"
 #include "CUDADeepSeekV41Tiles.cuh"
 #include "kernels/cuda/gemm/CUDANativeQuantisedDecodeCommon.cuh"
-#include "kernels/cuda/gemm/CUDAResidentRoutedImmaTeam.cuh"
 #include "kernels/cuda/moe/CUDAResidentDecodePlanBody.cuh"
 #include "tensors/MXFP4Format.h"
 
 namespace llaminar2::deepseek41::cuda_grid
 {
-inline constexpr int kExpertTileRows = 64, kExpertTileColumns = 64;
+inline constexpr int kExpertTileRows = 64, kExpertTileColumns = 128;
 
 /** @name Row sets
  * @{ */
@@ -132,99 +132,154 @@ struct ExpertColumns
 };
 
 /**
- * @brief Products of the tile's rows with 64 columns, of one matrix or of two with 32 columns each; one block.
- * @details Warp w owns columns [8w, 8w + 8). A lane receives rows `lane / 4` and `lane / 4 + 8` of every sixteen and two columns.
- * @param sum Receives this lane's sums by group of sixteen rows, then by half and column.
+ * @name One block of 32 inputs
+ * The contract adds `(a * w) * float(dot)`, every operation rounded, where a and w are the scales of the activation and of the weight. An
+ * MXFP4 scale w is zero or a power of two. While a * w is a normal finite number, scaling by w commutes with rounding, so
+ * `fma(a * float(dot), w, sum)` rounds the same number once and gives the same bits with one operation less.
+ * @{ */
+/** @return Whether all four exponents name zero or a scale from 2^-102 to 2^95. */
+__device__ __forceinline__ bool commutingExponents(std::uint32_t word)
+{
+    bool all = true;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        const unsigned e = word >> 8 * i & 255u;
+        all &= e == 0 || e - 26u <= 197u;
+    }
+    return all;
+}
+/** @return Whether @p scale is zero or from 2^-24 to 65504, as a Q8 activation scale is. The product with any scale above is then normal, and finite after the dot. */
+__device__ __forceinline__ bool commutingScale(float scale)
+{
+    const std::uint32_t bits = __float_as_uint(scale);
+    return bits == 0 || bits - 0x33800000u <= 0x477fe000u - 0x33800000u;
+}
+template <bool Commutes> __device__ __forceinline__ float addBlock(float sum, float dot, float weightScale, float activationScale)
+{
+    if constexpr (Commutes) return __fmaf_rn(device_fp32_contract::multiply(activationScale, dot), weightScale, sum);
+    else return moe_accumulate_rn(sum, device_fp32_contract::multiply(device_fp32_contract::multiply(activationScale, weightScale), dot));
+}
+/** @} */
+
+/**
+ * @brief Products of the tile's rows with 128 columns, of one matrix or of two with 64 columns each; one block.
+ * @details Warp w owns columns [16w, 16w + 16). Of every sixteen rows and eight columns a lane receives rows `lane / 4` and
+ * `lane / 4 + 8` and two columns.
+ * @param sum Receives this lane's sums by group of sixteen rows, eight columns, and half and column.
  */
+inline constexpr int kExpertRowGroups = kExpertTileRows / 16, kExpertColumnGroups = kExpertTileColumns / static_cast<int>(kWarps) / 8;
+using ExpertSums = float[kExpertRowGroups][kExpertColumnGroups][4];
 template <int Inputs, bool Pair>
-__device__ __forceinline__ void expertProductTile(const std::int8_t *codes, const float *scales, int live, const ExpertColumns &first, const ExpertColumns &second,
-                                                  ExpertTileScratch &scratch, float (&sum)[kExpertTileRows / 16][4])
+__device__ __forceinline__ void expertProductTile(const std::int8_t *codes, const float *scales, int live, int liveColumns, const ExpertColumns &first, const ExpertColumns &second,
+                                                  ExpertTileScratch &scratch, ExpertSums &sum)
 {
     namespace team = ::llaminar2::cuda::moe::routed_imma_team;
     namespace scale = ::llaminar2::native_quantised_scale;
-    constexpr int kBlocks = Inputs / 32, kStage = ExpertStage::kBlocks, kChunks = (kBlocks + kStage - 1) / kStage, kGroups = kExpertTileRows / 16,
-                  kSpan = Pair ? kExpertTileColumns / 2 : kExpertTileColumns;
+    constexpr int kBlocks = Inputs / 32, kStage = ExpertStage::kBlocks, kChunks = (kBlocks + kStage - 1) / kStage, kSpan = Pair ? kExpertTileColumns / 2 : kExpertTileColumns;
     constexpr int kPerPart = (kBlocks + MoEProjectionNumericalContract::ordered_k_partitions - 1) / MoEProjectionNumericalContract::ordered_k_partitions;
-    const int thread = static_cast<int>(threadIdx.x), lane = thread % 32, warp = thread / 32;
+    const int thread = static_cast<int>(freshThread()), lane = thread % 32, warp = thread / 32;
     const auto load = [&](int chunk) {
+        if (chunk >= kChunks) return;
         ExpertStage &stage = scratch.stages[chunk % ExpertTileScratch::kDepth];
-        if (chunk < kChunks)
-        {
 #pragma unroll 1
-            for (int i = thread; i < kStage * kExpertTileRows * 2; i += static_cast<int>(kThreads))
-            {
-                const int b = chunk * kStage + i / (kExpertTileRows * 2), r = i / 2 % kExpertTileRows, half = i % 2, row = scratch.source[r];
-                const bool exists = row >= 0 && b < kBlocks;
-                team::copyOperand<16>(stage.codes[i / (kExpertTileRows * 2)] + team::swizzled(r, half * 4),
-                                      codes + static_cast<std::size_t>(max(row, 0)) * Inputs + (exists ? b * 32 : 0) + half * 16, exists);
-            }
-            static_assert(kStage * kExpertTileRows == static_cast<int>(kThreads) && kStage * kExpertTileColumns == static_cast<int>(kThreads));
-            {
-                const int b = chunk * kStage + thread / kExpertTileRows, r = thread % kExpertTileRows, row = scratch.source[r];
-                const bool exists = row >= 0 && b < kBlocks;
-                team::copyOperand<4>(stage.scales[thread / kExpertTileRows] + r, scales + static_cast<std::size_t>(max(row, 0)) * kBlocks + (exists ? b : 0), exists);
-            }
-            {
-                const int b = chunk * kStage + thread / kExpertTileColumns, c = thread % kExpertTileColumns;
-                const bool other = Pair && c >= kSpan;
-                const std::size_t at = static_cast<std::size_t>(min(b, kBlocks - 1)) * static_cast<std::size_t>(first.outputs) + static_cast<std::size_t>(c % kSpan);
-                team::copyOperand<16>(stage.weights[thread / kExpertTileColumns] + c * 4, (other ? second.payload : first.payload) + at * 16, b < kBlocks);
-                if (c % 16 == 0) team::copyOperand<16>(stage.exponents[thread / kExpertTileColumns] + c, (other ? second.exponents : first.exponents) + at, b < kBlocks);
-            }
+        for (int i = thread; i < kStage * kExpertTileRows * 2; i += static_cast<int>(kThreads))
+        {
+            const int k = i / (kExpertTileRows * 2), b = chunk * kStage + k, r = i / 2 % kExpertTileRows, half = i % 2, row = scratch.source[r];
+            const bool exists = row >= 0 && b < kBlocks;
+            copySixteen(stage.codes[k] + team::swizzled(r, half * 4), codes + (exists ? static_cast<std::size_t>(row) * Inputs + b * 32 + half * 16 : 0), exists);
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        static_assert(kStage * kExpertTileRows == static_cast<int>(kThreads));
+        {
+            const int k = thread / kExpertTileRows, b = chunk * kStage + k, r = thread % kExpertTileRows, row = scratch.source[r];
+            const bool exists = row >= 0 && b < kBlocks;
+            team::copyOperand<4>(stage.scales[k] + r, scales + (exists ? static_cast<std::size_t>(row) * kBlocks + b : 0), exists);
+        }
+#pragma unroll 1
+        for (int i = thread; i < kStage * kExpertTileColumns; i += static_cast<int>(kThreads))
+        {
+            const int k = i / kExpertTileColumns, b = chunk * kStage + k, c = i % kExpertTileColumns;
+            const bool exists = b < kBlocks && c % kSpan < liveColumns;
+            const bool other = Pair && c >= kSpan;
+            const std::size_t at = exists ? static_cast<std::size_t>(b) * static_cast<std::size_t>(first.outputs) + static_cast<std::size_t>(c % kSpan) : 0;
+            copySixteen(stage.weights[k] + c * 4, (other ? second.payload : first.payload) + at * 16, exists);
+            if (c % 16 == 0) copySixteen(stage.exponents[k] + c, (other ? second.exponents : first.exponents) + at, exists);
+        }
     };
+    load(0);
+    load(1);
+    ExpertSums part = {};
 #pragma unroll
-    for (int d = 0; d < ExpertTileScratch::kDepth; ++d) load(d);
-    float part[kGroups][4] = {};
+    for (int g = 0; g < kExpertRowGroups; ++g)
 #pragma unroll
-    for (int g = 0; g < kGroups; ++g)
+        for (int j = 0; j < kExpertColumnGroups; ++j)
 #pragma unroll
-        for (int e = 0; e < 4; ++e) sum[g][e] = 0;
-    const int own = lane / 4, pair = warp * 8 + 2 * (lane % 4);
+            for (int e = 0; e < 4; ++e) sum[g][j][e] = 0;
+    const int own = lane / 4, pair = 2 * (lane % 4);
 #pragma unroll 1
     for (int chunk = 0; chunk < kChunks; ++chunk)
     {
-        asm volatile("cp.async.wait_group %0;" ::"n"(ExpertTileScratch::kDepth - 1) : "memory");
+        asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
+        load(chunk + 1 < kChunks ? chunk + 1 : kChunks);
         const ExpertStage &stage = scratch.stages[chunk % ExpertTileScratch::kDepth];
+        // This warp's exponents and all activation scales of the stage.
+        const bool commutes = [&] {
+            static_assert(kStage * kExpertTileColumns / static_cast<int>(kWarps) == 2 * 32 && kStage * kExpertTileRows == 8 * 32);
+            bool all = lane >= 16 || commutingExponents(reinterpret_cast<const std::uint32_t *>(stage.exponents[lane / 4] + warp * (kExpertTileColumns / static_cast<int>(kWarps)))[lane % 4]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) all &= commutingScale((&stage.scales[0][0])[8 * lane + i]);
+            return static_cast<bool>(__all_sync(kFullWarp, all));
+        }();
+        const auto compute = [&]<bool Commutes>() {
 #pragma unroll 1
-        for (int k = 0; k < kStage; ++k)
-        {
-            const int block = chunk * kStage + k;
-            if (block >= kBlocks) break;
-            std::uint32_t low, high;
-            cuda_native_quantised::nibble_lut_decode_word<kNativeQuantisedMXFP4Codebook>(stage.weights[k][(warp * 8 + lane / 4) * 4 + lane % 4], low, high);
-            const float weightScale0 = scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(stage.exponents[k][pair])),
-                        weightScale1 = scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(stage.exponents[k][pair + 1]));
-            const bool closes = (block + 1) % kPerPart == 0 || block + 1 == kBlocks;
-#pragma unroll
-            for (int g = 0; g < kGroups; ++g)
+            for (int k = 0; k < kStage; ++k)
             {
-                if (g * 16 < live)
-                {
-                    std::uint32_t x[4];
-                    team::readA(x, stage.codes[k] + g * 16 * 8, lane);
-                    const float activationScale0 = stage.scales[k][g * 16 + own], activationScale1 = stage.scales[k][g * 16 + own + 8];
-                    int dot[4];
-                    team::multiply(dot, x, low, high);
+                const int block = chunk * kStage + k;
+                if (block >= kBlocks) break;
+                std::uint32_t low[kExpertColumnGroups], high[kExpertColumnGroups];
+                float weightScale[kExpertColumnGroups][2];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e)
+                for (int j = 0; j < kExpertColumnGroups; ++j)
+                {
+                    const int column = (warp * kExpertColumnGroups + j) * 8;
+                    cuda_native_quantised::nibble_lut_decode_word<kNativeQuantisedMXFP4Codebook>(stage.weights[k][(column + own) * 4 + lane % 4], low[j], high[j]);
+                    weightScale[j][0] = scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(stage.exponents[k][column + pair]));
+                    weightScale[j][1] = scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(stage.exponents[k][column + pair + 1]));
+                }
+#pragma unroll
+                for (int g = 0; g < kExpertRowGroups; ++g)
+                    if (g * 16 < live)
                     {
-                        part[g][e] = moe_accumulate_rn(part[g][e], device_native_quantised_contract::singleScaleBlock(dot[e], e % 2 ? weightScale1 : weightScale0, e / 2 ? activationScale1 : activationScale0));
-                        if (closes)
+                        std::uint32_t x[4];
+                        team::readA(x, stage.codes[k] + g * 16 * 8, lane);
+                        const float activationScale0 = stage.scales[k][g * 16 + own], activationScale1 = stage.scales[k][g * 16 + own + 8];
+#pragma unroll
+                        for (int j = 0; j < kExpertColumnGroups; ++j)
                         {
-                            sum[g][e] = moe_accumulate_rn(sum[g][e], part[g][e]);
-                            part[g][e] = 0;
+                            std::int32_t dot[4];
+                            multiplyBiased(dot, x, low[j], high[j]);
+#pragma unroll
+                            for (int e = 0; e < 4; ++e)
+                                part[g][j][e] = addBlock<Commutes>(part[g][j][e], unbiased(dot[e]), weightScale[j][e % 2], e / 2 ? activationScale1 : activationScale0);
                         }
                     }
-                }
+                if ((block + 1) % kPerPart == 0 || block + 1 == kBlocks)
+#pragma unroll
+                    for (int g = 0; g < kExpertRowGroups; ++g)
+#pragma unroll
+                        for (int j = 0; j < kExpertColumnGroups; ++j)
+#pragma unroll
+                            for (int e = 0; e < 4; ++e)
+                            {
+                                sum[g][j][e] = moe_accumulate_rn(sum[g][j][e], part[g][j][e]);
+                                part[g][j][e] = 0;
+                            }
             }
-        }
-        __syncthreads();
-        load(chunk + ExpertTileScratch::kDepth);
+        };
+        if (commutes) compute.template operator()<true>();
+        else compute.template operator()<false>();
     }
-    asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
 }
 
@@ -234,7 +289,8 @@ template <class G> __device__ __forceinline__ const DeviceMoEExpertDescriptorVie
     const auto &bank = *held.source;
     const auto &e = bank.experts[expert];
     if (e.weight_format != DeviceMoEWeightFormat::NativeQuantised || !bank.local_compute_mask[expert] ||
-        !(bank.resident_participant_mask[expert] & runtime_participant_bit(held.participant)) || e.local_slot < 0 || !deviceMoEExpertProjectionReady(e, DeviceMoEProjectionSet::CompleteExpert))
+        !(bank.resident_participant_mask[expert] & runtime_participant_bit(held.participant)) || e.local_slot < 0 ||
+        !deviceMoEExpertProjectionReady(e, DeviceMoEProjectionSet::CompleteExpert))
         __trap();
     return e;
 }
@@ -245,53 +301,67 @@ __device__ __forceinline__ void requireExpertMatrix(const DeviceNativeQuantisedM
         __trap();
 }
 
-/** @brief Gate, Up, SwiGLU and Q8 activation of 32 adjacent intermediate values for the rows of one tile; one block. */
+/** @brief Intermediate values and outputs of one tile: Gate and Up share its columns. */
+inline constexpr int kGateColumns = kExpertTileColumns / 2, kDownColumns = kExpertTileColumns;
+/** @brief Gate, Up, SwiGLU and Q8 activation of 64 adjacent intermediate values for the rows of one tile; one block. */
 template <class G>
 __device__ __forceinline__ void expertGateUpTile(const PostGridArguments &a, const ::llaminar2::cuda::moe::plan_body::AcquiredBank &held, const ExpertTile &tile, int column,
                                                  ExpertTileScratch &scratch)
 {
+    static_assert(G::expertWidth % 32 == 0);
     const auto &expert = residentExpert<G>(held, tile.expert);
     requireExpertMatrix(expert.gate, G::expertWidth, G::hidden);
     requireExpertMatrix(expert.up, G::expertWidth, G::hidden);
-    const int thread = static_cast<int>(threadIdx.x), lane = thread % 32, warp = thread / 32;
+    const int thread = static_cast<int>(freshThread()), lane = thread % 32, warp = thread / 32, columns = min(kGateColumns, G::expertWidth - column);
     if (thread < kExpertTileRows) scratch.source[thread] = thread < tile.rows ? a.routeOrder[tile.first + thread] / G::routes : -1;
     __syncthreads();
-    float sum[kExpertTileRows / 16][4];
-    expertProductTile<G::hidden, true>(a.inputCodes, a.inputScales, tile.rows, {expert.gate, column}, {expert.up, column}, scratch, sum);
+    ExpertSums sum;
+    expertProductTile<G::hidden, true>(a.inputCodes, a.inputScales, tile.rows, columns, {expert.gate, column}, {expert.up, column}, scratch, sum);
 #pragma unroll
-    for (int g = 0; g < kExpertTileRows / 16; ++g)
+    for (int g = 0; g < kExpertRowGroups; ++g)
 #pragma unroll
-        for (int e = 0; e < 4; ++e) scratch.sums[g * 16 + lane / 4 + e / 2 * 8][warp * 8 + 2 * (lane % 4) + e % 2] = sum[g][e];
+        for (int j = 0; j < kExpertColumnGroups; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) scratch.sums[g * 16 + lane / 4 + e / 2 * 8][(warp * kExpertColumnGroups + j) * 8 + 2 * (lane % 4) + e % 2] = sum[g][j][e];
     __syncthreads();
-    for (int r = warp; r < tile.rows; r += static_cast<int>(kWarps))
-        ::llaminar2::cuda::moe::publishExpertDecodeSwiGLUK32(scratch.sums[r][lane], scratch.sums[r][32 + lane],
-                                                            atRow(a.activationCodes, tile.first + r, G::expertWidth) + column,
-                                                            atRow(a.activationScales, tile.first + r, G::expertWidth / 32) + column / 32, lane, a.routedLimit);
+    const int packets = columns / 32;
+#pragma unroll 1
+    for (int item = warp; item < tile.rows * packets; item += static_cast<int>(kWarps))
+    {
+        const int r = item / packets, first = item % packets * 32;
+        ::llaminar2::cuda::moe::publishExpertDecodeSwiGLUK32(scratch.sums[r][first + lane], scratch.sums[r][kGateColumns + first + lane],
+                                                            atRow(a.activationCodes, tile.first + r, G::expertWidth) + column + first,
+                                                            atRow(a.activationScales, tile.first + r, G::expertWidth / 32) + (column + first) / 32, lane, a.routedLimit);
+    }
     __syncthreads();
 }
-/** @brief 64 adjacent outputs for the rows of one tile, not weighted; one block. */
+/** @brief 128 adjacent outputs for the rows of one tile, not weighted; one block. */
 template <class G>
 __device__ __forceinline__ void expertDownTile(const PostGridArguments &a, const ::llaminar2::cuda::moe::plan_body::AcquiredBank &held, const ExpertTile &tile, int column,
                                                ExpertTileScratch &scratch)
 {
-    static_assert(G::hidden % kExpertTileColumns == 0 && G::expertWidth % 32 == 0);
+    static_assert(G::hidden % 16 == 0);
     const auto &expert = residentExpert<G>(held, tile.expert);
     requireExpertMatrix(expert.down, G::hidden, G::expertWidth);
-    const int thread = static_cast<int>(threadIdx.x), lane = thread % 32, warp = thread / 32;
+    const int thread = static_cast<int>(freshThread()), lane = thread % 32, warp = thread / 32, columns = min(kDownColumns, G::hidden - column);
     if (thread < kExpertTileRows) scratch.source[thread] = thread < tile.rows ? tile.first + thread : -1;
     __syncthreads();
-    float sum[kExpertTileRows / 16][4];
-    expertProductTile<G::expertWidth, false>(a.activationCodes, a.activationScales, tile.rows, {expert.down, column}, {expert.down, column}, scratch, sum);
+    ExpertSums sum;
+    expertProductTile<G::expertWidth, false>(a.activationCodes, a.activationScales, tile.rows, columns, {expert.down, column}, {expert.down, column}, scratch, sum);
 #pragma unroll
-    for (int g = 0; g < kExpertTileRows / 16; ++g)
+    for (int g = 0; g < kExpertRowGroups; ++g)
 #pragma unroll
         for (int half = 0; half < 2; ++half)
         {
             const int r = g * 16 + lane / 4 + half * 8;
             if (r >= tile.rows) continue;
-            float *const output = atRow(a.slots, a.routeOrder[tile.first + r], G::hidden) + column + warp * 8 + 2 * (lane % 4);
-            output[0] = sum[g][2 * half];
-            output[1] = sum[g][2 * half + 1];
+            float *const output = atRow(a.slots, a.routeOrder[tile.first + r], G::hidden) + column;
+#pragma unroll
+            for (int j = 0; j < kExpertColumnGroups; ++j)
+            {
+                const int c = (warp * kExpertColumnGroups + j) * 8 + 2 * (lane % 4);
+                if (c < columns) *reinterpret_cast<float2 *>(output + c) = {sum[g][j][2 * half], sum[g][j][2 * half + 1]};
+            }
         }
     __syncthreads();
 }

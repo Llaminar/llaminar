@@ -19,8 +19,8 @@ template <class Image> class CooperativeGrid final : public IGridProgram
     static constexpr std::uint64_t kGeneration = 1;
 
 public:
-    CooperativeGrid(DeviceId device, void (*entry)(Image), const Image &image, LaunchWork work)
-        : admitted_(Boundary::prepare(device, reinterpret_cast<const void *>(entry), kThreads, 0, kGeneration)), image_(image), work_(work)
+    CooperativeGrid(DeviceId device, void (*entry)(Image), std::size_t scratchBytes, const Image &image, LaunchWork work)
+        : admitted_(Boundary::prepare(device, reinterpret_cast<const void *>(entry), kThreads, scratchBytes, kGeneration)), image_(image), work_(work)
     {
         if (admitted_.maximumGrid() > static_cast<unsigned>(SelectionScratch::kMaxGrid))
             throw std::invalid_argument("DeepSeek-V4.1 grid: the device holds more blocks than the selection counters");
@@ -37,14 +37,14 @@ public:
         auto image = image_;
         void *parameters[]{&image};
         CUDACapturedKernelWork launch{};
-        launch.params = {.func = const_cast<void *>(admitted_.function()), .gridDim = dim3(1), .blockDim = dim3(admitted_.threads()), .kernelParams = parameters};
+        launch.params = {.func = const_cast<void *>(admitted_.function()), .gridDim = dim3(1), .blockDim = dim3(admitted_.threads()), .sharedMemBytes = static_cast<unsigned>(admitted_.dynamicSharedBytes()), .kernelParams = parameters};
         launch.grid = CUDACapturedKernelGrid::Cooperative;
         dynamic_cast<CUDAChunkSizing &>(sizing).append(role, launch, stream);
     }
     GridResources resources() const noexcept override
     {
         const auto &r = admitted_.resources();
-        return {admitted_.maximumGrid(), kThreads, r.registers_per_thread, r.blocks_per_processor, r.static_shared_bytes, r.private_bytes};
+        return {admitted_.maximumGrid(), kThreads, r.registers_per_thread, r.blocks_per_processor, r.static_shared_bytes + admitted_.dynamicSharedBytes(), r.private_bytes};
     }
     LaunchWork work() const noexcept override { return work_; }
 
