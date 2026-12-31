@@ -11257,9 +11257,22 @@ add_v2_test(V2_Integration_MoEControllerMovementNativeTransport
     MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30)
 
 # Test: ChatTemplate (chat template detection and formatting)
-add_executable(v2_test_chat_template unit/utils/Test__ChatTemplate.cpp)
+set(DSV41_TEST_TEMPLATE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV41ChatTemplate.generated.h")
+add_custom_command(OUTPUT "${DSV41_TEST_TEMPLATE_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DJINJA_INPUT=${CMAKE_CURRENT_SOURCE_DIR}/unit/models/fixtures/deepseek41_chat_template.jinja
+        -DHEADER_OUTPUT=${DSV41_TEST_TEMPLATE_HEADER}
+        -DNAMESPACE=llaminar2::test::deepseek41
+        -DSYMBOL=kGGUFChatTemplate
+        -DSOURCE_URL=https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF
+        -DLICENSE=MIT
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    DEPENDS unit/models/fixtures/deepseek41_chat_template.jinja
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    VERBATIM)
+add_executable(v2_test_chat_template unit/utils/Test__ChatTemplate.cpp "${DSV41_TEST_TEMPLATE_HEADER}")
 target_include_directories(v2_test_chat_template PRIVATE
-    "${CMAKE_BINARY_DIR}/generated/jinja_templates"
+    "${CMAKE_BINARY_DIR}/generated/jinja_templates" "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
 )
 target_link_libraries(v2_test_chat_template 
     llaminar2_core 

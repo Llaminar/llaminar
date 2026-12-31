@@ -1,0 +1,8 @@
+{
+  "source": "tokenizer.chat_template of unsloth/DeepSeek-V4.1-Flash-1214-GGUF, Q8_0/DeepSeek-V4.1-Flash-1214-Q8_0-00001-of-00009.gguf",
+  "sha256": "0bafd715f47eba5e428028ee0f274e4774c9b15f4aae5bc31195b32c6eeb6b74",
+  "bytes": 19169,
+  "license": "MIT",
+  "license_file": "LICENSE.deepseek41.txt",
+  "purpose": "Device-free exact template fixture; production uses the template of the loaded GGUF. Expected texts come from encoding/encoding.py of deepseek-ai/DeepSeek-V4.1-Flash-1214."
+}

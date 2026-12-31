@@ -11,6 +11,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "DeepSeekV41ChatTemplate.generated.h"
 #include "qwen/qwen35/Qwen35ChatTemplate.generated.h"
 #include "utils/ChatTemplate.h"
 #include "utils/Sampler.h"
@@ -577,6 +578,73 @@ TEST(Test__ChatTemplate, CompiledJinjaProgramIsReusableAcrossRequests)
             use_alpha ? expected_alpha : expected_beta)
             << "compiled template retained request state at iteration " << request;
     }
+}
+
+/** @brief dict() copies a mapping or pairs, adds keyword arguments, and leaves its argument unchanged. */
+TEST(Test__ChatTemplate, JinjaDictBuildsANewMapping)
+{
+    const auto render = [](const std::string &expression) {
+        return ChatTemplate::create("{%- set a = {'x': 1, 'y': 2} -%}{%- set b = " + expression + " -%}{{ b | tojson }} {{ a | tojson }}", "", "")
+            ->apply({{"user", "unused"}}, false, false);
+    };
+    const std::string unchanged = R"( {"x": 1, "y": 2})";
+    EXPECT_EQ(render("dict(a, y=3, z='q')"), R"({"x": 1, "y": 3, "z": "q"})" + unchanged);
+    EXPECT_EQ(render("dict(a)"), R"({"x": 1, "y": 2})" + unchanged);
+    EXPECT_EQ(render("dict([['k', 5]], x=0)"), R"({"k": 5, "x": 0})" + unchanged);
+    EXPECT_EQ(render("dict()"), "{}" + unchanged);
+}
+
+/**
+ * @brief The template inside the published DeepSeek-V4.1 GGUF renders the text of the official encoder.
+ * @details Expected texts: encode_messages() of the model repository's encoding.py for the same messages.
+ */
+TEST(Test__ChatTemplate, DeepSeekV41TemplateMatchesTheOfficialEncoder)
+{
+    const auto tmpl = ChatTemplate::create(std::string(test::deepseek41::kGGUFChatTemplate), "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>");
+    ASSERT_TRUE(tmpl->hasJinjaSupport());
+    EXPECT_TRUE(tmpl->isThinkingModel());
+    EXPECT_EQ(tmpl->thinkingStartTag(), "<think>");
+    EXPECT_EQ(tmpl->thinkingEndTag(), "</think>");
+    const std::string begin = "<｜begin▁of▁sentence｜>", effort =
+        "<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+
+    const std::vector<ChatMessage> one{{"user", "Name a river."}};
+    EXPECT_EQ(tmpl->apply(one, true, true), begin + effort + "<｜User｜>Name a river.<｜Assistant｜><think>");
+    EXPECT_EQ(tmpl->apply(one, true, false), begin + "<｜User｜>Name a river.<｜Assistant｜></think>");
+
+    ChatMessage answer{"assistant", "Elbe"};
+    answer.reasoning_content = "The Elbe is a river.";
+    const std::vector<ChatMessage> two{{"system", "Answer in one word."}, {"user", "Name a river."}, answer, {"user", "Und eine Stadt? 日本"}};
+    const std::string turns = "Answer in one word.<｜User｜>Name a river.<｜Assistant｜></think>Elbe<｜end▁of▁sentence｜><｜User｜>Und eine Stadt? 日本<｜Assistant｜>";
+    EXPECT_EQ(tmpl->apply(two, true, true), begin + effort + turns + "<think>");
+    EXPECT_EQ(tmpl->apply(two, true, false), begin + "<｜System｜>" + turns + "</think>");
+
+    ChatMessage call{"assistant", ""};
+    call.reasoning_content = "Ask the tool.";
+    call.tool_calls.push_back(R"({"id":"a","type":"function","function":{"name":"weather","arguments":"{\"city\": \"Köln\", \"days\": 2}"}})");
+    ChatMessage result{"tool", "rain"};
+    result.tool_call_id = "a";
+    const std::string tools = R"([{"type":"function","function":{"name":"weather","description":"Weather of a \"city\"","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}])";
+    const std::string schema = R"(### Available Tool Schemas
+
+{"name": "weather", "description": "Weather of a \"city\"", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}
+
+You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
+<｜User｜>Weather in Köln?<｜Assistant｜>)";
+    const std::string invocation = R"(</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="weather">
+<｜DSML｜ parameter name="city" string="true">Köln</｜DSML｜ parameter>
+<｜DSML｜ parameter name="days" string="false">2</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>rain</tool_result><｜Assistant｜>)";
+    const std::vector<ChatMessage> withTool{{"user", "Weather in Köln?"}, call, result};
+    const auto thinking = tmpl->apply(withTool, true, true, tools), direct = tmpl->apply(withTool, true, false, tools);
+    EXPECT_TRUE(thinking.starts_with(begin + effort + "\n\n## Tools\n\n")) << thinking;
+    EXPECT_TRUE(thinking.ends_with(schema + "<think>Ask the tool." + invocation + "<think>")) << thinking;
+    EXPECT_TRUE(direct.starts_with(begin + "<｜System｜>\n\n## Tools\n\n")) << direct;
+    EXPECT_TRUE(direct.ends_with(schema + invocation + "</think>")) << direct;
 }
 
 TEST(Test__ChatTemplate, JinjaExposesBoSEoSTokens)

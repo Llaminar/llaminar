@@ -288,6 +288,34 @@ const func_builtins & global_builtins() {
             }
             return out;
         }},
+        {"dict", [](const func_args & args) -> value {
+            // dict(), dict(mapping) or dict(pairs), each with keyword arguments on top. The result is a new object.
+            auto out = mk_val<value_object>();
+            const auto & items = args.get_args();
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto & arg = items[i];
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    out->insert(kwarg->key, kwarg->val);
+                } else if (i > 0) {
+                    throw raised_exception("dict() takes at most one positional argument, and it comes first");
+                } else if (is_val<value_object>(arg)) {
+                    for (const auto & pair : arg->as_ordered_object()) {
+                        out->insert(pair.first, pair.second);
+                    }
+                } else if (is_val<value_array>(arg)) {
+                    for (const auto & pair : arg->as_array()) {
+                        if (!is_val<value_array>(pair) || pair->as_array().size() != 2) {
+                            throw raised_exception("dict() needs pairs of a key and a value");
+                        }
+                        out->insert(pair->as_array()[0], pair->as_array()[1]);
+                    }
+                } else {
+                    throw raised_exception("dict() cannot convert a value of type " + arg->type());
+                }
+            }
+            return out;
+        }},
         {"strftime_now", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             std::string format = args.get_pos(0)->as_string().str();

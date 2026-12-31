@@ -501,6 +501,10 @@ namespace llaminar2
             std::string stripped = thinking_suffix;
             while (!stripped.empty() && (stripped.back() == '\n' || stripped.back() == ' '))
                 stripped.pop_back();
+            // The two renderings may already differ before the tag, e.g. in a line about the reasoning effort.
+            if (stripped.find('<', 1) != std::string::npos)
+                if (const std::string tag = find_trailing_open_tag(stripped); !tag.empty())
+                    stripped = tag;
             thinking_start_tag_ = stripped;
 
             // Try to find end tag in non-thinking suffix
