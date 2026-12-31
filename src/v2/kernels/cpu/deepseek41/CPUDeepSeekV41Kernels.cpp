@@ -96,14 +96,33 @@ bool validHead(int dim, const RopePolicy &rope)
 {
     return dim > 0 && dim <= kMaxDim && dim % 32 == 0 && rope.ropeDim >= 0 && rope.ropeDim <= dim;
 }
+/** @brief One output of the mixer product. The lanes are part of the arithmetic, so every instruction set gives the same bits. */
+float mixerDot(const float *x, const float *weight, int count)
+{
+    alignas(64) float lanes[kMixLanes] = {};
+    int k = 0;
+    for (; k + kMixLanes <= count; k += kMixLanes)
+#pragma omp simd
+        for (int lane = 0; lane < kMixLanes; ++lane) lanes[lane] = std::fma(x[k + lane], weight[k + lane], lanes[lane]);
+    for (int lane = 0; k < count; ++k, ++lane) lanes[lane] = std::fma(x[k], weight[k], lanes[lane]);
+    for (int half = kMixLanes / 2; half > 0; half /= 2)
+        for (int lane = 0; lane < half; ++lane) lanes[lane] += lanes[lane + half];
+    return lanes[0];
+}
 } // namespace
 
 void cpuHCMix(const HCMixArgs &a)
 {
-    require(a.rows >= 0 && a.hidden > 0 && a.sinkhornIters > 0 && a.trunk && a.mixes && a.scale && a.base && a.nextPre && a.post && a.comb,
+    require(a.rows >= 0 && a.hidden > 0 && a.sinkhornIters > 0 && a.trunk && a.weight && a.mixes && a.scale && a.base && a.nextPre && a.post && a.comb,
             "the mixer needs every operand");
+    const int width = kStreams * a.hidden;
+    // By output, then row: one weight row serves all rows of the chunk.
+    forTasks(24 * a.rows, [&](int task) {
+        const int output = task / a.rows, r = task % a.rows;
+        a.mixes[at(r, 24) + output] = mixerDot(a.trunk + at(r, width), a.weight + at(output, width), width);
+    });
     forTasks(a.rows, [&](int r) {
-        const float inverse = inverseRms(a.trunk + at(r, kStreams * a.hidden), kStreams * a.hidden, a.normEps);
+        const float inverse = inverseRms(a.trunk + at(r, width), width, a.normEps);
         const float *m = a.mixes + at(r, 24);
         float *pre = a.nextPre + at(r, 4), *post = a.post + at(r, 4), *comb = a.comb + at(r, 16);
         for (int j = 0; j < 4; ++j) pre[j] = math::sigmoid(m[j] * inverse * a.scale[0] + a.base[j]) + a.hcEps;
@@ -151,7 +170,7 @@ void cpuHeads(const HeadArgs &a)
     forTasks(a.span.rows * a.heads, [&](int task) {
         float *x = a.data + at(task, a.dim);
         if (a.normalize) normalize(x, a.dim, a.eps, a.gain);
-        if (a.rope.ropeDim > 0) math::rotateTail(x, a.dim, a.rope, a.span.first + task / a.heads, false);
+        if (a.rope.ropeDim > 0) deepseek41::rotateTail(x, a.dim, a.rope, a.span.first + task / a.heads, false);
         if (a.rounding == HeadRounding::WindowKV) roundThrough(WindowKVFormat{a.dim}, x);
         if (a.rounding == HeadRounding::IndexKey) roundThrough(IndexKeyFormat{a.dim}, x);
     });
@@ -204,7 +223,7 @@ void cpuPublish(const PublishArgs &a)
         float x[kMaxDim];
         std::copy_n(a.values + at(g, a.dim), a.dim, x);
         if (a.gain) normalize(x, a.dim, a.eps, a.gain);
-        if (a.rope.ropeDim > 0) math::rotateTail(x, a.dim, a.rope, (first + g) * a.ratio, false);
+        if (a.rope.ropeDim > 0) deepseek41::rotateTail(x, a.dim, a.rope, (first + g) * a.ratio, false);
         if (a.record == PublishArgs::Record::CompressedKV)
             CompressedKVFormat{a.dim}.pack(x, a.pool + at(first + g, CompressedKVFormat{a.dim}.bytes()));
         else
@@ -305,7 +324,7 @@ void cpuAttention(const AttentionArgs &a)
         for (int h = 0; h < heads; ++h)
         {
             float *out = a.output + offset + at(h, a.dim);
-            if (a.rope.ropeDim > 0) math::rotateTail(out, a.dim, a.rope, position, true);
+            if (a.rope.ropeDim > 0) deepseek41::rotateTail(out, a.dim, a.rope, position, true);
             roundThrough(window, out);
         }
     });

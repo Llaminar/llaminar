@@ -1,6 +1,6 @@
 /**
  * @file Test__DeepSeekV41RowIndependence.cpp
- * @brief Every dense projection of the release model gives a row the same bytes alone and inside any chunk.
+ * @brief Every dense engine projection of the release model gives a row the same bytes alone and inside any chunk.
  *
  * The tiny engine test proves this for whole forwards, but its matrices are too small for the blocking and the matrix
  * units that the release shapes use. This test runs the shapes themselves.
@@ -25,11 +25,9 @@ struct Shape
 {
     const char *role;
     int inputs, outputs;
-    bool mixer = false; ///< Stays FP32 in the released file.
 };
 constexpr Shape kShapes[] = {{"attn_q_a", 5120, 1280}, {"attn_q_b", 1280, 32768}, {"attn_kv", 5120, 512}, {"attn_output_b", 8192, 5120},
-                             {"indexer.attn_k", 512, 128}, {"indexer.attn_q_b", 1280, 4096}, {"indexer.proj", 5120, 32}, {"engram_kv", 6144, 25600},
-                             {"hc_fn", 20480, 24, true}};
+                             {"indexer.attn_k", 512, 128}, {"indexer.attn_q_b", 1280, 4096}, {"indexer.proj", 5120, 32}, {"engram_kv", 6144, 25600}};
 
 std::shared_ptr<TensorBase> weight(TensorType type, const Shape &shape)
 {
@@ -71,7 +69,7 @@ TEST_P(DeepSeekV41RowIndependence, ReleaseShapesGiveARowTheSameBytesAloneAndInAC
     for (const auto &shape : kShapes)
     {
         SCOPED_TRACE(shape.role);
-        const auto matrix = weight(shape.mixer ? TensorType::FP32 : GetParam(), shape);
+        const auto matrix = weight(GetParam(), shape);
         const auto engine = matrix->createGemm();
         ASSERT_TRUE(engine);
         const auto rows = static_cast<std::size_t>(kRows), inputs = static_cast<std::size_t>(shape.inputs), outputs = static_cast<std::size_t>(shape.outputs);

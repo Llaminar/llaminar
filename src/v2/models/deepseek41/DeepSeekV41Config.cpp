@@ -296,6 +296,8 @@ DeepSeekV41Config::DeepSeekV41Config(const GGUFModel &model)
         {
             const std::string hc = p + "hc_" + part;
             in.tensor(hc + "_fn.weight", {mix, d * kHCMult});
+            // Its rounding error reaches every stream, so the mixer kernel reads the published FP32 values directly.
+            if (model.findTensor(hc + "_fn.weight")->type != GGUFTensorType::F32) reject(hc + "_fn.weight", "the mixer reads FP32 only");
             in.tensor(hc + "_base.weight", {mix});
             in.tensor(hc + "_scale.weight", {3});
             in.tensor(p + part + "_norm.weight", {d});

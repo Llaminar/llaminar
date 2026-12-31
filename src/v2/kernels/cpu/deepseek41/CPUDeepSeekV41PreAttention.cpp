@@ -99,9 +99,8 @@ void cpuPreAttention(const PreAttentionInvocation &a, deepseek4::IDeepSeekV4Kern
                                   .format = a.outputDownFormat, .weight = a.outputDown, .input = a.attended, .output = a.outputLow}, nullptr);
         cpuProject(a.outputUp, queries.rows, workspace);
         // The read above was the last use of the previous weights; the mixer replaces them for the FFN read.
-        cpuProject(a.mix, queries.rows, workspace);
         cpuHCMix({.rows = queries.rows, .hidden = a.hidden, .sinkhornIters = a.sinkhornIters, .normEps = a.normEps, .hcEps = a.hcEps,
-                  .trunk = trunk + at(skipped, 4 * a.hidden), .mixes = a.mixes, .scale = a.mixScale, .base = a.mixBase,
+                  .trunk = trunk + at(skipped, 4 * a.hidden), .weight = a.mixWeight, .mixes = a.mixes, .scale = a.mixScale, .base = a.mixBase,
                   .nextPre = a.pre + at(a.rows.firstQuery(), 4), .post = a.post, .comb = a.comb});
     }
     cpuWindowStore({.span = inputs, .dim = a.headDim, .window = a.window, .kv = a.kv, .ring = a.ring});

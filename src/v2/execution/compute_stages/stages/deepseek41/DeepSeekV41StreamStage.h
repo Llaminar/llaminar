@@ -57,7 +57,6 @@ private:
     std::unique_ptr<deepseek4::IDeepSeekV4Kernels> shared_;
     float *trunk_ = nullptr, *pre_ = nullptr, *normalized_ = nullptr;
     float *block_ = nullptr, *post_ = nullptr, *comb_ = nullptr, *mixes_ = nullptr;
-    const float *norm_ = nullptr, *scale_ = nullptr, *base_ = nullptr;
-    deepseek41::Projection mix_;
+    const float *norm_ = nullptr, *mix_ = nullptr, *scale_ = nullptr, *base_ = nullptr;
 };
 } // namespace llaminar2

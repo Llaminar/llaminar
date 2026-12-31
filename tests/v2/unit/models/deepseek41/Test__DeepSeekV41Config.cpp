@@ -148,5 +148,6 @@ TEST(DeepSeekV41Config, RejectsUnsupportedOrMalformedDirectories)
     expectReject("blk.7.indexer.proj.weight", [](auto &m) { std::erase_if(m.tensors, [](const auto &t) { return t.name == "blk.7.indexer.proj.weight"; }); });
     expectReject("per_layer_token_embd.weight", [](auto &m) { m.findTensor("per_layer_token_embd.weight")->dimensions = {179, 32}; });
     expectReject("reads FP32, BF16 and Q8_0 only", [](auto &m) { m.findTensor("blk.6.attn_output_a.weight")->type = GGUFTensorType::Q4_K; });
+    expectReject("the mixer reads FP32 only", [](auto &m) { m.findTensor("blk.6.hc_ffn_fn.weight")->type = GGUFTensorType::BF16; });
     expectReject("on every layer", [](auto &m) { m.tensors.push_back({.name = "blk.0.exp_probs_b_vl.bias", .dimensions = {6}, .type = GGUFTensorType::F32}); });
 }

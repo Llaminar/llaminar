@@ -15,11 +15,40 @@
 #include "DeepSeekV41KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 
+#include <cmath>
 #include <cstdint>
 
 namespace llaminar2::deepseek41
 {
 using deepseek4::RopePolicy;
+
+/**
+ * @brief Frequency of rotation pair @p pair, in the operation order of the official precompute_freqs_cis.
+ * @details deepseek4::math::ropeFrequency raises the base to the negative exponent instead. That differs in the last bit for
+ * some pairs, and the position multiplies this error: at one million tokens it is 0.015 rad.
+ */
+DSV4_HD float ropeFrequency(const RopePolicy &policy, int pair)
+{
+    const float frequency = 1.0f / powf(policy.base, 2.0f * static_cast<float>(pair) / static_cast<float>(policy.ropeDim));
+    if (!policy.yarn) return frequency;
+    const float ramp = fminf(fmaxf((static_cast<float>(pair) - policy.rampLow) / (policy.rampHigh - policy.rampLow), 0.0f), 1.0f);
+    const float smooth = 1.0f - ramp;
+    return frequency / policy.factor * (1.0f - smooth) + frequency * smooth;
+}
+
+/** @brief Rotate the trailing rotary channels of one head vector in place; @p inverse rotates back. */
+DSV4_HD void rotateTail(float *data, int width, const RopePolicy &policy, int position, bool inverse)
+{
+    float *tail = data + (width - policy.ropeDim);
+    for (int pair = 0; pair < policy.ropeDim / 2; ++pair)
+    {
+        const float angle = static_cast<float>(position) * ropeFrequency(policy, pair);
+        const float c = cosf(angle), s = inverse ? -sinf(angle) : sinf(angle);
+        const float x0 = tail[2 * pair], x1 = tail[2 * pair + 1];
+        tail[2 * pair] = x0 * c - x1 * s;
+        tail[2 * pair + 1] = x0 * s + x1 * c;
+    }
+}
 
 /** @brief Contiguous absolute positions [first, first + rows). */
 struct RowSpan
@@ -34,14 +63,17 @@ struct RowSpan
 /**
  * @brief Single-pass hyper-connection mixer.
  * @details Yields the write weights of its own sublayer and the read weights of the NEXT one, so the read of a
- * sublayer never waits for its mixer.
+ * sublayer never waits for its mixer. The product flat(trunk) . fn^T belongs to the primitive, because its sums are 4 * hidden
+ * terms long: kMixLanes interleaved partial sums, folded in halves, keep the error of one FP32 chain out of every stream.
  */
+inline constexpr int kMixLanes = 64;
 struct HCMixArgs
 {
     int rows = 0, hidden = 0, sinkhornIters = 20;
     float normEps = 0, hcEps = 0;
     const float *trunk = nullptr;                ///< [rows, 4, hidden].
-    const float *mixes = nullptr;                ///< [rows, 24] flat(trunk) . fn^T, not yet normalized.
+    const float *weight = nullptr;               ///< fn [24, 4 * hidden].
+    float *mixes = nullptr;                      ///< Scratch [rows, 24]: the product, not yet normalized.
     const float *scale = nullptr, *base = nullptr; ///< [3], [24].
     float *nextPre = nullptr;                    ///< [rows, 4].
     float *post = nullptr;                       ///< [rows, 4].

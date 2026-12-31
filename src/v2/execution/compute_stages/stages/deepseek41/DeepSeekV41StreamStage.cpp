@@ -54,8 +54,7 @@ DeepSeekV41StreamStage::DeepSeekV41StreamStage(Params params)
             writeOperands(Access::ReadWrite);
             normalized_ = f32(BufferId::NORMALIZED, rows, hidden, Access::Write, "stream_read");
             norm_ = gain(a.norm, hidden, "ffn_norm");
-            mix_ = project(a.mixer.fn, params_.rows, BufferId::HIDDEN_STATE, first * width, static_cast<int>(width), BufferId::DSV41_SCRATCH, a.mixes, kMix,
-                           "hc_ffn_fn");
+            mix_ = gain(a.mixer.fn.weight, kMix * width, "hc_ffn_fn");
             mixes_ = f32(BufferId::DSV41_SCRATCH, rows, kMix, Access::Write, "mixes", a.mixes);
             scale_ = gain(a.mixer.scale.weight, 3, "hc_ffn_scale");
             base_ = gain(a.mixer.base.weight, kMix, "hc_ffn_base");
@@ -99,9 +98,8 @@ bool DeepSeekV41StreamStage::execute(IDeviceContext *context)
         [&](const EnterFFN &) {
             write();
             read();
-            deepseek41::cpuProject(mix_, rows, getWorkspace());
             deepseek41::cpuHCMix({.rows = rows, .hidden = hidden, .sinkhornIters = m.sinkhornIters, .normEps = m.normEps, .hcEps = m.hcEps, .trunk = trunk_,
-                                  .mixes = mixes_, .scale = scale_, .base = base_, .nextPre = pre_, .post = post_, .comb = comb_});
+                                  .weight = mix_, .mixes = mixes_, .scale = scale_, .base = base_, .nextPre = pre_, .post = post_, .comb = comb_});
         },
         [&](const WriteFFN &) { write(); },
         [&](const ReadHead &) { read(); }}, params_.operation);

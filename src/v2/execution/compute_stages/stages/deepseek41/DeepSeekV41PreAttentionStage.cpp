@@ -88,8 +88,7 @@ void DeepSeekV41PreAttentionStage::bindStreams(const DeepSeekV41PreAttentionScra
     if (rows.queries == 0) return;
     constexpr int kMix = (2 + DeepSeekV41Config::kHCMult) * DeepSeekV41Config::kHCMult;
     const auto &mixer = params_.weights.hc_attn;
-    call_.mix = project(mixer.fn, rows.queries, BufferId::HIDDEN_STATE, count(rows.firstQuery()) * width, static_cast<int>(width),
-                        BufferId::DSV41_SCRATCH, scratch.mixes, kMix, "hc_attn_fn");
+    call_.mixWeight = gain(mixer.fn.weight, kMix * width, "hc_attn_fn");
     call_.mixes = f32(BufferId::DSV41_SCRATCH, count(rows.queries), kMix, Access::Write, "mixes", scratch.mixes);
     call_.mixScale = gain(mixer.scale.weight, 3, "hc_attn_scale");
     call_.mixBase = gain(mixer.base.weight, kMix, "hc_attn_base");

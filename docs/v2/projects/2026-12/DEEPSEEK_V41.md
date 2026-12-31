@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model only. No GPU kernel, expert tier, prefix archive or run on the real weights exists yet.**
+contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. No GPU kernel, expert tier, prefix archive or full-model run exists yet.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -16,6 +16,8 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | With rounding on, equivalent runs of the reference differ | Bounded, bounded plus 37 or 300 spare rows, and full: KL 2.0e-4 to 1.2e-3, logits up to 0.40, same top token. Batch-shape noise of 1e-7 flips E4M3/E2M1 steps. A KLD panel cannot resolve less than this against a reference with free summation order |
 | The CPU primitives meet the byte rule | A complete tiny decoder over them: logits within 3e-6 of the reference, and identical bytes for every chunking, for decode, for bounded prefill followed by decode, and for 1, 3 and 8 threads |
 | The production engine meets it too | The tiny model as a GGUF through loader, planner and executor: logits within 2e-4 of the reference; bounded prefill in chunks of 1 to 64 rows, decode, request order and 1, 3 or 8 threads give identical bytes for FP32, BF16 and Q8_0 dense weights. The release shapes of every dense projection give a row the same bytes alone and in a chunk |
+| Real weights, first 10 layers, against the reference | With the engine's own inputs every stage of a prefill and one decode step closes to about 1e-6 or to values on a rounding boundary, for 17 and 1,600 tokens. No shortlist pick differs. End to end the engine is as far from 8-12 seeded runs of the reference as these are from each other (KL about 2e-2 to 5e-2) once the reference rounds expert activations to Q8 like every quantized expert of the engine |
+| Two small arithmetic differences act in every layer | One FP32 chain over the mixer's 20,480 products is 20x less accurate than partial sums, and `base^-e` instead of `1 / base^e` shifts rotary angles by up to 0.015 rad at 1M tokens. The V4.1 primitives avoid both; the GPU kernels must too |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |

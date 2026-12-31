@@ -15,6 +15,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -262,9 +263,10 @@ Output forward(State &s, int rows, int promptEnd = 0)
         Values post(queries.rows * 4), comb(queries.rows * 16);
         pre.assign(queries.rows * 4, NAN);
         const auto mix = [&](const char *part) {
-            const Values mixes = multiply(trunk.data(), queries.rows, 4 * kHidden, matrix(p + "hc_" + part + "_fn.weight", 24, 4 * kHidden).data(), 24);
+            Values mixes(queries.rows * 24);
             const Values base = uniform(p + "hc_" + part + "_base.weight", 24);
-            cpuHCMix({.rows = queries.rows, .hidden = kHidden, .sinkhornIters = 20, .normEps = kEps, .hcEps = kHCEps, .trunk = trunk.data(), .mixes = mixes.data(),
+            cpuHCMix({.rows = queries.rows, .hidden = kHidden, .sinkhornIters = 20, .normEps = kEps, .hcEps = kHCEps, .trunk = trunk.data(),
+                      .weight = matrix(p + "hc_" + part + "_fn.weight", 24, 4 * kHidden).data(), .mixes = mixes.data(),
                       .scale = gain(p + "hc_" + part + "_scale.weight", 3).data(), .base = base.data(), .nextPre = pre.data(), .post = post.data(), .comb = comb.data()});
         };
         const auto write = [&] {
@@ -388,6 +390,69 @@ TEST(DeepSeekV41CPUKernels, ThreadCountDoesNotChangeOneByte)
         State s;
         const auto out = forward(s, kLength);
         expectSameBytes(out.logits.data(), whole().logits.data(), out.logits.size(), std::to_string(threads) + " threads");
+    }
+    omp_set_num_threads(before);
+}
+
+/** @brief Frequencies of the release model, bit for bit as the official code computes them (rope_frequencies of the reference). */
+TEST(DeepSeekV41CPUKernels, FrequenciesAreTheOfficialOnes)
+{
+    constexpr std::uint32_t window[] = {
+        0x3F800000, 0x3F3FF911, 0x3F0FF59A, 0x3ED7E89B, 0x3EA1E89B, 0x3E72D423, 0x3E361887, 0x3E088D77, 0x3DCCCCCD, 0x3D99940D, 0x3D6655C2,
+        0x3D2CBA15, 0x3D0186E3, 0x3CC2434F, 0x3C91AD39, 0x3C5A7BF2, 0x3C23D70A, 0x3BF5B9B0, 0x3BB8449C, 0x3B8A2E77, 0x3B4F3E38, 0x3B1B690D,
+        0x3AE91528, 0x3AAEC98E, 0x3A83126F, 0x3A44948C, 0x3A136A16, 0x39DD1725, 0x39A5CB60, 0x3978A815, 0x393A7753, 0x390BD472};
+    constexpr std::uint32_t compressed[] = {
+        0x3F800000, 0x3F300A3A, 0x3EF21C1F, 0x3EA67D01, 0x3E64F92E, 0x3E1D7475, 0x3DD88CB4, 0x3D94E963, 0x3D4CCCCD, 0x3D0CD4FB, 0x3CC1B019,
+        0x3C8530CE, 0x3C372DBF, 0x3BFBED88, 0x3BAD3D5E, 0x3B6E4237, 0x3B147AE1, 0x3AB714E0, 0x3A5EBDB6, 0x3A0530CE, 0x399BB3AF, 0x39305978,
+        0x38BE904D, 0x383E9B5F, 0x37A3D70C, 0x36B443D0, 0x3677EBA6, 0x362A7BE8, 0x35EA77FF, 0x35A13BDC, 0x355DBF30, 0x35187C4D};
+    const RopePolicy plain = RopePolicy::make(64, 1e4f, 0, 1, 32, 1), yarn = RopePolicy::make(64, 1.6e5f, 65536, 16, 32, 1);
+    for (int pair = 0; pair < 32; ++pair)
+    {
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(ropeFrequency(plain, pair)), window[pair]) << "window pair " << pair;
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(ropeFrequency(yarn, pair)), compressed[pair]) << "compressed pair " << pair;
+    }
+}
+
+/** @brief The mixer sums 20,480 products per output in the release model: accurate, and the same bits for any chunk and thread count. */
+TEST(DeepSeekV41CPUKernels, MixerProductIsAccurateAndIndependentOfTheChunk)
+{
+    constexpr int hidden = 5120, rows = 7, width = 4 * hidden;
+    // Values with a mean, because the rounding errors of one long chain then add up.
+    Values trunk = uniform("mixer trunk", static_cast<std::size_t>(rows) * width), weight = uniform("mixer weight", 24 * width);
+    for (auto *values : {&trunk, &weight})
+        for (float &v : *values) v += 1.5f;
+    const Values scale(3, 0.01f), base(24, 0.0f);
+    const auto run = [&](int first, int count) {
+        Values out(count * 24, NAN), pre(count * 4), post(count * 4), comb(count * 16);
+        cpuHCMix({.rows = count, .hidden = hidden, .normEps = kEps, .hcEps = kHCEps, .trunk = trunk.data() + static_cast<std::size_t>(first) * width,
+                  .weight = weight.data(), .mixes = out.data(), .scale = scale.data(), .base = base.data(), .nextPre = pre.data(), .post = post.data(), .comb = comb.data()});
+        for (const auto *part : {&pre, &post, &comb}) out.insert(out.end(), part->begin(), part->end());
+        return out;
+    };
+    const int before = omp_get_max_threads();
+    omp_set_num_threads(1);
+    const auto chunk = run(0, rows);
+    double worst = 0;
+    for (int r = 0; r < rows; ++r)
+        for (int o = 0; o < 24; ++o)
+        {
+            double exact = 0;
+            for (int k = 0; k < width; ++k) exact += static_cast<double>(trunk[static_cast<std::size_t>(r) * width + k]) * weight[static_cast<std::size_t>(o) * width + k];
+            worst = std::max(worst, std::abs(chunk[r * 24 + o] / exact - 1));
+        }
+    RecordProperty("worst", std::to_string(worst));
+    EXPECT_LT(worst, 5e-7);
+    for (const int threads : {3, 8})
+    {
+        omp_set_num_threads(threads);
+        const auto again = run(0, rows);
+        EXPECT_EQ(std::memcmp(again.data(), chunk.data(), chunk.size() * sizeof(float)), 0) << threads << " threads";
+        for (int r = 0; r < rows; ++r)
+        {
+            const auto alone = run(r, 1);
+            EXPECT_EQ(std::memcmp(alone.data(), chunk.data() + r * 24, 24 * sizeof(float)), 0) << "row " << r;
+            EXPECT_EQ(std::memcmp(alone.data() + 24, chunk.data() + rows * 24 + r * 4, 4 * sizeof(float)), 0) << "row " << r;
+        }
     }
     omp_set_num_threads(before);
 }

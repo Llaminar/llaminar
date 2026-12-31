@@ -63,8 +63,8 @@ struct PreAttentionInvocation
     float *post = nullptr, *comb = nullptr;          ///< [queries, 4], [queries, 4, 4].
     float *normalized = nullptr;                     ///< [chunk, hidden] stream read.
     const float *normGain = nullptr;                 ///< [hidden].
-    Projection mix;                                  ///< Streams of the queries to [queries, 24].
-    float *mixes = nullptr;
+    const float *mixWeight = nullptr;                ///< Mixer matrix [24, 4 * hidden].
+    float *mixes = nullptr;                          ///< [queries, 24] products of the queries' streams.
     const float *mixScale = nullptr, *mixBase = nullptr;
 
     // Engram, before the stream read. The rows are looked up on the host and arrive decoded in the projection's input.
