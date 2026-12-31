@@ -149,8 +149,8 @@ struct ModelCapabilities
     std::string_view prefix_archive_message{};
     /**
      * @brief A CPU participant prefills in chunks of the largest prefill bucket, as GPUs do.
-     * @details Its activation arena then holds one chunk instead of the whole context. The model must give every row the
-     * same bytes for every chunk split.
+     * @details Its activation arena then holds one chunk instead of the whole context, also when GPU graph capture or its
+     * buckets are switched off. The model must give every row the same bytes for every chunk split.
      */
     bool cpu_prefill_in_chunks = false;
     /**

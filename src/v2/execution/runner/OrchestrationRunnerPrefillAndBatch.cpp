@@ -126,9 +126,11 @@ namespace llaminar2
                                        exec.prefill_graph_bucket_sizes,
                                        plan_.runtime.resident_graph_rows,
                                        exec.prefill_graph_min_seq);
+        // The CPU arena of such a model holds one chunk, whatever the switches of GPU graph capture say.
+        const bool cpu_prefill_in_chunks = model_ctx_ && plan_.primary_device.isCPU() &&
+            modelCapabilitiesOf(model_ctx_->architecture()).cpu_prefill_in_chunks;
         const bool long_bucketed_prefill =
-            exec.gpu_graphs &&
-            exec.prefill_graph_buckets &&
+            (cpu_prefill_in_chunks || (exec.gpu_graphs && exec.prefill_graph_buckets)) &&
             !buckets.empty() &&
             token_count > buckets.back();
         const bool overlay_scheduled_prefill =

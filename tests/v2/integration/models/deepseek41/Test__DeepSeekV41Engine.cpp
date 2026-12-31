@@ -187,6 +187,25 @@ TEST(DeepSeekV41Engine, MiddleChunksLeaveOutTheRestOfTheModel)
     EXPECT_EQ(ran("LM_HEAD"), 1u);
 }
 
+/** @brief The arena holds one chunk, so the switches of GPU graph capture must not decide whether a CPU prompt is cut. */
+TEST(DeepSeekV41Engine, PromptsAreCutWithoutGPUGraphs)
+{
+    struct Switches
+    {
+        ~Switches() { mutableDebugEnv().execution.gpu_graphs = graphs; mutableDebugEnv().execution.prefill_graph_buckets = buckets; }
+        const bool graphs = debugEnv().execution.gpu_graphs, buckets = debugEnv().execution.prefill_graph_buckets;
+    } restore;
+    const ChunkRows chunk(8);
+    const auto expected = prefill(*makeRunner(DEEPSEEK41_TINY_MODEL), prompt(30));
+    for (const auto &[graphs, buckets] : {std::pair{false, true}, {true, false}, {false, false}})
+    {
+        mutableDebugEnv().execution.gpu_graphs = graphs;
+        mutableDebugEnv().execution.prefill_graph_buckets = buckets;
+        const auto runner = makeRunner(DEEPSEEK41_TINY_MODEL);
+        expectSameBytes(prefill(*runner, prompt(30)), expected, std::string("graphs ") + (graphs ? "on" : "off") + ", buckets " + (buckets ? "on" : "off"));
+    }
+}
+
 /** @brief The prompt runs its experts as prefill. No expert work counts as MTP, which the model refuses. */
 TEST(DeepSeekV41Engine, CountsPromptRowsAsPrefill)
 {
