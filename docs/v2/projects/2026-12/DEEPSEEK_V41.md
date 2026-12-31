@@ -1,0 +1,144 @@
+# DeepSeek-V4.1-Flash: two megakernels per layer
+
+Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
+contracts stay backend neutral. **Status: reference and design only. No engine code exists yet.**
+
+Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
+`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
+
+## What is established
+
+| Fact | Evidence |
+|---|---|
+| Our reading of the architecture is right at short context | The oracle runs all 40 layers of the original weights on a 25-token chat prompt: "The capital of France is" -> " Paris", then end of turn; mean NLL of the 7 answer tokens 0.096 |
+| The sparse path is **not** yet proven on real weights | 25 tokens give at most 24 compressed entries, below top-512, so nothing was ever excluded |
+| Prefill may stop early in layers 20-39 | Tiny-model test: bounded suffix equals full recompute; one row fewer does not |
+| Everything fits without disk reads | Table below, from the GGUF directory |
+| Engram cannot be served from the model volume | O_DIRECT 4 KiB random reads: 7.7K IOPS (1 thread), 50K (64), 53K (256). 48 rows per token caps prefill near 1,100 tok/s |
+| V4's FP8 planes do not fit these weights | 21 sampled dense matrices plus `engram_kv`: 11-99% of 128x128 blocks are exact E4M3 with one power of two, 100% of 32x32 blocks |
+
+## Model
+
+40 layers, width 5120, 64 heads x 512 (MQA, K == V), query rank 1280, output 8 groups x 1024, 384 experts
+(F = 2304), top-6, one shared expert, four residual streams. Differences that shape the kernels:
+
+| | V4 | V4.1 |
+|---|---|---|
+| Compressed KV | every layer owns its own | four owners: 2, 8, 14 (ratio 2) and 20 (ratio 1); others read the latest |
+| Shortlist | every CSA layer | computed at 2, 8, 14, 20, 24, 28, 32, 36; reused in between |
+| Two-level selection | no | layer 20 keeps 2048 blocks of 8; layers 24-36 score only those |
+| Compressor | overlapping, ratio 4 / 128, `ape` | disjoint, softmax gate at ratio 2, plain projection at ratio 1 |
+| Hyper-connections | a sublayer uses its own `pre` | a mixer gives its own `post`/`comb` and the `pre` of the **next** sublayer |
+| Compressed record | 584 B | 288 B: 512 x E2M1 + 32 E4M3 scales (blocks of 16, rotary channels included) |
+| Window record | FP8 blocks of 64 + BF16 rotary | 528 B: E4M3 blocks of 32 over all 512 channels |
+| Index key | Hadamard, 68 B or 132 B | 68 B, no Hadamard, 32 heads |
+| Engram | none | 24 table rows per token before each of layers 1 and 14 |
+| Removed | | per-head query norm, hash routing, output-head mixer, bidirectional image window |
+
+Context-proportional state is 890 B/token: 0.87 GiB at 1M positions, per card (replicated).
+
+## Placement
+
+| GiB | Total | Per card (TP2) |
+|---|---:|---:|
+| Dense, sharded (`q_b`, `output_a/b`, shared expert, indexer `q_b`/`proj`, embedding, head) | 13.93 | 6.96 |
+| Dense, replicated | 1.75 | 1.75 |
+| Routed experts, 15,360 x 17.93 MiB | 268.95 | see below |
+| Engram table, 768,022,850 rows x 272 B | 194.56 | host only |
+
+A card has 93.58 GiB. Leaving 12 GiB for workspace and runtime admits 200 of 384 experts per layer on the GPUs;
+8 GiB admits 216. Host need is then 323 or 312 GiB of the 352 GiB limit, **Engram included**. `PhysicalMemoryAuthority`
+makes the real decision. The indexer `q_b`/`proj` row counts as sharded here but will be replicated, as in V4, to
+keep one fixed score order; that costs about 0.05 GiB per card.
+
+Engram rows live in one host-owned immutable table. Host CPUs hash (integer exact) and gather 48 rows, 13 KB per
+token. This is the same in-step lookup exchange already accepted for Qwen4, the one exception to device residency.
+Prefill gathers a chunk ahead. In decode the sampled token must reach the host first: layer 1 waits for its rows,
+layer 14 does not. Admission fails if the table is not RAM resident; there is no disk path.
+
+## The two grids
+
+One layer is `pre grid -> TP sum -> post grid`, in prefill and in decode. Nothing else computes.
+
+**Pre-attention grid.** In order, inside one cooperative launch:
+
+1. Finish the previous FFN: weight and fold routed slots, add the shared expert, write the four streams.
+2. Engram (layers 1, 14): dequantize rows, `engram_kv`, gate per stream, add into the streams.
+3. Read: `x = norm(sum pre_ffn[i] * h[i])`, using the coefficients the previous mixer already published.
+   Concurrently, the attention mixer: RMS, 20480 x 24 product, Sinkhorn. **No dependency between the two**,
+   unlike V4, so the mixer no longer sits on the critical path to Q and KV.
+4. `q_a`, norm, `q_b`, rotation; window KV with its E4M3 record.
+5. By layer kind, one compile-time specialization each:
+
+| Kind | Layers | Extra work |
+|---|---|---|
+| Window | 0, 1 | none |
+| Source | 2, 8, 14, 20 | compressor, KV record, index key, score, shortlist; layer 20 also publishes candidate blocks |
+| Select | 24, 28, 32, 36 | score inside the candidates, shortlist |
+| Reuse | the other 30 | none: reads the published shortlist |
+
+6. Sparse attention over window + shortlist, inverse rotation, E4M3 rounding of the output, `output_a`, `output_b` partial.
+
+**Post-attention grid**, after the FP32 sum: stream write with `post`/`comb`; read with the **attention** mixer's
+`pre`; FFN mixer (publishes `pre` for the next layer); router with text or image bias; top-6; routed and shared
+experts; hosted dispatch to the CPU tier through the existing ExpertOverlay tickets.
+
+KV, index keys, shortlist and candidate bitmap are arena roots with one writer and several reader layers. Capture
+identity must include the writer layer. V4 has no such cross-layer edge.
+
+### Bounded suffix in prefill
+
+Behind layer 20 a query sees earlier positions only through the 128-row window. The last logits therefore need
+`1 + 127 * (40 - L)` inputs of layer L > 20: 2,414 rows at layer 21, 128 at layer 39. Layer 20 still compresses and indexes every
+row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and the share falls towards 50%.
+
+- Each chunk carries two device-owned extents, one for layers 0-19 and one that shrinks per layer behind 20.
+  Grids are sized to the live extent; an empty suffix launches no compute grid.
+- Raw rings of layers 21-39 are valid only at the end of the prompt. A prefix entry may be *resumed* only at a
+  frontier that archived its rings. Resuming elsewhere replays a tail, which itself needs the rings of layers 0-19
+  there. The archive must store this explicitly and refuse otherwise.
+- All-position logits (KLD panel) disable it. The panel then does not cover the shipped path, so a separate
+  terminal-row comparison is a mandatory gate.
+
+### Arithmetic rules
+
+- Results must not depend on rows per chunk. In the oracle, 1e-6 of batch-dependent noise crossed an E4M3
+  boundary and became 3e-2. Every sum feeding a stored record has one fixed order.
+- Exact score ties occur (all heads rectified to zero). Order: higher score, then lower position.
+- FP32 activations, with official rounding at stored KV, index keys and queries, and the attention output, as in the oracle. The official
+  per-linear FP8 activation rounding is a separate, later comparison.
+
+### Weight formats
+
+All NativeQuantised and floating encodings go through the general program. On SM90, exact FP8 planes need a
+**32x32** scale grid. V4's 128x128 packer refuses this file at load, and must not be relaxed to a lossy one.
+
+## Reuse
+
+| Shared as is | Needs geometry parameters | New |
+|---|---|---|
+| ExpertOverlay, tickets, residency, peer sums, grid visits, admission, MXFP4, chat tokenizer class | HC, projection, router, expert, Wo tiles: V4 fixes H = 4096, F = 1024, E = 256 as constants | config, schema, graph, banks and records, four pre kinds, single-pass HC order, candidate selection, Engram stage, bounded suffix, 32x32 planes |
+
+`deepseek41` gets its own `src/v2/models/deepseek41/`, with no inheritance from `DeepSeekV4Graph`. Tiles become
+templates on geometry in shared headers; V4 instantiations must stay byte identical (its replays are the gate).
+
+## Order of work
+
+Each step ends with its own proof; later steps do not start on a red one.
+
+1. Oracle: long-context run (> 2,541 tokens) so the shortlist and the suffix act on real weights; freeze banks.
+2. Config, schema, records, Engram hash and table: device-free tests against the oracle.
+3. CPU graph on a layer slice, then the CPU expert tier. This is the second oracle for CUDA.
+4. Tile templates, V4 byte identity.
+5. Decode grids (four kinds + post), then prefill grids, replayed against step 3.
+6. TP2, mixed `2xCUDA + 2xCPU`, bounded suffix, prefix archive.
+7. Verification on the full model: KLD panel, terminal-row comparison, grid census (exactly 40 pre + 40 post per
+   forward on each card), reset replay, zero spills, then Release timing against a measured roofline.
+
+Not planned here: DSpark, image prompts, several requests per graph, ROCm. All fail admission with a message until built.
+
+## Open
+
+- CPU expert bandwidth is unmeasured. At 200-216 GPU experts about 44-48% of routed work is on the host when
+  routing is uniform, roughly 1.8-2.0 GiB of weights per token. This, not the GPU grids, is likely to bound decode.
+- The two-card `gpu-lease.sh` is missing from `~/ds-perf-findings/prefill-lane`; only `gpu-lease-one.sh` remains.
