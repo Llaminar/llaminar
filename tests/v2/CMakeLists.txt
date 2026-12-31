@@ -11464,6 +11464,12 @@ add_v2_test(V2_Unit_DeepSeekV41ModelContract
     COMMAND $<TARGET_FILE:v2_test_deepseek41_model_contract>
     LABELS "V2;Unit;DeepSeekV41;DeviceFree;Contract"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_buffer_layout unit/models/deepseek41/Test__DeepSeekV41BufferLayout.cpp)
+target_link_libraries(v2_test_deepseek41_buffer_layout llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41BufferLayout
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_buffer_layout>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Planning"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 # A complete tiny decoder over the production CPU primitives: reference logits, and identical bytes for any
 # chunking, for decode, for the bounded prefill suffix and for any thread count.
 add_executable(v2_test_deepseek41_cpu_kernels unit/models/deepseek41/Test__DeepSeekV41CPUKernels.cpp)

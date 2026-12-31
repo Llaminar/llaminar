@@ -139,12 +139,14 @@ TEST(DeepSeekV41ModelContract, AdmitsOneCPUParticipantAndNamesEveryOtherRequest)
     const auto verdict = [&](std::vector<std::string> arguments, bool cards = true) {
         const auto cluster = inventory(cards);
         arguments.insert(arguments.begin(), {"llaminar2", "-m", "tiny.gguf"});
+        if (std::ranges::find(arguments, "--prefix-cache-storage") == arguments.end()) arguments.push_back("--no-prefix-cache");
         std::vector<char *> argv;
         for (auto &argument : arguments) argv.push_back(argument.data());
         const auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
         return rejection([&] { (void)ResolvedRankOrchestration::resolve(config, metadata, cluster, builder, 0); });
     };
     EXPECT_EQ(verdict({"--device", "cpu:0"}), "");
+    EXPECT_EQ(verdict({"--device", "cpu:0", "--prefix-cache-storage", "ram"}), caps.prefix_archive_message);
     EXPECT_EQ(verdict({"--device", "cuda:0"}), caps.unsupported_backend_message);
     EXPECT_EQ(verdict({"--device", "rocm:0"}), caps.unsupported_backend_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--mmproj", "/nonexistent.gguf"}), caps.prompt_images_message);

@@ -11,6 +11,7 @@
 #pragma once
 #include "models/qwen4exp/Qwen4ExpPredictorPolicy.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek41/DeepSeekV41MemoryGeometry.h"
 #include "models/nemochonk/NemoChonkMemoryGeometry.h"
 #include "loaders/SharedPredictorGGUFSource.h"
 #include <string>
@@ -116,6 +117,8 @@ namespace llaminar2
         std::optional<Qwen4ExpMemoryGeometry> flash_next;
         /** Validated DeepSeek-V4 metadata; absent for every other model family. */
         std::optional<DeepSeekV4MemoryGeometry> deepseek_v4;
+        /** Validated DeepSeek-V4.1 metadata; absent for every other model family. */
+        std::optional<DeepSeekV41MemoryGeometry> deepseek_v41;
         /** Validated NemoChonk metadata; absent for every other model family. */
         std::optional<NemoChonkMemoryGeometry> nemochonk;
 

@@ -1,0 +1,128 @@
+/**
+ * @file Test__DeepSeekV41BufferLayout.cpp
+ * @brief Device-free contracts of the deepseek41 banks: offsets, scratch overlay, admission bytes and state owner.
+ */
+#include "DeepSeekV41MetadataFixture.h"
+#include "memory/GraphArenaStorageLayout.h"
+#include "models/deepseek41/DeepSeekV41BufferLayout.h"
+#include "models/deepseek41/DeepSeekV41Config.h"
+#include "models/deepseek41/DeepSeekV41Schema.h"
+#include "planning/ActivationMemoryEstimator.h"
+#include "planning/ModelMemoryProfile.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <vector>
+
+using namespace llaminar2;
+using namespace llaminar2::test;
+
+namespace
+{
+DeepSeekV41MemoryGeometry tiny() { return DeepSeekV41MemoryGeometry::fromConfig(DeepSeekV41Config(deepSeekV41MetadataFixture())); }
+
+/** @brief Release dimensions, from the published directory. */
+DeepSeekV41MemoryGeometry release()
+{
+    return {.layers = 40, .hidden = 5120, .heads = 64, .head_dim = 512, .q_rank = 1280, .output_groups = 8, .output_rank = 1024,
+            .window = 128, .index_heads = 32, .index_dim = 128, .index_topk = 512, .candidate_blocks = 2048, .candidate_block_size = 8,
+            .engram_order = 4, .engram_rows_per_layer = 24, .engram_row_elements = 256,
+            .source_layers = {2, 8, 14, 20}, .source_ratios = {2, 2, 2, 1}};
+}
+} // namespace
+
+TEST(DeepSeekV41BufferLayout, BanksFollowTheKVSources)
+{
+    const DeepSeekV41StateLayout layout(tiny(), 100);
+    EXPECT_EQ(layout.geometry().source_layers, (std::vector<std::uint32_t>{1, 3, 4}));
+    EXPECT_EQ(layout.geometry().source_ratios, (std::vector<std::uint32_t>{2, 2, 1}));
+    EXPECT_EQ(layout.sourceOrdinal(3), 1);
+    EXPECT_EQ(layout.sourceOrdinal(2), -1);
+    EXPECT_EQ(layout.sourceOrdinal(-1), -1);
+    // head_dim 128: a window record has 128 + 4 bytes, a compressed one 64 + 8; index_dim 64: 32 + 2, padded to 36.
+    EXPECT_EQ(layout.ringWords(), 4u * 33u);
+    EXPECT_EQ(layout.ringOffset(9), 9u * 4u * 33u);
+    EXPECT_EQ(layout.kvPoolOffset(2), (50u + 50u) * 18u);
+    EXPECT_EQ(layout.kvPoolBankWords(), (50u + 50u + 100u) * 18u);
+    EXPECT_EQ(layout.indexPoolBankWords(), (50u + 50u + 100u) * 9u);
+    EXPECT_EQ(layout.carryOffset(1), 2u * 128u);
+    EXPECT_EQ(layout.carryBankElements(), 2u * 2u * 128u) << "ratio 1 has no open group";
+    EXPECT_THROW((void)layout.ringOffset(10), std::out_of_range);
+    EXPECT_THROW(DeepSeekV41StateLayout(tiny(), 0), std::invalid_argument);
+    auto broken = tiny();
+    broken.source_ratios.pop_back();
+    EXPECT_THROW(broken.validate(), std::invalid_argument);
+}
+
+TEST(DeepSeekV41BufferLayout, ContextStateOfTheReleaseModelIs890BytesPerToken)
+{
+    constexpr int context = 1 << 20;
+    const DeepSeekV41StateLayout layout(release(), context);
+    EXPECT_EQ((layout.kvPoolBankWords() + layout.indexPoolBankWords()) * 4, std::size_t{890} * context);
+}
+
+TEST(DeepSeekV41BufferLayout, ScratchRegionsOfOneStageDoNotOverlap)
+{
+    for (const auto &geometry : {tiny(), release()})
+        for (const int rows : {1, 7, 512})
+        {
+            const DeepSeekV41StateLayout layout(geometry, 70000);
+            const auto s = DeepSeekV41PreAttentionScratch::resolve(layout, rows);
+            const auto &g = geometry;
+            const std::size_t r = rows;
+            std::vector<std::pair<std::size_t, std::size_t>> regions{
+                {s.windowKV, r * g.head_dim}, {s.compressorKV, r * g.head_dim}, {s.compressorScore, r * g.head_dim}, {s.latent, r * g.head_dim},
+                {s.indexKey, r * g.index_dim}, {s.queryRank, r * g.q_rank}, {s.query, r * g.heads * g.head_dim},
+                {s.indexQuery, r * g.index_heads * g.index_dim}, {s.indexWeights, r * g.index_heads}, {s.scores, s.scoreRows * s.scoreStride},
+                {s.attended, r * g.heads * g.head_dim}, {s.outputLow, r * g.output_groups * g.output_rank}, {s.mixes, r * 24}};
+            std::ranges::sort(regions);
+            for (std::size_t i = 0; i + 1 < regions.size(); ++i) EXPECT_LE(regions[i].first + regions[i].second, regions[i + 1].first);
+            EXPECT_LE(regions.back().first + regions.back().second, s.words);
+            EXPECT_LE(s.engramRows + r * g.engram_rows_per_layer * g.engram_row_elements, s.engramProjected);
+            EXPECT_LE(s.engramProjected + r * 5 * g.hidden, s.words);
+            EXPECT_GE(s.scoreRows, 1);
+            EXPECT_TRUE(s.scoreRows == 1 || s.scoreRows * s.scoreStride * sizeof(float) <= kDeepSeekV41ScoreBudgetBytes);
+        }
+}
+
+TEST(DeepSeekV41BufferLayout, SchemaDeclaresEveryRootOnce)
+{
+    auto schema = DeepSeekV41SchemaFactory{}.createSchema();
+    applyDeepSeekV41BufferLayout(schema);
+    for (const auto &entry : deepSeekV41BufferDeclarations())
+        EXPECT_EQ(std::ranges::count(schema.layer_buffers, entry.spec.name, &BufferSpec::name), 1) << entry.spec.name;
+    EXPECT_EQ(std::ranges::find(schema.model_buffers, std::string("hidden"), &BufferSpec::name)->shape.back(), "dsv41_trunk");
+    EXPECT_THROW(applyDeepSeekV41BufferLayout(schema), std::invalid_argument);
+}
+
+/** @brief The arena that planning prices and the one that the graph declares resolve to the same roots and bytes. */
+TEST(DeepSeekV41BufferLayout, AdmissionPricesTheDeclaredArena)
+{
+    const auto profile = ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture());
+    ASSERT_TRUE(profile.deepseek_v41);
+    EXPECT_EQ(*profile.deepseek_v41, tiny());
+    constexpr int rows = 32, context = 256;
+    ActivationGraphMemoryGeometry geometry;
+    geometry.batch_size = 1;
+    geometry.resident_graph_rows = rows;
+    geometry.context_tokens = context;
+    geometry.local_d_ff = profile.d_ff;
+    geometry.local_n_heads = profile.n_heads;
+    geometry.local_n_kv_heads = profile.n_kv_heads;
+    const auto layout = ActivationMemoryEstimator::declareCPUStorage(profile, geometry, DeviceId::cpu());
+    std::size_t bytes = 0;
+    for (const auto &declared : deepSeekV41BufferDeclarations())
+    {
+        const auto found = std::ranges::find(layout.entries(), declared.id, &GraphArenaStorageEntry::id);
+        ASSERT_NE(found, layout.entries().end()) << declared.spec.name;
+        bytes += found->descriptor.sizeBytes();
+    }
+    const auto trunk = std::ranges::find(layout.entries(), BufferId::HIDDEN_STATE, &GraphArenaStorageEntry::id);
+    ASSERT_NE(trunk, layout.entries().end());
+    EXPECT_EQ(trunk->descriptor.sizeBytes(), std::size_t{rows} * 4 * 64 * sizeof(float));
+    EXPECT_EQ(bytes + trunk->descriptor.sizeBytes() * 3 / 4, deepSeekV41ArenaExtensionBytes(tiny(), rows, context));
+    // Planning metadata crosses ranks.
+    const auto wire = profile.serialize();
+    EXPECT_EQ(ModelMemoryProfile::deserialize(wire.data(), wire.size()).deepseek_v41, profile.deepseek_v41);
+}

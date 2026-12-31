@@ -329,6 +329,20 @@ namespace llaminar2
         NEXTN_CONTEXT_NORM, ///< Normalized attention input of committed rows.
         NEXTN_PENDING_RAW, ///< Packed keys of the running proposal steps; never the committed ring.
 
+        // DeepSeek-V4.1 roots that cross a stage or a layer, request state and stage scratch.
+        DSV41_PRE, ///< Read weights of the next sublayer, written by the previous mixer [M, 4].
+        DSV41_POST, ///< Write weights of the current sublayer [M, 4].
+        DSV41_COMB, ///< Stream mixing of the current sublayer [M, 4, 4].
+        DSV41_SHORTLIST, ///< Selected compressed entries [M, top-k] (INT32); several layers read one selection.
+        DSV41_CANDIDATES, ///< Candidate blocks of the two-level selection [M, blocks] (INT32).
+        DSV41_RING, ///< Packed raw window of every layer.
+        DSV41_KV_POOL, ///< Packed compressed KV of the KV sources.
+        DSV41_INDEX_POOL, ///< Packed index keys of the KV sources.
+        DSV41_CARRY_KV, ///< KV projections of open compressor groups.
+        DSV41_CARRY_SCORE, ///< Gate projections of open compressor groups.
+        DSV41_TOKEN_HISTORY, ///< Compressed ids of the last n-gram order - 1 tokens (INT32).
+        DSV41_SCRATCH, ///< Overlaid regions of one pre-attention stage.
+
         // NemoChonk (Mistral 5 Nano/Flash) persistent megakernel & auxiliary state buffers.
         NEMOCHONK_EMBEDDING_ROWS,       ///< H-wide vocabulary lookup before 3-stream wide-res expansion.
         NEMOCHONK_STREAMS,              ///< 3-stream constant wide residual [M, 3, H].
@@ -772,6 +786,18 @@ namespace llaminar2
         case BufferId::NEXTN_CONTEXT_MIX: return "NEXTN_CONTEXT_MIX";
         case BufferId::NEXTN_CONTEXT_NORM: return "NEXTN_CONTEXT_NORM";
         case BufferId::NEXTN_PENDING_RAW: return "NEXTN_PENDING_RAW";
+        case BufferId::DSV41_PRE: return "DSV41_PRE";
+        case BufferId::DSV41_POST: return "DSV41_POST";
+        case BufferId::DSV41_COMB: return "DSV41_COMB";
+        case BufferId::DSV41_SHORTLIST: return "DSV41_SHORTLIST";
+        case BufferId::DSV41_CANDIDATES: return "DSV41_CANDIDATES";
+        case BufferId::DSV41_RING: return "DSV41_RING";
+        case BufferId::DSV41_KV_POOL: return "DSV41_KV_POOL";
+        case BufferId::DSV41_INDEX_POOL: return "DSV41_INDEX_POOL";
+        case BufferId::DSV41_CARRY_KV: return "DSV41_CARRY_KV";
+        case BufferId::DSV41_CARRY_SCORE: return "DSV41_CARRY_SCORE";
+        case BufferId::DSV41_TOKEN_HISTORY: return "DSV41_TOKEN_HISTORY";
+        case BufferId::DSV41_SCRATCH: return "DSV41_SCRATCH";
         case BufferId::NEMOCHONK_EMBEDDING_ROWS: return "NEMOCHONK_EMBEDDING_ROWS";
         case BufferId::NEMOCHONK_STREAMS: return "NEMOCHONK_STREAMS";
         case BufferId::NEMOCHONK_SHORTCUT: return "NEMOCHONK_SHORTCUT";

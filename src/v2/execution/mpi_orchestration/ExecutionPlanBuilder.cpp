@@ -544,6 +544,7 @@ namespace llaminar2
                 return !caps.compute.admits(device.device_type);
             }))
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        if (!caps.prefix_archive && config.prefix_cache.enabled) throw std::invalid_argument(std::string(caps.prefix_archive_message));
         if (caps.single_participant_only)
         {
             std::optional<GlobalDeviceAddress> first;

@@ -93,6 +93,7 @@ enum class ModelMemoryGeometry : std::uint8_t
 {
     Standard,   ///< KV-cache geometry from the generic GGUF fields.
     DeepSeekV4, ///< DeepSeekV4MemoryGeometry: compact KV records and model-owned banks.
+    DeepSeekV41, ///< DeepSeekV41MemoryGeometry: window rings per layer, compressed KV per source.
 };
 
 /** @brief Architecture-specific CUDA objects a model needs in this binary. */
@@ -142,6 +143,10 @@ struct ModelCapabilities
     std::string_view single_participant_message{};
     /** @brief Admission diagnostic for a second concurrent request. */
     std::string_view single_request_message{};
+    /** @brief Whether attention state can be archived for the prefix cache. */
+    bool prefix_archive = true;
+    /** @brief Admission diagnostic for an enabled prefix cache. */
+    std::string_view prefix_archive_message{};
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -271,6 +276,9 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.single_request_message = "DeepSeek V4.1: one request at a time; --parallel above 1 is not implemented";
         caps.pipeline_parallel = false;
         caps.pipeline_parallel_message = caps.single_participant_message;
+        caps.memory_geometry = ModelMemoryGeometry::DeepSeekV41;
+        caps.prefix_archive = false;
+        caps.prefix_archive_message = "DeepSeek V4.1: the prefix cache is not implemented; add --no-prefix-cache";
         caps.learned_mtp = false;
         caps.learned_mtp_message = "DeepSeek V4.1: speculative decoding is not implemented; remove --mtp";
         caps.predictor_pairing = ModelPredictorPairing::None;

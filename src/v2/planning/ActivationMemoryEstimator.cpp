@@ -23,6 +23,8 @@
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
+#include "models/deepseek41/DeepSeekV41BufferLayout.h"
+#include "models/deepseek41/DeepSeekV41Schema.h"
 #include "models/nemochonk/NemoChonkBufferLayout.h"
 #include "models/nemochonk/NemoChonkSchema.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
@@ -285,9 +287,10 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
 
     // Admission must start from the same model schema as the participant graph.
     // DeepSeek shares the MoE roles, not the hybrid decoder's attention or GDN roots.
-    const bool hybrid = !profile.deepseek_v4 && (profile.flash_next ||
+    const bool hybrid = !profile.deepseek_v4 && !profile.deepseek_v41 && (profile.flash_next ||
         hasHybridRecurrentLayer(profile, 0, std::max(0, profile.n_layers - 1)));
     GraphSchema schema = profile.deepseek_v4 ? DeepSeekV4SchemaFactory{}.createSchema()
+        : profile.deepseek_v41 ? DeepSeekV41SchemaFactory{}.createSchema()
         : profile.nemochonk ? NemoChonkSchemaFactory{}.createSchema()
         : !hybrid ? Qwen2SchemaFactory{}.createSchema()
         : profile.expert_count > 0 ? Qwen35MoESchemaFactory{}.createSchema() : Qwen35SchemaFactory{}.createSchema();
@@ -311,7 +314,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         formulas["attn_output_dim"] = std::max(query_columns, inner);
         formulas["mtp_attn_output_dim"] = std::max(formulas.at("mtp_q_dim"), formulas.at("attn_output_dim"));
     }
-    if ((hybrid || profile.deepseek_v4) && profile.expert_count > 0)
+    if ((hybrid || profile.deepseek_v4 || profile.deepseek_v41) && profile.expert_count > 0)
     {
         const bool projection = geometry.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns;
         if (projection && !device.is_gpu())
@@ -344,6 +347,13 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         const auto fragments = intermediateShardArena(profile, geometry);
         fragments.bindSchema(schema);
         fragments.bindResolver(resolver);
+    }
+    if (profile.deepseek_v41)
+    {
+        if (geometry.context_tokens <= 0 || !device.is_cpu() || geometry.total_shards != 1 || geometry.batch_size != 1)
+            throw std::invalid_argument("DeepSeek-V4.1 activation admission requires one CPU participant, one request and its context");
+        applyDeepSeekV41BufferLayout(schema);
+        applyDeepSeekV41BufferGeometry(resolver, *profile.deepseek_v41, resolver.seq_len, geometry.context_tokens);
     }
     if (profile.nemochonk)
     {
