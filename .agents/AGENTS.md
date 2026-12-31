@@ -100,6 +100,7 @@ Every prefill and decode megakernel must satisfy:
 37. **Keep workflow docs timeless.** Skills hold stable procedures; dashboards/plans under `docs/v2/projects/YYYY-MM/` hold dated measurements and next steps. Tuning dashboards stay within 15,000 UTF-8 bytes (replace superseded entries); full plans/proofs have no dashboard byte limit.
 38. **Keep names and docs synchronized.** Update code, tests, help, `README.md`, `AGENTS.md`, skills, and source sanitizers together when modes or CLI options change.
 39. **Keep changes scoped and the tree clean.** Preserve unrelated user edits, remove generated debris, never commit local results, and publish large corpora via Git LFS in `Llaminar/corpora`.
+40. **Store all default local saved files under `~/.llaminar/`.** Unless a user passes an explicit CLI flag or path override, every local cache, profile, trace, dump, or log written by Llaminar resolves through `llaminar2::paths` (`src/v2/utils/LlaminarPaths.h`) into a structured subdirectory beneath `~/.llaminar/` (overridable as a root via `$LLAMINAR_HOME`): `kvcache/`, `cache/scattered/`, `profiles/`, `traces/`, `dumps/{tensors,stages,verification,effective_kv}/`, and `logs/`. Create parent directories automatically on write (`paths::ensureDirectoryExists` / `paths::ensureParentDirectoryExists`); never hardcode `/tmp/` or `~/.cache/` defaults for saved files in `src/v2/` (enforced by `v2_unit_llaminar_paths` and `check_llaminar_paths_policy.py`).
 
 ## Architecture Orientation
 

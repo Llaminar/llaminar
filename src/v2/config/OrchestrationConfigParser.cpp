@@ -1898,7 +1898,7 @@ namespace llaminar2
             .long_name = "--scatter-cache-dir",
             .category = "MPI Bootstrap",
             .value_label = "<dir>",
-            .description = "Optional local SSD directory on peer hosts for scattered model/PLE files",
+            .description = "Local SSD directory on peer hosts for scattered model/PLE files (default: $HOME/.llaminar/cache/scattered)",
             .setter = setters::assignString(&OrchestrationConfig::scatter_cache_dir),
         });
 

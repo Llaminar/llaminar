@@ -6,6 +6,7 @@
 
 #include "config/OrchestrationConfig.h"
 #include "interfaces/IMPIContext.h"
+#include "utils/LlaminarPaths.h"
 #include "utils/Logger.h"
 
 #include <algorithm>
@@ -347,15 +348,7 @@ std::vector<std::string> ModelFileScatter::discoverModelFileSet(
 
 std::string ModelFileScatter::defaultScatterCacheRoot()
 {
-    struct passwd pwd{};
-    struct passwd *result = nullptr;
-    std::vector<char> buf(4096);
-    if (::getpwuid_r(::getuid(), &pwd, buf.data(), buf.size(), &result) == 0 &&
-        result != nullptr && result->pw_dir != nullptr && result->pw_dir[0] != '\0')
-    {
-        return (std::filesystem::path(result->pw_dir) / ".cache" / "llaminar" / "scattered").string();
-    }
-    return "/tmp/llaminar-scattered";
+    return paths::scatteredModelsDir();
 }
 
 void ModelFileScatter::registerLocalPathMapping(const std::string &root_path,

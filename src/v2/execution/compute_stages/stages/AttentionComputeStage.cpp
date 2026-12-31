@@ -27,6 +27,7 @@
 #include "../../../kernels/cpu/CPUKVCache.h"
 #include "../../../kernels/cpu/turboquant/TurboQuantContext.h"
 #include "../../../kernels/cpu/rotation/ActivationRotation.h"
+#include "../../../utils/LlaminarPaths.h"
 #include "../../../utils/Logger.h"
 #include "../../../kernels/KernelFactory.h"
 #include <algorithm>
@@ -1813,7 +1814,7 @@ namespace llaminar2
             if (dump_enabled && (dump_all || params_.layer_idx == 0) && is_decode_mode)
             {
                 static int dump_iteration = 0;
-                const std::string dump_dir = "/tmp/effective_kv_dump/layer" +
+                const std::string dump_dir = paths::defaultEffectiveKVDumpDir() + "/layer" +
                                              std::to_string(params_.layer_idx) +
                                              "_iter" + std::to_string(dump_iteration);
                 std::filesystem::create_directories(dump_dir);

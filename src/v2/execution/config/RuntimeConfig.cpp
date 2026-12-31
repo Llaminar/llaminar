@@ -10,6 +10,7 @@
 #include "execution/config/RuntimeConfig.h"
 #include "utils/CPUFeatures.h"
 #include "utils/DebugEnv.h"
+#include "utils/LlaminarPaths.h"
 #include "utils/Logger.h"
 
 #include <algorithm>
@@ -26,10 +27,7 @@ namespace llaminar2
 
     std::string defaultPrefixCacheDiskDirectory()
     {
-        const char *home = DebugEnv::envValue("HOME");
-        if (!home || home[0] == '\0')
-            return {};
-        return (std::filesystem::path(home) / ".llaminar" / "kvcache").string();
+        return paths::kvCacheDir();
     }
 
     std::string describeMoEExecutionPolicy(const MoEExecutionPolicy &policy)

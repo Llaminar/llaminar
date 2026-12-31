@@ -1772,6 +1772,7 @@ add_library(llaminar2_base_utils STATIC
     execution/config/RuntimeConfig.cpp
     tensors/CoherenceAuditLog.cpp
     utils/DebugEnv.cpp
+    utils/LlaminarPaths.cpp
     utils/Logger.cpp
 )
 set_target_properties(llaminar2_base_utils PROPERTIES POSITION_INDEPENDENT_CODE ON)
