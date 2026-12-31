@@ -261,7 +261,7 @@ namespace
     X(max_cpu_memory_mb) X(moe_shared_experts_gpu) X(moe_sparse_experts_cpu) X(routed_expert_compute_policy) \
     X(routed_expert_owner_order) X(moe_hot_expert_cache) X(moe_routed_prefill) X(moe_rebalance) \
     X(moe_startup_seeding) X(moe_routed_expert_plan) X(activation_precision) X(kv_cache_precision) X(tp_allreduce_precision_override) \
-    X(prefix_cache) X(prefix_cache_ram_budget_explicit) X(ngram_table_policy) X(moe_expert_storage_policy) X(mtp_activation_policy) X(mtp) X(mtp_draft_diet) X(shard_weights) X(disable_weight_sharding) X(scatter_weights) X(scatter_cache_dir) X(heterogeneous_mode) \
+    X(prefix_cache) X(ngram_table_policy) X(moe_expert_storage_policy) X(mtp_activation_policy) X(mtp) X(mtp_draft_diet) X(shard_weights) X(disable_weight_sharding) X(scatter_weights) X(scatter_cache_dir) X(heterogeneous_mode) \
     X(cpu_compute_fraction) X(disable_gpu_tp) X(disable_cpu_tp) X(min_layers_per_domain)
     RECORD(OrchestrationConfig, planning_mode, MEMBERS)
 #undef MEMBERS

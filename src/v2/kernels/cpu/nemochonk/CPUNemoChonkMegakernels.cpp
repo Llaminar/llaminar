@@ -4621,7 +4621,7 @@ namespace llaminar2::cpu::nemochonk
         bool did_pre_residual = false;
         thread_local std::vector<int> unique_eids;
 
-        if (!reused_handoff && !defer_route_in_wave_a)
+        if (!can_fuse_moe || (!reused_handoff && !defer_route_in_wave_a))
         {
             if (inv.is_mtp_plain_residual)
             {
@@ -4638,14 +4638,17 @@ namespace llaminar2::cpu::nemochonk
                 applyWideResReadNorm(inv.streams, inv.hc_ffn_read, inv.ffn_norm_w, cur, M, H, inv.rms_eps);
             }
             did_pre_residual = true;
-            computeRouterTopK(
-                sc_in, inv.router_w, inv.router_bias,
-                M, E, K, inv.expert_scale, inv.expert_norm, inv.router_bias_on_logits,
-                inv.verifier_serial_mode, scratch, route_ids, route_wts);
-            if (storage_ctx && storage_ctx->storage_cache)
+            if (!reused_handoff && !defer_route_in_wave_a)
             {
-                storage_ctx->storage_cache->observeLayerRouting(
-                    storage_ctx->layer_idx, route_ids, M, K, storage_ctx->access_phase);
+                computeRouterTopK(
+                    sc_in, inv.router_w, inv.router_bias,
+                    M, E, K, inv.expert_scale, inv.expert_norm, inv.router_bias_on_logits,
+                    inv.verifier_serial_mode, scratch, route_ids, route_wts);
+                if (storage_ctx && storage_ctx->storage_cache)
+                {
+                    storage_ctx->storage_cache->observeLayerRouting(
+                        storage_ctx->layer_idx, route_ids, M, K, storage_ctx->access_phase);
+                }
             }
         }
 

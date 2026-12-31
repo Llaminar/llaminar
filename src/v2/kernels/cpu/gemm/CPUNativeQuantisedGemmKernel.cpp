@@ -2661,49 +2661,29 @@ namespace llaminar2::cpu::native_quantised
         struct PrepackedAVX512BundleSpec
         {
             bool eligible = false;
-            int ss_center = 0;
-            int ds_center = 0;
-            bool use_q5_sum = false;
-            bool need_ssa = false;
-            bool need_sf = false;
-            bool need_q2k_sums = false;
-            bool need_qf = false;
+            bool all_consume_prepacked = false;
+            int ss_center = 0, ds_center = 0;
+            bool use_q5_sum = false, need_ssa = false, need_sf = false, need_q2k_sums = false, need_qf = false;
         };
 
         [[nodiscard]] PrepackedAVX512BundleSpec analyzePrepackAVX512Bundle(
             const PrefillQ8HalfProjMeta *metas, int num_projections, int rows) noexcept
         {
             PrepackedAVX512BundleSpec spec{};
-            if (rows < 6)
-                return spec;
+            if (rows < 6) return spec;
             bool have_panel = false;
-            int best_ss_n = -1;
-            int best_ds_n = -1;
+            int best_ss_n = -1, best_ds_n = -1;
             for (int p = 0; p < num_projections; ++p)
             {
-                if (metas[p].use_amx)
-                    continue;
+                if (metas[p].use_amx) continue;
                 have_panel = true;
                 const auto &w = *metas[p].packed;
                 const bool ds = codebook_panels::codebookPanelIsDualScaleAVX512(w);
                 const int ctr = codebook_panels::codebookPanelCenterAVX512(w);
-                const bool q5 = metas[p].needs_q5_sum;
                 if (ctr != 0)
                 {
-                    if (ds)
-                    {
-                        if (w.N > best_ds_n)
-                        {
-                            best_ds_n = w.N;
-                            spec.ds_center = ctr;
-                        }
-                    }
-                    else if (w.N > best_ss_n)
-                    {
-                        best_ss_n = w.N;
-                        spec.ss_center = ctr;
-                        spec.use_q5_sum = q5;
-                    }
+                    if (ds) { if (w.N > best_ds_n) { best_ds_n = w.N; spec.ds_center = ctr; } }
+                    else if (w.N > best_ss_n) { best_ss_n = w.N; spec.ss_center = ctr; spec.use_q5_sum = metas[p].needs_q5_sum; }
                 }
                 spec.need_ssa = spec.need_ssa || metas[p].needs_ssa;
                 spec.need_sf = spec.need_sf || metas[p].needs_sf;
@@ -2711,6 +2691,18 @@ namespace llaminar2::cpu::native_quantised
                 spec.need_qf = spec.need_qf || metas[p].needs_qsums;
             }
             spec.eligible = have_panel;
+            spec.all_consume_prepacked = have_panel;
+            for (int p = 0; p < num_projections && spec.all_consume_prepacked; ++p)
+            {
+                if (metas[p].use_amx) continue;
+                const auto &w = *metas[p].packed;
+                const int ctr = codebook_panels::codebookPanelCenterAVX512(w);
+                if (ctr == 0) continue;
+                if (codebook_panels::codebookPanelIsDualScaleAVX512(w))
+                    spec.all_consume_prepacked = (ctr == spec.ds_center);
+                else
+                    spec.all_consume_prepacked = (ctr == spec.ss_center && metas[p].needs_q5_sum == spec.use_q5_sum);
+            }
             return spec;
         }
 
@@ -3143,8 +3135,8 @@ namespace llaminar2::cpu::native_quantised
             const int avx512_num_tiles = (m + 5) / 6;
             const auto p512_spec = analyzePrepackAVX512Bundle(metas.data(), num_projections, m);
             const bool amx_only = any_amx && !any_avx512_panel;
-            const bool avx512_only_prepacked = !any_amx && p512_spec.eligible;
-            const bool need_legacy_avx512_aux = any_avx512_panel && !p512_spec.eligible;
+            const bool avx512_only_prepacked = !any_amx && p512_spec.all_consume_prepacked;
+            const bool need_legacy_avx512_aux = any_avx512_panel && !p512_spec.all_consume_prepacked;
             struct TeamScratchPtrs
             {
                 int16_t *low = nullptr;
@@ -3404,16 +3396,22 @@ namespace llaminar2::cpu::native_quantised
                         const size_t blk_off = static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
                         quantize_row_into(
                             row, shared_q8 + blk_off,
-                            sp.low ? (sp.low + blk_off) : nullptr,
-                            sp.dr ? (sp.dr + blk_off) : nullptr,
-                            sp.q5 ? (sp.q5 + blk_off) : nullptr,
-                            sp.qsums ? (sp.qsums + blk_off) : nullptr,
-                            sp.ssa ? (sp.ssa + blk_off) : nullptr,
-                            sp.sf ? (sp.sf + blk_off) : nullptr);
+                            sp.low ? (sp.low + blk_off) : nullptr, sp.dr ? (sp.dr + blk_off) : nullptr,
+                            sp.q5 ? (sp.q5 + blk_off) : nullptr, sp.qsums ? (sp.qsums + blk_off) : nullptr,
+                            sp.ssa ? (sp.ssa + blk_off) : nullptr, sp.sf ? (sp.sf + blk_off) : nullptr);
+                    }
+                    if (sp.p512.a_q8)
+                    {
+#pragma omp for schedule(static)
+                        for (int t = 0; t < avx512_num_tiles; ++t)
+                        {
+                            const int r0 = t * 6, tr = std::min(6, m - r0);
+                            sp.p512.packContiguousTile(t, shared_q8 + static_cast<size_t>(r0) * static_cast<size_t>(k_blocks), nullptr, nullptr, tr, k_blocks, p512_spec);
+                        }
                     }
                 }
                 // Implicit barrier publishes shared_q8 / aux / prepacked tiles across all workers.
-                const bool all_prepacked = (amx_only || avx512_only_prepacked || (sp.amx_a && sp.p512.a_q8));
+                const bool all_prepacked = (amx_only || avx512_only_prepacked || (sp.amx_a && sp.p512.a_q8 && p512_spec.all_consume_prepacked));
                 runPrefillNativeFullChunkBundleInTeam(
                     all_prepacked ? nullptr : shared_q8, sp.low, sp.dr, m, k_blocks, metas_ptr, num_projections,
                     total_full_chunks, full_row_bands,
@@ -3560,7 +3558,7 @@ namespace llaminar2::cpu::native_quantised
                 return false;
 
             const auto p512_spec = analyzePrepackAVX512Bundle(metas.data(), num_projections, live_rows);
-            const bool need_non_prepacked = any_avx512_panel && !p512_spec.eligible;
+            const bool need_non_prepacked = any_avx512_panel && !p512_spec.all_consume_prepacked;
             const bool need_low_array = need_non_prepacked && any_low_sum;
             const int amx_num_tiles = (live_rows + 15) >> 4;
             const int avx512_num_tiles = (live_rows + 5) / 6;
@@ -4152,8 +4150,7 @@ namespace llaminar2::cpu::native_quantised
             const int live = rows.activeRowsFor(rows.countOwner() ? *rows.countOwner() : rows.countCapacity());
             if (live < 0)
                 throw std::invalid_argument("Two-term CPU Q8 live count exceeds retained capacity");
-            if (live == 0)
-                return true;
+            if (live == 0) { (void)llaminar::v2::beginWorkshare(false); return true; }
             const bool in_team = ::llaminar::v2::inLexicalWorkshare();
             const bool can_enter_team = !omp_in_parallel() || in_team;
             const bool use_amx =
@@ -4702,50 +4699,29 @@ namespace llaminar2::cpu::native_quantised
 
         struct PrepackedAVX2BundleSpec
         {
-            bool eligible = false;
-            int ss_center = 0;
-            int ds_center = 0;
-            bool use_q5_sum = false;
-            bool need_ssa = false;
-            bool need_sf = false;
-            bool need_q2k_sums = false;
-            bool need_qf = false;
+            bool eligible = false, all_consume_prepacked = false;
+            int ss_center = 0, ds_center = 0;
+            bool use_q5_sum = false, need_ssa = false, need_sf = false, need_q2k_sums = false, need_qf = false;
         };
 
         [[nodiscard]] PrepackedAVX2BundleSpec analyzePrepackAVX2Bundle(
             const PrefillPanelProjMetaAVX2 *metas, int num_projections, int rows) noexcept
         {
             PrepackedAVX2BundleSpec spec{};
-            if (rows < 4)
-                return spec;
-            bool have_panel = false;
-            int best_ss_n = -1;
-            int best_ds_n = -1;
+            if (rows < 4) return spec;
+            bool have_panel = false, any_nibble_split = false;
+            int best_ss_n = -1, best_ds_n = -1;
             for (int p = 0; p < num_projections; ++p)
             {
                 const auto &w = *metas[p].packed;
-                if (codebook_panels_avx2::codebookPanelIsNibbleSplitAVX2(w))
-                    continue;
+                if (codebook_panels_avx2::codebookPanelIsNibbleSplitAVX2(w)) { any_nibble_split = true; continue; }
                 have_panel = true;
                 const bool ds = codebook_panels_avx2::codebookPanelIsDualScaleAVX2(w);
                 const int ctr = codebook_panels_avx2::codebookPanelCenterAVX2(w);
-                const bool q5 = metas[p].needs_q5_sum;
                 if (ctr != 0)
                 {
-                    if (ds)
-                    {
-                        if (w.N > best_ds_n)
-                        {
-                            best_ds_n = w.N;
-                            spec.ds_center = ctr;
-                        }
-                    }
-                    else if (w.N > best_ss_n)
-                    {
-                        best_ss_n = w.N;
-                        spec.ss_center = ctr;
-                        spec.use_q5_sum = q5;
-                    }
+                    if (ds) { if (w.N > best_ds_n) { best_ds_n = w.N; spec.ds_center = ctr; } }
+                    else if (w.N > best_ss_n) { best_ss_n = w.N; spec.ss_center = ctr; spec.use_q5_sum = metas[p].needs_q5_sum; }
                 }
                 spec.need_ssa = spec.need_ssa || codebook_panels_avx2::codebookPanelNeedsSsaAVX2(w);
                 spec.need_sf = spec.need_sf || codebook_panels_avx2::codebookPanelNeedsSfAVX2(w);
@@ -4753,6 +4729,17 @@ namespace llaminar2::cpu::native_quantised
                 spec.need_qf = spec.need_qf || metas[p].needs_qsums;
             }
             spec.eligible = have_panel;
+            spec.all_consume_prepacked = have_panel && !any_nibble_split;
+            for (int p = 0; p < num_projections && spec.all_consume_prepacked; ++p)
+            {
+                const auto &w = *metas[p].packed;
+                const int ctr = codebook_panels_avx2::codebookPanelCenterAVX2(w);
+                if (ctr == 0) continue;
+                if (codebook_panels_avx2::codebookPanelIsDualScaleAVX2(w))
+                    spec.all_consume_prepacked = (ctr == spec.ds_center);
+                else
+                    spec.all_consume_prepacked = (ctr == spec.ss_center && metas[p].needs_q5_sum == spec.use_q5_sum);
+            }
             return spec;
         }
 
@@ -5019,6 +5006,7 @@ namespace llaminar2::cpu::native_quantised
                 return false;
 
             const auto p2_spec = analyzePrepackAVX2Bundle(metas.data(), num_projections, m);
+            const bool need_non_prepacked = !p2_spec.all_consume_prepacked;
             const int avx2_num_tiles = (m + 3) >> 2;
             struct TeamScratchPtrsAVX2
             {
@@ -5042,7 +5030,7 @@ namespace llaminar2::cpu::native_quantised
                     out.p2 = p2_storage.ensure(avx2_num_tiles, k_blocks, p2_spec);
                     if (!out.p2.ok) { out.ok = false; return out; }
                 }
-                else
+                if (need_non_prepacked)
                 {
                     const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
                     if (any_low_sum && !(out.low = low_storage.ensure(total_blocks))) { out.ok = false; return out; }
@@ -5077,7 +5065,7 @@ namespace llaminar2::cpu::native_quantised
             const PrefillPanelProjMetaAVX2 *const metas_ptr = metas.data();
             auto run_all = [=]()
             {
-                if (sp.p2.a_q8)
+                if (sp.p2.a_q8 && p2_spec.all_consume_prepacked)
                 {
 #pragma omp for schedule(static)
                     for (int t = 0; t < avx2_num_tiles; ++t)
@@ -5123,10 +5111,19 @@ namespace llaminar2::cpu::native_quantised
                             dr_row[kb] = nativeQuantisedFP16ScaleToFP32(dst_row[kb].d);
                         }
                     }
+                    if (sp.p2.a_q8)
+                    {
+#pragma omp for schedule(static)
+                        for (int t = 0; t < avx2_num_tiles; ++t)
+                        {
+                            const int r0 = t * 4, tr = std::min(4, m - r0);
+                            sp.p2.packContiguousTile(t, shared_q8 + static_cast<size_t>(r0) * static_cast<size_t>(k_blocks), nullptr, nullptr, tr, k_blocks, p2_spec);
+                        }
+                    }
                 }
                 // Implicit barrier publishes shared_q8 / aux / prepacked tiles across all workers.
                 runPrefillNativeFullChunkBundleInTeamAVX2(
-                    sp.p2.a_q8 ? nullptr : shared_q8, sp.low, sp.dr, sp.q5, sp.qsums, m, k_blocks,
+                    (sp.p2.a_q8 && p2_spec.all_consume_prepacked) ? nullptr : shared_q8, sp.low, sp.dr, sp.q5, sp.qsums, m, k_blocks,
                     metas_ptr, num_projections, total_full_chunks, row_bands,
                     sp.p2.a_q8 ? &prepacked_avx2_view : nullptr);
             };
@@ -5425,6 +5422,7 @@ namespace llaminar2::cpu::native_quantised
                 return false;
 
             const auto p2_spec = analyzePrepackAVX2Bundle(metas.data(), num_projections, live_rows);
+            const bool need_non_prepacked = !p2_spec.all_consume_prepacked;
             const int avx2_num_tiles = (live_rows + 3) >> 2;
             struct VerAVX2ScratchPtrs
             {
@@ -5448,7 +5446,7 @@ namespace llaminar2::cpu::native_quantised
                     out.p2 = ver_p2_storage.ensure(avx2_num_tiles, k_blocks, p2_spec);
                     if (!out.p2.ok) { out.ok = false; return out; }
                 }
-                else
+                if (need_non_prepacked)
                 {
                     const size_t total_blocks = static_cast<size_t>(live_rows) * static_cast<size_t>(k_blocks);
                     out.low = any_low_sum ? ver_low_storage.ensure(total_blocks) : nullptr;
@@ -5490,13 +5488,11 @@ namespace llaminar2::cpu::native_quantised
 #pragma omp for schedule(static)
                     for (int t = 0; t < avx2_num_tiles; ++t)
                     {
-                        const int r0 = t * 4;
-                        const int tr = std::min(4, live_rows - r0);
-                        const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(k_blocks);
-                        sp.p2.packContiguousTile(t, shared_q8 + src_off, nullptr, nullptr, tr, k_blocks, p2_spec);
+                        const int r0 = t * 4, tr = std::min(4, live_rows - r0);
+                        sp.p2.packContiguousTile(t, shared_q8 + static_cast<size_t>(r0) * static_cast<size_t>(k_blocks), nullptr, nullptr, tr, k_blocks, p2_spec);
                     }
                 }
-                else
+                if (need_non_prepacked)
                 {
 #pragma omp for schedule(static)
                     for (int row = 0; row < live_rows; ++row)
@@ -5509,15 +5505,12 @@ namespace llaminar2::cpu::native_quantised
                         std::array<int16_t, 4> *const qsums_row = sp.qsums ? (sp.qsums + blk_off) : nullptr;
                         for (int kb = 0; kb < k_blocks; ++kb)
                         {
-                            if (low_row)
-                                low_row[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(src_row[kb]));
-                            if (q5_row)
-                                q5_row[kb] = static_cast<int16_t>(q5::sumQ8(src_row[kb].qs));
+                            if (low_row) low_row[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(src_row[kb]));
+                            if (q5_row) q5_row[kb] = static_cast<int16_t>(q5::sumQ8(src_row[kb].qs));
                             if (qsums_row)
                             {
                                 const auto q = activationQuarterSums(src_row[kb].qs);
-                                qsums_row[kb] = {static_cast<int16_t>(q[0]), static_cast<int16_t>(q[1]),
-                                                 static_cast<int16_t>(q[2]), static_cast<int16_t>(q[3])};
+                                qsums_row[kb] = {static_cast<int16_t>(q[0]), static_cast<int16_t>(q[1]), static_cast<int16_t>(q[2]), static_cast<int16_t>(q[3])};
                             }
                             dr_row[kb] = nativeQuantisedFP16ScaleToFP32(src_row[kb].d);
                         }
@@ -5525,7 +5518,7 @@ namespace llaminar2::cpu::native_quantised
                 }
                 // Implicit barrier publishes aux / prepacked tiles across all workers.
                 runPrefillNativeFullChunkBundleInTeamAVX2(
-                    sp.p2.a_q8 ? nullptr : shared_q8, sp.low, sp.dr, sp.q5, sp.qsums, live_rows, k_blocks,
+                    need_non_prepacked ? shared_q8 : nullptr, sp.low, sp.dr, sp.q5, sp.qsums, live_rows, k_blocks,
                     metas_ptr, num_projections, total_full_chunks, row_bands,
                     sp.p2.a_q8 ? &prepacked_avx2_view : nullptr);
             };
@@ -5535,16 +5528,8 @@ namespace llaminar2::cpu::native_quantised
                 {
                     const auto &meta = metas[static_cast<size_t>(p)];
                     recordPrefillNativeL1PanelLaunch(
-                        *meta.packed,
-                        live_rows,
-                        policy_ns[p],
-                        "AVX2",
-                        4,
-                        "verifier_preq_panel",
-                        meta.bpt,
-                        meta.k_tiles,
-                        meta.full_chunks * row_bands,
-                        workers);
+                        *meta.packed, live_rows, policy_ns[p], "AVX2", 4, "verifier_preq_panel",
+                        meta.bpt, meta.k_tiles, meta.full_chunks * row_bands, workers);
                 }
             }
             OMP_WORKSHARE_REGION(run_all);
@@ -5599,8 +5584,7 @@ namespace llaminar2::cpu::native_quantised
             const int live = rows.activeRowsFor(rows.countOwner() ? *rows.countOwner() : rows.countCapacity());
             if (live < 0)
                 throw std::invalid_argument("Two-term CPU Q8 live count exceeds retained capacity");
-            if (live == 0)
-                return true;
+            if (live == 0) { (void)llaminar::v2::beginWorkshare(false); return true; }
             const bool in_team = ::llaminar::v2::inLexicalWorkshare();
             if (live < 2 || (omp_in_parallel() && !in_team) || !codebook_panels_avx2::supportsCodebookPanelAVX2(packed))
                 return false;
@@ -6153,7 +6137,7 @@ namespace llaminar2::cpu::native_quantised
                             pack_tile(t);
                     }
                 }
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int chunk = 0; chunk < n_chunks; ++chunk)
                 {
                     const int col_start = chunk * 64;
@@ -6167,6 +6151,7 @@ namespace llaminar2::cpu::native_quantised
                 }
                 if (use_nt)
                     _mm_sfence();
+#pragma omp barrier
             };
             OMP_WORKSHARE_REGION(work);
             return true;
@@ -6238,7 +6223,7 @@ namespace llaminar2::cpu::native_quantised
                             fill_aux_row(row);
                     }
                 }
-#pragma omp for schedule(dynamic, 1)
+#pragma omp for schedule(dynamic, 1) nowait
                 for (int task = 0; task < total_tasks; ++task)
                 {
                     const int chunk = task / row_bands;
@@ -6267,6 +6252,7 @@ namespace llaminar2::cpu::native_quantised
                 }
                 if (use_nt)
                     _mm_sfence();
+#pragma omp barrier
             };
             OMP_WORKSHARE_REGION(work);
             return true;
@@ -6699,10 +6685,14 @@ namespace llaminar2::cpu::native_quantised
                 const auto *p = packed_ptrs[0];
                 if (!p || !outputs[0] || p->K != k || p->blocks_per_row != k_blocks)
                     return false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                const std::size_t needed = 0u;
+#else
                 const auto cfg = serialTileConfigForPackedMatrix(*p, p->N, p->K, workers);
                 const std::size_t needed = nativeQuantisedUsesKPartitions(cfg.k_tiles)
                     ? (static_cast<std::size_t>(cfg.k_tiles) * static_cast<std::size_t>(p->N))
                     : 0u;
+#endif
                 gemv_native_quantised_preq(*p, q8_input, outputs[0], ensurePartials(needed));
                 return true;
             }
@@ -6804,10 +6794,14 @@ namespace llaminar2::cpu::native_quantised
             const auto *p = packed_ptrs[i];
             if (!p || !outputs[i] || p->K != k || p->blocks_per_row != k_blocks)
                 return false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            const std::size_t k_part_need = 0u;
+#else
             const auto cfg = serialTileConfigForPackedMatrix(*p, p->N, p->K, workers);
             const std::size_t k_part_need = nativeQuantisedUsesKPartitions(cfg.k_tiles)
                 ? (static_cast<std::size_t>(m) * static_cast<std::size_t>(cfg.k_tiles) * static_cast<std::size_t>(p->N))
                 : 0u;
+#endif
             const std::size_t panel_need = static_cast<std::size_t>(workers) * 65536u;
             gemm_native_quantised_preq(*p, q8_input, outputs[i],
                 ensurePartials(std::max(k_part_need, panel_need)), m, p->N);
@@ -6842,10 +6836,14 @@ namespace llaminar2::cpu::native_quantised
             const auto *p = packed_ptrs[0];
             if (!p || !q8_inputs[0] || !outputs[0] || p->K != k || p->blocks_per_row != k_blocks)
                 return false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            const std::size_t needed = 0u;
+#else
             const auto cfg = serialTileConfigForPackedMatrix(*p, p->N, p->K, workers);
             const std::size_t needed = nativeQuantisedUsesKPartitions(cfg.k_tiles)
                 ? (static_cast<std::size_t>(cfg.k_tiles) * static_cast<std::size_t>(p->N))
                 : 0u;
+#endif
             gemv_native_quantised_preq(*p, q8_inputs[0], outputs[0], ensurePartials(needed));
             return true;
         }

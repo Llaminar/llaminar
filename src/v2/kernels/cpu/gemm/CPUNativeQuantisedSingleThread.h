@@ -16,17 +16,66 @@
 #include <optional>
 #include <vector>
 
+#include "CPUNativeQuantisedGemv.h"
+#include "utils/CPUFeatures.h"
+#if !(defined(__aarch64__) && defined(__ARM_NEON))
 #include "CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "CPUNativeQuantisedCodebookPanelsAVX2.h"
 #include "CPUNativeQuantisedCodebookPanelsAVX512.h"
 #include "CPUNativeQuantisedE8M0Streaming.h"
-#include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeQuantisedQ5X86Kernels.h"
 #include "CPUNativeQuantisedQ6Kernels.h"
-#include "utils/CPUFeatures.h"
+#endif
 
 namespace llaminar2::cpu::native_quantised::detail
 {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    inline bool projectPrequantizedSingleThreadImpl(
+        const Q8_1Block *q8_input,
+        int m,
+        int k,
+        const CPUNativeQuantisedPackedWeights &packed,
+        float *output,
+        bool caller_holds_amx_guard) noexcept
+    {
+        (void)caller_holds_amx_guard;
+        if (!q8_input || !output || m <= 0 || k <= 0 || !packed.hasInterleavedData())
+            return false;
+        const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        if (packed.K != k || packed.blocks_per_row != k_blocks)
+            return false;
+        try
+        {
+            const auto dot = neon_execution::instruction(ISAPath::AUTO);
+            const auto batch = neon_execution::bind(
+                packed, q8_input, output, m, packed.N, NEONProjectionRowTile::Four, 1);
+            const auto tasks = batch.taskCount();
+            for (std::int64_t t = 0; t < tasks; ++t)
+            {
+#if LLAMINAR_COMPILED_WITH_NEON_I8MM
+                if (dot == multi_scale::NEONByteDot::I8MM)
+                {
+                    batch.runTask<multi_scale::NEONByteDot::I8MM>(t);
+                    continue;
+                }
+#endif
+#if defined(__ARM_FEATURE_DOTPROD)
+                if (dot == multi_scale::NEONByteDot::DotProd)
+                {
+                    batch.runTask<multi_scale::NEONByteDot::DotProd>(t);
+                    continue;
+                }
+#endif
+                batch.runTask<multi_scale::NEONByteDot::ASIMD>(t);
+            }
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+#else
     inline void runSingleRowGemvSerial(
         const CPUNativeQuantisedPackedWeights &packed,
         const Q8_1Block *a_q8,
@@ -54,7 +103,7 @@ namespace llaminar2::cpu::native_quantised::detail
             decode_lut_256 = build_decode_lut_avx2_for_codebook(packed.codebook_id);
 #endif
 
-        if (!use_avx512 && !use_avx2)
+        if (!use_avx512 && !use_avx2 && k_tiles <= 1)
         {
             gemv_native_quantised_scalar(packed, a_q8, dst, N, k_blocks);
             return;
@@ -81,6 +130,7 @@ namespace llaminar2::cpu::native_quantised::detail
                     (chunk + 1 < n_chunks)
                         ? (base_ptr + packed.blockOffset(chunk + 1, 0))
                         : nullptr;
+                const int next_chunk_idx = (chunk + 1 < n_chunks) ? (chunk + 1) : -1;
                 if (use_avx512)
                 {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -92,7 +142,7 @@ namespace llaminar2::cpu::native_quantised::detail
                     else
                     {
                         gemv_native_quantised_avx512_chunk_non_nibble(
-                            packed, a_q8, out_ptr, chunk, 0, k_blocks, false, 64, chunk + 1, next_data);
+                            packed, a_q8, out_ptr, chunk, 0, k_blocks, false, 64, next_chunk_idx, next_data);
                     }
 #endif
                 }
@@ -288,25 +338,33 @@ namespace llaminar2::cpu::native_quantised::detail
                 const int kb_start = orderedKTileBegin(kt, bpt, k_blocks);
                 const int kb_end = std::min(kb_start + bpt, k_blocks);
                 float *kt_dst = kt_buf.data() + static_cast<size_t>(kt) * 64u;
-                const uint8_t *const next_ptr =
-                    (kt + 1 < active_tiles) ? (base_ptr + packed.blockOffset(chunk, kb_end)) : next_chunk;
+                const bool is_last_kt = (kt + 1 == active_tiles);
+                const uint8_t *const next_nibble_ptr = is_last_kt
+                    ? next_chunk
+                    : (packed.is_superblock ? nullptr : (base_ptr + packed.blockOffset(chunk, kb_end)));
+                const uint8_t *const next_non_nibble_ptr = is_last_kt ? next_chunk : nullptr;
+                const int next_non_nibble_chunk = (is_last_kt && next_chunk != nullptr) ? (chunk + 1) : -1;
                 if (use_avx512)
                 {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
                     if (packed.usesNibbleLUT())
-                        gemv_native_quantised_avx512_chunk_native(packed, a_q8, kt_dst, chunk, kb_start, kb_end, decode_lut_512, false, 64, next_ptr);
+                        gemv_native_quantised_avx512_chunk_native(packed, a_q8, kt_dst, chunk, kb_start, kb_end, decode_lut_512, false, 64, next_nibble_ptr);
                     else
-                        gemv_native_quantised_avx512_chunk_non_nibble(packed, a_q8, kt_dst, chunk, kb_start, kb_end, false, 64, chunk + 1, next_ptr);
+                        gemv_native_quantised_avx512_chunk_non_nibble(packed, a_q8, kt_dst, chunk, kb_start, kb_end, false, 64, next_non_nibble_chunk, next_non_nibble_ptr);
+#endif
+                }
+                else if (use_avx2)
+                {
+#if defined(__AVX2__)
+                    if (packed.usesNibbleLUT())
+                        gemv_avx2_chunk_native(packed, a_q8, kt_dst, chunk, kb_start, kb_end, decode_lut_256, false, 64, next_nibble_ptr);
+                    else
+                        gemv_avx2_chunk_non_nibble(packed, a_q8, kt_dst, chunk, kb_start, kb_end, false, 64, next_non_nibble_ptr);
 #endif
                 }
                 else
                 {
-#if defined(__AVX2__)
-                    if (packed.usesNibbleLUT())
-                        gemv_avx2_chunk_native(packed, a_q8, kt_dst, chunk, kb_start, kb_end, decode_lut_256, false, 64, next_ptr);
-                    else
-                        gemv_avx2_chunk_non_nibble(packed, a_q8, kt_dst, chunk, kb_start, kb_end, false, 64, next_ptr);
-#endif
+                    gemv_native_quantised_scalar_chunk(packed, a_q8, kt_dst, chunk, kb_start, kb_end, cols);
                 }
             }
             reduceNativeQuantisedKTilePartialsExact(
@@ -764,4 +822,5 @@ namespace llaminar2::cpu::native_quantised::detail
         }
         return true;
     }
+#endif
 } // namespace llaminar2::cpu::native_quantised::detail

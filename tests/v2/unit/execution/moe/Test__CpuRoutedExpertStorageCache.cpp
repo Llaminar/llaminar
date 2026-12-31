@@ -2623,7 +2623,7 @@ TEST(Test__CpuRoutedExpertStorageCache, AutomaticPlannerCandidatesAndCliAutoMode
         for (auto &s : args) argv.push_back(s.data());
         const auto cfg = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
         EXPECT_EQ(cfg.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Automatic);
-        EXPECT_FALSE(cfg.prefix_cache_ram_budget_explicit);
+        EXPECT_FALSE(cfg.prefix_cache.ram_budget_authored);
     }
     {
         std::vector<std::string> args = {
@@ -2634,7 +2634,7 @@ TEST(Test__CpuRoutedExpertStorageCache, AutomaticPlannerCandidatesAndCliAutoMode
         for (auto &s : args) argv.push_back(s.data());
         const auto cfg = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
         EXPECT_EQ(cfg.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Automatic);
-        EXPECT_TRUE(cfg.prefix_cache_ram_budget_explicit);
+        EXPECT_TRUE(cfg.prefix_cache.ram_budget_authored);
         EXPECT_EQ(cfg.prefix_cache.ram_budget_bytes, 1024ULL * 1024ULL * 1024ULL);
     }
 
@@ -2700,7 +2700,7 @@ TEST(Test__CpuRoutedExpertStorageCache, AutomaticPlannerCandidatesAndCliAutoMode
         req.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CPU};
         req.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{OrchestrationStrategy::SingleDevice};
         req.prefix_cache.ram_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
-        req.prefix_cache_ram_budget_explicit = true;
+        req.prefix_cache.ram_budget_authored = true;
         const auto proposals = collect(req);
         ASSERT_EQ(proposals.size(), 2u);
         EXPECT_EQ(proposals[0].config.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Resident);

@@ -7806,6 +7806,7 @@ namespace llaminar2
             bool uses_device_token_ids = false;
             bool uses_device_position_ids = false;
             bool compact_shard_argmax = false;
+            bool cpu_greedy_shadow_argmax = false;
             int condition_token_slot = -1;
             void *condition_token_device = nullptr;
             const void *position_ids_device = nullptr;
@@ -7878,6 +7879,7 @@ namespace llaminar2
                 uses_device_token_ids = false;
                 uses_device_position_ids = false;
                 compact_shard_argmax = false;
+                cpu_greedy_shadow_argmax = false;
                 condition_token_slot = -1;
                 condition_token_device = nullptr;
                 position_ids_device = nullptr;

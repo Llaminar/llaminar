@@ -2105,8 +2105,8 @@ namespace llaminar2
             return false;
         }
 
-        bool post_ok = true;
         OMP_SINGLE([&]() {
+            team_post_ok_ = true;
 #ifdef ENABLE_PIPELINE_SNAPSHOTS
             /*
              * GPU routing always publishes device-authoritative tensors. Snapshot
@@ -2143,7 +2143,7 @@ namespace llaminar2
             {
                 if (!publishCPURoutingEvidence())
                 {
-                    post_ok = false;
+                    team_post_ok_ = false;
                     return;
                 }
             }
@@ -2202,7 +2202,7 @@ namespace llaminar2
                 }
             }
         });
-        if (!post_ok)
+        if (!team_post_ok_)
             return false;
 
         LOG_TRACE("[MoERoutingStage] Routed " << seq_len << " tokens to top-"

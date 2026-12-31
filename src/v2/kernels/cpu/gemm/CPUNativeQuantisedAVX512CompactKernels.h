@@ -409,7 +409,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx512_compact
         [[maybe_unused]] const __m512i sbit_hi = _mm512_set1_epi32(static_cast<int>(0x80402010u));
         [[maybe_unused]] const __m512i iq2_mag_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
             8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
-        [[maybe_unused]] const __m512 neg_zero_ps = _mm512_set1_ps(-0.0f);
+        [[maybe_unused]] const __m512i neg_zero_i32 = _mm512_set1_epi32(static_cast<int>(0x80000000u));
 
         int cur_sb_end = -1;
         alignas(64) float sb_d_buf[4][16]{};
@@ -464,7 +464,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx512_compact
                             const __m256i dh = _mm512_cvtepi32_epi16(w);
                             const __m256i mh = _mm512_cvtepi32_epi16(_mm512_srli_epi32(w, 16));
                             _mm512_store_ps(sb_d_buf[z], _mm512_cvtph_ps(dh));
-                            _mm512_store_ps(sb_neg_dmin_buf[z], _mm512_xor_ps(_mm512_cvtph_ps(mh), neg_zero_ps));
+                            _mm512_store_ps(
+                                sb_neg_dmin_buf[z],
+                                _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(_mm512_cvtph_ps(mh)), neg_zero_i32)));
                         }
                         else
                         {

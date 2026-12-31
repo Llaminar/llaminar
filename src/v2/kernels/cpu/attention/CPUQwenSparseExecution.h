@@ -2002,10 +2002,10 @@ private:
                 constexpr int kExpSlices = 3;
                 constexpr int kTotalExpTasks = HeadCount * kExpSlices; // 24
                 const int tid_p2 = omp_get_thread_num();
-                if (tid_p2 < kTotalExpTasks)
+                for (int task = tid_p2; task < kTotalExpTasks; task += nt_p2)
                 {
-                    const int h = tid_p2 / kExpSlices;
-                    const int s = tid_p2 % kExpSlices;
+                    const int h = task / kExpSlices;
+                    const int s = task % kExpSlices;
                     const float *row_logits = shared_logits + static_cast<std::size_t>(h) * head_stride;
                     const float m = qsaRowMax(row_logits, count, isa_);
                     const int i_begin = (s * count) / kExpSlices;

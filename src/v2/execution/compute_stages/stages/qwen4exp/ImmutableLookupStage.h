@@ -112,5 +112,6 @@ private:
     std::vector<std::int64_t> sharded_local_ids_; ///< Pre-allocated per-rank ID slice for CPU fixed-head gather.
     std::vector<std::byte> sharded_local_native_; ///< Pre-allocated per-rank gathered native rows before allgather.
     std::vector<std::byte> sharded_gathered_native_; ///< Pre-allocated allgather destination across shards.
+    bool team_gather_ok_ = true;
 };
 } // namespace llaminar2

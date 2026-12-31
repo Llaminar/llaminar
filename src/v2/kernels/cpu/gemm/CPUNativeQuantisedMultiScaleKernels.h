@@ -36,10 +36,12 @@
 #include "VNNIEmulation.h"
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
 namespace llaminar2::cpu::native_quantised::avx2_cache_plan
 {
     struct Activation4BitLutAVX2;
 }
+#endif
 
 namespace llaminar2::cpu::native_quantised::multi_scale
 {
@@ -63,6 +65,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                   gridFitsSignedDot(iq1s_grid) && gridFitsSignedDot(iq3xxs_grid64),
                   "Native grids must exclude the non-negatable INT8 minimum");
 
+#if defined(__x86_64__) || defined(_M_X64)
     /**
      * @brief Compress an 8-byte IQ2 grid ({8, 25, 43} = {0x08, 0x19, 0x2B}) into 4 bytes.
      *
@@ -172,6 +175,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale
     static_assert(verifyIQ2Pack32(iq2xs_grid, kIQ2XSPack32), "kIQ2XSPack32 exactness proof failed");
     static_assert(verifyIQ2Pack32(iq2s_grid, kIQ2SPack32), "kIQ2SPack32 exactness proof failed");
     static_assert(verifyIQ1SPack32(kIQ1SPack32), "kIQ1SPack32 exactness proof failed");
+#endif
 
 #if defined(__GNUC__) && !defined(__clang__)
 #define LLAMINAR_MULTISCALE_EXACT __attribute__((optimize("fp-contract=off", "no-associative-math")))
@@ -1547,8 +1551,11 @@ namespace llaminar2::cpu::native_quantised::multi_scale
     inline void dispatch(const Packed &packed,
                          const std::array<const Q8_1Block *, Rows> &activation,
                          const std::array<float *, Rows> &output, int chunk, int begin, int end,
-                         bool accumulate, int columns = 64,
-                         const std::uint8_t *next_chunk_data = nullptr)
+                         bool accumulate, int columns = 64
+#if !defined(__aarch64__)
+                         , const std::uint8_t *next_chunk_data = nullptr
+#endif
+                         )
     {
         if (!packed.usesCompactMultiScale())
             throw std::invalid_argument("Compact multi-scale kernel requires its native encoding");
@@ -1581,7 +1588,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                     packed, activation, output, chunk, begin, end, accumulate, 1, 0, next_chunk_data);
             }
 #endif
+#if !defined(__aarch64__)
         (void)next_chunk_data;
+#endif
         switch (packed.codebook_id)
         {
 #define LLAMINAR_MULTISCALE_CASE(C) case C: return rows<C, Lanes, Rows, Reduction::Contiguous, Packed, Ops>(packed, activation, output, chunk, begin, end, accumulate, 1, 0, columns)
@@ -1622,8 +1631,11 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                                 const std::array<const Q8_1Block *, Rows> &activation,
                                 const std::array<float *, Rows> &output,
                                 int chunk, int blocks, int partitions,
-                                int blocks_per_partition, int columns = 64,
-                                const std::uint8_t *next_chunk_data = nullptr)
+                                int blocks_per_partition, int columns = 64
+#if !defined(__aarch64__)
+                                , const std::uint8_t *next_chunk_data = nullptr
+#endif
+                                )
     {
         if (!packed.usesCompactMultiScale() || blocks <= 0 ||
             blocks != packed.blocks_per_row || partitions <= 0 ||
@@ -1657,7 +1669,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                     packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition, next_chunk_data);
             }
 #endif
+#if !defined(__aarch64__)
         (void)next_chunk_data;
+#endif
         switch (packed.codebook_id)
         {
 #define LLAMINAR_MULTISCALE_ORDERED_CASE(C) case C: return rows<C, Lanes, Rows, Reduction::OrderedPartitions, Packed, Ops>(packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition, columns)

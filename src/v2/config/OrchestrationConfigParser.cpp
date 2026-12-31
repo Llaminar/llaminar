@@ -789,7 +789,6 @@ namespace llaminar2
             {
                 config.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(value, "prefix_cache.ram_budget_mb");
                 config.prefix_cache.ram_budget_authored = true;
-                config.prefix_cache_ram_budget_explicit = true;
             }
             else if (key == "vram_budget_mb" || key == "device_budget_mb")
             {
@@ -3337,7 +3336,6 @@ namespace llaminar2
                 {
                     c.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(v, "--prefix-cache-ram-budget-mb");
                     c.prefix_cache.ram_budget_authored = true;
-                    c.prefix_cache_ram_budget_explicit = true;
                 }),
         });
         spec.add({

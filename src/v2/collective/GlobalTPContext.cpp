@@ -1295,7 +1295,7 @@ namespace llaminar2
             return false;
         };
         if(!authenticatesOriginalCPUExpertBorrow(owner) || !cohort ||
-           scope()!=TPScope::NODE_LOCAL || domain_size_<=1 || my_rank_in_domain_<0 ||
+           (scope()!=TPScope::NODE_LOCAL && scope()!=TPScope::GLOBAL) || domain_size_<=1 || my_rank_in_domain_<0 ||
            my_rank_in_domain_>=domain_size_ || root_index<0 || root_index>=domain_size_ ||
            (my_rank_in_domain_==root_index && local!=root) ||
            source.participantIndex()!=static_cast<size_t>(my_rank_in_domain_) ||
@@ -1355,7 +1355,7 @@ namespace llaminar2
             packet.key.histogram_source == ExpertHistogramSource::DecodeToken ||
             packet.key.histogram_source == ExpertHistogramSource::GroupedVerifier;
         if(!authenticatesOriginalCPUExpertBorrow(owner) || !cohort ||
-           scope()!=TPScope::NODE_LOCAL || domain_size_<=1 || my_rank_in_domain_<0 ||
+           (scope()!=TPScope::NODE_LOCAL && scope()!=TPScope::GLOBAL) || domain_size_<=1 || my_rank_in_domain_<0 ||
            my_rank_in_domain_>=domain_size_ || root_index<0 || root_index>=domain_size_ ||
            (!record_count_override.has_value() && my_rank_in_domain_==root_index && local!=root) ||
            source.participantIndex()!=static_cast<size_t>(my_rank_in_domain_) ||

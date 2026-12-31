@@ -254,10 +254,21 @@ bool ImmutableLookupStage::execute(IDeviceContext *context)
         {
 #pragma omp single
             {
-                const auto [gathered_rows, observation] = gatherNativeRows();
-                recordCPUImmutableLookup(cpu->table->mode(),device(),gathered_rows,gathered_rows*params_.rowBytes,
-                    RetainedStorageCPUOutcome::Completed,observation);
+                team_gather_ok_ = true;
+                try
+                {
+                    const auto [gathered_rows, observation] = gatherNativeRows();
+                    recordCPUImmutableLookup(cpu->table->mode(),device(),gathered_rows,gathered_rows*params_.rowBytes,
+                        RetainedStorageCPUOutcome::Completed,observation);
+                }
+                catch(...)
+                {
+                    recordCPUImmutableLookup(cpu->table->mode(),device(),0,0,RetainedStorageCPUOutcome::Failed);
+                    team_gather_ok_ = false;
+                }
             }
+            if (!team_gather_ok_)
+                return false;
             qwen4exp::decodeCPUImmutableLookupRows(params_.format,params_.rowElements,params_.rowBytes,
                 native,count,pointer<float>(params_.output));
             return true;

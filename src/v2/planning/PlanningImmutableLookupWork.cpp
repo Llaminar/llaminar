@@ -248,11 +248,11 @@ PlanningImmutableLookupCost pricePlanningImmutableLookupWork(const PlanningModel
             bool missing=false;
             for(const auto &traffic:work.memory)
                 if(!weights.hasStorageReadService(traffic.endpoint.discovery_rank))missing=true;
-            if(missing)throw std::invalid_argument("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
+            if(missing)throw MissingImmutableStorageReadServiceError("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
         }
         for(const auto &storage:work.storage_reads) {
             if(!weights.hasStorageReadService(storage.endpoint.discovery_rank))
-                throw std::invalid_argument("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
+                throw MissingImmutableStorageReadServiceError("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
         }
     }
     PlanningImmutableLookupCost result;

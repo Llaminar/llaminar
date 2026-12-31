@@ -878,7 +878,7 @@ TEST(MTPBellmanDinkelbachStopping, SSDAwareBellmanStoppingPreservesRamParityAndS
     cfg.initial_depth = 4;
     cfg.use_generated_policy = true;
     cfg.backend = MTPDepthPolicyBackend::CPU;
-    cfg.model_class = MTPDepthPolicyModelClass::Qwen4Exp;
+    cfg.model_class = MTPDepthPolicyModelClass::MoE;
     cfg.scope = {MTPVerifierPhysicalWidthPolicy::ExactLogicalRows,
                  1, 1, 15, 2560, 48, 512, 10, 8, 6};
 
@@ -913,7 +913,10 @@ TEST(MTPBellmanDinkelbachStopping, SSDAwareBellmanStoppingPreservesRamParityAndS
         return issued;
     };
 
-    const std::array<float, 6> mid_confs{0.80f, 0.70f, 0.65f, 0.60f, 0.55f, 0.50f};
+    // Decaying moderate confidence: PAV bin 14 (0.7474) * bin 13 (0.6800) = 0.5082, which
+    // clears RAM's cut (~0.492) so RAM drafts deeper, while falling below SSD's marginal I/O
+    // cut (~0.643) so SSD stops strictly earlier.
+    const std::array<float, 6> mid_confs{0.90f, 0.85f, 0.80f, 0.75f, 0.70f, 0.65f};
     const int ram_depth = countIssued(ram_ctrl, mid_confs, 0.0f, 0.0f);
     const int ssd_depth = countIssued(ssd_ctrl, mid_confs, 240000.0f, 160000.0f);
     EXPECT_LT(ssd_depth, ram_depth) << "SSD marginal I/O must stop earlier on moderate confidence";
@@ -926,8 +929,8 @@ TEST(MTPBellmanDinkelbachStopping, SSDAwareBellmanStoppingPreservesRamParityAndS
     // Live wall-clock SSD observation updates ssd_lambda_ without disturbing RAM controller state.
     bool debt = false;
     auto obs = committedStep(ssd_hi_depth, std::min(2, ssd_hi_depth), debt);
-    obs.observed_step_wall_us = 450000.0f;
-    obs.ssd_io_active = true;
-    const auto dec = ssd_ctrl.recordObservation(obs);
+    obs.observed_step_us = 450000.0f;
+    obs.observed_serial_t0_us = 180000.0f;
+    const auto dec = ssd_ctrl.recordStep(obs);
     EXPECT_TRUE(dec.evaluated);
 }

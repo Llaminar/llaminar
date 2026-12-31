@@ -585,14 +585,18 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
 
                     for (std::size_t i = 0; i < manifest.size(); ++i)
                     {
-                        if (root_dir_writable &&
-                            isDirectoryWritableOrCreatable(std::filesystem::path(manifest[i].root_path).parent_path()))
+                        const std::filesystem::path src_parent =
+                            std::filesystem::path(manifest[i].root_path).parent_path();
+                        if (root_dir_writable && isDirectoryWritableOrCreatable(src_parent))
                         {
                             dest_paths[i] = manifest[i].root_path;
                         }
                         else
                         {
-                            dest_paths[i] = (fallback_dir / manifest[i].basename).string();
+                            const std::string parent_str = src_parent.string();
+                            const std::string parent_hex = hexU64(
+                                fnv1aUpdate(kFNVOffsetBasis, parent_str.data(), parent_str.size()));
+                            dest_paths[i] = (fallback_dir / parent_hex / manifest[i].basename).string();
                         }
                         need_file[i] = isFileVerifiedLocally(
                                            dest_paths[i], manifest[i].size_bytes, manifest[i].fingerprint)
@@ -610,6 +614,12 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
             constexpr std::size_t kScatterSubChunkBytes = 1024u * 1024u;
             constexpr std::size_t kScatterFlushWindowBytes = 32u * 1024u * 1024u;
             std::array<std::vector<unsigned char>, 2> ring_bufs;
+            char local_hostname[256]{};
+            if (::gethostname(local_hostname, sizeof(local_hostname) - 1u) != 0)
+                local_hostname[0] = '\0';
+            local_hostname[sizeof(local_hostname) - 1u] = '\0';
+            const std::string host_hex = hexU64(
+                fnv1aUpdate(kFNVOffsetBasis, local_hostname, std::strlen(local_hostname)));
             int all_transfers_ok = 1;
             for (std::size_t i = 0; i < manifest.size(); ++i)
             {
@@ -625,7 +635,9 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                 if (!participate)
                     continue;
 
+                int file_comm_rank = 0;
                 int file_comm_size = 0;
+                MPI_Comm_rank(file_comm.comm, &file_comm_rank);
                 MPI_Comm_size(file_comm.comm, &file_comm_size);
 
                 for (auto &buf : ring_bufs)
@@ -636,7 +648,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
 
                 const auto &entry = manifest[i];
                 const double total_gib = static_cast<double>(entry.size_bytes) / (1024.0 * 1024.0 * 1024.0);
-                if (leader_rank == 0)
+                if (file_comm_rank == 0)
                 {
                     LOG_INFO("[ModelFileScatter] Scattering " << entry.basename << " ("
                              << std::fixed << std::setprecision(2) << total_gib
@@ -650,7 +662,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                 std::string part_path;
                 try
                 {
-                    if (leader_rank == 0)
+                    if (file_comm_rank == 0)
                     {
                         src_fd.fd = ::open(entry.root_path.c_str(), O_RDONLY | O_CLOEXEC);
                         if (src_fd.fd < 0)
@@ -664,8 +676,13 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                         const std::filesystem::path dst_p(dest_paths[i]);
                         if (!dst_p.parent_path().empty())
                             std::filesystem::create_directories(dst_p.parent_path());
-                        part_path = dest_paths[i] + ".part." + std::to_string(::getpid());
-                        dst_fd.fd = ::open(part_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                        const auto nonce = static_cast<std::uint64_t>(
+                            std::chrono::steady_clock::now().time_since_epoch().count());
+                        part_path = dest_paths[i] + ".part." + host_hex +
+                                    ".r" + std::to_string(world_rank) +
+                                    ".p" + std::to_string(::getpid()) +
+                                    "." + hexU64(nonce ^ static_cast<std::uint64_t>(i));
+                        dst_fd.fd = ::open(part_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
                         if (dst_fd.fd < 0)
                             throw std::runtime_error("open dest failed (" + part_path + "): " +
                                                      std::string(std::strerror(errno)));
@@ -685,6 +702,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                 MPI_Allreduce(&step_ok, &open_ok, 1, MPI_INT, MPI_MIN, file_comm.comm);
                 if (!open_ok)
                 {
+                    if (dst_fd.fd >= 0) { ::close(dst_fd.fd); dst_fd.fd = -1; }
                     if (!part_path.empty()) ::unlink(part_path.c_str());
                     all_transfers_ok = 0;
                     if (leader_error.empty())
@@ -703,13 +721,13 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                         const std::size_t sub_count = (n + kScatterSubChunkBytes - 1u) / kScatterSubChunkBytes;
                         const std::size_t num_peers = static_cast<std::size_t>(file_comm_size - 1);
                         std::vector<MPI_Request> reqs;
-                        reqs.reserve(leader_rank == 0 ? sub_count * num_peers : sub_count);
+                        reqs.reserve(file_comm_rank == 0 ? sub_count * num_peers : sub_count);
                         for (std::size_t s = 0; s < sub_count; ++s)
                         {
                             const std::size_t off = s * kScatterSubChunkBytes;
                             const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
                             const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
-                            if (leader_rank == 0)
+                            if (file_comm_rank == 0)
                             {
                                 for (int peer = 1; peer < file_comm_size; ++peer)
                                 {
@@ -733,7 +751,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                         // bounds every host to O(1) ingress + egress flows while overlapping
                         // sub-chunk forwarding across hops at full single-flow wire rate.
                         const std::size_t sub_count = (n + kScatterSubChunkBytes - 1u) / kScatterSubChunkBytes;
-                        if (leader_rank == 0)
+                        if (file_comm_rank == 0)
                         {
                             std::vector<MPI_Request> reqs(sub_count, MPI_REQUEST_NULL);
                             for (std::size_t s = 0; s < sub_count; ++s)
@@ -745,7 +763,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                             }
                             MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
                         }
-                        else if (leader_rank == file_comm_size - 1)
+                        else if (file_comm_rank == file_comm_size - 1)
                         {
                             std::vector<MPI_Request> reqs(sub_count, MPI_REQUEST_NULL);
                             for (std::size_t s = 0; s < sub_count; ++s)
@@ -753,7 +771,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                                 const std::size_t off = s * kScatterSubChunkBytes;
                                 const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
                                 const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
-                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, leader_rank - 1, tag, file_comm.comm, &reqs[s]);
+                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, file_comm_rank - 1, tag, file_comm.comm, &reqs[s]);
                             }
                             MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
                         }
@@ -766,7 +784,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                                 const std::size_t off = s * kScatterSubChunkBytes;
                                 const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
                                 const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
-                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, leader_rank - 1, tag, file_comm.comm, &recv_reqs[s]);
+                                MPI_Irecv(data + off, static_cast<int>(len), MPI_BYTE, file_comm_rank - 1, tag, file_comm.comm, &recv_reqs[s]);
                             }
                             for (std::size_t s = 0; s < sub_count; ++s)
                             {
@@ -774,7 +792,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                                 const std::size_t off = s * kScatterSubChunkBytes;
                                 const std::size_t len = std::min(kScatterSubChunkBytes, n - off);
                                 const int tag = kTagScatterBase + static_cast<int>(s & 1023u);
-                                MPI_Isend(data + off, static_cast<int>(len), MPI_BYTE, leader_rank + 1, tag, file_comm.comm, &send_reqs[s]);
+                                MPI_Isend(data + off, static_cast<int>(len), MPI_BYTE, file_comm_rank + 1, tag, file_comm.comm, &send_reqs[s]);
                             }
                             MPI_Waitall(static_cast<int>(send_reqs.size()), send_reqs.data(), MPI_STATUSES_IGNORE);
                         }
@@ -790,7 +808,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                 const std::uint64_t total_chunks =
                     (entry.size_bytes + chunk_bytes - 1u) / chunk_bytes;
 
-                if (leader_rank == 0 && total_chunks > 0)
+                if (file_comm_rank == 0 && total_chunks > 0)
                 {
                     // Root double-buffered pipeline: background thread prefetches chunk k+1
                     // from local SSD while main thread streams chunk k over MPI.
@@ -854,7 +872,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                             }
                         }
                         // Always execute the matching MPI transfer so peers never deadlock;
-                        // step_ok is checked collectively via MPI_Allreduce at EOF.
+                        // step_ok is checked collectively via MPI_Allreduce before peers commit.
                         transferChunkMPI(ring_bufs[slot].data(), n);
                         {
                             std::lock_guard<std::mutex> lk(ring.mu);
@@ -885,7 +903,7 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                         if (step_err.empty()) step_err = ring.error;
                     }
                 }
-                else if (leader_rank != 0 && total_chunks > 0)
+                else if (file_comm_rank != 0 && total_chunks > 0)
                 {
                     // Peer double-buffered pipeline: main thread receives chunk k+1 over MPI
                     // while background writer thread flushes chunk k to local NVMe.
@@ -976,12 +994,13 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                     }
                 }
 
-                if (leader_rank != 0 && !step_ok && !part_path.empty())
+                if (file_comm_rank != 0 && !step_ok && !part_path.empty())
                 {
                     if (dst_fd.fd >= 0) { ::close(dst_fd.fd); dst_fd.fd = -1; }
                     ::unlink(part_path.c_str());
+                    part_path.clear();
                 }
-                if (leader_rank != 0 && step_ok)
+                if (file_comm_rank != 0 && step_ok)
                 {
                     try
                     {
@@ -991,22 +1010,32 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                         dst_fd.closeNow();
                         if (!isFileVerifiedLocally(part_path, entry.size_bytes, entry.fingerprint))
                             throw std::runtime_error("scattered file fingerprint mismatch on " + part_path);
-                        if (::rename(part_path.c_str(), dest_paths[i].c_str()) != 0)
-                            throw std::runtime_error("atomic rename failed (" + part_path + " -> " +
-                                                     dest_paths[i] + "): " + std::strerror(errno));
                     }
                     catch (const std::exception &e)
                     {
                         step_ok = 0;
                         step_err = e.what();
-                        ::unlink(part_path.c_str());
+                        if (dst_fd.fd >= 0) { ::close(dst_fd.fd); dst_fd.fd = -1; }
+                        if (!part_path.empty())
+                        {
+                            ::unlink(part_path.c_str());
+                            part_path.clear();
+                        }
                     }
                 }
 
-                int file_ok = 0;
-                MPI_Allreduce(&step_ok, &file_ok, 1, MPI_INT, MPI_MIN, file_comm.comm);
-                if (!file_ok)
+                // Confirm root and every peer completed transfer & local verification BEFORE
+                // any peer commits .part into the persistent cache via rename().
+                int transfer_ok = 0;
+                MPI_Allreduce(&step_ok, &transfer_ok, 1, MPI_INT, MPI_MIN, file_comm.comm);
+                if (!transfer_ok)
                 {
+                    if (file_comm_rank != 0 && !part_path.empty())
+                    {
+                        if (dst_fd.fd >= 0) { ::close(dst_fd.fd); dst_fd.fd = -1; }
+                        ::unlink(part_path.c_str());
+                        part_path.clear();
+                    }
                     all_transfers_ok = 0;
                     if (leader_error.empty())
                         leader_error = step_err.empty()
@@ -1015,9 +1044,32 @@ ModelFileScatterSummary ModelFileScatter::ensureLocalModelFiles(
                     continue;
                 }
 
+                int rename_ok = 1;
+                if (file_comm_rank != 0)
+                {
+                    if (::rename(part_path.c_str(), dest_paths[i].c_str()) != 0)
+                    {
+                        rename_ok = 0;
+                        step_err = "atomic rename failed (" + part_path + " -> " +
+                                   dest_paths[i] + "): " + std::strerror(errno);
+                        ::unlink(part_path.c_str());
+                    }
+                }
+                int file_ok = 0;
+                MPI_Allreduce(&rename_ok, &file_ok, 1, MPI_INT, MPI_MIN, file_comm.comm);
+                if (!file_ok)
+                {
+                    all_transfers_ok = 0;
+                    if (leader_error.empty())
+                        leader_error = step_err.empty()
+                            ? ("ModelFileScatter: commit failed for " + entry.basename)
+                            : step_err;
+                    continue;
+                }
+
                 ++summary.files_transferred;
                 summary.bytes_transferred += entry.size_bytes;
-                if (leader_rank == 0)
+                if (file_comm_rank == 0)
                 {
                     const double elapsed = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - file_t0).count();

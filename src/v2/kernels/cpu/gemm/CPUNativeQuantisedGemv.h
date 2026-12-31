@@ -9520,7 +9520,6 @@ namespace llaminar2::cpu::native_quantised
                 }
             }
 
-            avx2_cache_plan::Activation4BitLutAVX2 shared_lut;
             const avx2_cache_plan::Activation4BitLutAVX2 *shared_lut_ptr = nullptr;
 #if defined(__AVX2__)
             const Q8_1Block *const lut_src = A_q8_all ? A_q8_all : (num_descs > 0 ? descs[0].input : nullptr);
@@ -9542,10 +9541,13 @@ namespace llaminar2::cpu::native_quantised
                 }
                 if (any_q6 || any_q5k)
                 {
+                    thread_local std::unique_ptr<avx2_cache_plan::Activation4BitLutAVX2> tl_shared_lut;
+                    if (!tl_shared_lut)
+                        tl_shared_lut = std::make_unique<avx2_cache_plan::Activation4BitLutAVX2>();
                     avx2_cache_plan::buildActivation4BitLutAVX2(
-                        lut_src, K_blocks, any_q6, shared_lut,
+                        lut_src, K_blocks, any_q6, *tl_shared_lut,
                         [](uint16_t d) noexcept { return nativeQuantisedFP16ScaleToFP32(d); });
-                    shared_lut_ptr = &shared_lut;
+                    shared_lut_ptr = tl_shared_lut.get();
                 }
             }
 #endif
@@ -10438,7 +10440,6 @@ namespace llaminar2::cpu::native_quantised
                 }
                 };
                 if(!panel_blocks)publish_ownership(num_threads,static_cast<size_t>(static_chunk),{},effective_ownership,auto_domain);
-                avx2_cache_plan::Activation4BitLutAVX2 shared_lut;
                 const avx2_cache_plan::Activation4BitLutAVX2 *shared_lut_ptr = nullptr;
 #if defined(__AVX2__)
                 const Q8_1Block *const lut_src = A_q8_all ? A_q8_all : (num_descs > 0 ? descs[0].input : nullptr);
@@ -10460,10 +10461,13 @@ namespace llaminar2::cpu::native_quantised
                     }
                     if (any_q6 || any_q5k)
                     {
+                        thread_local std::unique_ptr<avx2_cache_plan::Activation4BitLutAVX2> tl_shared_lut;
+                        if (!tl_shared_lut)
+                            tl_shared_lut = std::make_unique<avx2_cache_plan::Activation4BitLutAVX2>();
                         avx2_cache_plan::buildActivation4BitLutAVX2(
-                            lut_src, K_blocks, any_q6, shared_lut,
+                            lut_src, K_blocks, any_q6, *tl_shared_lut,
                             [](uint16_t d) noexcept { return nativeQuantisedFP16ScaleToFP32(d); });
-                        shared_lut_ptr = &shared_lut;
+                        shared_lut_ptr = tl_shared_lut.get();
                     }
                 }
 #endif
@@ -12175,14 +12179,16 @@ namespace llaminar2::cpu::native_quantised
                     any_q5k = true;
             }
         }
-        avx2_cache_plan::Activation4BitLutAVX2 local_lut;
         const avx2_cache_plan::Activation4BitLutAVX2 *act_lut_ptr = nullptr;
         if (any_q6 || any_q5k)
         {
+            thread_local std::unique_ptr<avx2_cache_plan::Activation4BitLutAVX2> tl_local_lut;
+            if (!tl_local_lut)
+                tl_local_lut = std::make_unique<avx2_cache_plan::Activation4BitLutAVX2>();
             avx2_cache_plan::buildActivation4BitLutAVX2(
-                active_q8, k_blocks, any_q6, local_lut,
+                active_q8, k_blocks, any_q6, *tl_local_lut,
                 [](uint16_t d) noexcept { return nativeQuantisedFP16ScaleToFP32(d); });
-            act_lut_ptr = &local_lut;
+            act_lut_ptr = tl_local_lut.get();
         }
         int p = 0;
         for (int gc = c_begin; gc < c_end; ++gc)

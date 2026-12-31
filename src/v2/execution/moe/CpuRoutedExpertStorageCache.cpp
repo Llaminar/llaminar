@@ -3486,12 +3486,13 @@ struct CpuRoutedExpertStorageCache::Impl final
 
             if (enter_err != 0)
             {
-                // Tear down the ring so no kernel DMA can outlive returned staging buffers.
-                io_ring.shutdown();
                 const std::string msg =
                     "MoE storage cache io_uring_enter failed (errno=" + std::to_string(enter_err) + ")";
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    // Tear down the ring under mutex so waiter threads observing active() never race
+                    // and no kernel DMA can outlive returned staging buffers.
+                    io_ring.shutdown();
                     counters.storage_io_wait_ns += io_wait_ns;
                     for (std::size_t b = 0; b < ring_buf_count; ++b)
                     {

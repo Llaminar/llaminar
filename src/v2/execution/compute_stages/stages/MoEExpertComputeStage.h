@@ -1773,6 +1773,7 @@ namespace llaminar2
         MoEOverlayParticipantBankLease cpu_apportioned_retained_lease_; ///< Execute-scoped master-acquired lease for retained CPU waves.
         uint64_t cpu_apportioned_residency_epoch_ = 0; ///< Last synchronized epoch for direct CPU apportioned Global TP.
         void refreshCPUApportionedResidency(MoEOverlayParticipantBankLease &lease_out);
+        void clearCPUApportionedResidencyPointers() noexcept;
         const MoEOverlayParticipantLayerBank *cpu_joint_invocation_layer_ = nullptr; ///< Execute-scoped O(1) view into the leased layer bank.
         bool cpu_joint_invocation_layer_has_local_ = false; ///< Cached non-empty completeness proof for the bound immutable bank.
         bool cpu_joint_tables_dirty_ = false; ///< Whether legacy vector tables need clearing on release.

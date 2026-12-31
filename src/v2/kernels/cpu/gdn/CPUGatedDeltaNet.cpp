@@ -538,6 +538,9 @@ namespace llaminar2
 #endif
 
 #if LLAMINAR_COMPILED_WITH_NEON
+    using neon_gdn::norm_sq_avx2_program;
+    using neon_gdn::scale_rows;
+
     /** @brief NEON Q (fused scale) and K L2 normalization, AVX2 program. */
     static void gdn_preprocess_qk_l2norm_neon(
         const float *q_src, const float *k_src,
@@ -658,6 +661,19 @@ namespace llaminar2
         }
     }
 
+    void CPUGatedDeltaNet::invalidateSharedCaptureState() noexcept
+    {
+        shared_valid_ = false;
+        shared_preserved_initial_bank_ = nullptr;
+        shared_preserved_slots_ = nullptr;
+        merged_decode_stripe_exp_valid_ = false;
+    }
+
+    void CPUGatedDeltaNet::invalidateSharedCaptureStateTeam() noexcept
+    {
+        OMP_SINGLE([&]() { invalidateSharedCaptureState(); });
+    }
+
     bool CPUGatedDeltaNet::recurrent_step(
         const float *q, const float *k, const float *v,
         const float *alpha, const float *beta_raw,
@@ -665,7 +681,7 @@ namespace llaminar2
         float *output, float *state,
         int n_heads, int d_k, int d_v, bool use_qk_l2norm)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         if (!q || !k || !v || !alpha || !beta_raw || !A_log || !dt_bias || !output || !state ||
             n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512)
             return false;
@@ -678,9 +694,17 @@ namespace llaminar2
             byteRangesOverlap(state, static_cast<size_t>(layout.floats()) * sizeof(float),
                 verifier_state_capture_, shared_slot_floats_ * sizeof(float))))
             return false;
-        if (capture && !prepareShared(1,1,n_heads,d_k,d_v)) return false;
-        PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
-            static_cast<double>(n_heads), "recurrence", "cpu");
+        OMP_SINGLE([&]() {
+            team_prep_ok_ = true;
+            if (capture && !prepareShared(1, 1, n_heads, d_k, d_v))
+            {
+                team_prep_ok_ = false;
+                return;
+            }
+            PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
+                static_cast<double>(n_heads), "recurrence", "cpu");
+        });
+        if (capture && !team_prep_ok_) return false;
         const float scale = 1.0f / std::sqrt(static_cast<float>(d_k));
         const bool observe_epoch = beginEpochCounterObservations();
         auto &observations = epoch_counter_observations_;
@@ -722,12 +746,18 @@ namespace llaminar2
             }
         };
         OMP_WORKSHARE_REGION(work);
-        if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
-        if (capture)
+        if (observe_epoch || capture)
         {
-            shared_valid_ = true;
-            shared_preserved_initial_bank_ = state;
-            shared_preserved_slots_ = shared_slots_;
+            OMP_SINGLE([&]() {
+                if (observe_epoch)
+                    publishEpochCounterObservations(d_k, d_v);
+                if (capture)
+                {
+                    shared_valid_ = true;
+                    shared_preserved_initial_bank_ = state;
+                    shared_preserved_slots_ = shared_slots_;
+                }
+            });
         }
         return true;
     }
@@ -740,7 +770,7 @@ namespace llaminar2
         int seq_len, int n_heads, int d_k, int d_v,
         int chunk_size, bool use_qk_l2norm)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         if (n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512)
             return false;
         const int state_floats = CPUGDNStateLayout(n_heads, d_k, d_v).floats();
@@ -790,7 +820,7 @@ namespace llaminar2
         int global_v_head_offset, int chunk_size,
         bool use_qk_l2norm)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         if (!merged_qkv || seq_len <= 0 || n_k_heads <= 0 ||
             n_heads <= 0 || d_k <= 0 || d_v <= 0)
         {
@@ -949,7 +979,7 @@ namespace llaminar2
         int n_heads, int d_k, int d_v, bool use_qk_l2norm,
         const int *host_request_seq_lens)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         // Not a member: every thread of a calling team runs this function.
         HostRequestRows request_rows;
         if (!alpha || !beta_raw || !A_log || !dt_bias || !output || !state || !host_request_seq_lens ||
@@ -975,31 +1005,49 @@ namespace llaminar2
                     byteRangesOverlap(slot_state, static_cast<size_t>(layout.floats())*sizeof(float), shared_slots_, shared_slot_floats_*sizeof(float))))
                     return false;
         }
-        else
-        {
-            if (!ensureRequestStateBank(request_count, layout.floats(), state)) return false;
-            for (int request = 0; request < request_count; ++request)
-                if (!layout.valid(request_state_bank_.data() + static_cast<size_t>(request)*layout.floats())) return false;
-        }
-        auto request_state = [&](int request) -> float * {
-            return row_states ? (*row_states)[static_cast<size_t>(request)]
-                              : request_state_bank_.data() + static_cast<size_t>(request)*layout.floats();
-        };
         const bool capture = verifier_state_capture_ != nullptr;
         if (capture && (!shared_slots_ || verifier_state_capture_!=shared_slots_))
             throw std::invalid_argument("CPU GDN production verifier requires bound shared epoch slots; dense snapshots require explicit serialization API");
         if (capture && (verifier_state_capture_rows_ < seq_len || verifier_state_capture_size_ < layout.floats())) return false;
         const bool shared_capture=capture && shared_slots_;
-        if (shared_capture && !prepareShared(request_count,request_rows.width(),n_heads,d_k,d_v)) return false;
-        ensureScratch(seq_len, n_heads, n_heads, d_k);
+        OMP_SINGLE([&]() {
+            team_prep_ok_ = true;
+            if (!row_states)
+            {
+                if (!ensureRequestStateBank(request_count, layout.floats(), state))
+                {
+                    team_prep_ok_ = false;
+                    return;
+                }
+                for (int request = 0; request < request_count; ++request)
+                {
+                    if (!layout.valid(request_state_bank_.data() + static_cast<size_t>(request)*layout.floats()))
+                    {
+                        team_prep_ok_ = false;
+                        return;
+                    }
+                }
+            }
+            if (shared_capture && !prepareShared(request_count,request_rows.width(),n_heads,d_k,d_v))
+            {
+                team_prep_ok_ = false;
+                return;
+            }
+            ensureScratch(seq_len, n_heads, n_heads, d_k);
+            PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
+                static_cast<double>(live_rows*n_heads), "recurrence", "cpu");
+            PerfStatsCollector::addCounter("kernel", "cpu_gdn_request_batched_grouped_calls", 1.0,
+                "prefill", "cpu", {{"request_count", std::to_string(request_count)},
+                {"request_row_width", std::to_string(request_rows.width())}, {"execution_policy", "request_head_fixed_epoch"}});
+        });
+        if (!team_prep_ok_) return false;
+        auto request_state = [&](int request) -> float * {
+            return row_states ? (*row_states)[static_cast<size_t>(request)]
+                              : request_state_bank_.data() + static_cast<size_t>(request)*layout.floats();
+        };
         const int qk_stride = n_heads*d_k, output_stride = n_heads*d_v;
         const float scale = 1.0f/std::sqrt(static_cast<float>(d_k));
         std::atomic<bool> failed{false};
-        PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
-            static_cast<double>(live_rows*n_heads), "recurrence", "cpu");
-        PerfStatsCollector::addCounter("kernel", "cpu_gdn_request_batched_grouped_calls", 1.0,
-            "prefill", "cpu", {{"request_count", std::to_string(request_count)},
-            {"request_row_width", std::to_string(request_rows.width())}, {"execution_policy", "request_head_fixed_epoch"}});
         const bool observe_epoch = beginEpochCounterObservations();
         auto &observations = epoch_counter_observations_;
         // Each member keeps its returned local choice through publication;
@@ -1078,14 +1126,19 @@ namespace llaminar2
         OMP_WORKSHARE_REGION(work);
         if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
         if (failed.load(std::memory_order_relaxed)) return false;
-        if (shared_capture)
+        if (shared_capture || (!capture && !row_states))
         {
-            shared_valid_ = true;
-            shared_rows_strided_ = request_rows.strided();
-            shared_preserved_initial_bank_ = row_states ? nullptr : request_state_bank_.data();
-            shared_preserved_slots_ = row_states ? nullptr : shared_slots_;
+            OMP_SINGLE([&]() {
+                if (shared_capture)
+                {
+                    shared_valid_ = true;
+                    shared_rows_strided_ = request_rows.strided();
+                    shared_preserved_initial_bank_ = row_states ? nullptr : request_state_bank_.data();
+                    shared_preserved_slots_ = row_states ? nullptr : shared_slots_;
+                }
+                if (!capture && !row_states) std::memcpy(state,request_state_bank_.data(),static_cast<size_t>(layout.floats())*sizeof(float));
+            });
         }
-        if (!capture && !row_states) std::memcpy(state,request_state_bank_.data(),static_cast<size_t>(layout.floats())*sizeof(float));
         return true;
     }
 
@@ -1179,7 +1232,7 @@ namespace llaminar2
         int max_snapshot_rows,
         InputStateDisposition input_state_disposition)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         if (!input.q || !input.k || !input.v || !input.layout_name ||
             input.q_row_stride <= 0 || input.k_row_stride <= 0 ||
             input.v_row_stride <= 0 || input.n_k_heads <= 0 ||
@@ -1201,7 +1254,6 @@ namespace llaminar2
         const int state_floats = static_cast<int>(state_floats_wide);
         const bool capture_state_snapshots = state_snapshots != nullptr;
         const bool shared_capture = capture_state_snapshots && state_snapshots==shared_slots_;
-        if (shared_capture) invalidateSharedCaptureState();
         if (capture_state_snapshots &&
             (snapshot_stride_floats < state_floats ||
              max_snapshot_rows < seq_len))
@@ -1249,11 +1301,11 @@ namespace llaminar2
             d_v >= 128 &&
             (d_v % 64) == 0;
         const int prefill_max_epochs = (seq_len + CPUGDNStateLayout::kPeriod - 1) / CPUGDNStateLayout::kPeriod + 1;
-        bool prep_ok = true;
         OMP_SINGLE([&]() {
+            team_prep_ok_ = true;
             if (shared_capture && !prepareShared(1, seq_len, n_heads, d_k, d_v))
             {
-                prep_ok = false;
+                team_prep_ok_ = false;
                 return;
             }
             ensureScratch(seq_len, prepared_qk_heads, n_heads, d_k);
@@ -1267,7 +1319,7 @@ namespace llaminar2
                 if (prefill_subnormal_flags_.size() < f_need) prefill_subnormal_flags_.resize(f_need);
             }
         });
-        if (shared_capture && !prep_ok)
+        if (shared_capture && !team_prep_ok_)
             return false;
 
         if (omp_get_thread_num() == 0)
@@ -1631,20 +1683,26 @@ namespace llaminar2
          * preserving the process-wide team for the next captured CPU stage.
          */
         OMP_WORKSHARE_REGION(do_work);
-        if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
-        if (shared_capture)
+        if (observe_epoch || shared_capture)
         {
-            shared_valid_ = true;
-            if (input_state_disposition == InputStateDisposition::PreserveInitialState)
-            {
-                shared_preserved_initial_bank_ = state;
-                shared_preserved_slots_ = shared_slots_;
-            }
-            else
-            {
-                shared_preserved_initial_bank_ = nullptr;
-                shared_preserved_slots_ = nullptr;
-            }
+            OMP_SINGLE([&]() {
+                if (observe_epoch)
+                    publishEpochCounterObservations(d_k, d_v);
+                if (shared_capture)
+                {
+                    shared_valid_ = true;
+                    if (input_state_disposition == InputStateDisposition::PreserveInitialState)
+                    {
+                        shared_preserved_initial_bank_ = state;
+                        shared_preserved_slots_ = shared_slots_;
+                    }
+                    else
+                    {
+                        shared_preserved_initial_bank_ = nullptr;
+                        shared_preserved_slots_ = nullptr;
+                    }
+                }
+            });
         }
 
         return true;

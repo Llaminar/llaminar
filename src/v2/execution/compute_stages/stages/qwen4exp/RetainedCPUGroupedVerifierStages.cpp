@@ -2893,7 +2893,7 @@ namespace
                 };
                 FusedVerifierPostHeadCtx post_ctx{
                     &r, &decl_, out_proj_q8_.data(), live, bpr_out, fuse_out_q8, out_policy};
-                auto post_head_cb = [](int head, void *user_ctx) {
+                void (*const post_head_cb)(int, void *) = [](int head, void *user_ctx) {
                     const auto *ctx = static_cast<const FusedVerifierPostHeadCtx *>(user_ctx);
                     const auto &tr = *ctx->r;
                     const size_t off = static_cast<size_t>(head) * tr.gn_norm_dim;

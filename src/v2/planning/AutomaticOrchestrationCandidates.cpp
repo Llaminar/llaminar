@@ -1585,8 +1585,7 @@ namespace llaminar2
                 ssd_config.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
                 publish({strategy, base_membership, ssd_config});
                 constexpr std::size_t kAutoSsdMoEPrefixRamBudgetBytes = 256ULL * 1024ULL * 1024ULL;
-                if (!request.prefix_cache_ram_budget_explicit &&
-                    !request.prefix_cache.ram_budget_authored &&
+                if (!request.prefix_cache.ram_budget_authored &&
                     ssd_config.prefix_cache.enabled &&
                     ssd_config.prefix_cache.ram_budget_bytes > kAutoSsdMoEPrefixRamBudgetBytes)
                 {

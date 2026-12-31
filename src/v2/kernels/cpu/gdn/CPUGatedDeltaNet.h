@@ -425,13 +425,9 @@ namespace llaminar2
         bool shared_valid_ = false;
         const float *shared_preserved_initial_bank_ = nullptr; ///< Immutable initial bank preserved by runShared().
         const float *shared_preserved_slots_ = nullptr; ///< Exact shared slot pointer matching shared_preserved_initial_bank_.
-        void invalidateSharedCaptureState() noexcept
-        {
-            shared_valid_ = false;
-            shared_preserved_initial_bank_ = nullptr;
-            shared_preserved_slots_ = nullptr;
-            merged_decode_stripe_exp_valid_ = false;
-        }
+        bool team_prep_ok_ = true;
+        void invalidateSharedCaptureState() noexcept;
+        void invalidateSharedCaptureStateTeam() noexcept;
         /**
          * @brief Authenticate a bound transaction before any recurrence output.
          * @param requests Fixed number of request partitions in this call.

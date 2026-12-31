@@ -489,6 +489,56 @@ namespace llaminar2
         return false;
     }
 
+    bool NemoChonkGDPMegakernelStage::restoreVerifierStateCaptureRows(const int *rows, int requests, void *stream)
+    {
+        if (!params_.save_mtp_snapshot || !rows || requests <= 0 ||
+            static_cast<std::size_t>(requests) != std::max<std::size_t>(1, params_.requests.size()))
+            return false;
+        if (requests == 1 && params_.requests.empty())
+            return restoreVerifierStateCaptureRow(rows[0], stream);
+        if (device().is_gpu())
+            return false;
+        if (!bound_)
+            bindInvocation();
+        if (!inv_.save_mtp_snapshot || !inv_.conv_snapshot || !inv_.ssm_snapshot)
+            return false;
+        const std::size_t q_dim = static_cast<std::size_t>(params_.h_local) * params_.d_k;
+        const std::size_t v_dim = static_cast<std::size_t>(params_.h_local) * params_.d_v;
+        const std::size_t conv_elems = 3u * (q_dim + 3u * (q_dim + v_dim));
+        const std::size_t ssm_elems = q_dim * static_cast<std::size_t>(params_.d_v);
+        const int live_rows = inv_.device_live_rows ? *inv_.device_live_rows : inv_.max_rows;
+        for (int request = 0; request < requests; ++request)
+        {
+            const auto *own = params_.requests.empty() ? nullptr : &params_.requests[static_cast<std::size_t>(request)];
+            const int first = own ? own->first_row : 0;
+            const int count = own ? own->rows : live_rows;
+            const int row = rows[request];
+            if (row < 0)
+                continue;
+            if (row < first || row >= first + count || row >= params_.snapshot_slots)
+                return false;
+            float *live_conv = own ? own->conv_state : inv_.conv_state;
+            float *live_ssm = own ? own->ssm_state : inv_.ssm_state;
+            if (!live_conv || !live_ssm)
+                return false;
+        }
+        for (int request = 0; request < requests; ++request)
+        {
+            const auto *own = params_.requests.empty() ? nullptr : &params_.requests[static_cast<std::size_t>(request)];
+            const int first = own ? own->first_row : 0;
+            const int count = own ? own->rows : live_rows;
+            const int row = rows[request];
+            if (row < 0 || row == first + count - 1)
+                continue;
+            float *live_conv = own ? own->conv_state : inv_.conv_state;
+            float *live_ssm = own ? own->ssm_state : inv_.ssm_state;
+            cpu::nemochonk::restoreGDPSnapshotRow(
+                live_conv, inv_.conv_snapshot, conv_elems,
+                live_ssm, inv_.ssm_snapshot, ssm_elems, row);
+        }
+        return true;
+    }
+
     bool NemoChonkGDPMegakernelStage::restoreVerifierStateCaptureRowFromDeviceIndex(
         std::span<const int> device_row_index_view, void *stream)
     {
@@ -539,6 +589,11 @@ namespace llaminar2
 
     bool NemoChonkGDPMegakernelStage::execute(IDeviceContext *ctx)
     {
+        struct ResetReplayFlag
+        {
+            bool &flag;
+            ~ResetReplayFlag() { flag = false; }
+        } reset_replay{has_prefill_replay_rows_};
         if (!ctx)
             throw std::invalid_argument("NemoChonkGDPMegakernelStage::execute requires non-null IDeviceContext");
         if (!bound_)
@@ -693,6 +748,11 @@ namespace llaminar2
 
     bool NemoChonkMQADSAMegakernelStage::execute(IDeviceContext *ctx)
     {
+        struct ResetReplayFlag
+        {
+            bool &flag;
+            ~ResetReplayFlag() { flag = false; }
+        } reset_replay{has_prefill_replay_rows_};
         if (!ctx)
             throw std::invalid_argument("NemoChonkMQADSAMegakernelStage::execute requires non-null IDeviceContext");
         if (!bound_)
@@ -891,6 +951,11 @@ namespace llaminar2
 
     bool NemoChonkFFNMoEMegakernelStage::execute(IDeviceContext *ctx)
     {
+        struct ResetReplayFlag
+        {
+            bool &flag;
+            ~ResetReplayFlag() { flag = false; }
+        } reset_replay{has_prefill_replay_rows_};
         if (!ctx)
             throw std::invalid_argument("NemoChonkFFNMoEMegakernelStage::execute requires non-null IDeviceContext");
         if (!bound_)
@@ -1009,6 +1074,11 @@ namespace llaminar2
 
     bool NemoChonkHeadMTPMegakernelStage::execute(IDeviceContext *ctx)
     {
+        struct ResetReplayFlag
+        {
+            bool &flag;
+            ~ResetReplayFlag() { flag = false; }
+        } reset_replay{has_prefill_replay_rows_};
         if (!ctx)
             throw std::invalid_argument("NemoChonkHeadMTPMegakernelStage::execute requires non-null IDeviceContext");
         if (!bound_)

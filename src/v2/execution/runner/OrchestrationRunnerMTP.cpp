@@ -3052,6 +3052,17 @@ namespace llaminar2
                 cpu_ssd_extra_base_us,
                 cpu_ssd_extra_marginal_us);
         }
+        if (mpi_coordinated_mode_ && mpi_ctx_ && mpi_ctx_->world_size() > 1)
+        {
+            const int ws = mpi_ctx_->world_size();
+            const int32_t local_cap = static_cast<int32_t>(effective_draft_loop_cap);
+            std::vector<int32_t> rank_caps(static_cast<size_t>(ws), local_cap);
+            mpi_ctx_->allgather_bytes(&local_cap, rank_caps.data(), sizeof(int32_t));
+            int32_t min_cap = local_cap;
+            for (const int32_t c : rank_caps)
+                min_cap = std::min(min_cap, c);
+            effective_draft_loop_cap = std::max(1, static_cast<int>(min_cap));
+        }
 
         // CPU Prompt-Suffix Automaton (Track 77C / H-14, exact GPU parity):
         // Probe the request-owned committed SAM before issuing neural sidecar
@@ -3268,6 +3279,29 @@ namespace llaminar2
                     "decode");
             }
         }
+
+        struct ScopedCPUMTPGreedyShadowArgmax
+        {
+            IInferenceRunner *runner = nullptr;
+            bool armed = false;
+            ScopedCPUMTPGreedyShadowArgmax(IInferenceRunner *r, bool enable)
+                : runner(r), armed(r != nullptr && enable)
+            {
+                if (armed)
+                    runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(true);
+            }
+            ~ScopedCPUMTPGreedyShadowArgmax()
+            {
+                if (armed && runner)
+                    runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(false);
+            }
+        };
+        const bool use_cpu_mtp_greedy_shadow =
+            !runner_->primaryDeviceId().is_gpu() &&
+            !stochastic_verify &&
+            !use_sampling_penalties;
+        ScopedCPUMTPGreedyShadowArgmax cpu_mtp_greedy_shadow_scope(
+            runner_.get(), use_cpu_mtp_greedy_shadow);
 
         for (int draft_idx = 0; !used_prompt_suffix_burst && draft_idx < effective_draft_loop_cap; ++draft_idx)
         {

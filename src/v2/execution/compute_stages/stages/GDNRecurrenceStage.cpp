@@ -2019,7 +2019,9 @@ namespace llaminar2
             {
                 const size_t first_pad = static_cast<size_t>(kernel_seq_len) * static_cast<size_t>(params_.n_heads * params_.d_v);
                 const size_t pad_count = static_cast<size_t>(params_.seq_len - kernel_seq_len) * static_cast<size_t>(params_.n_heads * params_.d_v);
-                std::memset(output_data + first_pad, 0, pad_count * sizeof(float));
+                OMP_SINGLE([&]() {
+                    std::memset(output_data + first_pad, 0, pad_count * sizeof(float));
+                });
             }
         }
 

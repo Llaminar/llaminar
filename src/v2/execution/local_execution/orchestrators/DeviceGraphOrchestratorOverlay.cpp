@@ -1947,13 +1947,24 @@ namespace llaminar2
                 const int d_latent = static_cast<int>(cfg.nemochonk->moe().latent_dim);
                 const int tp_size = std::max(1, cfg.tp_ctx ? cfg.tp_ctx->degree() : 1);
                 const int full_inter = static_cast<int>(cfg.nemochonk->moe().expert_intermediate);
-                const int expected_inter =
-                    (tp_size > 1 && (full_inter % tp_size) == 0 && ((full_inter / tp_size) % 256) == 0)
-                        ? (full_inter / tp_size)
-                        : full_inter;
+                const bool nemochonk_tensor_sharded =
+                    tp_size > 1 && (full_inter % tp_size) == 0 && ((full_inter / tp_size) % 256) == 0;
+                const int expected_inter = nemochonk_tensor_sharded ? (full_inter / tp_size) : full_inter;
+                std::vector<bool> expert_mask;
+                if (!nemochonk_tensor_sharded && tp_size > 1)
+                {
+                    const int owner_count =
+                        cfg.moe.owner_participant_count > 1 ? cfg.moe.owner_participant_count : tp_size;
+                    const int owner_idx =
+                        cfg.moe.owner_participant_count > 1 ? cfg.moe.owner_participant_index : cfg.tp_device_idx;
+                    expert_mask = routed_expert_ownership::expertMaskForParticipant(
+                        num_experts, owner_count, owner_idx, source_layer, cfg.moe.owner_order);
+                }
                 const auto &reg = concrete_manager->expertGemmRegistry();
                 for (int e = 0; e < num_experts; ++e)
                 {
+                    if (!expert_mask.empty() && !expert_mask[static_cast<std::size_t>(e)])
+                        continue;
                     auto up = reg.getEngineLifetime(device, source_layer, e, ExpertGemmRegistry::WeightRole::UP);
                     auto down = reg.getEngineLifetime(device, source_layer, e, ExpertGemmRegistry::WeightRole::DOWN);
                     if (!up || !up->weights_converted() ||

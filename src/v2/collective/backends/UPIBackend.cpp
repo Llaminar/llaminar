@@ -15,6 +15,7 @@
 #include "../../utils/DebugEnv.h"
 #include "../../utils/Logger.h"
 #include "../../utils/NodeTopology.h"
+#include "../../utils/OpenMPUtils.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -319,6 +320,7 @@ namespace llaminar2
                 const int nthreads = omp_get_max_threads();
                 if (nthreads > 1)
                 {
+                    ::llaminar::v2::noteOpenMPTeamFork();
                     #pragma omp parallel num_threads(nthreads)
                     {
                         const int tid = omp_get_thread_num();

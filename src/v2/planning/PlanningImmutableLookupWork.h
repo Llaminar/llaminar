@@ -11,10 +11,16 @@
 #include "planning/PhysicalMemoryAuthority.h"
 #include <cstddef>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace llaminar2 {
+/** @brief Fail-closed pricing error when a candidate's host lacks measured cold SSD read service. */
+class MissingImmutableStorageReadServiceError final : public std::invalid_argument {
+public:
+    using std::invalid_argument::invalid_argument;
+};
 class PlanningModelMetadata;
 class AdmittedOrchestrationCandidate;
 class PlanningWeightServiceModel;

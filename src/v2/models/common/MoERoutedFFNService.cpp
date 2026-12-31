@@ -3479,11 +3479,11 @@ namespace llaminar2
                 : core_.config().moe.intermediate_size;
 
         ComputeGraph graph;
-        if (!core_.config().flash_next)
+        if (!core_.config().usesResidualTrunk())
             graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<ResidualBlockReadHandle> residual_read;
         std::string norm_node;
-        if (core_.config().flash_next)
+        if (core_.config().usesResidualTrunk())
         {
             if (predictor)
             {
@@ -3547,6 +3547,8 @@ namespace llaminar2
         route_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
         route_params.output_indices_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_INDICES);
         route_params.output_weights_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS);
+        if (policy_.configure_router)
+            policy_.configure_router(route_params, layer_idx, layer);
         const std::string router_node = prefix + "moe_routing";
         graph.addNode(router_node, ComputeStageFactory::createMoERouting(route_params), device);
         graph.addDependency(router_node, norm_node);
@@ -3586,6 +3588,8 @@ namespace llaminar2
             cpu_shared_params.output_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
             cpu_shared_params.gate_scratch_buffer_id = buffers.idFor(BufferId::MOE_GATE_SCRATCH);
             cpu_shared_params.up_scratch_buffer_id = buffers.idFor(BufferId::MOE_UP_SCRATCH);
+            if (policy_.shared_swiglu_activation)
+                cpu_shared_params.swiglu_activation = policy_.shared_swiglu_activation(layer_idx);
             shared_node = prefix + "shared_expert_ffn";
             graph.addNode(shared_node, ComputeStageFactory::createSharedExpertFFN(cpu_shared_params), device);
             graph.addDependency(shared_node, norm_node);
@@ -3631,6 +3635,8 @@ namespace llaminar2
         expert_params.output_buffer_id = buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
         expert_params.prepared_store = core_.preparedWeightStore();
         expert_params.service_phase = phase;
+        if (policy_.routed_swiglu_activation)
+            expert_params.swiglu_activation = policy_.routed_swiglu_activation(layer_idx);
         const std::string routed_node = prefix + "moe_expert_ffn";
         graph.addNode(routed_node, ComputeStageFactory::createMoEExpertCompute(expert_params), device);
         graph.addDependency(routed_node, router_node);
@@ -3773,6 +3779,9 @@ namespace llaminar2
                 terminal = combine_node;
             }
         }
+
+        if (policy_.on_ffn_sum_node)
+            policy_.on_ffn_sum_node(layer_idx, terminal);
 
         if (residual_read)
         {

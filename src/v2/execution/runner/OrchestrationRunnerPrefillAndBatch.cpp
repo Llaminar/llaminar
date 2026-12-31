@@ -168,9 +168,24 @@ namespace llaminar2
                           ? PrefillChunkWidthPolicy::ExactRetained
                           : PrefillChunkWidthPolicy::RetainedPadding)
                 : 0;
+        const bool all_pp_stages_cpu = [&]() -> bool {
+            if (!plan_.usesPipelineParallel())
+                return false;
+            if (const auto *global = dynamic_cast<const GlobalOrchestrator *>(runner_.get()))
+            {
+                const auto &stages = global->topology().stages;
+                if (stages.size() < 2u)
+                    return false;
+                return std::all_of(stages.begin(), stages.end(), [](const auto &stage) {
+                    return !stage.devices.empty() &&
+                           std::all_of(stage.devices.begin(), stage.devices.end(),
+                                       [](const auto &member) { return !member.toLocalDeviceId().is_gpu(); });
+                });
+            }
+            return plan_.primary_device.isCPU() && plan_.local_pp_layer_boundaries.size() >= 3u;
+        }();
         const bool hosted_cpu_pp_chunked =
-            plan_.primary_device.isCPU() &&
-            plan_.usesPipelineParallel() &&
+            all_pp_stages_cpu &&
             token_count >= 128 &&
             !buckets.empty() &&
             prompt_atomic_spans_.empty();
@@ -222,7 +237,8 @@ namespace llaminar2
                     for (const auto &stage : stages)
                         pp_stage_layers.push_back(stage.layerCount());
                 }
-                else if (!global->requiresOriginalRankGPUTransport() &&
+                else if (all_pp_stages_cpu &&
+                         !global->requiresOriginalRankGPUTransport() &&
                          global->topology().stages.size() >= 2u)
                 {
                     hosted_cpu_pp = true;

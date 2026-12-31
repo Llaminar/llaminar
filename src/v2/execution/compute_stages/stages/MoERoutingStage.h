@@ -623,6 +623,7 @@ namespace llaminar2
          *         view was bound to the current workspace.
          */
         bool bindRouterLogitsDeviceView();
+        bool team_post_ok_ = true;
 
     };
 

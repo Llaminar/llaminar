@@ -2223,6 +2223,27 @@ namespace llaminar2
                 native_quantised_formats::forQuantType(tensorTypeName(params_.up_exps->native_type())) &&
                 native_quantised_formats::forQuantType(tensorTypeName(params_.down_exps->native_type()));
         }
+        else if (params_.cpu_apportioned_residency_endpoint)
+        {
+            auto probe_lease = params_.cpu_apportioned_residency_endpoint->acquireLatest();
+            if (probe_lease && probe_lease->containsModelLayer(params_.layer_idx))
+            {
+                const auto &layer = probe_lease->layerForModelLayer(params_.layer_idx);
+                const size_t nexp = std::min(layer.resident_mask.size(), layer.experts.size());
+                for (size_t e = 0; e < nexp; ++e)
+                {
+                    if (layer.resident_mask[e] && layer.experts[e].gate())
+                    {
+                        looks_native =
+                            dynamic_cast<const cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(layer.experts[e].gate().get()) != nullptr &&
+                            dynamic_cast<const cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(layer.experts[e].up().get()) != nullptr &&
+                            dynamic_cast<const cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(layer.experts[e].down().get()) != nullptr;
+                        break;
+                    }
+                }
+            }
+            return looks_native ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None;
+        }
         else if (!params_.prepared_gate_gemm.empty() &&
                  params_.prepared_gate_gemm.size() == params_.prepared_up_gemm.size() &&
                  params_.prepared_gate_gemm.size() == params_.prepared_down_gemm.size())
@@ -2264,6 +2285,20 @@ namespace llaminar2
                 native_quantised_formats::forQuantType(tensorTypeName(params_.expert_down_views[0]->native_type()));
         }
         return looks_native ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None;
+    }
+
+    void MoEExpertComputeStage::clearCPUApportionedResidencyPointers() noexcept
+    {
+        if (!params_.cpu_apportioned_residency_endpoint)
+            return;
+        std::fill(params_.prepared_gate_gemm.begin(), params_.prepared_gate_gemm.end(), nullptr);
+        std::fill(params_.prepared_up_gemm.begin(), params_.prepared_up_gemm.end(), nullptr);
+        std::fill(params_.prepared_down_gemm.begin(), params_.prepared_down_gemm.end(), nullptr);
+        std::fill(cached_gate_gemm_.begin(), cached_gate_gemm_.end(), nullptr);
+        std::fill(cached_up_gemm_.begin(), cached_up_gemm_.end(), nullptr);
+        std::fill(cached_down_gemm_.begin(), cached_down_gemm_.end(), nullptr);
+        cached_native_layer_caches_.clear();
+        cpu_apportioned_residency_epoch_ = 0;
     }
 
     void MoEExpertComputeStage::refreshCPUApportionedResidency(MoEOverlayParticipantBankLease &lease_out)
@@ -2315,6 +2350,16 @@ namespace llaminar2
     {
         const bool in_team = llaminar::v2::inLexicalWorkshare();
         MoEOverlayParticipantBankLease standalone_apportioned_lease;
+        struct StandaloneApportionedGuard
+        {
+            MoEExpertComputeStage &stage;
+            bool active = false;
+            ~StandaloneApportionedGuard()
+            {
+                if (active)
+                    stage.clearCPUApportionedResidencyPointers();
+            }
+        } standalone_apportioned_guard{*this, !in_team && params_.cpu_apportioned_residency_endpoint != nullptr};
         if (!in_team)
         {
             clearCompletedCPUActiveExpertView();
@@ -2342,7 +2387,10 @@ namespace llaminar2
             {
                 cpu::retainedTeamBarrier();
                 if (omp_get_thread_num() == 0)
+                {
+                    clearCPUApportionedResidencyPointers();
                     cpu_apportioned_retained_lease_.reset();
+                }
             }
             return completed;
         }
@@ -6366,6 +6414,7 @@ namespace llaminar2
                     clearStoragePinBatch();
                     wave_pin_clear.stage = nullptr;
                     wave0_pin_batch.release();
+                    wave0_pin_batch_misses.release();
                 }
             }
         }

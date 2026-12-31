@@ -12,6 +12,7 @@
 #include "../../backends/BackendManager.h"
 #include "../../backends/ExplicitGPUStream.h"
 #include "../../kernels/IKVCache.h"
+#include "../../kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "../../transfer/TransferEngine.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/CPULMHeadShadowScreen.h"
@@ -28,6 +29,7 @@
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../loaders/WeightManager.h"
 #include "../../tensors/NativeQuantisedFormatInfo.h"
+#include "../../utils/DebugEnv.h"
 
 #include <algorithm>
 #include <cstring>
@@ -551,6 +553,7 @@ namespace llaminar2
                 p.h_local = gdp_h_local;
                 p.d_k = static_cast<int>(cfg.gdp().key_head_dim);
                 p.d_v = static_cast<int>(cfg.gdp().value_head_dim);
+                p.batch_size = std::max(1, input.batch_size);
                 p.max_rows = total_tokens;
                 p.device_live_rows = live_rows_dev;
                 p.rms_eps = cfg.rmsNormEps();
@@ -609,6 +612,7 @@ namespace llaminar2
                 p.idx_dim = static_cast<int>(cfg.mqa().indexer_dim);
                 p.idx_top_k = static_cast<int>(cfg.mqa().indexer_top_k);
                 p.max_seq_len = core_.config().max_seq_len;
+                p.batch_size = std::max(1, input.batch_size);
                 p.max_rows = total_tokens;
                 p.past_len = past_len;
                 p.device_live_rows = live_rows_dev;
@@ -680,6 +684,7 @@ namespace llaminar2
             fp.num_experts = static_cast<int>(cfg.moe().expert_count);
             fp.top_k = static_cast<int>(cfg.moe().top_k);
             fp.expert_intermediate = static_cast<int>(cfg.moe().expert_intermediate);
+            fp.batch_size = std::max(1, input.batch_size);
             fp.max_rows = total_tokens;
             fp.device_live_rows = live_rows_dev;
             fp.rms_eps = cfg.rmsNormEps();
@@ -801,6 +806,7 @@ namespace llaminar2
         hp.norm_w = core_.modelFinalNorm();
         hp.d_model = H;
         hp.d_latent = D_latent;
+        hp.batch_size = std::max(1, input.batch_size);
         hp.max_rows = total_tokens;
         hp.device_live_rows = live_rows_dev;
         hp.device_cached_tokens_mut = seq_cached_mut;
@@ -1009,6 +1015,7 @@ namespace llaminar2
             mp.eh_proj = makeMat(weights.fc, lp + "nextn.eh_proj.weight", H, 2 * H);
             mp.d_model = H;
             mp.d_latent = D_latent;
+            mp.batch_size = std::max(1, input.batch_size);
             mp.max_rows = total_tokens;
             mp.device_live_rows = live_rows_dev;
             mp.rms_eps = cfg.rmsNormEps();
@@ -1021,6 +1028,42 @@ namespace llaminar2
         // 3. blk.40 NoPE Sparse MQA + DSA megakernel (plain residual, slot mqa_mtp_ordinal)
         TensorBase *pre_exp_norm_w = findTensor(lp + "ffn_pre_exp_norm.weight", nullptr);
         const bool has_pre_exp_norm = (pre_exp_norm_w != nullptr);
+        const auto cpu_storage_cache =
+            !device.is_gpu() ? core_.config().moe.cpu_expert_storage_cache : nullptr;
+        const bool layer_cpu_ssd_moe =
+            !input.kv_cache_only && cpu_storage_cache && cpu_storage_cache->managesLayer(source_layer);
+        std::shared_ptr<cpu::nemochonk::CPUShortcutRouteHandoff> shortcut_handoff;
+        NemoChonkCPUShortcutPrefetchParams shortcut_prefetch_params{};
+        if (layer_cpu_ssd_moe)
+        {
+            TensorBase *router_tensor = findTensor(lp + "ffn_gate_inp.weight", weights.fa_block.moe_gate);
+            TensorBase *router_bias_tensor = findTensor(lp + "exp_probs_b.bias", nullptr);
+            if (router_tensor)
+            {
+                cpu_storage_cache->registerScoreRoutedLayer(
+                    source_layer,
+                    router_tensor,
+                    router_bias_tensor,
+                    static_cast<int>(cfg.moe().top_k),
+                    /*use_sigmoid=*/true);
+            }
+            if (has_pre_exp_norm)
+            {
+                shortcut_handoff = std::make_shared<cpu::nemochonk::CPUShortcutRouteHandoff>();
+                shortcut_prefetch_params.storage_cache = cpu_storage_cache;
+                shortcut_prefetch_params.handoff = shortcut_handoff;
+                shortcut_prefetch_params.access_phase = CpuRoutedExpertAccessPhase::Decode;
+                shortcut_prefetch_params.router_w = makeMat(
+                    weights.fa_block.moe_gate, lp + "ffn_gate_inp.weight",
+                    static_cast<int>(cfg.moe().expert_count), H);
+                shortcut_prefetch_params.router_bias = router_bias_tensor;
+                shortcut_prefetch_params.num_experts = static_cast<int>(cfg.moe().expert_count);
+                shortcut_prefetch_params.top_k = static_cast<int>(cfg.moe().top_k);
+                shortcut_prefetch_params.expert_scale = cfg.moe().weights_scale;
+                shortcut_prefetch_params.expert_norm = cfg.moe().weights_norm;
+                shortcut_prefetch_params.router_bias_on_logits = cfg.moe().router_bias_on_logits;
+            }
+        }
         {
             NemoChonkMQADSAMegakernelStage::Params p;
             p.layer_idx = source_layer;
@@ -1067,6 +1110,7 @@ namespace llaminar2
             p.idx_dim = static_cast<int>(cfg.mqa().indexer_dim);
             p.idx_top_k = static_cast<int>(cfg.mqa().indexer_top_k);
             p.max_seq_len = core_.config().max_seq_len;
+            p.batch_size = std::max(1, input.batch_size);
             p.max_rows = total_tokens;
             p.past_len = past_len;
             p.device_live_rows = live_rows_dev;
@@ -1076,6 +1120,7 @@ namespace llaminar2
             p.cpu_kv_cache = !device.is_gpu() ? input.kv_cache : nullptr;
             p.rms_eps = cfg.rmsNormEps();
             p.ln_eps = cfg.mqa().layer_norm_eps;
+            p.cpu_shortcut_prefetch = shortcut_prefetch_params;
 
             const std::string mqa_node = prefix + "mqa_dsa";
             stageResidency(device).prepare(p);
@@ -1128,6 +1173,7 @@ namespace llaminar2
             fp.num_experts = static_cast<int>(cfg.moe().expert_count);
             fp.top_k = static_cast<int>(cfg.moe().top_k);
             fp.expert_intermediate = static_cast<int>(cfg.moe().expert_intermediate);
+            fp.batch_size = std::max(1, input.batch_size);
             fp.max_rows = total_tokens;
             fp.rms_eps = cfg.rmsNormEps();
             fp.relu_clamp = cfg.moe().relu_clamp;
@@ -1141,22 +1187,32 @@ namespace llaminar2
             fp.router_w = makeMat(weights.fa_block.moe_gate, lp + "ffn_gate_inp.weight", fp.num_experts, H);
             fp.router_bias = findTensor(lp + "exp_probs_b.bias", nullptr);
             fp.latent_down = makeMat(nullptr, lp + "ffn_latent_down.weight", D_latent, H);
-            fp.routed_up_exps.resize(fp.num_experts);
-            fp.routed_down_exps.resize(fp.num_experts);
-            const auto *exp_reg = weight_mgr ? &weight_mgr->expertGemmRegistry() : nullptr;
-            for (int e = 0; e < fp.num_experts; ++e)
+            if (layer_cpu_ssd_moe)
             {
-                if (exp_reg)
+                fp.cpu_expert_storage_cache = cpu_storage_cache;
+                fp.cpu_shortcut_handoff = shortcut_handoff;
+                fp.next_moe_layer_idx = -1;
+                fp.cpu_access_phase = CpuRoutedExpertAccessPhase::Decode;
+            }
+            else
+            {
+                fp.routed_up_exps.resize(fp.num_experts);
+                fp.routed_down_exps.resize(fp.num_experts);
+                const auto *exp_reg = weight_mgr ? &weight_mgr->expertGemmRegistry() : nullptr;
+                for (int e = 0; e < fp.num_experts; ++e)
                 {
-                    fp.routed_up_exps[e].direct_engine =
-                        exp_reg->getEngine(device, source_layer, e, ExpertGemmRegistry::WeightRole::UP);
-                    fp.routed_down_exps[e].direct_engine =
-                        exp_reg->getEngine(device, source_layer, e, ExpertGemmRegistry::WeightRole::DOWN);
+                    if (exp_reg)
+                    {
+                        fp.routed_up_exps[e].direct_engine =
+                            exp_reg->getEngine(device, source_layer, e, ExpertGemmRegistry::WeightRole::UP);
+                        fp.routed_down_exps[e].direct_engine =
+                            exp_reg->getEngine(device, source_layer, e, ExpertGemmRegistry::WeightRole::DOWN);
+                    }
+                    if (!fp.routed_up_exps[e].direct_engine)
+                        fp.routed_up_exps[e].prepared_ref = findPreparedRef("moe_L" + std::to_string(source_layer) + "_up_e" + std::to_string(e), device);
+                    if (!fp.routed_down_exps[e].direct_engine)
+                        fp.routed_down_exps[e].prepared_ref = findPreparedRef("moe_L" + std::to_string(source_layer) + "_down_e" + std::to_string(e), device);
                 }
-                if (!fp.routed_up_exps[e].direct_engine)
-                    fp.routed_up_exps[e].prepared_ref = findPreparedRef("moe_L" + std::to_string(source_layer) + "_up_e" + std::to_string(e), device);
-                if (!fp.routed_down_exps[e].direct_engine)
-                    fp.routed_down_exps[e].prepared_ref = findPreparedRef("moe_L" + std::to_string(source_layer) + "_down_e" + std::to_string(e), device);
             }
 
             const std::string ffn_node = prefix + "moe";
@@ -1205,6 +1261,7 @@ namespace llaminar2
             hp.norm_w = findTensor(lp + "nextn.shared_head_norm.weight", weights.final_norm);
             hp.d_model = H;
             hp.d_latent = D_latent;
+            hp.batch_size = std::max(1, input.batch_size);
             hp.max_rows = total_tokens;
             hp.rms_eps = cfg.rmsNormEps();
             stageResidency(device).prepare(hp);
@@ -1269,33 +1326,52 @@ namespace llaminar2
 
         std::optional<LMHeadStage::CPUShadowScreenConfig> cpu_shadow_cfg;
         bool cpu_terminal_allgather_fused = false;
-        if (!device.is_gpu() && total_tokens == 1 &&
+        const char *cpu_shadow_env = DebugEnv::envValue("LLAMINAR_CPU_MTP_LM_HEAD_SHADOW");
+        const bool cpu_shadow_enabled = !cpu_shadow_env || !DebugEnv::isFalseyEnvValue(cpu_shadow_env);
+        if (!device.is_gpu() &&
+            !core_.config().paged_serving_state &&
+            input.cpu_greedy_shadow_argmax &&
+            cpu_shadow_enabled &&
+            total_tokens == 1 &&
+            !live_rows_dev &&
+            output.hidden != nullptr && output.hidden->native_type() == TensorType::FP32 &&
+            output.logits != nullptr && output.logits->native_type() == TensorType::FP32 &&
             mtp_final_projection.serial_equivalent_partition_width == 0 &&
             mtp_final_projection.lm_head_vocab_size >= 4096 &&
             mtp_final_projection.lm_head_weight != nullptr &&
             core_.preparedWeightStore() != nullptr &&
             lm_prepared_ref.has_value() &&
+            core_.preparedWeightStore()->contains(*lm_prepared_ref) &&
             native_quantised_formats::forQuantType(
                 tensorTypeName(mtp_final_projection.lm_head_weight->native_type())) != nullptr)
         {
-            const bool use_col_tp =
-                mtp_logits_collective != MTPTerminalLogitsCollective::None &&
-                core_.config().tp_ctx != nullptr &&
-                core_.config().tp_ctx->degree() > 1;
-            LMHeadStage::CPUShadowScreenConfig scfg{};
-            scfg.mode = static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified);
-            scfg.vocab_offset = use_col_tp ? (core_.config().tp_device_idx * core_.config().vocab_local) : 0;
-            scfg.full_vocab = core_.config().vocab_size;
-            scfg.refine_top_k = 64;
-            scfg.compact_producer_tag = cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMTP0;
-            if (use_col_tp && output.gathered_logits)
+            auto *native_lm_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(
+                core_.preparedWeightStore()->gemmKernel(*lm_prepared_ref));
+            const auto shadow_slab =
+                native_lm_kernel
+                    ? cpu::lm_head_shadow::getOrBuildCPULMHeadShadowSlab(native_lm_kernel->packedWeights())
+                    : nullptr;
+            if (shadow_slab && shadow_slab->valid())
             {
-                scfg.gathered_logits = output.gathered_logits;
-                scfg.gathered_logits_buffer_id = BufferId::MTP_LOGITS_GATHERED;
-                scfg.tp_ctx = core_.config().tp_ctx;
-                cpu_terminal_allgather_fused = true;
+                const bool use_col_tp =
+                    mtp_logits_collective != MTPTerminalLogitsCollective::None &&
+                    core_.config().tp_ctx != nullptr &&
+                    core_.config().tp_ctx->degree() > 1;
+                LMHeadStage::CPUShadowScreenConfig scfg{};
+                scfg.mode = static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified);
+                scfg.vocab_offset = use_col_tp ? (core_.config().tp_device_idx * core_.config().vocab_local) : 0;
+                scfg.full_vocab = core_.config().vocab_size;
+                scfg.refine_top_k = 64;
+                scfg.compact_producer_tag = cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMTP0;
+                if (use_col_tp && output.gathered_logits)
+                {
+                    scfg.gathered_logits = output.gathered_logits;
+                    scfg.gathered_logits_buffer_id = BufferId::MTP_LOGITS_GATHERED;
+                    scfg.tp_ctx = core_.config().tp_ctx;
+                    cpu_terminal_allgather_fused = true;
+                }
+                cpu_shadow_cfg = std::move(scfg);
             }
-            cpu_shadow_cfg = std::move(scfg);
         }
 
         auto makeLMParams = [&](std::optional<LMHeadStage::FusedShardLocalArgmax> fused_cfg) {
