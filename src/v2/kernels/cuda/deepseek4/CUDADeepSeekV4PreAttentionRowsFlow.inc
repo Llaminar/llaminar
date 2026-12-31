@@ -151,9 +151,9 @@ namespace llaminar2::deepseek4::cuda
     };
 
     NativeAttentionRowsGrid NativeAttentionRowsGrid::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-        decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind,
+        decode_flow::PreAttentionRowMemory memory, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind,
         const PreAttentionSeats *seats, unsigned width, void *wideTableDevice, std::size_t wideTableBytes, void *stream,
-        decode_flow::PreAttentionRowScratch *scratch, const std::uint8_t *reqFirst, const std::uint8_t *reqWidth)
+        const std::uint8_t *reqFirst, const std::uint8_t *reqWidth)
     {
         const auto require = [](bool ok, const char *what) {
             if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention rows: ") + what);
@@ -172,8 +172,7 @@ namespace llaminar2::deepseek4::cuda
         const auto &first = *rows[0].impl_;
         require(first.decode && first.flow && std::holds_alternative<PreSumArguments>(first.preSum), "the first row is no sealed one-row dataflow");
         const auto &base = std::get<PreSumArguments>(first.preSum);
-        require(inputs && reinterpret_cast<std::uintptr_t>(inputs) % alignof(decode_flow::PreAttentionRowInputs) == 0u, "the rows need aligned memory for their rounded inputs");
-        require(!scratch || reinterpret_cast<std::uintptr_t>(scratch) % alignof(decode_flow::PreAttentionRowScratch) == 0u, "the rows need aligned memory for their rounded scratch");
+        require(memory.valid(), "the rows need aligned memory for the arrivals and the scratch of their rounded inputs");
         std::vector<PreAttentionRow> built(count);
         for (unsigned r = 0; r < count; ++r)
         {
@@ -228,11 +227,11 @@ namespace llaminar2::deepseek4::cuda
         require(((serving || draftSeats) ? seats != nullptr : (draft || seats == nullptr)) && (serving || draftSeats || width == 1u),
             "the rows of a serving body, or a draft block on seat rings, take the state of their seats");
         PreAttentionRowTable table{};
-        table.inputs = reinterpret_cast<decode_flow::PreAttentionRowArrivals *>(inputs);
-        table.scratch = scratch ? scratch : reinterpret_cast<decode_flow::PreAttentionRowScratch *>(inputs->limbs);
+        table.inputs = memory.arrivals;
+        table.scratch = memory.scratch;
         PreAttentionWideRowTable wideTable{};
-        wideTable.inputs = reinterpret_cast<decode_flow::PreAttentionRowArrivals *>(inputs);
-        wideTable.scratch = scratch ? scratch : reinterpret_cast<decode_flow::PreAttentionRowScratch *>(inputs->limbs);
+        wideTable.inputs = memory.arrivals;
+        wideTable.scratch = memory.scratch;
         if (seats)
         {
             require(seats->seat && seats->ring && reinterpret_cast<std::uintptr_t>(seats->ring) % 4u == 0u,

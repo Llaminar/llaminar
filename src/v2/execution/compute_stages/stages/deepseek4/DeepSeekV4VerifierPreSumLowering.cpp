@@ -331,13 +331,11 @@ namespace
             replacedBase_ = decodeRows_->replaced->gpu_data_ptr();
             requireRegion(replacedBase_ != nullptr, "the memory of decode rows is not on the device");
             auto *const bankBytes = static_cast<std::byte *>(replacedBase_) + decodeRows_->bankOffset;
-            auto *const flow = reinterpret_cast<decode_flow::PreAttentionBank *>(bankBytes + (256u - reinterpret_cast<std::uintptr_t>(bankBytes) % 256u) % 256u);
+            const auto storage = decode_flow::PreAttentionRowStorage::at(bankBytes + (256u - reinterpret_cast<std::uintptr_t>(bankBytes) % 256u) % 256u, capacity);
+            auto *const flow = storage.banks;
             auto *const backend = getBackendFor(device());
-            auto *const arrivals = reinterpret_cast<decode_flow::PreAttentionRowArrivals *>(flow + capacity);
-            auto *const rowScratch = reinterpret_cast<decode_flow::PreAttentionRowScratch *>(arrivals + capacity);
-            auto *const inputs = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(arrivals);
             requireRegion(backend && backend->memset(flow, 0, bankBytesOfRows, device().ordinal, stream) &&
-                backend->memset(arrivals, 0, bankRows * sizeof(*arrivals), device().ordinal, stream), "decode rows could not clear their dataflow banks");
+                backend->memset(storage.rows.arrivals, 0, bankRows * sizeof(*storage.rows.arrivals), device().ordinal, stream), "decode rows could not clear their dataflow banks");
             const auto heads = static_cast<std::size_t>(s.heads), dim = static_cast<std::size_t>(s.format.headDim);
             const auto access = s.ratio == 4 ? CompressedAccess::Selected : s.ratio ? CompressedAccess::All : CompressedAccess::None;
             std::vector<cuda::NativeAttentionProgram> rows;
@@ -392,9 +390,9 @@ namespace
                     wideTableBytes = static_cast<std::size_t>(s.rows) * cuda::NativeAttentionRowsGrid::kWideTableRowBytes;
                 }
                 seatRows_.push_back(cuda::NativeAttentionRowsGrid::prepare(device(),
-                    rows, inputs, generation_, reserve,
+                    rows, storage.rows, generation_, reserve,
                     cuda::PreAttentionRowsKind::Seats, &*decodeRows_->seats, decodeRows_->seatWidth,
-                    wideTable, wideTableBytes, stream, rowScratch, decodeRows_->reqFirst, decodeRows_->reqWidth));
+                    wideTable, wideTableBytes, stream, decodeRows_->reqFirst, decodeRows_->reqWidth));
                 if (decodeRows_->registry)
                 {
                     auto undo = rows[0].committedAttentionState();
@@ -427,7 +425,7 @@ namespace
             }
             else
             {
-                rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows, inputs,
+                rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows, storage.rows,
                     std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_, reserve));
                 decodeRows_->registry->report(decodeRows_->layer, rows_->undo());
                 auto *const table = reinterpret_cast<VerifierUndoLayer *>(static_cast<std::byte *>(replacedBase_) + decodeRows_->tableOffset);

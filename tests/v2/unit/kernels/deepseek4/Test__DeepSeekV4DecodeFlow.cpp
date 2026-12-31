@@ -393,6 +393,32 @@ TEST(DeepSeekV4DecodeFlow, DownJobsCoverEveryColumnInTheOrderOfTheRows)
     }
 }
 
+/** @test Every row has arrivals and scratch of its own, and kPreRowBytes per row holds all of it. An arrival inside the scratch of another row would report data that is not there. */
+TEST(DeepSeekV4DecodeFlow, PreAttentionRowStorageKeepsRowsApart)
+{
+    constexpr std::uintptr_t origin = 4096; // Only addresses are compared.
+    for (const std::size_t capacity : {1u, 2u, 6u, 8u, 40u})
+    {
+        SCOPED_TRACE(capacity);
+        const auto storage = PreAttentionRowStorage::at(reinterpret_cast<void *>(origin), capacity);
+        EXPECT_TRUE(storage.rows.valid());
+        const auto offset = [](const auto *p) { return reinterpret_cast<std::uintptr_t>(p) - origin; };
+        std::size_t end = 0;
+        const auto follows = [&](const auto *array, std::size_t row) {
+            EXPECT_EQ(offset(array) + row * sizeof(*array), end) << "row " << row;
+            end += sizeof(*array);
+        };
+        for (std::size_t r = 0; r < capacity; ++r) follows(storage.banks, r);
+        for (std::size_t r = 0; r < capacity; ++r) follows(storage.rows.arrivals, r);
+        for (std::size_t r = 0; r < capacity; ++r) follows(storage.rows.scratch, r);
+        EXPECT_EQ(end, capacity * kPreRowBytes);
+    }
+    PreAttentionRowMemory memory = PreAttentionRowStorage::at(reinterpret_cast<void *>(origin), 2).rows;
+    ASSERT_TRUE(memory.valid());
+    memory.scratch = nullptr;
+    EXPECT_FALSE(memory.valid());
+}
+
 /** @test Packets are read with 64-bit loads and counters must not share a line: the layout is part of the protocol. */
 TEST(DeepSeekV4DecodeFlow, PersistentBanksKeepTheirAlignment)
 {

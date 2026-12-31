@@ -332,17 +332,17 @@ private:
         else if (requests_ > 1)
         {
             const auto wideTable = bank<std::byte>(preWideOf(layer_, requests_), s.rows * cuda::NativeAttentionRowsGrid::kWideTableRowBytes);
-            auto *const arrivals = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(clearedBanks<decode_flow::PreAttentionRowArrivals>(kPreInputs, s.rows, stream));
-            auto *const rowScratch = bank<decode_flow::PreAttentionRowScratch>(kPreScratch, s.rows).data();
-            pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, arrivals,
+            const decode_flow::PreAttentionRowMemory memory{clearedBanks<decode_flow::PreAttentionRowArrivals>(kPreInputs, s.rows, stream),
+                bank<decode_flow::PreAttentionRowScratch>(kPreScratch, s.rows).data()};
+            pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, memory,
                 generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftSeats, seats_ ? &*seats_ : nullptr,
-                static_cast<unsigned>(m.blockSize()), wideTable.data(), wideTable.size_bytes(), stream, rowScratch));
+                static_cast<unsigned>(m.blockSize()), wideTable.data(), wideTable.size_bytes(), stream));
         }
         else
         {
-            auto *const arrivals = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(clearedBanks<decode_flow::PreAttentionRowArrivals>(kPreInputs, s.rows, stream));
-            auto *const rowScratch = bank<decode_flow::PreAttentionRowScratch>(kPreScratch, s.rows).data();
-            pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, arrivals, generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock, seats_ ? &*seats_ : nullptr, 1, nullptr, 0u, nullptr, rowScratch));
+            const decode_flow::PreAttentionRowMemory memory{clearedBanks<decode_flow::PreAttentionRowArrivals>(kPreInputs, s.rows, stream),
+                bank<decode_flow::PreAttentionRowScratch>(kPreScratch, s.rows).data()};
+            pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, memory, generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock, seats_ ? &*seats_ : nullptr));
         }
     }
 
