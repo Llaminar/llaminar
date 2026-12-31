@@ -38,6 +38,7 @@ struct DeepSeekV4VerifierWorkspaceGeometry
     int headDim;      ///< Original packed KV channels.
     int indexerTopK;  ///< Original selected ID stride, independent of live count.
     bool decodeRows = false; ///< CUDA: the rows run as ordinary decode rows (DeepSeekV4VerifierUndo.h) and need their persistent memory.
+    bool servingUndo = false; ///< CUDA: single-device serving exact pre-sum rows keep replaced-state descriptors/banks without Hopper decode-flow banks.
 };
 
 /** @brief Typed layer interval addressing a disjoint pending arena root. */
@@ -89,12 +90,11 @@ public:
                 quoteCUDADeepSeekV4VerifierSparsePartialFloats(geometry.maxRows, geometry.heads, geometry.headDim),
                 BufferTensorType::FP32);
         }
-        if (geometry.decodeRows)
+        if (geometry.decodeRows || geometry.servingUndo)
         {
             if (!geometry.device.is_cuda()) throw std::invalid_argument("DeepSeek-V4 verifier rows run as decode rows on CUDA only");
-            // Verifier rows that run as decode rows (DeepSeekV4VerifierUndo.h) keep their persistent memory in one root: the descriptors of all
-            // layers; per layer what its rows replace in the committed bank; one bank of the post-attention dataflow per row and the scratch
-            // of each row, shared by all layers. About 4 MB for 43 layers and six rows.
+            // Verifier rows that write per-seat/committed banks (DeepSeekV4VerifierUndo.h) keep their descriptors and
+            // replaced-state slots in one root; Hopper decode-flow rows also store per-row post/pre dataflow banks.
             constexpr auto root = BufferId::DSPARK_VERIFY_DECODE_ROWS;
             auto take = [&, at = std::size_t{0}](std::size_t bytes, std::size_t alignment) mutable {
                 at = (at + alignment - 1u) / alignment * alignment;
@@ -110,11 +110,19 @@ public:
                 replaced_.push_back(take(rows * verifierUndoStride(static_cast<std::uint32_t>(target.kvEntryBytes),
                     static_cast<std::uint32_t>(layer.compressorWidth), static_cast<std::uint32_t>(layer.indexerWidth)), 16u));
             }
-            postScratch_ = take(rows * decode_flow::kPostRowScratchBytes, 32u);
-            // The banks need 256 bytes of alignment in memory, which the offset of a root does not give: one spare unit lets the stage align.
-            postBanks_ = take((rows + 1u) * sizeof(decode_flow::PostAttentionBank), 256u);
-            // The first grid also computes its rows at the same time: one bank per row, then the rounded inputs. 256 spare bytes for the same alignment.
-            preBank_ = take(rows * decode_flow::kPreRowBytes + 256u, 256u);
+            if (geometry.decodeRows)
+            {
+                postScratch_ = take(rows * decode_flow::kPostRowScratchBytes, 32u);
+                // The banks need 256 bytes of alignment in memory, which the offset of a root does not give: one spare unit lets the stage align.
+                postBanks_ = take((rows + 1u) * sizeof(decode_flow::PostAttentionBank), 256u);
+                // The first grid also computes its rows at the same time: one bank per row, then the rounded inputs. 256 spare bytes for the same alignment.
+                preBank_ = take(rows * decode_flow::kPreRowBytes + 256u, 256u);
+            }
+            else if (geometry.servingUndo)
+            {
+                // Staged packed raw records for the live rows of one serving layer so attention never sees later draft rows overwrite ring[pos % window] at pos >= window.
+                preBank_ = take(rows * target.kvEntryBytes, 256u);
+            }
             add(root, 1, (end_ + sizeof(std::uint32_t) - 1u) / sizeof(std::uint32_t), BufferTensorType::INT32, BufferRole::INOUT);
         }
         if (std::ranges::any_of(target.layers, [](const auto &layer) { return layer.ratio == 4; }))

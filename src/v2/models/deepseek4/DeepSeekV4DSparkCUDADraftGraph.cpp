@@ -128,7 +128,7 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
     else
         append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, *cache));
     verify(!(halves || splitExperts) || split.communicator, "a split drafter needs the communicator of its participants");
-    verify(requests == 1 || halves, "batched serving drafting requires split FP8 halves");
+    verify(requests == 1 || halves || !splitExperts, "batched serving drafting requires split FP8 halves or single-device drafter");
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
@@ -145,10 +145,10 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
                 append(prefix, DSparkCUDADraftLayer::makeStage(owner, arena, layer, InlineSum::between(*split.communicator, split.participant), seats));
             continue;
         }
-        append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer));
-        append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer, seats ? &*seats : nullptr));
+        append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer, requests));
+        append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer, seats ? &*seats : nullptr, requests));
         append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, layer,
-            splitExperts ? std::optional<InlineSum>{InlineSum::between(*split.communicator, split.participant)} : std::nullopt));
+            splitExperts ? std::optional<InlineSum>{InlineSum::between(*split.communicator, split.participant)} : std::nullopt, requests));
     }
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
     const auto w = [&](G role) -> TensorBase & { return *owner->global(role).tensor; };
@@ -183,7 +183,8 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
     }
     append("dspark.head.target_lm", std::make_unique<DraftVocabularyStage>(GEMMStage::Params{
         .device_id = device, .A = norm.tensor, .B = head->tensor, .C = f(B::DSPARK_LOGITS).tensor,
-        .m = proposals, .n = g.vocab, .k = hidden, .a_buffer_id = B::DSPARK_NORMALIZED, .c_buffer_id = B::DSPARK_LOGITS,
+        .m = requests > 1 ? rows : proposals, .n = g.vocab, .k = hidden, .a_buffer_id = B::DSPARK_NORMALIZED, .c_buffer_id = B::DSPARK_LOGITS,
+        .prefill_projection_arithmetic = PrefillProjectionArithmetic::MInvariantDecodeOperands,
         .prepared_ref = head->prepared, .prepared_store = &store}, owner, head->tensor_owner));
     append("dspark.head.markov", DSparkCUDAMarkovStage::makeGreedy(owner, arena, proposals, endpoints));
     graph.setTerminalNode(previous);

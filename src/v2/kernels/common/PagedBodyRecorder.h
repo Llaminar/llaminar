@@ -38,7 +38,9 @@ struct PagedBodyBinding
     const paged_attention::DecodeWork *decode = nullptr; ///< Set for a body of several requests with @c width rows each.
     const paged_attention::PrefillWork *piece = nullptr; ///< Set for a piece of one prompt. Exactly one of both is set.
     paged_attention::SummaryBank summaries{};        ///< Shared by all layers: they run one after another.
-    const std::uint32_t *seats = nullptr;            ///< Seat of each request in the body, for recurrent state.
+    const std::uint32_t *seats = nullptr;            ///< Seat of each request (or of each row when row_req_first is set), for recurrent state.
+    const std::uint8_t *row_req_first = nullptr;     ///< Optional per-row first index of its request (mixed-width block verification).
+    const std::uint8_t *row_req_width = nullptr;     ///< Optional per-row width of its request (mixed-width block verification).
     int rows = 0;                                    ///< Exact rows of the body.
     int width = 1;                                   ///< Rows of each request in a decode body. More than one: they are drafts, and the recurrent state waits.
     bool attends = true;                             ///< False: the body only writes KV rows.
@@ -82,7 +84,7 @@ private:
 /** @return A recorder for a graph that only declares its memory. It has the geometry of a body and records nothing. */
 [[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false);
 /** @brief The same for a model that keeps its attention state itself. @param model Its sections and regions; the addresses need not be memory. */
-[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false);
+[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false, bool mixed = false);
 
 #if defined(HAVE_CUDA)
 /** @throws std::invalid_argument for a binding that the CUDA page kernels cannot run. */

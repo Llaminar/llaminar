@@ -372,8 +372,9 @@ public:
         require(a.weight && a.input && a.output && (a.format != WeightFormat::Q8_0 || a.groupWidth % 32 == 0),
                 "groupedProjection operands");
         require(a.groups > 0 && a.rank > 0 && a.groupWidth > 0 && a.extent.rows > 0, "groupedProjection geometry");
-        // The tile shares each weight among 16 rows. Fewer rows of one group would leave the whole mixer to a block or two.
-        if (a.groups == 1 && !a.extent.liveRows && a.extent.rows <= kProjectionRowTile)
+        // The tile shares each weight among 16 rows. Fewer rows or narrow mixers (rank <= 32, e.g. batched draft head)
+        // would leave the whole mixer to a block or two in groupedProjectionKernel.
+        if (a.groups == 1 && !a.extent.liveRows && (a.extent.rows <= kProjectionRowTile || a.rank <= 32))
         {
             mixerWarpKernel<<<mixerWarpBlocks(a, static_cast<unsigned>(a.extent.rows)), kThreads, 0, explicitStream(stream)>>>(a);
             checkLaunch("mixerProjection");
@@ -416,12 +417,14 @@ void runCUDADeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, vo
             a.output != a.query && a.output != a.blockKV && std::isfinite(a.scale) && a.scale > 0.0f &&
             a.format.valid() && a.format.headDim <= kMaxHeadDim && a.format.headDim % 2 == 0 &&
             a.format.ropeDim == a.rope.ropeDim && a.blockRows > 0 && a.heads > 0 && a.window > 0 &&
+            a.requests > 0 && (a.requests == 1 || a.seat != nullptr) &&
             a.heads <= INT_MAX - (kAttentionHeadTile - 1) &&
             a.window <= INT_MAX - (kAttentionKeyTile - 1) - a.blockRows, "DSpark block attention operands or geometry");
+    const std::size_t totalRows = static_cast<std::size_t>(a.blockRows) * static_cast<std::size_t>(a.requests);
     const std::size_t groups = (static_cast<std::size_t>(a.heads) + kAttentionHeadTile - 1) / kAttentionHeadTile;
-    require(groups <= static_cast<std::size_t>(INT_MAX / a.blockRows), "DSpark block attention grid exceeds device indexing");
+    require(groups <= static_cast<std::size_t>(INT_MAX) / totalRows, "DSpark block attention grid exceeds device indexing");
     sparseAttentionKernel<false, DSparkBlockAttentionArgs>
-        <<<grid(groups * a.blockRows, 1), kThreads, 0, native>>>(a);
+        <<<grid(groups * totalRows, 1), kThreads, 0, native>>>(a);
     checkLaunch("DSparkBlockAttention");
 }
 #endif

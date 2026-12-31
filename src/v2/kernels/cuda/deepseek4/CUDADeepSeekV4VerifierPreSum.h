@@ -10,7 +10,9 @@
 
 #include "CUDADeepSeekV4DecodeOutput.h"
 #include "CUDADeepSeekV4PrefillIngress.h"
+#include "kernels/deepseek4/DeepSeekV4PagedEntries.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierCompressor.h"
+#include "kernels/deepseek4/DeepSeekV4VerifierDecodeRows.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierIndexer.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierSparseAttention.h"
 
@@ -27,6 +29,17 @@ namespace llaminar2::deepseek4::cuda
         std::optional<DeepSeekV4CUDAVerifierCompressor> attention, indexer;
         std::optional<DeepSeekV4CUDAVerifierIndexer> select;
         DeepSeekV4CUDAVerifierSparseAttention sparse;
+    };
+
+    /** @brief Paged per-seat serving operations for exact single-device verification across 1..32 rows. */
+    struct VerifierServingBinding
+    {
+        DeepSeekV4CUDAVerifierDecodeRows layer;
+        PreAttentionSeats seats;
+        unsigned seatWidth = 1u;
+        const std::uint8_t *reqFirst = nullptr; ///< Optional per-row first row of its request (null = uniform seatWidth).
+        const std::uint8_t *reqWidth = nullptr; ///< Optional per-row width of its request (null = uniform seatWidth).
+        std::uint8_t *pendingRaw = nullptr;     ///< Staged packed raw records (rows * entryBytes) to preserve pre-attention ring slots at pos >= window.
     };
 
     /** @brief Cold-prepared program of one layer and one verifier width. */
@@ -46,6 +59,15 @@ namespace llaminar2::deepseek4::cuda
          */
         [[nodiscard]] static VerifierPreSumProgram prepare(DeviceId device, const DecodeIngressBinding &ingress,
             const std::optional<DSparkHCTape> &priorTape, const VerifierBankBinding &banks,
+            const AttentionOutputPartialBinding &output, std::uint64_t generation, NativeCoResidencyReservation reserve);
+
+        /**
+         * @brief Prepare one cooperative grid for paged per-seat continuous-batched serving decode/verification.
+         * @details Writes directly into per-seat raw rings, compressor carries, and paged compressed pools; rejected
+         *          draft slots are restored by VerifierUndoProgram. Supports both uniform and heterogeneous request widths.
+         */
+        [[nodiscard]] static VerifierPreSumProgram prepareServing(DeviceId device, const DecodeIngressBinding &ingress,
+            const std::optional<DSparkHCTape> &priorTape, const VerifierServingBinding &serving,
             const AttentionOutputPartialBinding &output, std::uint64_t generation, NativeCoResidencyReservation reserve);
 
         /** @brief Record the one cooperative launch. The grid is sized by the projection work of the live rows. */

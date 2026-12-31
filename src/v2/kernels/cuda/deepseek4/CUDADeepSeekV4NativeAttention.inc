@@ -121,7 +121,7 @@ namespace
         const auto keep = min(rows, static_cast<unsigned>(a.window));
         if (!rows || gridDim.x != keep) backend::invalidDeviceState();
         const auto r = rows - keep + blockIdx.x;
-        backend::packRawRingRow(a, static_cast<int>(r), static_cast<int>(checkedStart(a.positions, rows) + r));
+        backend::packRawRingRow<true>(a, static_cast<int>(r), static_cast<int>(checkedStart(a.positions, rows) + r));
     }
 
     /** @return Resident work is sized to the widest *live* score or split wave, never its capacity. */
@@ -160,11 +160,11 @@ namespace
                 // Integer and E4M3 use different original post-Hadamard images.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
                 if (hopperKeys)
-                    backend::scoreVisibleIndexerTile<true>(i, 0, 0, static_cast<int>(visible), first,
+                    backend::scoreVisibleIndexerTile<true, false>(i, 0, 0, static_cast<int>(visible), first,
                         static_cast<int>(stride), scratch + sizeof(dots), dots);
                 else
 #endif
-                    backend::scoreVisibleIndexerTile<false>(i, 0, 0, static_cast<int>(visible), first,
+                    backend::scoreVisibleIndexerTile<false, false>(i, 0, 0, static_cast<int>(visible), first,
                         static_cast<int>(stride), scratch + sizeof(dots), dots);
                 __syncthreads();
             }

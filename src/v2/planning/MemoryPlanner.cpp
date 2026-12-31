@@ -1799,9 +1799,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const auto serving_bodies = [&](auto count) -> std::size_t {
                 const auto &request = *cfg.gpu_serving_request;
                 const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts) ? static_cast<std::uint32_t>(request.drafts) : 0u;
-                const std::uint32_t batched_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
+                const std::uint32_t is_dspark_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
                 return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
-                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile), block_drafts, batched_block},
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile), block_drafts, is_dspark_block, is_dspark_block},
                     static_cast<std::uint32_t>(request.drafts));
             };
             const std::size_t executable_count = cfg.gpu_serving_request
@@ -2375,7 +2375,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 if (!cfg.device.is_cuda() || cfg.packed_cpu_serving_request || cfg.batch_size != 1 || cfg.total_shards != cards || (cards > 1 && !own) ||
                     (own ? static_cast<bool>(cfg.dspark_cuda) != (serving->drafts > 0) : cfg.mtp_enabled < (serving->drafts > 0)) ||
                     serving->seats <= 0 || cfg.first_layer != 0 || last_layer != profile.mainLayerCount() - 1 ||
-                    (own ? cards < 2 || !modelCapabilitiesOf(profile.architecture).paged_gpu_group : persistent_state.main_full_attention_layers <= 0 || !modelCapabilitiesOf(profile.architecture).paged_gpu_kv))
+                    (own ? (cards == 1 ? !modelCapabilitiesOf(profile.architecture).paged_gpu_kv : !modelCapabilitiesOf(profile.architecture).paged_gpu_group)
+                         : persistent_state.main_full_attention_layers <= 0 || !modelCapabilitiesOf(profile.architecture).paged_gpu_kv))
                     throw std::invalid_argument("The serving pool of a GPU differs from the geometry of its participant");
                 ++gpu_serving_cards;
                 if (own)
@@ -3843,7 +3844,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             session.hidden_width = 0u;
             session.block_drafts = (cfg.dspark_cuda && request.drafts)
                 ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().proposalLimit()) : 0u;
-            session.batched_block_drafts = (session.block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
+            const std::uint32_t is_dspark_block =
+                (session.block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
+            session.batched_block_drafts = is_dspark_block;
+            session.mixed_block_verify = is_dspark_block;
+            session.confidence_scheduled = is_dspark_block;
+            // Leave session.cost_*_us at 0 so the serving window calibrates the affine step cost
+            // ledger once at runtime startup on the live GPU(s), model weights, and quantization.
             session.counted_pieces = servingCountedPieces(profile);
             if (profile.deepseek_v4->image_bank_rows)
             {

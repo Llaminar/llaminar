@@ -8,6 +8,7 @@
  * may select the colocated launch role.
  */
 #include "CUDADeepSeekV4PrefillPostAttentionProgram.cuh"
+#include "CUDADeepSeekV4ServingPostAttention.h"
 #include "CUDADeepSeekV4PrefillPostAttention.h"
 #include "CUDADeepSeekV4PrefillOutputSplit.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -86,7 +87,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
     SealedNativePrefillPost sealNativePrefillPost(DeviceId device, NativePrefillPostArguments args,
         NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve,
         bool exact, std::span<std::uint16_t> rounded, const std::optional<GroupedBF16PostBinding> &grouped,
-        CountedRoutedArithmetic arithmetic, std::optional<shared_fp8::Wave> fp8)
+        CountedRoutedArithmetic arithmetic, std::optional<shared_fp8::Wave> fp8,
+        std::optional<std::pair<std::uint8_t, std::uint8_t>> uniformRoutedCodebooks,
+        std::uint32_t routedCodebookMask)
     {
 #if CUDART_VERSION >= 13000
         if (role != NativePrefillPostRole::DeviceOnly && role != NativePrefillPostRole::ColocatedCPU)
@@ -251,15 +254,25 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 : (hosted ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<true, Domain::AllCodebooks, FloatingRoutes>)
                           : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, FloatingRoutes>));
         };
-        // One exact entry serves both owners: without a trunk output its commit
-        // publishes only the local partial, which the enclosing graph sums.
+        // Single-GPU reduced exact post-attention always binds the dedicated slim-SMEM serving entry
+        // (specialized zero-ABI or all-codebook generic). The legacy single-GPU fallback into
+        // `nativePrefillPostAttentionKernel<..., Reduced, true, true>` is retired.
         if (exact && (hosted || floating || (sharded && (!reduced || a.dsparkTape.bank)) ||
             (!sharded && a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated) ||
             a.ownership.demand != MoEGroupedPlanDemand::None || a.commit.shared != a.verifierShared.output))
             throw std::invalid_argument("DeepSeek-V4 exact post requires its complete local native expert owner");
-        const auto *kernel = exact && a.dsparkTape.bank ? (reduced
-            ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::Reduced, true, true>)
-            : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::LocalProjection, true, true>))
+        const bool singleGpuServingExact = exact && !hosted && !floating && !sharded && reduced;
+        const ServingExactPostSelection servingExact = singleGpuServingExact
+            ? selectServingExactPostEntry(a, uniformRoutedCodebooks, routedCodebookMask) : ServingExactPostSelection{};
+        const std::optional<CountedPrefillPostFastSelection> countedFast =
+            (!exact && !hosted && !floating && !sharded && !a16 && !reduced &&
+             prefix.hcTrunk == PrefillHCTrunk::FP32 && prefix.arithmetic == CountedPostArithmetic::Original)
+            ? trySelectCountedPrefillPostFastEntry(a, uniformRoutedCodebooks)
+            : std::nullopt;
+        const auto *kernel = singleGpuServingExact ? servingExact.entry
+            : countedFast ? countedFast->entry
+            : exact && a.dsparkTape.bank
+            ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::LocalProjection, true, true>)
             : exact ? (reduced
             ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::Reduced, false, true>)
             : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::LocalProjection, false, true>))
@@ -274,13 +287,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
             throw std::invalid_argument("DeepSeek-V4 shared FP8 Hopper entry was not built");
 #endif
         }
-        const auto *selector = hosted ? reinterpret_cast<const void *>(selectNativePrefillPostAttention<true>)
-                                      : reinterpret_cast<const void *>(selectNativePrefillPostAttention<false>);
+        const auto *selector = countedFast ? countedFast->selector
+            : (hosted ? reinterpret_cast<const void *>(selectNativePrefillPostAttention<true>)
+                      : reinterpret_cast<const void *>(selectNativePrefillPostAttention<false>));
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
         if (a16) selector = groupedBF16PostSelectorEntry();
 #endif
-        const bool packedPrefill=!floating&&!exact;
-        unsigned dynamicShared=0u;
+        const bool packedPrefill = !floating && !exact && !countedFast.has_value();
+        unsigned dynamicShared = singleGpuServingExact ? servingExact.dynamicSharedBytes : 0u;
         if (a16)
             dynamicShared = kGroupedBF16PostDynamicBytes;
         else if(packedPrefill)
@@ -332,7 +346,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 bind(v.mapUp, v.grouped8, 4096u, 4096u);
                 bind(v.mapDown, v.middle, 1024u, 2048u);
                 return v;
-            }() : GroupedBF16PostViews{}, std::move(fp8)};
+            }() : GroupedBF16PostViews{}, std::move(fp8), singleGpuServingExact};
 #else
         (void)device; (void)args; (void)role; (void)generation; (void)reserve; (void)exact; (void)rounded; (void)grouped; (void)arithmetic; (void)fp8;
         throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
@@ -379,8 +393,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
         auto resident = program.admission.maximumGrid();
         void *parameters[]{&args, &resident};
         // Only a verifier binds a floating shared triplet, so its case is inert for every other direct launch.
+        const auto blocks = program.servingExactFast
+            ? servingExactPostBlocks(args, args.rows.physicalRows(), resident)
+            : nativePrefillPostBlocks<false, true>(args, args.rows.physicalRows(), resident);
         NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(program.admission, parameters,
-            nativePrefillPostBlocks<false, true>(args, args.rows.physicalRows(), resident), stream, generation);
+            blocks, stream, generation);
     }
 
 #if CUDART_VERSION >= 13000
@@ -881,7 +898,8 @@ namespace llaminar2::deepseek4::cuda
             .commit = {b.routed.canonical.data(), topK, b.routed.routed.data(),
                 exact ? verifierShared.output : (b.shared ? b.shared->down.output : nullptr), b.combined.data(), b.terminal},
             .verifierShared = verifierShared, .dsparkTape = dsparkTape,
-        }, ticket, b.visit}, role, workspaceGeneration, reserve, exact, rounded, b.groupedBF16, b.routedArithmetic, std::move(fp8));
+        }, ticket, b.visit}, role, workspaceGeneration, reserve, exact, rounded, b.groupedBF16, b.routedArithmetic, std::move(fp8),
+            b.uniformRoutedCodebooks, b.routedCodebookMask);
         return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program), b.shared ? b.shared->preparedFP8 : nullptr}));
     }
 

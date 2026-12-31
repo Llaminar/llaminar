@@ -20,8 +20,9 @@ std::shared_ptr<const DeepSeekV4ServingRows> DeepSeekV4ServingRows::declare(cons
     };
     require(request.device.is_cuda() && request.context > 0 && request.vocabulary > 0, "they need a CUDA card, a context and a vocabulary");
     require(request.rows > 0 && request.rows <= static_cast<int>(serving_step::kMaxBodyRows), "one launch does not take that many rows");
-    require(request.cards > 1 && request.vocabulary % request.cards == 0, "they need equal shards on several cards");
-    require(requiresGroupedRoutedPrefillWorkspace(request.arithmetic), "they need the arithmetic of the decode dataflow");
+    require(request.cards >= 1 && request.vocabulary % request.cards == 0, "they need equal shards across one or more cards");
+    const bool decodeRows = request.cards > 1 && requiresGroupedRoutedPrefillWorkspace(request.arithmetic);
+    require(request.cards == 1 || decodeRows, "multi-card serving rows require the grouped BF16 decode dataflow");
     const auto partition = DeepSeekV4TensorParallelGeometry::partition(model, request.cards);
     const int heads = partition.shard(0).head_count;
     for (int card = 1; card < request.cards; ++card) require(partition.shard(card).head_count == heads, "the cards have different numbers of heads");
@@ -36,11 +37,12 @@ std::shared_ptr<const DeepSeekV4ServingRows> DeepSeekV4ServingRows::declare(cons
 
     auto rows = std::shared_ptr<DeepSeekV4ServingRows>(new DeepSeekV4ServingRows);
     rows->workspace_ = std::make_shared<const DeepSeekV4VerifierWorkspace>(banks, DeepSeekV4VerifierWorkspaceGeometry{
-        request.device, request.rows, heads, static_cast<int>(model.head_dim), static_cast<int>(model.index_topk), true});
+        request.device, request.rows, heads, static_cast<int>(model.head_dim), static_cast<int>(model.index_topk), decodeRows, !decodeRows});
     rows->entries_.assign(rows->workspace_->entries().begin(), rows->workspace_->entries().end());
-    rows->entries_.push_back({BufferId::ALL_POSITION_LOGITS_LOCAL, {.name = "serving_logits_local", .role = BufferRole::SCRATCH,
-        .shape = {static_cast<std::size_t>(request.rows), static_cast<std::size_t>(request.vocabulary / request.cards)},
-        .tensor_type = BufferTensorType::FP32, .device = request.device}});
+    if (request.cards > 1)
+        rows->entries_.push_back({BufferId::ALL_POSITION_LOGITS_LOCAL, {.name = "serving_logits_local", .role = BufferRole::SCRATCH,
+            .shape = {static_cast<std::size_t>(request.rows), static_cast<std::size_t>(request.vocabulary / request.cards)},
+            .tensor_type = BufferTensorType::FP32, .device = request.device}});
     for (const auto &entry : rows->entries_) rows->bytes_ += entry.descriptor.sizeBytes();
     return rows;
 }

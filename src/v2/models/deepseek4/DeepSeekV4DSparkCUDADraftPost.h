@@ -43,7 +43,7 @@ public:
      * @return Existing serial workspace requirements for this native wave.
      */
     [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DrafterManifest &manifest, std::size_t layer,
-        bool splitExperts = false);
+        bool splitExperts = false, int maxRequests = 1);
 
     /**
      * @brief Bind the original prepared projections, immutable gains and canonical activations.
@@ -51,10 +51,11 @@ public:
      * @param arena Materialized paired activation arena shared by ordered layers.
      * @param layer Exact manifested draft stage ordinal.
      * @param routedSum Peer endpoint for summing split MXFP4 routed expert outputs across two cards.
+     * @param requests Concurrent serving requests drafted together (1..8).
      * @return One capture-only stage following the original draft attention producer.
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(
         std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, std::size_t layer,
-        std::optional<InlineSum> routedSum = std::nullopt);
+        std::optional<InlineSum> routedSum = std::nullopt, int requests = 1);
 };
 } // namespace llaminar2::deepseek4

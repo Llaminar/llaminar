@@ -3604,14 +3604,14 @@ namespace
         }
         if constexpr (CB == 8)
         {
-            const int q6_grid_x = (N + 127) / 128;
-            const int q6_grid_y = (M + 15) / 16;
-            if (M >= 2 && (K >= 2048 || M >= 64) &&
-                static_cast<size_t>(q6_grid_x) * static_cast<size_t>(q6_grid_y) >=
+            const int q6_row_tiles = (M + 7) / 8;
+            const int q6_col_tiles = (N + 127) / 128;
+            if (M >= 2 && (K >= 2048 || M >= 64) && q6_col_tiles <= 65535 &&
+                static_cast<size_t>(q6_col_tiles) * static_cast<size_t>(q6_row_tiles) >=
                     static_cast<size_t>(std::max(1, sm_count)) * 4u)
             {
                 llaminar2::cuda_native_quantised_dp_fast::nativeQuantisedGemvDirectPublishQ6Dp4a<<<
-                    dim3(q6_grid_x, q6_grid_y, 1),
+                    dim3(q6_row_tiles, q6_col_tiles, 1),
                     128,
                     0,
                     stream>>>(

@@ -522,6 +522,7 @@ if(HAVE_CUDA)
         kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.cu # Counted/draft/verifier prefill ingress
         kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.cu # Verifier first-half persistent pre-sum
         kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttentionProgram.cu # Prefill post-attention & partial projection programs
+        kernels/cuda/deepseek4/CUDADeepSeekV4ServingPostAttention.cu # Slim-SMEM multi-row serving exact post-attention
         kernels/cuda/deepseek4/CUDADeepSeekV4DraftPostAttention.cu # Static DSpark draft post-attention
         kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.cu # Decode post-attention & multi-row post host binder
         kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input

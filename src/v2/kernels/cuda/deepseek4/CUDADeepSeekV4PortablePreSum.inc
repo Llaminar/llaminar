@@ -53,7 +53,7 @@ namespace
         for (auto r = first + blockIdx.x; r < rows; r += gridDim.x)
         {
             const auto start = backend::contiguousStart(raw.positions, static_cast<int>(r));
-            backend::packRawRingRow(raw, static_cast<int>(r), start + static_cast<int>(r), scratch.raw);
+            backend::packRawRingRow<true>(raw, static_cast<int>(r), start + static_cast<int>(r), scratch.raw);
             __syncthreads();
         }
         post_attention::publishPrefillLowRank(wo, rows, scratch.output, grid);

@@ -34,11 +34,12 @@ namespace llaminar2::deepseek4::cuda
          * @param table Device array of @p layers descriptors. storeVerifierUndoLayer() fills it before the first launch.
          * @param positions Device words with the positions of the rows, one after the other. Read when the launch runs.
          * @param rows Exact rows of this forward.
-         * @param seats Optional device array of one seat per request (indexed by row / perSeatRows); null for one request (seat zero).
+         * @param seats Optional device array of one seat per request (or per row when @p reqFirst is set); null for one request (seat zero).
          * @param seatCount Number of seats in the banks when @p seats is set; must be 1 when @p seats is null.
-         * @param perSeatRows Consecutive rows owned by each request (defaults to @p rows when zero). */
+         * @param perSeatRows Consecutive rows owned by each request (defaults to @p rows when zero).
+         * @param reqFirst Optional per-row first index of its request (mixed-width mode: skips anchor rows and uses per-row seats). */
         [[nodiscard]] static VerifierSaveProgram prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows,
-            const std::uint32_t *seats = nullptr, unsigned seatCount = 1u, unsigned perSeatRows = 0u);
+            const std::uint32_t *seats = nullptr, unsigned seatCount = 1u, unsigned perSeatRows = 0u, const std::uint8_t *reqFirst = nullptr);
         /** @brief Record the launch on the stream of the forward. Its grid is layers times rows. */
         void record(void *stream) const;
     private:
