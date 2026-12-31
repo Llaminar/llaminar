@@ -105,8 +105,9 @@ row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and th
 - Raw rings of layers 21-39 are valid only at the end of the prompt. A prefix entry may be *resumed* only at a
   frontier that archived its rings. Resuming elsewhere replays a tail, which itself needs the rings of layers 0-19
   there. The archive must store this explicitly and refuse otherwise.
-- All-position logits (KLD panel) disable it. The panel then does not cover the shipped path, so a separate
-  terminal-row comparison is a mandatory gate.
+- All-position logits (KLD panel) disable it: every layer computes every row. They exist only for a prompt of one chunk (512 tokens by
+  default); a longer prompt is refused, because the logits of earlier chunks are not kept. The panel then does not cover the shipped
+  path, so a separate terminal-row comparison is a mandatory gate.
 
 ### Arithmetic rules
 

@@ -7,7 +7,7 @@
  */
 #include "backends/BackendManager.h"
 #include "execution/local_execution/graph/IGraphExecutor.h"
-#include "execution/runner/IOrchestrationRunner.h"
+#include "execution/runner/OrchestrationRunner.h"
 #include "interfaces/IModelContext.h"
 #include "loaders/HostImmutableRowProvider.h"
 #include "utils/DebugEnv.h"
@@ -25,6 +25,16 @@
 #include <functional>
 #include <string>
 #include <vector>
+
+namespace llaminar2
+{
+/** @brief Reach the inference runner: no request of the public interface asks for the logits of every position. */
+class OrchestrationRunnerResolvedAdmissionTestAccess
+{
+public:
+    static IInferenceRunner &inference(IOrchestrationRunner &runner) { return *dynamic_cast<OrchestrationRunner &>(runner).runner_; }
+};
+} // namespace llaminar2
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -204,6 +214,31 @@ TEST(DeepSeekV41Engine, PromptsAreCutWithoutGPUGraphs)
         const auto runner = makeRunner(DEEPSEEK41_TINY_MODEL);
         expectSameBytes(prefill(*runner, prompt(30)), expected, std::string("graphs ") + (graphs ? "on" : "off") + ", buckets " + (buckets ? "on" : "off"));
     }
+}
+
+/** @brief Logits of every position need every row in every layer. They exist for a prompt of one chunk; a longer one is refused. */
+TEST(DeepSeekV41Engine, AllPositionLogitsWithinOneChunk)
+{
+    constexpr int kChunk = 32;
+    const auto expected = rowByRow(DEEPSEEK41_TINY_MODEL);
+    const ChunkRows chunk(kChunk);
+    const auto runner = makeRunner(DEEPSEEK41_TINY_MODEL);
+    auto &inference = OrchestrationRunnerResolvedAdmissionTestAccess::inference(*runner);
+    const auto run = [&](int length) {
+        runner->clearCache(); // This also ends the mode.
+        return inference.setComputeAllPositionLogits(true) && runner->prefill(prompt(length));
+    };
+    for (const int length : {kChunk, 9, 1})
+    {
+        ASSERT_TRUE(run(length)) << runner->lastError();
+        const float *logits = inference.getAllPositionLogits();
+        ASSERT_NE(logits, nullptr);
+        for (int row = 0; row < length; ++row)
+            expectSameBytes({logits + row * kVocab, logits + (row + 1) * kVocab}, expected[row], "prompt " + std::to_string(length) + ", row " + std::to_string(row));
+    }
+    EXPECT_FALSE(run(kChunk + 1));
+    EXPECT_NE(runner->lastError().find("does not support prefill chunk scheduling"), std::string::npos) << runner->lastError();
+    expectRowsOf(*runner, kChunk + 1, expected, "after all-position logits");
 }
 
 /** @brief The prompt runs its experts as prefill. No expert work counts as MTP, which the model refuses. */
