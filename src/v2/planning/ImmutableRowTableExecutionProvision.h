@@ -9,6 +9,7 @@
  * Identity includes predictor storage ownership independently of main TP geometry.
  */
 #pragma once
+#include "planning/ImmutableRowTableDescription.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -103,8 +104,19 @@ class ImmutableRowTableExecutionProvision final {
 public:
     /** @return Exact requested policy, never the later selected storage tier. */
     const ImmutableRowTablePolicy &requested() const noexcept { return requested_; }
-    /** @return Full source/layout metadata that determined the declared arena roles. */
-    const Qwen4ExpMemoryGeometry &source() const noexcept { return source_; }
+    /** @return Row geometry and readers of the original table. */
+    const ImmutableRowTableDescription &table() const noexcept { return table_; }
+    /** @return Whether the table can also live on GPUs, whole, sharded or cached; only then has it a source() layout. */
+    bool hasGPULayout() const noexcept { return source_.has_value(); }
+    /**
+     * @return Full source/layout metadata that determined the declared arena roles.
+     * @throws std::invalid_argument for a model that reads its table on the host only.
+     */
+    const Qwen4ExpMemoryGeometry &source() const
+    {
+        if (!source_) throw std::invalid_argument("This model reads its ngram table on the host only");
+        return *source_;
+    }
     /** @return Exact per-instance retained graph geometry; temporal instances are additive. */
     const std::vector<ImmutableRowTableExecutionConsumer> &consumers() const noexcept { return consumers_; }
     /**
@@ -137,19 +149,22 @@ private:
     /**
      * @brief Retain only canonical setup metadata; this creates no allocation authority.
      * @param requested Lossless pre-quota policy.
-     * @param source Full authenticated QFN layout/source extent.
+     * @param table Original row geometry and readers.
+     * @param source Full authenticated QFN layout; absent for a model with a host lookup only.
      * @param host_placement Exact compiled RAM locality.
      * @param consumers Checked temporal graph-instance geometry.
      * @param execution Canonical mutually-exclusive execution bound.
      * @param required_base Complete fixed consumer footprint including that bound.
      */
-    ImmutableRowTableExecutionProvision(ImmutableRowTablePolicy requested,Qwen4ExpMemoryGeometry source,
+    ImmutableRowTableExecutionProvision(ImmutableRowTablePolicy requested,ImmutableRowTableDescription table,
+        std::optional<Qwen4ExpMemoryGeometry> source,
         ImmutableRowTableHostPlacement host_placement,std::vector<ImmutableRowTableExecutionConsumer> consumers,
         PhysicalMemoryPlan execution,PhysicalMemoryPlan required_base)
-        : requested_(requested),source_(std::move(source)),host_placement_(host_placement),
+        : requested_(requested),table_(std::move(table)),source_(std::move(source)),host_placement_(host_placement),
           consumers_(std::move(consumers)),execution_(std::move(execution)),required_base_(std::move(required_base)) {}
     ImmutableRowTablePolicy requested_;
-    Qwen4ExpMemoryGeometry source_;
+    ImmutableRowTableDescription table_;
+    std::optional<Qwen4ExpMemoryGeometry> source_;
     ImmutableRowTableHostPlacement host_placement_;
     std::vector<ImmutableRowTableExecutionConsumer> consumers_;
     PhysicalMemoryPlan execution_,required_base_;

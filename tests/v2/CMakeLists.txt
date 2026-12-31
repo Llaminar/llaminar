@@ -11491,6 +11491,21 @@ add_v2_test(V2_Integration_DeepSeekV41CPUKernels
 if(TEST V2_Integration_DeepSeekV41CPUKernels)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41CPUKernels)
 endif()
+# The same tiny model as a file, through the production loader, planner, runner and executor.
+set(DSV41_TINY_MODEL "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/deepseek41-tiny.gguf")
+set(DSV41_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/deepseek41")
+add_custom_command(OUTPUT "${DSV41_TINY_MODEL}"
+    COMMAND ${Python3_EXECUTABLE} -B ${DSV41_SCRIPTS}/write_tiny_model_gguf.py "${DSV41_TINY_MODEL}"
+    DEPENDS ${DSV41_SCRIPTS}/write_tiny_model_gguf.py ${DSV41_SCRIPTS}/tiny_model.py VERBATIM)
+add_executable(v2_integration_deepseek41_engine
+    integration/models/deepseek41/Test__DeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp "${DSV41_TINY_MODEL}")
+target_include_directories(v2_integration_deepseek41_engine PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(v2_integration_deepseek41_engine PRIVATE DEEPSEEK41_TINY_MODEL="${DSV41_TINY_MODEL}")
+target_link_libraries(v2_integration_deepseek41_engine llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+add_v2_test(V2_Integration_DeepSeekV41Engine
+    COMMAND $<TARGET_FILE:v2_integration_deepseek41_engine>
+    LABELS "V2;Integration;DeepSeekV41;DeviceFree;CPU;Numerics;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 120)
 
 add_v2_test(V2_Unit_DeepSeekV4ImagePreprocess
     COMMAND $<TARGET_FILE:v2_test_deepseek4_image_preprocess>

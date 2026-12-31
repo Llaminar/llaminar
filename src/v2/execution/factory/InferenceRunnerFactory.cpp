@@ -32,6 +32,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
+#include "models/deepseek41/DeepSeekV41Config.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
 #include "ImmutableRowTableParticipantRole.h"
@@ -296,6 +297,14 @@ namespace llaminar2
                        : nullptr;
         }
 
+        /** @return First decoder layer that reads the model's row table, or nothing for a model without one. */
+        std::optional<int> immutableRowTableReaderLayer(const GraphConfig &graph)
+        {
+            if (graph.flash_next) return static_cast<int>(graph.flash_next->ngrams().decoder_layer);
+            if (graph.deepseek_v41) return graph.deepseek_v41->engram.layers.front();
+            return std::nullopt;
+        }
+
         /**
          * @brief Materialize a participant's lowest-priority table after ordinary weight preparation.
          * @param context Model lifetime owner shared across graph families and TP participants.
@@ -310,8 +319,8 @@ namespace llaminar2
         void prepareParticipantImmutableRowTableOriginal(
             const std::shared_ptr<IModelContext> &context, const GraphConfig &graph)
         {
-            if (!graph.flash_next) return;
-            const int ple = static_cast<int>(graph.flash_next->ngrams().decoder_layer);
+            const auto ple = immutableRowTableReaderLayer(graph);
+            if (!ple) return;
             const auto& placement = graph.ngram_table_placement;
             const auto role = immutableRowTableParticipantRole(ple, graph.pp_layer_offset, graph.n_layers,
                 graph.default_device, placement ? placement->fixedHeadPipeline() : nullptr);
@@ -395,8 +404,8 @@ namespace llaminar2
         {
             // Predictor/no-PLE graphs own no reader role and must not enter
             // a main-model cohort generation merely because policy is retained.
-            if (!graph.flash_next) return;
-            const int ple = static_cast<int>(graph.flash_next->ngrams().decoder_layer);
+            const auto ple = immutableRowTableReaderLayer(graph);
+            if (!ple) return;
             const auto& placement = graph.ngram_table_placement;
             // Storage-only PP owners must finish the same drained-loader
             // materialization as PLE readers before serving ports are bound.

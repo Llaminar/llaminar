@@ -25,7 +25,9 @@ DeepSeekV41MemoryGeometry DeepSeekV41MemoryGeometry::fromConfig(const DeepSeekV4
         .index_heads = u(m.indexerHeads), .index_dim = u(m.indexerHeadDim), .index_topk = u(m.indexerTopK),
         .candidate_blocks = u(m.candidateBlocks), .candidate_block_size = u(m.candidateBlockSize),
         .engram_order = u(m.engram.maximumOrder), .engram_rows_per_layer = u(m.engram.rowsPerLayer()),
-        .engram_row_elements = u(m.engram.rowElements)};
+        .engram_row_elements = u(m.engram.rowElements), .engram_table_type = m.engram.tableType,
+        .engram_row_bytes = static_cast<std::uint32_t>(m.engram.rowBytes), .engram_table_rows = m.engram.rows};
+    for (const int layer : m.engram.layers) g.engram_layers.push_back(u(layer));
     for (int layer = 0; layer < m.layers; ++layer)
         if (m.layer(layer).kind == DeepSeekV41AttentionKind::Source)
         {
@@ -42,12 +44,16 @@ void DeepSeekV41MemoryGeometry::validate() const
         if (!condition) throw std::invalid_argument(std::string("DeepSeek-V4.1 memory geometry: ") + message);
     };
     require(layers && hidden && heads && q_rank && output_groups && output_rank && window && index_heads && index_topk &&
-                candidate_blocks && candidate_block_size && engram_order && engram_rows_per_layer && engram_row_elements,
+                candidate_blocks && candidate_block_size && engram_order && engram_rows_per_layer && engram_row_elements &&
+                engram_row_bytes && engram_table_rows,
             "every dimension must be positive");
     require(windowFormat().valid() && compressedFormat().valid() && indexFormat().valid(), "a stored record is not representable");
     require(!source_layers.empty() && source_layers.size() == source_ratios.size() && source_layers.back() < layers &&
                 std::ranges::adjacent_find(source_layers, std::greater_equal<>{}) == source_layers.end(),
             "KV sources must be increasing layers with one ratio each");
+    require(!engram_layers.empty() && engram_layers.back() <= source_layers.back() &&
+                std::ranges::adjacent_find(engram_layers, std::greater_equal<>{}) == engram_layers.end(),
+            "n-gram layers must be increasing and not behind the last KV source");
     require(std::ranges::all_of(source_ratios, [](auto ratio) { return ratio == 1 || ratio == 2; }), "unsupported compression ratio");
 }
 

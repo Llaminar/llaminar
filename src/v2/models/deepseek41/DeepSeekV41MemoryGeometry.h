@@ -20,6 +20,9 @@ struct DeepSeekV41MemoryGeometry
     std::uint32_t layers = 0, hidden = 0, heads = 0, head_dim = 0, q_rank = 0, output_groups = 0, output_rank = 0, window = 0;
     std::uint32_t index_heads = 0, index_dim = 0, index_topk = 0, candidate_blocks = 0, candidate_block_size = 0;
     std::uint32_t engram_order = 0, engram_rows_per_layer = 0, engram_row_elements = 0;
+    std::uint32_t engram_table_type = 0, engram_row_bytes = 0; ///< GGUFTensorType and native bytes of one row.
+    std::uint64_t engram_table_rows = 0;
+    std::vector<std::uint32_t> engram_layers; ///< Layers that read the table, in layer order.
     std::vector<std::uint32_t> source_layers; ///< KV sources in layer order.
     std::vector<std::uint32_t> source_ratios; ///< Tokens per compressed entry of each source.
     static DeepSeekV41MemoryGeometry fromConfig(const DeepSeekV41Config &model);

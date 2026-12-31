@@ -73,6 +73,8 @@ DeepSeekV41PreAttentionScratch DeepSeekV41PreAttentionScratch::resolve(const Dee
         offset = end;
         end = sum(end, product((extent + kLine - 1) / kLine, kLine));
     };
+    place(s.engramIds, product(r, product(2, g.engram_rows_per_layer)));
+    place(s.engramNative, product(r, product(g.engram_rows_per_layer, g.engram_row_bytes)) / 4 + 1);
     place(s.engramRows, product(r, product(g.engram_rows_per_layer, g.engram_row_elements)));
     place(s.engramProjected, product(r, product(kStreams + 1, g.hidden)));
     s.words = end;

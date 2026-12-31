@@ -2232,6 +2232,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PhysicalPagePool.cpp
     planning/MemoryPlanner.cpp
     planning/ImmutableRowTablePlacementPlanner.cpp
+    planning/ImmutableRowTableDescription.cpp
     planning/ImmutableRowTableAdmissionWire.cpp
     planning/PipelineTransferMemory.cpp
     planning/RankMemoryPlanInputs.cpp
@@ -2445,6 +2446,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek41/DeepSeekV41BufferLayout.cpp
     models/deepseek41/DeepSeekV41AuxiliaryState.cpp
     models/deepseek41/DeepSeekV41EngramLookup.cpp
+    models/deepseek41/DeepSeekV41Graph.cpp
+    kernels/cpu/deepseek41/CPUDeepSeekV41PreAttention.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41StageOperands.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41PreAttentionStage.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41StreamStage.cpp
     models/deepseek4/DeepSeekV4DrafterManifest.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.cpp
     models/deepseek4/DeepSeekV4DrafterHalfLoad.cpp

@@ -27,7 +27,8 @@ DeepSeekV41MemoryGeometry release()
 {
     return {.layers = 40, .hidden = 5120, .heads = 64, .head_dim = 512, .q_rank = 1280, .output_groups = 8, .output_rank = 1024,
             .window = 128, .index_heads = 32, .index_dim = 128, .index_topk = 512, .candidate_blocks = 2048, .candidate_block_size = 8,
-            .engram_order = 4, .engram_rows_per_layer = 24, .engram_row_elements = 256,
+            .engram_order = 4, .engram_rows_per_layer = 24, .engram_row_elements = 256, .engram_table_type = 8, .engram_row_bytes = 272,
+            .engram_table_rows = 768022850, .engram_layers = {1, 14},
             .source_layers = {2, 8, 14, 20}, .source_ratios = {2, 2, 2, 1}};
 }
 } // namespace
@@ -79,6 +80,8 @@ TEST(DeepSeekV41BufferLayout, ScratchRegionsOfOneStageDoNotOverlap)
             std::ranges::sort(regions);
             for (std::size_t i = 0; i + 1 < regions.size(); ++i) EXPECT_LE(regions[i].first + regions[i].second, regions[i + 1].first);
             EXPECT_LE(regions.back().first + regions.back().second, s.words);
+            EXPECT_LE(s.engramIds + r * 2 * g.engram_rows_per_layer, s.engramNative);
+            EXPECT_LE(s.engramNative * 4 + r * g.engram_rows_per_layer * g.engram_row_bytes, s.engramRows * 4);
             EXPECT_LE(s.engramRows + r * g.engram_rows_per_layer * g.engram_row_elements, s.engramProjected);
             EXPECT_LE(s.engramProjected + r * 5 * g.hidden, s.words);
             EXPECT_GE(s.scoreRows, 1);

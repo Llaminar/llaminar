@@ -525,6 +525,11 @@ namespace llaminar2
         NEMOCHONK_MQA_DSA_MEGAKERNEL, ///< Persistent cooperative NemoChonk NoPE Sparse MQA + DSA Lightning Indexer megakernel.
         NEMOCHONK_FFN_MOE_MEGAKERNEL, ///< Persistent cooperative NemoChonk Dense FFN / Latent Shortcut MoE megakernel.
         NEMOCHONK_HEAD_MTP_MEGAKERNEL, ///< Persistent cooperative NemoChonk Trunk/MTP readout & input-mix megakernel.
+        DEEPSEEK_V41_PRE_ATTENTION, ///< DeepSeek-V4.1 layer from the finished streams to the unwritten attention output.
+        DEEPSEEK_V41_STREAM_EXPAND, ///< DeepSeek-V4.1 embedding copied into the residual streams.
+        DEEPSEEK_V41_ENTER_FFN, ///< DeepSeek-V4.1 attention write, FFN read and FFN mixer.
+        DEEPSEEK_V41_WRITE_FFN, ///< DeepSeek-V4.1 FFN write.
+        DEEPSEEK_V41_HEAD_READ, ///< DeepSeek-V4.1 read of the vocabulary head's input.
     };
 
     /**

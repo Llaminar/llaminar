@@ -12,6 +12,7 @@
  */
 #include "utils/DebugEnv.h"
 #include "PlanningWeightServiceModel.h"
+#include "models/ModelCapabilities.h"
 #include "execution/moe/MoEOverlayCapacityResolver.h"
 #include "execution/moe/MoEExpertShardCohort.h"
 #include "AutomaticPlanningStartup.h"
@@ -187,7 +188,9 @@ namespace llaminar2
                 !policy.isFixedHeadSharded() && policy.storage!=ImmutableRowStoragePreference::VRAM;
             measure_storage_read = immutable && !policy.isFixedHeadSharded() &&
                 policy.storage != ImmutableRowStoragePreference::VRAM &&
-                policy.storage != ImmutableRowStoragePreference::RAM;
+                policy.storage != ImmutableRowStoragePreference::RAM &&
+                !(policy.storage == ImmutableRowStoragePreference::Automatic &&
+                  modelCapabilitiesOf(context.metadata().memoryProfile().architecture).automatic_row_table_in_ram);
         });
         auto memory = PlanningKernelServiceCatalog::collect(context.mpi(), context.inventory(), *request,
             PlanningStreamingServicePlan{});

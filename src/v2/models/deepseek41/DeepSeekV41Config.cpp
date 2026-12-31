@@ -5,6 +5,7 @@
 #include "DeepSeekV41Config.h"
 
 #include "kernels/deepseek41/DeepSeekV41KVFormat.h"
+#include "loaders/ImmutableRowTable.h"
 #include "loaders/ModelLoader.h"
 
 #include <algorithm>
@@ -137,6 +138,10 @@ DeepSeekV41EngramGeometry parseEngram(const Directory &in, int layers, int vocab
 
     const auto width = static_cast<std::uint64_t>(out.rowElements);
     in.tensor("per_layer_token_embd.weight", {out.rows, width});
+    const auto type = in.model.findTensor("per_layer_token_embd.weight")->type;
+    out.tableType = static_cast<std::uint32_t>(type);
+    try { out.rowBytes = ImmutableRowTableSource{.rows = out.rows, .row_elements = width, .format = type}.rowBytes(); }
+    catch (const std::invalid_argument &error) { reject("per_layer_token_embd.weight", error.what()); }
     const auto d = static_cast<std::uint64_t>(hidden);
     for (const int layer : out.layers)
     {
@@ -302,6 +307,10 @@ DeepSeekV41Config::DeepSeekV41Config(const GGUFModel &model)
         in.tensor(p + "attn_kv_a_norm.weight", {hd});
         in.tensor(p + "attn_sinks.weight", {h});
         in.tensor(p + "attn_output_a.weight", {low, hd * h / static_cast<std::uint64_t>(outputGroups)});
+        // The grouped kernel reads the native payload; every other matrix goes through a prepared engine.
+        if (const auto type = model.findTensor(p + "attn_output_a.weight")->type;
+            type != GGUFTensorType::F32 && type != GGUFTensorType::BF16 && type != GGUFTensorType::Q8_0)
+            reject(p + "attn_output_a.weight", "the grouped output projection reads FP32, BF16 and Q8_0 only");
         in.tensor(p + "attn_output_b.weight", {d, low});
         if (ownsKV)
         {

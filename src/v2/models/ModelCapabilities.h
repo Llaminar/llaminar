@@ -147,6 +147,12 @@ struct ModelCapabilities
     bool prefix_archive = true;
     /** @brief Admission diagnostic for an enabled prefix cache. */
     std::string_view prefix_archive_message{};
+    /**
+     * @brief Automatic n-gram storage means RAM, and only RAM.
+     * @details The table is so large, and read so often, that serving it from a file is a separate decision. A plan without
+     * room for it fails; the memory-mapped table is used only when it is asked for.
+     */
+    bool automatic_row_table_in_ram = false;
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -280,6 +286,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.prefix_archive = false;
         caps.prefix_archive_message = "DeepSeek V4.1: the prefix cache is not implemented; add --no-prefix-cache";
         caps.learned_mtp = false;
+        caps.automatic_row_table_in_ram = true;
         caps.learned_mtp_message = "DeepSeek V4.1: speculative decoding is not implemented; remove --mtp";
         caps.predictor_pairing = ModelPredictorPairing::None;
         caps.drafter_message = "DeepSeek V4.1: drafters are not implemented; remove --mtp-model";

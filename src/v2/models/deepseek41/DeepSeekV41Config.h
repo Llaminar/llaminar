@@ -53,6 +53,8 @@ struct DeepSeekV41EngramGeometry
     std::vector<std::int64_t> multipliers;      ///< [layer][order]
     std::vector<std::int64_t> primes, offsets;  ///< [layer][order-2][head]
     std::uint64_t rows = 0;
+    std::uint32_t tableType = 0;                ///< GGUFTensorType of the table.
+    std::size_t rowBytes = 0;                   ///< Native bytes of one row.
     /** @brief Table rows one token reads for one Engram layer. */
     int rowsPerLayer() const noexcept { return (maximumOrder - 1) * headsPerOrder; }
 

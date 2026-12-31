@@ -22,6 +22,7 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/PlanningObservedResource.h"
+#include "planning/ImmutableRowTableDescription.h"
 #include "planning/RankMemoryPlanInputs.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
@@ -812,15 +813,14 @@ namespace llaminar2
                 }
             }
         }
-        if (profile.flash_next)
+        if (const auto table = immutableRowTableDescription(profile))
         {
-            const auto layer = static_cast<int>(profile.flash_next->ple_decoder_layer);
             std::vector<ImmutableRowTableReaderPeerAccess> reader_peer_access;
             // Original native NCCL/RCCL owns homogeneous peer selection;
             // serialized peer flags are not an alternate shared-cache route.
             for (auto &cfg : device_configs)
                 if (cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
-                    cfg.first_layer <= layer && (cfg.last_layer < 0 || cfg.last_layer >= layer))
+                    table->readersIn(cfg.first_layer, cfg.last_layer < 0 ? std::numeric_limits<int>::max() : cfg.last_layer))
                 {
                     cfg.ngram_execution_policy = request.plan.runtime.ngram_table_policy;
                     cfg.ngram_reader_peer_access = reader_peer_access;

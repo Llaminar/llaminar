@@ -70,7 +70,7 @@ namespace llaminar2
         /** @brief Stable marker preceding every serialized memory profile. */
         constexpr uint32_t kProfileWireMagic = 0x4C4D5032U; // "LMP2"
         /** @brief Current profile layout, including exact MoE geometry. */
-        constexpr uint32_t kProfileWireVersion = 9U;
+        constexpr uint32_t kProfileWireVersion = 10U;
 
         /** Exact stable order of fixed-width Flash Next geometry scalars. */
         /** @brief Wire order of the DeepSeek-V4 activation geometry. */
@@ -83,7 +83,7 @@ namespace llaminar2
             &DeepSeekV4MemoryGeometry::experts_used, &DeepSeekV4MemoryGeometry::csa_layers,
             &DeepSeekV4MemoryGeometry::hca_layers, &DeepSeekV4MemoryGeometry::rope_dim,
             &DeepSeekV4MemoryGeometry::image_bank_rows};
-        constexpr std::array<uint32_t DeepSeekV41MemoryGeometry::*, 16> kDeepSeekV41Fields{
+        constexpr std::array<uint32_t DeepSeekV41MemoryGeometry::*, 18> kDeepSeekV41Fields{
             &DeepSeekV41MemoryGeometry::layers,
             &DeepSeekV41MemoryGeometry::hidden,
             &DeepSeekV41MemoryGeometry::heads,
@@ -99,7 +99,9 @@ namespace llaminar2
             &DeepSeekV41MemoryGeometry::candidate_block_size,
             &DeepSeekV41MemoryGeometry::engram_order,
             &DeepSeekV41MemoryGeometry::engram_rows_per_layer,
-            &DeepSeekV41MemoryGeometry::engram_row_elements};
+            &DeepSeekV41MemoryGeometry::engram_row_elements,
+            &DeepSeekV41MemoryGeometry::engram_table_type,
+            &DeepSeekV41MemoryGeometry::engram_row_bytes};
         constexpr std::array<uint32_t NemoChonkMemoryGeometry::*, 16> kNemoChonkFields{
             &NemoChonkMemoryGeometry::hidden, &NemoChonkMemoryGeometry::latent, &NemoChonkMemoryGeometry::gdp_heads,
             &NemoChonkMemoryGeometry::gdp_key_dim, &NemoChonkMemoryGeometry::gdp_value_dim,
@@ -897,6 +899,9 @@ namespace llaminar2
             writeVal<uint32_t>(buf, static_cast<uint32_t>(deepseek_v41->source_layers.size()));
             for (const auto layer : deepseek_v41->source_layers) writeVal<uint32_t>(buf, layer);
             for (const auto ratio : deepseek_v41->source_ratios) writeVal<uint32_t>(buf, ratio);
+            writeVal<uint64_t>(buf, deepseek_v41->engram_table_rows);
+            writeVal<uint32_t>(buf, static_cast<uint32_t>(deepseek_v41->engram_layers.size()));
+            for (const auto layer : deepseek_v41->engram_layers) writeVal<uint32_t>(buf, layer);
         }
         writeVal<uint8_t>(buf, nemochonk.has_value() ? 1u : 0u);
         if (nemochonk)
@@ -1020,6 +1025,11 @@ namespace llaminar2
                 throw std::runtime_error("ModelMemoryProfile deserialization: impossible deepseek41 source count");
             for (uint32_t i = 0; i < sources; ++i) g.source_layers.push_back(readVal<uint32_t>(ptr, end));
             for (uint32_t i = 0; i < sources; ++i) g.source_ratios.push_back(readVal<uint32_t>(ptr, end));
+            g.engram_table_rows = readVal<uint64_t>(ptr, end);
+            const auto readers = readVal<uint32_t>(ptr, end);
+            if (readers > g.layers || readers > static_cast<size_t>(end - ptr) / sizeof(uint32_t))
+                throw std::runtime_error("ModelMemoryProfile deserialization: impossible deepseek41 n-gram layer count");
+            for (uint32_t i = 0; i < readers; ++i) g.engram_layers.push_back(readVal<uint32_t>(ptr, end));
             g.validate();
         }
         const auto has_nemochonk = readVal<uint8_t>(ptr, end);

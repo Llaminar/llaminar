@@ -273,7 +273,7 @@ std::size_t ImmutableRowTableExecutionProvision::maximumLiveIds() const
 {
     std::size_t maximum=0;
     for(const auto &c:consumers_)maximum=std::max(maximum,immutableRowTableMaximumLiveIds(
-        c.rows,c.batch,source_.ple_heads,c.mtp_rows,c.retained_mtp_rows));
+        c.rows,c.batch,table_.rows_per_token,c.mtp_rows,c.retained_mtp_rows));
     return maximum;
 }
 const PhysicalMemoryPlan &ImmutableRowTableModeContributions::forStorage(ImmutableRowStorage storage) const
@@ -319,15 +319,16 @@ std::shared_ptr<const ResolvedImmutableRowTablePlacement> ImmutableRowTableExecu
     const ImmutableRowTablePlacementInput &input) const
 {
     requested_.validate();
-    const auto source_extent=ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(source_.ple_table_gguf_type),
-        source_.ple_table_rows,static_cast<std::size_t>(source_.ple_table_row_bytes));
-    if(source_extent!=input.extent() || source_.ple_table_native_bytes!=source_extent.nativeBytes())
+    const auto &layout_source=source();
+    const auto source_extent=ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(layout_source.ple_table_gguf_type),
+        layout_source.ple_table_rows,static_cast<std::size_t>(layout_source.ple_table_row_bytes));
+    if(source_extent!=input.extent() || layout_source.ple_table_native_bytes!=source_extent.nativeBytes())
         throw std::invalid_argument("Fixed head placement has a foreign original source extent");
     if (const auto& pipeline = input.fixedHeadPipeline()) {
-        const auto& offsets = source_.ple_head_offsets;
-        const auto& sizes = source_.ple_head_vocab_sizes;
-        if (!requested_.isFixedHeadSharded() || !source_.ple_heads ||
-            offsets.size() != source_.ple_heads || sizes.size() != source_.ple_heads)
+        const auto& offsets = layout_source.ple_head_offsets;
+        const auto& sizes = layout_source.ple_head_vocab_sizes;
+        if (!requested_.isFixedHeadSharded() || !layout_source.ple_heads ||
+            offsets.size() != layout_source.ple_heads || sizes.size() != layout_source.ple_heads)
             throw std::invalid_argument("Fixed PLE pipeline lost its original source heads");
         std::uint64_t end = 0;
         for (std::size_t head = 0; head < offsets.size(); ++head) {
@@ -343,8 +344,8 @@ std::shared_ptr<const ResolvedImmutableRowTablePlacement> ImmutableRowTableExecu
                 reader.tp_topology != ImmutableRowTableTPTopology::HomogeneousPipelineRankLocal ||
                 reader.shards != static_cast<int>(pipeline->consumers().size()) ||
                 reader.batch != 1 || reader.rows > pipeline->maximumRows() ||
-                reader.first_layer > static_cast<int>(source_.ple_decoder_layer) ||
-                reader.last_layer < static_cast<int>(source_.ple_decoder_layer))
+                reader.first_layer > static_cast<int>(layout_source.ple_decoder_layer) ||
+                reader.last_layer < static_cast<int>(layout_source.ple_decoder_layer))
                 throw std::invalid_argument("Fixed PLE reader changed its original stage/source coordinate");
         }
         std::vector<ImmutableRowTableLayoutOwner> owners;
@@ -369,8 +370,8 @@ std::shared_ptr<const ResolvedImmutableRowTablePlacement> ImmutableRowTableExecu
             new ResolvedImmutableRowTablePlacement(std::move(layout), pipeline));
     }
     const auto p=input.consumers().size();
-    if(!requested_.isFixedHeadSharded() || (p!=2 && p!=4 && p!=8) || source_.ple_heads!=16 ||
-       source_.ple_head_offsets.size()!=16 || source_.ple_head_vocab_sizes.size()!=16)
+    if(!requested_.isFixedHeadSharded() || (p!=2 && p!=4 && p!=8) || layout_source.ple_heads!=16 ||
+       layout_source.ple_head_offsets.size()!=16 || layout_source.ple_head_vocab_sizes.size()!=16)
         throw std::invalid_argument("Fixed head admission requires original16 head metadata and actual TP degree2/4/8");
     std::vector<PhysicalMemoryAllocatorIdentity> order(p,{-1,DeviceId::invalid()});
     for(const auto &c:consumers_)
@@ -388,14 +389,12 @@ std::shared_ptr<const ResolvedImmutableRowTablePlacement> ImmutableRowTableExecu
     }
     if(std::any_of(order.begin(),order.end(),[](const auto &id){return !id.device.is_valid();}))
         throw std::invalid_argument("Fixed head provision omits an actual TP coordinate");
-    return Qwen4ExpFixedHeadShards::declare(input.extent(),source_.ple_head_offsets,source_.ple_head_vocab_sizes,order);
+    return Qwen4ExpFixedHeadShards::declare(input.extent(),layout_source.ple_head_offsets,layout_source.ple_head_vocab_sizes,order);
 }
 void ImmutableRowTableExecutionProvision::require(const ImmutableRowTablePolicy &requested,
     const ImmutableRowTablePlacementInput &input,const PhysicalMemoryPlan &base) const
 {
-    const auto extent=ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(source_.ple_table_gguf_type),
-        source_.ple_table_rows,static_cast<std::size_t>(source_.ple_table_row_bytes));
-    if(requested_!=requested || extent!=input.extent() || source_.ple_table_native_bytes!=extent.nativeBytes() ||
+    if(requested_!=requested || table_.extent()!=input.extent() ||
         host_placement_!=input.hostPlacement() || consumers_.empty())
         throw std::invalid_argument("Final ngram execution provision has foreign policy/source/locality identity");
     for(const auto &consumer:consumers_)
@@ -409,7 +408,7 @@ void ImmutableRowTableExecutionProvision::require(const ImmutableRowTablePolicy 
     if(requested.isGPUAdaptive())
     {
         const bool grouped=input.consumers().size()>1;
-        if((input.consumers().size()!=1 && !grouped) || source_.ple_heads!=16 ||
+        if((input.consumers().size()!=1 && !grouped) || source().ple_heads!=16 ||
             std::any_of(input.consumers().begin(), input.consumers().end(), [&](const auto& c) {
                 return !c.device.is_gpu() || c.device.type != input.consumers().front().device.type;
             }))

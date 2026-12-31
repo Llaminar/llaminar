@@ -22,6 +22,7 @@
 #include "backends/NativeOrderingEventGroup.h"
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
 #include "planning/GPUServingDeclaration.h"
+#include "planning/ImmutableRowTableDescription.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "execution/serving/GPUServingGeometry.h"
@@ -471,32 +472,32 @@ size_t routedParticipantActivationBytes(
     throw std::logic_error("Unknown routed-expert compact-buffer lifetime");
 }
 
-/** @return Whether this actual continuation owns the model's PLE decoder block. */
+/** @return Whether this actual continuation owns a decoder layer that reads the model's row table. */
 bool ownsNgramLookup(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
     const auto last = cfg.last_layer < 0 ? profile.n_layers - 1 : cfg.last_layer;
-    return profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
-        cfg.first_layer <= static_cast<int>(profile.flash_next->ple_decoder_layer) &&
-        last >= static_cast<int>(profile.flash_next->ple_decoder_layer);
+    const auto table = immutableRowTableDescription(profile);
+    return table && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph && table->readersIn(cfg.first_layer, last) != 0;
 }
 /** @return Checked original source geometry without reading native table bytes. */
 ImmutableRowTableExtent ngramExtent(const ModelMemoryProfile &profile)
 {
-    if (!profile.flash_next || profile.flash_next->ple_table_row_bytes > std::numeric_limits<std::size_t>::max())
-        throw std::invalid_argument("Ngram planning requires representable original source metadata");
-    const auto &g = *profile.flash_next;
-    const auto extent = ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(g.ple_table_gguf_type),
-        g.ple_table_rows, static_cast<std::size_t>(g.ple_table_row_bytes));
-    if (extent.nativeBytes() != g.ple_table_native_bytes)
-        throw std::invalid_argument("Ngram native source extent disagrees with exact model metadata");
-    return extent;
+    const auto table = immutableRowTableDescription(profile);
+    if (!table) throw std::invalid_argument("Ngram planning requires original source metadata");
+    return table->extent();
+}
+/** @return Rows that one token reads in one gather. */
+std::size_t ngramRowsPerToken(const ModelMemoryProfile &profile)
+{
+    const auto table = immutableRowTableDescription(profile);
+    if (!table) throw std::invalid_argument("Ngram planning requires original source metadata");
+    return table->rows_per_token;
 }
 /** @return Original source geometry only; planning never opens a file or reads native payload. */
 ImmutableRowTableSource ngramNativeSource(const ModelMemoryProfile &profile)
 {
-    const auto extent=ngramExtent(profile);const auto &source=*profile.flash_next;
-    ImmutableRowTableSource result{.rows=source.ple_table_rows,.row_elements=source.ple_row_elements,
-        .format=static_cast<GGUFTensorType>(source.ple_table_gguf_type)};
+    const auto extent=ngramExtent(profile);
+    ImmutableRowTableSource result{.rows=extent.rows(),.row_elements=immutableRowTableDescription(profile)->row_elements,.format=extent.format()};
     if(result.rowBytes()!=extent.rowBytes())
         throw std::invalid_argument("Adaptive original native row elements disagree with the source byte extent");
     return result;
@@ -780,6 +781,13 @@ NgramModeMemory ngramModeMemory(const ModelMemoryProfile &profile, const DeviceP
     ImmutableRowLookupExecution storage)
 {
     if (!ownsNgramLookup(profile, cfg)) return {};
+    if (!profile.flash_next)
+    {
+        // The model's own arena layout already declares the ids, native rows and decoded rows of a host lookup.
+        if (!cfg.device.is_cpu() || storage != ImmutableRowLookupExecution::HostProvider)
+            throw std::invalid_argument("This model reads its ngram table on the host only");
+        return {};
+    }
     const int rows = ngramActivationRows(profile, cfg);
     const int heads = cfg.tensor_parallel_assignment ? cfg.tensor_parallel_assignment->head_count :
         std::max(1, profile.n_heads / std::max(1, cfg.total_shards));
@@ -3998,7 +4006,7 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
         if(!inserted && *prior->second!=*placement)
             throw std::invalid_argument("One shared host provider cannot deduplicate conflicting resolved layouts/requests/live envelopes");
         if(placement->isHostAdaptive() && immutableRowTableMaximumLiveIds(ngramActivationRows(profile,cfg),cfg.batch_size,
-            profile.flash_next->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0)>
+            ngramRowsPerToken(profile),cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0)>
                 placement->hostAdaptiveMaximumLiveRows())
             throw std::invalid_argument("Resolved adaptive provider is smaller than an actual consumer's live-ID envelope");
         if(placement->isGPUAdaptive())
@@ -4072,7 +4080,7 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
             if(*cfg.ngram_execution_policy!=policy || cfg.ngram_host_placement!=first.ngram_host_placement)
                 throw std::invalid_argument("Shared host adaptive consumers have conflicting policy/locality before admission");
             maximum=std::max(maximum,immutableRowTableMaximumLiveIds(ngramActivationRows(profile,cfg),cfg.batch_size,
-                profile.flash_next->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0));
+                ngramRowsPerToken(profile),cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0));
         }
         const std::vector<std::vector<DevicePlanConfig>> groups{configs};
         const auto input=immutableRowTablePlacementInput(profile,groups,host,first.ngram_host_placement);
@@ -4577,7 +4585,7 @@ std::optional<ImmutableRowTableAdmissionRequest> MemoryPlanner::immutableRowTabl
     {
         std::size_t maximum=0;
         for(const auto &c:consumers)
-            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,profile.flash_next->ple_heads,
+            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,ngramRowsPerToken(profile),
                 c.mtp_rows,c.retained_mtp_rows));
         for(const auto &group:groups)for(const auto &cfg:group)
             if(ownsNgramLookup(profile,cfg) && cfg.ngram_host_placement!=host_placement)
@@ -4626,7 +4634,7 @@ std::optional<ImmutableRowTableAdmissionRequest> MemoryPlanner::immutableRowTabl
     const auto fixed=planGroups(profile,consumer_groups);
     for(const auto &group:fixed)for(const auto &bom:group.physicalPlan().resources())required.add(bom);
     auto provision=std::shared_ptr<const ImmutableRowTableExecutionProvision>(new ImmutableRowTableExecutionProvision(
-        requested,*profile.flash_next,host_placement,std::move(consumers),execution.build(),required.build()));
+        requested,*immutableRowTableDescription(profile),profile.flash_next,host_placement,std::move(consumers),execution.build(),required.build()));
     if(requested.isFixedHeadSharded())provision->require(requested,input,provision->requiredBase());
     // Execution is already in the frozen base; only the original bulk table
     // and genuinely incremental resident upload remain lowest priority.
@@ -4656,7 +4664,7 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     PhysicalMemoryPlan execution,PhysicalMemoryPlan required_base,const NativeOrderingEventBudgetProjection& ordering,
     const std::shared_ptr<const RetainedHostServiceDeclarations>& originalServices)
 {
-    if(!profile.flash_next || ngramExtent(profile)!=input.extent() || consumers.empty())
+    if(!immutableRowTableDescription(profile) || ngramExtent(profile)!=input.extent() || consumers.empty())
         throw std::invalid_argument("Remote ngram provision requires the receiver's exact original source metadata");
     PhysicalMemoryPlanBuilder independently_derived;
     std::set<std::tuple<int, std::string>> executionWorkers;
@@ -4745,7 +4753,7 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     {
         std::size_t maximum=0;
         for(const auto &c:consumers)
-            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,profile.flash_next->ple_heads,
+            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,ngramRowsPerToken(profile),
                 c.mtp_rows,c.retained_mtp_rows));
         PhysicalMemoryPlan mandatory;
         if(requested.isGPUAdaptive()){
@@ -4779,7 +4787,7 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     if(required_base.requiredFootprintMismatch(mandatory_floor.build()))
         throw std::invalid_argument("Remote ngram provision fixed base omits common activation plus mandatory execution");
     auto result=std::shared_ptr<const ImmutableRowTableExecutionProvision>(new ImmutableRowTableExecutionProvision(
-        requested,*profile.flash_next,input.hostPlacement(),std::move(consumers),std::move(execution),std::move(required_base)));
+        requested,*immutableRowTableDescription(profile),profile.flash_next,input.hostPlacement(),std::move(consumers),std::move(execution),std::move(required_base)));
     result->require(requested,input,result->requiredBase());return result;
 }
 

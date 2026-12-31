@@ -26,7 +26,7 @@ struct DeepSeekV41PreAttentionScratch
     int rows = 0, scoreRows = 0;
     std::size_t scoreStride = 0; ///< Entries a row may score: every entry of the longest pool.
     // The Engram regions are dead once the streams are written, so they share storage with everything below.
-    std::size_t engramRows = 0, engramProjected = 0;
+    std::size_t engramIds = 0, engramNative = 0, engramRows = 0, engramProjected = 0; ///< Ids take two words.
     std::size_t windowKV = 0, compressorKV = 0, compressorScore = 0, latent = 0, indexKey = 0;
     std::size_t queryRank = 0, query = 0, indexQuery = 0, indexWeights = 0, scores = 0, attended = 0, outputLow = 0, mixes = 0;
     std::size_t words = 0; ///< Extent of the whole root.
