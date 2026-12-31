@@ -148,6 +148,12 @@ struct ModelCapabilities
     /** @brief Admission diagnostic for an enabled prefix cache. */
     std::string_view prefix_archive_message{};
     /**
+     * @brief A CPU participant prefills in chunks of the largest prefill bucket, as GPUs do.
+     * @details Its activation arena then holds one chunk instead of the whole context. The model must give every row the
+     * same bytes for every chunk split.
+     */
+    bool cpu_prefill_in_chunks = false;
+    /**
      * @brief Automatic n-gram storage means RAM, and only RAM.
      * @details The table is so large, and read so often, that serving it from a file is a separate decision. A plan without
      * room for it fails; the memory-mapped table is used only when it is asked for.
@@ -287,6 +293,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.prefix_archive_message = "DeepSeek V4.1: the prefix cache is not implemented; add --no-prefix-cache";
         caps.learned_mtp = false;
         caps.automatic_row_table_in_ram = true;
+        caps.cpu_prefill_in_chunks = true;
         caps.learned_mtp_message = "DeepSeek V4.1: speculative decoding is not implemented; remove --mtp";
         caps.predictor_pairing = ModelPredictorPairing::None;
         caps.drafter_message = "DeepSeek V4.1: drafters are not implemented; remove --mtp-model";

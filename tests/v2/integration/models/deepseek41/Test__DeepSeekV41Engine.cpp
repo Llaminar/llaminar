@@ -9,12 +9,16 @@
 #include "execution/runner/IOrchestrationRunner.h"
 #include "interfaces/IModelContext.h"
 #include "loaders/HostImmutableRowProvider.h"
+#include "utils/DebugEnv.h"
 #include "utils/TestOrchestrationHelper.h"
 
 #include <gtest/gtest.h>
+#include <omp.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
@@ -26,7 +30,8 @@ namespace
 {
 #include "../../../unit/models/deepseek41/fixtures/deepseek41_tiny_model_golden.inc"
 
-constexpr int kVocab = 50, kContext = 64, kChecked = static_cast<int>(std::size(kLogits)) / kVocab;
+constexpr int kVocab = 50, kContext = 64, kChecked = static_cast<int>(std::size(kLogits)) / kVocab,
+              kLength = static_cast<int>(std::size(kTokens));
 using Logits = std::vector<float>;
 
 std::vector<std::int32_t> prompt(int length) { return {kTokens, kTokens + length}; }
@@ -49,6 +54,45 @@ Logits prefill(IOrchestrationRunner &runner, const std::vector<std::int32_t> &to
     const float *logits = runner.lastLogits();
     if (!logits) throw std::runtime_error("no logits");
     return {logits, logits + kVocab};
+}
+
+/** @brief Largest number of prompt rows per forward of the runners made during its life. */
+struct ChunkRows
+{
+    explicit ChunkRows(int rows) { mutableDebugEnv().execution.prefill_graph_bucket_sizes = {rows}; }
+    ~ChunkRows() { mutableDebugEnv().execution.prefill_graph_bucket_sizes = before; }
+    std::vector<int> before = debugEnv().execution.prefill_graph_bucket_sizes;
+};
+
+/** @brief Logits after every prefix of the test tokens, each prefilled in one forward. */
+std::vector<Logits> wholePrompts(const std::string &model)
+{
+    const ChunkRows chunk(kContext);
+    const auto runner = makeRunner(model);
+    std::vector<Logits> rows;
+    for (int length = 1; length <= kLength; ++length) rows.push_back(prefill(*runner, prompt(length)));
+    return rows;
+}
+
+void expectSameBytes(const Logits &actual, const Logits &expected, const std::string &what)
+{
+    ASSERT_EQ(std::memcmp(actual.data(), expected.data(), kVocab * sizeof(float)), 0) << what;
+}
+
+/** @brief Prefill @p length tokens, then feed the remaining test tokens one by one, and compare every row. */
+void expectRowsOf(IOrchestrationRunner &runner, int length, const std::vector<Logits> &expected, const std::string &what)
+{
+    expectSameBytes(prefill(runner, prompt(length)), expected[length - 1], what + ", prompt " + std::to_string(length));
+    // A forced token waits for the next one, so the logits after token n + 1 belong to row n.
+    for (int next = length; next < kLength; ++next)
+    {
+        const auto result = runner.forceDecodeToken(kTokens[next]);
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        if (next == length) continue;
+        const float *logits = runner.lastLogits();
+        ASSERT_NE(logits, nullptr);
+        expectSameBytes({logits, logits + kVocab}, expected[next - 1], what + ", prompt " + std::to_string(length) + ", decoded row " + std::to_string(next - 1));
+    }
 }
 } // namespace
 
@@ -82,3 +126,49 @@ TEST(DeepSeekV41Engine, EngramTableLivesWhereItWasAdmitted)
     EXPECT_EQ(run(ImmutableRowStoragePreference::Automatic, ImmutableRowStorage::RAM),
               run(ImmutableRowStoragePreference::MemoryMapped, ImmutableRowStorage::MemoryMapped));
 }
+
+/**
+ * @brief Chunk split, decode, request order and thread count change no byte, in every encoding.
+ * @details Stored state is rounded coarsely, so one differing bit upstream can move an entry by a whole step.
+ */
+class DeepSeekV41EngineBytes : public ::testing::TestWithParam<const char *>
+{
+};
+
+TEST_P(DeepSeekV41EngineBytes, ChunksAndDecodeGiveTheRowsOfOneForward)
+{
+    const auto expected = wholePrompts(GetParam());
+    for (const int rows : {1, 2, 3, 7, 32})
+    {
+        const ChunkRows chunk(rows);
+        const auto runner = makeRunner(GetParam());
+        // Long requests first: a later short one must not see their state.
+        for (const int length : {45, 30, 14, 13, 10, 3, 1})
+        {
+            expectRowsOf(*runner, length, expected, "chunks of " + std::to_string(rows));
+            if (HasFatalFailure()) return;
+        }
+    }
+}
+
+TEST_P(DeepSeekV41EngineBytes, ThreadCountDoesNotMatter)
+{
+    const auto expected = wholePrompts(GetParam());
+    const int before = omp_get_max_threads();
+    for (const int threads : {1, 3, 8})
+    {
+        omp_set_num_threads(threads);
+        const ChunkRows chunk(32);
+        const auto runner = makeRunner(GetParam());
+        expectRowsOf(*runner, 45, expected, std::to_string(threads) + " threads");
+    }
+    omp_set_num_threads(before);
+}
+
+std::string encodingName(const ::testing::TestParamInfo<const char *> &info)
+{
+    constexpr std::array names{"FP32", "BF16_MXFP4", "Q8_0_MXFP4"};
+    return names[info.index];
+}
+INSTANTIATE_TEST_SUITE_P(Encodings, DeepSeekV41EngineBytes,
+                         ::testing::Values(DEEPSEEK41_TINY_MODEL, DEEPSEEK41_TINY_MODEL_BF16, DEEPSEEK41_TINY_MODEL_Q8_0), encodingName);

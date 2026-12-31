@@ -11476,6 +11476,12 @@ add_v2_test(V2_Unit_DeepSeekV41EngramLookup
     COMMAND $<TARGET_FILE:v2_test_deepseek41_engram_lookup>
     LABELS "V2;Unit;DeepSeekV41;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_auxiliary_state unit/models/deepseek41/Test__DeepSeekV41AuxiliaryState.cpp)
+target_link_libraries(v2_test_deepseek41_auxiliary_state llaminar2_core GTest::gtest GTest::gtest_main MPI::MPI_CXX)
+add_v2_test(V2_Unit_DeepSeekV41AuxiliaryState
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_auxiliary_state>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;KVCache"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 add_executable(v2_test_deepseek41_engram_planning unit/models/deepseek41/Test__DeepSeekV41EngramPlanning.cpp)
 target_include_directories(v2_test_deepseek41_engram_planning PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(v2_test_deepseek41_engram_planning llaminar2_core GTest::gtest GTest::gtest_main)
@@ -11499,20 +11505,36 @@ if(TEST V2_Integration_DeepSeekV41CPUKernels)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41CPUKernels)
 endif()
 # The same tiny model as a file, through the production loader, planner, runner and executor.
-set(DSV41_TINY_MODEL "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/deepseek41-tiny.gguf")
+set(DSV41_TINY_MODEL "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/deepseek41-tiny")
 set(DSV41_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/deepseek41")
-add_custom_command(OUTPUT "${DSV41_TINY_MODEL}"
-    COMMAND ${Python3_EXECUTABLE} -B ${DSV41_SCRIPTS}/write_tiny_model_gguf.py "${DSV41_TINY_MODEL}"
-    DEPENDS ${DSV41_SCRIPTS}/write_tiny_model_gguf.py ${DSV41_SCRIPTS}/tiny_model.py VERBATIM)
+function(add_dsv41_tiny_model suffix)
+    add_custom_command(OUTPUT "${DSV41_TINY_MODEL}${suffix}.gguf"
+        COMMAND ${Python3_EXECUTABLE} -B ${DSV41_SCRIPTS}/write_tiny_model_gguf.py "${DSV41_TINY_MODEL}${suffix}.gguf" ${ARGN}
+        DEPENDS ${DSV41_SCRIPTS}/write_tiny_model_gguf.py ${DSV41_SCRIPTS}/tiny_model.py VERBATIM)
+endfunction()
+add_dsv41_tiny_model("")
+add_dsv41_tiny_model("-bf16" --dense bf16 --experts mxfp4)
+add_dsv41_tiny_model("-q8_0" --dense q8_0 --experts mxfp4)
 add_executable(v2_integration_deepseek41_engine
-    integration/models/deepseek41/Test__DeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp "${DSV41_TINY_MODEL}")
+    integration/models/deepseek41/Test__DeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp
+    "${DSV41_TINY_MODEL}.gguf" "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
 target_include_directories(v2_integration_deepseek41_engine PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(v2_integration_deepseek41_engine PRIVATE DEEPSEEK41_TINY_MODEL="${DSV41_TINY_MODEL}")
+target_compile_definitions(v2_integration_deepseek41_engine PRIVATE
+    DEEPSEEK41_TINY_MODEL="${DSV41_TINY_MODEL}.gguf" DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf"
+    DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf")
 target_link_libraries(v2_integration_deepseek41_engine llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
 add_v2_test(V2_Integration_DeepSeekV41Engine
     COMMAND $<TARGET_FILE:v2_integration_deepseek41_engine>
     LABELS "V2;Integration;DeepSeekV41;DeviceFree;CPU;Numerics;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+add_executable(v2_integration_deepseek41_row_independence
+    integration/models/deepseek41/Test__DeepSeekV41RowIndependence.cpp integration/mpi_gtest_main.cpp)
+target_include_directories(v2_integration_deepseek41_row_independence PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_integration_deepseek41_row_independence llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+add_v2_test(V2_Integration_DeepSeekV41RowIndependence
+    COMMAND $<TARGET_FILE:v2_integration_deepseek41_row_independence>
+    LABELS "V2;Integration;DeepSeekV41;DeviceFree;CPU;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 300)
 
 add_v2_test(V2_Unit_DeepSeekV4ImagePreprocess
     COMMAND $<TARGET_FILE:v2_test_deepseek4_image_preprocess>
