@@ -410,7 +410,8 @@ namespace llaminar2
                         .mtp = retainsMTPGraphCapacity(rank.runtime.mtp),
                         .drafter = static_cast<bool>(rank.speculation),
                         .block_drafter = rank.speculation &&
-                            rank.speculation->method() == DrafterMethod::DSparkBlock,
+                            (rank.speculation->method() == DrafterMethod::DSparkBlock ||
+                             rank.speculation->method() == DrafterMethod::LearnedNextN),
                         .architecture = profile.architecture,
                     });
                     if (refusal.empty())
@@ -420,8 +421,10 @@ namespace llaminar2
                                 rank.runtime.prefix_cache, config.benchmark_mode, lower_tier);
                             !tier_refusal.empty())
                             throw std::invalid_argument(tier_refusal);
-                        const int drafts = participant.mtp_enabled
-                            ? gpuServingDrafts(resolveMTPRetainedDraftCapacity(rank.runtime.mtp)) : 0;
+                        const int drafts = rank.speculation
+                            ? gpuServingDrafts(rank.speculation->comparisons())
+                            : participant.mtp_enabled
+                                ? gpuServingDrafts(resolveMTPRetainedDraftCapacity(rank.runtime.mtp)) : 0;
                         // Price the smallest session (one full context, zero checkpoints) so optional
                         // VRAM tables (PLE/Ngram) and LMHead shadow admission are not starved during
                         // candidate admission; runtime admission then gives remaining VRAM to the pool.

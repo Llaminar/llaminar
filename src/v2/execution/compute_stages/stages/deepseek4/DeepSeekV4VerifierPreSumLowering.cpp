@@ -17,6 +17,7 @@
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
+#include "kernels/common/ServingStepRules.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.h"
@@ -47,11 +48,11 @@ namespace
               contract_(ingress_->bufferContract()), decodeRows_(std::move(decodeRows))
         {
             requireRegion(!decodeRows_ || (decodeRows_->replaced &&
-                (decodeRows_->registry != nullptr) == (!decodeRows_->seats || decodeRows_->seatWidth > 1u) &&
+                (decodeRows_->registry != nullptr) == (!decodeRows_->seats || decodeRows_->seatWidth > 1u || decodeRows_->reqFirst != nullptr) &&
                 (!decodeRows_->seats || (decodeRows_->seatWidth >= 1u && (!decodeRows_->registry || decodeRows_->seatCount >= 1u))) &&
                 decodeRows_->byteOffset + decodeRows_->bytes <= decodeRows_->replaced->size_bytes() &&
-                decodeRows_->bankOffset + decodeRows_->bankBytes <= decodeRows_->replaced->size_bytes() &&
-                decodeRows_->bankBytes >= decode_flow::kPreRowBytes + 256u), "decode rows need their admitted memory for replaced state and the dataflow bank");
+                (decodeRows_->exactPreSum || (decodeRows_->bankOffset + decodeRows_->bankBytes <= decodeRows_->replaced->size_bytes() &&
+                decodeRows_->bankBytes >= decode_flow::kPreRowBytes + 256u))), "decode rows need their admitted memory for replaced state and the dataflow bank");
             // Reads of values that an earlier member writes are internal to the grid.
             GraphArenaDependencyTracker external;
             (void)external.observeStage(contract_);
@@ -94,7 +95,8 @@ namespace
         {
             auto out = ingress_->getWorkspaceRequirements(1, 1, 1);
             out.merge(output_->getWorkspaceRequirements(1, 1, 1));
-            if (decodeRows_ && decodeRows_->seats && width_ > static_cast<int>(decode_flow::PreAttentionRowsSchedule::kMaxRows))
+            if (decodeRows_ && !decodeRows_->exactPreSum && decodeRows_->seats &&
+                (width_ > static_cast<int>(decode_flow::PreAttentionRowsSchedule::kMaxRows) || decodeRows_->reqFirst != nullptr))
             {
                 out.buffers.push_back({wideTableName(),
                     static_cast<std::size_t>(width_) * cuda::NativeAttentionRowsGrid::kWideTableRowBytes, 256u, true,
@@ -132,7 +134,8 @@ namespace
             }
             requireRegion(state.has_value() == decodeRows_.has_value(), "the layer state and the row mode of the grid disagree");
             generation_ = workspace_->id();
-            if (decodeRows_) prepareDecodeRows(*state, reserve, stream);
+            if (decodeRows_ && decodeRows_->exactPreSum) prepareExactServingPreSum(*state, reserve, stream);
+            else if (decodeRows_) prepareDecodeRows(*state, reserve, stream);
             else program_.emplace(cuda::VerifierPreSumProgram::prepare(device(), ingress_->operands(stream), ingress_->priorTape(stream),
                 binding, output_->preSumCut(stream), generation_, reserve));
             stream_ = stream;
@@ -152,7 +155,9 @@ namespace
                 execution.requirePreparedOutput(decodeRows_->replaced);
                 for (const auto &[id, tensor] : decodeRows_->savedRoots) execution.requirePreparedOutput(tensor);
                 if (save_) save_->record(execution.nativeStream());
-                if (!seatRows_.empty())
+                if (decodeRows_->exactPreSum)
+                    program_->record(execution.nativeStream(), generation_);
+                else if (!seatRows_.empty())
                     for (const auto &wave : seatRows_) wave.record(execution.nativeStream(), generation_);
                 else rows_->record(execution.nativeStream(), generation_);
                 // The first grid of a row has completed the streams of the previous layer. DSpark observes them here.
@@ -182,6 +187,9 @@ namespace
                 decodeRows_->seats->identify(mix);
                 mix(decodeRows_->seatWidth);
                 mix(decodeRows_->seatCount);
+                mix(decodeRows_->exactPreSum ? 2ull : 0ull);
+                mix(reinterpret_cast<std::uintptr_t>(decodeRows_->reqFirst));
+                mix(reinterpret_cast<std::uintptr_t>(decodeRows_->reqWidth));
                 mix(decodeRows_->registry != nullptr ? 1ull : 0ull);
             }
             mix(reinterpret_cast<std::uintptr_t>(attentionSum_.endpoints));
@@ -224,6 +232,57 @@ namespace
             (void)ingress_->operands(stream);
             (void)output_->preSumCut(stream);
             for (const auto &bank : banks_) bank->validateStorage();
+        }
+
+        /** @brief Seal single-device exact VerifierPreSumProgram over per-seat paged serving banks + undo state. */
+        void prepareExactServingPreSum(const DeepSeekV4CUDAVerifierDecodeRows &s, NativeCoResidencyReservation reserve, void *stream)
+        {
+            requireRegion(decodeRows_->seats.has_value() && s.ring == nullptr, "exact serving pre-sum requires per-seat banks");
+            const auto &seats = *decodeRows_->seats;
+            const auto &all = ingress_->operands(stream);
+            replacedBase_ = decodeRows_->replaced->gpu_data_ptr();
+            requireRegion(replacedBase_ != nullptr, "exact serving pre-sum lost its replaced-state root");
+            const auto rawNeed = static_cast<std::size_t>(s.rows) * static_cast<std::size_t>(s.format.entryBytes());
+            requireRegion(decodeRows_->bankBytes >= rawNeed && decodeRows_->bankOffset + rawNeed <= decodeRows_->replaced->size_bytes(),
+                "exact serving pre-sum lost its staged raw-record scratch");
+            auto *const pendingRaw = static_cast<std::uint8_t *>(replacedBase_) + decodeRows_->bankOffset;
+            program_.emplace(cuda::VerifierPreSumProgram::prepareServing(device(), all, ingress_->priorTape(stream),
+                {s, seats, decodeRows_->seatWidth, decodeRows_->reqFirst, decodeRows_->reqWidth, pendingRaw},
+                output_->preSumCut(stream), generation_, reserve));
+            if (decodeRows_->registry)
+            {
+                VerifierUndoLayer undo{};
+                undo.ring = seats.ring;
+                undo.entryBytes = static_cast<std::uint32_t>(s.format.entryBytes());
+                undo.window = static_cast<std::uint32_t>(s.window);
+                if (s.attentionCarry)
+                {
+                    undo.attentionKV = seats.attention.kv;
+                    undo.attentionScore = seats.attention.score;
+                    undo.attentionRows = static_cast<std::uint32_t>(s.attention.geometry.stateRows());
+                    undo.attentionWidth = static_cast<std::uint32_t>(s.attention.geometry.projectionWidth());
+                }
+                if (s.indexerCarry)
+                {
+                    undo.indexerKV = seats.indexer.kv;
+                    undo.indexerScore = seats.indexer.score;
+                    undo.indexerRows = static_cast<std::uint32_t>(s.indexer.geometry.stateRows());
+                    undo.indexerWidth = static_cast<std::uint32_t>(s.indexer.geometry.projectionWidth());
+                }
+                auto *const saved = static_cast<std::uint8_t *>(replacedBase_) + decodeRows_->byteOffset;
+                const unsigned maxUndoWidth = decodeRows_->reqFirst ? serving_step::kMaxDrafts + 1u : decodeRows_->seatWidth;
+                requireRegion(undo.valid(maxUndoWidth) && decodeRows_->bytes >= undo.bytes(static_cast<std::uint32_t>(s.rows)) &&
+                    reinterpret_cast<std::uintptr_t>(saved) % 16u == 0u,
+                    "exact serving pre-sum needs a valid per-seat undo state and replaced-state bank");
+                undo.saved = saved;
+                decodeRows_->registry->report(decodeRows_->layer, undo);
+                auto *const table = reinterpret_cast<VerifierUndoLayer *>(static_cast<std::byte *>(replacedBase_) + decodeRows_->tableOffset);
+                cuda::storeVerifierUndoLayer(undo, table + decodeRows_->layer, stream);
+                if (decodeRows_->layer == 0u)
+                    save_.emplace(cuda::VerifierSaveProgram::prepare(device(), table, decodeRows_->tableBytes / sizeof(VerifierUndoLayer),
+                        all.queryFinish.positions, static_cast<unsigned>(s.rows), seats.seat, decodeRows_->seatCount,
+                        decodeRows_->reqFirst ? 1u : decodeRows_->seatWidth, decodeRows_->reqFirst));
+            }
         }
 
         /**
@@ -325,7 +384,7 @@ namespace
             {
                 void *wideTable = nullptr;
                 std::size_t wideTableBytes = 0u;
-                if (static_cast<std::size_t>(s.rows) > decode_flow::PreAttentionRowsSchedule::kMaxRows)
+                if (static_cast<std::size_t>(s.rows) > decode_flow::PreAttentionRowsSchedule::kMaxRows || decodeRows_->reqFirst != nullptr)
                 {
                     wideTable = workspace_->getBuffer(wideTableName());
                     wideTableBytes = static_cast<std::size_t>(s.rows) * cuda::NativeAttentionRowsGrid::kWideTableRowBytes;
@@ -333,7 +392,7 @@ namespace
                 seatRows_.push_back(cuda::NativeAttentionRowsGrid::prepare(device(),
                     rows, storage.rows, generation_, reserve,
                     cuda::PreAttentionRowsKind::Seats, &*decodeRows_->seats, decodeRows_->seatWidth,
-                    wideTable, wideTableBytes, stream));
+                    wideTable, wideTableBytes, stream, decodeRows_->reqFirst, decodeRows_->reqWidth));
                 if (decodeRows_->registry)
                 {
                     auto undo = rows[0].committedAttentionState();
@@ -350,7 +409,8 @@ namespace
                         undo.indexerScore = decodeRows_->seats->indexer.score;
                     }
                     auto *const saved = static_cast<std::uint8_t *>(replacedBase_) + decodeRows_->byteOffset;
-                    requireRegion(undo.valid(decodeRows_->seatWidth) && decodeRows_->bytes >= undo.bytes(static_cast<std::uint32_t>(s.rows)) &&
+                    const unsigned maxUndoWidth = decodeRows_->reqFirst ? serving_step::kMaxDrafts + 1u : decodeRows_->seatWidth;
+                    requireRegion(undo.valid(maxUndoWidth) && decodeRows_->bytes >= undo.bytes(static_cast<std::uint32_t>(s.rows)) &&
                         reinterpret_cast<std::uintptr_t>(saved) % 16u == 0u,
                         "serving decode rows need a valid per-seat undo state and replaced-state bank");
                     undo.saved = saved;
@@ -359,7 +419,8 @@ namespace
                     cuda::storeVerifierUndoLayer(undo, table + decodeRows_->layer, stream);
                     if (decodeRows_->layer == 0u)
                         save_.emplace(cuda::VerifierSaveProgram::prepare(device(), table, decodeRows_->tableBytes / sizeof(VerifierUndoLayer), all.queryFinish.positions,
-                            static_cast<unsigned>(s.rows), decodeRows_->seats->seat, decodeRows_->seatCount, decodeRows_->seatWidth));
+                            static_cast<unsigned>(s.rows), decodeRows_->seats->seat, decodeRows_->seatCount,
+                            decodeRows_->reqFirst ? 1u : decodeRows_->seatWidth, decodeRows_->reqFirst));
                 }
             }
             else

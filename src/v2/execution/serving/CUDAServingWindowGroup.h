@@ -68,6 +68,14 @@ public:
     /** @return The window of one card. For tests and statistics; use it on the worker of that card. */
     CUDAServingWindowDevice &card(std::size_t i) const;
 
+    /** @name Startup runtime cost-curve calibration across all cards in lockstep. */
+    ///@{
+    bool runCalibrationWindow(std::span<const serving_step::Command> commands, std::uint32_t steps, double &elapsed_us, std::string &error);
+    void setStepCostLedger(const serving_cost::StepCostLedger &ledger);
+    void resetAfterCalibration();
+    serving_cost::StepCostLedger calibrateStepCostLedger();
+    ///@}
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

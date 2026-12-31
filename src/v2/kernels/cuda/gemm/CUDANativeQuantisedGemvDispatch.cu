@@ -15,9 +15,11 @@
 #include "CUDANativeQuantisedGemvShard.h"
 #include "CUDANativeQuantisedDirectPublishFast.cuh"
 #include "CUDAGroupedVerifierLaunch.h"
+#include "kernels/common/ProjectionWorkLaunch.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "backends/cuda/CUDADriverApi.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -737,6 +739,386 @@ __global__ __launch_bounds__(128, 6) void nativeQuantisedGemvDirectPublishQ8M1Co
     (void)partial_vals; (void)partial_idxs; (void)completion_counter; (void)out_pairs;
 #endif
 }
+/**
+ * @brief Roofline 64-col/CTA (4 warps x 16 cols) true-pipelined `cp.async` + `mma.sync.m16n8k16.s8` Q6_K DirectPublish (0-ULP!).
+ *
+ * Zero-stall software pipeline:
+ * - Hardware `cp.async.cg.shared.global` (16 B) streams 384 B/warp (`24 x 16 B`) directly into double-buffered
+ *   `s_pay[4][2][96]` (3 KB/CTA) with zero register staging and `cp.async.wait_group 1` overlap.
+ * - Raw `uint16_t` scale codes are prefetched via `ld.global.cs.u16` for `b + 1` and decoded ONLY on the next iteration
+ *   (zero load-to-use stall before MMA!).
+ * - Full-utilization `m16n8k16` (2x IMMA throughput vs zero-padded `m16n8k32`), hoisted `a`/`sc` across `g = 0..1`,
+ *   single weight pass for all `M <= 32`, and exact canonical `split_index = 0..kb-1` reduction bit-for-bit.
+ */
+template <class Rows = ::llaminar2::DeviceRowRange>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+__global__ __launch_bounds__(128, 4) void nativeQuantisedGemvDirectPublishQ6MmaCoalesced(
+#else
+__global__ __launch_bounds__(128, 2) void nativeQuantisedGemvDirectPublishQ6MmaCoalesced(
+#endif
+    const int8_t *__restrict__ d_A_int8,
+    const uint8_t *__restrict__ d_payload,
+    ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
+    float *__restrict__ d_C,
+    const float *__restrict__ d_scales_A,
+    const float *__restrict__ d_C_existing,
+    const float *__restrict__ d_bias,
+    int N,
+    int K,
+    int kb,
+    float alpha,
+    float beta,
+    Rows rows)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace ::llaminar2::cuda_native_quantised;
+    using namespace ::llaminar2::native_quantised_scale;
+    using ::llaminar2::cuda_native_quantised_dp_fast::dpExpandQ6HighByte;
+    namespace sb = ::llaminar2::native_quantised_superblock;
+
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned lane_row = lane >> 2;
+    const unsigned kword = lane & 3u;
+    const unsigned c_lo = kword * 2u;
+    const unsigned c_hi = c_lo + 1u;
+    const unsigned col_base16 = static_cast<unsigned>(blockIdx.y) * 64u + warp * 16u;
+    const unsigned n = static_cast<unsigned>(N);
+    if (col_base16 >= n)
+        return;
+
+    const unsigned blocks_per_row = static_cast<unsigned>(K >> 5);
+    const unsigned blocks_per_split =
+        (blocks_per_row + static_cast<unsigned>(kb) - 1u) / static_cast<unsigned>(kb);
+    const auto *act_w = reinterpret_cast<const uint32_t *>(d_A_int8);
+    const auto *code_plane = static_cast<const uint16_t *>(static_cast<const void *>(d_meta.primary));
+    const auto *sb_plane = static_cast<const uint16_t *>(d_meta.secondary);
+
+    __shared__ alignas(16) uint32_t s_pay[4][2][96]; // 3,072 B/CTA (double-buffered 4 warps x 16 cols x 24 B)
+    __shared__ alignas(16) float s_tot[4][2][2][4][32]; // 8,192 B/CTA (split_index fold bank, 0 bank conflicts)
+
+    auto mma16x8x16 = [](int32_t d[4], uint32_t a0, uint32_t a1, uint32_t b0) __attribute__((always_inline)) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+            : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+            : "r"(a0), "r"(a1), "r"(b0));
+    };
+
+    auto publish = [&](int r, unsigned col, float sum) __attribute__((always_inline)) {
+        const std::size_t out_idx = static_cast<std::size_t>(r) * n + col;
+        if (beta != 0.0f && d_C_existing)
+            sum = __fadd_rn(sum, __fmul_rn(beta, d_C_existing[out_idx]));
+        if (d_bias)
+            sum = __fadd_rn(sum, d_bias[col]);
+        d_C[out_idx] = sum;
+    };
+
+    const unsigned meta_col = col_base16 + lane;
+    const bool v_meta = (lane < 16u);
+    const std::size_t k_words = static_cast<std::size_t>(blocks_per_row) * 8u;
+
+    auto run_tile = [&](auto row_tiles_tag, int row_base, int active_m, int tile_m) __attribute__((always_inline)) {
+        constexpr int kRowTiles = row_tiles_tag.value;
+#pragma unroll
+        for (int g = 0; g < 2; ++g)
+#pragma unroll
+            for (int t = 0; t < kRowTiles; ++t)
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    s_tot[warp][g][t][i][lane] = 0.0f;
+
+        uint16_t next_code_u16 = 0u;
+        uint16_t next_sb_raw = 0u;
+
+        auto issue_meta = [&](unsigned blk) __attribute__((always_inline)) {
+            if (!v_meta) return;
+            const std::size_t lin = static_cast<std::size_t>(blk) * n + meta_col;
+            asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(next_code_u16) : "l"(code_plane + lin));
+            if ((blk & 7u) == 0u)
+            {
+                const std::size_t sb_idx = static_cast<std::size_t>(blk >> 3) * n + meta_col;
+                asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(next_sb_raw) : "l"(sb_plane + sb_idx));
+            }
+        };
+
+        auto issue_pay_async = [&](unsigned blk, unsigned buf) __attribute__((always_inline)) {
+            if (lane < 24u)
+            {
+                const std::size_t elem0 = static_cast<std::size_t>(blk) * n + col_base16;
+                const void *gptr = d_payload + elem0 * 24u + static_cast<std::size_t>(lane) * 16u;
+                const uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(s_pay[warp][buf] + lane * 4u));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smem), "l"(gptr) : "memory");
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        };
+
+        unsigned b = 0u;
+        unsigned buf = 0u;
+        if (blocks_per_row > 0u)
+        {
+            issue_pay_async(0u, 0u);
+            issue_meta(0u);
+        }
+
+#pragma unroll 1
+        for (int split_index = 0; split_index < kb; ++split_index)
+        {
+            const unsigned b_end = min(blocks_per_row, static_cast<unsigned>(split_index + 1) * blocks_per_split);
+            float acc[2][kRowTiles][4];
+#pragma unroll
+            for (int g = 0; g < 2; ++g)
+#pragma unroll
+                for (int t = 0; t < kRowTiles; ++t)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        acc[g][t][i] = 0.0f;
+
+#pragma unroll 1
+            for (; b < b_end; ++b, buf ^= 1u)
+            {
+                const uint16_t cur_code = next_code_u16;
+                const uint16_t cur_sb = next_sb_raw;
+
+                const unsigned b_next = b + 1u;
+                if (b_next < blocks_per_row)
+                {
+                    issue_pay_async(b_next, buf ^ 1u);
+                    issue_meta(b_next);
+                    asm volatile("cp.async.wait_group 1;" ::: "memory");
+                }
+                else
+                {
+                    asm volatile("cp.async.wait_group 0;" ::: "memory");
+                }
+                __syncwarp();
+
+                float my_lo = 0.0f, my_hi = 0.0f;
+                if (v_meta)
+                {
+                    const auto ds = native_quantised_dual_scales_rn<8>(cur_sb, cur_code);
+                    my_lo = ds.low;
+                    my_hi = ds.high;
+                }
+
+                const uint32_t *const w_pay = s_pay[warp][buf];
+                const unsigned sh8 = kword * 8u;
+                const unsigned a_off = b * 8u + kword;
+
+                // Outer g = 0..1 decodes Q6_K weights & shuffles scales ONCE, reused across all kRowTiles!
+#pragma unroll
+                for (int g = 0; g < 2; ++g)
+                {
+                    const unsigned c_idx = static_cast<unsigned>(g) * 8u + lane_row;
+                    const uint32_t raw = w_pay[c_idx * 6u + kword];
+                    const uint2 qh = *reinterpret_cast<const uint2 *>(w_pay + c_idx * 6u + 4u);
+                    const uint32_t bm0 = __vsub4((raw & 0x0F0F0F0Fu) | dpExpandQ6HighByte((qh.x >> sh8) & 0xFFu), 0x20202020u);
+                    const uint32_t bm1 = __vsub4(((raw >> 4) & 0x0F0F0F0Fu) | dpExpandQ6HighByte((qh.y >> sh8) & 0xFFu), 0x20202020u);
+
+                    const int g_base = g * 8;
+                    const float ws0_lo = __shfl_sync(0xffffffffu, my_lo, g_base + static_cast<int>(c_lo));
+                    const float ws0_hi = __shfl_sync(0xffffffffu, my_hi, g_base + static_cast<int>(c_lo));
+                    const float ws1_lo = __shfl_sync(0xffffffffu, my_lo, g_base + static_cast<int>(c_hi));
+                    const float ws1_hi = __shfl_sync(0xffffffffu, my_hi, g_base + static_cast<int>(c_hi));
+
+#pragma unroll
+                    for (int t = 0; t < kRowTiles; ++t)
+                    {
+                        const bool has_hi_t = (tile_m > t * 16 + 8);
+                        const int r0 = min(row_base + t * 16 + static_cast<int>(lane_row), active_m - 1);
+                        const int r1 = has_hi_t ? min(row_base + t * 16 + static_cast<int>(lane_row) + 8, active_m - 1) : r0;
+                        const std::size_t ab0 = static_cast<std::size_t>(r0) * k_words + a_off;
+                        const std::size_t ab1 = static_cast<std::size_t>(r1) * k_words + a_off;
+                        const uint32_t a_lo0 = __ldg(act_w + ab0);
+                        const uint32_t a_lo1 = has_hi_t ? __ldg(act_w + ab1) : 0u;
+                        const uint32_t a_hi0 = __ldg(act_w + ab0 + 4u);
+                        const uint32_t a_hi1 = has_hi_t ? __ldg(act_w + ab1 + 4u) : 0u;
+                        const float sc0 = __ldg(d_scales_A + static_cast<std::size_t>(r0) * blocks_per_row + b);
+                        const float sc1 = has_hi_t ? __ldg(d_scales_A + static_cast<std::size_t>(r1) * blocks_per_row + b) : 0.0f;
+
+                        int32_t dot_lo[4] = {0, 0, 0, 0};
+                        int32_t dot_hi[4] = {0, 0, 0, 0};
+                        mma16x8x16(dot_lo, a_lo0, a_lo1, bm0);
+                        mma16x8x16(dot_hi, a_hi0, a_hi1, bm1);
+
+                        acc[g][t][0] = __fadd_rn(acc[g][t][0],
+                            ::llaminar2::device_native_quantised_contract::dualScaleBlock(dot_lo[0], dot_hi[0], ws0_lo, ws0_hi, sc0));
+                        acc[g][t][1] = __fadd_rn(acc[g][t][1],
+                            ::llaminar2::device_native_quantised_contract::dualScaleBlock(dot_lo[1], dot_hi[1], ws1_lo, ws1_hi, sc0));
+                        if (has_hi_t)
+                        {
+                            acc[g][t][2] = __fadd_rn(acc[g][t][2],
+                                ::llaminar2::device_native_quantised_contract::dualScaleBlock(dot_lo[2], dot_hi[2], ws0_lo, ws0_hi, sc1));
+                            acc[g][t][3] = __fadd_rn(acc[g][t][3],
+                                ::llaminar2::device_native_quantised_contract::dualScaleBlock(dot_lo[3], dot_hi[3], ws1_lo, ws1_hi, sc1));
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+
+#pragma unroll
+            for (int g = 0; g < 2; ++g)
+#pragma unroll
+                for (int t = 0; t < kRowTiles; ++t)
+                {
+                    s_tot[warp][g][t][0][lane] = __fadd_rn(s_tot[warp][g][t][0][lane], __fmul_rn(alpha, acc[g][t][0]));
+                    s_tot[warp][g][t][1][lane] = __fadd_rn(s_tot[warp][g][t][1][lane], __fmul_rn(alpha, acc[g][t][1]));
+                    if (tile_m > t * 16 + 8)
+                    {
+                        s_tot[warp][g][t][2][lane] = __fadd_rn(s_tot[warp][g][t][2][lane], __fmul_rn(alpha, acc[g][t][2]));
+                        s_tot[warp][g][t][3][lane] = __fadd_rn(s_tot[warp][g][t][3][lane], __fmul_rn(alpha, acc[g][t][3]));
+                    }
+                }
+        }
+
+#pragma unroll
+        for (int g = 0; g < 2; ++g)
+        {
+            const unsigned out_col = col_base16 + static_cast<unsigned>(g) * 8u + c_lo;
+#pragma unroll
+            for (int t = 0; t < kRowTiles; ++t)
+            {
+                const int r_lo = row_base + t * 16 + static_cast<int>(lane_row);
+                if (r_lo < active_m)
+                {
+                    publish(r_lo, out_col, s_tot[warp][g][t][0][lane]);
+                    publish(r_lo, out_col + 1u, s_tot[warp][g][t][1][lane]);
+                }
+                if (tile_m > t * 16 + 8)
+                {
+                    const int r_hi = r_lo + 8;
+                    if (r_hi < active_m)
+                    {
+                        publish(r_hi, out_col, s_tot[warp][g][t][2][lane]);
+                        publish(r_hi, out_col + 1u, s_tot[warp][g][t][3][lane]);
+                    }
+                }
+            }
+        }
+    };
+
+    ::llaminar2::ProjectionWorkCursor rowWork(rows, int(blockIdx.x), int(gridDim.x), 32);
+    int row_base, active_m;
+    while (rowWork.next(row_base, active_m))
+    {
+        const int tile_m = min(32, active_m - row_base);
+        if (tile_m <= 16)
+            run_tile(std::integral_constant<int, 1>{}, row_base, active_m, tile_m);
+        else
+            run_tile(std::integral_constant<int, 2>{}, row_base, active_m, tile_m);
+    }
+#else
+    (void)d_A_int8; (void)d_payload; (void)d_meta; (void)d_C; (void)d_scales_A;
+    (void)d_C_existing; (void)d_bias; (void)N; (void)K; (void)kb;
+    (void)alpha; (void)beta; (void)rows;
+#endif
+}
+
+static bool g_dispatch_grouped_rows_override = false;
+static bool g_dispatch_tensor_core_override = false;
+
+bool tryLaunchQ6MmaCoalesced(
+    const int8_t *d_A_int8,
+    const uint8_t *d_payload,
+    ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
+    float *d_C_fp32,
+    const float *d_scales_A_block,
+    int M,
+    int N,
+    int K,
+    float alpha,
+    float beta,
+    const float *d_C_existing,
+    const float *d_bias,
+    uint8_t codebook_id,
+    uint8_t arithmetic_policy_codebook_id,
+    int cuda_device_id,
+    void *stream,
+    CUDAGemvContext *gemv_ctx,
+    const llaminar2::DeviceRowRange *row_range,
+    bool &launch_ok)
+{
+    if (codebook_id != 8u || M < 2 || N < 32768 || (N & 63) != 0 || K < 2048 || (K & 31) != 0 ||
+        !d_A_int8 || !d_payload || !d_meta.primary || !d_C_fp32 || !d_scales_A_block ||
+        !gemv_ctx || !stream || cuda_device_id < 0 ||
+        !d_meta.coded() || !d_meta.secondary || d_meta.code_bit_shift != 0u ||
+        d_meta.superblock_phase != 0u ||
+        (reinterpret_cast<uintptr_t>(d_payload) & 15u) != 0u ||
+        (row_range && row_range->physicalRows() != M) ||
+        cudaNativeQuantisedGemvSweep_isActive_shard_0() ||
+        g_dispatch_grouped_rows_override ||
+        g_dispatch_tensor_core_override ||
+        cudaNativeQuantisedGemvTuned_getSerialPartitionN_shard_0() != 0)
+    {
+        return false;
+    }
+    const auto &hw = llaminar2::cudaHardwareMetadata().at(cuda_device_id);
+    if (hw.sm_major < 8)
+        return false;
+    const int num_sms = std::max(1, hw.sm_count);
+    int ordered_kpar = 0;
+    int kb_capped = 0;
+    const uint8_t policy_cb = llaminar2::nativeQuantisedPolicyCodebook(arithmetic_policy_codebook_id);
+    const auto query_sched = [&]() -> bool {
+        const uint8_t codebook_id = policy_cb;
+        LLAMINAR_ROUTE_CUDA_NATIVE_QUANTISED_SHARD(
+            cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule,
+            false,
+            policy_cb, N, K, num_sms, &ordered_kpar, &kb_capped);
+    };
+    if (!query_sched() || ordered_kpar == 0 || kb_capped <= 0)
+    {
+        return false;
+    }
+    const int row_tiles = (M + 31) / 32;
+    const int col_tiles = (N + 63) / 64;
+    if (col_tiles > 65535 ||
+        static_cast<size_t>(col_tiles) * static_cast<size_t>(row_tiles) < static_cast<size_t>(num_sms) * 4u)
+    {
+        return false;
+    }
+    if (cudaSetDevice(cuda_device_id) != cudaSuccess)
+    {
+        launch_ok = false;
+        return true;
+    }
+    cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+    launch_ok = llaminar2::dispatchProjectionRows(M, row_range, [&](auto rows) {
+        nativeQuantisedGemvDirectPublishQ6MmaCoalesced<<<
+            dim3(row_tiles, col_tiles, 1), 128, 0, cuda_stream>>>(
+            d_A_int8, d_payload, d_meta, d_C_fp32, d_scales_A_block,
+            d_C_existing, d_bias, N, K, kb_capped, alpha, beta, rows);
+        return cudaGetLastError() == cudaSuccess;
+    });
+    if (launch_ok && llaminar2::PerfStatsCollector::isDomainEnabled("kernel"))
+    {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool captured = (cudaStreamIsCapturing(cuda_stream, &cap_status) == cudaSuccess) &&
+                              (cap_status != cudaStreamCaptureStatusNone);
+        llaminar2::PerfStatsCollector::addCounter(
+            "kernel",
+            "cuda_native_quantised_gemv_dispatch",
+            1.0,
+            "decode",
+            "cuda:" + std::to_string(cuda_device_id),
+            llaminar2::PerfStatsCollector::Tags{
+                {"codebook", "8"},
+                {"arithmetic_policy_codebook", std::to_string(static_cast<int>(arithmetic_policy_codebook_id))},
+                {"m", std::to_string(M)},
+                {"n", std::to_string(N)},
+                {"k", std::to_string(K)},
+                {"execution_mode", captured ? "graph_captured" : "eager"},
+                {"semantic_contract", "verifier_serial_m1_bitwise"},
+                {"effective_candidate_id", "cuda.native_quantised.decode.verifier.q6_mma_coalesced"},
+                {"route", "tensor_core"},
+                {"effective_kb", std::to_string(kb_capped)},
+                {"force_two_phase", "0"},
+                {"publication", row_range ? "ordered_counted_single_partition" : "ordered_single_partition"},
+                {"rowmajor_available", "false"}});
+    }
+    return true;
+}
 } // namespace
 
 extern "C"
@@ -1029,6 +1411,14 @@ bool cudaNativeQuantisedGemvTuned_small_m_fp32(
     CUDAGemvContext *gemv_ctx,
     CUDARowMajorWeights **rm_slot)
 {
+    bool q6_ok = false;
+    if (tryLaunchQ6MmaCoalesced(
+            d_A_int8, d_payload, d_meta, d_C_fp32, d_scales_A_block,
+            M, N, K, alpha, beta, d_C_existing, d_bias,
+            codebook_id, codebook_id, cuda_device_id, stream, gemv_ctx, nullptr, q6_ok))
+    {
+        return q6_ok;
+    }
     LLAMINAR_ROUTE_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvTuned_small_m_fp32,
         false,
@@ -1079,6 +1469,14 @@ bool cudaNativeQuantisedGemvTuned_small_m_fp32_withPolicy(
     CUDARowMajorWeights **rm_slot,
     const llaminar2::DeviceRowRange *row_range)
 {
+    bool q6_ok = false;
+    if (tryLaunchQ6MmaCoalesced(
+            d_A_int8, d_payload, d_meta, d_C_fp32, d_scales_A_block,
+            M, N, K, alpha, beta, d_C_existing, d_bias,
+            codebook_id, arithmetic_policy_codebook_id, cuda_device_id, stream, gemv_ctx, row_range, q6_ok))
+    {
+        return q6_ok;
+    }
     LLAMINAR_ROUTE_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvTuned_small_m_fp32_withPolicy,
         false,
@@ -1133,12 +1531,14 @@ void cudaNativeQuantisedGemvSweep_setConfig(
 
 void cudaNativeQuantisedGemvSweep_clearConfig()
 {
+    g_dispatch_grouped_rows_override = false;
     LLAMINAR_FOR_EACH_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvSweep_clearConfig);
 }
 
 void cudaNativeQuantisedGemvSweep_setGroupedRows(int rows_per_tile)
 {
+    g_dispatch_grouped_rows_override = (rows_per_tile != 0);
     LLAMINAR_FOR_EACH_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvSweep_setGroupedRows,
         rows_per_tile);
@@ -1146,6 +1546,7 @@ void cudaNativeQuantisedGemvSweep_setGroupedRows(int rows_per_tile)
 
 void cudaNativeQuantisedGroupedVerifier_setTensorCoreOverride(int enabled)
 {
+    g_dispatch_tensor_core_override = (enabled != 0);
     LLAMINAR_FOR_EACH_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGroupedVerifier_setTensorCoreOverride,
         enabled);
@@ -1159,6 +1560,8 @@ bool cudaNativeQuantisedGemvSweep_isActive()
 
 void cudaNativeQuantisedGemvTuned_clearStaticState()
 {
+    g_dispatch_grouped_rows_override = false;
+    g_dispatch_tensor_core_override = false;
     LLAMINAR_FOR_EACH_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvTuned_clearStaticState);
 }

@@ -18,6 +18,7 @@
 #include "execution/serving/GPUServingSession.h"
 #include "execution/serving/ServingBodySource.h"
 #include "kernels/common/PagedBodyRecorder.h"
+#include "kernels/common/ServingCostCalibration.h"
 #include "kernels/common/ServingGroupRules.h"
 
 #include <cstdint>
@@ -88,6 +89,16 @@ public:
     bool ended();
     /** @brief Wait for the window and read its report. @param group What a card of a group reports besides, also if the window failed. */
     bool finish(ServingWindowResult &result, std::string &error, ServingGroupReport *group = nullptr);
+    ///@}
+
+    /** @name Startup runtime cost-curve calibration helpers (do not record serving PerfStats). */
+    ///@{
+    bool launchCalibration(std::string &error);
+    bool finishCalibration(double &elapsed_us, std::string &error, ServingGroupReport *group = nullptr);
+    bool runCalibrationWindow(std::span<const serving_step::Command> commands, std::uint32_t steps, double &elapsed_us, std::string &error);
+    void setStepCostLedger(const serving_cost::StepCostLedger &ledger);
+    void resetAfterCalibration();
+    serving_cost::StepCostLedger calibrateStepCostLedger();
     ///@}
 
     /** @return Kernels of the captured window as the limit counts them: with its largest body. */

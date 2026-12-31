@@ -212,7 +212,7 @@ namespace llaminar2::deepseek4::cuda::ingress
                 else
                     cuda_detail::publishCompletedCompressorInterval<true>(a, start, block, *bank);
             }
-            else cuda_detail::publishCompletedCompressorInterval(a, start, block);
+            else cuda_detail::publishCompletedCompressorInterval<true>(a, start, block);
             __syncthreads(); // All readers of this CTA's packed-entry scratch complete before it is reused.
         }
         // No carry slot is reused until every completed interval's final old-state read.

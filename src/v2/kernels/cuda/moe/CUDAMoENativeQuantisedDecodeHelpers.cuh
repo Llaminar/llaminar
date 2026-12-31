@@ -587,23 +587,19 @@ namespace
               NativeMoEDotOrder Order = NativeMoEDotOrder::PartitionPartial,
               bool SharedIQ1MCorrection = false,
               bool SplitIQ1SDot = false>
-    __device__ __forceinline__ float moe_native_quantised_block_contribution_rn(
+    __device__ __forceinline__ float moe_native_quantised_block_contribution_staged_rn(
         const int32_t *__restrict__ a_vals,
         const int32_t *__restrict__ packed_groups,
         const uint8_t *__restrict__ payload,
-        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
-        ::llaminar2::native_quantised_scale::BlockAddress address,
+        ::llaminar2::native_quantised_scale::StagedBlockMetadata words,
         float scale_a,
         uint8_t physical_codebook = CodebookId, const MoEIQ1MPreparedCorrection *iq1m_correction = nullptr)
     {
         using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
-        // One authority reconstructs the per-block words for either metadata
-        // representation; every expression below consumes them unchanged.
-        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(meta, address);
 
         static_assert(!SharedIQ1MCorrection || (Traits::is_iq1_m && Order == NativeMoEDotOrder::VerifierWideGrid));
         static_assert(!SplitIQ1SDot || (CodebookId == native_formats::IQ1_S.codebook_id &&
-                                      Order == NativeMoEDotOrder::VerifierWideGrid));
+                                      (Order == NativeMoEDotOrder::VerifierWideGrid || Order == NativeMoEDotOrder::PartitionPartial)));
         const auto sum_quantised_word = [](int32_t packed) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             // The signed dot against four ones is the exact byte sum for every int32_t.
@@ -786,6 +782,24 @@ namespace
                     0,
                     0);
         }
+    }
+
+    template <uint8_t CodebookId,
+              NativeMoEDotOrder Order = NativeMoEDotOrder::PartitionPartial,
+              bool SharedIQ1MCorrection = false,
+              bool SplitIQ1SDot = false>
+    __device__ __forceinline__ float moe_native_quantised_block_contribution_rn(
+        const int32_t *__restrict__ a_vals,
+        const int32_t *__restrict__ packed_groups,
+        const uint8_t *__restrict__ payload,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
+        ::llaminar2::native_quantised_scale::BlockAddress address,
+        float scale_a,
+        uint8_t physical_codebook = CodebookId, const MoEIQ1MPreparedCorrection *iq1m_correction = nullptr)
+    {
+        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(meta, address);
+        return moe_native_quantised_block_contribution_staged_rn<CodebookId, Order, SharedIQ1MCorrection, SplitIQ1SDot>(
+            a_vals, packed_groups, payload, words, scale_a, physical_codebook, iq1m_correction);
     }
 
     template <uint8_t CodebookId, int TileM>

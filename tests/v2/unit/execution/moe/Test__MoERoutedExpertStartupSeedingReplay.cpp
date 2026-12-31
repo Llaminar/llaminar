@@ -713,4 +713,107 @@ namespace llaminar2::test
         }
     }
 
+    TEST(Test__MoERoutedExpertStartupSeedingReplay, PeriodicExportIntervalValidationAndScheduleContract)
+    {
+        // Default interval (0.0) is valid without export_prior_path.
+        {
+            MoERoutedExpertStartupSeedingConfig cfg;
+            EXPECT_TRUE(validateMoERoutedExpertStartupSeedingConfig(
+                            cfg, MoERebalanceRuntimeMode::Off)
+                            .empty());
+        }
+        // Positive interval without export_prior_path is rejected.
+        {
+            MoERoutedExpertStartupSeedingConfig cfg;
+            cfg.export_interval_seconds = 60.0;
+            const auto errs = validateMoERoutedExpertStartupSeedingConfig(
+                cfg, MoERebalanceRuntimeMode::Dynamic);
+            EXPECT_FALSE(errs.empty());
+        }
+        // Negative or non-finite interval is rejected.
+        for (const double bad : {-1.0, std::numeric_limits<double>::quiet_NaN(),
+                                 std::numeric_limits<double>::infinity()})
+        {
+            MoERoutedExpertStartupSeedingConfig cfg;
+            cfg.export_prior_path = "/tmp/prior.json";
+            cfg.export_domain_name = "serve";
+            cfg.export_interval_seconds = bad;
+            const auto errs = validateMoERoutedExpertStartupSeedingConfig(
+                cfg, MoERebalanceRuntimeMode::Dynamic);
+            EXPECT_FALSE(errs.empty());
+        }
+        // Positive finite interval with export path + domain + Dynamic is valid.
+        {
+            MoERoutedExpertStartupSeedingConfig cfg;
+            cfg.export_prior_path = "/tmp/prior.json";
+            cfg.export_domain_name = "serve";
+            cfg.export_interval_seconds = 300.0;
+            EXPECT_TRUE(validateMoERoutedExpertStartupSeedingConfig(
+                            cfg, MoERebalanceRuntimeMode::Dynamic)
+                            .empty());
+        }
+
+        // Pure schedule predicate: disabled at 0, respects interval, skips unchanged activations.
+        EXPECT_FALSE(moeRoutedExpertPeriodicExportDue(0.0, 999.0, 100, 0));
+        EXPECT_FALSE(moeRoutedExpertPeriodicExportDue(60.0, 59.9, 100, 0));
+        EXPECT_FALSE(moeRoutedExpertPeriodicExportDue(60.0, 60.0, 0, 0));
+        EXPECT_FALSE(moeRoutedExpertPeriodicExportDue(60.0, 120.0, 100, 100));
+        EXPECT_TRUE(moeRoutedExpertPeriodicExportDue(60.0, 60.0, 100, 0));
+        EXPECT_TRUE(moeRoutedExpertPeriodicExportDue(60.0, 61.5, 250, 100));
+    }
+
+    TEST(Test__MoERoutedExpertStartupSeedingReplay, PeriodicExportAtomicallyUpdatesPriorAcrossIntervals)
+    {
+        constexpr int kLayers = 2;
+        constexpr int kExperts = 8;
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+                             ("llaminar_periodic_prior_test_" + std::to_string(::getpid()));
+        std::filesystem::create_directories(tmp_dir);
+        const auto prior_path = tmp_dir / "learned.json";
+
+        const auto plan = MoERoutedExpertPlacementPlanner::plan(
+            makeTwoTierOverlayPlan(false, RoutedExpertResidencyPolicy::StaticById, 0, {4, 4}, kExperts),
+            makeMetadata(0, kLayers, kLayers, kExperts)).planned_plan;
+        const auto owner_map =
+            std::make_shared<MoEExpertOwnerMap>(MoEExpertOwnerMap::build(plan));
+
+        DecodeExpertHistogram hist(DecodeExpertHistogramConfig{
+            .num_layers = kLayers,
+            .num_experts = kExperts,
+            .top_k = 2,
+            .window_size = 64,
+            .token_boundary_layer_idx = kLayers - 1,
+            .placement_ownership = owner_map,
+        });
+        MoERoutedExpertStartupSeedingConfig cfg{
+            .mode = MoERoutedExpertStartupSeedingMode::BalancedDomainUnion,
+            .export_prior_path = prior_path.string(),
+            .export_domain_name = "live-serve",
+            .export_domain_weight = 1.0,
+            .export_interval_seconds = 60.0,
+        };
+
+        // Interval 1: observe counts and export.
+        std::vector<uint64_t> counts1 = {10, 2, 0, 0, 5, 1, 0, 0};
+        hist.mergeLayerCounts(0, counts1.data(), kExperts, false);
+        hist.mergeLayerCounts(1, counts1.data(), kExperts, false);
+        const auto sum1 = exportMoERoutedExpertRoutingPriorFromHistogram(hist, plan, cfg, kLayers);
+        EXPECT_EQ(sum1.total_activations, 36u);
+        const auto loaded1 = loadMoERoutedExpertRoutingPrior(prior_path.string());
+        ASSERT_EQ(loaded1.domains.size(), 1u);
+        EXPECT_DOUBLE_EQ(loaded1.domains[0].layer_expert_scores[0], 10.0);
+
+        // Interval 2: more activations arrive; periodic upsert atomically updates same domain.
+        std::vector<uint64_t> counts2 = {0, 0, 0, 0, 20, 0, 0, 0};
+        hist.mergeLayerCounts(0, counts2.data(), kExperts, false);
+        const auto sum2 = exportMoERoutedExpertRoutingPriorFromHistogram(hist, plan, cfg, kLayers);
+        EXPECT_EQ(sum2.total_activations, 56u);
+        const auto loaded2 = loadMoERoutedExpertRoutingPrior(prior_path.string());
+        ASSERT_EQ(loaded2.domains.size(), 1u);
+        EXPECT_DOUBLE_EQ(loaded2.domains[0].layer_expert_scores[0], 10.0);
+        EXPECT_DOUBLE_EQ(loaded2.domains[0].layer_expert_scores[4], 25.0);
+
+        std::filesystem::remove_all(tmp_dir);
+    }
+
 } // namespace llaminar2::test

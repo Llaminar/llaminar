@@ -5,6 +5,7 @@
 #include "execution/serving/CUDAServingWindowGroup.h"
 
 #include "backends/IWorkerGPUContext.h"
+#include "execution/serving/ServingWindowCalibrator.h"
 #include "utils/Logger.h"
 
 #include <algorithm>
@@ -274,5 +275,68 @@ bool CUDAServingWindowGroup::run(std::span<const serving_step::Command> commands
     }
     result = std::move(results.front());
     return true;
+}
+
+bool CUDAServingWindowGroup::runCalibrationWindow(std::span<const serving_step::Command> commands, std::uint32_t steps, double &elapsed_us, std::string &error)
+{
+    auto &d = *impl_;
+    if (!d.sealed.empty()) { error = d.sealed; return false; }
+    if (!d.onAll(error, [&](std::size_t i, std::string &why) { return d.windows[i]->begin(commands, steps, why); })) return d.seal(error, error);
+    if (!d.onAll(error, [&](std::size_t i, std::string &why) { return d.windows[i]->launchCalibration(why); }))
+    {
+        const std::string why = error;
+        d.stop(d.cards.size());
+        return d.seal(error, "a calibration serving window did not start on every card: " + why);
+    }
+    std::string poll_error;
+    if (!d.wait(d.cards.size(), d.limits.window, &poll_error))
+    {
+        d.stop(d.cards.size());
+        if (!poll_error.empty())
+            return d.seal(error, "a calibration serving window stopped during host poll: " + poll_error);
+        return d.seal(error, "a calibration serving window took longer than " + std::to_string(d.limits.window.count()) + " ms");
+    }
+    std::vector<double> card_us(d.cards.size(), 0.0);
+    std::vector<ServingGroupReport> reports(d.cards.size());
+    if (!d.onAll(error, [&](std::size_t i, std::string &why) { return d.windows[i]->finishCalibration(card_us[i], why, &reports[i]); }))
+    {
+        std::string cards;
+        for (std::size_t i = 0; i < reports.size(); ++i) cards += (i ? ", card " : "card ") + std::to_string(i) + " " + describe(reports[i]);
+        return d.seal(error, "a calibration serving window failed: " + cards + " (" + error + ")");
+    }
+    for (std::size_t i = 0; i < reports.size(); ++i)
+    {
+        if (reports[i].failed || reports[i].stop != Stop::None)
+            return d.seal(error, "a calibration serving window failed: card " + std::to_string(i) + " " + describe(reports[i]));
+        if (reports[i].fingerprint != reports.front().fingerprint)
+            return d.seal(error, "card " + std::to_string(i) + " ended a calibration serving window in another state than card 0");
+    }
+    elapsed_us = *std::max_element(card_us.begin(), card_us.end());
+    return true;
+}
+
+void CUDAServingWindowGroup::setStepCostLedger(const serving_cost::StepCostLedger &ledger)
+{
+    std::string error;
+    if (!impl_->onAll(error, [&](std::size_t i, std::string &why) {
+            try { impl_->windows[i]->setStepCostLedger(ledger); return true; }
+            catch (const std::exception &e) { why = e.what(); return false; }
+        }))
+        throw std::runtime_error("failed to install calibrated step cost ledger across serving group: " + error);
+}
+
+void CUDAServingWindowGroup::resetAfterCalibration()
+{
+    std::string error;
+    if (!impl_->onAll(error, [&](std::size_t i, std::string &why) {
+            try { impl_->windows[i]->resetAfterCalibration(); return true; }
+            catch (const std::exception &e) { why = e.what(); return false; }
+        }))
+        throw std::runtime_error("failed to reset serving group after calibration: " + error);
+}
+
+serving_cost::StepCostLedger CUDAServingWindowGroup::calibrateStepCostLedger()
+{
+    return serving_cost::calibrateServingWindow(*this, card(0).geometry());
 }
 } // namespace llaminar2

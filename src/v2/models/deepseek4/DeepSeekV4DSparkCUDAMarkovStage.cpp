@@ -269,6 +269,7 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
     }();
     const auto codes = codesCount_ ? bank<std::int8_t>(kCode, codesCount_) : std::span<std::int8_t>{};
     const auto scales = codesCount_ ? bank<float>(kScale, codesCount_/32u) : std::span<float>{};
+    CUDADraftHeadPlane l2Bias{};
     if (head_)
     {
         verify(head_->matrix.exportContiguousFloatingPointWeights(head_->weights) && head_->weights.valid() && head_->weights.type == TensorType::BF16 &&
@@ -284,6 +285,12 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
             head_->bias = CUDADraftHeadPlane::encode(static_cast<const std::uint16_t *>(w->weights), first, columns, rank,
                 bank<std::byte>(kBiasPlane, CUDADraftHeadPlane::bytes(columns, rank)), stream);
     }
+    else if (const auto *w = std::get_if<::llaminar2::cuda::FloatingDecodeProjection>(&weights);
+             copiesBias(m) && vocab >= 32768 && w && w->encoding == ::llaminar2::cuda::FloatingDecodeProjection::Encoding::BF16)
+    {
+        l2Bias = CUDADraftHeadPlane::encode(static_cast<const std::uint16_t *>(w->weights), 0, vocab, rank,
+            bank<std::byte>(kBiasPlane, CUDADraftHeadPlane::bytes(vocab, rank)), stream);
+    }
     generation_ = workspace_->id();
     program_.emplace(CUDADSparkGreedyMarkovProgram::prepare(device(), {
         .rows = {vocab, m.hidden(), rank, f(1), f(3), f(4), f(2), f(5), confidence.gpu_data_ptr(),
@@ -295,7 +302,7 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
         .partialValues = bank<float>(kValues, partials_), .supportStride = stride_,
         .support = static_cast<std::int32_t *>(pointer(7)), .probability = f(9),
         .proposal = serving_ ? serving_->proposals : static_cast<std::int32_t *>(pointer(8)), .firstColumn = head_ ? head_->plane.first : 0, .columns = head_ ? head_->plane.columns : 0,
-        .peer = head_ ? head_->peer : PeerPushBinding{}, .bias = head_ ? head_->bias : CUDADraftHeadPlane{}}, generation_));
+        .peer = head_ ? head_->peer : PeerPushBinding{}, .bias = head_ ? head_->bias : l2Bias}, generation_));
     stream_ = stream;
     return true;
 }
@@ -346,6 +353,10 @@ WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4Draf
     {
         keep(kHeadPlane, bytes);
         if (copiesBias(m)) keep(kBiasPlane, CUDADraftHeadPlane::bytes(mostColumns(m.block().vocab, participants), m.markovRank()));
+    }
+    else if (copiesBias(m) && m.block().vocab >= 32768)
+    {
+        keep(kBiasPlane, CUDADraftHeadPlane::bytes(m.block().vocab, m.markovRank()));
     }
     if (ggufToTensorType(m.global(G::MarkovOutput).tensor.type) == TensorType::Q8_0)
     {
@@ -410,7 +421,8 @@ std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::make(std::shared_ptr<const
     const int requests = serving ? serving->requests : 1;
     verify(requests > 0 && requests <= 8, "invalid serving request count");
     const int vocabParticipants = (serving && shared) ? shared->sum.participants() : 1;
-    const auto declared = declareActivations(m, owner->device(), static_cast<int>(stride), requests, vocabParticipants, serving ? proposals : 0);
+    const auto declared = declareActivations(m, owner->device(), static_cast<int>(stride), requests, vocabParticipants,
+        (serving && shared) ? proposals : m.blockSize());
     Roots roots;
     for (unsigned i = 0; i < roots.size(); ++i)
     {

@@ -87,12 +87,14 @@ __device__ __forceinline__ std::size_t hcLiveColumns(RowExtent extent, int hidde
 // --------------------------------------------------------------------------- compressor
 #if defined(DSV4_CUDA)
 /** @brief Replace the one live carry slot after all completed-interval readers retire. */
+template <bool Piece = false>
 __device__ __forceinline__ void writeCompressorCurrentCarry(const CompressorPoolArgs &a,
     float *stateKV, float *stateScore, int pos)
 {
     const auto &g = a.geometry;
     const int width = g.projectionWidth();
-    const auto slot = static_cast<std::size_t>(pos % g.stateRows()) * width;
+    const auto slot = (Piece ? a.paged.skip(static_cast<std::size_t>(g.stateRows()) * width) : 0u) +
+        static_cast<std::size_t>(pos % g.stateRows()) * width;
     const auto bias = static_cast<std::size_t>(pos % g.ratio) * width;
     for (int c = threadIdx.x; c < width; c += kThreads)
     {
@@ -110,6 +112,7 @@ __device__ __forceinline__ void writeCompressorCurrentCarry(const CompressorPool
  * barrier must precede every store, even though only one slot is overwritten.
  * Prefill continues to join separate pool CTAs before replacing carried rows.
  */
+template <bool Piece = false>
 __device__ __forceinline__ void commitCompressorSingleRow(const CompressorPoolArgs &a,
     float *stateKV, float *stateScore, CompressorIntervalScratch &scratch)
 {
@@ -118,18 +121,19 @@ __device__ __forceinline__ void commitCompressorSingleRow(const CompressorPoolAr
     if (pos < 0 || pos / g.ratio >= g.poolRows) invalidDeviceState();
     if (pos % g.ratio == g.ratio - 1)
     {
-        publishCompletedCompressorInterval(a, pos, pos / g.ratio, scratch);
+        publishCompletedCompressorInterval<Piece>(a, pos, pos / g.ratio, scratch);
         __syncthreads();
     }
-    writeCompressorCurrentCarry(a, stateKV, stateScore, pos);
+    writeCompressorCurrentCarry<Piece>(a, stateKV, stateScore, pos);
 }
 
 #endif
 
+template <bool Piece = false>
 __device__ __forceinline__ void packRawRingRow(const RawStoreArgs &a, int r, int pos)
 {
     __shared__ RawRingPackScratch scratch;
-    packRawRingRow(a, r, pos, scratch);
+    packRawRingRow<Piece>(a, r, pos, scratch);
 }
 
 // --------------------------------------------------------------------------- indexer
@@ -192,7 +196,7 @@ struct alignas(16) IndexerDotScratch { float dots[kIndexerHeadTile][kIndexerDotS
  * 16 heads into its score in ascending head order (qat::indexerAccumulate),
  * so the score keeps the CPU's operation sequence exactly.
  */
-template <bool Hopper = false, class IndexerArgs>
+template <bool Hopper = false, bool Paged = true, class IndexerArgs>
 __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, int r, int passRow,
     int visible, int first, int stride, std::uint8_t *indexerShared, IndexerDotScratch &bank,
     int poolStride = 0, int pendingBase = 0)
@@ -229,8 +233,18 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, in
     // tentative view substitutes only keys at or above the committed cursor.
     const auto keyAt = [&](int id) {
         if constexpr (!std::is_same_v<IndexerArgs, IndexerTopKArgs>)
+        {
             if (id >= pendingBase) return a.pendingPool + static_cast<std::size_t>(id - pendingBase) * entryBytes;
-        return a.pool + static_cast<std::size_t>(id) * entryBytes;
+            return a.pool + static_cast<std::size_t>(id) * entryBytes;
+        }
+        else if constexpr (Paged)
+        {
+            return a.paged.entry(a.pool, static_cast<std::uint32_t>(id), entryBytes);
+        }
+        else
+        {
+            return a.pool + static_cast<std::size_t>(id) * entryBytes;
+        }
     };
     for (int tile = first; tile < visible; tile += stride) // CTA-uniform
     {
@@ -513,6 +527,25 @@ struct alignas(16) SparsePartitionScratch
 
 /** @brief Checked tentative row and original frontier, resolved by the owning CTA. */
 struct VerifierSparseRow { int row, frontier, activeChunks; };
+/** @brief Checked serving row with per-row absolute position, seat, and request span for paged multi-request verification. */
+struct ServingSparseRow { int row, pos, activeChunks; std::uint32_t seat; int reqStartPos, reqFirstRow; };
+/** @brief Paged per-seat sparse attention operands for exact single-device serving verification. */
+struct ServingSparseAttentionArgs
+{
+    int rows = 0, window = 0, heads = 0, ratio = 0, topK = 0;
+    PackedKVEntryFormat format;
+    float scale = 1.0f;
+    RopePolicy rope;
+    const float *query = nullptr;
+    const float *chunkKV = nullptr;
+    const float *sinks = nullptr;
+    const std::uint8_t *rawRing = nullptr;
+    const std::uint8_t *pendingRaw = nullptr;
+    PagedEntries pool{};
+    const std::int32_t *selected = nullptr;
+    float *output = nullptr;
+    float *partial = nullptr;
+};
 inline constexpr int kSparseStagedWords = (kAttentionSliceDims / 16) * kAttentionSplitTerms * 4 * kThreads;
 
 /**
@@ -593,27 +626,33 @@ __device__ __forceinline__ void stageSpreadPackedKeys(const Args &a, int positio
 enum class SparseSlotExchange { Warp, ScoreRow };
 
 template<bool Compact, bool ResidentSelected = false, bool Spread = false,
-    SparseSlotExchange Exchange = SparseSlotExchange::Warp, class Row, class Args>
+    SparseSlotExchange Exchange = SparseSlotExchange::Warp, bool StageAllQ = false, class Row, class Args>
 __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, Row row, int group,
     int chunkIndex, SparsePartitionScratch &scratch, std::uint32_t *tail = nullptr,
     const std::uint32_t *staged = nullptr)
 {
     constexpr bool fixed = std::is_same_v<Row, ResidentSparseDecodeRow>;
     constexpr bool verifier = std::is_same_v<Row, VerifierSparseRow>;
-    static_assert(fixed || verifier ? Compact : std::is_same_v<Row, int>);
+    constexpr bool serving = std::is_same_v<Row, ServingSparseRow>;
+    static_assert(fixed || verifier || serving ? Compact : std::is_same_v<Row, int>);
     constexpr bool sharedSlots = Exchange == SparseSlotExchange::ScoreRow;
     static_assert(!sharedSlots || (fixed && !Spread && kAttentionScoreStride >= kAttentionKeyTile));
     int r = 0;
-    int start;
+    int start = 0;
     int live;
+    int pos = 0;
     if constexpr (fixed)
     {
-        start = row.position;
+        start = pos = row.position;
         live = 1;
     }
     else if constexpr (verifier)
     {
-        r = row.row; start = row.frontier; live = a.rows;
+        r = row.row; start = row.frontier; pos = start + r; live = a.rows;
+    }
+    else if constexpr (serving)
+    {
+        r = row.row; pos = row.pos; live = a.rows;
     }
     else
     {
@@ -621,10 +660,11 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
         live = liveRows(a.extent);
         if (r >= live) return;
         start = contiguousStart(a.positions, r);
+        pos = start + r;
     }
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int chunks = [&] {
-        if constexpr (fixed || verifier) return kDeepSeekV4SparseAttentionChunks;
+        if constexpr (fixed || verifier || serving) return kDeepSeekV4SparseAttentionChunks;
         else return a.keyChunks > 0 ? a.keyChunks : 1;
     }();
     const int h0 = group * kAttentionHeadTile;
@@ -633,7 +673,6 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
     const int warp = static_cast<int>(threadIdx.x) / 32;
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int g = lane / 4, t = lane % 4;
-    const int pos = start + r;
     const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
     const int slice0 = warp * kAttentionSliceDims;
     const bool sliceActive = slice0 < dim; // warp-uniform
@@ -666,7 +705,12 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
 #pragma unroll
             for (int k = 0; k < kAttentionSplitTerms; ++k)
             {
-                if constexpr (verifier)
+                if constexpr (StageAllQ)
+                {
+                    tail[sparseStagedWord(ks, k, i, static_cast<int>(threadIdx.x))] = terms[k];
+                    continue;
+                }
+                if constexpr (verifier || serving)
                     if (sparseFragmentStaged(ks, k))
                     {
                         tail[sparseStagedWord(ks, k, i, static_cast<int>(threadIdx.x))] = terms[k];
@@ -680,7 +724,7 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
     // Leave the original bidirectional prefill scan on the general entry.
     int rawFirst, rawCount, total;
     bool usesShortlist;
-    if constexpr (verifier)
+    if constexpr (verifier || serving)
     {
         const auto shape = verifierSparseRowSplits(pos, a.window, a.ratio, a.topK);
         rawFirst = shape.rawFirst; rawCount = shape.rawCount; total = shape.logicalSlots;
@@ -727,10 +771,10 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
         ? rawCount + min(a.topK, (pos + 1) / a.ratio) : total;
     const auto compactBlock = [&](int block) {
         if (!usesShortlist) return block;
-        if constexpr (verifier)
+        if constexpr (verifier || serving)
             if (block >= (pos + 1) / a.ratio) return -1;
         const int chosen = a.selected[static_cast<std::size_t>(r) * a.topK + block];
-        if constexpr (verifier)
+        if constexpr (verifier || serving)
             if (chosen < 0 || chosen >= (pos + 1) / a.ratio) invalidDeviceState();
         return chosen;
     };
@@ -774,6 +818,13 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                         : p < start ? a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes
                                     : a.pendingRaw + static_cast<std::size_t>(p - start) * entryBytes;
                 }
+                else if constexpr (serving)
+                {
+                    kind = p == pos ? 1 : 2;
+                    source = p == pos ? static_cast<const void *>(a.chunkKV + static_cast<std::size_t>(r) * dim)
+                        : p >= row.reqStartPos ? static_cast<const void *>(a.pendingRaw + static_cast<std::size_t>(row.reqFirstRow + (p - row.reqStartPos)) * entryBytes)
+                        : static_cast<const void *>(a.rawRing + (static_cast<std::size_t>(row.seat) * a.window + static_cast<std::size_t>(p % a.window)) * entryBytes);
+                }
                 else
                 {
                 kind = p >= start ? 1 : 2;
@@ -792,6 +843,10 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                         const int base = start / a.ratio;
                         source = block < base ? a.pool + static_cast<std::size_t>(block) * entryBytes
                                               : a.pendingPool + static_cast<std::size_t>(block - base) * entryBytes;
+                    }
+                    else if constexpr (serving)
+                    {
+                        source = a.pool.atChecked(row.seat, static_cast<std::uint32_t>(block));
                     }
                     else source = a.pool + static_cast<std::size_t>(block) * entryBytes;
                 }
@@ -931,6 +986,40 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
         else __syncwarp();
         // (2) Partial scores of this warp's slice: S_w[16 heads][16 keys].
         float s[kAttentionKeyTile / 8][4];
+        if constexpr (StageAllQ)
+        {
+#pragma unroll
+            for (int nt = 0; nt < kAttentionKeyTile / 8; ++nt)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[nt][i] = 0.0f;
+            if (sliceActive)
+            {
+#pragma unroll
+                for (int ks = 0; ks < kSteps; ++ks)
+#pragma unroll
+                    for (int k = 0; k < kAttentionSplitTerms; ++k)
+                    {
+                        std::uint32_t fragment[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            fragment[i] = tail[sparseStagedWord(ks, k, i, static_cast<int>(threadIdx.x))];
+#pragma unroll
+                        for (int nt = 0; nt < kAttentionKeyTile / 8; ++nt)
+                        {
+                            const auto *row = reinterpret_cast<const std::uint32_t *>(keys[warp][nt * 8 + g]);
+                            mmaBF16(s[nt], fragment, row[ks * 8 + t], row[ks * 8 + 4 + t]);
+                        }
+                    }
+            }
+#pragma unroll
+            for (int nt = 0; nt < kAttentionKeyTile / 8; ++nt)
+            {
+                *reinterpret_cast<float2 *>(&partial[warp][g][nt * 8 + 2 * t]) = make_float2(s[nt][0], s[nt][1]);
+                *reinterpret_cast<float2 *>(&partial[warp][g + 8][nt * 8 + 2 * t]) = make_float2(s[nt][2], s[nt][3]);
+            }
+        }
+        else
+        {
 #pragma unroll
         for (int nt = 0; nt < kAttentionKeyTile / 8; ++nt)
         {
@@ -946,7 +1035,7 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
 #pragma unroll
                     for (int k = 0; k < kAttentionSplitTerms; ++k)
                     {
-                        if constexpr (verifier)
+                        if constexpr (verifier || serving)
                             if (sparseFragmentStaged(ks, k))
                             {
                                 std::uint32_t fragment[4];
@@ -962,6 +1051,7 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
             }
             *reinterpret_cast<float2 *>(&partial[warp][g][nt * 8 + 2 * t]) = make_float2(s[nt][0], s[nt][1]);
             *reinterpret_cast<float2 *>(&partial[warp][g + 8][nt * 8 + 2 * t]) = make_float2(s[nt][2], s[nt][3]);
+        }
         }
         __syncthreads();
         // (3) Online softmax: one (head, key) score per thread; the 16 threads
@@ -1026,13 +1116,13 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
     __syncthreads();
     if (sj == 0) rowScale[si] = l;
     __syncthreads();
-    if (fixed || verifier || chunks > 1)
+    if (fixed || verifier || serving || chunks > 1)
     {
         // Split decode: publish this chunk's online-softmax partials. The 16
         // threads of a head agree on (m, l); one writes them and every slice
         // thread stores its two head rows of the o accumulator. Region =
         // [m:16][l:16][o: 16 heads x headDim] of chunk c in ascending order.
-        if (fixed || verifier || a.partial)
+        if (fixed || verifier || serving || a.partial)
         {
             const int regionSize = kAttentionHeadTile * (2 + dim);
             float *chunkBase = a.partial +
@@ -1106,12 +1196,13 @@ __device__ __forceinline__ void combineSparseAttentionGroup(const Args &a, Row r
 {
     constexpr bool fixed = std::is_same_v<Row, ResidentSparseDecodeRow>;
     constexpr bool verifier = std::is_same_v<Row, VerifierSparseRow>;
-    static_assert(fixed || verifier ? Compact : std::is_same_v<Row, int>);
+    constexpr bool serving = std::is_same_v<Row, ServingSparseRow>;
+    static_assert(fixed || verifier || serving ? Compact : std::is_same_v<Row, int>);
     int r = 0;
     int produced;
     if constexpr (fixed)
         produced = row.activeChunks;
-    else if constexpr (verifier) { r = row.row; produced = row.activeChunks; }
+    else if constexpr (verifier || serving) { r = row.row; produced = row.activeChunks; }
     else
     {
         r = row;
@@ -1124,7 +1215,7 @@ __device__ __forceinline__ void combineSparseAttentionGroup(const Args &a, Row r
     const int dim = a.format.headDim;
     const int nope = dim - a.rope.ropeDim;
     const int chunks = [&] {
-        if constexpr (fixed || verifier) return kDeepSeekV4SparseAttentionChunks;
+        if constexpr (fixed || verifier || serving) return kDeepSeekV4SparseAttentionChunks;
         else return a.keyChunks;
     }();
     const int regionSize = kAttentionHeadTile * (2 + dim);
@@ -1156,6 +1247,7 @@ __device__ __forceinline__ void combineSparseAttentionGroup(const Args &a, Row r
     const int pos = [&] {
         if constexpr (fixed) return row.position;
         else if constexpr (verifier) return row.frontier + r;
+        else if constexpr (serving) return row.pos;
         else return contiguousStart(a.positions, r) + r;
     }();
     float *out = a.output + (static_cast<std::size_t>(r) * a.heads + h) * dim;

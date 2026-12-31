@@ -47,6 +47,6 @@ public:
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(
         std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, std::size_t layer,
-        const PreAttentionSeats *seats = nullptr);
+        const PreAttentionSeats *seats = nullptr, int requests = 1);
 };
 } // namespace llaminar2::deepseek4

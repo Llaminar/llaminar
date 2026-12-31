@@ -1623,6 +1623,9 @@ namespace llaminar2
                 oss << "    routing_prior_export_path: " << seed.export_prior_path << "\n";
                 oss << "    routing_prior_domain_name: " << seed.export_domain_name << "\n";
                 oss << "    routing_prior_domain_weight: " << seed.export_domain_weight << "\n";
+                if (seed.export_interval_seconds > 0.0)
+                    oss << "    routing_prior_export_interval_seconds: "
+                        << seed.export_interval_seconds << "\n";
             }
         }
         if (mtp_draft_diet)

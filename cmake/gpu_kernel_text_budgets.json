@@ -223,6 +223,12 @@
         "reason": "Counted prefill post-attention and partial projection split from CUDADeepSeekV4Kernels.cu."
       },
       {
+        "pattern": "CUDADeepSeekV4ServingPostAttention.cu",
+        "max_text_bytes": 524288,
+        "forbid_private_memory": true,
+        "reason": "Dedicated slim-SMEM zero-ABI-call single-GPU serving exact post-attention megakernel."
+      },
+      {
         "pattern": "CUDADeepSeekV4DraftPostAttention.cu",
         "max_text_bytes": 917504,
         "forbid_private_memory": true,

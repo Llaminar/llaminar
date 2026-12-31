@@ -743,6 +743,14 @@ namespace llaminar2
         /** @brief Current session occupancy (owning thread only). */
         virtual ServingBatchOccupancy servingBatchOccupancy() const { return {}; }
 
+        /**
+         * @brief Persist a periodic routing-prior snapshot when the server is idle.
+         *
+         * Called only on the serving driver thread after a request finishes and
+         * active occupancy reaches zero. Returns true when a snapshot was written.
+         */
+        virtual bool maybeExportRoutingPriorOnIdle() { return false; }
+
         /** @brief Why servingBatchCapacity() is zero; empty when serving is supported. */
         virtual std::string servingBatchUnsupportedReason() const { return "unsupported runner"; }
         /**

@@ -230,6 +230,12 @@ namespace llaminar2
                 errors.push_back(
                     "--moe-routing-prior-domain-weight must be finite and positive");
             }
+            if (!std::isfinite(config.export_interval_seconds) ||
+                config.export_interval_seconds < 0.0)
+            {
+                errors.push_back(
+                    "--moe-routing-prior-export-interval-seconds must be finite and non-negative");
+            }
             if (rebalance_mode == MoERebalanceRuntimeMode::Off)
             {
                 errors.push_back(
@@ -246,6 +252,17 @@ namespace llaminar2
         {
             errors.push_back(
                 "--moe-routing-prior-domain-weight must be finite and positive");
+        }
+        else if (!std::isfinite(config.export_interval_seconds) ||
+                 config.export_interval_seconds < 0.0)
+        {
+            errors.push_back(
+                "--moe-routing-prior-export-interval-seconds must be finite and non-negative");
+        }
+        else if (config.export_interval_seconds > 0.0)
+        {
+            errors.push_back(
+                "--moe-routing-prior-export-interval-seconds requires --moe-routing-prior-export <path>");
         }
         return errors;
     }
