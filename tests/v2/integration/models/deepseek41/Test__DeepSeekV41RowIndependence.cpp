@@ -1,17 +1,22 @@
 /**
  * @file Test__DeepSeekV41RowIndependence.cpp
- * @brief Every dense engine projection of the release model gives a row the same bytes alone and inside any chunk.
+ * @brief Every dense engine projection and the routed experts of the release model give a row the same bytes alone and inside
+ * any chunk.
  *
  * The tiny engine test proves this for whole forwards, but its matrices are too small for the blocking and the matrix
  * units that the release shapes use. This test runs the shapes themselves.
  */
+#include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "kernels/deepseek41/DeepSeekV41PreAttention.h"
+#include "mocks/MockComputeStage.h"
 #include "tensors/Tensors.h"
+#include "utils/CPUExpertStageTestAdmission.h"
 #include "utils/CPUProjectionTestWorkspace.h"
 
 #include <gtest/gtest.h>
 #include <omp.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <random>
@@ -96,6 +101,86 @@ TEST_P(DeepSeekV41RowIndependence, ReleaseShapesGiveARowTheSameBytesAloneAndInAC
                 ASSERT_EQ(std::memcmp(chunk->data() + static_cast<std::size_t>(row) * outputs, alone->data() + static_cast<std::size_t>(row) * outputs, outputs * 4), 0)
                     << "chunks of " << size << ", row " << row;
         }
+    }
+}
+
+/**
+ * @brief A routed row has its decode bytes in every prompt chunk, although prefill schedules the MXFP4 experts differently.
+ * @details The chunks give the experts groups of one row, of a few rows, and beyond one 64-row strip.
+ */
+TEST(DeepSeekV41RoutedExperts, ReleaseShapesGiveARowItsDecodeBytesInAChunk)
+{
+    constexpr int kRows = 131, kHidden = 5120, kIntermediate = 2304, kExperts = 3, kRoutes = 2;
+    constexpr auto rows = static_cast<std::size_t>(kRows), hidden = static_cast<std::size_t>(kHidden), routes = static_cast<std::size_t>(kRoutes);
+    std::mt19937 random(23);
+    const auto matrix = [&](int outputs, int inputs) {
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(outputs) * static_cast<std::size_t>(inputs) / MXFP4Block::BLOCK_SIZE * sizeof(MXFP4Block));
+        for (auto &byte : raw) byte = static_cast<std::uint8_t>(random());
+        // Block exponents span a factor of eight: sums then depend on their order.
+        for (auto *block = reinterpret_cast<MXFP4Block *>(raw.data()), *end = block + raw.size() / sizeof(MXFP4Block); block != end; ++block)
+            block->e = static_cast<std::uint8_t>(118 + random() % 4);
+        return std::make_shared<MXFP4Tensor>(std::vector{static_cast<std::size_t>(outputs), static_cast<std::size_t>(inputs)}, raw);
+    };
+    const auto tensor = [&](std::size_t columns) { return std::make_shared<FP32Tensor>(std::vector{rows, columns}); };
+    const auto input = tensor(hidden), experts = tensor(routes), weights = tensor(routes);
+    std::normal_distribution<float> normal;
+    for (std::size_t i = 0; i < rows * hidden; ++i) input->mutable_data()[i] = normal(random);
+    for (std::size_t row = 0; row < rows; ++row)
+    {
+        // Expert 0 gets nearly every row, the other two share the second route.
+        experts->mutable_data()[row * routes] = row % 16 ? 0.f : 1.f;
+        experts->mutable_data()[row * routes + 1] = 2.f;
+        weights->mutable_data()[row * routes] = 1.1f;
+        weights->mutable_data()[row * routes + 1] = 0.4f;
+    }
+    MoEExpertComputeStage::Params all;
+    all.device_id = DeviceId::cpu();
+    all.input = input.get();
+    all.routing_indices = experts.get();
+    all.routing_weights = weights.get();
+    all.cpu_router_q8_input_publication = CPURouterQ8InputPublicationPolicy::PublishTransportedRows;
+    all.d_model = kHidden;
+    all.expert_intermediate = kIntermediate;
+    all.num_experts = kExperts;
+    all.top_k = kRoutes;
+    all.seq_len = kRows;
+    all.swiglu_activation = ExpertSwiGLUActivationPolicy::fromOperandLimit(10.f);
+    for (int expert = 0; expert < kExperts; ++expert)
+    {
+        all.expert_gate_views.push_back(matrix(kIntermediate, kHidden));
+        all.expert_up_views.push_back(matrix(kIntermediate, kHidden));
+        all.expert_down_views.push_back(matrix(kHidden, kIntermediate));
+    }
+    const auto store = admitCPUExpertStageForTest(all, PhysicalMemoryOwner::PrimaryModelWeights);
+    ASSERT_TRUE(MoEExpertComputeStage::prepareExpertGemmEngines(all));
+    ExpertGemmRegistry registry;
+    publishCPUExpertStageRegistryForTest(all, registry);
+    llaminar2::testing::MockDeviceContext context(DeviceId::cpu(), ComputeBackendType::CPU);
+    const auto run = [&](FP32Tensor &output, int first, int count, MoEOverlayServicePhaseHint phase) {
+        const auto at = static_cast<std::size_t>(first), n = static_cast<std::size_t>(count);
+        const auto in = input->create_view({n, hidden}, at * hidden), out = output.create_view({n, hidden}, at * hidden);
+        const auto ids = experts->create_view({n, routes}, at * routes), scales = weights->create_view({n, routes}, at * routes);
+        auto params = all;
+        params.input = in.get();
+        params.output = out.get();
+        params.routing_indices = ids.get();
+        params.routing_weights = scales.get();
+        params.seq_len = count;
+        params.service_phase = phase;
+        MoEExpertComputeStage stage(params);
+        const CPUStageTestWorkspace workspace(stage, count);
+        return stage.execute(&context);
+    };
+    const auto decoded = tensor(hidden), chunk = tensor(hidden);
+    for (int row = 0; row < kRows; ++row) ASSERT_TRUE(run(*decoded, row, 1, MoEOverlayServicePhaseHint::Decode));
+    ASSERT_TRUE(std::any_of(decoded->data(), decoded->data() + rows * hidden, [](float v) { return v != 0.f; }));
+    for (const int size : {1, 2, 9, 16, 67, kRows})
+    {
+        std::fill_n(chunk->mutable_data(), rows * hidden, -1.0f);
+        for (int first = 0; first < kRows; first += size)
+            ASSERT_TRUE(run(*chunk, first, std::min(size, kRows - first), MoEOverlayServicePhaseHint::Prefill));
+        for (std::size_t row = 0; row < rows; ++row)
+            ASSERT_EQ(std::memcmp(chunk->data() + row * hidden, decoded->data() + row * hidden, hidden * 4), 0) << "chunks of " << size << ", row " << row;
     }
 }
 

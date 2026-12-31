@@ -11,6 +11,7 @@
 #include "interfaces/IModelContext.h"
 #include "loaders/HostImmutableRowProvider.h"
 #include "utils/DebugEnv.h"
+#include "utils/PerfStatsCollector.h"
 #include "utils/TestOrchestrationHelper.h"
 
 #include <gtest/gtest.h>
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -183,6 +185,33 @@ TEST(DeepSeekV41Engine, MiddleChunksLeaveOutTheRestOfTheModel)
     EXPECT_EQ(ran("DEEPSEEK_V41_WRITE_FFN"), 4u + 4u + 5u + 8u);
     EXPECT_EQ(ran("DEEPSEEK_V41_HEAD_READ"), 1u);
     EXPECT_EQ(ran("LM_HEAD"), 1u);
+}
+
+/** @brief The prompt runs its experts as prefill. No expert work counts as MTP, which the model refuses. */
+TEST(DeepSeekV41Engine, CountsPromptRowsAsPrefill)
+{
+    struct Collect
+    {
+        Collect() { ::setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1); PerfStatsCollector::reset(); }
+        ~Collect() { ::unsetenv("LLAMINAR_PERF_STATS_SUMMARY"); PerfStatsCollector::reset(); }
+    } collect;
+    const ChunkRows chunk(8);
+    const auto runner = makeRunner(DEEPSEEK41_TINY_MODEL_Q8_0);
+    (void)prefill(*runner, prompt(32));
+    for (int next = 32; next < 36; ++next) feed(*runner, kTokens[next]);
+    double routed = 0, shared = 0;
+    for (const auto &record : PerfStatsCollector::snapshot({}))
+    {
+        EXPECT_FALSE(record.domain == "mtp" && record.name.starts_with("moe_")) << record.name;
+        if (record.domain != "prefill") continue;
+        EXPECT_EQ(record.phase, "prefill") << record.name;
+        if (record.name == "moe_routed_grouped_decode_equivalent_prefill_rows") routed += record.value;
+        if (record.name == "moe_shared_grouped_decode_equivalent_prefill_rows") shared += record.value;
+    }
+    // Four layers compute all 32 rows, the last KV source 10, the layers behind it 7 and 4. The last layer computes one row,
+    // which runs like a decoded one and has no grouped counter.
+    EXPECT_EQ(routed, 4 * 32 + 10 + 7 + 4);
+    EXPECT_EQ(shared, routed);
 }
 
 /**

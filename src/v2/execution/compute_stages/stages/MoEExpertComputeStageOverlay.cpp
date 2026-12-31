@@ -48,6 +48,10 @@ namespace llaminar2
         : IComputeStage(params.device_id), params_(std::move(params))
     {
         validateSharedPublication(params_.output_role, params_.phase, params_.device_id);
+        if (params_.decode_equivalent_rows &&
+            (!params_.device_id.is_cpu() || params_.force_decode_equivalent_verifier_prefill ||
+             (params_.phase != MoEOverlayServicePhaseHint::Decode && params_.phase != MoEOverlayServicePhaseHint::Prefill)))
+            throw std::invalid_argument("Shared expert rows with decode bytes require ordinary CPU work of a declared phase");
         scratch_gate_ = dynamic_cast<FP32Tensor *>(params_.gate_scratch);
         scratch_up_ = dynamic_cast<FP32Tensor *>(params_.up_scratch);
 
@@ -495,6 +499,11 @@ namespace llaminar2
                params_.seq_len >= 1;
     }
 
+    bool SharedExpertFFNStage::shouldUseDecodeEquivalentOrdinaryRows() const
+    {
+        return params_.decode_equivalent_rows && params_.seq_len > 1;
+    }
+
     bool SharedExpertFFNStage::usesDecodeEquivalentVerifierPrefillForTesting() const
     {
         return shouldUseDecodeEquivalentVerifierPrefill();
@@ -533,7 +542,8 @@ namespace llaminar2
                       "multi-row publication requires a device-resident row copy primitive before capture");
             return false;
         }
-        PerfStatsCollector::addCounter(
+        const bool verifier_rows = shouldUseDecodeEquivalentVerifierPrefill();
+        if (verifier_rows) PerfStatsCollector::addCounter(
             "mtp",
             "moe_decode_equivalent_verifier_prefill_runs",
             1.0,
@@ -649,11 +659,13 @@ namespace llaminar2
         if (params_.device_id.is_gpu())
             gpuExecution().publish(params_.output);
 
+        // More than one ordinary row is always a piece of a prompt.
         PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_shared_grouped_decode_equivalent_verifier_prefill_rows",
+            verifier_rows ? "mtp" : "prefill",
+            verifier_rows ? "moe_shared_grouped_decode_equivalent_verifier_prefill_rows"
+                          : "moe_shared_grouped_decode_equivalent_prefill_rows",
             static_cast<double>(params_.seq_len),
-            "verifier",
+            verifier_rows ? "verifier" : "prefill",
              params_.device_id.toString(),
             {{"stage", "shared_expert"},
              {"route", (params_.device_id.is_cuda() ||
@@ -815,11 +827,11 @@ namespace llaminar2
             return false;
 
         IMoEKernel *kernel = ensureMoEKernel();
-        if (shouldUseDecodeEquivalentVerifierPrefill())
+        if (shouldUseDecodeEquivalentVerifierPrefill() || shouldUseDecodeEquivalentOrdinaryRows())
         {
             if (!executeDecodeEquivalentVerifierPrefill(ctx, kernel, d_model, intermediate))
             {
-                LOG_ERROR("[SharedExpertFFNStage] Decode-equivalent verifier shared expert path failed");
+                LOG_ERROR("[SharedExpertFFNStage] Decode-equivalent shared expert path failed");
                 return false;
             }
             return true;

@@ -605,7 +605,9 @@ namespace llaminar2
          * @brief Every row of every forward has the bytes that a decode of that row alone gives.
          *
          * A model declares it when it rounds stored state so coarsely that one differing bit upstream becomes a
-         * visible error. Its chunk split and its decode then use the kernels whose rows are independent.
+         * visible error. Its chunk split and its decode then use the kernels whose rows are independent. This is
+         * arithmetic, not MTP verifier work: the rows keep the phase of their forward. The routed FFN service
+         * selects such kernels on the CPU only.
          */
         bool row_exact_arithmetic = false;
 

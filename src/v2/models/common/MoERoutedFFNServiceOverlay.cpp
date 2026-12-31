@@ -4898,6 +4898,13 @@ namespace llaminar2
                 (!shared_gpu_table_verifier_prefill &&
                  (!shared_grouped_verifier_prefill &&
                   forceDecodeEquivalentMoEVerifier(shared_device)));
+            // The routed experts give every row its decode bytes in any phase. The ordinary dense prefill route does not.
+            if (shared_device.is_cpu() && core_.config().row_exact_arithmetic && !mtp_sidecar_context &&
+                !shared_params.force_decode_equivalent_verifier_prefill)
+            {
+                shared_params.decode_equivalent_rows = true;
+                shared_params.phase = ctx.routed_service_phase;
+            }
             /*
              * Phase-split MTP sidecars execute against the replicated dense-decode
              * weight view rather than the ordinary per-rank TP decode view.  The

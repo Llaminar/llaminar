@@ -906,25 +906,27 @@ TEST_F(MoERoutingStageTest, CPUGroupedVerifierEvidenceRejectsInvalidGeometry)
         EXPECT_EQ(histogram.activationCount(0, expert), 0u);
 }
 
-/** @brief One row does not imply serial decode: phase is a graph-owned fact. */
-TEST_F(MoERoutingStageTest, CPUOneRowRoutingEvidenceHasExplicitPhase)
+/** @brief Neither one row nor several imply a phase: it is a graph-owned fact. */
+TEST_F(MoERoutingStageTest, CPURoutingEvidenceHasExplicitPhase)
 {
-    auto input = TestTensorFactory::createFP32Random({1, D_MODEL}, -0.5f, 0.5f, 1240);
-    auto gate = TestTensorFactory::createFP32Random({NUM_EXPERTS, D_MODEL}, -0.1f, 0.1f, 1241);
-    auto indices = TestTensorFactory::createFP32({1, TOP_K});
-    auto weights = TestTensorFactory::createFP32({1, TOP_K});
+    for (const int rows : {1, 5})
     for (const auto phase : {ExpertHistogramSource::DecodeToken,
          ExpertHistogramSource::PrefillChunk, ExpertHistogramSource::GroupedVerifier})
     {
-        SCOPED_TRACE(static_cast<int>(phase));
+        if (phase == ExpertHistogramSource::DecodeToken && rows > 1) continue; // An ordinary decode step has one row.
+        SCOPED_TRACE(::testing::Message() << "phase=" << static_cast<int>(phase) << " rows=" << rows);
+        auto input = TestTensorFactory::createFP32Random({rows, D_MODEL}, -0.5f, 0.5f, 1240);
+        auto gate = TestTensorFactory::createFP32Random({NUM_EXPERTS, D_MODEL}, -0.1f, 0.1f, 1241);
+        auto indices = TestTensorFactory::createFP32({rows, TOP_K});
+        auto weights = TestTensorFactory::createFP32({rows, TOP_K});
         DecodeExpertHistogramConfig config;
         config.num_layers = 1;
         config.num_experts = NUM_EXPERTS;
         config.top_k = TOP_K;
-        config.window_size = 4;
+        config.window_size = 4 * rows;
         config.sockets = {DeviceId::cpu()};
         config.ownership = MoELayeredExpertOwnership::uniform(1, 1, std::vector<int>(NUM_EXPERTS, 0));
-        admitObservedExpertDemand(config, {.target_rows = 4, .max_transaction_rows = 1, .top_k = TOP_K}, 1);
+        admitObservedExpertDemand(config, {.target_rows = 4 * rows, .max_transaction_rows = rows, .top_k = TOP_K}, 1);
         DecodeExpertHistogram histogram(config);
         MoERoutingStage::Params params;
         params.device_id = DeviceId::cpu();
@@ -932,7 +934,8 @@ TEST_F(MoERoutingStageTest, CPUOneRowRoutingEvidenceHasExplicitPhase)
         params.gate_weights = gate.get();
         params.output_indices = indices.get();
         params.output_weights = weights.get();
-        params.seq_len = 1;
+        params.seq_len = rows;
+        params.host_logical_row_count = rows;
         params.d_model = D_MODEL;
         params.num_experts = NUM_EXPERTS;
         params.top_k = TOP_K;
@@ -944,11 +947,11 @@ TEST_F(MoERoutingStageTest, CPUOneRowRoutingEvidenceHasExplicitPhase)
         MoERoutingStage stage(params);
         ASSERT_TRUE(stage.execute(cpu_ctx_.get()));
         const auto frozen = histogram.freezeAndRotateWindow();
-        ASSERT_EQ(frozen.token_count, 1u);
+        ASSERT_EQ(frozen.token_count, static_cast<unsigned>(rows));
         const auto &demand = frozen.validatedView().transactionDemand();
         ASSERT_EQ(demand.layerTransactions(0).size(), 1u);
         EXPECT_EQ(demand.layerTransactions(0)[0].phase, phase);
-        EXPECT_EQ(demand.routes(0, 0).logical_rows, 1u);
+        EXPECT_EQ(demand.routes(0, 0).logical_rows, rows);
     }
 }
 

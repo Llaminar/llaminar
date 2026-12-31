@@ -35795,7 +35795,7 @@ add_v2_test(V2_Unit_MoERoutingStage
 )
 add_v2_test(V2_Integration_MoEOverlayHostRoutingWork
     COMMAND $<TARGET_FILE:v2_test_moe_routing_stage>
-            --gtest_filter=MoERoutingStageTest.CPUGrouped*Evidence*:MoERoutingStageTest.CPUOneRowRoutingEvidence*
+            --gtest_filter=MoERoutingStageTest.CPUGrouped*Evidence*:MoERoutingStageTest.CPURoutingEvidence*
     LABELS "V2;Integration;CPU;MoE;MTP;RoutingEvidence;Regression"
     MPI_PROCS 1 NO_MODELS
 )
