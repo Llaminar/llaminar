@@ -46,13 +46,13 @@
 #include "config/GDNHeadAssignment.h"
 #include "loaders/PreparedWeightRepresentationContract.h"
 #include "utils/DebugEnv.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/compute_stages/stages/GDNSpeculativeWorkspaceContract.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
 #include "execution/moe/MoEOverlayCPUServiceMeasurement.h"
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/ComputeStageUtils.h"
-#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
 #include "kernels/rocm/gemm/ROCmFloatingPointGemmWorkspaceContract.h"
@@ -72,6 +72,7 @@
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.h"
 #endif
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
+#include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
 #ifdef HAVE_ROCM
@@ -1207,7 +1208,6 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
     const WeightShardingConfig *sharding = nullptr;
     bool has_terminal = false;
     const TensorSizeInfo *tied_embedding = nullptr;
-    const TensorSizeInfo *embedding = nullptr; // In any format, unlike the quantized source of a tied projection.
     const int rows = checkedWorkspaceDimension(checkedMultiply(
         static_cast<size_t>(std::max(1, geometry.batch_size)),
         static_cast<size_t>(std::max(1, geometry.resident_graph_rows)), "CPU SwiGLU rows"), "CPU SwiGLU rows");
@@ -1223,19 +1223,8 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
         if (WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry))
         {
             has_terminal = has_terminal || isTerminalProjectionWeight(tensor.name);
-            if (workspaceSourceRole(tensor, profile, geometry) == WeightRole::Embedding) embedding = &tensor;
             if ((workspaceSourceRole(tensor,profile,geometry)==WeightRole::Embedding) && isQuantizedMatrixWeight(tensor))
                 tied_embedding = &tensor;
-        }
-        if (WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) && isTerminalProjectionWeight(tensor.name))
-        {
-            // Every wide output head publishes a compact result, also one in a floating format.
-            if (!sharding)
-                sharding = &schema.get();
-            const auto shape = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding,
-                geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
-            if (shape.valid())
-                requirements.merge(cpu::lm_head_shadow::compactResultWorkspace(static_cast<int>(shape.output_columns), false));
         }
         if (WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) &&
             isQuantizedMatrixWeight(tensor) && !(workspaceSourceRole(tensor,profile,geometry)==WeightRole::Embedding))
@@ -1304,17 +1293,6 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
              .n = shape.output_columns, .k = shape.input_columns, .serial_n = serial_shape.output_columns,
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
     }
-    if (weightScopeOwnsTerminal(geometry.weight_components) && !has_terminal && embedding)
-    {
-        if (!sharding)
-            sharding = &schema.get();
-        auto terminal = *embedding;
-        terminal.name = "output.weight";
-        const auto shape = localWorkspaceMatrixShape(terminal, profile, geometry, *sharding,
-            geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
-        if (shape.valid())
-            requirements.merge(cpu::lm_head_shadow::compactResultWorkspace(static_cast<int>(shape.output_columns), false));
-    }
     if (profile.flash_next && groupedRows == 0)
     {
         // Retained Qwen4Exp M=1 CPU megakernels (GDN, QSA, FFN, MTP0) declare
@@ -1350,6 +1328,28 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
     return requirements;
 }
 
+/** @brief What the output stage of a CPU participant keeps between graphs. It shares no bytes with invocation scratch. */
+size_t cpuTerminalWorkspaceBytes(const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry, LazyWorkspaceSharding &schema)
+{
+    const TensorSizeInfo *head = nullptr, *embedding = nullptr;
+    for (const auto &tensor : profile.tensors)
+    {
+        if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry)) continue;
+        if (isTerminalProjectionWeight(tensor.name)) head = &tensor;
+        else if (workspaceSourceRole(tensor, profile, geometry) == WeightRole::Embedding) embedding = &tensor;
+    }
+    if (!head && !(embedding && weightScopeOwnsTerminal(geometry.weight_components))) return 0u;
+    auto terminal = head ? *head : *embedding;
+    terminal.name = "output.weight";
+    const auto shape = localWorkspaceMatrixShape(terminal, profile, geometry, schema.get(),
+        geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
+    if (!shape.valid()) throw std::runtime_error("CPU output admission requires complete projection geometry");
+    // Only the predictor of Qwen4exp screens a draft shortlist, and not in a server: Qwen4ExpPredictorGraph.cpp.
+    const bool drafts = profile.flash_next.has_value() && !geometry.paged_serving_state && geometry.mtp_target_query_rows > 0 &&
+        shape.output_columns >= kLMHeadShadowMinVocabShard;
+    return cpu::lm_head_shadow::terminalWorkspaceRequirements(shape.output_columns, drafts, drafts).total_bytes_with_alignment();
+}
+
 /** @brief Quote target and DSpark invocation scratch with the native serial layout compiler. */
 size_t exactCPUProjectionWorkspaceBytes(const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema)
@@ -1379,14 +1379,10 @@ size_t exactCPUProjectionWorkspaceBytes(const ModelMemoryProfile& profile,
     std::vector<WorkspaceRequirements> participants;
     const auto append = [&](WorkspaceRequirements requirements) {
         for (const auto &buffer : requirements.buffers)
-        {
-            // The family keeps this result alive across its members, so the serial planner never overlays it.
-            if (buffer.name == cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) continue;
             if ((buffer.name != kCPUProjectionQ8 && buffer.name != kCPUProjectionPartials && buffer.name != kCPUSwiGLUInput) ||
                 buffer.alignment != 64 || buffer.regime != WorkspaceExecutionRegime::Any ||
                 buffer.content_lifetime != WorkspaceContentLifetime::ParticipantExecution)
                 throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace has a foreign scratch identity: " + buffer.name);
-        }
         participants.push_back(std::move(requirements));
     };
     target.merge(paired->contextRequirements(paired->prefillSuffixRows(geometry.resident_graph_rows), workers, execution));
@@ -1770,10 +1766,11 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
         // into persistent cooperative megakernels with their own overlaid
         // scratch bank, never instantiating standalone CUDAQuantisedGemmKernel
         // scratch for those layers.
+        const bool ffn_only = mtp_sidecar || geometry.paged_serving_state;
         if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
             !terminal && tensor.layer_index >= 0 &&
             tensor.name.find("ple") == std::string::npos &&
-            (!mtp_sidecar || isRoutedExpertWeight(tensor.name) ||
+            (!ffn_only || isRoutedExpertWeight(tensor.name) ||
              tensor.name.find(".ffn_") != std::string::npos))
         {
             continue;
@@ -1810,7 +1807,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
                 std::to_string(shape.input_columns) +
                 " terminal=" + (terminal ? "true" : "false"));
         const bool allow_concurrent_prefill =
-            !(geometry.cuda_qfn_persistent_megakernels && profile.flash_next);
+            !(geometry.cuda_qfn_persistent_megakernels && profile.flash_next && !geometry.paged_serving_state);
         if (!mtp_sidecar ||
             (geometry.cuda_qfn_persistent_megakernels &&
              prefill_proj_rows > terminal_rows))
@@ -1884,7 +1881,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
         if (!WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(anchor, profile, geometry))
             continue;
         if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
-            (!isRetainedMTPSidecarLayer(anchor, profile, geometry) ||
+            (!(isRetainedMTPSidecarLayer(anchor, profile, geometry) || geometry.paged_serving_state) ||
              isRoutedExpertWeight(anchor.name) ||
              anchor.name.find(".ffn_") != std::string::npos))
         {
@@ -2147,7 +2144,7 @@ size_t maximumFloatingProjectionColumns(
         if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
             tensor.layer_index >= 0 &&
             tensor.name.find("ple") == std::string::npos &&
-            (!isRetainedMTPSidecarLayer(tensor, profile, geometry) ||
+            (!(isRetainedMTPSidecarLayer(tensor, profile, geometry) || geometry.paged_serving_state) ||
              routed || tensor.name.find(".ffn_") != std::string::npos))
         {
             continue;
@@ -2222,6 +2219,7 @@ size_t gpuFloatingPointWorkspaceBytes(
         {
             if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry)) continue;
             if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+                !geometry.paged_serving_state &&
                 tensor.layer_index >= 0 &&
                 !isRetainedMTPSidecarLayer(tensor, profile, geometry))
                 continue;
@@ -3103,6 +3101,8 @@ size_t WorkspaceMemoryEstimator::estimate(
 #endif
     bytes = checkedAdd(bytes, exactCPUProjectionWorkspaceBytes(profile, geometry, schema),
         "CPU invocation-owned projection requirements");
+    if (geometry.device.is_cpu())
+        bytes = checkedAdd(bytes, cpuTerminalWorkspaceBytes(profile, geometry, schema), "CPU output stage requirements");
 
     const size_t moe_bytes = moe_workspace.total_bytes_with_alignment();
     bytes = checkedAdd(bytes, moe_bytes, "MoE graph-family and launch-scratch requirements");
@@ -3170,7 +3170,8 @@ size_t WorkspaceMemoryEstimator::estimate(
 
     size_t hybrid_row_scratch_bytes = 0u;
     if (geometry.device.is_gpu() &&
-        !((geometry.cuda_qfn_persistent_megakernels || geometry.rocm_qfn_persistent_megakernels) && profile.flash_next) &&
+        !(((geometry.cuda_qfn_persistent_megakernels && !geometry.paged_serving_state) ||
+           geometry.rocm_qfn_persistent_megakernels) && profile.flash_next) &&
         hasHybridRecurrentLayer(
             profile, geometry.first_layer, geometry.last_layer))
     {
@@ -3193,13 +3194,31 @@ size_t WorkspaceMemoryEstimator::estimate(
             /*
              * Hybrid GDN layers add one in-place short-convolution scratch
              * row of QKV width and one three-way deinterleave scratch row of
-             * gate width.
+             * gate width. On ROCm the deinterleave buffer also holds the planes
+             * of the chunkwise parallel recurrence when a graph has one request
+             * (GDNRecurrenceStage::deinterleaveScratchFloats).
              */
             const size_t hybrid_row_bytes =
                 (gdn_qkv + 3 * gdn_gate) * sizeof(float);
             hybrid_row_scratch_bytes =
                 checkedMultiply(execution_rows, hybrid_row_bytes,
                                 "hybrid recurrent row scratch");
+            if (geometry.device.is_rocm() && profile.gdn_state_size > 0)
+            {
+                const int rows = std::max(1, geometry.resident_graph_rows);
+                const size_t planes = 3 * gdn_gate;
+                const size_t one_request = checkedAdd(
+                    checkedMultiply(static_cast<size_t>(rows), planes, "recurrent planes of one request"),
+                    gdn::gdnWYPrefillWorkspaceFloats(rows,
+                        checkedWorkspaceDimension(gdn_gate / static_cast<size_t>(profile.gdn_state_size), "recurrent value heads"),
+                        profile.gdn_state_size, profile.gdn_state_size),
+                    "parallel recurrence of one request");
+                const size_t all_requests = checkedMultiply(execution_rows, planes, "recurrent planes of all requests");
+                if (one_request > all_requests)
+                    hybrid_row_scratch_bytes = checkedAdd(hybrid_row_scratch_bytes,
+                        checkedMultiply(one_request - all_requests, sizeof(float), "parallel recurrence bytes"),
+                        "hybrid recurrent row scratch");
+            }
             bytes = checkedAdd(
                 bytes,
                 hybrid_row_scratch_bytes,
@@ -3306,9 +3325,10 @@ size_t WorkspaceMemoryEstimator::estimate(
         // The shared main-prefill handoff was already priced above.
         mtp_geometry.gdn_live_state_handoff.reset();
         compact_family_bytes = estimate(profile, mtp_geometry);
-        persistent_hybrid_snapshot_bytes =
-            exactHybridVerifierStateWorkspaceBytes(profile, geometry);
-        if (persistent_hybrid_snapshot_bytes > 0)
+        persistent_hybrid_snapshot_bytes = geometry.seat_recurrent_state
+            ? 0u : exactHybridVerifierStateWorkspaceBytes(profile, geometry);
+        // The bodies of a serving window run one after another as well.
+        if (persistent_hybrid_snapshot_bytes > 0 || geometry.seat_recurrent_state)
         {
             /*
              * Main and compact graph participants are serial and therefore
@@ -3321,6 +3341,7 @@ size_t WorkspaceMemoryEstimator::estimate(
              * PrefillOnly blk.1.ple_key floating_projection_bytes bank.
              */
             if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+                !geometry.paged_serving_state &&
                 floating_projection_bytes > 0u)
             {
                 // Only `cuda_fp32_mapped_redirect` aliases with disjoint stage/family

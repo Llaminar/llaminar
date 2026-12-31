@@ -217,6 +217,7 @@ namespace llaminar2
     bool CPUGatedDeltaNet::prepareShared(int requests,int width,int heads,int dk,int dv)
     {
         invalidateSharedCaptureState();
+        shared_rows_strided_=true;
         const CPUGDNStateLayout l(heads,dk,dv);
         if (requests<=0 || shared_rows_<=0 || shared_rows_%requests || width>shared_rows_/requests) return false;
         shared_live_width_=width;
@@ -237,7 +238,8 @@ namespace llaminar2
      */
     bool CPUGatedDeltaNet::validSharedRow(int row) const
     {
-        if (!shared_valid_ || row<0 || row>=shared_requests_*shared_live_width_) return false;
+        // Without a stride a flat index names no request. The owning stage selects rows inside a request then.
+        if (!shared_valid_ || !shared_rows_strided_ || row<0 || row>=shared_requests_*shared_live_width_) return false;
         const CPUGDNStateLayout l(shared_heads_,shared_dk_,shared_dv_);
         const int request=row/shared_live_width_,local=row%shared_live_width_;
         const size_t span=CPUSharedGDNSnapshots::headFloats(l,shared_width_);
@@ -948,31 +950,47 @@ namespace llaminar2
         const int *host_request_seq_lens)
     {
         invalidateSharedCaptureState();
+        // Not a member: every thread of a calling team runs this function.
+        HostRequestRows request_rows;
         if (!alpha || !beta_raw || !A_log || !dt_bias || !output || !state || !host_request_seq_lens ||
-            request_count <= 0 || request_seq_len <= 0 || n_heads <= 0 || d_k <= 0 || d_v <= 0 ||
-            d_k > 512 || d_v > 512 || request_seq_len > std::numeric_limits<int>::max()/request_count ||
-            seq_len != request_count * request_seq_len)
+            request_count <= 0 || n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512 ||
+            !request_rows.assign(seq_len, request_seq_len, {host_request_seq_lens, static_cast<std::size_t>(request_count)}))
             return false;
         const CPUGDNStateLayout layout(n_heads, d_k, d_v);
         if (!layout.valid(state) || layout.floats() > std::numeric_limits<int>::max()/request_count ||
             n_heads > std::numeric_limits<int>::max()/request_count) return false;
         int64_t live_rows = 0;
-        for (int request = 0; request < request_count; ++request)
-        {
-            if (host_request_seq_lens[request] < 0 || host_request_seq_lens[request] > request_seq_len) return false;
-            live_rows += host_request_seq_lens[request];
-        }
+        for (int request = 0; request < request_count; ++request) live_rows += request_rows.live(request);
         if (verifier_state_capture_ && shared_slots_ &&
             byteRangesOverlap(state,static_cast<size_t>(layout.floats())*sizeof(float),shared_slots_,shared_slot_floats_*sizeof(float))) return false;
-        if (!ensureRequestStateBank(request_count, layout.floats(), state)) return false;
-        for (int request = 0; request < request_count; ++request)
-            if (!layout.valid(request_state_bank_.data() + static_cast<size_t>(request)*layout.floats())) return false;
+        // Serving rows: each request advances its own persistent slot state in
+        // place, or leaves it alone while the states after its rows are kept.
+        // There is no request bank and no request-zero mirror.
+        const std::vector<float *> *row_states = serving_row_states_;
+        if (row_states)
+        {
+            if (static_cast<int>(row_states->size()) != request_count) return false;
+            for (float *slot_state : *row_states)
+                if (!slot_state || !layout.valid(slot_state) || (shared_slots_ && verifier_state_capture_ &&
+                    byteRangesOverlap(slot_state, static_cast<size_t>(layout.floats())*sizeof(float), shared_slots_, shared_slot_floats_*sizeof(float))))
+                    return false;
+        }
+        else
+        {
+            if (!ensureRequestStateBank(request_count, layout.floats(), state)) return false;
+            for (int request = 0; request < request_count; ++request)
+                if (!layout.valid(request_state_bank_.data() + static_cast<size_t>(request)*layout.floats())) return false;
+        }
+        auto request_state = [&](int request) -> float * {
+            return row_states ? (*row_states)[static_cast<size_t>(request)]
+                              : request_state_bank_.data() + static_cast<size_t>(request)*layout.floats();
+        };
         const bool capture = verifier_state_capture_ != nullptr;
         if (capture && (!shared_slots_ || verifier_state_capture_!=shared_slots_))
             throw std::invalid_argument("CPU GDN production verifier requires bound shared epoch slots; dense snapshots require explicit serialization API");
         if (capture && (verifier_state_capture_rows_ < seq_len || verifier_state_capture_size_ < layout.floats())) return false;
         const bool shared_capture=capture && shared_slots_;
-        if (shared_capture && !prepareShared(request_count,request_seq_len,n_heads,d_k,d_v)) return false;
+        if (shared_capture && !prepareShared(request_count,request_rows.width(),n_heads,d_k,d_v)) return false;
         ensureScratch(seq_len, n_heads, n_heads, d_k);
         const int qk_stride = n_heads*d_k, output_stride = n_heads*d_v;
         const float scale = 1.0f/std::sqrt(static_cast<float>(d_k));
@@ -981,7 +999,7 @@ namespace llaminar2
             static_cast<double>(live_rows*n_heads), "recurrence", "cpu");
         PerfStatsCollector::addCounter("kernel", "cpu_gdn_request_batched_grouped_calls", 1.0,
             "prefill", "cpu", {{"request_count", std::to_string(request_count)},
-            {"request_row_width", std::to_string(request_seq_len)}, {"execution_policy", "request_head_fixed_epoch"}});
+            {"request_row_width", std::to_string(request_rows.width())}, {"execution_policy", "request_head_fixed_epoch"}});
         const bool observe_epoch = beginEpochCounterObservations();
         auto &observations = epoch_counter_observations_;
         // Each member keeps its returned local choice through publication;
@@ -989,9 +1007,9 @@ namespace llaminar2
         const auto advance_head = [&](int task) -> CPUFixedEpochObservations
         {
                 if (failed.load(std::memory_order_relaxed)) return CPUFixedEpochObservations{};
-                const int request=task/n_heads,head=task%n_heads,rows=host_request_seq_lens[request];
-                const size_t first=static_cast<size_t>(request)*request_seq_len;
-                float *initial=request_state_bank_.data()+static_cast<size_t>(request)*layout.floats()+static_cast<size_t>(head)*layout.headFloats();
+                const int request=task/n_heads,head=task%n_heads,rows=request_rows.live(request);
+                const size_t first=static_cast<size_t>(request_rows.first(request));
+                float *initial=request_state(request)+static_cast<size_t>(head)*layout.headFloats();
                 if (shared_capture && rows==0) {
                     const size_t span=CPUSharedGDNSnapshots::headFloats(layout,shared_width_);
                     CPUSharedGDNSnapshots(layout,shared_slots_+static_cast<size_t>(task)*span,shared_width_).retire();
@@ -1000,7 +1018,7 @@ namespace llaminar2
                 if (rows > 0)
                 {
                     const float *q=nullptr,*k=nullptr,*v=nullptr;
-                    row_accessor(request,0,head,q,k,v);
+                    row_accessor(request_rows.first(request),head,q,k,v);
                     const float *prepared_q=q_scratch_.data()+first*qk_stride+head*d_k;
                     const float *prepared_k=k_scratch_.data()+first*qk_stride+head*d_k;
                     float *out=output+first*output_stride+head*d_v;
@@ -1016,7 +1034,7 @@ namespace llaminar2
                             gate_scratch_.data()+first*n_heads+head,beta_sig_scratch_.data()+first*n_heads+head,
                             rows,qk_stride,value_row_stride,n_heads,out,output_stride);
                 }
-                for (int row=rows;row<request_seq_len;++row)
+                for (int row=rows;row<request_rows.extent(request);++row)
                 {
                     std::fill_n(output+(first+row)*output_stride+head*d_v,d_v,0.0f);
                 }
@@ -1027,12 +1045,12 @@ namespace llaminar2
 #pragma omp for schedule(static)
             for (int flat = 0; flat < seq_len; ++flat)
             {
-                const int request = flat/request_seq_len, row = flat%request_seq_len;
-                if (row >= host_request_seq_lens[request]) continue;
+                const int request = request_rows.requestOf(flat), row = flat - request_rows.first(request);
+                if (row >= request_rows.live(request)) continue;
                 for (int head = 0; head < n_heads; ++head)
                 {
                     const float *q=nullptr,*k=nullptr,*v=nullptr;
-                    row_accessor(request,row,head,q,k,v);
+                    row_accessor(flat,head,q,k,v);
                     if (!q || !k || !v) { failed.store(true, std::memory_order_relaxed); continue; }
                     float *qd=q_scratch_.data()+static_cast<size_t>(flat)*qk_stride+head*d_k;
                     float *kd=k_scratch_.data()+static_cast<size_t>(flat)*qk_stride+head*d_k;
@@ -1063,10 +1081,11 @@ namespace llaminar2
         if (shared_capture)
         {
             shared_valid_ = true;
-            shared_preserved_initial_bank_ = request_state_bank_.data();
-            shared_preserved_slots_ = shared_slots_;
+            shared_rows_strided_ = request_rows.strided();
+            shared_preserved_initial_bank_ = row_states ? nullptr : request_state_bank_.data();
+            shared_preserved_slots_ = row_states ? nullptr : shared_slots_;
         }
-        if (!capture) std::memcpy(state,request_state_bank_.data(),static_cast<size_t>(layout.floats())*sizeof(float));
+        if (!capture && !row_states) std::memcpy(state,request_state_bank_.data(),static_cast<size_t>(layout.floats())*sizeof(float));
         return true;
     }
 
@@ -1087,12 +1106,11 @@ namespace llaminar2
         const int qk_stride = n_heads * d_k;
         const int v_stride = n_heads * d_v;
         auto contiguous_rows =
-            [=](int request, int row, int head,
+            [=](int flat_row, int head,
                 const float *&q_row,
                 const float *&k_row,
                 const float *&v_row)
         {
-            const int flat_row = request * request_seq_len + row;
             q_row = Q + static_cast<size_t>(flat_row) * qk_stride + head * d_k;
             k_row = K + static_cast<size_t>(flat_row) * qk_stride + head * d_k;
             v_row = V + static_cast<size_t>(flat_row) * v_stride + head * d_v;
@@ -1127,7 +1145,7 @@ namespace llaminar2
             return false;
 
         auto merged_rows =
-            [=](int request, int row, int head,
+            [=](int flat_row, int head,
                 const float *&q_row,
                 const float *&k_row,
                 const float *&v_row)
@@ -1135,7 +1153,6 @@ namespace llaminar2
             int qk_head = (head + global_v_head_offset) % n_k_heads;
             if (qk_head < 0)
                 qk_head += n_k_heads;
-            const int flat_row = request * request_seq_len + row;
             const float *source =
                 merged_qkv + static_cast<size_t>(flat_row) * qkv_stride;
             q_row = source + static_cast<size_t>(qk_head) * d_k;

@@ -184,7 +184,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         bank.vec[threadIdx.x] = v0;
         bank.vec[threadIdx.x + Width / 2] = v1;
         const float sq = fmaf(v1, v1, fmaf(v0, v0, 0.0f));
-        cuda_detail::finishCompletedCompressorInterval(a, block, sq, bank);
+        cuda_detail::finishCompletedCompressorInterval<true>(a, block, sq, bank);
     }
 
     /** @brief Publish completed intervals from old carry before any CTA overwrites a surviving slot. */
@@ -210,7 +210,7 @@ namespace llaminar2::deepseek4::cuda::ingress
                     block * 128 >= start)
                     publishFreshR128Interval(a, start, block, *bank);
                 else
-                    cuda_detail::publishCompletedCompressorInterval(a, start, block, *bank);
+                    cuda_detail::publishCompletedCompressorInterval<true>(a, start, block, *bank);
             }
             else cuda_detail::publishCompletedCompressorInterval(a, start, block);
             __syncthreads(); // All readers of this CTA's packed-entry scratch complete before it is reused.
@@ -220,13 +220,14 @@ namespace llaminar2::deepseek4::cuda::ingress
         if (after != first) grid.sync();
         const int keep = min(static_cast<int>(rows), g.stateRows());
         const auto width = static_cast<unsigned>(g.projectionWidth());
+        const auto home = a.paged.skip(static_cast<std::size_t>(g.stateRows()) * width);
         for (auto cell = blockIdx.x * blockDim.x + threadIdx.x; cell < static_cast<unsigned>(keep) * width;
              cell += gridDim.x * blockDim.x)
         {
             const unsigned col = cell % width;
             const int pos = end - keep + static_cast<int>(cell / width);
             const auto from = static_cast<std::size_t>(pos - start) * width + col;
-            const auto into = static_cast<std::size_t>(pos % g.stateRows()) * width + col;
+            const auto into = home + static_cast<std::size_t>(pos % g.stateRows()) * width + col;
             state.stateKV[into] = a.kv[from];
             state.stateScore[into] = a.score[from] + a.ape[static_cast<std::size_t>(pos % g.ratio) * width + col];
         }
@@ -289,7 +290,7 @@ namespace llaminar2::deepseek4::cuda::ingress
                 if (!published)
                 {
                     if constexpr (Width == 128u) warp_rows::publishCarriedR4Interval(a, range.start, block, bank);
-                    else cuda_detail::publishCompletedCompressorInterval(a, range.start, block, bank);
+                    else cuda_detail::publishCompletedCompressorInterval<true>(a, range.start, block, bank);
                 }
                 __syncthreads();
             }
@@ -299,13 +300,14 @@ namespace llaminar2::deepseek4::cuda::ingress
         if (range.after != range.first) grid.sync();
         const int keep = min(static_cast<int>(rows), g.stateRows()), end = range.start + static_cast<int>(rows);
         const auto width = static_cast<unsigned>(g.projectionWidth());
+        const auto home = a.paged.skip(static_cast<std::size_t>(g.stateRows()) * width);
         for (auto cell = blockIdx.x * blockDim.x + threadIdx.x; cell < static_cast<unsigned>(keep) * width;
              cell += gridDim.x * blockDim.x)
         {
             const unsigned col = cell % width;
             const int pos = end - keep + static_cast<int>(cell / width);
             const auto from = static_cast<std::size_t>(pos - range.start) * width + col;
-            const auto into = static_cast<std::size_t>(pos % g.stateRows()) * width + col;
+            const auto into = home + static_cast<std::size_t>(pos % g.stateRows()) * width + col;
             state.stateKV[into] = a.kv[from];
             state.stateScore[into] = a.score[from] + a.ape[static_cast<std::size_t>(pos % g.ratio) * width + col];
         }
@@ -409,4 +411,57 @@ namespace llaminar2::deepseek4::cuda::ingress
             }
         }
     }
+
+    /** @brief Every CTA reuses its native scratch only after all previous byte readers have joined. */
+    union PrefillIngressScratch
+    {
+        wave::ResidentProjectionScratch projection;
+        cuda_detail::HCReadScratch hc;
+        hc_warp::Scratch hcWarp;
+        cuda_detail::HeadNormRopeTileScratch head;
+        float grouped[16][256]; ///< Matches kProjectionRowTile x kProjectionColumns.
+    };
+
+    /** @brief Admit only the original normalized BF16 roles to row-vector staging.
+     * @details Exact verifier ingress retains its leading q_a ownership. Counted
+     * prefill also stages raw KV and the roles of admitted compact owners: ratio
+     * 4 or 128 main compressor and ratio 4 indexer. Binding validated those
+     * geometries against the corresponding projection widths and destinations.
+     * Neither a particular SM nor an aligned/full global tile is required.
+     * Other encodings and the separate query (including counted FP64) are not
+     * selected by this slot mask.
+     */
+    __device__ __forceinline__ wave::ResidentRowVectorSlots normalizedVectorSlots(const PrefillIngressArgs &a)
+    {
+        const auto bit = [](NormalizedRole role) { return 1u << static_cast<unsigned>(role); };
+        auto mask = bit(NormalizedRole::QueryA);
+        if (a.queryOwner == QueryFinishOwner::CountedWarp)
+        {
+            mask |= bit(NormalizedRole::RawKV);
+            if (a.compressedAttention.pool.pool)
+                mask |= bit(NormalizedRole::CompressorKV) | bit(NormalizedRole::CompressorGate);
+            if (a.compressedIndexer.pool.pool)
+                mask |= bit(NormalizedRole::IndexKV) | bit(NormalizedRole::IndexGate) | bit(NormalizedRole::IndexWeight);
+        }
+        return {mask};
+    }
+
+    /** @brief Non-owning view of a grid-constant projection roster. */
+    struct PortableWave
+    {
+        static constexpr unsigned capacity = 7;
+        const wave::ResidentProjection *projections;
+        const float *input;
+        unsigned count, reduction;
+        bool packs;
+        static constexpr bool fixedKDouble = false;
+
+        template<unsigned N>
+        __device__ __forceinline__ explicit PortableWave(const wave::ResidentProjectionWave<N> &w)
+            : projections(w.projections), input(w.input), count(w.count), reduction(w.reduction), packs(w.packs)
+        {
+            static_assert(N <= capacity);
+        }
+    };
+
 } // namespace llaminar2::deepseek4::cuda::ingress

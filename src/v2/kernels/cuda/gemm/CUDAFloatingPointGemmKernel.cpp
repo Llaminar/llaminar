@@ -58,16 +58,6 @@ extern "C"
         llaminar2::DeviceRowRange rows, size_t columns, int ordinal, cudaStream_t stream);
 #endif
     bool cudaQuantGemm_copyDeviceToDeviceAsync(float *d_dst, const float *d_src, size_t count, int cuda_device_id, void *stream);
-    bool cudaFp32_stage_batched_projection_pointers(
-        const float **d_A_array,
-        const float **d_B_array,
-        float **d_C_array,
-        const float *const *h_A_ptrs,
-        const float *const *h_B_ptrs,
-        float *const *h_C_ptrs,
-        int batch_count,
-        int device_id,
-        void *stream);
     bool cudaFp32xBf16_prefill_tc_gemm(
         const float *d_A,
         const void *d_B_bf16,
@@ -516,41 +506,15 @@ namespace llaminar2
                     return success;
                 }
 
-                auto *d_A_array = static_cast<const float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS));
-                auto *d_B_array = static_cast<const float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS));
-                auto *d_C_array = static_cast<float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS));
-                if (!d_A_array || !d_B_array || !d_C_array)
-                {
-                    LOG_ERROR("[CUDAFloatingPointGemmKernel::multiply_tensor] FP32x16 verifier projection missing pointer workspace");
-                    return false;
-                }
-
                 const float *a_ptrs[1] = {d_A};
                 const float *b_ptrs[1] = {reinterpret_cast<const float *>(d_weights_)};
                 float *c_ptrs[1] = {d_C};
-                if (!cudaFp32_stage_batched_projection_pointers(
-                        d_A_array,
-                        d_B_array,
-                        d_C_array,
-                        a_ptrs,
-                        b_ptrs,
-                        c_ptrs,
-                        1,
-                        cuda_device_id_,
-                        gpu_stream_))
-                {
-                    LOG_ERROR("[CUDAFloatingPointGemmKernel::multiply_tensor] FP32x16 verifier projection failed to stage pointers");
-                    return false;
-                }
 
                 const int weight_dtype = (precision_ == Precision::BF16) ? 1 : 0;
                 bool success = cudaFp32x16_tiny_batched_projection(
-                    d_A_array,
-                    d_B_array,
-                    d_C_array,
+                    a_ptrs,
+                    b_ptrs,
+                    c_ptrs,
                     m,
                     n,
                     k,
@@ -623,41 +587,15 @@ namespace llaminar2
                 effective_workspace;
             if (can_use_fixed_order_fp32_decode)
             {
-                auto *d_A_array = static_cast<const float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS));
-                auto *d_B_array = static_cast<const float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS));
-                auto *d_C_array = static_cast<float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS));
-                if (!d_A_array || !d_B_array || !d_C_array)
-                {
-                    LOG_ERROR("[CUDAFloatingPointGemmKernel::multiply_tensor] FP32 decode-equivalent projection missing pointer workspace");
-                    return false;
-                }
-
                 const float *a_ptrs[1] = {d_A};
                 const float *b_ptrs[1] = {static_cast<const float *>(d_weights_)};
                 float *c_ptrs[1] = {d_C};
-                if (!cudaFp32_stage_batched_projection_pointers(
-                        d_A_array,
-                        d_B_array,
-                        d_C_array,
-                        a_ptrs,
-                        b_ptrs,
-                        c_ptrs,
-                        1,
-                        cuda_device_id_,
-                        gpu_stream_))
-                {
-                    LOG_ERROR("[CUDAFloatingPointGemmKernel::multiply_tensor] FP32 decode-equivalent projection failed to stage pointers");
-                    return false;
-                }
 
                 CUDA_KERNEL_PROFILE_SCOPE_STREAM(CUDAKernelType::GEMM_CUBLAS, gpu_stream_);
                 bool success = cudaFp32_tiny_batched_projection(
-                    d_A_array,
-                    d_B_array,
-                    d_C_array,
+                    a_ptrs,
+                    b_ptrs,
+                    c_ptrs,
                     m,
                     n,
                     k,
@@ -1072,45 +1010,13 @@ namespace llaminar2
             bool used_tiny_fp32 = false;
             if (use_tiny_fp32)
             {
-                const size_t pointer_array_bytes = static_cast<size_t>(batch_count) * sizeof(float *);
-                auto *d_A_array = static_cast<const float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS));
-                auto *d_B_array = static_cast<const float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS));
-                auto *d_C_array = static_cast<float **>(
-                    effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS));
-                if (!d_A_array || !d_B_array || !d_C_array ||
-                    effective_workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS) < pointer_array_bytes ||
-                    effective_workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS) < pointer_array_bytes ||
-                    effective_workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS) < pointer_array_bytes)
-                {
-                    LOG_ERROR("[CUDAFloatingPointGemmKernel::multiply_fused_tensor] Missing or undersized "
-                              << "workspace pointer-array buffers for tiny FP32 projection. required_count="
-                              << batch_count);
-                    return false;
-                }
-
                 std::vector<const float *> d_A_matrices(static_cast<size_t>(batch_count), d_A);
-                if (!cudaFp32_stage_batched_projection_pointers(
-                        d_A_array,
-                        d_B_array,
-                        d_C_array,
-                        d_A_matrices.data(),
-                        d_B_matrices.data(),
-                        d_C_matrices.data(),
-                        batch_count,
-                        cuda_device_id_,
-                        gpu_stream_))
-                {
-                    LOG_ERROR("[CUDAFloatingPointGemmKernel::multiply_fused_tensor] Failed to stage tiny FP32 projection pointers");
-                    return false;
-                }
 
                 CUDA_KERNEL_PROFILE_SCOPE_STREAM(CUDAKernelType::GEMM_CUBLAS, gpu_stream_);
                 success = cudaFp32_tiny_batched_projection(
-                    d_A_array,
-                    d_B_array,
-                    d_C_array,
+                    d_A_matrices.data(),
+                    d_B_matrices.data(),
+                    d_C_matrices.data(),
                     m,
                     n,
                     k,
@@ -1307,24 +1213,6 @@ namespace llaminar2
             if (operand_precision_ == FloatingActivationOperandPrecision::FP16RNE)
                 d_input = static_cast<const float *>(prepareFP16Operand(d_input, m, k, effective_workspace));
 
-            auto *d_A_array = static_cast<const float **>(
-                effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS));
-            auto *d_B_array = static_cast<const float **>(
-                effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS));
-            auto *d_C_array = static_cast<float **>(
-                effective_workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS));
-            const size_t pointer_array_bytes =
-                floating_gemm_abi::kMaxBatchedProjections *
-                sizeof(float *);
-            if (!d_A_array || !d_B_array || !d_C_array ||
-                effective_workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS) < pointer_array_bytes ||
-                effective_workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS) < pointer_array_bytes ||
-                effective_workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS) < pointer_array_bytes)
-            {
-                LOG_ERROR("[CUDAFloatingPointGemmKernel] floating grouped verifier projection missing pointer-array workspace");
-                return false;
-            }
-
             const bool use_fp32_weights = precision_ == Precision::FP32;
             const int weight_dtype = (precision_ == Precision::BF16) ? 1 : 0;
             const char *dtype_tag =
@@ -1433,30 +1321,15 @@ namespace llaminar2
                         c_ptrs.push_back(d_output);
                     }
 
-                    if (!cudaFp32_stage_batched_projection_pointers(
-                            d_A_array,
-                            d_B_array,
-                            d_C_array,
-                            a_ptrs.data(),
-                            b_ptrs.data(),
-                            c_ptrs.data(),
-                            static_cast<int>(group_count),
-                            cuda_device_id_,
-                            gpu_stream_))
-                    {
-                        LOG_ERROR("[CUDAFloatingPointGemmKernel] floating grouped verifier projection failed to stage pointers");
-                        return false;
-                    }
-
                     CUDA_KERNEL_PROFILE_SCOPE_STREAM(CUDAKernelType::GEMM_CUBLAS, gpu_stream_);
                     const bool projection_ok = operand_precision_ == FloatingActivationOperandPrecision::FP16RNE
-                        ? cudaFp16_tiny_batched_projection(d_A_array, d_B_array, d_C_array, m, seed.n, k,
+                        ? cudaFp16_tiny_batched_projection(a_ptrs.data(), b_ptrs.data(), c_ptrs.data(), m, seed.n, k,
                             static_cast<int>(group_count), cuda_device_id_, gpu_stream_, VerifierKernelModeScope::rowsFor(m))
                         : use_fp32_weights
                                                    ? cudaFp32_tiny_batched_projection(
-                                                         d_A_array,
-                                                         d_B_array,
-                                                         d_C_array,
+                                                         a_ptrs.data(),
+                                                         b_ptrs.data(),
+                                                         c_ptrs.data(),
                                                          m,
                                                          seed.n,
                                                          k,
@@ -1465,9 +1338,9 @@ namespace llaminar2
                                                          gpu_stream_,
                     VerifierKernelModeScope::prefixForFloating(m), VerifierKernelModeScope::requestsFor(m))
                                                    : cudaFp32x16_tiny_batched_projection(
-                                                         d_A_array,
-                                                         d_B_array,
-                                                         d_C_array,
+                                                         a_ptrs.data(),
+                                                         b_ptrs.data(),
+                                                         c_ptrs.data(),
                                                          m,
                                                          seed.n,
                                                          k,
@@ -1837,22 +1710,12 @@ namespace llaminar2
                      {"route", "fixed_order_fp16_short_group"}, {"pointer_publications", "0"}});
                 return ok;
             }
-            auto *a = static_cast<const float **>(workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS));
-            auto *b = static_cast<const float **>(workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS));
-            auto *c = static_cast<float **>(workspace->getBuffer(GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS));
             const float *input_address = static_cast<const float *>(input);
             const float *weight_address = static_cast<const float *>(d_weights_);
-            if (!a || !b || !c ||
-                workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS) < sizeof(float *) ||
-                workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS) < sizeof(float *) ||
-                workspace->getBufferSize(GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS) < sizeof(float *))
-                throw std::invalid_argument("Fixed CUDA operand projection lacks pointer publication capacity");
-            if (!cudaFp32_stage_batched_projection_pointers(a, b, c, &input_address, &weight_address,
-                    &output, 1, cuda_device_id_, gpu_stream_)) return false;
             const bool half = operand_precision_ == FloatingActivationOperandPrecision::FP16RNE;
             const bool ok = half
-                ? cudaFp16_tiny_batched_projection(a, b, c, m, n, k, 1, cuda_device_id_, gpu_stream_, VerifierKernelModeScope::rowsFor(m))
-                : cudaFp32_tiny_batched_projection(a, b, c, m, n, k, 1, cuda_device_id_, gpu_stream_, VerifierKernelModeScope::rowsFor(m));
+                ? cudaFp16_tiny_batched_projection(&input_address, &weight_address, &output, m, n, k, 1, cuda_device_id_, gpu_stream_, VerifierKernelModeScope::rowsFor(m))
+                : cudaFp32_tiny_batched_projection(&input_address, &weight_address, &output, m, n, k, 1, cuda_device_id_, gpu_stream_, VerifierKernelModeScope::rowsFor(m));
             if (ok) PerfStatsCollector::addCounter("gemm", "cuda_floating_fixed_operand_projection", 1.0, {}, {},
                 {{"m", std::to_string(m)}, {"n", std::to_string(n)}, {"k", std::to_string(k)},
                  {"operand", half ? "fp16_rne" : "fp32"}, {"accumulation", "fp32"}});

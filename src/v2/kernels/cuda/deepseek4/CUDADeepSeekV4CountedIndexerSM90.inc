@@ -70,13 +70,13 @@ __device__ __forceinline__ void stageKeyTile(const IndexerTopKArgs &a, int first
     const unsigned entryBytes = a.format.entryBytes();
     for (unsigned i = threadIdx.x; i < unsigned(live) * words; i += kThreads)
     {
-        const auto *packed = a.pool + std::size_t(first + i / words) * entryBytes;
+        const auto *packed = a.paged.entry(a.pool, first + i / words, entryBytes);
         codes[(i / words) * kKeyWords + (i % words)] =
             original::e2m1TwiceX4(*reinterpret_cast<const std::uint16_t *>(packed + 2u * (i % words)));
     }
     for (unsigned i = threadIdx.x; i < unsigned(live) * blocks; i += kThreads)
     {
-        const auto *packed = a.pool + std::size_t(first + i / blocks) * entryBytes;
+        const auto *packed = a.paged.entry(a.pool, first + i / blocks, entryBytes);
         scales[(i / blocks) * blocks + (i % blocks)] = qat::exp2i(static_cast<int>(packed[a.format.scaleOffset() + i % blocks]) - 127);
     }
 }

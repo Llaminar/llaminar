@@ -98,6 +98,16 @@ TEST(OrchestrationPlanningPolicy, DefaultWorkloadKeepsBothPhasesAndChecksCapacit
     }
     EXPECT_THROW(OrchestrationPlanningWorkload(std::numeric_limits<int>::max(), 1)
         .requireFitsContext(std::numeric_limits<int>::max()), std::invalid_argument);
+
+    // Serving concurrency defaults to 1, propagates through defaultsForContext, and rejects non-positive values.
+    EXPECT_EQ(OrchestrationPlanningWorkload(64, 128).concurrentRequests(), 1);
+    EXPECT_EQ(OrchestrationPlanningWorkload(64, 128, 4).concurrentRequests(), 4);
+    EXPECT_EQ(OrchestrationPlanningWorkload::defaultsForContext(65536, 4),
+        OrchestrationPlanningWorkload(4096, 1024, 4));
+    EXPECT_NE(OrchestrationPlanningWorkload(64, 128, 1), OrchestrationPlanningWorkload(64, 128, 4));
+    EXPECT_THROW(OrchestrationPlanningWorkload(64, 128, 0), std::invalid_argument);
+    EXPECT_THROW(OrchestrationPlanningWorkload(64, 128, -2), std::invalid_argument);
+    EXPECT_THROW((void)OrchestrationPlanningWorkload::defaultsForContext(4096, 0), std::invalid_argument);
 }
 
 TEST(OrchestrationPlanningPolicy, EveryExplicitTopologySelectsApply)

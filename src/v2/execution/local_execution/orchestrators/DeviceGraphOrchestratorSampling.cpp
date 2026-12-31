@@ -893,31 +893,40 @@ namespace llaminar2
                !supportsMTPSpecStatePublication();
     }
 
+    namespace
+    {
+        /** @return The best token that the CPU output stage left for the main row, or null. */
+        cpu::lm_head_shadow::CPULMHeadShadowCompactResult *mainShadowResult(DeviceWorkspaceManager *ws)
+        {
+            using Result = cpu::lm_head_shadow::CPULMHeadShadowCompactResult;
+            constexpr auto name = cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName;
+            if (!ws || !ws->hasBuffer(name) || ws->getBufferSize(name) < sizeof(Result))
+                return nullptr;
+            auto *result = static_cast<Result *>(ws->getBuffer(name));
+            return result && result->magic == Result::kValidMagic && result->producer_tag == Result::kProducerMain &&
+                result->global_top1_id >= 0 ? result : nullptr;
+        }
+    }
+
     std::optional<int> DeviceGraphOrchestrator::consumeCPUOrdinaryShadowTop1()
     {
         if (state_.device_id.is_gpu() || !workspace_allocator_)
             return std::nullopt;
-        DeviceWorkspaceManager *ws = workspace_allocator_->getDeviceWorkspace(state_.device_id);
-        if (!ws ||
-            !ws->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) ||
-            ws->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) <
-                sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
-        {
+        auto *result = mainShadowResult(workspace_allocator_->getDeviceWorkspace(state_.device_id));
+        if (!result)
             return std::nullopt;
-        }
-        auto *cr = static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
-            ws->getBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
-        if (!cr ||
-            cr->magic != cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kValidMagic ||
-            cr->producer_tag != cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMain ||
-            cr->global_top1_id < 0)
-        {
-            return std::nullopt;
-        }
-        const int token = cr->global_top1_id;
-        cr->magic = 0;
-        cr->producer_tag = 0;
-        return token;
+        result->magic = 0;
+        result->producer_tag = 0;
+        // The next publication of main logits replaces this record.
+        current_main_logits_publication_.best_token_only = true;
+        return result->global_top1_id;
+    }
+
+    bool DeviceGraphOrchestrator::mainLogitsComplete() const
+    {
+        return state_.device_id.is_gpu() || !workspace_allocator_ ||
+            (!current_main_logits_publication_.best_token_only &&
+             !mainShadowResult(workspace_allocator_->getDeviceWorkspace(state_.device_id)));
     }
 
     int DeviceGraphOrchestrator::sampleGreedyOnDevice()
@@ -5014,7 +5023,7 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphOrchestrator] This model has no prompt-embedding bank; multimodal rows are rejected");
             return !rows;
         }
-        if (bank->peer)
+        if (bank->peer && (!rows || rows->source() != PromptEmbeddingRowSource::Host))
         {
             // Dense TP: every member validates the complete compact suffix
             // against the same sealed route (original continuation producer,
@@ -5088,7 +5097,7 @@ namespace llaminar2
         if (!prompt_embedding_staging_.pending() || !staged || staged->rowCount() == 0 || !graph_builder_)
             return nullptr;
         const auto bank = graph_builder_->promptEmbeddingBank();
-        return bank && bank->peer ? bank->peer->context : nullptr;
+        return bank && bank->peer && staged->source() != PromptEmbeddingRowSource::Host ? bank->peer->context : nullptr;
     }
 
     bool DeviceGraphOrchestrator::admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream)

@@ -583,7 +583,7 @@ namespace llaminar2::test::parity
             add("--tp-allreduce-precision", config.tp_allreduce_precision_override);
         args.push_back("--prefix-cache");
         add("--prefix-cache-storage", "tiered");
-        add("--prefix-cache-terminal-state", "auto");
+        add("--prefix-cache-terminal-state", "on");
 
         if (automatic_remote)
         {

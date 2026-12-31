@@ -559,12 +559,10 @@ namespace llaminar2
             const bool owns_host_prefix_tier =
                 cfg.prefix_cache.enabled &&
                 cfg.prefix_cache.storage_mode !=
-                    PrefixCacheStorageMode::Disabled &&
-                cfg.prefix_cache.storage_mode !=
                     PrefixCacheStorageMode::Device;
             if (device.is_gpu() &&
-                (owns_host_prefix_tier ||
-                 cfg.weight_load_staging.host_bytes != 0u || profile.flash_next.has_value()))
+                (owns_host_prefix_tier || cfg.weight_load_staging.host_bytes != 0u || profile.flash_next.has_value() ||
+                 request.serving_pool_demand_bytes.has_value()))
             {
                 // DeviceId::cpu() is the rank-local allocator used by runtime
                 // owners. NUMA affinity may be unbound or a sparse physical ID;
@@ -881,6 +879,8 @@ namespace llaminar2
             if (request.native_source_placement) input.native_source_placement=*request.native_source_placement;
             input.native_context_preparation=request.plan.runtime.native_context_preparation;
             input.rank_ordered_resources=rankOrderedResourcesForDevice(request.plan.runtime.rank_ordered_resources,input.device);
+            for(const auto& native:request.plan.runtime.native_collective_memory)
+                if(native.device==input.device)input.native_collective_bytes=native.bytes;
             input.retained_host_services=request.plan.runtime.retained_host_services;
             if(input.native_context_preparation){
                 const auto& original=input.native_context_preparation->mandatoryBOM();
@@ -907,6 +907,20 @@ namespace llaminar2
                 input.weight_load_staging.host_bytes=input.native_weight_load_staging
                     ? input.native_weight_load_staging->physical_bytes:0;
             }
+        }
+        // EXACTLY ONE designated serving-pool host owner per rank: the CPU
+        // config when the plan has one, otherwise the rank's first device
+        // config. This keeps the ServingResponsePool owner line admitted once
+        // per rank (never once per GPU/TP config, whose host builders share
+        // the same rank-local host resource).
+        if (request.serving_pool_demand_bytes && !device_configs.empty())
+        {
+            DevicePlanConfig *owner = nullptr;
+            for (auto &cfg : device_configs)
+                if (cfg.device.is_cpu()) { owner = &cfg; break; }
+            if (!owner)
+                owner = &device_configs.front();
+            owner->serving_pool_demand_bytes = request.serving_pool_demand_bytes;
         }
         return device_configs;
     }

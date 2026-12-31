@@ -83,6 +83,21 @@ namespace llaminar2
              */
             const void *position_ids_device = nullptr;
 
+            /**
+             * @brief The stage also does what comes before the rotation: it splits queries and gates and normalizes the heads.
+             *
+             * Q and the gate are outputs then, and K is normalized in place. Only for FP32 on a GPU that has the kernel.
+             */
+            struct AttentionInput
+            {
+                const ITensor *merged = nullptr;
+                ITensor *gate = nullptr;
+                const ITensor *q_gamma = nullptr, *k_gamma = nullptr;
+                float eps = 0.0f;
+                std::optional<BufferId> merged_buffer_id, gate_buffer_id;
+            };
+            std::optional<AttentionInput> attention_input;
+
             // Fixed-scale quantization for HybridQ16 mode (used when Q_out is Q16_1)
             // RoPE only processes K projections, so this is the K scale.
             float kv_cache_scale_k = 256.0f; ///< Fixed scale for K Q16 output (d = scale / 32767)

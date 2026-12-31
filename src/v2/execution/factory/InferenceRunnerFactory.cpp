@@ -27,6 +27,8 @@
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "InferenceRunnerFactory.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
@@ -127,7 +129,9 @@ namespace llaminar2
         const GraphConfig &graph_config,
         const std::string &architecture)
     {
-        if (config.pp_stage_config)
+        // A serving stage that is the whole model has nothing to wait for.
+        const auto &stage = config.pp_stage_config;
+        if (stage && !(config.packed_cpu_serving_kv && stage->has_embedding && stage->has_lm_head))
             return true;
         if (graph_config.ngram_replicated_ple_cohort && graph_config.tp_ctx &&
             graph_config.ngram_replicated_ple_cohort->requiresParentOwnedNativeMaterialization(
@@ -142,7 +146,11 @@ namespace llaminar2
         const bool cpu_expert_family = graph_config.default_device.is_cpu() &&
             (architecture == "qwen35moe" || architecture == "qwen4exp") && graph_config.moe.num_experts > 0;
         if (orchestrator.hasPreparedDSparkCPUProgram()) return true;
-        if (!cpu_expert_family && !graph_config.requiresEagerWorkspaceFamilyManifest())
+        // Its state lies in the serving seats, so opening the first session declares its graphs.
+        if (graph_config.flash_next && graph_config.paged_serving_state && !config.gpu_serving) return true;
+        // The bodies of several cards read the expert services, which their rank installs later. It declares them with the window.
+        if (config.gpu_serving && config.gpu_serving->cards > 1) return true;
+        if (!cpu_expert_family && !graph_config.requiresEagerWorkspaceFamilyManifest() && !config.gpu_serving)
             return true;
 
         ScopedWeightLoadDetailTimer timer("graph.build.eager_graph_family_materialization");
@@ -255,6 +263,16 @@ namespace llaminar2
 
     namespace
     {
+        /** @brief Give the graph of a GPU serving session the same row memory that the planner has priced. */
+        void bindServingRows(GraphConfig &graph, const InferenceRunnerConfig &config, DeviceId device)
+        {
+            if (!config.gpu_serving || !graph.deepseek_v4) return;
+            const auto &session = *config.gpu_serving;
+            graph.deepseek_v4_serving_rows = deepseek4::DeepSeekV4ServingRows::declare(DeepSeekV4MemoryGeometry::fromConfig(*graph.deepseek_v4),
+                {.device = device, .rows = static_cast<int>(session.mostRows()), .context = graph.max_seq_len, .cards = static_cast<int>(session.cards),
+                    .vocabulary = graph.vocab_size, .arithmetic = graph.deepseek_v4_routed_prefill_arithmetic});
+        }
+
         /**
          * @brief Resolve the model-setup memory authority at the factory edge.
          *
@@ -2167,7 +2185,7 @@ namespace llaminar2
             }
             else
             {
-                const std::string tied_lm_head_source = tp_config ? "output.weight" : "token_embd.weight";
+                const std::string tied_lm_head_source = tp_config && !device.is_cpu() ? "output.weight" : "token_embd.weight";
                 plan.add(makeSingleDeviceRequirement(
                     weight_mgr,
                     "output.weight",
@@ -3176,7 +3194,7 @@ namespace llaminar2
         const auto &loader = model.concreteLoader();
         // One whole continuation, or one equal member of a local tensor-parallel domain.
         const bool sharded = paired->members() > 1;
-        if (!device.is_gpu() || paired->participant().device != device || worldSize < 1 || (worldSize != 1 && !sharded) ||
+        if (!device.is_gpu() || !config.gpu_serving || paired->participant().device != device || worldSize < 1 || (worldSize != 1 && !sharded) ||
             config.batch_size != 1 || config.pp_stage_config || static_cast<bool>(config.tp_ctx) != sharded ||
             (sharded && (!config.tp_ctx->isLocal() || config.tp_ctx->degree() != paired->members())) ||
             static_cast<bool>(config.moe_routed_expert_plan) != sharded || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
@@ -3501,6 +3519,7 @@ namespace llaminar2
 
         // Execution-specific settings
         graph_config.max_seq_len = config.max_seq_len;
+        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (graph_config.deepseek_v4 || graph_config.flash_next));
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(
             config,
@@ -3530,6 +3549,7 @@ namespace llaminar2
         // This determines buffer types (FP32/Q8_1) and kernel selection
         graph_config.activation_precision = config.activation_precision;
         graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
+        bindServingRows(graph_config, config, device);
         LOG_DEBUG("[InferenceRunner] Activation precision: " << activationPrecisionToString(config.activation_precision));
 
         // Propagate fused attention backend selection
@@ -3791,6 +3811,8 @@ namespace llaminar2
             deps.physical_memory_authority =
                 physicalMemoryAuthorityForModel(model_ctx);
             deps.weight_manager = weight_mgr;
+            deps.packed_cpu_serving_kv = config.packed_cpu_serving_kv;
+            deps.gpu_serving = config.gpu_serving;
             deps.dspark_cpu = config.dspark_cpu;
             deps.dspark_cuda = config.dspark_cuda;
             orchestrator = std::make_unique<DeviceGraphOrchestrator>(
@@ -3830,16 +3852,18 @@ namespace llaminar2
         {
             ScopedWeightLoadDetailTimer timer("graph.build.configure_weights");
 
-            // Set up cross-rank progress aggregation (MPI collective — all ranks must participate).
-            // The aggregator uses MPI_Win_allocate to create a shared window for progress data.
-            // This MUST be unconditional (not gated on log level) since it's a collective.
+            // Set up cross-rank progress aggregation. MPI_Win_allocate is collective, so this
+            // MUST NOT depend on the log level, and its communicator must contain exactly the
+            // ranks that build this runner. Ranks that share a pipeline stage are only some of
+            // all ranks; the others build a runner without this window.
             std::shared_ptr<WeightLoadProgressAggregator> aggregator;
-            const int rank = mpi_ctx ? mpi_ctx->rank() : 0;
-            const int world_size = mpi_ctx ? mpi_ctx->world_size() : 1;
+            const auto *stage = injected_global_tp_ctx && injected_global_tp_ctx->degree() > 1 ? injected_global_tp_ctx : nullptr;
+            const int rank = !mpi_ctx ? 0 : stage ? stage->myIndex() : mpi_ctx->rank();
+            const int world_size = !mpi_ctx ? 1 : stage ? stage->degree() : mpi_ctx->world_size();
             if (mpi_ctx && world_size > 1)
             {
                 aggregator = WeightLoadProgressAggregator::create(
-                    mpi_ctx->communicator(), rank, world_size);
+                    stage ? stage->communicator() : mpi_ctx->communicator(), rank, world_size);
             }
 
             // Set up progress renderer (rank 0 only, gated on log level)
@@ -4566,6 +4590,7 @@ namespace llaminar2
 
         // Execution-specific settings
         graph_config.max_seq_len = config.max_seq_len;
+        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (graph_config.deepseek_v4 || graph_config.flash_next));
         graph_config.default_device = device;
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(
@@ -4586,6 +4611,7 @@ namespace llaminar2
         graph_config.max_request_count = std::max(1, config.batch_size);
         graph_config.activation_precision = config.activation_precision;
         graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
+        bindServingRows(graph_config, config, device);
         graph_config.fused_attention_backend = config.fused_attention_backend;
         // kv_cache_scale_k/v set by config builder — don't overwrite
         graph_config.kv_cache_precision = config.kv_cache_precision;
@@ -4738,6 +4764,7 @@ namespace llaminar2
         }
         if (config.pp_stage_config.has_value())
             deps.pp_stage_config = config.pp_stage_config.value();
+        deps.gpu_serving = config.gpu_serving;
         deps.dspark_cuda = config.dspark_cuda;
         if (auto concrete_model_ctx = std::dynamic_pointer_cast<ModelContext>(model_ctx))
             deps.weight_manager = concrete_model_ctx->concreteWeightManager();

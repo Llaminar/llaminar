@@ -115,8 +115,8 @@ namespace llaminar2::cuda::retained_prefill_qsa
         if (retained_prefill::localTid() == 0)
         {
             s_scratch_addr = reinterpret_cast<std::uintptr_t>(inv.scratch);
-            s_qsa_ctx[0] = *inv.d_cached_tokens;
-            s_qsa_ctx[1] = *inv.d_ring_head;
+            s_qsa_ctx[0] = inv.d_cached_tokens ? *inv.d_cached_tokens : 0;
+            s_qsa_ctx[1] = inv.d_ring_head ? *inv.d_ring_head : 0;
             s_qsa_ctx[2] = live_rows_init;
             s_qsa_ctx[3] = static_cast<int>(blockIdx.x);
             s_qsa_ctx[4] = static_cast<int>(gridDim.x);
@@ -127,6 +127,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
         const volatile int &cta_id    = s_qsa_ctx[3];
         const volatile int &num_ctas  = s_qsa_ctx[4];
         auto grid_sync = []() __attribute__((always_inline)) { cooperative_groups::this_grid().sync(); };
+        if (inv.d_ring_head != nullptr)
         {
             const int tid0 = retained_prefill::localTid();
             const int prefix = s_qsa_ctx[0];
@@ -416,7 +417,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         const int out_ld = (kv == 0) ? q_dim : ((kv < 3) ? (inv.local_kv_heads * 256) : w_mat->n);
                         const int rot_cta = (cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas;
                         const int t128_cnt = ((kv_rows + 127) / 128) * ((w_mat->n + 127) / 128);
-                        if (kv_rows >= 128)
+                        if (kv_rows >= 128 && !(kProjCb == 8u && w_mat->codebook_id == 19u))
                         {
                             __syncthreads();
                             if (retained_prefill::localTid() == 0)
@@ -441,9 +442,23 @@ namespace llaminar2::cuda::retained_prefill_qsa
                             if (retained_prefill::localTid() == 0)
                                 s_prev_t = s_prev_t + ((kv_rows + 63) / 64) * ((w_mat->n + 63) / 64);
                             __syncthreads();
-                            retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate>(
-                                sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
-                                out_mat1, out_ld, rot_cta, num_ctas);
+                            if constexpr (kProjCb == 8u)
+                            {
+                                if (w_mat->codebook_id == 19u)
+                                    retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<19u, retained_prefill::PrefillEpilogueKind::DirectStore>(
+                                        sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                        nullptr, out_ld, rot_cta, num_ctas);
+                                else
+                                    retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<8u, retained_prefill::PrefillEpilogueKind::QSASplitQGate>(
+                                        sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                        out_mat1, out_ld, rot_cta, num_ctas);
+                            }
+                            else
+                            {
+                                retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate>(
+                                    sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                    out_mat1, out_ld, rot_cta, num_ctas);
+                            }
                         }
                         asm volatile("" ::: "memory");
                     }
@@ -589,7 +604,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
         const int rotary_dim = inv.rotary_dim;
         const int half_rotary = rotary_dim >> 1;
 
-        if (cta_id == 0 && tid == 0)
+        if (cta_id == 0 && tid == 0 && inv.d_ring_head != nullptr)
         {
             *inv.d_ring_head = (cursor + live_rows) % cap;
             const int next_cached = prefix + live_rows;
@@ -645,6 +660,8 @@ namespace llaminar2::cuda::retained_prefill_qsa
                     __syncthreads();
                 }
                 k_head[tid] = kval;
+                if (inv.kv_keys_data != nullptr)
+                {
                 const std::size_t byte_off =
                     static_cast<std::size_t>(phys) * inv.kv_token_stride_bytes +
                     static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
@@ -672,6 +689,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         auto *dst = reinterpret_cast<Q8_1Block *>(static_cast<unsigned char *>(bank) + byte_off);
                         llaminar2::kv_hadamard::quantizeWarp32ToQ81Block(rot, dst + blk, lane);
                     }
+                }
                 }
             }
         };
@@ -721,7 +739,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
             }
             if (h0 < n_q || !inv.skip_k_rope)
                 load_rope_row(row);
-            const int phys = (cursor + row) % cap;
+            const int phys = (cap > 0) ? ((cursor + row) % cap) : 0;
             for (int h = h0; h < h1; ++h)
             {
                 process_head(row, phys, h, pp);

@@ -38,13 +38,10 @@ namespace llaminar2::cuda::floating_gemm_workspace
         return result;
     }
 
-    /** @return Complete pointer-bank and BLAS scratch for device-owned projection outputs. */
+    /** @return BLAS scratch for device-owned projection outputs; projection addresses travel in the launch. */
     inline WorkspaceRequirements projectionRequirements(size_t rows, size_t columns)
     {
         auto result = blasRequirements();
-        for (auto name : {GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS,
-                         GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS, GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS})
-            result.buffers.push_back({name, floating_gemm_abi::kMaxBatchedProjections * sizeof(void *), 256, true});
         (void)rows; (void)columns;
         return result;
     }

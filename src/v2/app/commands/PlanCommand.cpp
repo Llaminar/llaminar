@@ -85,6 +85,9 @@ namespace llaminar2
                     "Apply the result with: llaminar2 serve --config plan.json");
                 return 0;
             }
+            // A plan is applied by serve: price a serving session with the same request slots. The command that applies it sets its own mode.
+            request.local_requests = true;
+            request.bindParallelToRunner(/*planning=*/true);
             const auto errors = request.validate();
             if (!errors.empty())
             {
@@ -159,7 +162,11 @@ namespace llaminar2
                           << "Candidates: " << selected.counts().evaluated << " admitted ("
                           << selected.counts().capacity_rejected << " capacity-rejected)\n"
                           << "Expected workload: " << selected.cost().workload().promptTokens()
-                          << " prefill + " << selected.cost().workload().generationTokens() << " generated tokens\n"
+                          << " prefill + " << selected.cost().workload().generationTokens() << " generated tokens"
+                          << (selected.cost().workload().concurrentRequests() > 1
+                                  ? " (concurrency " + std::to_string(selected.cost().workload().concurrentRequests()) + ")"
+                                  : std::string{})
+                          << '\n'
                           << "Estimated request seconds: " << selected.cost().requestSeconds() << '\n'
                           << "Cost evidence: " << selected.cost().evidence() << "\n\n"
                           << selected.candidate().physicalAdmission().plan().summary() << '\n';

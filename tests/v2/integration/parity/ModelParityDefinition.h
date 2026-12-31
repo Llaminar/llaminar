@@ -1215,7 +1215,7 @@ namespace llaminar2::test::parity
             config.prefix_cache.enabled = true;
             config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
             config.prefix_cache.terminal_state =
-                PrefixCacheTerminalStateMode::Auto;
+                PrefixCacheTerminalStateMode::On;
 
             config.mtp.enabled = mtpEnabled();
             config.mtp_activation_policy = mtpEnabled()

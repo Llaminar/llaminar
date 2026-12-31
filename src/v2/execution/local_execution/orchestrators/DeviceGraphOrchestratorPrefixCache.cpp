@@ -4111,16 +4111,7 @@ namespace llaminar2
                 auto *backend = getBackendFor(state_.device_id);
                 const uint8_t *source = nullptr;
                 size_t rows = 1, stride = 0;
-                if (dspark_cuda_program_)
-                {
-                    const size_t columns = arena_->getCols(BufferId::ALL_POSITION_LOGITS), local = logits_bytes / sizeof(float);
-                    rows = arena_->getRows(BufferId::ALL_POSITION_LOGITS);
-                    stride = columns * sizeof(float);
-                    source = static_cast<const uint8_t *>(arena_->getDevicePtr(BufferId::ALL_POSITION_LOGITS, state_.device_id));
-                    if (source && local != columns) source += static_cast<size_t>(localLogitsVocabOffset()) * sizeof(float);
-                    probe.verifier_logits.resize(rows);
-                }
-                else if (const auto row = currentPrefixArchiveLogits())
+                if (const auto row = currentPrefixArchiveLogits())
                     source = static_cast<const uint8_t *>(row->tensor->gpu_data_ptr()) + row->slice.byteOffset();
                 logits.resize(rows * logits_bytes);
                 for (size_t row = 0; row < rows; ++row)

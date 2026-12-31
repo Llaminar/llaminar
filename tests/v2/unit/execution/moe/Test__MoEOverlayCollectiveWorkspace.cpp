@@ -912,6 +912,35 @@ TEST(Test__MoEOverlayCollectiveWorkspace, DispatchTicketRejectsInvalidLogicalPre
 }
 
 TEST(Test__MoEOverlayCollectiveWorkspace,
+     DispatchTicketPollReportsCpuPublishedAndRejectsWorkspaceDeclaration)
+{
+    using Status = MoEOverlayDispatchTicketStorage::CapturedPublicationPollStatus;
+    std::string error;
+
+    // Default-constructed storage is a workspace declaration, never a live GPU ticket.
+    MoEOverlayDispatchTicketStorage unbound;
+    EXPECT_EQ(unbound.pollCapturedPublication(&error), Status::Error);
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(unbound.awaitCapturedPublication(&error));
+
+    // A CPU-sourced ticket has no mapped GPU publication edge, so it is immediately published.
+    MoEOverlayDispatchTicketStorage cpu_ticket;
+    cpu_ticket.bindFixedCapacity(
+        /*layer_idx=*/3,
+        /*bucket_rows=*/8,
+        /*top_k=*/2,
+        /*d_model=*/16,
+        DeviceId::cpu(),
+        /*workspace_generation=*/5);
+    ASSERT_TRUE(cpu_ticket.isBound());
+    error = "stale";
+    EXPECT_EQ(cpu_ticket.pollCapturedPublication(&error), Status::Published);
+    EXPECT_TRUE(error.empty());
+    EXPECT_TRUE(cpu_ticket.awaitCapturedPublication(&error));
+    EXPECT_TRUE(error.empty());
+}
+
+TEST(Test__MoEOverlayCollectiveWorkspace,
      GPUDispatchTicketRejectsPerTicketMappedRegistration)
 {
     MoEOverlayDispatchTicketStorage storage;

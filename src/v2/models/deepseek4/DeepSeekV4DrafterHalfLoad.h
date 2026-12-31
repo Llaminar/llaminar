@@ -40,8 +40,12 @@ struct DrafterHalfQuote
 
 /** @return Whether every matrix that the decode dataflows need is BF16, and every expert MXFP4, of the published shape. Values are checked when they are packed. */
 [[nodiscard]] bool hasDrafterHalves(const DeepSeekV4DrafterManifest &manifest);
+/** @return Whether every routed expert is MXFP4 of the published shape, so experts can be split across two cards even when dense matrices stay Q8_0. */
+[[nodiscard]] bool hasDrafterExpertHalves(const DeepSeekV4DrafterManifest &manifest);
 /** @brief Price the halves of @p stages stages with @p experts routed experts each, without allocating. */
 [[nodiscard]] DrafterHalfQuote quoteDrafterHalves(std::size_t stages, int experts, DeviceId device);
+/** @brief Price only the split MXFP4 routed experts of @p stages stages with @p experts experts each, without allocating. */
+[[nodiscard]] DrafterHalfQuote quoteDrafterExpertHalves(std::size_t stages, int experts, DeviceId device);
 
 /** @brief Gate, Up and Down of a routed expert, in this order. */
 inline constexpr std::size_t kDrafterExpertMatrices = 3;
@@ -60,12 +64,14 @@ class DrafterHalves final
 public:
     /**
      * @brief Pack and upload the halves of participant @p half from the matrices of @p drafter, which must still have their host source.
-     * @throws std::invalid_argument When a weight is not exactly representable as FP8.
+     * @param withDensePlanes When false, upload only the split MXFP4 routed experts (for Q8_0 dense drafters).
+     * @throws std::invalid_argument When a weight is not exactly representable as FP8 (if @p withDensePlanes is true).
      */
     [[nodiscard]] static std::shared_ptr<const DrafterHalves> load(const DeepSeekV4PreparedDrafter &drafter, unsigned half, IBackend &backend,
-        const std::shared_ptr<PhysicalMemoryAuthority> &memory);
+        const std::shared_ptr<PhysicalMemoryAuthority> &memory, bool withDensePlanes = true);
 
     [[nodiscard]] unsigned half() const noexcept { return half_; }
+    [[nodiscard]] bool hasDensePlanes() const noexcept { return hasDensePlanes_; }
     /** @return First byte of an operand: codes, then exponents, see DrafterHalfLayout::plane(). */
     [[nodiscard]] const std::uint8_t *data(std::size_t stage, DrafterHalfPlane which) const;
     /** @return Operand of the pre-attention dataflow. Not for the shared expert. */
@@ -76,11 +82,12 @@ public:
     [[nodiscard]] DeviceNativeQuantisedMatrixDesc expert(std::size_t stage, std::size_t role, int expert) const;
 
 private:
-    DrafterHalves(std::shared_ptr<LoadOrchestrator> pool, int device, unsigned half, int experts)
-        : pool_(std::move(pool)), device_(device), half_(half), experts_(experts) {}
+    DrafterHalves(std::shared_ptr<LoadOrchestrator> pool, int device, unsigned half, int experts, bool hasDensePlanes)
+        : pool_(std::move(pool)), device_(device), half_(half), experts_(experts), hasDensePlanes_(hasDensePlanes) {}
     std::shared_ptr<LoadOrchestrator> pool_;
     int device_;
     unsigned half_;
     int experts_;
+    bool hasDensePlanes_;
 };
 } // namespace llaminar2::deepseek4

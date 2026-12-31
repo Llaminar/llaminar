@@ -59,11 +59,12 @@ namespace llaminar2::deepseek4
     /**
      * @brief Select the tower for the text model's continuation device.
      * @param continuation Device that owns the prompt-embedding bank.
-     * @return CUDADevice for a CUDA continuation, Host for a CPU continuation.
+     * @param force_host When true, explicitly run the tower on host RAM even for a CUDA continuation.
+     * @return CUDADevice for a CUDA continuation (unless @p force_host), Host for a CPU continuation or @p force_host.
      * @throws std::invalid_argument for ROCm (DeepSeek-V4 is ROCm-unimplemented)
      *         or an invalid device.
      */
-    VisionTowerPlacement selectVisionTowerPlacement(DeviceId continuation);
+    VisionTowerPlacement selectVisionTowerPlacement(DeviceId continuation, bool force_host = false);
 
     /** @brief One byte region of the device allocation. */
     struct VisionDeviceRegion
@@ -126,7 +127,7 @@ namespace llaminar2::deepseek4
      *         projector during load + visionPreparedRequestHostBytes().
      */
     VisionTowerMemoryDemand visionTowerMemoryDemand(const std::string &path, const IMPIContext &mpi, int text_dim,
-                                                    DeviceId continuation);
+                                                    DeviceId continuation, bool force_host = false);
 
     /**
      * @brief Device vision tower on one CUDA device; implements the bank-row producer.

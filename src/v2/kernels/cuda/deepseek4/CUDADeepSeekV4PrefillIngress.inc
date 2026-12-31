@@ -29,39 +29,6 @@ namespace
     using namespace ingress;
     using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
 
-    /** @brief Every CTA reuses its native scratch only after all previous byte readers have joined. */
-    union PrefillIngressScratch
-    {
-        wave::ResidentProjectionScratch projection;
-        cuda_detail::HCReadScratch hc;
-        hc_warp::Scratch hcWarp;
-        cuda_detail::HeadNormRopeTileScratch head;
-        float grouped[cuda_detail::kProjectionRowTile][cuda_detail::kProjectionColumns];
-    };
-
-    /** @brief Admit only the original normalized BF16 roles to row-vector staging.
-     * @details Exact verifier ingress retains its leading q_a ownership. Counted
-     * prefill also stages raw KV and the roles of admitted compact owners: ratio
-     * 4 or 128 main compressor and ratio 4 indexer. Binding validated those
-     * geometries against the corresponding projection widths and destinations.
-     * Neither a particular SM nor an aligned/full global tile is required.
-     * Other encodings and the separate query (including counted FP64) are not
-     * selected by this slot mask.
-     */
-    __device__ __forceinline__ wave::ResidentRowVectorSlots normalizedVectorSlots(const PrefillIngressArgs &a)
-    {
-        const auto bit = [](NormalizedRole role) { return 1u << static_cast<unsigned>(role); };
-        auto mask = bit(NormalizedRole::QueryA);
-        if (a.queryOwner == QueryFinishOwner::CountedWarp)
-        {
-            mask |= bit(NormalizedRole::RawKV);
-            if (a.compressedAttention.pool.pool)
-                mask |= bit(NormalizedRole::CompressorKV) | bit(NormalizedRole::CompressorGate);
-            if (a.compressedIndexer.pool.pool)
-                mask |= bit(NormalizedRole::IndexKV) | bit(NormalizedRole::IndexGate) | bit(NormalizedRole::IndexWeight);
-        }
-        return {mask};
-    }
 
     /** @brief Finish the original shared Q/KV wave after the caller's completed HC mixer. */
     __device__ __forceinline__ void publishIngressAfterMix(const PrefillIngressArgs &a, unsigned rows,
@@ -287,7 +254,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             : (g.ratio == 4 || g.ratio == 128) && g.ropeDim == p.rope.ropeDim &&
                 PackedKVEntryFormat{g.headDim, g.ropeDim}.valid();
         if (!original || !same(p.extent) || !p.positions || p.positions != b.rawFinish.positions ||
-            p.kv != original->kv.output || p.score != original->score.output || !p.ape || !p.gain || !p.pool ||
+            p.kv != original->kv.output || p.score != original->score.output || !p.ape || !p.gain || !p.pool || (p.paged.seat && !p.paged.entries.table) ||
             !state->stateKV || !state->stateScore || state->stateKV == state->stateScore ||
             p.stateKV != state->stateKV || p.stateScore != state->stateScore || g.stream != kind ||
             g.headDim <= 0 || g.headDim > kMaxHeadDim || g.poolRows <= 0 || !format ||

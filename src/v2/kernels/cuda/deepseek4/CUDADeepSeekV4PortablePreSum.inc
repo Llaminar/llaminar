@@ -19,24 +19,6 @@ namespace
     __host__ __device__ constexpr bool stagedPortableQuery(unsigned capability)
     { return capability == 80 || capability == 90; }
 
-    /** @brief Non-owning view of a grid-constant projection roster. */
-    struct PortableWave
-    {
-        static constexpr unsigned capacity = 7;
-        const wave::ResidentProjection *projections;
-        const float *input;
-        unsigned count, reduction;
-        bool packs;
-        static constexpr bool fixedKDouble = false;
-
-        template<unsigned N>
-        __device__ __forceinline__ explicit PortableWave(const wave::ResidentProjectionWave<N> &w)
-            : projections(w.projections), input(w.input), count(w.count), reduction(w.reduction), packs(w.packs)
-        {
-            static_assert(N <= capacity);
-        }
-    };
-
     /** @brief The score slab and packed sparse records also start at byte zero.
      * Their geometry-dependent requirements participate in cold admission. */
     union PortablePreSumScratch
@@ -47,20 +29,6 @@ namespace
     };
     static_assert(alignof(PortablePreSumScratch) <= 16);
 
-    /** @brief One positive grid bound for the original counted operators. Empty
-     * chunks read neither positions nor sparse keys and enable no compute work. */
-    __device__ __forceinline__ unsigned portablePreSumBlocks(const PrefillIngressArgs &a, const AttentionRows &s,
-        const CompetitiveShortlist &index, const post_attention::PrefillProjectionTiles &wo, unsigned resident)
-    {
-        const unsigned rows = a.rows.activeRows();
-        if (!rows) return 0;
-        const auto start = checkedStart(s.positions, rows);
-        unsigned peak = max(prefillIngressGrid<false>(a, rows, resident), rows * s.groups);
-        peak = max(peak, post_attention::prefillProjectionWork(wo, rows));
-        if (index.indexer.selected)
-            peak = max(peak, countedScoreBlocks(index, start, rows, countedScorePass(index, start, rows), resident));
-        return min(resident, peak);
-    }
 
     /** @brief Both schedules finish the same compact publications and sparse
      * recurrence, and retire only the raw rows that survive in the window. */

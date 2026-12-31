@@ -7,27 +7,31 @@
 
 namespace llaminar2::cuda::grouped_verifier_hc_ffn::detail
 {
-    const void *lookupVerifierHCFFNShard5Entry(PrefillHCFFNCodebookShard shard) noexcept
+    const void *lookupVerifierHCFFNShard5Entry(PrefillHCFFNCodebookShard shard, int iq3s_sub_mode) noexcept
     {
         switch (shard)
         {
         case PrefillHCFFNCodebookShard::ShardQ3X:
             return reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNKernel<PrefillHCFFNCodebookShard::ShardQ3X>);
         case PrefillHCFFNCodebookShard::ShardIQ3S:
-            return reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNKernel<PrefillHCFFNCodebookShard::ShardIQ3S>);
+            return iq3s_sub_mode == 1
+                ? reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNKernel<PrefillHCFFNCodebookShard::ShardIQ3S, 1>)
+                : reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNKernel<PrefillHCFFNCodebookShard::ShardIQ3S, 0>);
         default:
             return nullptr;
         }
     }
 
-    const void *lookupVerifierHCFFNM1Shard5Entry(PrefillHCFFNCodebookShard shard) noexcept
+    const void *lookupVerifierHCFFNM1Shard5Entry(PrefillHCFFNCodebookShard shard, int iq3s_sub_mode) noexcept
     {
         switch (shard)
         {
         case PrefillHCFFNCodebookShard::ShardQ3X:
             return reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNM1Kernel<PrefillHCFFNCodebookShard::ShardQ3X>);
         case PrefillHCFFNCodebookShard::ShardIQ3S:
-            return reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNM1Kernel<PrefillHCFFNCodebookShard::ShardIQ3S>);
+            return iq3s_sub_mode == 1
+                ? reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNM1Kernel<PrefillHCFFNCodebookShard::ShardIQ3S, 1>)
+                : reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNM1Kernel<PrefillHCFFNCodebookShard::ShardIQ3S, 0>);
         default:
             return nullptr;
         }

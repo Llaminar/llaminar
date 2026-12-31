@@ -44,15 +44,17 @@ namespace llaminar2::cuda::retained_prefill_qsa
         bool query_fast_ok = true,
         bool inj_fast_ok = true) noexcept
     {
-        if (!inj_fast_ok || !key_fast_ok || !query_fast_ok ||
-            hc_down_cb != 19u || wq_cb != wk_cb || wq_cb != wv_cb)
+        if (!inj_fast_ok || !key_fast_ok || !query_fast_ok || hc_down_cb != 19u)
             return PrefillQSAPreCodebookMode::GeneralCompat;
         if (hc_up_cb == 8u)
-            return (wq_cb == 8u) ? PrefillQSAPreCodebookMode::Q6Fast_HC6 : PrefillQSAPreCodebookMode::GeneralCompat;
+            return (wq_cb == 8u && wk_cb == 8u && wv_cb == 8u) ? PrefillQSAPreCodebookMode::Q6Fast_HC6 : PrefillQSAPreCodebookMode::GeneralCompat;
         if (hc_up_cb != 19u)
             return PrefillQSAPreCodebookMode::GeneralCompat;
+        if (wq_cb == 8u && (wk_cb == 8u || wk_cb == 19u) && (wv_cb == 8u || wv_cb == 19u))
+            return PrefillQSAPreCodebookMode::Q6Fast;
+        if (wq_cb != wk_cb || wq_cb != wv_cb)
+            return PrefillQSAPreCodebookMode::GeneralCompat;
         if (wq_cb == 19u) return PrefillQSAPreCodebookMode::Q8Only;
-        if (wq_cb == 8u)  return PrefillQSAPreCodebookMode::Q6Fast;
         if (wq_cb == 7u)  return PrefillQSAPreCodebookMode::Q5Fast;
         if (wq_cb == 5u)  return PrefillQSAPreCodebookMode::Q4Fast;
         return PrefillQSAPreCodebookMode::GeneralCompat;

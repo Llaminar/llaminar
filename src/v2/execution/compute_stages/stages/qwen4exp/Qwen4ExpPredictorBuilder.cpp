@@ -87,7 +87,7 @@ std::string Qwen4ExpPredictorBuilder::appendEmbedding(ComputeGraph &graph,Buffer
     const MTPForwardInput &input,PreparedWeightStore &store,std::unique_ptr<IComputeStage> reconstruction)
 {
     c.rows.requireCompactCPUQuery();
-    if (input.batch_size!=1 || input.seq_len!=c.rows.tokens().physicalRows() ||
+    if ((!input.paged_body && input.batch_size!=1) || input.batch_size*input.seq_len!=c.rows.tokens().physicalRows() ||
         (c.device.is_gpu() ? !input.draft_token_ids_device : !input.draft_token_ids) ||
         static_cast<bool>(reconstruction)!=globals.reconstructEmbedding())
         throw std::invalid_argument("Dense0 target embedding requires exact native token rows and its declared reconstruction");

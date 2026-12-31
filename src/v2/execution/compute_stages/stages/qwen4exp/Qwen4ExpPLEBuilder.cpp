@@ -95,17 +95,14 @@ Qwen4ExpEarlyLookupFrame::Qwen4ExpEarlyLookupFrame(ComputeGraph& graph,Immutable
     :params_(std::move(params)),handoff_(graph,std::move(producer),
         ImmutableLookupStage(params_).graphCaptureVariantSignature(),hashIdentity) {}
 
-std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publish(ComputeGraph& graph,
-    const Qwen4ExpPLEContext& c,Qwen4ExpIntInput tokens,Qwen4ExpIntBinding prior,Qwen4ExpIntBinding ids,
+std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publishWithHashStage(ComputeGraph& graph,
+    const Qwen4ExpPLEContext& c,std::unique_ptr<IComputeStage> stage,Qwen4ExpIntBinding ids,
     Qwen4ExpFloatBinding output,ImmutableLookupStage::GPUStorage storage,
     const std::vector<std::string>& hashDependencies)
 {
-    require(c.device.is_gpu() && (hashDependencies.empty() ? (graph.size()==0) : true),
+    require(c.device.is_gpu() && stage && (hashDependencies.empty() ? (graph.size()==0) : true),
         "Early current lookup must own the original empty local graph prefix");
     const auto hash=c.prefix+"hash",published=c.prefix+"publish";
-    auto stage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
-        .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
-        .operation=Qwen4ExpPrimitiveStage::NgramHash{tokens,prior,ids,c.hash}});
     const auto identity=stage->graphCaptureVariantSignature();
     ImmutableLookupStage::Params params{.device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,.ids=ids,.output=output,
         .format=c.nativeFormat,.rowElements=c.nativeRowElements,.rowBytes=c.nativeRowBytes,.storage=storage};
@@ -117,6 +114,16 @@ std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publish(Comp
         graph.addDependency(hash,dep);
     graph.addDependency(published,hash);
     return std::unique_ptr<Qwen4ExpEarlyLookupFrame>(new Qwen4ExpEarlyLookupFrame(graph,params,identity,published));
+}
+std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publish(ComputeGraph& graph,
+    const Qwen4ExpPLEContext& c,Qwen4ExpIntInput tokens,Qwen4ExpIntBinding prior,Qwen4ExpIntBinding ids,
+    Qwen4ExpFloatBinding output,ImmutableLookupStage::GPUStorage storage,
+    const std::vector<std::string>& hashDependencies)
+{
+    auto stage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
+        .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
+        .operation=Qwen4ExpPrimitiveStage::NgramHash{tokens,prior,ids,c.hash}});
+    return publishWithHashStage(graph,c,std::move(stage),ids,output,std::move(storage),hashDependencies);
 }
 void Qwen4ExpEarlyLookupFrame::requireConsumed() const
 { handoff_.requireConsumed(); }
@@ -417,14 +424,43 @@ std::string Qwen4ExpPLEBuilder::append(ComputeGraph &graph,const Qwen4ExpPLECont
     std::vector<Pending> nodes;
     std::optional<ComputeGraph> lookupGraph;
     std::string lookupTerminal=gather;
-    auto hashStage=std::make_unique<Stage>(Stage::Params{
+    const auto requests=b.requests.empty()?std::vector{Qwen4ExpPLERequestHistory{b.priorTokens,b.priorConvolution}}:b.requests;
+    require(static_cast<std::size_t>(c.rows.capacity)%requests.size()==0 && (requests.size()==1 || (c.device.is_cpu() &&
+        !c.rows.liveRows && std::holds_alternative<Qwen4ExpNativeIntInput>(b.tokens.value))),
+        "PLE rows of several requests are exact rows of a CPU serving step");
+    const int each=c.rows.capacity/static_cast<int>(requests.size());
+    // Hash and convolution read the earlier rows of a request, so each request has its own.
+    const auto perRequest=[&](const std::string &node,std::vector<std::string> after,const auto &operation) {
+        for(std::size_t i=0;i<requests.size();++i) {
+            const auto name=requests.size()==1?node:node+"_r"+std::to_string(i);
+            nodes.push_back({name,std::make_unique<Stage>(Stage::Params{.device_id=c.device,.mpi_ctx=c.mpi,
+                .rows=requests.size()==1?c.rows:Qwen4ExpStageRows{each,std::nullopt},
+                .operation=operation(requests[i],i*static_cast<std::size_t>(each))}),std::move(after)});
+            after={name};
+        }
+        return after.front();
+    };
+    const auto tokensFrom=[&](std::size_t row) {
+        if(requests.size()==1)return b.tokens;
+        auto native=std::get<Qwen4ExpNativeIntInput>(b.tokens.value);
+        native.data+=row;native.capacity=static_cast<std::size_t>(each);
+        return Qwen4ExpIntInput(native);
+    };
+    const auto rowsFrom=[](auto binding,std::size_t row,std::size_t width) {
+        binding.byteOffset+=row*width*sizeof(std::int32_t);
+        return binding;
+    };
+    const auto hashOperation=[&](const Qwen4ExpPLERequestHistory &request,std::size_t row) -> Stage::Operation {
+        return Stage::NgramHash{tokensFrom(row),request.tokens,rowsFrom(b.ids,row,2*qwen4exp::kNgramHeads),c.hash};
+    };
+    const auto hashIdentity=requests.size()>1?std::uint64_t{0}:Stage(Stage::Params{
         .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
-        .operation=Stage::NgramHash{b.tokens,b.priorTokens,b.ids,c.hash}});
-    const auto hashIdentity=hashStage->graphCaptureVariantSignature();
+        .operation=hashOperation(requests.front(),0)}).graphCaptureVariantSignature();
+    std::string hashed=hash;
     require(!pooledEarly || std::holds_alternative<Qwen4ExpPooledLookupStorage>(storage) || std::holds_alternative<Qwen4ExpPooledReaderLookupStorage>(storage),"Pooled read-ahead cannot consume another storage role");
     require(static_cast<int>(bool(early))+static_cast<int>(bool(residentEarly))+static_cast<int>(bool(pooledEarly))<=1,"PLE cannot own two early source modes");
     std::vector<std::string> residentConsumeDependencies;
-    if(!early && !residentEarly && !pooledEarly)nodes.push_back({hash,std::move(hashStage),dependencies});
+    if(!early && !residentEarly && !pooledEarly)hashed=perRequest(hash,dependencies,hashOperation);
     if(residentEarly){
         auto* whole=std::get_if<ImmutableLookupStage::Storage>(&storage);
         require(whole && std::holds_alternative<ImmutableLookupStage::ResidentGPUStorage>(*whole),
@@ -509,7 +545,7 @@ std::string Qwen4ExpPLEBuilder::append(ComputeGraph &graph,const Qwen4ExpPLECont
         nodes.push_back({gather,std::make_unique<ImmutableLookupStage>(ImmutableLookupStage::Params{
             .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,.ids=b.ids,.output=b.embedding,
             .format=c.nativeFormat,.rowElements=c.nativeRowElements,.rowBytes=c.nativeRowBytes,
-            .storage=std::get<ImmutableLookupStage::Storage>(storage)}),{hash}});
+            .storage=std::get<ImmutableLookupStage::Storage>(storage)}),{hashed}});
     nodes.push_back({key,project(c,w.key,b.embedding,b.key,4*c.hidden),residentEarly?residentConsumeDependencies:std::vector<std::string>{lookupTerminal}});
     // Key is the first joined reader; value remains on that exact primary
     // lane and follows key without any extra kernel, copy or global barrier.
@@ -520,9 +556,12 @@ std::string Qwen4ExpPLEBuilder::append(ComputeGraph &graph,const Qwen4ExpPLECont
         .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
         .operation=Stage::PLEGate{c.hidden,b.key,b.query,b.value,b.gated}}),{keyNorm,queryNorm,value}});
     nodes.push_back({convNorm,norm(c,b.gated,w.convolutionNorm,b.normalized),{gate}});
-    nodes.push_back({convolution,std::make_unique<Stage>(Stage::Params{
-        .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
-        .operation=Stage::PLEConv{4*c.hidden,b.normalized,b.priorConvolution,w.convolution,b.gated,b.trunk,b.trunk}}),{convNorm}});
+    const auto width=4*static_cast<std::size_t>(c.hidden);
+    const auto terminal=perRequest(convolution,{convNorm},[&](const Qwen4ExpPLERequestHistory &request,std::size_t row) -> Stage::Operation {
+        const auto trunk=rowsFrom(b.trunk,row,width);
+        return Stage::PLEConv{4*c.hidden,rowsFrom(b.normalized,row,width),request.convolution,w.convolution,
+            rowsFrom(b.gated,row,width),trunk,trunk};
+    });
     for(std::size_t i=0;i<nodes.size();++i)
     {
         require(!graph.getNode(nodes[i].name),"PLE node name collides with an existing producer");
@@ -548,6 +587,6 @@ std::string Qwen4ExpPLEBuilder::append(ComputeGraph &graph,const Qwen4ExpPLECont
         if(lookupGraph && node.name==hash){graph.merge(std::move(*lookupGraph),hash);lookupGraph.reset();}
     }
     if(residentEarly)residentEarly->sealBranch(graph,key);
-    return convolution;
+    return terminal;
 }
 } // namespace llaminar2

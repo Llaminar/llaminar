@@ -11,6 +11,11 @@
 #include <memory>
 #include <span>
 
+namespace llaminar2::serving_step
+{
+    struct Window;
+}
+
 namespace llaminar2::deepseek4::cuda
 {
     /** @brief Enqueue the copy of the descriptor of one layer to its place in the table that the save and the restore read. Cold. */
@@ -29,8 +34,11 @@ namespace llaminar2::deepseek4::cuda
          * @param table Device array of @p layers descriptors. storeVerifierUndoLayer() fills it before the first launch.
          * @param positions Device words with the positions of the rows, one after the other. Read when the launch runs.
          * @param rows Exact rows of this forward.
-         */
-        [[nodiscard]] static VerifierSaveProgram prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows);
+         * @param seats Optional device array of one seat per request (indexed by row / perSeatRows); null for one request (seat zero).
+         * @param seatCount Number of seats in the banks when @p seats is set; must be 1 when @p seats is null.
+         * @param perSeatRows Consecutive rows owned by each request (defaults to @p rows when zero). */
+        [[nodiscard]] static VerifierSaveProgram prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows,
+            const std::uint32_t *seats = nullptr, unsigned seatCount = 1u, unsigned perSeatRows = 0u);
         /** @brief Record the launch on the stream of the forward. Its grid is layers times rows. */
         void record(void *stream) const;
     private:
@@ -60,6 +68,14 @@ namespace llaminar2::deepseek4::cuda
          */
         [[nodiscard]] static VerifierUndoProgram prepare(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
             const std::int32_t *executedRows, const std::int32_t *committedRows, std::span<const std::byte> table);
+        /**
+         * @brief Restore the rejected rows of every request in a serving body with drafts.
+         *
+         * Reads @c window->settled, @c window->settle_width and @c window->settle_row[] on the device and writes back what
+         * the rows behind each request's accepted prefix replaced in its seat.
+         */
+        [[nodiscard]] static VerifierUndoProgram prepareServing(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
+            const serving_step::Window *window, std::span<const std::byte> table, unsigned perSeatRows = 0u);
         /** @brief Record the launch on the stream of the forward. Its grid is the number of layers. */
         void record(void *stream) const;
     private:

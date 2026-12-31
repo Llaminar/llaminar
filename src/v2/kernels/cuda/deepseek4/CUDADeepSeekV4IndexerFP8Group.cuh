@@ -91,7 +91,7 @@ __device__ __forceinline__ void scoreRowGroups(const IndexerTopKArgs &args, unsi
             {
                 const unsigned k = i / 16u, tile = k / kKeys;
                 if (round + tile * kKeys >= extent) break; // tiles past the causal extent are neither staged nor scored
-                stageSelectorKey(round + k < extent ? args.pool + std::size_t(round + k) * kHopperIndexerFormat.entryBytes() : nullptr,
+                stageSelectorKey(round + k < extent ? args.paged.entry(args.pool, round + k, kHopperIndexerFormat.entryBytes()) : nullptr,
                                  k % kKeys, i % 16u, bank.keys[tile], bank.scales[tile]);
             }
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");

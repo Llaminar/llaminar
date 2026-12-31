@@ -23,8 +23,7 @@
 #pragma once
 
 #include "collective/ITPContext.h"
-#include "execution/local_execution/device/WorkspaceDescriptor.h"
-#include "kernels/common/LMHeadShadowScreenContract.h"
+#include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedPackedWeights.h"
 #include "tensors/AlignedVector.h"
 #include "tensors/BlockStructures.h"
@@ -76,21 +75,6 @@ namespace llaminar2::cpu::lm_head_shadow
         std::array<std::int32_t, kMaxEntries> gathered_ids{};
     };
 
-    /**
-     * @brief Workspace of the compact result for one CPU output head. The stage declares it and the memory planner admits it from here.
-     * @param vocabulary Vocabulary columns that this head projects.
-     * @param configured Whether the head runs a shadow screen whatever its width.
-     * @return One buffer, or nothing for a narrow head without a screen.
-     */
-    [[nodiscard]] inline WorkspaceRequirements compactResultWorkspace(int vocabulary, bool configured)
-    {
-        WorkspaceRequirements out;
-        if (configured || vocabulary >= kLMHeadShadowMinVocabShard)
-            out.buffers.emplace_back(kLMHeadCPUShadowCompactResultBufferName, sizeof(CPULMHeadShadowCompactResult), 64, true,
-                WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
-        return out;
-    }
-
     /** @brief Execution mode for CPU M=1 shadow-screened LM head. */
     enum class CPULMHeadShadowMode : std::uint8_t
     {
@@ -99,6 +83,17 @@ namespace llaminar2::cpu::lm_head_shadow
         UnrefinedQ4Shadow = 2, ///< Track 77 Lever A: full-shard Q4_0 screen + Top-K native refine.
         ExactCertified = 3,    ///< Track 70 exact 0-ULP certified Q4_0 upper-bound screen + survivor native refine.
     };
+
+    /**
+     * @brief Workspace that the output stage of a CPU participant keeps between graphs.
+     *
+     * The stage declares it and the memory plan prices it by this one rule.
+     * @param columns Vocabulary columns of the stage.
+     * @param screened The stage has a shadow screen. Without one, a shard that could get one still declares the result, so that
+     *        every graph of a family has the same schema.
+     * @param shortlist The screen reads the columns that a prompt adds to a draft shortlist.
+     */
+    [[nodiscard]] WorkspaceRequirements terminalWorkspaceRequirements(int columns, bool screened, bool shortlist);
 
     /**
      * @brief Immutable 16-row transposed contiguous Q4_0 shadow slab + outward-rounded Track 70 radii.

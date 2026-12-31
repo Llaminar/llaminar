@@ -195,6 +195,35 @@ TEST(PlanningNativeContextEvidence,
   EXPECT_EQ(original->admission(), certificate);
 }
 
+/** @test The planned native context charges the same allocator as the model,
+ * also on an integrated GPU, whose memory is the pool of its host. */
+TEST(PlanningNativeContextEvidence, PlannedContextKeepsTheObservedBacking) {
+  PlanningGGUFFixture file;
+  PlanningModelSource model(file.path());
+  for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+    for (const auto backing : {PhysicalMemoryBacking::Dedicated, PhysicalMemoryBacking::RankHostPool}) {
+      SCOPED_TRACE(device.toString() + " " + std::string(toString(backing)));
+      DevicePlanConfig cfg;
+      cfg.world_rank = 0;
+      cfg.device = device;
+      cfg.device_total_bytes = cfg.device_free_bytes = 4ull << 30;
+      cfg.device_memory_backing = backing;
+      cfg.device_pool_available_bytes = backing == PhysicalMemoryBacking::RankHostPool ? 4ull << 30 : 0u;
+      cfg.device_compute_units = 80;
+      cfg.max_seq_len = 64;
+      cfg.activation_seq_len = 1;
+      cfg.first_layer = 0;
+      cfg.last_layer = model.metadata().memoryProfile().n_layers - 1;
+      cfg.associated_host_memory = PhysicalMemoryResource{0, DeviceId::cpu(), 4ull << 30, 4ull << 30};
+      cfg.planning_native_context_birth = recorded(device);
+      std::optional<MemoryPlan> plan;
+      ASSERT_NO_THROW(plan.emplace(MemoryPlanner::plan(model.metadata().memoryProfile(), {cfg})));
+      const auto *row = plan->physicalPlan().find({0, device});
+      ASSERT_NE(row, nullptr);
+      EXPECT_TRUE(row->resource().sameAllocator(cfg.deviceResource()));
+    }
+}
+
 /** @test Real candidate compilation prices selected native owners before
  * ordinary/overlay/pipeline admission. */
 TEST(PlanningNativeContextEvidence,

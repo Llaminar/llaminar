@@ -40,8 +40,8 @@ __device__ __forceinline__ void decodeSparseOperands(const CountedPredecodedSpar
         }
         else
         {
-            const auto *const source = record < work.compressed ? a.pool + std::size_t(record) * entryBytes :
-                a.rawRing + std::size_t((firstRaw + static_cast<int>(record - work.rawBase())) % a.window) * entryBytes;
+            const auto *const source = record < work.compressed ? a.paged.entry(a.pool, record, entryBytes) :
+                a.rawRing + (a.paged.skip(a.window) + std::size_t((firstRaw + static_cast<int>(record - work.rawBase())) % a.window)) * entryBytes;
             for (unsigned d = 2u * lane; d < stride; d += 64u)
             {
                 std::uint32_t pair = 0;

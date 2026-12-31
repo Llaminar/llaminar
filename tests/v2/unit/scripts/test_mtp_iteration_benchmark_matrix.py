@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +15,10 @@ import textwrap
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT = REPO_ROOT / "scripts" / "run_mtp_iteration_benchmark_matrix.sh"
+# The script notes the commit and `git status` in its metadata, which no test
+# here reads. On a bind-mounted checkout one status can take seconds and lock
+# the index, so these tests use the script's path for a missing repository.
+os.environ["GIT_DIR"] = os.devnull
 
 
 class MTPIterationBenchmarkMatrixTest(unittest.TestCase):
@@ -229,7 +234,7 @@ class MTPIterationBenchmarkMatrixTest(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--mtp-max-request-batch 4", result.stdout)
+        self.assertIn("--parallel 4", result.stdout)
 
     def test_mtp_request_batch_rejects_non_positive_values(self) -> None:
         result = self.run_matrix(

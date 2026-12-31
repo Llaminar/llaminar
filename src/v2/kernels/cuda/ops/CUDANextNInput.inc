@@ -132,6 +132,63 @@ __global__ void nextNRingCopyKernel(const std::uint32_t *source, std::uint32_t *
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x) target[i] = source[i];
 }
 
+/** @brief Extract one request's accepted rows from a serving decode window; sets count=0 if inactive. */
+__global__ void nextNServingSliceKernel(const std::uint32_t *settledCount, const std::uint32_t *settleRow,
+    const std::uint32_t *settleSeat, const std::uint32_t *settleWidth, const std::uint32_t *windowPositions,
+    const std::int32_t *windowTokens, const float *windowResiduals, std::uint32_t requestIndex,
+    int maxWidth, int totalRows, size_t hcWidth, llaminar2::deepseek4::CUDANextNServingSlice out)
+{
+    if (requestIndex >= *settledCount)
+    {
+        if (blockIdx.x == 0 && threadIdx.x == 0) *out.count = 0;
+        return;
+    }
+    const std::uint32_t last = settleRow[requestIndex];
+    const std::uint32_t width = *settleWidth;
+    const std::uint32_t first = width ? (last - last % width) : last;
+    const std::uint32_t count = last - first + 1u;
+    if (last >= static_cast<std::uint32_t>(totalRows) || count > static_cast<std::uint32_t>(maxWidth)) __trap();
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+    {
+        *out.count = static_cast<std::int32_t>(count);
+        *out.seat = settleSeat[requestIndex];
+    }
+    if (blockIdx.x == 0)
+    {
+        for (std::uint32_t r = threadIdx.x; r < count; r += blockDim.x)
+        {
+            out.tokens[r] = windowTokens[first + r];
+            out.positions[r] = static_cast<std::int32_t>(windowPositions[first + r]);
+        }
+    }
+    const size_t total = static_cast<size_t>(count) * hcWidth;
+    const float *src = windowResiduals + static_cast<size_t>(first) * hcWidth;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += size_t(gridDim.x) * blockDim.x)
+        out.residuals[i] = src[i];
+}
+/** @brief Copy scratch ring + carry back into one serving seat's slot; skipped when liveCount <= 0. */
+__global__ void nextNSeatRingStoreKernel(const std::uint32_t *ringIn, std::uint32_t *rings, const std::uint32_t *seat, size_t ringWords,
+    const std::int32_t *liveCount)
+{
+    if (liveCount && *liveCount <= 0) return;
+    auto *target = rings + size_t(*seat) * ringWords;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < ringWords; i += size_t(gridDim.x) * blockDim.x)
+        target[i] = ringIn[i];
+}
+/** @brief Copy one serving seat's ring + carry into scratch ring and optional proposal ring; skipped when liveCount <= 0. */
+__global__ void nextNSeatRingCopyKernel(const std::uint32_t *rings, const std::uint32_t *seat, size_t ringWords,
+    std::uint32_t *ringOut, std::uint32_t *pendingOut, size_t stageWords, const std::int32_t *liveCount)
+{
+    if (liveCount && *liveCount <= 0) return;
+    const auto *source = rings + size_t(*seat) * ringWords;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < ringWords; i += size_t(gridDim.x) * blockDim.x)
+    {
+        const std::uint32_t word = source[i];
+        ringOut[i] = word;
+        if (pendingOut && i < stageWords) pendingOut[i] = word;
+    }
+}
+
 /** @brief Sum the softmax mass of the other tokens relative to the winner, one fixed column range per CTA. */
 __global__ __launch_bounds__(kNextNThreads) void nextNPartialMassKernel(CUDANextNProposal a)
 {
@@ -247,6 +304,47 @@ void recordCUDANextNRingCopy(const void *ring, void *pending, std::size_t bytes,
     nextNRingCopyKernel<<<static_cast<unsigned>((words + kNextNThreads - 1) / kNextNThreads), kNextNThreads, 0, nextNStream(exactStream)>>>(
         static_cast<const std::uint32_t *>(ring), static_cast<std::uint32_t *>(pending), words);
     checkNextN(cudaGetLastError(), "ring copy");
+}
+
+void recordCUDANextNSeatRingCopy(const void *rings, const std::uint32_t *seat, std::size_t ringBytes,
+    void *ringOut, void *pendingOut, std::size_t stageBytes, void *exactStream,
+    const std::int32_t *liveCount)
+{
+    requireNextN(rings && seat && ringOut && ringBytes > 0 && ringBytes % 4 == 0 &&
+        (!pendingOut || (stageBytes > 0 && stageBytes <= ringBytes && stageBytes % 4 == 0)),
+        "seat ring copy operands are incomplete");
+    const auto ringWords = ringBytes / 4;
+    const auto stageWords = stageBytes / 4;
+    nextNSeatRingCopyKernel<<<static_cast<unsigned>((ringWords + kNextNThreads - 1) / kNextNThreads), kNextNThreads, 0, nextNStream(exactStream)>>>(
+        static_cast<const std::uint32_t *>(rings), seat, ringWords,
+        static_cast<std::uint32_t *>(ringOut), static_cast<std::uint32_t *>(pendingOut), stageWords, liveCount);
+    checkNextN(cudaGetLastError(), "seat ring copy");
+}
+
+void recordCUDANextNSeatRingStore(const void *ringIn, std::size_t ringBytes,
+    void *rings, const std::uint32_t *seat, void *exactStream, const std::int32_t *liveCount)
+{
+    requireNextN(ringIn && rings && seat && ringBytes > 0 && ringBytes % 4 == 0, "seat ring store operands are incomplete");
+    const auto ringWords = ringBytes / 4;
+    nextNSeatRingStoreKernel<<<static_cast<unsigned>((ringWords + kNextNThreads - 1) / kNextNThreads), kNextNThreads, 0, nextNStream(exactStream)>>>(
+        static_cast<const std::uint32_t *>(ringIn), static_cast<std::uint32_t *>(rings), seat, ringWords, liveCount);
+    checkNextN(cudaGetLastError(), "seat ring store");
+}
+
+void recordCUDANextNServingSlice(const std::uint32_t *settledCount, const std::uint32_t *settleRow,
+    const std::uint32_t *settleSeat, const std::uint32_t *settleWidth, const std::uint32_t *windowPositions,
+    const std::int32_t *windowTokens, const float *windowResiduals, std::uint32_t requestIndex,
+    int maxWidth, int totalRows, std::size_t hcWidth, CUDANextNServingSlice out, void *exactStream)
+{
+    requireNextN(settledCount && settleRow && settleSeat && settleWidth && windowPositions && windowTokens && windowResiduals &&
+        out.count && out.tokens && out.positions && out.seat && out.residuals &&
+        maxWidth > 0 && totalRows > 0 && hcWidth > 0, "serving slice operands are incomplete");
+    const size_t total = static_cast<size_t>(maxWidth) * hcWidth;
+    const auto blocks = static_cast<unsigned>((total + kNextNThreads - 1) / kNextNThreads);
+    nextNServingSliceKernel<<<blocks, kNextNThreads, 0, nextNStream(exactStream)>>>(
+        settledCount, settleRow, settleSeat, settleWidth, windowPositions, windowTokens, windowResiduals,
+        requestIndex, maxWidth, totalRows, hcWidth, out);
+    checkNextN(cudaGetLastError(), "serving slice");
 }
 
 void recordCUDANextNProposal(const CUDANextNProposal &a, void *exactStream)

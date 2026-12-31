@@ -788,6 +788,7 @@ namespace llaminar2
             else if (key == "ram_budget_mb")
             {
                 config.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(value, "prefix_cache.ram_budget_mb");
+                config.prefix_cache.ram_budget_authored = true;
                 config.prefix_cache_ram_budget_explicit = true;
             }
             else if (key == "vram_budget_mb" || key == "device_budget_mb")
@@ -849,11 +850,7 @@ namespace llaminar2
                 }
             }
             else if (key == "max_request_batch")
-            {
-                config.mtp.max_request_batch = std::stoi(value);
-                if (config.mtp.max_request_batch <= 0)
-                    throw std::invalid_argument("mtp max_request_batch must be > 0");
-            }
+                throw std::invalid_argument("YAML key mtp.max_request_batch was removed: use parallel");
             else if (key == "verify_mode")
             {
                 auto parsed = parseMTPVerifyMode(value);
@@ -1440,6 +1437,7 @@ namespace llaminar2
         // Preserve the order in which categories appear in --help.
         spec.addCategory("Model Configuration")
             .addCategory("Inference Configuration")
+            .addCategory("Serving Configuration")
             .addCategory("Sampling Configuration")
             .addCategory("Chat Configuration")
             .addCategory("Benchmark Configuration")
@@ -1572,6 +1570,19 @@ namespace llaminar2
             .setter = setters::assignString(&OrchestrationConfig::mmproj_path),
         });
         spec.add({
+            .long_name = "--vision-tower-device",
+            .category = "Model Configuration",
+            .value_label = "<auto|cpu|gpu>",
+            .description = "Device placement for the --mmproj vision tower (default: auto, same device as continuation; cpu saves GPU VRAM)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value) {
+                    if (value == "auto") config.vision_tower_device = OrchestrationConfig::VisionTowerDevice::Auto;
+                    else if (value == "cpu") config.vision_tower_device = OrchestrationConfig::VisionTowerDevice::CPU;
+                    else if (value == "gpu") config.vision_tower_device = OrchestrationConfig::VisionTowerDevice::GPU;
+                    else throw std::invalid_argument("--vision-tower-device must be one of: auto, cpu, gpu (got '" + value + "')");
+                }),
+        });
+        spec.add({
             .short_name = "-c",
             .long_name = "--context-length",
             .category = "Model Configuration",
@@ -1628,12 +1639,17 @@ namespace llaminar2
             .setter = setters::parseInt(&OrchestrationConfig::n_predict, "--n-predict"),
         });
         spec.add({
-            .long_name = "--batch-size",
-            .category = "Inference Configuration",
+            .long_name = "--parallel",
+            .category = "Serving Configuration",
             .value_label = "<n>",
-            .description = "Batch size (default: 1)",
-            .setter = setters::parseInt(&OrchestrationConfig::batch_size, "--batch-size"),
+            .description = "Requests that run at the same time (serve, benchmark; default 1). Exact: startup fails if the system cannot provide it. A server lets up to 32 more requests wait in arrival order; beyond that it answers 503.",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    config.parallel = parsePositiveIntValue(value, "--parallel");
+                }),
         });
+
         spec.add({
             .long_name = "--threads",
             .category = "Inference Configuration",
@@ -1781,6 +1797,26 @@ namespace llaminar2
             .value_label = "<addr>",
             .description = "Server bind address (default: 127.0.0.1)",
             .setter = setters::assignString(&OrchestrationConfig::serve_host),
+        });
+        spec.add({
+            .long_name = "--served-model-name",
+            .category = "Server Configuration",
+            .value_label = "<name>",
+            .description = "Model id alias returned by GET /v1/models (repeatable)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v.empty())
+                        throw std::invalid_argument("--served-model-name requires a non-empty value");
+                    c.served_model_names.push_back(v);
+                }),
+        });
+        spec.add({
+            .long_name = "--api-key",
+            .category = "Server Configuration",
+            .value_label = "<key>",
+            .description = "Require Authorization: Bearer <key> on /v1/* endpoints",
+            .setter = setters::assignString(&OrchestrationConfig::api_key),
         });
 
         // --- Fused Attention -------------------------------------------------
@@ -3249,17 +3285,18 @@ namespace llaminar2
             .long_name = "--prefix-cache-storage",
             .category = "Prefix Cache",
             .value_label = "<mode>",
-            .description = "Prefix cache storage: ram, device, tiered",
-            .valid_values = {"disabled", "ram", "device", "tiered"},
+            .description = "Prefix cache storage: device, ram, disk or tiered (see the README storage table). Use --no-prefix-cache to disable caching.",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
+                    // The setter validates instead of valid_values so that
+                    // 'disabled' gets its precise --no-prefix-cache refusal.
                     auto parsed = parsePrefixCacheStorageMode(v);
                     if (!parsed)
                     {
                         throw std::invalid_argument(
                             "Invalid value for --prefix-cache-storage: '" + v +
-                            "' (valid: disabled, ram, device, tiered)");
+                            "' (valid: device, ram, disk, tiered)");
                     }
                     c.prefix_cache.storage_mode = *parsed;
                 }),
@@ -3268,7 +3305,7 @@ namespace llaminar2
             .long_name = "--prefix-cache-block-size",
             .category = "Prefix Cache",
             .value_label = "<n>",
-            .description = "Prefix cache block size in tokens (default: 64)",
+            .description = "Prefix cache block size in tokens, which is the page size of a shared KV pool (default: 64; a power of two >= 16 on a CUDA GPU)",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
@@ -3299,6 +3336,7 @@ namespace llaminar2
                 [](OrchestrationConfig &c, const std::string &v)
                 {
                     c.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(v, "--prefix-cache-ram-budget-mb");
+                    c.prefix_cache.ram_budget_authored = true;
                     c.prefix_cache_ram_budget_explicit = true;
                 }),
         });
@@ -3328,17 +3366,18 @@ namespace llaminar2
             .long_name = "--prefix-cache-terminal-state",
             .category = "Prefix Cache",
             .value_label = "<mode>",
-            .description = "Terminal state storage: off, auto, always",
-            .valid_values = {"off", "auto", "always"},
+            .description = "Keep the terminal state of cached prefixes: on (default) or off",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
+                    // Validated here, not via valid_values, so the retired
+                    // auto/always get their precise pointer to 'on'.
                     auto parsed = parsePrefixCacheTerminalStateMode(v);
                     if (!parsed)
                     {
                         throw std::invalid_argument(
                             "Invalid value for --prefix-cache-terminal-state: '" + v +
-                            "' (valid: off, auto, always)");
+                            "' (valid: on, off)");
                     }
                     c.prefix_cache.terminal_state = *parsed;
                 }),
@@ -3537,21 +3576,6 @@ namespace llaminar2
                     if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
                         c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
                     c.mtp_draft_diet->include_prompt_tokens = false;
-                }),
-        });
-        spec.add({
-            .long_name = "--mtp-max-request-batch",
-            .category = "MTP",
-            .value_label = "<n>",
-            .description = "Maximum requests to amortize in one MTP speculative transaction (Phase 8; executable path currently requires 1)",
-            .setter = setters::custom<OrchestrationConfig>(
-                [](OrchestrationConfig &c, const std::string &v)
-                {
-                    c.mtp.max_request_batch = std::stoi(v);
-                    if (c.mtp.max_request_batch <= 0)
-                    {
-                        throw std::invalid_argument("--mtp-max-request-batch must be > 0");
-                    }
                 }),
         });
         spec.add({
@@ -4006,6 +4030,11 @@ namespace llaminar2
         for (int i = 1; i < argc; ++i)
             args.emplace_back(argv[i]);
 
+        for (const auto &arg : args)
+            for (const std::string_view removed : {"--batch-size", "--mtp-max-request-batch"})
+                if (arg == removed || arg.starts_with(std::string(removed) + "="))
+                    throw std::invalid_argument(std::string(removed) + " was removed: use --parallel");
+
         // First pass: if --config <path> was supplied, load the YAML file as
         // the base config. The second pass (full CLI parse) will override any
         // individual fields specified on the command line.
@@ -4230,6 +4259,10 @@ namespace llaminar2
                 applyPrefixCacheYamlKey(config, normalized_key, value);
                 continue;
             }
+            if (normalized_section == "paged_kv_tiers")
+                throw std::invalid_argument(
+                    "YAML section paged_kv_tiers was removed: the KV pool is sized by "
+                    "prefix_cache (ram_budget_mb, disk_budget_mb, disk_dir, storage)");
             if (normalized_section == "mtp")
             {
                 applyMTPYamlKey(config, normalized_key, value);
@@ -4254,9 +4287,14 @@ namespace llaminar2
                 config.deterministic = parseBoolValue(value);
                 if (config.deterministic) config.temperature = 0.0f;
             }
-            else if (key == "batch_size")
+            else if (key == "parallel")
             {
-                config.batch_size = parsePositiveIntValue(value, key);
+                config.parallel = parsePositiveIntValue(value, key);
+            }
+            else if (key == "serving_resident_slots" || key == "serving_response_leases" ||
+                     key == "serving_queue_capacity" || key == "batch_size")
+            {
+                throw std::invalid_argument("YAML key " + key + " was removed: use parallel");
             }
             else if (key == "hostfile" || key == "mpi_hostfile")
             {
@@ -4440,6 +4478,12 @@ namespace llaminar2
             else if (normalized_key.rfind("prefix_cache_", 0) == 0)
             {
                 applyPrefixCacheYamlKey(config, normalized_key.substr(std::string("prefix_cache_").size()), value);
+            }
+            else if (normalized_key.rfind("paged_kv_tiers", 0) == 0)
+            {
+                throw std::invalid_argument(
+                    "YAML key " + normalized_key + " was removed: the KV pool is sized by "
+                    "prefix_cache (ram_budget_mb, disk_budget_mb, disk_dir, storage)");
             }
             else if (normalized_key == "mtp")
             {

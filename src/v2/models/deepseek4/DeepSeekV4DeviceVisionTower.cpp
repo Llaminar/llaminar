@@ -17,8 +17,9 @@
 namespace llaminar2::deepseek4
 {
 
-    VisionTowerPlacement selectVisionTowerPlacement(DeviceId continuation)
+    VisionTowerPlacement selectVisionTowerPlacement(DeviceId continuation, bool force_host)
     {
+        if (force_host) return VisionTowerPlacement::Host;
         if (continuation.is_cpu()) return VisionTowerPlacement::Host;
         if (continuation.is_cuda()) return VisionTowerPlacement::CUDADevice;
         if (continuation.is_rocm()) throw std::invalid_argument("DeepSeek V4: ROCm unimplemented (vision tower)");
@@ -131,9 +132,9 @@ namespace llaminar2::deepseek4
     }
 
     VisionTowerMemoryDemand visionTowerMemoryDemand(const std::string &path, const IMPIContext &mpi, int text_dim,
-                                                    DeviceId continuation)
+                                                    DeviceId continuation, bool force_host)
     {
-        const auto placement = selectVisionTowerPlacement(continuation);
+        const auto placement = selectVisionTowerPlacement(continuation, force_host);
         const std::size_t weights = DeepSeekV4VisionEncoder::mmprojHostWeightBytes(path, mpi);
         VisionTowerMemoryDemand demand;
         if (placement == VisionTowerPlacement::Host)

@@ -4,10 +4,16 @@
  */
 
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "execution/config/GPUServingSelection.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/ModelServingState.h"
 #include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
 #include "OrchestrationRunnerInternal.h"
 #include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
+#include <deque>
+#include <limits>
+#include <algorithm>
 #include <chrono>
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -210,6 +216,19 @@ namespace llaminar2
                 requireIdenticalOverlayGraphRowCandidates(
                     graph_row_candidates, overlay_world);
 
+                const bool serves = plan_.runtime.gpu_serving_group_seats > 0;
+                if (!plan_.runtime.gpu_serving_group_refusal.empty()) no_paged_pool_reason_ = plan_.runtime.gpu_serving_group_refusal;
+                std::optional<PagedKVTierLimits> serving_lower_tier;
+                if (serves)
+                {
+                    auto &prefix = plan_.runtime.prefix_cache;
+                    if (config_.benchmark_mode) prefix.enabled = false; // Every measured prompt is computed.
+                    auto pages = servingGeometry();
+                    if (const auto state = profile.servingState()) pages.page_tokens = servingPageTokens(pages.page_tokens, state->sections);
+                    if (std::string refusal; !resolveGPULowerTier(prefix, profile.mainLayerCount(), pages.page_tokens, false,
+                            static_cast<int>(plan_.local_tp_devices.size()), serving_lower_tier, refusal))
+                        throw std::invalid_argument(refusal);
+                }
                 /*
                  * Resolve retained-family multiplicity with the same model
                  * manifest authority used later by activation preflight. The
@@ -253,7 +272,8 @@ namespace llaminar2
                 std::optional<VisionTowerMemoryDemand> vision_tower;
                 if (profile.deepseek_v4 && !config_.mmproj_path.empty())
                     vision_tower = deepseek4::visionTowerMemoryDemand(
-                        config_.mmproj_path, *mpi_ctx_, profile.d_model, plan_.primary_device.toLocalDeviceId());
+                        config_.mmproj_path, *mpi_ctx_, profile.d_model, plan_.primary_device.toLocalDeviceId(),
+                        config_.vision_tower_device == OrchestrationConfig::VisionTowerDevice::CPU);
                 const MoEOverlayMemoryPlanInputRequest memory_request{
                     .model = profile,
                     .rank_plan = plan_,
@@ -318,6 +338,10 @@ namespace llaminar2
                 std::size_t selected_model_graph_identity_count = 0u;
                 int selected_prefill_segment_rows = 0;
                 std::string last_capacity_error;
+                std::string rejections; ///< Of every shape: the largest one usually lacks memory, the smallest is often not allowed at all.
+                const auto reject = [&](int rows) {
+                    rejections += (rejections.empty() ? "" : "; with ") + (rejections.empty() ? std::string{} : std::to_string(rows) + " rows: ") + last_capacity_error;
+                };
                 const auto fallback_allocators = [&]() {
                     std::vector<PhysicalMemoryAllocatorIdentity> allocs;
                     for (const auto &tier : config_.moe_routed_expert_plan->routed_tiers)
@@ -379,8 +403,16 @@ namespace llaminar2
                     return reserved;
                 };
                 const auto host_service_projection=RetainedHostServiceBudgetProjection::original();
-                for (const int candidate_rows : graph_row_candidates)
+                // The experts are priced after the graphs. So a session is planned twice: as small as possible, which shows how much memory
+                // all others leave, and then with that memory.
+                struct Attempt { int rows; std::optional<std::size_t> session_bytes; };
+                std::deque<Attempt> attempts;
+                for (const int rows : graph_row_candidates) attempts.push_back({rows, serves ? std::optional<std::size_t>(0) : std::nullopt});
+                while (!attempts.empty())
                 {
+                    const int candidate_rows = attempts.front().rows;
+                    const auto session_bytes = attempts.front().session_bytes;
+                    attempts.pop_front();
                     const int candidate_resident_rows =
                         candidate_rows > 0
                             ? candidate_rows
@@ -402,6 +434,8 @@ namespace llaminar2
                                 deepseek4::declareSpeculativeMemory(model_ctx_->concreteLoader(), planningModelMetadata(),
                                     *plan_.speculation, config_.top_k, member, members);
                             };
+                        if (serves)
+                            inputs.local_capacity.declare_serving = [&](DevicePlanConfig &card, int cards) { requestGPUServingGroup(card, cards, session_bytes, serving_lower_tier); };
                         auto capacity = MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity);
                         local_candidate.emplace(LocalCapacityCandidate{
                             std::move(inputs), std::move(capacity)});
@@ -411,6 +445,7 @@ namespace llaminar2
                     if (!local_result.succeeded())
                     {
                         last_capacity_error = local_result.diagnostic("ExpertOverlay capacity");
+                        reject(candidate_rows);
                         LOG_DEBUG(
                             "[MoEOverlayCapacity] Rejected resident graph candidate "
                             << candidate_rows << " rows: "
@@ -530,6 +565,7 @@ namespace llaminar2
                     if (!complete_result.succeeded())
                     {
                         last_capacity_error = complete_result.diagnostic("ExpertOverlay capacity");
+                        reject(candidate_rows);
                         LOG_DEBUG(
                             "[MoEOverlayCapacity] Rejected resident graph candidate "
                             << candidate_rows << " rows: "
@@ -603,6 +639,7 @@ namespace llaminar2
                         {
                             last_capacity_error = table_result.diagnostic("Fixed-head complete row BOM");
                             if (!table_capacity_error.empty()) last_capacity_error += ": " + table_capacity_error;
+                            reject(candidate_rows);
                             LOG_DEBUG("[MoEOverlayCapacity] Rejected fixed-head resident graph candidate "
                                 << candidate_rows << " rows: " << last_capacity_error);
                             continue;
@@ -612,6 +649,19 @@ namespace llaminar2
                         selected_capacity = std::move(complete_candidate);
                     }
 
+                    if (const auto session = local_candidate->capacity.fixed_memory_plan.gpuServing(); session && !*session_bytes)
+                    {
+                        std::size_t left = std::numeric_limits<std::size_t>::max();
+                        for (const auto &address : plan_.local_tp_devices)
+                        {
+                            const auto *bom = candidate_capacity->physicalPlan().find({plan_.rank, address.toLocalDeviceId()});
+                            if (!bom) throw std::logic_error("A card of the serving session is missing in the resolved memory plan");
+                            left = std::min(left, bom->remainingBytes());
+                        }
+                        attempts.push_front({candidate_rows, session->frameBytes() + session->controlBytes() + session->checkpointBytes() + session->stagingBytes() + left});
+                        continue;
+                    }
+                    publishGPUServing(local_candidate->capacity.fixed_memory_plan);
                     selected_local_capacity = std::move(local_candidate->capacity);
                     selected_capacity_draft = std::move(candidate_capacity);
                     selected_shadow_req = std::move(candidate_shadow_req);
@@ -635,9 +685,7 @@ namespace llaminar2
                 {
                     throw std::runtime_error(
                         "ExpertOverlay has no resident captured-prefill shape with complete expert coverage under the physical BOM" +
-                        (last_capacity_error.empty()
-                             ? std::string{}
-                             : ": " + last_capacity_error) +
+                        (rejections.empty() ? std::string{} : ": " + rejections) +
                         (plan_.speculation ? "; this plan includes the drafter of the model, which --no-mtp leaves out" : ""));
                 }
 
@@ -921,6 +969,7 @@ namespace llaminar2
                      .retained_host_services = RetainedHostServiceBudgetProjection::original(),
                      .native_context_preparation = plan_.runtime.native_context_preparation,
                      .rank_ordered_resources = plan_.runtime.rank_ordered_resources,
+                     .native_collective_memory = plan_.runtime.native_collective_memory,
                      .original_parent = mpi_ctx_}));
                 moe_pipeline_prepared_plan_ = MoEPipelinePreparedPlan::create(std::move(admission), model_ctx_);
             }

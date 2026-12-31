@@ -801,10 +801,14 @@ TEST(QwenSparseAttentionStage, AttentionArithmeticSelectedCaptureSealsStaticIden
         auto bad=base;std::get<Stage::SelectedAttention>(bad.operation).arithmetic=arithmetic;
         EXPECT_THROW((Stage(bad)),std::invalid_argument);
     }
-    auto cuda=f.params(cache,DeviceId::cuda(0));
-    std::get<Stage::SelectedAttention>(cuda.operation).arithmetic=SparseArithmetic::TileFP16WithFP32Totals;
-    EXPECT_NE(sparseArithmeticSignature(cuda),0u);
-    EXPECT_NE(sparseArithmeticSignature(cuda),baseline);
+#ifdef HAVE_CUDA
+    auto cuda = f.params(cache, DeviceId::cuda(0));
+    std::get<Stage::SelectedAttention>(cuda.operation).arithmetic = SparseArithmetic::TileFP16WithFP32Totals;
+    EXPECT_NE(sparseArithmeticSignature(cuda), 0u);
+    EXPECT_NE(sparseArithmeticSignature(cuda), baseline);
+#else
+    (void)cache;
+#endif
 }
 
 #ifdef HAVE_ROCM

@@ -30,6 +30,8 @@
 
 namespace llaminar2
 {
+class PooledKVBlockForward;
+
 /** @brief Immutable model weight in any native format (Q8_0/BF16/FP32/INT32 payload). */
 struct DeepSeekV4NativeWeightBinding
 {
@@ -118,6 +120,7 @@ public:
         deepseek4::RopePolicy rope;
         IntBinding pool;                    ///< Persistent packed [poolRows, entryWords] INT32 words.
         CompressorCarry carry = CompressorCarry::SeparatePublication; ///< Exact original row ownership.
+        bool poolInPages = false;           ///< The arena only has a root without rows of a request; they lie in the pages of a session.
     };
     /** @brief Pack the chunk's last @c window kv rows into the persistent window ring. */
     struct RawStore
@@ -141,6 +144,7 @@ public:
         FloatBinding scores; ///< [scoreRows, poolRows] bounded scratch.
         IntBinding selected;                ///< [M, topK].
         int admittedContext = 0;                  ///< Exact context bound, not rounded pool capacity.
+        bool poolInPages = false;           ///< As in CompressorPool.
     };
     /** @brief Sparse sink attention with output de-rotation over chunk kv and packed records. */
     struct SparseAttention
@@ -162,6 +166,7 @@ public:
         std::optional<FloatBinding> splitDecodePartial;
         std::optional<IntInput> tokens;     ///< Vision: chunk token ids (image spans widen the window).
         deepseek4::ImageSentinelIds imageIds{};
+        bool poolInPages = false;           ///< As in CompressorPool.
     };
     /**
      * @brief Publish the forward's real rows to the canonical cache sequence frontier (GPU).
@@ -213,6 +218,25 @@ public:
         HCWork hcWork = HCWork::Original; ///< Standalone counted CUDA HC at a native graph frontier.
     };
     static_assert(StageParamsRequired<Params>);
+
+    /** @brief What a request keeps for one compressor of a layer. */
+    struct ServingCompressor
+    {
+        int section = -1;                      ///< Page section of its records; none if the layer lacks it.
+        float *kv = nullptr, *score = nullptr; ///< Carried rows.
+    };
+    /** @brief What a request keeps for one layer. */
+    struct ServingState
+    {
+        PooledKVBlockForward *seat = nullptr;
+        float *ring = nullptr; ///< Packed raw window.
+        ServingCompressor main, indexer;
+    };
+    /**
+     * @brief Use the state of the requests of a CPU serving step instead of the arena's banks.
+     * @param requests In row order; every request has the same number of rows.
+     */
+    void bindServing(std::vector<ServingState> requests);
 
     /**
      * @brief Validate and seal one operation and construct its backend bundle.
@@ -288,6 +312,7 @@ private:
     template <typename T, TensorType Type> T *pointer(ArenaBinding<Type> binding, Access access) const;
     deepseek4::RowExtent rowExtent() const;
 
+    std::vector<ServingState> serving_;
     Params params_;
     std::vector<Operand> operands_;
     std::vector<WeightOperand> weights_;

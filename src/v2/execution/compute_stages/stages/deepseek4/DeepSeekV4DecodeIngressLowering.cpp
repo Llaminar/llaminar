@@ -49,15 +49,17 @@ std::optional<ExactPrefillIngressRows> ExactPrefillIngressRows::from(const Forwa
 {
     if (!forward || !device.is_cuda() || forward->execution_phase != ForwardExecutionPhase::Prefill ||
         forward->execution_role != ForwardExecutionRole::MainInference ||
-        !executableForwardSubmissionIntent(forward->graph_submission_intent) || !forward->device_prefill_chunk)
+        !executableForwardSubmissionIntent(forward->graph_submission_intent) || (!forward->device_prefill_chunk && !forward->serving_piece_rows_device))
         return std::nullopt;
     const auto *count = stage.liveRows ? std::get_if<NativeIntInput>(&stage.liveRows->value) : nullptr;
-    const auto &chunk = *forward->device_prefill_chunk;
-    if (!devicePrefillChunkOwnsInput(*forward) || forward->device != device || stage.capacity != forward->seq_len ||
-        !positions || positions != chunk.chunk_position_ids_device || !count || count->owner != device ||
-        count->data != chunk.chunk_real_rows_device || count->capacity != 1)
+    const auto *const owner = prefillRowsOwner(*forward);
+    if (!owner || forward->device != device || stage.capacity != forward->seq_len ||
+        !positions || positions != forward->position_ids_device || !count || count->owner != device ||
+        count->data != owner || count->capacity != 1)
         throw std::invalid_argument("DeepSeek-V4 prefill ingress needs the original CUDA chunk and exact live-row owner");
-    return ExactPrefillIngressRows{device, DeviceRowRange::deviceCounted(stage.capacity, count->data), positions};
+    // A serving piece must never fall back to the arena banks: the graph has to name the state of its request.
+    return ExactPrefillIngressRows{.device = device, .rows = DeviceRowRange::deviceCounted(stage.capacity, count->data), .positions = positions,
+        .servingPiece = forward->serving_piece_rows_device != nullptr};
 }
 
 namespace
@@ -638,6 +640,7 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(p->rows.countOwner()));
                 mix(p->rows.physicalRows());
                 mix(static_cast<unsigned>(p->queryArithmetic));
+                if (p->seats) p->seats->identify(mix);
                 mix(p->bf16Trunk); // The dense grid signature below includes the sparse operand layout.
                 if (const auto bytes = splitBankBytes())
                 {
@@ -816,7 +819,9 @@ namespace
             const auto carry = static_cast<std::size_t>(g.stateRows()) * g.projectionWidth();
             addExtent(p.stateKV, carry, kvRole, true, true);
             addExtent(p.stateScore, carry, scoreRole, true, true);
-            const auto bytes = static_cast<std::size_t>(g.poolRows) * g.entryBytes();
+            const auto *const piece = prefill();
+            require(p.poolInPages == (piece && piece->seats), "DeepSeek-V4 ingress has compressed rows in the pages of a session without its seat, or the other way round");
+            const auto bytes = (p.poolInPages ? 1u : static_cast<std::size_t>(g.poolRows)) * g.entryBytes();
             const PoolView pool{p.pool, bytes, {}};
             require(p.pool.tensor && p.pool.tensor->native_type() == TensorType::INT32 &&
                 p.pool.byteOffset <= p.pool.tensor->size_bytes() && bytes <= p.pool.tensor->size_bytes() - p.pool.byteOffset,
@@ -831,6 +836,17 @@ namespace
         /** @return Native state arguments with exactly the original prepared FP32 and packed physical views. */
         cuda::IngressCompactStateBinding compactBinding(const Primitive::CompressorPool &p) const
         {
+            if (const auto *const piece = prefill(); piece && piece->seats)
+            {
+                const auto &seats = *piece->seats;
+                const auto &own = p.geometry.stream == CompressedStream::Indexer ? seats.indexer : seats.attention;
+                require(own.kv && own.score && own.entries.table && own.entries.entry_bytes == static_cast<std::uint32_t>(p.geometry.entryBytes()),
+                    "DeepSeek-V4 prompt piece lacks the carry or the pages of its request");
+                CompressorPoolArgs args{extent(), p.geometry, positions(), ptr(p.kv), ptr(p.score), weight(p.ape), own.kv, own.score,
+                    weight(p.gain), p.eps, p.rope, own.entries.section};
+                args.paged = seats.piece(own);
+                return {args, own.kv, own.score};
+            }
             auto *const kv = ptr(p.stateKV);
             auto *const score = ptr(p.stateScore);
             auto *const pool = reinterpret_cast<std::uint8_t *>(p.pool.tensor->gpu_data_ptr()) + p.pool.byteOffset;
@@ -1059,6 +1075,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
 static void contractAttentionIngress(ComputeGraph &graph, LocalIngressRows rows, DecodeIngressRegion region)
 {
     const auto *p = std::get_if<ExactPrefillIngressRows>(&rows);
+    if (p) p->requireOwnState();
     const auto *v = std::get_if<ExactVerifierIngressRows>(&rows);
     if (v)
         require(v->positions.owner.is_cuda() && v->positions.data && v->width > 0 &&

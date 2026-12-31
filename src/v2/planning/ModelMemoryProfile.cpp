@@ -69,7 +69,7 @@ namespace llaminar2
         /** @brief Stable marker preceding every serialized memory profile. */
         constexpr uint32_t kProfileWireMagic = 0x4C4D5032U; // "LMP2"
         /** @brief Current profile layout, including exact MoE geometry. */
-        constexpr uint32_t kProfileWireVersion = 7U;
+        constexpr uint32_t kProfileWireVersion = 8U;
 
         /** Exact stable order of fixed-width Flash Next geometry scalars. */
         /** @brief Wire order of the DeepSeek-V4 activation geometry. */
@@ -82,6 +82,15 @@ namespace llaminar2
             &DeepSeekV4MemoryGeometry::experts_used, &DeepSeekV4MemoryGeometry::csa_layers,
             &DeepSeekV4MemoryGeometry::hca_layers, &DeepSeekV4MemoryGeometry::rope_dim,
             &DeepSeekV4MemoryGeometry::image_bank_rows};
+        constexpr std::array<uint32_t NemoChonkMemoryGeometry::*, 16> kNemoChonkFields{
+            &NemoChonkMemoryGeometry::hidden, &NemoChonkMemoryGeometry::latent, &NemoChonkMemoryGeometry::gdp_heads,
+            &NemoChonkMemoryGeometry::gdp_key_dim, &NemoChonkMemoryGeometry::gdp_value_dim,
+            &NemoChonkMemoryGeometry::query_heads, &NemoChonkMemoryGeometry::head_dim,
+            &NemoChonkMemoryGeometry::index_heads, &NemoChonkMemoryGeometry::index_dim,
+            &NemoChonkMemoryGeometry::index_top_k, &NemoChonkMemoryGeometry::experts,
+            &NemoChonkMemoryGeometry::experts_used, &NemoChonkMemoryGeometry::expert_width,
+            &NemoChonkMemoryGeometry::dense_width, &NemoChonkMemoryGeometry::gdp_layers,
+            &NemoChonkMemoryGeometry::mqa_layers};
         constexpr std::array<uint32_t Qwen4ExpMemoryGeometry::*, 18> kFlashNextFields{
             &Qwen4ExpMemoryGeometry::residual_width,
             &Qwen4ExpMemoryGeometry::terminal_head_width,
@@ -378,6 +387,16 @@ namespace llaminar2
 
     } // anonymous namespace
 
+    SparseServingState Qwen4ExpMemoryGeometry::servingState(int main_layers) const
+    {
+        const auto row = std::size_t{indexer_key_heads} * indexer_head_dimension;
+        const auto sparse = static_cast<std::size_t>(std::ranges::count_if(sparse_decoder_layers,
+            [&](auto layer) { return static_cast<int>(layer) < main_layers; }));
+        return {.index = {.row_bytes = row * sizeof(float), .row_tokens = static_cast<int>(compression_ratio)},
+                .arena_floats = sparse * compression_ratio * row + ple_hash_history_tokens +
+                    std::size_t{ple_convolution_history} * residual_width};
+    }
+
     Qwen4ExpMemoryGeometry Qwen4ExpMemoryGeometry::fromConfig(const Qwen4ExpConfig &config)
     {
         const auto &qsa = config.sparseAttention();
@@ -492,6 +511,7 @@ namespace llaminar2
             profile.expert_shared_feed_forward_length = static_cast<int>(config.moe().expert_intermediate);
             profile.mtp_layer_count = static_cast<int>(config.predictorLayers());
             profile.full_attention_interval = 5;
+            profile.nemochonk = NemoChonkMemoryGeometry::fromConfig(config);
             profile.gdn_conv_kernel_size = static_cast<int>(config.gdp().conv_kernel);
             profile.gdn_state_size = static_cast<int>(config.gdp().key_head_dim);
             profile.gdn_inner_size = static_cast<int>(config.gdp().inner_size);
@@ -845,7 +865,14 @@ namespace llaminar2
 
         writeVal<uint8_t>(buf, deepseek_v4.has_value() ? 1u : 0u);
         if (deepseek_v4)
+        {
             for (const auto field : kDeepSeekV4Fields) writeVal<uint32_t>(buf, (*deepseek_v4).*field);
+            writeVal<uint32_t>(buf, static_cast<uint32_t>(deepseek_v4->compress_ratios.size()));
+            for (const auto ratio : deepseek_v4->compress_ratios) writeVal<uint32_t>(buf, ratio);
+        }
+        writeVal<uint8_t>(buf, nemochonk.has_value() ? 1u : 0u);
+        if (nemochonk)
+            for (const auto field : kNemoChonkFields) writeVal<uint32_t>(buf, (*nemochonk).*field);
 
         writeVal<uint8_t>(buf, flash_next_predictor.has_value() ? 1u : 0u);
         if (flash_next_predictor)
@@ -948,7 +975,17 @@ namespace llaminar2
         {
             auto &g = p.deepseek_v4.emplace();
             for (const auto field : kDeepSeekV4Fields) g.*field = readVal<uint32_t>(ptr, end);
+            const auto ratios = readVal<uint32_t>(ptr, end);
+            if (ratios && ratios != g.layers)
+                throw std::runtime_error("ModelMemoryProfile deserialization: invalid deepseek4 layer ratios");
+            for (uint32_t layer = 0; layer < ratios; ++layer) g.compress_ratios.push_back(readVal<uint32_t>(ptr, end));
         }
+        const auto has_nemochonk = readVal<uint8_t>(ptr, end);
+        if (has_nemochonk > 1u)
+            throw std::runtime_error("ModelMemoryProfile deserialization: invalid nemochonk presence tag");
+        if (has_nemochonk)
+            for (auto &g = p.nemochonk.emplace(); const auto field : kNemoChonkFields)
+                g.*field = readVal<uint32_t>(ptr, end);
         const auto has_predictor = readVal<uint8_t>(ptr, end);
         if (has_predictor > 1) throw std::runtime_error("Invalid qwen4exp predictor presence tag");
         if (has_predictor) {

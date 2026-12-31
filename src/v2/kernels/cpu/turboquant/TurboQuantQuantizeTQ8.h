@@ -49,8 +49,8 @@ namespace llaminar2
         for (int coordinate = 0; coordinate < D; ++coordinate)
         {
             const float centroid = TQ8_CENTROIDS[indices[coordinate]];
-            source_dot_centroids += normalized_rotated[coordinate] * centroid;
-            centroid_norm_sq += centroid * centroid;
+            source_dot_centroids = std::fma(normalized_rotated[coordinate], centroid, source_dot_centroids);
+            centroid_norm_sq = std::fma(centroid, centroid, centroid_norm_sq);
         }
         return centroid_norm_sq > 0.0f
                    ? source_norm * source_dot_centroids / centroid_norm_sq
@@ -87,7 +87,7 @@ namespace llaminar2
 
         float norm_sq = 0.0f;
         for (int i = 0; i < D; ++i)
-            norm_sq += input[i] * input[i];
+            norm_sq = std::fma(input[i], input[i], norm_sq);
         const float norm = std::sqrt(norm_sq);
         out.norm = norm;
         out.reconstruction_norm = 0.0f;

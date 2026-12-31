@@ -12,6 +12,8 @@ namespace llaminar2::deepseek4::cuda
 {
 namespace
 {
+    namespace post = post_attention;
+    using namespace ingress;
     /** @brief Exact original sizing arguments, passed by value in CUDA's graph node parameter image. */
     struct DensePrefillGridImage
     {
@@ -333,7 +335,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         const auto &admission = *p.attention->countedSparse;
         const auto *index = p.selected ? &p.attention->indexed->indexer : nullptr;
         constexpr auto weights = static_cast<unsigned>(ingress::NormalizedRole::IndexWeight);
-        if (a.bf16Trunk || a.fusedSparseQuery ||
+        if (a.bf16Trunk || a.fusedSparseQuery || s.paged.seat || a.compressedAttention.pool.paged.seat || // Its raw store and readers know one block of state only.
             a.queryOwner != ingress::QueryFinishOwner::CountedWarp || a.rawFinish.data != s.chunkKV ||
             a.rawFinish.positions != s.positions || a.queryFinish.heads != s.heads || a.queryFinish.headDim != s.format.headDim ||
             a.query.count != (index ? 2u : 1u) || a.compressedAttention.pool.pool != s.pool ||
@@ -371,6 +373,8 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         const bool linked = general || nativeWo || p.wo == WoCut::JoinedHopperVariable;
         const bool variable = exact && linked;
         const bool window = linked ? s.ratio == 0 : Impl::joinedWindow(p.wo);
+        const bool sameSeat = (!s.pool || a.compressedAttention.pool.paged.seat == s.paged.seat) &&
+            (!p.selected || a.compressedIndexer.pool.paged.seat == s.paged.seat);
         const bool compact = window ? !s.pool && !a.compressedAttention.pool.pool && !s.ratio &&
             s.access == CompressedAccess::None : s.pool && a.compressedAttention.pool.pool == s.pool &&
             a.compressedAttention.pool.geometry.ratio == s.ratio &&
@@ -399,7 +403,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             (p.attention->fusedWo ? p.attention->fusedWo->arguments.output.sum.receive : nullptr) != p.post->program.grouped.attentionSum.receive ||
             (p.attention->fusedWo && p.attention->fusedWo->arguments.output.sum.peer.endpoints != p.post->program.grouped.attentionSum.peer.endpoints) ||
             a.query.count != (index ? 2u : 1u) || a.stripeDegree || a.stripeRank || a.rawFinish.data != s.chunkKV ||
-            !compact || !sameIndexer || (p.attention->fusedWo && p.attention->fusedWo->arguments.resident != admission.maximumGrid()) ||
+            !compact || !sameSeat || !sameIndexer || (p.attention->fusedWo && p.attention->fusedWo->arguments.resident != admission.maximumGrid()) ||
             (!linked && admission.maximumGrid() > std::uint64_t(a.mix.projections[0].columns) * a.mix.reduction / (4u * admission.threads())) ||
             hasGroupedRoutedPost(p.post->program.routedPost) == exact)
             throw std::invalid_argument("DeepSeek-V4 joined attention lost its original live operands");

@@ -47,6 +47,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedEncoding.h"
 #include "kernels/common/HCDownOutputPublication.h"
 #include "kernels/common/ProjectionWorkLaunch.h"
+#include "kernels/common/PublishedActivationQ8.h"
 #include "CUDAQuantisedActivationProducers.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -430,6 +431,9 @@ namespace llaminar2
          */
         bool cudaQuantGemm_quantizeActivationsBlockwiseScoped(const float *input, int8_t *quant, float *scales, int m, int k, int device, void *stream)
         {
+            // The kernel before this projection may have written the rows already.
+            if (PublishedActivationQ8::take(input, quant, scales, nullptr, m, k, stream))
+                return true;
             const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
             if (rows && rows->countOwner())
                 return cudaQuantGemm_quantizeActivationsBlockwise_rows(input, quant, scales, m, k, device, stream, rows);
@@ -442,6 +446,8 @@ namespace llaminar2
          */
         bool cudaQuantGemm_quantizeActivationsBlockwiseWithSumsScoped(const float *input, int8_t *quant, float *scales, int32_t *sums, int m, int k, int device, void *stream)
         {
+            if (PublishedActivationQ8::take(input, quant, scales, sums, m, k, stream))
+                return true;
             const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
             if (rows && rows->countOwner())
                 return cudaQuantGemm_quantizeActivationsBlockwiseWithSums_rows(input, quant, scales, sums, m, k, device, stream, rows);
@@ -454,6 +460,7 @@ namespace llaminar2
          */
         bool cudaOps_fused_swiglu_quantize_blockwiseScoped(const float *gate, const float *up, int8_t *quant, float *scales, int m, int k, int device, void *stream)
         {
+            PublishedActivationQ8::requireNoneUnread();
             const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
             if (rows && rows->countOwner())
                 return cudaOps_fused_swiglu_quantize_blockwise_rows(gate, up, quant, scales, m, k, device, stream, rows);
@@ -466,6 +473,7 @@ namespace llaminar2
          */
         bool cudaOps_fused_swiglu_quantize_blockwise_with_sumsScoped(const float *gate, const float *up, int8_t *quant, float *scales, int32_t *sums, int m, int k, int device, void *stream)
         {
+            PublishedActivationQ8::requireNoneUnread();
             const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
             if (rows && rows->countOwner())
                 return cudaOps_fused_swiglu_quantize_blockwise_with_sums_rows(gate, up, quant, scales, sums, m, k, device, stream, rows);

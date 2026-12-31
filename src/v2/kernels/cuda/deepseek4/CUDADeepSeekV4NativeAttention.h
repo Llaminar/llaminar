@@ -23,6 +23,7 @@
 
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4PagedEntries.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
 
 #include <memory>
@@ -75,6 +76,7 @@ namespace llaminar2::deepseek4::cuda
         GridVisit visit{}; ///< Optional terminal observation of the joined work grid.
         decode_flow::PreAttentionBank *flow = nullptr; ///< Persistent memory of DecodeAttentionLayout::HopperFlow, zero before its first launch.
         decode_flow::PreAttentionWeights exact{}; ///< FP8 planes of the same layout. They hold exactly the values of the BF16 operands of the cut.
+        bool paged = false; ///< The pools are sections of the pages of a serving session: rows of other sections lie between their rows. For PreAttentionRowsKind::Seats only.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum, GeneralDirect, GeneralSpread, Flow };
@@ -134,8 +136,11 @@ namespace llaminar2::deepseek4::cuda
     enum class PreAttentionRowsKind
     {
         Verifier,  ///< Decode rows at consecutive positions: a row sees the rows before it, and all commit their attention state.
-        DraftBlock ///< Rows of a draft block: every row sees the committed window and the whole block, and nothing is committed.
+        DraftBlock,///< Rows of a draft block: every row sees the committed window and the whole block, and nothing is committed.
+        Seats,     ///< Decode rows of different requests at any positions: a row sees and commits the state of its own seat only.
+        DraftSeats ///< Batched draft blocks of multiple requests: each request sees its own seat ring and width block rows.
     };
+    using deepseek4::PreAttentionSeats;
 
     /**
      * @brief One launch of the pre-attention dataflow for all rows of a grouped target forward (CUDADeepSeekV4PreAttentionRowsFlow.cuh).
@@ -144,14 +149,21 @@ namespace llaminar2::deepseek4::cuda
     class NativeAttentionRowsGrid final
     {
     public:
+        static constexpr std::size_t kWideTableRowBytes = 512u; ///< Admitted device table stride per row for 9..40 wide rows.
         /**
          * @param rows Sealed one-row dataflows at consecutive positions, with consecutive banks and buffers of their own.
          * @param inputs One per row, cleared together with the banks.
+         * @param seats For PreAttentionRowsKind::Seats / DraftSeats (required) or DraftBlock (optional, seat and raw ring only).
+         * @param width With seats: consecutive rows of each request. They see each other.
+         * @param wideTableDevice Required when rows.size() > 8 or kind == DraftSeats: persistent device buffer for row descriptors.
          * @throws std::invalid_argument For rows of different layers, shared banks or buffers, or a device without a resident block for every job.
          */
         [[nodiscard]] static NativeAttentionRowsGrid prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
             decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration,
-            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier);
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier,
+            const PreAttentionSeats *seats = nullptr, unsigned width = 1,
+            void *wideTableDevice = nullptr, std::size_t wideTableBytes = 0u, void *stream = nullptr,
+            decode_flow::PreAttentionRowScratch *scratch = nullptr);
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         struct Impl;

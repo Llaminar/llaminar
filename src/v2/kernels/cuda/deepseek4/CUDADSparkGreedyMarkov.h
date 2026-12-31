@@ -50,6 +50,8 @@ namespace llaminar2::deepseek4
     {
         DSparkMarkovOperands rows; ///< Whole preNorm, logits and raw confidence; one rolling embedding/bias bank.
         int blockRows = 0;
+        int requests = 1;    ///< Concurrent serving requests (1..8).
+        int blockStride = 0; ///< Stride in preNorm between requests (0 => blockRows).
         int vocab = 0;
         const std::int32_t *anchor = nullptr;
         const void *inputWeights = nullptr; ///< Original floating rows or prepared unchanged Q8_0 blocks.

@@ -16,6 +16,7 @@
  */
 
 #include "CUDAHelpers.cuh"
+#include "kernels/cuda/gemm/CUDADenseK32Activation.cuh"
 #include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
 #include <stdexcept>
 #include <cstdint>
@@ -162,6 +163,7 @@ __global__ void fused_swiglu_quantize_blockwise_kernel(
 // - Uses 1024 threads (better SM utilization for d_model=3584)
 // - Keeps residual sums in registers across passes (no global re-read)
 // - Warp shuffle reduction (no shared memory needed for final warp)
+template <bool PublishQ8>
 __global__ void fused_residual_rmsnorm_fp32_kernel(
     const float *__restrict__ input,
     const float *__restrict__ residual,
@@ -169,7 +171,8 @@ __global__ void fused_residual_rmsnorm_fp32_kernel(
     float *__restrict__ residual_output, // hidden state (sum) for skip connections
     float *__restrict__ norm_output,     // normalized output for next GEMM
     int cols,
-    float epsilon)
+    float epsilon,
+    llaminar2::ActivationQ8Target q8) // INT8 form of norm_output for the next projection
 {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -236,7 +239,11 @@ __global__ void fused_residual_rmsnorm_fp32_kernel(
     int idx = 0;
     for (int i = tid; i < cols; i += stride)
     {
-        row_norm_out[i] = local_sums[idx++] * inv_rms * gamma[i];
+        const float normalized = local_sums[idx++] * inv_rms * gamma[i];
+        row_norm_out[i] = normalized;
+        // The lanes of a warp hold 32 consecutive columns.
+        if constexpr (PublishQ8)
+            llaminar2::cuda::retained_projection::publishDenseK32Warp(q8, normalized, row, i - lane, static_cast<unsigned>(lane));
     }
 }
 
@@ -495,10 +502,11 @@ extern "C"
         int rows, int cols,
         float epsilon,
         int device_idx,
-        void *stream)
+        void *stream,
+        const llaminar2::ActivationQ8Target *q8)
     {
         if (!input || !residual || !gamma || !residual_output || !norm_output ||
-            rows <= 0 || cols <= 0 || !stream)
+            rows <= 0 || cols <= 0 || !stream || (q8 && (q8->rows != rows || q8->columns != cols || cols % 32)))
             return false;
 
         cudaSetDevice(device_idx);
@@ -506,9 +514,14 @@ extern "C"
         int threads_per_block = (cols <= 256) ? 256 : 1024;
         int num_blocks = rows;
 
-        fused_residual_rmsnorm_fp32_kernel<<<num_blocks, threads_per_block, 0,
-                                             static_cast<cudaStream_t>(stream)>>>(
-            input, residual, gamma, residual_output, norm_output, cols, epsilon);
+        if (q8)
+            fused_residual_rmsnorm_fp32_kernel<true><<<num_blocks, threads_per_block, 0,
+                                                       static_cast<cudaStream_t>(stream)>>>(
+                input, residual, gamma, residual_output, norm_output, cols, epsilon, *q8);
+        else
+            fused_residual_rmsnorm_fp32_kernel<false><<<num_blocks, threads_per_block, 0,
+                                                        static_cast<cudaStream_t>(stream)>>>(
+                input, residual, gamma, residual_output, norm_output, cols, epsilon, {});
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)

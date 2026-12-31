@@ -168,6 +168,10 @@ public:
     std::string appendVerifierPLERetain(ComputeGraph&graph,const std::string&prefix,PLEVerifierPrior&&prior,
         Qwen4ExpIntInput candidateTokens,Qwen4ExpFloatBinding candidateNormalized,
         const std::vector<std::string>&dependencies)const;
+    /** @brief The same for the history of a request that no cache owns. */
+    static std::string appendPLECommit(ComputeGraph &graph,const std::string &prefix,DeviceId device,const PLEHistory &history,
+        Qwen4ExpStageRows rows,Qwen4ExpStageAcceptance acceptance,Qwen4ExpIntInput candidateTokens,
+        Qwen4ExpFloatBinding candidateNormalized,const std::vector<std::string> &dependencies);
     /** @brief Commit accepted lexical histories, then promote fixed next banks to their accepted banks. */
     std::string appendAcceptedPLECommit(ComputeGraph &graph,const std::string &prefix,int sequence,
         Qwen4ExpStageRows rows,Qwen4ExpStageAcceptance acceptance,Qwen4ExpIntInput candidateTokens,

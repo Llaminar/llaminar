@@ -12,10 +12,11 @@
 #include "app/modes/SingleShotChatMode.h"
 #include "app/AppContext.h"
 #include "app/modes/ConsoleOutput.h"
+#include "app/modes/LocalRequests.h"
 #include "utils/Logger.h"
 #include "utils/ChatTemplate.h"
 #include "utils/Sampler.h"
-#include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -108,6 +109,7 @@ namespace llaminar2
         // broadcasts the resulting tokens to followers when MPI is enabled.
         std::vector<int32_t> token_ids;
         int token_count = 0;
+        std::shared_ptr<const PromptEmbeddingRows> image_rows;
 
         try
         {
@@ -144,8 +146,7 @@ namespace llaminar2
             {
                 auto expanded = ctx.image_encoder->expand(token_ids, images);
                 token_ids = std::move(expanded.tokens);
-                if (!runner->setNextPromptEmbeddingRows(std::move(expanded.rows)))
-                    throw std::runtime_error("runner rejected image input: " + runner->lastError());
+                image_rows = std::move(expanded.rows);
                 LOG_INFO("Attached " << images.size() << " image(s); prompt expanded to " << token_ids.size()
                                      << " tokens");
             }
@@ -176,87 +177,21 @@ namespace llaminar2
             return shutdownAndReturn(1);
         }
 
-        LOG_DEBUG("Running prefill (" << token_count << " tokens)...");
+        ServingBatchRequest request;
+        request.prompt.assign(token_ids.begin(), token_ids.end());
+        request.prompt_rows = std::move(image_rows);
+        request.max_new_tokens = localOutputTokens(config.n_predict, token_count, config.max_seq_len);
+        request.sampling.temperature = config.temperature;
+        request.sampling.top_k = config.top_k;
+        request.sampling.top_p = config.top_p;
+        request.sampling.seed = config.seed;
+        const auto stops = tokenizer->stop_tokens();
+        request.stop_tokens.assign(stops.begin(), stops.end());
 
-        SamplingParams sampling_params;
-        sampling_params.temperature = config.temperature;
-        sampling_params.top_k = config.top_k;
-        sampling_params.top_p = config.top_p;
-        sampling_params.seed = config.seed;
-        runner->setSamplingParams(sampling_params);
-        runner->setStopTokens(tokenizer->stop_tokens());
-
-        if (!runner->prefill(token_ids))
-        {
-            LOG_ERROR("Chat prefill failed: " << runner->lastError());
-            return shutdownAndReturn(1);
-        }
-
-        // Determine max tokens bounded by remaining context capacity (-1 means unlimited).
-        const int remaining_context = std::max(0, config.max_seq_len - token_count);
-        int max_tokens = (config.n_predict < 0)
-                             ? remaining_context
-                             : std::min(config.n_predict, remaining_context);
-
-        LOG_INFO("Generating response (max " << max_tokens << " tokens)...");
+        LOG_INFO("Generating response (max " << request.max_new_tokens << " tokens)...");
         console_output::printPromptAndResponseHeader(config.prompt);
-
-        // Decode loop. MTP can return multiple accepted tokens in one step, so
-        // keep the loop bounded by emitted tokens rather than decode calls.
-        int generated_tokens = 0;
-        bool stop_generation = false;
-        while (generated_tokens < max_tokens && !stop_generation)
-        {
-            runner->setDecodeStepBudget(DecodeStepBudget::hardLimit(max_tokens - generated_tokens));
-            GenerationResult result = runner->decodeStep();
-            runner->setDecodeStepTokenBudget(0);
-
-            if (!result.success())
-            {
-                LOG_ERROR("Decode step failed: " << result.error);
-                return shutdownAndReturn(1);
-            }
-
-            if (result.tokens.empty())
-            {
-                break;
-            }
-
-            for (size_t token_idx = 0; token_idx < result.tokens.size() && generated_tokens < max_tokens; ++token_idx)
-            {
-                const int32_t next_token = result.tokens[token_idx];
-                const bool is_final_returned_token = token_idx + 1 == result.tokens.size();
-                const bool is_stop = tokenizer->is_stop_token(next_token) ||
-                                     (result.is_complete && is_final_returned_token);
-
-                ++generated_tokens;
-
-                if (!is_stop)
-                {
-                    std::string token_text = tokenizer->decode_token(next_token);
-                    std::cout << token_text << std::flush;
-                }
-
-                if (is_stop)
-                {
-                    LOG_DEBUG("Stop token encountered (" << next_token << "), stopping generation");
-                    stop_generation = true;
-                    break;
-                }
-            }
-            if (result.reached_context_limit)
-            {
-                stop_generation = true;
-            }
-        }
-
-        std::cout << "\n"
-                  << std::flush;
-
-        // Flush accumulated GPU stage timeline for decode phase
-        runner->flushStageTimeline();
-
-        std::cout << std::endl;
+        if (const auto error = printLocalResponse(*runner, *tokenizer, std::move(request)); !error.empty())
+            throw std::runtime_error(error); // Followers can be inside a command. They are not asked to leave in order.
         LOG_INFO("Chat generation complete.");
 
         return shutdownAndReturn(0);

@@ -420,11 +420,6 @@ namespace llaminar2::deepseek4::cuda
  * The grid has at least 64 Wo owners. The 16-column waves have 256 tiles;
  * the wider Q-B wave uses all admitted CTAs. Sparse regions stride the live query tiles, never the capacity.
  */
-        struct PreSumArguments
-        {
-            DecodeIngressArgs ingress;
-            DecodeOutputArgs output;
-        };
 
         void validatePreSumBanks(const NativeAttentionBinding &, const AttentionOutputPartialBinding &, int poolRows);
 
@@ -542,14 +537,14 @@ namespace llaminar2::deepseek4::cuda
             disjoint(a.sinks, std::size_t(a.heads) * sizeof(float));
             disjoint(a.positions, sizeof(std::int32_t));
             disjoint(a.rawRing, std::size_t(a.window) * a.format.entryBytes());
-            if (a.access != CompressedAccess::None) disjoint(a.pool, std::size_t(poolRows) * a.format.entryBytes());
+            if (a.access != CompressedAccess::None && !binding.paged) disjoint(a.pool, std::size_t(poolRows) * a.format.entryBytes());
             if (binding.indexer)
             {
                 const auto &i = *binding.indexer;
                 disjoint(i.scores, std::size_t(i.poolRows) * i.scoreRows * sizeof(float));
                 disjoint(i.query, std::size_t(i.heads) * i.format.headDim * sizeof(float));
                 disjoint(i.weights, std::size_t(i.heads) * sizeof(float));
-                disjoint(i.pool, std::size_t(i.poolRows) * i.format.entryBytes());
+                if (!binding.paged) disjoint(i.pool, std::size_t(i.poolRows) * i.format.entryBytes());
                 disjoint(i.selected, std::size_t(i.topK) * sizeof(std::int32_t));
             }
         }

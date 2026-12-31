@@ -25,6 +25,7 @@
  */
 #pragma once
 
+#include "../../execution/serving/ModelServingState.h"
 #include "../../memory/BufferId.h"
 #include "models/CoreAttentionActivationLayout.h"
 #include "../../execution/local_execution/graph/GraphSchema.h"
@@ -35,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace llaminar2
 {
@@ -72,6 +74,7 @@ struct DeepSeekV4MemoryGeometry
     uint32_t window = 0, index_heads = 0, index_head_dim = 0, index_topk = 0, experts = 0, experts_used = 0;
     uint32_t csa_layers = 0, hca_layers = 0, rope_dim = 0;
     uint32_t image_bank_rows = 0; ///< Vision checkpoints: sentinel + IMAGE bank rows (0 for text-only).
+    std::vector<uint32_t> compress_ratios; ///< Of every layer in order: 0 (window only), 4 or 128.
     /** @brief Project an authenticated config. */
     static DeepSeekV4MemoryGeometry fromConfig(const DeepSeekV4Config &model);
     /** @brief Packed attention record of the raw ring and compressed pools. */
@@ -79,12 +82,38 @@ struct DeepSeekV4MemoryGeometry
     {
         return {static_cast<int>(head_dim), static_cast<int>(rope_dim)};
     }
+    /**
+     * @brief Where the state of one layer lies in servingState().
+     *
+     * Its regions follow each other: the raw window, then kv and score of the
+     * main compressor, then those of the indexer's compressor.
+     */
+    struct ServingLayer
+    {
+        int pool = -1, indexer = -1; ///< Page sections of the compressed kv and the indexer keys, if any.
+        std::size_t region = 0;
+    };
+    ServingLayer servingLayer(int layer) const;
+    /** @brief Index in servingState().regions of drafter stage @p stage's per-seat packed ring. */
+    std::size_t servingDrafterRegion(std::size_t stage) const;
+    /** @return Compressed rows in pages; raw window and carried compressor rows per request, plus any drafter stage rings. */
+    ModelServingState servingState() const;
     /** @brief Runtime projection only: the checkpoint profile never selects a participant's storage. */
     deepseek4::IndexerStorage indexer_storage = deepseek4::IndexerStorage::MXFP4;
+    /** @brief Optional DSpark drafter raw-window stages stored per seat behind the target layer regions. */
+    uint32_t drafter_stages = 0;
+    std::size_t drafter_stage_bytes = 0;
     [[nodiscard]] DeepSeekV4MemoryGeometry withIndexerStorage(deepseek4::IndexerStorage storage) const
     {
         auto layout = *this;
         layout.indexer_storage = storage;
+        return layout;
+    }
+    [[nodiscard]] DeepSeekV4MemoryGeometry withDrafterRings(uint32_t stages, std::size_t stage_bytes) const
+    {
+        auto layout = *this;
+        layout.drafter_stages = stages;
+        layout.drafter_stage_bytes = stage_bytes;
         return layout;
     }
     /** @brief Packed indexer key record used by both the arena and archive formulas. */
@@ -170,6 +199,8 @@ struct DeepSeekV4StateLayout
     int window = 0;               ///< Raw ring rows per sequence.
     int csaPoolRows = 0;          ///< Compressed pool rows of a ratio-4 layer.
     int hcaPoolRows = 0;          ///< Compressed pool rows of a ratio-128 layer.
+    int csaBlocks = 0, hcaBlocks = 0; ///< Compressed rows that a request can have. More than the pool rows when they lie in the pages of a session.
+    [[nodiscard]] bool inPages() const noexcept { return csaBlocks > csaPoolRows; }
     int indexerScoreRows = 0;     ///< Rows of one bounded indexer scoring pass.
     deepseek4::PackedKVEntryFormat kv;           ///< Raw ring / pool record.
     deepseek4::PackedIndexerKeyFormat indexer;   ///< Indexer pool record.
@@ -185,6 +216,18 @@ struct DeepSeekV4StateLayout
     /** @brief Word offset of a ratio-4 @p layer's indexer pool. */
     std::size_t indexerPoolWordOffset(const DeepSeekV4Config &model, int layer, int sequence = 0) const;
 };
+
+/**
+ * @return Context tokens of the arena's state banks. Serving requests keep their state in pages and
+ *         seats; the unused banks then have the size of the smallest context with a row in each pool.
+ */
+constexpr int deepSeekV4BankContext(bool paged_serving_state, int context_tokens) noexcept
+{
+    return paged_serving_state ? 128 : context_tokens;
+}
+
+/** @brief Let the map of image rows and the scores of the indexer cover the whole context, also where the state banks do not. */
+void applyDeepSeekV4RequestContext(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &geometry, int rows, int context_tokens);
 
 /** @brief Resolve the state-bank geometry from the admitted row and context envelope. */
 DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens,

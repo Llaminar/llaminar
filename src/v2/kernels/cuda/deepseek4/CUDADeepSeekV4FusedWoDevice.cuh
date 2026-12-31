@@ -110,7 +110,7 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     const auto raw_rows = min(rows,static_cast<unsigned>(raw.window));
     auto &scratch=*reinterpret_cast<cuda_detail::RawRingPackScratch *>(aligned);
     for (auto r=rows-raw_rows+pre_attention::block();r<rows;r+=pre_attention::stride())
-        cuda_detail::packRawRingRow(raw,int(r),cuda_detail::contiguousStart(raw.positions,int(r))+int(r),scratch);
+        cuda_detail::packRawRingRow<true>(raw,int(r),cuda_detail::contiguousStart(raw.positions,int(r))+int(r),scratch);
     __syncthreads();
     auto *const ring=reinterpret_cast<Element *>(aligned);
     // A live pair shares an immutable weight panel; each warpgroup retains

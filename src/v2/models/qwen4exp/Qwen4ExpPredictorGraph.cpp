@@ -61,14 +61,18 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         throw std::invalid_argument("QFN shared predictor requires exact metadata, retained policy, canonical model/prepared authority and admitted arena");
     const auto *manifest = model_ctx_->loader()->predictorManifest();
     const bool has_inline_predictor = !manifest && config_.flash_next->predictorLayers() == 1;
-    if ((!manifest && !has_inline_predictor) || depth != 0 || !input.device.is_valid() || input.batch_size != 1 ||
-        input.first_sequence_index != 0 || input.seq_len <= 0 || (!input.kv_cache_only && input.seq_len != 1) ||
-        !input.terminal_hidden || !input.kv_cache ||
+    const bool paged = input.paged_body != nullptr;
+    const int total_tokens = input.batch_size * input.seq_len;
+    if ((!manifest && !has_inline_predictor) || depth != 0 || !input.device.is_valid() ||
+        (!paged && input.batch_size != 1) || (paged && input.batch_size <= 0) ||
+        input.first_sequence_index != 0 || input.seq_len <= 0 || total_tokens <= 0 ||
+        (!paged && !input.kv_cache_only && input.seq_len != 1) ||
+        !input.terminal_hidden || (!input.kv_cache && !input.pooled_kv && !paged) ||
         (input.device.is_gpu() ? !input.position_ids_device : !input.position_ids))
         throw std::invalid_argument("QFN predictor composer requires an authenticated shared or inline source, R1/depth0/cache0, native positions and exact draft or compact shifted-prefill geometry");
 
     const DeviceId device = input.device;
-    const auto rows = Qwen4ExpPredictorRows::admit(input.batch_size, input.seq_len, device,
+    const auto rows = Qwen4ExpPredictorRows::admit(1, total_tokens, device,
         input.sequence_lengths, input.sequence_lengths_device);
     // CPU KV/attention consume exact host-owned seq_len. Authenticate it before
     // adding any graph node; a native GPU count is deliberately never read here.
@@ -117,9 +121,9 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     {
         std::optional<NativeAllreduceRequestRows> native_rows;
         if (device.is_gpu() && rows.tokens().countOwner())
-            native_rows.emplace(1, input.seq_len, config_.d_model, rows.tokens().countOwner());
+            native_rows.emplace(1, total_tokens, config_.d_model, rows.tokens().countOwner());
         reconstruction = createTPAllreduceStage(output.embedding,
-            static_cast<size_t>(input.seq_len) * config_.d_model, device, source.sourceLayer(), true,
+            static_cast<size_t>(total_tokens) * config_.d_model, device, source.sourceLayer(), true,
             context.prefix + "embedding_allreduce", BufferId::MTP_EMBEDDING, {}, std::nullopt,
             native_rows, ForwardExecutionPhase::Decode);
         if (!reconstruction)
@@ -142,7 +146,10 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     const auto layer = toLegacyLayerWeights(frozen.fa_block);
     if (input.kv_cache_only)
     {
-        auto append = buildMTPFAKVCacheAppendGraphForLayer(layer, buffers, identity, input.seq_len, 1,
+        // In serving pages the append itself completes the layer: nothing reads it here.
+        const MTPKVCacheOnlyScope appends_only(*this, input.pooled_kv != nullptr || paged);
+        auto append = buildMTPFAKVCacheAppendGraphForLayer(layer, buffers, identity,
+            paged ? input.seq_len : total_tokens, paged ? input.batch_size : 1,
             input.kv_cache, input.position_ids, input.position_ids_device, input.sequence_lengths_device,
             device, source.prefix(), 0, &residual);
         if (append.size() == 0)
@@ -161,7 +168,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         sealInferenceTransactionGraph(graph, terminal);
         Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
-        if (device.is_cuda() &&
+        if (!paged && device.is_cuda() &&
             ((!config_.tp_ctx || config_.tp_ctx->degree() == 1) ||
              (config_.moe.routed_expert_plan &&
               (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
@@ -171,7 +178,8 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         return graph;
     }
 
-    auto attention = buildFAAttentionGraphForLayer(layer, buffers, identity, input.seq_len, 1,
+    auto attention = buildFAAttentionGraphForLayer(layer, buffers, identity,
+        paged ? input.seq_len : total_tokens, paged ? input.batch_size : 1,
         input.kv_cache, input.position_ids, input.position_ids_device, device,
         input.sequence_lengths, input.sequence_lengths_device, source.prefix(), &residual);
     if (attention.size() == 0)
@@ -183,10 +191,10 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         (void)lowerRetainedROCmGroupedVerifierDenseFA(graph, source.prefix(), mixed);
 #endif
 #ifdef HAVE_CUDA
-    if (device.is_cuda() && input.seq_len >= 1 && input.seq_len <= 16)
+    if (device.is_cuda() && total_tokens >= 1 && total_tokens <= 16)
         (void)lowerRetainedCUDAGroupedVerifierQSA(graph, source.prefix(), "");
 #endif
-    auto ffn = buildFFNGraphForLayer(layer, buffers, source, input.seq_len, 1, device,
+    auto ffn = buildFFNGraphForLayer(layer, buffers, source, total_tokens, 1, device,
         input.device_state_publication_stream, input.sequence_lengths_device,
         static_cast<const int32_t *>(input.position_ids_device), &residual);
     if (ffn.size() == 0)
@@ -245,18 +253,18 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan);
         if (mapped_cuda_overlay)
         {
-            if (input.seq_len >= 1 && input.seq_len <= 16)
+            if (total_tokens >= 1 && total_tokens <= 16)
                 lowered_mapped_ffn = lowerCUDAMappedGroupedVerifierHCFFN(graph, attention_ready);
-            else if (input.seq_len > 16)
+            else if (total_tokens > 16)
                 lowered_mapped_ffn = lowerCUDARetainedPrefillHCFFN(graph, attention_ready);
             if (lowered_mapped_ffn)
                 (void)lowerCUDAMappedOverlayReturnFoldGate(graph, source.prefix());
         }
-        else if (input.seq_len >= 1 && input.seq_len <= 16)
+        else if (total_tokens >= 1 && total_tokens <= 16)
         {
             (void)lowerCUDARetainedGroupedVerifierHCFFN(graph, attention_ready);
         }
-        else if (input.seq_len > 16)
+        else if (total_tokens > 16)
         {
             (void)lowerCUDARetainedPrefillHCFFN(graph, attention_ready);
         }
@@ -321,6 +329,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         collective == MTPTerminalLogitsCollective::None &&
         (!config_.tp_ctx || config_.tp_ctx->degree() == 1);
     const bool use_compact_shard_argmax =
+        (!paged || (!input.kv_cache_only && total_tokens == 1)) &&
         input.compact_shard_argmax &&
         device.is_gpu() &&
         (collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather ||
@@ -340,7 +349,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             .argmax_partial_indices_device = input.argmax_partial_indices_device,
             .argmax_partial_capacity = input.argmax_partial_capacity,
             .pairs_output_buffer_id = single_gpu_compact_argmax ? BufferId::MTP_LOGITS : BufferId::MTP_LOGITS_GATHERED,
-            .pack_shard_top2_confidence = device.is_cuda(),
+            .pack_shard_top2_confidence = device.is_cuda() && !paged,
         };
     }
     const int serial_lm_width = serialEquivalentLMHeadPartitionWidth(
@@ -477,7 +486,9 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         std::optional<LMHeadStage::CPUShadowScreenConfig> cpu_shadow_cfg;
         const char *cpu_shadow_env = DebugEnv::envValue("LLAMINAR_CPU_MTP_LM_HEAD_SHADOW");
         const bool cpu_shadow_enabled = !cpu_shadow_env || !DebugEnv::isFalseyEnvValue(cpu_shadow_env);
-        if (device.is_cpu() && input.seq_len == 1 && !rows.tokens().countOwner() &&
+        // The shortlist holds the prompt tokens of one request for the whole participant. A server
+        // publishes none, and its depth policy and sampling laws read all logits.
+        if (device.is_cpu() && !config_.paged_serving_state && input.seq_len == 1 && !rows.tokens().countOwner() &&
             globals.headRows() >= kLMHeadShadowMinVocabShard &&
             globals.head().prepared.has_value() &&
             prepared_weight_store_ &&
@@ -605,7 +616,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     sealInferenceTransactionGraph(graph, terminal);
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
-    if (device.is_cuda() &&
+    if (!paged && device.is_cuda() &&
         ((!config_.tp_ctx || config_.tp_ctx->degree() == 1) ||
          (config_.moe.routed_expert_plan &&
           (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||

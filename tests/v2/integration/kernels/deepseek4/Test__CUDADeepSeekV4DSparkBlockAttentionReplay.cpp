@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <array>
 #include <map>
 #include <span>
 #include <stdexcept>
@@ -101,8 +102,12 @@ std::vector<std::uint8_t> decode(std::string_view input, std::size_t size)
 }
 } // namespace
 
-/** @test Retained exact-grid attention keeps committed inputs immutable across wrap and partial replay. */
-TEST(CUDADeepSeekV4DSparkBlockAttentionReplay, RetainedGridAndIndependentPackedOracle)
+/**
+ * @brief Replay the recorded cases through one captured launch.
+ * @param seats Rings of a serving session, or 0 for the single ring. The seat word then changes between replays of the same
+ *        graph, and the other rings hold bytes that would change the result.
+ */
+void replay(std::uint32_t seats)
 {
     using namespace deepseek4;
     int count = 0;
@@ -122,7 +127,8 @@ TEST(CUDADeepSeekV4DSparkBlockAttentionReplay, RetainedGridAndIndependentPackedO
     ASSERT_EQ(query.size(), fanout); ASSERT_EQ(sinks.size(), static_cast<std::size_t>(heads));
     DeviceArray<float> gpuQueries(fanout), gpuTemporary(static_cast<std::size_t>(rows) * dim), gpuSinks(heads), gpuOut(fanout + 2);
     DeviceArray<std::int32_t> gpuPositions(rows);
-    DeviceArray<std::uint8_t> gpuRing(extent);
+    DeviceArray<std::uint8_t> gpuRing(extent * std::max(seats, 1u));
+    DeviceArray<std::uint32_t> gpuSeat(1);
     CapturedAttention retained;
     gpuQueries.upload(query, retained.stream);
     gpuSinks.upload(sinks, retained.stream);
@@ -130,7 +136,7 @@ TEST(CUDADeepSeekV4DSparkBlockAttentionReplay, RetainedGridAndIndependentPackedO
     const DSparkBlockAttentionArgs exact{.blockRows = rows, .heads = heads, .format = format, .window = window,
         .scale = trace.at("scale"), .rope = RopePolicy::make(ropeDim, trace.at("base"), 0, 1.0f, 32.0f, 1.0f),
         .positions = gpuPositions.data(), .query = gpuQueries.data(), .blockKV = gpuTemporary.data(), .ring = gpuRing.data(),
-        .sinks = gpuSinks.data(), .output = gpuOut.data()};
+        .sinks = gpuSinks.data(), .output = gpuOut.data(), .seat = seats ? gpuSeat.data() : nullptr};
     EXPECT_THROW(runCUDADeepSeekV4DSparkBlockAttention(exact, nullptr), std::invalid_argument);
     auto invalid = exact;
     invalid.output = gpuQueries.data();
@@ -160,7 +166,8 @@ TEST(CUDADeepSeekV4DSparkBlockAttentionReplay, RetainedGridAndIndependentPackedO
     ASSERT_EQ(cases.size(), 5u);
     constexpr float poison = -9876.5f;
     std::vector<float> dirty(fanout + 2, poison), readback(dirty.size());
-    std::vector<std::uint8_t> ringReadback(extent);
+    std::vector<std::uint8_t> ringReadback(extent * std::max(seats, 1u));
+    std::uint32_t turn = 0;
     std::map<std::string, std::vector<float>> observed;
     // Keep every captured address while the committed key extent shrinks to zero
     // and wraps back to full. The full pending draft block is always live.
@@ -171,7 +178,11 @@ TEST(CUDADeepSeekV4DSparkBlockAttentionReplay, RetainedGridAndIndependentPackedO
         const auto &c = cases.at(name);
         const auto positions = c.at("positions").get<std::vector<std::int32_t>>();
         const auto temporary = c.at("temporary").get<std::vector<float>>();
-        const auto ring = decode(c.at("ring").get<std::string>(), extent);
+        const auto own = decode(c.at("ring").get<std::string>(), extent);
+        const std::array<std::uint32_t, 1> seat{seats ? turn++ % seats : 0u};
+        std::vector<std::uint8_t> ring(ringReadback.size(), 0x5a);
+        std::ranges::copy(own, ring.begin() + static_cast<std::ptrdiff_t>(seat[0] * extent));
+        gpuSeat.upload(seat, retained.stream);
         const auto expected = c.at("expected").get<std::vector<float>>();
         ASSERT_EQ(expected.size(), fanout);
         gpuPositions.upload(positions, retained.stream);
@@ -196,5 +207,16 @@ TEST(CUDADeepSeekV4DSparkBlockAttentionReplay, RetainedGridAndIndependentPackedO
     auto first = std::span(observed.at("partial")).first(static_cast<std::size_t>(heads) * dim);
     auto changed = std::span(observed.at("future_changed")).first(first.size());
     EXPECT_FALSE(std::ranges::equal(first, changed));
+}
+
+/** @test Retained exact-grid attention keeps committed inputs immutable across wrap and partial replay, with one ring and with one per seat. */
+TEST(CUDADeepSeekV4DSparkBlockAttentionReplay, RetainedGridAndIndependentPackedOracle)
+{
+    for (const std::uint32_t seats : {0u, 1u, 3u})
+    {
+        SCOPED_TRACE(seats);
+        replay(seats);
+        if (HasFatalFailure()) return;
+    }
 }
 } // namespace llaminar2::test

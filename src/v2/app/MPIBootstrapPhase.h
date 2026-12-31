@@ -103,24 +103,9 @@ namespace llaminar2
         static int detectCpuNumaNode(int cpu);
         /** @return First sibling representing the physical core containing a CPU. */
         static int physicalRepresentativeForCpu(int cpu);
-        /**
-         * @brief Relative compute capacity of one CPU for worker ordering.
-         * @param cpu Logical CPU id.
-         * @param sysfs_root Linux CPU sysfs root (a device-free fixture seam).
-         * @return Kernel `cpu_capacity` (ARM big.LITTLE/hybrid), otherwise
-         *         `cpufreq/cpuinfo_max_freq`, otherwise zero (unknown/uniform).
-         */
+        /** @return Kernel CPU capacity, maximum frequency, or zero when both are unknown. */
         static long cpuCapacity(int cpu, const std::string &sysfs_root = "/sys/devices/system/cpu");
-        /**
-         * @brief Order physical-core representatives fastest first.
-         * @param cpus Allowed representative CPUs in any order.
-         * @param sysfs_root Linux CPU sysfs root (a device-free fixture seam).
-         * @return Descending capacity, CPU id ascending within one capacity.
-         *
-         * Heterogeneous hosts (GB10: X925 + A725) place OpenMP worker 0, which
-         * also runs serial sections, and the low worker ids on the fast cores.
-         * Homogeneous hosts keep plain CPU-id order.
-         */
+        /** @return Native rank CPUs in capacity order. */
         static std::vector<int> capacityOrderedCpus(
             std::vector<int> cpus, const std::string &sysfs_root = "/sys/devices/system/cpu");
         /**
@@ -135,6 +120,7 @@ namespace llaminar2
          */
         static std::vector<std::vector<int>> capacityOrderedCorePlaces(
             const std::vector<int> &allowed_cpus, const std::string &sysfs_root = "/sys/devices/system/cpu");
+
         /** @return Whether current thread affinity meets the requested socket/core policy. */
         static bool verifyStartupThreadAffinity(int required_numa,
                                                 bool require_physical_only,
@@ -193,12 +179,24 @@ namespace llaminar2
         static void configureRequestedCPUThreads(const OrchestrationConfig &config);
 
         /**
-         * @brief Propagate an explicit `--threads <N>` override into a pre-MPI launch config.
+         * @brief Set the compute threads and the reserved cores of every rank in a pre-MPI launch config.
          * @param launch_config Launch configuration consumed by startup summary and `selfLaunchMPI`.
          * @param config Parsed CLI/YAML configuration (`n_threads > 0` overrides auto defaults).
+         *        Without a requested number a rank has at most one compute thread for each reserved core.
+         * @param topology CPU of the machine.
+         * @param allowed_cores_per_socket Result of allowedCoresPerSocket().
          */
-        static void applyRequestedOpenMPThreads(MPILaunchConfig &launch_config,
-                                                const OrchestrationConfig &config) noexcept;
+        static void applyRequestedOpenMPThreads(MPILaunchConfig &launch_config, const OrchestrationConfig &config,
+                                                const CPUTopology &topology, std::span<const int> allowed_cores_per_socket);
+
+        /**
+         * @brief Count the physical cores that MPI may give to ranks, for every socket that has one.
+         *
+         * The affinity mask of this process is not the limit: a program that uses OpenMP is bound to one core, and
+         * the servers that it starts inherit that mask.
+         * @param cores Observed cores of this machine or container.
+         */
+        static std::vector<int> allowedCoresPerSocket(std::span<const MPICorePlacement> cores);
 
         /** @brief Print the already initialized device inventory for diagnostics. */
         static void listDevices();

@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "kernels/common/HostRequestRows.h"
 #include "../../../tensors/TensorKernels.h"
 #include "kernels/CPUGDNStateLayout.h"
 
@@ -183,6 +184,12 @@ namespace llaminar2
             float *state_snapshots, int snapshot_stride_floats,
             int max_snapshot_rows) override;
 
+        bool bindServingRowStates(const std::vector<float *> *states) override
+        {
+            serving_row_states_ = states;
+            return true;
+        }
+
         bool chunkForwardBatchedRequestsWithHostSeqLens(
             const float *Q, const float *K, const float *V,
             const float *alpha, const float *beta_raw,
@@ -264,6 +271,9 @@ namespace llaminar2
             void *post_head_ctx = nullptr);
 
     private:
+        /// Serving-row states bound for the next request-batched call (not owned).
+        const std::vector<float *> *serving_row_states_ = nullptr;
+
         /** @brief Same-kernel per-call telemetry, reset/reduced/published by its existing team. */
         CPUFixedEpochObservations epoch_counter_observations_{};
         /** @brief One team-owner-sealed choice for this call, never model policy. */
@@ -411,6 +421,7 @@ namespace llaminar2
         size_t shared_slot_floats_ = 0; ///< Arena-admitted immutable checkpoint/log capacity.
         int shared_rows_ = 0, shared_heads_ = 0, shared_dk_ = 0, shared_dv_ = 0;
         int shared_width_ = 0, shared_requests_ = 0, shared_live_width_ = 0; ///< Published transaction identity.
+        bool shared_rows_strided_ = true; ///< False if the rows of the last call followed each other without a stride.
         bool shared_valid_ = false;
         const float *shared_preserved_initial_bank_ = nullptr; ///< Immutable initial bank preserved by runShared().
         const float *shared_preserved_slots_ = nullptr; ///< Exact shared slot pointer matching shared_preserved_initial_bank_.

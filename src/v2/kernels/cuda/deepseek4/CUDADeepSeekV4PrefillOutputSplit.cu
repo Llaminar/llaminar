@@ -67,7 +67,7 @@ __global__ __launch_bounds__(Threads,2) void countedWoSplitKernel(
         auto &pack=*reinterpret_cast<cuda_detail::RawRingPackScratch *>(aligned);
         const auto begin=rows-raw;
         for (auto r=begin+blockIdx.x;r<rows;r+=gridDim.x)
-            cuda_detail::packRawRingRow(a.raw,int(r),cuda_detail::contiguousStart(a.raw.positions,int(r))+int(r),pack);
+            cuda_detail::packRawRingRow<true>(a.raw,int(r),cuda_detail::contiguousStart(a.raw.positions,int(r))+int(r),pack);
     }
     // Only this one scratch bank is admitted. wo_a consumes it to completion
     // before wo_b packs the freshly published FP32 wo_a rows into the same bank.

@@ -762,6 +762,52 @@ namespace llaminar2
         }
     }
 
+    MoEOverlayDispatchTicketStorage::CapturedPublicationPollStatus
+    MoEOverlayDispatchTicketStorage::pollCapturedPublication(
+        std::string *error) const noexcept
+    {
+        if (error)
+            error->clear();
+        if (isWorkspaceDeclaration())
+        {
+            if (error) *error = "Workspace declaration cannot poll a dispatch completion";
+            return CapturedPublicationPollStatus::Error;
+        }
+        if (!isBound())
+        {
+            if (error) *error = "Unbound dispatch ticket cannot poll a dispatch completion";
+            return CapturedPublicationPollStatus::Error;
+        }
+        if (!source_device_.is_gpu())
+            return CapturedPublicationPollStatus::Published;
+        if (!hasCapturedPublicationContract())
+        {
+            if (error)
+            {
+                *error =
+                    "captured ticket poll has no complete mapped publication contract";
+            }
+            return CapturedPublicationPollStatus::Error;
+        }
+
+        constexpr std::uint64_t kPublished = 1u;
+        const std::uint64_t observed =
+            std::atomic_ref<std::uint64_t>(*publication_timeline_).load(
+                std::memory_order_acquire);
+        if (observed == kPublished)
+            return CapturedPublicationPollStatus::Published;
+        if (observed > kPublished)
+        {
+            if (error)
+            {
+                *error =
+                    "captured ticket publication timeline exceeded its fixed replay value";
+            }
+            return CapturedPublicationPollStatus::Error;
+        }
+        return CapturedPublicationPollStatus::Pending;
+    }
+
     bool MoEOverlayDispatchTicketStorage::awaitCapturedPublication(
         std::string *error) noexcept
     {
@@ -770,6 +816,11 @@ namespace llaminar2
         if (isWorkspaceDeclaration())
         {
             if (error) *error = "Workspace declaration cannot await a dispatch completion";
+            return false;
+        }
+        if (!isBound())
+        {
+            if (error) *error = "Unbound dispatch ticket cannot await a dispatch completion";
             return false;
         }
         if (!source_device_.is_gpu())
@@ -784,7 +835,6 @@ namespace llaminar2
             return false;
         }
 
-        constexpr std::uint64_t kPublished = 1u;
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(
                                   collective_timeout_policy::
@@ -792,20 +842,11 @@ namespace llaminar2
         std::uint64_t polls = 0u;
         for (;;)
         {
-            const std::uint64_t observed =
-                std::atomic_ref<std::uint64_t>(*publication_timeline_).load(
-                    std::memory_order_acquire);
-            if (observed == kPublished)
+            const auto status = pollCapturedPublication(error);
+            if (status == CapturedPublicationPollStatus::Published)
                 return true;
-            if (observed > kPublished)
-            {
-                if (error)
-                {
-                    *error =
-                        "captured ticket publication timeline exceeded its fixed replay value";
-                }
+            if (status == CapturedPublicationPollStatus::Error)
                 return false;
-            }
             if ((polls & 4095u) == 4095u &&
                 std::chrono::steady_clock::now() >= deadline)
             {

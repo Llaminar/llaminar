@@ -402,8 +402,6 @@ TEST_F(DeepSeekV4CUDAKernels, NextNSplitProposalReplay)
     DeviceBuffer<std::uint16_t> matrix(std::size_t(vocab) * width);
     DeviceBuffer<int> winner(1), wholeWinner(1), support(2), wholeSupport(2), proposals(2), wholeProposals(2), blockIds(Program::kMaxBlocks);
     DeviceBuffer<std::uint8_t> planeBytes(llaminar2::deepseek4::CUDADraftHeadPlane::bytes(vocab, width));
-    DeviceBuffer<const float *> a(1), b(1);
-    DeviceBuffer<float *> c(1);
     const auto input = randomVector(width, 301), noise = randomVector(matrix.count, 302, 0.02f);
     upload(hidden, input);
     const auto half = [](float v) { return static_cast<std::uint16_t>(qat::bitsOf(v) >> 16); };
@@ -417,8 +415,7 @@ TEST_F(DeepSeekV4CUDAKernels, NextNSplitProposalReplay)
         upload(matrix, words);
         const float *x[]{hidden.data}, *w[]{reinterpret_cast<const float *>(matrix.data)};
         float *y[]{whole.data};
-        ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(a.data, b.data, c.data, x, w, y, 1, ordinal, stream_));
-        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(a.data, b.data, c.data, 1, vocab, width, 1, 1, ordinal, stream_, nullptr, nullptr));
+        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(x, w, y, 1, vocab, width, 1, 1, ordinal, stream_, nullptr, nullptr));
         const auto exact = download(whole);
         const auto all = draftHeadOracle(words, vocab, width, input);
         float largest = 0.f, worst = 0.f;

@@ -46,6 +46,7 @@ namespace
     /** @brief Complete legal symbolic values for this document enum. */ \
     constexpr auto enumValues(Type *) { using E = Type; return std::array{__VA_ARGS__}; }
     ENUM(DeviceType, VALUE(CPU), VALUE(CUDA), VALUE(ROCm), VALUE(Vulkan), VALUE(Metal))
+    ENUM(OrchestrationConfig::VisionTowerDevice, VALUE(Auto), VALUE(CPU), VALUE(GPU))
     ENUM(OrchestrationPlanningMode, VALUE(InferFromPlacement), VALUE(Automatic), VALUE(Apply))
     ENUM(OrchestrationStrategy, VALUE(SingleDevice), VALUE(TensorParallel), VALUE(PipelineParallel), VALUE(ExpertOverlay))
     ENUM(AutomaticHostParticipation, VALUE(BestSubset), VALUE(AllDiscovered))
@@ -54,6 +55,7 @@ namespace
     ENUM(PPSplitMode, VALUE(EQUAL), VALUE(WEIGHTED), VALUE(MANUAL))
     ENUM(MPIProfile, VALUE(AUTO), VALUE(TUNED))
     ENUM(CollectiveBackendType, VALUE(AUTO), VALUE(NCCL), VALUE(RCCL), VALUE(HETEROGENEOUS), VALUE(UPI), VALUE(MPI), VALUE(HOST))
+    ENUM(RetentionClass, VALUE(InMemory), VALUE(Default), VALUE(TieredDay))
     ENUM(ExecutionDomainScope, VALUE(AUTO), VALUE(SINGLE), VALUE(RANK_LOCAL), VALUE(NODE_LOCAL), VALUE(GLOBAL))
     ENUM(FusedAttentionBackend, VALUE(JIT), VALUE(REFERENCE), VALUE(TILED), VALUE(Q16_INTEGER))
     ENUM(RoutedExpertComputePolicy, VALUE(Unspecified), VALUE(Replicated), VALUE(Apportioned), VALUE(TensorSharded), VALUE(GateUpOwnedDownColumns), VALUE(Automatic))
@@ -63,12 +65,12 @@ namespace
     ENUM(MoEHotExpertCacheConfig::Kind, VALUE(Percent), VALUE(Count), VALUE(Off))
     ENUM(MoERebalanceRuntimeMode, VALUE(Off), VALUE(Observe), VALUE(Dynamic))
     ENUM(MoERoutedExpertStartupSeedingMode, VALUE(BalancedDomainUnion), VALUE(PooledWeightedMixture), VALUE(Disabled))
-    ENUM(PrefixCacheStorageMode, VALUE(Disabled), VALUE(Ram), VALUE(Device), VALUE(Tiered))
+    ENUM(PrefixCacheStorageMode, VALUE(Device), VALUE(Ram), VALUE(Disk), VALUE(Tiered))
     ENUM(AdaptiveGPUCachePlacementMode, VALUE(ConsumerLocal), VALUE(DeclaredRankLocal))
     ENUM(ImmutableRowTableDistribution, VALUE(Replicated), VALUE(FixedHeadSharded))
     ENUM(AdaptiveImmutableRowBacking, VALUE(SSD), VALUE(RAM))
     ENUM(ImmutableRowStoragePreference, VALUE(Automatic), VALUE(VRAM), VALUE(RAM), VALUE(MemoryMapped), VALUE(HostAdaptiveRAMSSD), VALUE(AdaptiveVRAMRAMSSD))
-    ENUM(PrefixCacheTerminalStateMode, VALUE(Off), VALUE(Auto), VALUE(Always))
+    ENUM(PrefixCacheTerminalStateMode, VALUE(Off), VALUE(On))
     ENUM(PrefixCacheMoEPolicy, VALUE(Disabled), VALUE(PlacementFingerprint), VALUE(InvalidateOnRebalance))
     ENUM(MTPVerifyMode, VALUE(Greedy), VALUE(SpeculativeSampling))
     ENUM(MTPActivationPolicy, VALUE(Automatic), VALUE(Enabled), VALUE(Disabled))
@@ -150,7 +152,7 @@ namespace
     X(device_initial_maintenance_period_tokens) X(release_raw_expert_weights)
     RECORD(MoERebalanceRuntimeConfig, mode, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(storage_mode) X(block_size) X(ram_budget_bytes) X(device_budget_bytes) \
+#define MEMBERS(X) X(storage_mode) X(block_size) X(ram_budget_bytes) X(ram_budget_authored) X(device_budget_bytes) \
     X(disk_budget_bytes) X(disk_dir) X(terminal_state) X(moe_policy)
     RECORD(PrefixCacheRuntimeConfig, enabled, MEMBERS)
 #undef MEMBERS
@@ -248,12 +250,12 @@ namespace
     X(cpu_global_tp_all_local) X(device_map) X(device_map_numa_explicit) X(domain_definitions) \
     X(pp_stage_definitions) X(tp_degree) X(tp_scope) X(tp_devices) X(tp_weights) X(tp_local_degree) \
     X(tp_global_degree) X(pp_degree) X(pp_split) X(cpu_layers) X(cpu_layers_first) X(default_backend) \
-    X(config_file_path) X(topology_string) X(topology_file_path) X(topology_tree) X(model_path) X(shared_predictor) X(mmproj_path) \
+    X(config_file_path) X(topology_string) X(topology_file_path) X(topology_tree) X(model_path) X(shared_predictor) X(mmproj_path) X(vision_tower_device) \
     X(max_seq_len) X(prefill_max_bucket_size) X(use_mmap) X(prompt) X(prompt_was_explicitly_provided) X(n_predict) X(batch_size) \
-    X(n_threads) X(seed) X(temperature) X(top_k) X(top_p) X(deterministic) X(chat_mode) \
+    X(n_threads) X(seed) X(parallel) X(temperature) X(top_k) X(top_p) X(deterministic) X(chat_mode) \
     X(single_shot_chat) X(system_prompt) X(chat_template_override) X(image_paths) X(benchmark_mode) \
     X(benchmark_campaign_path) X(benchmark_campaign_was_provided) X(benchmark_json_output_path) X(benchmark_prompt_file_path) X(benchmark_prompt_file_was_provided) \
-    X(serve_mode) X(serve_port) X(serve_host) X(use_fused_attention) X(fused_attention_backend) \
+    X(serve_mode) X(local_requests) X(serve_port) X(serve_host) X(served_model_names) X(api_key) X(use_fused_attention) X(fused_attention_backend) \
     X(mpi_procs) X(hostfile) X(mpi_dry_run) X(mpi_verbose) X(mpi_no_bootstrap) X(mpi_oversubscribe) \
     X(mpi_profile) X(verbose_level) X(list_devices) X(show_help) X(max_gpu_memory_mb) \
     X(max_cpu_memory_mb) X(moe_shared_experts_gpu) X(moe_sparse_experts_cpu) X(routed_expert_compute_policy) \
@@ -363,7 +365,12 @@ namespace
         else if constexpr (std::same_as<T, ExecutionRankSelection>)
             return encode(value.discoveryRanks(), path);
         else if constexpr (std::same_as<T, OrchestrationPlanningWorkload>)
-            return Json{{"prompt_tokens", value.promptTokens()}, {"generation_tokens", value.generationTokens()}};
+        {
+            Json out{{"prompt_tokens", value.promptTokens()}, {"generation_tokens", value.generationTokens()}};
+            if (value.concurrentRequests() > 1)
+                out["concurrent_requests"] = value.concurrentRequests();
+            return out;
+        }
         else if constexpr (Shape<T>::kind == 1 || Shape<T>::kind == 2)
             return value ? encode(*value, path) : Json(nullptr);
         else if constexpr (Shape<T>::kind == 3)
@@ -437,11 +444,13 @@ namespace
         else if constexpr (std::same_as<T, OrchestrationPlanningWorkload>)
         {
             Reader reader{.json = json, .path = path};
-            int prompt = 0, generation = 0;
+            int prompt = 0, generation = 0, concurrent = 1;
             reader("prompt_tokens", prompt);
             reader("generation_tokens", generation);
+            if (json.is_object() && json.contains("concurrent_requests"))
+                reader("concurrent_requests", concurrent);
             reader.finish();
-            return OrchestrationPlanningWorkload(prompt, generation);
+            return OrchestrationPlanningWorkload(prompt, generation, concurrent);
         }
         else if constexpr (Shape<T>::kind == 1)
         {

@@ -15,6 +15,14 @@
 
 namespace llaminar2::deepseek4
 {
+/** @brief Whose ring the rows go to when a serving session keeps one for each of its requests. */
+struct DSparkCommittedSeats
+{
+    const std::uint32_t *seat = nullptr; ///< Device words. Null: there is one ring.
+    int count = 1;                       ///< Rings that lie one behind the other in each ring span.
+    bool eachRow = false;                ///< A word for each row, which can belong to different requests. Else one word for all rows.
+};
+
 /** @brief Pre-capture view of the original count, positions and immutable suffix geometry. */
 struct DSparkCommittedSuffixSource
 {
@@ -23,6 +31,7 @@ struct DSparkCommittedSuffixSource
     int capacity;                       ///< Physical bound admitted for the original chunk.
     int window;                         ///< Draft ring capacity; retained row pitch is min(capacity, window).
     int contextLimit;                   ///< Admitted absolute coordinate bound of the draft ring.
+    DSparkCommittedSeats seats{};
 };
 
 /**
@@ -90,7 +99,7 @@ struct DSparkCommittedSuffixKVArgs
     std::span<const float> gain;         ///< Immutable exact gain of this draft layer.
     std::span<const float> projected;    ///< Final FP32 rows or canonical ordered FP32 planes at the retained pitch.
     int projectionPlanes;               ///< One finalized plane, or the actual canonical ordered partition count.
-    std::span<std::uint8_t> ring;         ///< This stage's exact original packed storage, never tentative rows.
+    std::span<std::uint8_t> ring;         ///< This stage's exact original packed storage, never tentative rows. With seats, one ring for each.
 };
 
 /**

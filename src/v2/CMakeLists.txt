@@ -469,6 +469,12 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDAPromptSuffixKernels.cu    # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/cuda/ops/CUDACastKernels.cu            # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/cuda/ops/CUDATPKVStateKernels.cu       # TP-local K/V state deinterleave for phase-split decode caches
+        kernels/cuda/paged/CUDAPagedAttention.cu       # Append and attention over the serving page pool, every KV codec
+        kernels/cuda/paged/CUDAPagedQwenSparseAttention.cu # Paged Qwen4Exp sparse attention (index pool, top-512, selected attention)
+        kernels/cuda/serving/CUDAServingWindow.cu      # Control kernels of a captured serving window
+        kernels/cuda/serving/CUDAServingSampler.cu     # Sampler with the settings of each request
+        kernels/cuda/serving/CUDAServingDrafts.cu      # Hidden rows for the predictor, and the state behind the drafts that count
+        kernels/cuda/serving/CUDAServingPLE.cu         # Qwen4Exp PLE n-gram hash, conv, and seat history commit/trace
         # Flash Attention 2 and Flash Decoding are physically sharded by family
         # and native KV type: seven complete, deterministic modules.
         kernels/cuda/attention/CUDAFlashAttentionShard0.cu
@@ -499,7 +505,16 @@ if(HAVE_CUDA)
         kernels/cuda/gdn/CUDAGatedDeltaNetKernels.cu  # GDN recurrence, conv1d, GatedRMSNorm, OutputGate
         kernels/cuda/gemm/CUDAQ8ResidualCorrection.cu # Explicit two-term native Q8 activation projection
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
-        kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
+        kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 primitives, HC, DecodeOutput, DSpark suffix, NextN context
+        kernels/cuda/deepseek4/CUDADeepSeekV4PreAttentionRowsFlow.cu # SM90 multi-row pre-attention dataflow
+        kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.cu # Counted/decode attention, pre-sum, 1-row pre-attention flow
+        kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.cu # Dense TP prefill grid-control selectors
+        kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.cu # Fixed-row cooperative decode ingress
+        kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.cu # Counted/draft/verifier prefill ingress
+        kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.cu # Verifier first-half persistent pre-sum
+        kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttentionProgram.cu # Prefill post-attention & partial projection programs
+        kernels/cuda/deepseek4/CUDADeepSeekV4DraftPostAttention.cu # Static DSpark draft post-attention
+        kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.cu # Decode post-attention & multi-row post host binder
         kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input
         kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence
         kernels/cuda/deepseek4/CUDADeepSeekV4CountedLaunches.cu # One control launch for a chain of counted kernels
@@ -1753,6 +1768,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/NativePartitionPlan.cmake")
 # GPU backends, and standalone core-free unit tests so headers do not drag
 # heavy stdlib or env-parsing implementations into every translation unit.
 add_library(llaminar2_base_utils STATIC
+    collective/NativeCollectiveProcessMemory.cpp
     execution/config/RuntimeConfig.cpp
     tensors/CoherenceAuditLog.cpp
     utils/DebugEnv.cpp
@@ -2007,7 +2023,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/BlockHash.cpp
     execution/prefix_cache/DeviceHotPrefixStorageBackend.cpp
     execution/prefix_cache/DiskPrefixStorageBackend.cpp
+    execution/prefix_cache/PooledPages.cpp
+    execution/prefix_cache/PooledPrefixCache.cpp
+    execution/prefix_cache/PooledPrefixStore.cpp
     execution/prefix_cache/PrefixArchivePersistence.cpp
+    execution/prefix_cache/RetentionOwner.cpp
     execution/PromptEmbeddingAdmission.cpp
     execution/prefix_cache/PrefixCacheCoordinator.cpp
     execution/prefix_cache/PrefixRestoreMetadata.cpp
@@ -2038,6 +2058,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/runner/MTPVerifierForwardExecutor.cpp
     execution/cache/HybridCacheManager.cpp
     execution/compute_stages/stages/KVCacheAppendStage.cpp
+    execution/compute_stages/stages/PooledKVAppendStage.cpp
+    execution/compute_stages/stages/PagedBodyStages.cpp
+    kernels/common/PagedBodyRecorder.cpp
+    execution/compute_stages/stages/PooledKVBlockForward.cpp
     execution/compute_stages/stages/KVCacheGatherStage.cpp
     execution/compute_stages/stages/AttentionComputeStage.cpp
     execution/compute_stages/stages/EmbeddingStage.cpp
@@ -2071,7 +2095,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCPU.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCUDA.cpp
-    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkTargetHost.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp
@@ -2084,9 +2107,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorOverlay.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRuntime.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorPLE.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorServingBodies.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMovement.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorGeneration.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorServingGraphFamily.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorServingMTP.cpp
     execution/local_execution/orchestrators/MTPGraphPolicyScopes.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPPublication.cpp
     execution/local_execution/orchestrators/PipelineDeviceGeneration.cpp
@@ -2104,7 +2129,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/RankOrchestrator.cpp
     execution/local_execution/orchestrators/RankOrchestratorForward.cpp
     execution/local_execution/orchestrators/RankOrchestratorMTP.cpp
-    execution/local_execution/orchestrators/RankOrchestratorSpeculation.cpp
     execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp
     execution/local_execution/orchestrators/RankOrchestratorMovement.cpp
     execution/local_execution/orchestrators/RankOrchestratorConfig.cpp
@@ -2112,6 +2136,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/coherence/CrossDomainTransfer.cpp
     execution/config/HybridPrecisionConfig.cpp
     execution/config/InferenceMode.cpp
+    execution/config/ServingCapacity.cpp
+    execution/config/ServingPoolMemoryDemand.cpp
     execution/local_execution/device/DeviceWorkspaceManager.cpp
     execution/local_execution/device/WorkspaceDescriptor.cpp
     kernels/common/Q8ResidualCorrectionWorkspace.cpp
@@ -2174,6 +2200,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PlanningImmutableLookupWork.cpp
     planning/PlanningForwardStateWork.cpp
     planning/KVCacheMemoryEstimator.cpp
+    kernels/kvcache/KVStorageLayout.cpp
+    kernels/cpu/attention/CPUFP32PagedKVTable.cpp
     planning/PersistentStateMemoryEstimator.cpp
     planning/ActivationMemoryEstimator.cpp
     planning/WorkspaceMemoryEstimator.cpp
@@ -2186,11 +2214,18 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     backends/GPUFlatGraphStructure.cpp
     backends/RetainedParticipantGraphExecutable.cpp
     planning/PhysicalMemoryAuthority.cpp
+    planning/PagedKVPoolGeometry.cpp
+    planning/PagedKVInstancePlan.cpp
+    planning/ServingPoolAgreement.cpp
+    planning/PagedKVInstance.cpp
+    planning/PagedKVInstanceFactory.cpp
+    planning/PhysicalPagePool.cpp
     planning/MemoryPlanner.cpp
     planning/ImmutableRowTablePlacementPlanner.cpp
     planning/ImmutableRowTableAdmissionWire.cpp
     planning/PipelineTransferMemory.cpp
     planning/RankMemoryPlanInputs.cpp
+    planning/GPUServingDeclaration.cpp
     planning/MoEOverlayPlanningInputs.cpp
     planning/MoEOverlayMemoryPlanInputs.cpp
     planning/MoEPipelineMemoryAdmission.cpp
@@ -2247,6 +2282,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/SubcommandRouter.cpp
     app/Splash.cpp
     app/StartupBanner.cpp
+    app/BenchmarkSession.cpp
     app/InferenceRunnerAdapter.cpp
     app/ChatTemplateResolver.cpp
     app/MPIBootstrapPhase.cpp
@@ -2273,6 +2309,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/modes/HttpProcessStats.cpp
     app/modes/HttpPrefixCacheStats.cpp
     app/modes/CompletionMode.cpp
+    app/modes/LocalRequests.cpp
     loaders/DrafterDirectory.cpp
     loaders/ModelLoader.cpp
     loaders/ModelFileScatter.cpp
@@ -2362,6 +2399,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorProjectionLayout.cpp
     execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorGlobalBindings.cpp
     execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.cpp
+    execution/compute_stages/stages/qwen4exp/PooledSparseAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/ServingRowHistoryStage.cpp
     execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.cpp
     execution/compute_stages/stages/qwen4exp/ImmutableLookupStage.cpp
     execution/compute_stages/stages/qwen4exp/Qwen4ExpSparseAttentionBuilder.cpp
@@ -2413,7 +2452,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4SpeculativeAdmission.cpp
     models/deepseek4/DeepSeekV4DSparkCPUGeneration.cpp
     models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.cpp
-    models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp
     models/deepseek4/DeepSeekV4NextNCUDAGraph.cpp
     models/deepseek4/DeepSeekV4DSparkCPUWorkspace.cpp
     models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
@@ -2428,6 +2466,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4PromptImages.cpp
     models/deepseek4/DeepSeekV4GraphConfigBuilder.cpp
     models/deepseek4/DeepSeekV4BufferLayout.cpp
+    models/deepseek4/DeepSeekV4ServingSeats.cpp
+    models/deepseek4/DeepSeekV4ServingRows.cpp
     models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
     models/deepseek4/DeepSeekV4Hyperconnection.cpp
     models/deepseek4/DeepSeekV4Graph.cpp
@@ -2551,6 +2591,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/collective/CollectiveContext.cpp
     # NUMA-aware memory allocation
     memory/NUMAAllocator.cpp
+    memory/FirstTouchBoundary.cpp
     # Buffer harmonization (Phase 1: BufferArena + CoherenceTracker)
     memory/BufferArena.cpp
     memory/CPUTensorStorageDeclaration.cpp
@@ -2593,6 +2634,23 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/runner/ModelContextRetirement.cpp
     execution/runner/ContinuationRequestGroup.cpp
     execution/runner/OrchestrationRunner.cpp
+    execution/serving/ServingRanks.cpp
+    execution/serving/ServingSession.cpp
+    execution/serving/SingleRequestSession.cpp
+    execution/serving/ServingMTPWindow.cpp
+    execution/serving/CPUServingRecurrentStateBank.cpp
+    execution/serving/GPUServingRecurrentStateBank.cpp
+    execution/serving/GPUServingSeatStates.cpp
+    execution/serving/GPUServingCodecTables.cpp
+    execution/serving/GPUServingGeometry.cpp
+    execution/serving/GPUServingPages.cpp
+    execution/serving/GPUServingPooledTier.cpp # RAM and disk below a GPU serving session
+    execution/serving/GPUServingSession.cpp
+    execution/serving/CPUServingStateBank.cpp
+    execution/serving/JoinedServingSeatState.cpp
+    execution/serving/CPUServingMTPState.cpp
+    execution/serving/PooledServingSlotOwner.cpp
+    execution/serving/PooledRecurrentCheckpoints.cpp
     execution/runner/OrchestrationRunnerPrefillAndBatch.cpp
     execution/runner/OrchestrationRunnerMTP.cpp
     execution/runner/OrchestrationRunnerMTPHelpers.cpp
@@ -2776,6 +2834,13 @@ endif()
 # =============================================================================
 # Link GPU Backend Libraries (Phase 3)
 # =============================================================================
+if(UNIX AND NOT APPLE)
+    # The disk tier of the prefix cache recognises its files by the build ID of
+    # the module that holds the core: the shared library, or with a static core
+    # the program. Not every compiler asks the linker for one by default.
+    target_link_options(llaminar2_core PUBLIC "LINKER:--build-id=sha1")
+endif()
+
 if((HAVE_CUDA OR HAVE_ROCM) AND LLAMINAR_SHARED_CORE AND UNIX AND NOT APPLE)
     set(LLAMINAR_FATBIN_LAYOUT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/llaminar-fatbin-layout.lds")
     target_link_options(llaminar2_core PRIVATE "LINKER:-T,${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
@@ -2848,7 +2913,7 @@ if(HAVE_CUDA)
     if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND
         CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90(-real)?(;|$)")
         set(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED ON)
-        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.cu APPEND PROPERTY
             COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE=1)
     endif()
 
@@ -2891,6 +2956,20 @@ if(HAVE_CUDA)
             "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
         target_compile_definitions(cuda_deepseek4_hopper_shared_fp8 PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
         target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_shared_fp8>)
+
+        # Non-RDC owner for grouped post-attention megakernels (zero extern device calls -> no C7509 wgmma serialization).
+        add_library(cuda_deepseek4_hopper_grouped_post OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PostAttentionGroupedHopper.cu)
+        set_target_properties(cuda_deepseek4_hopper_grouped_post PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_grouped_post PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_grouped_post PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(cuda_deepseek4_hopper_grouped_post PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_grouped_post>)
         set(_dsv4_link "${REPO_ROOT}/cmake/LinkHopperFP8.py")
         set_property(TARGET cuda_backend PROPERTY RULE_LAUNCH_LINK "\"${Python3_EXECUTABLE}\" \"${_dsv4_link}\"")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_dsv4_link}")
@@ -2916,7 +2995,9 @@ if(HAVE_CUDA)
         if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
             # The decoded member replaces its three-term Q/P policy; there is
             # no runtime knob. The same build fact is visible to prefix lookup.
-            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+            set_property(SOURCE
+                kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.cu
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
             set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
                 kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu APPEND PROPERTY
@@ -2941,6 +3022,11 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDAWeightPacker.cpp
         kernels/cuda/gemm/CUDAQuantisedGemmKernel.cpp
         kernels/cuda/ops/CUDAOpsKernels.cpp           # RMSNorm, SwiGLU, RoPE, Embedding ITensor implementations
+        kernels/cuda/paged/CUDAPagedBodyRecorder.cpp  # Append and attention of one captured serving body
+        execution/compute_stages/stages/qwen4exp/CUDAPagedSparseAttentionStage.cpp # Paged CUDA QSA stage
+        execution/compute_stages/stages/qwen4exp/CUDAServingPLEStage.cpp # Paged CUDA PLE hash/conv/history stages
+        execution/serving/CUDAServingWindowDevice.cpp # Memory, capture and launch of a serving window
+        execution/serving/CUDAServingWindowGroup.cpp  # The windows of several cards as one
         kernels/cuda/attention/CUDAFlashAttentionKernelT.cpp  # Flash Attention ITensor implementation
         kernels/cuda/moe/CUDAMoEKernel.cpp            # MoE kernel adapter (lifecycle, IQ tables, router gate cache)
         kernels/cuda/moe/CUDAMoEKernelRouting.cpp     # MoE kernel adapter (routing, rebalance, grouping, descriptors)
@@ -3121,6 +3207,22 @@ target_link_libraries(llaminar_mpi_schizo PRIVATE
 set_target_properties(llaminar_mpi_schizo PROPERTIES
     PREFIX "" OUTPUT_NAME mca_schizo_llaminar
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/llaminar_mpi_components")
+# Placement-receipt diagnostics are not part of the installed product.
+# The helper has no OpenMP dependency: it prepares the diagnostic child's
+# environment before that child's OpenMP runtime initializes.
+if(LLAMINAR_BUILD_TESTS)
+    add_library(llaminar_placement_topology STATIC planning/PlacementTopology.cpp)
+    target_compile_features(llaminar_placement_topology PRIVATE cxx_std_20)
+    target_include_directories(llaminar_placement_topology PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(llaminar_placement_topology PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_options(llaminar_placement_topology PRIVATE -fno-openmp)
+
+    add_executable(llaminar_placement_helper planning/PlacementHelper.cpp)
+    target_compile_features(llaminar_placement_helper PRIVATE cxx_std_20)
+    target_link_libraries(llaminar_placement_helper PRIVATE llaminar_placement_topology)
+    target_compile_options(llaminar_placement_helper PRIVATE -fno-openmp)
+endif()
+
 add_library(llaminar_mpi_session_owner STATIC
     utils/MPISessionOwner.cpp utils/NativeCPUPlacement.cpp)
 target_compile_features(llaminar_mpi_session_owner PRIVATE cxx_std_20)

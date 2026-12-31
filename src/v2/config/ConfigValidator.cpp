@@ -16,6 +16,7 @@
 
 #include "config/ConfigValidator.h"
 #include "config/OrchestrationConfig.h"
+#include "execution/config/ServingCapacity.h"
 
 #include <algorithm>
 #include <set>

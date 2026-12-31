@@ -581,23 +581,28 @@ std::string Qwen4ExpAuxiliaryState::appendVerifierPLERetain(ComputeGraph&graph,c
  graph.addNode(name,std::move(stage),params_.device);for(const auto&dependency:dependencies)graph.addDependency(name,dependency);
  return std::move(prior.capability_).retainForPublication(graph,name);
 }
-std::string Qwen4ExpAuxiliaryState::appendAcceptedPLECommit(ComputeGraph &graph,const std::string &prefix,int sequence,
+std::string Qwen4ExpAuxiliaryState::appendPLECommit(ComputeGraph &graph,const std::string &prefix,DeviceId device,const PLEHistory &history,
     Qwen4ExpStageRows rows,Qwen4ExpStageAcceptance acceptance,Qwen4ExpIntInput candidateTokens,
-    Qwen4ExpFloatBinding candidateNormalized,const std::vector<std::string> &dependencies)const
+    Qwen4ExpFloatBinding candidateNormalized,const std::vector<std::string> &dependencies)
 {
-    const auto &history=ple(sequence);
     require(!prefix.empty() && !dependencies.empty(),"QFN lexical accepted publication requires exact producer edges");
     const auto conv=prefix+"ple_commit_convolution",tokens=prefix+"ple_commit_tokens",promote=prefix+"ple_promote";
     for(const auto &name : {conv,tokens,promote})require(!graph.getNode(name),"QFN lexical publication node identity collides");
     for(const auto &dependency : dependencies)require(graph.getNode(dependency),"QFN lexical publication is missing a producer");
-    auto convStage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{.device_id=params_.device,.rows=rows,
+    auto convStage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{.device_id=device,.rows=rows,
         .operation=Qwen4ExpPrimitiveStage::CommitConvHistory{history.channels,acceptance,history.acceptedConvolution,candidateNormalized,history.nextConvolution}});
-    auto tokenStage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{.device_id=params_.device,.rows=rows,
+    auto tokenStage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{.device_id=device,.rows=rows,
         .operation=Qwen4ExpPrimitiveStage::CommitTokenHistory{acceptance,history.acceptedTokens,candidateTokens,history.nextTokens}});
-    auto promotion=std::make_unique<PLEPromotion>(params_.device,history);
-    graph.addNode(conv,std::move(convStage),params_.device);graph.addNode(tokens,std::move(tokenStage),params_.device);
-    graph.addNode(promote,std::move(promotion),params_.device);
+    auto promotion=std::make_unique<PLEPromotion>(device,history);
+    graph.addNode(conv,std::move(convStage),device);graph.addNode(tokens,std::move(tokenStage),device);
+    graph.addNode(promote,std::move(promotion),device);
     for(const auto &dependency : dependencies) {graph.addDependency(conv,dependency);graph.addDependency(tokens,dependency);}
     graph.addDependency(promote,conv);graph.addDependency(promote,tokens);return promote;
+}
+std::string Qwen4ExpAuxiliaryState::appendAcceptedPLECommit(ComputeGraph &graph,const std::string &prefix,int sequence,
+    Qwen4ExpStageRows rows,Qwen4ExpStageAcceptance acceptance,Qwen4ExpIntInput candidateTokens,
+    Qwen4ExpFloatBinding candidateNormalized,const std::vector<std::string> &dependencies)const
+{
+    return appendPLECommit(graph,prefix,params_.device,ple(sequence),rows,acceptance,candidateTokens,candidateNormalized,dependencies);
 }
 } // namespace llaminar2

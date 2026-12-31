@@ -21,7 +21,12 @@
 #include "execution/moe/MoEOverlayHostServiceContract.h"
 #include "backends/NativeOrderingEventGroup.h"
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
+#include "planning/GPUServingDeclaration.h"
 #include "planning/MemoryPlanner.h"
+#include "planning/LMHeadShadowAdmission.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingSeatStates.h"
+#include "kernels/common/ServingStepRules.h"
 #include "planning/PlanningNativeContextEvidence.h"
 #include "execution/local_execution/orchestrators/PipelineMaintenanceAdmission.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
@@ -43,7 +48,12 @@
 #include "execution/moe/MoEProjectionArenaGeometry.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/KVCacheMemoryEstimator.h"
+#include "planning/PagedKVInstancePlan.h"
+#include "execution/serving/CPUServingMTPState.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "execution/serving/CPUServingStateBank.h"
 #include "planning/PersistentStateMemoryEstimator.h"
+#include "models/ModelCapabilities.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/CollectiveMemoryEstimator.h"
 #include "planning/WorkspaceMemoryEstimator.h"
@@ -69,9 +79,15 @@
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
+#include "execution/serving/PooledRecurrentCheckpoints.h"
+#include "memory/CPUStorageRoot.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
+#include "kernels/deepseek4/DeepSeekV4SharedFP8Geometry.h"
+#include "models/deepseek4/DeepSeekV4ImagePreprocess.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
@@ -86,6 +102,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <limits>
+#include <numeric>
 #include <set>
 
 namespace llaminar2
@@ -723,6 +740,30 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
         throw std::invalid_argument("Fixed head lookup requires actual homogeneous full-main native rank-local GPU TP degree2/4/8");
     return p;
 }
+/** @return BodyLimits::counted_pieces for this model. The prompt kernels of DeepSeek-V4 read their number of rows; the smallest has one tile of them. */
+std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile) { return profile.deepseek_v4 ? deepseek4::SharedFP8Geometry::tileRows : 0u; }
+/** @return Decode rows that the GPU kernels of the model take in one launch. */
+std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
+{
+    return gpuServingKernelRows(profile);
+}
+/** @return Rows of the largest body of a GPU serving session for several requests. */
+std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const GPUServingRequest &request)
+{
+    GPUServingGeometry geometry;
+    geometry.most_body_rows = servingKernelRows(profile);
+    geometry.seats = static_cast<std::uint32_t>(request.seats);
+    geometry.most_drafts = static_cast<std::uint32_t>(request.drafts);
+    return geometry.mostRows();
+}
+/** @brief Hidden rows of a pooled MTP server that wait for the token after them. */
+CPUServingMTPGeometry servingMTPState(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
+{
+    return {.seats = cfg.batch_size, .verifier_rows = cfg.packed_cpu_serving_request->mtp_verifier_rows,
+        .residual_width = profile.flash_next ? static_cast<int>(profile.flash_next->residual_width) : profile.d_model,
+        .origin = profile.flash_next ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly};
+}
+
 /** @return Same resident graph row capacity used by the complete device plan. */
 int ngramActivationRows(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
@@ -823,6 +864,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .batch_size = cfg.batch_size,
             .resident_graph_rows = ngramActivationRows(profile, cfg),
             .context_tokens = cfg.max_seq_len > 0 ? cfg.max_seq_len : profile.max_seq_len,
+            .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (profile.deepseek_v4 || profile.flash_next)),
             .local_d_ff = dff,
             .local_n_heads = heads,
             .local_n_kv_heads = kv,
@@ -840,6 +882,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .gpu_expert_intermediate_tiling = cfg.gpu_expert_intermediate_tiling,
             .routed_projection_workspace = cfg.routed_projection_workspace,
             .mtp_target_query_rows = cfg.mtp_target_query_rows,
+            .serving_pair_rows = cfg.gpu_serving_request && cfg.gpu_serving_request->drafts ? static_cast<int>(cfg.gpu_serving_request->geometry.chunk_tokens) : 0,
             .retained_mtp_candidate_rows = cfg.mtp_enabled ? cfg.mtp_target_query_rows : 0,
             .mtp_terminal_logits_layout =
                 replicated ? MTPTerminalLogitsLayout::FullVocabularyPerParticipant
@@ -1068,6 +1111,7 @@ struct MemoryPlanner::SharedOwnerIdentities
 {
     std::set<std::tuple<int,std::string,RetainedHostServiceRole>> host_service_instances; ///< Typed physical instance identities, never capacity counters.
     std::set<std::tuple<int,DeviceType,int>> planning_native_contexts; ///< Immutable original endpoint identity only.
+    std::set<std::tuple<int,DeviceType,int>> native_collective_devices; ///< Cards whose collective library is already in the plan.
     std::set<const PhysicalMemoryAuthority*> native_context_sources; ///< Immutable source identity deduplication, never another capacity ledger.
     std::map<std::pair<int,DeviceId>,size_t> native_weight_source_windows; ///< One immutable serialized source-window maximum per original CPU allocator.
     std::set<std::pair<int, std::string>> prefix_archives;
@@ -1088,6 +1132,97 @@ struct MemoryPlanner::SharedOwnerIdentities
  * The set records object identity, never byte capacity or live allocation state.
  * Only MemoryPlanner owns its lifetime and no caller can reset it between groups.
  */
+PagedKVInstancePlan MemoryPlanner::planGPUServingLowerTier(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg, const GPUServingGeometry &session,
+    KVStorageFormat format, int context, MemoryPlan &result)
+{
+    if (!cfg.associated_host_memory) throw std::logic_error("RAM below a GPU serving session needs the memory of its host");
+    const auto &resource = *cfg.associated_host_memory;
+    const auto &request = *cfg.gpu_serving_request;
+    auto host = std::ranges::find_if(result.devices, [&](const DeviceMemoryPlan &row) { return row.bom().resource().sameAllocator(resource); });
+    PhysicalMemoryBOMBuilder mandatory = host == result.devices.end() ? PhysicalMemoryBOMBuilder(resource) : PhysicalMemoryBOMBuilder(host->bom());
+    // Pinned memory of each card for one copy in each direction: pages, recurrent state and logits.
+    const std::size_t logits = profile.vocab_size * sizeof(float), state_bytes = session.cards * session.state_bytes;
+    const std::size_t copy = session.staging_pages * session.pages.frame_bytes + (session.state_bytes + 255u) / 256u * 256u + logits;
+    // A group puts the parts of its cards together, so that the tier sees one page.
+    const std::size_t joined = session.cards > 1u ? session.cards * (session.staging_pages * session.pages.frame_bytes + session.state_bytes) + logits : 0u;
+    mandatory.add(PhysicalMemoryOwner::PrefixArchiveStaging, 2 * session.cards * copy + joined);
+    const auto before = mandatory.build();
+
+    auto limits = *request.lower_tier;
+    const auto host_ngram_reserve = [&]() -> std::size_t {
+        std::size_t reserve = cfg.post_plan_host_admission_reserve_bytes;
+        if (ownsNgramLookup(profile, cfg) && !cfg.ngram_table_placement)
+        {
+            const ImmutableRowTablePolicy ngram_pol =
+                cfg.ngram_execution_policy.value_or(ImmutableRowTablePolicy{});
+            std::optional<ImmutableRowStorage> host_storage;
+            switch (ngram_pol.storage)
+            {
+            case ImmutableRowStoragePreference::Automatic:
+            case ImmutableRowStoragePreference::MemoryMapped:
+                host_storage = ImmutableRowStorage::MemoryMapped;
+                break;
+            case ImmutableRowStoragePreference::RAM:
+                host_storage = ImmutableRowStorage::RAM;
+                break;
+            case ImmutableRowStoragePreference::VRAM:
+            case ImmutableRowStoragePreference::HostAdaptiveRAMSSD:
+            case ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD:
+                break;
+            }
+            if (host_storage)
+            {
+                const auto concrete = ImmutableRowTableStoragePolicy::forStorage(
+                    *host_storage, ngram_pol.window_bytes, ngram_pol.window_count);
+                reserve = checkedAdd(reserve,
+                    ImmutableRowTable::physicalBytesForNativeExtent(ngramExtent(profile).nativeBytes(), concrete),
+                    "GPU serving lower-tier host ngram reserve");
+            }
+        }
+        return reserve;
+    }();
+    const std::size_t raw_remaining = before.remainingBytes();
+    const std::size_t remaining = raw_remaining > host_ngram_reserve ? (raw_remaining - host_ngram_reserve) : 0u;
+    const std::size_t budget = limits.pool_cap_bytes ? std::min(limits.pool_cap_bytes, remaining) : remaining;
+    const std::size_t seats = session.seats, records = seats + limits.idle_prefixes;
+    const bool terminal = cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On;
+    const std::size_t terminal_rows = terminal ? std::min(records, seats + budget / 64 / logits) : 0u;
+    // As in the CPU pool, saved states take a quarter of the budget. Requests that are suspended or start need two for each seat.
+    std::size_t images = 0;
+    if (state_bytes)
+    {
+        const PooledCheckpointPolicy policy{request.geometry.page_tokens, terminal, false};
+        images = std::max(2 * seats + 1, std::min(records * policy.imagesPerRecord(context), budget / 4 / state_bytes));
+    }
+    const auto root = [&](std::size_t floats) { return floats ? CPUStorageRoot<float>(floats, PhysicalMemoryOwner::PrefixHostTier, resource.device).physicalBytes() : 0u; };
+    const std::size_t kept = root(terminal_rows * profile.vocab_size) + root(images * (state_bytes / sizeof(float)));
+    if (kept >= budget)
+        throw PhysicalMemoryCapacityExhausted("The RAM of the prefix cache (" + std::to_string(budget >> 20) + " MiB) cannot hold the recurrent states and logits of " +
+            std::to_string(seats) + " requests (" + std::to_string(kept >> 20) + " MiB); raise --prefix-cache-ram-budget-mb, lower --parallel, or use --prefix-cache-storage device");
+    if (limits.pool_cap_bytes || host_ngram_reserve) limits.pool_cap_bytes = budget - kept;
+    PhysicalMemoryBOMBuilder with_states(before);
+    if (kept) with_states.add(PhysicalMemoryOwner::PrefixHostTier, kept);
+
+    // The sections of a page are those of the GPU, so that a page is the same wherever it lies.
+    ServingPageContent content;
+    content.format = format;
+    for (const auto &section : session.joinedPages().sections)
+        content.main.push_back({.row_bytes = section.row_bytes, .lead_bytes = section.lead_bytes, .row_tokens = static_cast<int>(section.row_tokens)});
+    auto roles = planPackedCPUServing(with_states.build(), limits, request.geometry, static_cast<int>(seats), context, content);
+    if (!roles)
+        throw PhysicalMemoryCapacityExhausted("RAM cannot hold the KV pages of one request with a full context beside the prefix cache; raise --prefix-cache-ram-budget-mb "
+            "or use --prefix-cache-storage device");
+    auto &pool = roles->main;
+    pool.terminal_rows = terminal_rows;
+    pool.recurrent_checkpoint_images = images;
+    pool.recurrent_image_bytes = state_bytes;
+    pool.retained_state_bytes = kept;
+    with_states.add(PhysicalMemoryOwner::KVCache, pool.total_bytes);
+    DeviceMemoryPlan complete(with_states.build(), context, 1);
+    if (host == result.devices.end()) result.devices.push_back(std::move(complete)); else *host = std::move(complete);
+    return std::move(pool);
+}
+
 MemoryPlan MemoryPlanner::planOwnerGroup(
     const ModelMemoryProfile& profile,
     const std::vector<DevicePlanConfig>& device_configs,
@@ -1095,6 +1230,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
 {
     MemoryPlan result;
     result.devices.reserve(device_configs.size());
+    std::vector<std::pair<int, int>> packed_heads_per_device(device_configs.size(), {0, 0}); ///< (main_kv_heads, mtp_kv_heads) per packed CPU participant.
+    std::optional<GPUServingAttention> gpu_serving_attention; ///< What the pages of a serving session on a GPU hold.
+    std::optional<ModelServingState> gpu_serving_own_state;   ///< Instead of it, for a model that keeps its attention state itself.
+    GPUServingSparseSeatState gpu_sparse_seat_state{};        ///< Sparse QSA/PLE per-seat state (Qwen4Exp) alongside GDN.
+    int gpu_serving_cards = 0;                                ///< Participants of the session; each has the same share of every layer.
+    std::size_t gpu_seat_state_bytes = 0;                     ///< Recurrent state of one of its seats, in one image.
+    int gpu_seat_state_layers = 0;
     auto &accounted_prefix_archives = shared.prefix_archives;
 
     struct PendingCpuSsdCache
@@ -1128,7 +1270,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 throw std::invalid_argument("Planning native birth requires original host and no duplicate live source");
             if(shared.planning_native_contexts.emplace(cfg.world_rank,cfg.device.type,cfg.device.ordinal).second){
                 const std::array keys{*cfg.planning_native_context_birth};
-                const std::array resources{PhysicalMemoryResource{cfg.world_rank,cfg.device,cfg.device_total_bytes,cfg.device_free_bytes}};
+                const std::array resources{cfg.deviceResource()};
                 native_context_bom=planningNativeContextBOM(keys,*cfg.associated_host_memory,resources);
             }
         }
@@ -1679,11 +1821,28 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 throw std::invalid_argument("Captured prefill program roster has invalid or overflowing native-owner quantity");
             const std::size_t prefill_executable_count = prefill_roster_count *
                 cfg.captured_serving_graphs.sparse_query_program_count;
-            const std::size_t executable_count = checkedAdd(
+            // A serving session captures one body for each number of requests and each size of a prompt piece. The
+            // window holds all of them once more, which is as much as each body has.
+            const auto serving_bodies = [&](auto count) -> std::size_t {
+                const auto &request = *cfg.gpu_serving_request;
+                const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts) ? static_cast<std::uint32_t>(request.drafts) : 0u;
+                const std::uint32_t batched_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
+                return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile), block_drafts, batched_block},
+                    static_cast<std::uint32_t>(request.drafts));
+            };
+            const std::size_t executable_count = cfg.gpu_serving_request
+                ? serving_bodies(serving_step::modelBodyCount)
+                : checkedAdd(
                 prefill_executable_count,
                 cfg.captured_serving_graphs.fixed_executable_count,
                 "captured serving graph executable count");
-            auto graph_owners = cfg.captured_serving_graphs.mtp_graph_owners;
+            // Bodies of the predictor have one layer, at most a few dozen kernels.
+            const std::size_t predictor_executables = cfg.gpu_serving_request ? serving_bodies(serving_step::bodyCount) - executable_count : 0u;
+            // The window of a serving session drafts and verifies itself. It has none of the MTP graphs of the ring.
+            auto graph_owners = cfg.gpu_serving_request
+                ? MTPGraphOwnerPlan(MTPRuntimeConfig{}, expected_family, cfg.captured_serving_graphs.generation_parent_role)
+                : cfg.captured_serving_graphs.mtp_graph_owners;
             if (cfg.native_pipeline_maintenance_budget && graph_owners.ownsControllerExecutables())
                 graph_owners = graph_owners.withVerifierPreparationTopology(MTPGraphOwnerPlan::VerifierPreparationTopology::NativePipelineMaintenance);
             CapturedCUDAArrivalOwnerInventory arrival;
@@ -1727,22 +1886,48 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             if (cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels &&
                 profile.flash_next.has_value() && cfg.total_shards == 1)
             {
-                // Single-GPU CUDA QFN executes all main forwards in persistent
-                // megakernels (capture-enforced as BoundedMegakernel by
-                // Qwen4ExpGraph) and 1L MTP sidecars as BoundedFlatHelper
-                // (capture-enforced by Qwen4ExpPredictorGraph).
-                const std::size_t micro_helper_slots = exec_inventory.bounded_helper_executable_count;
-                const std::size_t sidecar_slots = graph_owners.sidecarGraphSlots();
-                if (exec_inventory.auxiliary_executable_count >= sidecar_slots)
+                if (cfg.gpu_serving_request)
                 {
-                    exec_inventory.auxiliary_executable_count -= sidecar_slots;
-                    exec_inventory.bounded_helper_executable_count += sidecar_slots;
+                    // Single-GPU CUDA QFN paged serving executes decode and small prompt
+                    // bodies (<= servingKernelRows) in persistent megakernels
+                    // (BoundedMegakernel, 4 MiB/slot) and 1L MTP predictor bodies as
+                    // BoundedFlatHelper (2 MiB/slot). Large chunked-prefill piece bodies
+                    // (> servingKernelRows, source + window copy) and the serving window
+                    // parent/auxiliary slots remain General (22 MiB/slot).
+                    std::size_t large_prefill_pieces = 0u;
+                    const std::uint32_t kernel_rows = servingKernelRows(profile);
+                    const std::uint32_t min_piece = std::max<std::uint32_t>(2u, servingCountedPieces(profile));
+                    for (std::uint32_t rows = min_piece;
+                         rows <= static_cast<std::uint32_t>(cfg.gpu_serving_request->geometry.chunk_tokens);
+                         rows *= 2u)
+                    {
+                        if (rows > kernel_rows) ++large_prefill_pieces;
+                    }
+                    const std::size_t general_model_slots =
+                        std::min(exec_inventory.model_graph_identity_count, 2u * large_prefill_pieces);
+                    exec_inventory.bounded_megakernel_executable_count =
+                        exec_inventory.model_graph_identity_count - general_model_slots;
                 }
-                exec_inventory.bounded_micro_helper_executable_count = micro_helper_slots;
-                exec_inventory.bounded_megakernel_executable_count =
-                    exec_inventory.model_graph_identity_count * exec_inventory.model_graph_topology_variant_count +
-                    exec_inventory.auxiliary_executable_count;
+                else
+                {
+                    // Single-GPU CUDA QFN executes all main forwards in persistent
+                    // megakernels (capture-enforced as BoundedMegakernel by
+                    // Qwen4ExpGraph) and 1L MTP sidecars as BoundedFlatHelper
+                    // (capture-enforced by Qwen4ExpPredictorGraph).
+                    const std::size_t micro_helper_slots = exec_inventory.bounded_helper_executable_count;
+                    const std::size_t sidecar_slots = graph_owners.sidecarGraphSlots();
+                    if (exec_inventory.auxiliary_executable_count >= sidecar_slots)
+                    {
+                        exec_inventory.auxiliary_executable_count -= sidecar_slots;
+                        exec_inventory.bounded_helper_executable_count += sidecar_slots;
+                    }
+                    exec_inventory.bounded_micro_helper_executable_count = micro_helper_slots;
+                    exec_inventory.bounded_megakernel_executable_count =
+                        exec_inventory.model_graph_identity_count * exec_inventory.model_graph_topology_variant_count +
+                        exec_inventory.auxiliary_executable_count;
+                }
             }
+            exec_inventory.bounded_helper_executable_count += predictor_executables;
             captured_graph_bytes =
                 estimateCapturedGraphExecutableBytes(
                     cfg.device,
@@ -1792,7 +1977,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             cfg.first_layer <= main_layer_count - 1 &&
             last_layer >= main_layer_count - 1;
         const auto mtp_state_role = resolveMTPStateRole(
-            cfg.mtp_enabled, owns_terminal_main_layer);
+            cfg.mtp_enabled && !cfg.gpu_serving_request, owns_terminal_main_layer);
         const auto terminal_logits_collective =
             cfg.terminalLogitsCollective(owns_terminal_main_layer);
         if (owns_terminal_main_layer && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph)
@@ -2157,6 +2342,123 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             sequence_metadata_bytes =
                 persistent_state.sequence_metadata_bytes;
 
+            if (cfg.packed_cpu_serving_request)
+            {
+                const auto format = parseKVStorageFormat(cfg.kv_precision);
+                const int mtp_verifier_rows = cfg.packed_cpu_serving_request->mtp_verifier_rows;
+                // Pooled MTP: one learned predictor with one attention layer
+                // (its shifted page class).
+                const bool pooled_mtp = mtp_verifier_rows > 0;
+                if (!cfg.device.is_cpu() ||
+                    format == KVStorageFormat::BF16 ||
+                    cfg.mtp_enabled != pooled_mtp ||
+                    // A pipeline stage has pages for K and V of its layers. It has no other state yet.
+                    ((cfg.first_layer != 0 || last_layer != profile.mainLayerCount() - 1) &&
+                        (pooled_mtp || profile.servingState() || profile.sparseServingState())) ||
+                    (pooled_mtp && (persistent_state.mtp_full_attention_layers != 1 ||
+                                    (cfg.total_shards == 1 && mtp_local_kv_heads != profile.n_kv_heads))) ||
+                    (persistent_state.main_full_attention_layers <= 0 && !profile.servingState()) ||
+                    !modelCapabilitiesOf(profile.architecture).packed_cpu_kv ||
+                    (cfg.total_shards == 1 && local_kv_heads != profile.n_kv_heads))
+                    throw std::invalid_argument("Packed CPU serving plan differs from the geometry of its participant");
+                const std::size_t cfg_index = static_cast<std::size_t>(&cfg - device_configs.data());
+                packed_heads_per_device[cfg_index] = {local_kv_heads, mtp_local_kv_heads};
+                // No ring placeholder: the packed owner is sized once all mandatory
+                // host services and the response pool have reached the same physical BOM.
+                // A hybrid model keeps its recurrent line, with one local GDN payload
+                // per seat: the serving recurrent bank claims exactly those bytes,
+                // outside the adaptively sized page pool.
+                // Routed-expert weights and MoE workspaces keep their own lines
+                // for these seats; only KV moves into the pool.
+                kv_cache_bytes = 0;
+                sequence_metadata_bytes = 0;
+                const auto own_state = profile.servingState();
+                live_recurrent_state_bytes = own_state && !own_state->regions.empty()
+                    ? CPUServingStateBank::physicalBytes(own_state->regions, cfg.batch_size)
+                    : checkedMultiply(live_recurrent_state_bytes, static_cast<std::size_t>(cfg.batch_size),
+                                      "recurrent state of the serving seats");
+                // Pooled MTP keeps no ring rollback sets: rejected verifier rows
+                // are never published, and its only rollback state is the
+                // request-owned bank of pending main hidden rows, claimed on
+                // this same line.
+                if (pooled_mtp) checkpoint_state_bytes = servingMTPState(profile, cfg).physicalBytes();
+            }
+            if (const auto &serving = cfg.gpu_serving_request)
+            {
+                auto own = [&]() -> std::optional<ModelServingState> {
+                    if (!profile.deepseek_v4) return std::nullopt;
+                    auto geom = profile.deepseek_v4->withIndexerStorage(
+                        deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic));
+                    if (cfg.dspark_cuda && serving->drafts)
+                    {
+                        const auto &m = cfg.dspark_cuda->weights().manifest();
+                        const std::size_t ringBytes = m.method() == DrafterMethod::LearnedNextN
+                            ? m.contextLayout().ringBytes() : m.contextLayout().stageBytes();
+                        geom = geom.withDrafterRings(static_cast<std::uint32_t>(m.stages()), ringBytes);
+                    }
+                    return geom.servingState();
+                }();
+                const int cards = static_cast<int>(device_configs.size());
+                if (!cfg.device.is_cuda() || cfg.packed_cpu_serving_request || cfg.batch_size != 1 || cfg.total_shards != cards || (cards > 1 && !own) ||
+                    (own ? static_cast<bool>(cfg.dspark_cuda) != (serving->drafts > 0) : cfg.mtp_enabled < (serving->drafts > 0)) ||
+                    serving->seats <= 0 || cfg.first_layer != 0 || last_layer != profile.mainLayerCount() - 1 ||
+                    (own ? cards < 2 || !modelCapabilitiesOf(profile.architecture).paged_gpu_group : persistent_state.main_full_attention_layers <= 0 || !modelCapabilitiesOf(profile.architecture).paged_gpu_kv))
+                    throw std::invalid_argument("The serving pool of a GPU differs from the geometry of its participant");
+                ++gpu_serving_cards;
+                if (own)
+                {
+                    // Every card keeps the whole attention state: the shards of a layer read the same rows.
+                    live_recurrent_state_bytes = GPUServingRegionBank::physicalBytes(own->regions, serving->seats);
+                    gpu_seat_state_bytes = std::accumulate(own->regions.begin(), own->regions.end(), std::size_t{0}) * sizeof(float);
+                    gpu_serving_own_state = std::move(own);
+                    kv_cache_bytes = 0;
+                    sequence_metadata_bytes = 0;
+                }
+                else
+                {
+                // The pages take what is left after every mandatory line, see below. Recurrent state has a fixed size per seat.
+                gpu_serving_attention = {
+                    .family = persistent_state.live_recurrent_state_bytes ? KVCacheFamily::Hybrid : KVCacheFamily::AttentionOnly,
+                    .format = parseKVStorageFormat(cfg.kv_precision), .layers = persistent_state.main_full_attention_layers,
+                    .query_heads = local_query_heads, .kv_heads = local_kv_heads, .head_dim = profile.head_dim,
+                    .predictor_layers = serving->drafts ? 1 : 0,
+                    .sparse_index = profile.sparseServingState() ? std::optional{profile.sparseServingState()->index} : std::nullopt};
+                kv_cache_bytes = 0;
+                sequence_metadata_bytes = 0;
+                gpu_seat_state_layers = persistent_state.main_gdn_layers;
+                gpu_seat_state_bytes = gpu_seat_state_layers ? persistent_state.prefix_hybrid_device_state_bytes : 0u;
+                live_recurrent_state_bytes = checkedMultiply(live_recurrent_state_bytes, static_cast<std::size_t>(serving->seats),
+                    "recurrent state of the serving seats");
+                gpu_sparse_seat_state = {};
+                if (profile.flash_next)
+                {
+                    const auto &fn = *profile.flash_next;
+                    gpu_sparse_seat_state.sparse_layers = static_cast<int>(std::ranges::count_if(
+                        fn.sparse_decoder_layers,
+                        [&](auto layer) { return static_cast<int>(layer) < profile.mainLayerCount(); }));
+                    gpu_sparse_seat_state.pool_size = static_cast<int>(fn.compression_ratio);
+                    gpu_sparse_seat_state.index_dim = 128;
+                    gpu_sparse_seat_state.residual_width = static_cast<int>(fn.residual_width);
+                    gpu_sparse_seat_state.ple_conv_history = static_cast<int>(fn.ple_convolution_history);
+                    gpu_sparse_seat_state.ple_token_history = static_cast<int>(fn.ple_hash_history_tokens);
+                    gpu_seat_state_bytes += gpu_sparse_seat_state.seatBytes();
+                    live_recurrent_state_bytes += GPUServingRecurrentStateBank::sparseBytes(serving->seats, gpu_sparse_seat_state);
+                }
+                if (serving->drafts)
+                {
+                    if (!gpu_seat_state_layers) throw std::invalid_argument("The predictor of a model without recurrent state has no serving bodies on a GPU");
+                    // The predictor has one attention layer. Its rows are one more section of each page, and the hidden row before the next token belongs to the state of a seat.
+                    const int hidden_w = profile.flash_next ? static_cast<int>(profile.flash_next->residual_width) : profile.d_model;
+                    gpu_serving_attention->layers += 1;
+                    gpu_seat_state_bytes += static_cast<std::size_t>(hidden_w) * sizeof(float);
+                    const auto geometry = HybridGDNStateGeometry::resolve(profile.n_heads, 0, local_query_heads, profile.gdn_group_count, profile.gdn_time_step_rank,
+                        profile.gdn_state_size, profile.gdn_inner_size, profile.gdn_conv_kernel_size);
+                    live_recurrent_state_bytes += GPUServingRecurrentStateBank::draftBytes(geometry, gpu_seat_state_layers, profile.gdn_conv_kernel_size, serving->seats,
+                        {.hidden_width = hidden_w, .rows = static_cast<int>(servingBodyRows(profile, *serving))}, gpu_sparse_seat_state);
+                }
+                }
+            }
+
             /*
              * Prefix restore owns a second, concurrent GPU memory surface:
              * one native K/V archive slot per cache family, the serialized
@@ -2174,11 +2476,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 persistent_state.main_full_attention_layers > 0 ||
                 persistent_state.main_gdn_layers > 0 ||
                 persistent_state.main_model_owned_layers > 0;
+            // A serving session keeps its prefixes in its own pages, and prices them and the tiers below them further down.
             const bool prefix_enabled =
                 cfg.device.is_gpu() &&
+                !cfg.gpu_serving_request &&
                 cfg.prefix_cache.enabled &&
-                cfg.prefix_cache.storage_mode !=
-                    PrefixCacheStorageMode::Disabled &&
                 cfg.prefix_cache.storage_mode !=
                     PrefixCacheStorageMode::Device &&
                 has_prefix_main_state;
@@ -2356,10 +2658,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     }
                 }
             }
+            else if (cfg.packed_cpu_serving_request || cfg.gpu_serving_request)
+            {
+                // The packed owner prices its retained rows, images and pages
+                // together below, after every mandatory line is known.
+            }
             else if (
                 cfg.device.is_cpu() && cfg.prefix_cache.enabled &&
-                cfg.prefix_cache.storage_mode !=
-                    PrefixCacheStorageMode::Disabled &&
                 has_prefix_main_state)
             {
                 /*
@@ -2419,6 +2724,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             if (cfg.local_pipeline_backend.has_value())
                 collective_bytes += CollectiveMemoryEstimator::nativePipelineBoundaryBytes(*cfg.local_pipeline_backend);
         }
+        // Also without a communicator: the library keeps memory for the process after the last one is gone.
+        if (cfg.native_collective_bytes &&
+            shared.native_collective_devices.emplace(cfg.world_rank, cfg.device.type, cfg.device.ordinal).second)
+            collective_bytes = checkedAdd(collective_bytes, cfg.native_collective_bytes, "native collective library memory");
 
         // Activation estimation
         int local_n_heads = cfg.tensor_parallel_assignment.has_value()
@@ -2466,6 +2775,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 activation_bytes = checkedAdd(activation_bytes, paired->arena().activationBytes(),
                     "DeepSeek-V4 DSpark CPU canonical activation roots");
             }
+            if (cfg.gpu_serving_request && profile.deepseek_v4)
+                activation_bytes = checkedAdd(activation_bytes, deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4,
+                    {.device = cfg.device, .rows = static_cast<int>(servingBodyRows(profile, *cfg.gpu_serving_request)), .context = max_seq,
+                        .cards = cfg.total_shards, .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic})->bytes(),
+                    "rows of several serving requests");
             if (const auto &paired = cfg.dspark_cuda)
                 activation_bytes = checkedAdd(activation_bytes, paired->activationBytes(),
                     "DeepSeek-V4 DSpark CUDA canonical activation roots");
@@ -2530,7 +2844,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const bool owns_gdn = std::any_of(profile.tensors.begin(), profile.tensors.end(),
                 [&](const auto &tensor) { return tensor.layer_index >= cfg.first_layer &&
                     tensor.layer_index <= last_layer && tensor.name.ends_with(".ssm_out.weight"); });
-            if (cfg.device.is_gpu() && cfg.mtp_enabled && owns_gdn)
+            if (cfg.device.is_gpu() && cfg.mtp_enabled && !cfg.gpu_serving_request && owns_gdn)
             {
                 const int head_start = replicated_dense_decode ? 0 :
                     cfg.tensor_parallel_assignment ? cfg.tensor_parallel_assignment->head_start : cfg.shard_index * local_n_heads;
@@ -2608,6 +2922,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         cfg.mtp_enabled
                             ? cfg.mtp_target_query_rows
                             : 0,
+                    .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (profile.deepseek_v4 || profile.flash_next)),
+                    .seat_recurrent_state = cfg.gpu_serving_request.has_value(),
                     .generation_request_capacity = cfg.generation_request_capacity,
                     .gpu_gdn_retention = gdn_retained,
                     .mtp_dense_layout = cfg.mtp_enabled && profile.flash_next_predictor
@@ -2991,15 +3307,18 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     : 0u)
             .add(
                 PhysicalMemoryOwner::NativeGraphExecutable,
-                checkedAdd(checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes, "native lookup terminal close executable"),
-                    cfg.dspark_cuda ? cfg.dspark_cuda->driverReserveBytes() : 0u, "DeepSeek-V4 speculation driver reserve"))
+                checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes, "native lookup terminal close executable"))
             .add(
                 PhysicalMemoryOwner::GraphSnapshotArena,
                 graph_snapshot_bytes)
             .add(PhysicalMemoryOwner::LocalCollective, collective_bytes)
             .add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_device_bytes)
-            .add(PhysicalMemoryOwner::ActivationArena, checkedAdd(activation_bytes,
-                immutable_lookup_arena_bytes,"mandatory lookup execution arena"))
+            .add(PhysicalMemoryOwner::ActivationArena, checkedAdd(checkedAdd(activation_bytes,
+                immutable_lookup_arena_bytes,"mandatory lookup execution arena"),
+                // The logits of a body for several requests.
+                cfg.gpu_serving_request ? checkedMultiply(checkedMultiply(static_cast<std::size_t>(servingBodyRows(profile, *cfg.gpu_serving_request)),
+                    static_cast<std::size_t>(profile.vocab_size), "logits of the serving seats"), sizeof(float), "logits of the serving seats") : 0u,
+                "logits of the serving seats"))
             .add(
                 PhysicalMemoryOwner::ExecutionWorkspace,
                 workspace_bytes,
@@ -3009,6 +3328,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.device.is_gpu()
                     ? cfg.weight_load_staging.device_bytes
                     : native_weight_source_staging_bytes);
+        // SERVING POOL: the CPU device BOM is the rank-local host BOM; admit the
+        // owner line exactly once (the designated config carries the demand).
+        if (cfg.device.is_cpu() && cfg.serving_pool_demand_bytes)
+            bom_builder.add(PhysicalMemoryOwner::ServingResponsePool,
+                            *cfg.serving_pool_demand_bytes);
         auto owned_bom = bom_builder.build();
         if (const auto &paired = cfg.dspark_cpu)
         {
@@ -3186,7 +3510,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
              cfg.weight_load_staging.host_bytes != 0u || pipeline_host_bytes != 0u ||
              (native_table_bytes != 0u && !native_ngram_lookup) || immutable_lookup_host_bytes != 0u ||
              mixed_source_table || mixed_source_staging ||
-             (cfg.rank_ordered_resources && cfg.rank_ordered_resources->hostBytes())))
+             (cfg.rank_ordered_resources && cfg.rank_ordered_resources->hostBytes()) ||
+             cfg.serving_pool_demand_bytes.has_value()))
         {
             if (!cfg.associated_host_memory.has_value() ||
                 !cfg.associated_host_memory->valid() ||
@@ -3227,6 +3552,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             host_builder.add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_host_bytes);
             if (cfg.rank_ordered_resources)
                 host_builder.add(PhysicalMemoryOwner::LocalCollective, cfg.rank_ordered_resources->hostBytes());
+            // SERVING POOL (exactly one config per rank carries the demand; the
+            // aggregated host BOM receives the owner line once).
+            if (cfg.serving_pool_demand_bytes)
+                host_builder.add(PhysicalMemoryOwner::ServingResponsePool,
+                                 *cfg.serving_pool_demand_bytes);
             appendPhysicalPlan(
                 result,
                 DeviceMemoryPlan(
@@ -3414,6 +3744,280 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
     }
 
 
+    for (std::size_t cfg_index = 0; cfg_index < device_configs.size(); ++cfg_index)
+    {
+        const auto &cfg = device_configs[cfg_index];
+        if (!cfg.packed_cpu_serving_request) continue;
+        const int same_rank = static_cast<int>(std::count_if(device_configs.begin(), device_configs.end(),
+            [&](const DevicePlanConfig &other) { return other.world_rank == cfg.world_rank; }));
+        if (same_rank != 1)
+            throw std::invalid_argument("Packed serving requires one original CPU continuation per rank");
+        const int packed_kv_heads = packed_heads_per_device[cfg_index].first;
+        const int packed_mtp_kv_heads = packed_heads_per_device[cfg_index].second;
+        const auto &request = *cfg.packed_cpu_serving_request;
+        const auto allocator = std::find_if(result.devices.begin(), result.devices.end(),
+            [&](const DeviceMemoryPlan &row) { return row.bom().resource().sameAllocator(cfg.deviceResource()); });
+        if (allocator == result.devices.end())
+            throw std::logic_error("Packed serving lost the mandatory physical allocator BOM");
+        // A frame holds the attention layers the participant owns; recurrent
+        // layers of a hybrid model own no pages (they are priced on their
+        // own RecurrentLiveState line, already in the mandatory BOM).
+        const bool with_predictor = request.mtp_verifier_rows > 0;
+        ServingPageContent content;
+        if (auto own_state = profile.servingState())
+        {
+            content.main = std::move(own_state->sections);
+            if (with_predictor) content.shifted = std::move(own_state->predictor);
+        }
+        else
+        {
+            int attention_layers = 0;
+            const int last_layer = cfg.last_layer >= 0 ? cfg.last_layer : profile.mainLayerCount() - 1;
+            for (int layer = cfg.first_layer; layer <= last_layer; ++layer)
+                attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
+            const auto sparse = profile.sparseServingState();
+            content = ServingPageContent::attention(attention_layers, with_predictor, packed_kv_heads, profile.head_dim,
+                parseKVStorageFormat(cfg.kv_precision), sparse ? std::optional(sparse->index) : std::nullopt, packed_mtp_kv_heads);
+        }
+        PhysicalMemoryBOMBuilder complete(allocator->bom());
+        {
+            // Recurrent checkpoints of a hybrid model are optional cache
+            // content. They take at most a quarter of what the pool could
+            // use, and none when one full-context request then no longer fits.
+            const auto pool_budget = request.tiers.pool_cap_bytes
+                ? std::min(request.tiers.pool_cap_bytes, allocator->bom().remainingBytes())
+                : allocator->bom().remainingBytes();
+            const auto records = static_cast<std::size_t>(cfg.batch_size) + request.tiers.idle_prefixes;
+            // Every running request can publish its terminal row. Idle prompts
+            // share what 1/64 of the budget holds; one without a row computes
+            // its last token again.
+            const bool terminal = cfg.prefix_cache.enabled &&
+                cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On;
+            if (terminal && (cfg.batch_size <= 0 || profile.vocab_size <= 0))
+                throw std::invalid_argument("Pooled terminal logits require positive CPU vocabulary and seats");
+            // With MTP the hidden state of the last token is kept with its logits.
+            const bool mtp = request.mtp_verifier_rows > 0;
+            const std::size_t row_floats = terminal ? profile.vocab_size + (mtp ? servingMTPState(profile, cfg).residual_width : 0) : 0;
+            std::size_t terminal_rows = terminal
+                ? std::min(records, cfg.batch_size + pool_budget / 64 / (row_floats * sizeof(float))) : 0;
+            if (request.agreed) terminal_rows = std::min(terminal_rows, request.agreed->terminal_rows);
+            const std::size_t terminal_bytes = terminal ? CPUStorageRoot<float>(
+                checkedMultiply(terminal_rows, row_floats, "pooled terminal logits"),
+                PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes() : 0;
+            const std::size_t seat_bytes = cfg.prefix_cache.enabled
+                ? allocator->bom().bytes(PhysicalMemoryOwner::RecurrentLiveState) / static_cast<std::size_t>(cfg.batch_size) +
+                    (profile.flash_next ? (profile.sparseServingState()->arena_floats +
+                        (mtp ? profile.flash_next->residual_width : 0u)) * sizeof(float) : 0u)
+                : 0u;
+            const PooledCheckpointPolicy checkpoint_policy{request.geometry.page_tokens, terminal, mtp};
+            const std::size_t images_per_record = seat_bytes
+                ? checkpoint_policy.imagesPerRecord(allocator->max_seq_len()) : 0u;
+            std::size_t images = seat_bytes
+                ? std::min(checkedMultiply(records, images_per_record,
+                               "pooled recurrent checkpoints"), pool_budget / 4 / seat_bytes)
+                : 0u;
+            if (request.agreed) images = std::min(images, request.agreed->images);
+            std::optional<PagedKVInstancePlan> packed;
+            std::optional<PagedKVInstancePlan> shifted; ///< The predictor's page class, with MTP only.
+            std::size_t image_bytes = 0;
+            for (;; images = 0)
+            {
+                image_bytes = images ? CPUStorageRoot<float>(images * (seat_bytes / sizeof(float)),
+                    PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes() : 0u;
+                PhysicalMemoryBOMBuilder with_checkpoints(allocator->bom());
+                auto limits = request.tiers;
+                const auto retained = terminal_bytes + image_bytes;
+                if (retained)
+                    with_checkpoints.add(PhysicalMemoryOwner::PrefixHostTier, retained);
+                if (limits.pool_cap_bytes && retained)
+                {
+                    if (!images && limits.pool_cap_exact && limits.pool_cap_bytes <= retained)
+                        throw PhysicalMemoryCapacityExhausted("Packed terminal rows exhaust --prefix-cache-ram-budget-mb");
+                    // The PMA already subtracts these rows from physical availability;
+                    // the user limit independently covers them and the KV pages.
+                    limits.pool_cap_bytes = limits.pool_cap_bytes > retained
+                        ? limits.pool_cap_bytes - retained : 1;
+                }
+                if (request.agreed) limits.idle_prefixes = std::min(limits.idle_prefixes, request.agreed->idle_prefixes);
+                // Main and MTP-shifted histories are separate page classes: each
+                // has its own instance, priced as its own contribution, and the
+                // budget is split between them by per-token frame bytes.
+                if (auto roles = planPackedCPUServing(with_checkpoints.build(), limits, request.geometry,
+                        cfg.batch_size, allocator->max_seq_len(), content, CPUStoragePlacement::local(),
+                        request.agreed ? request.agreed->frames : 0))
+                {
+                    packed = std::move(roles->main);
+                    shifted = std::move(roles->shifted);
+                }
+                if (packed || !images) break;
+            }
+            if (!packed)
+                throw PhysicalMemoryCapacityExhausted(
+                    std::string("Packed CPU KV cannot hold one full-context request ") +
+                    (mtp ? "in both the main and the MTP-shifted history " : "") +
+                    "within --prefix-cache-ram-budget-mb and the remaining physical capacity");
+            if (terminal_bytes + image_bytes)
+                complete.add(PhysicalMemoryOwner::PrefixHostTier, terminal_bytes + image_bytes);
+            packed->terminal_rows = terminal_rows;
+            packed->recurrent_checkpoint_images = images;
+            packed->recurrent_image_bytes = seat_bytes;
+            packed->retained_state_bytes = terminal_bytes + image_bytes;
+            complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
+            if (device_configs.size() == 1)
+                result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
+            if (shifted)
+            {
+                shifted->mtp_state = servingMTPState(profile, cfg);
+                complete.add(PhysicalMemoryOwner::KVCache, shifted->total_bytes);
+                if (device_configs.size() == 1)
+                    result.packed_cpu_serving_shifted_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*shifted));
+            }
+        }
+        *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());
+    }
+
+    if (gpu_serving_cards)
+    {
+        const auto &cfg = device_configs.front();
+        const auto &request = *cfg.gpu_serving_request;
+        const auto rowOf = [&](const DevicePlanConfig &card) -> DeviceMemoryPlan & {
+            const auto row = std::ranges::find_if(result.devices, [&](const DeviceMemoryPlan &it) { return it.bom().resource().sameAllocator(card.deviceResource()); });
+            if (row == result.devices.end()) throw std::logic_error("A card of a GPU serving session has no mandatory plan");
+            return *row;
+        };
+        if (static_cast<std::size_t>(gpu_serving_cards) != device_configs.size()) throw std::logic_error("Every card of a GPU serving session needs the request for it");
+        // All cards do the same with the same pages. So the card with the least memory left gives the size of the session.
+        const auto shadow_req = buildLMHeadShadowAdmissionRequest(profile, device_configs);
+        std::size_t left = std::numeric_limits<std::size_t>::max();
+        std::size_t left_with_shadow = std::numeric_limits<std::size_t>::max();
+        for (const auto &card : device_configs)
+        {
+            const auto &other = *card.gpu_serving_request;
+            if (other.seats != request.seats || other.geometry.page_tokens != request.geometry.page_tokens || other.geometry.chunk_tokens != request.geometry.chunk_tokens ||
+                other.window_steps != request.window_steps || other.drafts != request.drafts || other.records_logits != request.records_logits || other.most_bytes != request.most_bytes ||
+                other.lower_tier.has_value() != request.lower_tier.has_value() || card.prefix_cache.enabled != cfg.prefix_cache.enabled ||
+                card.prefix_cache.device_budget_bytes != cfg.prefix_cache.device_budget_bytes || rowOf(card).max_seq_len() != rowOf(cfg).max_seq_len())
+                throw std::invalid_argument("The cards of a GPU serving session have different requests");
+            std::size_t card_left = rowOf(card).bom().remainingBytes();
+            if (ownsNgramLookup(profile, card) && !card.ngram_table_placement &&
+                card.ngram_execution_policy && !card.ngram_execution_policy->isFixedHeadSharded() &&
+                card.ngram_execution_policy->storage == ImmutableRowStoragePreference::VRAM)
+            {
+                const std::size_t ngram_vram = ngramExtent(profile).nativeBytes();
+                card_left = card_left > ngram_vram ? (card_left - ngram_vram) : 0u;
+            }
+            left = std::min(left, card_left);
+            std::size_t card_left_shadow = card_left;
+            for (const auto &p : shadow_req.participants)
+            {
+                if (!card.deviceResource().sameAllocator(p.resource)) continue;
+                const std::size_t weight_credit = p.already_resident ? p.shadow_weight_bytes : 0u;
+                const std::size_t delta = (p.shadow_weight_bytes - weight_credit) + p.shadow_workspace_bytes;
+                const std::size_t reserve = p.already_resident ? delta : (delta + kLMHeadShadowSafetyMarginBytes);
+                card_left_shadow = card_left_shadow > reserve ? (card_left_shadow - reserve) : 0u;
+                break;
+            }
+            left_with_shadow = std::min(left_with_shadow, card_left_shadow);
+        }
+        const int context = rowOf(cfg).max_seq_len();
+        GPUServingGeometry session;
+        session.cards = static_cast<std::uint32_t>(gpu_serving_cards);
+        session.seats = static_cast<std::uint32_t>(request.seats);
+        session.context = static_cast<std::uint32_t>(context);
+        session.page_rows = static_cast<std::uint32_t>(request.geometry.page_tokens);
+        session.most_chunk_rows = static_cast<std::uint32_t>(request.geometry.chunk_tokens);
+        session.most_body_rows = servingKernelRows(profile);
+        session.most_steps = static_cast<std::uint32_t>(request.window_steps);
+        session.vocabulary = static_cast<std::uint32_t>(profile.vocab_size);
+        session.records_logits = request.records_logits;
+        session.reuses_prefixes = cfg.prefix_cache.enabled;
+        session.state_bytes = gpu_seat_state_bytes;
+        session.state_spans = static_cast<std::uint32_t>(gpu_seat_state_layers) * (profile.gdn_conv_kernel_size > 1 ? 2u : 1u)
+            + static_cast<std::uint32_t>(gpu_sparse_seat_state.spanCount());
+        session.most_drafts = static_cast<std::uint32_t>(request.drafts);
+        session.hidden_width = request.drafts ? static_cast<std::uint32_t>(profile.flash_next ? profile.flash_next->residual_width : profile.d_model) : 0u;
+        session.state_spans += request.drafts != 0;
+        if (gpu_serving_own_state)
+        {
+            session.state_spans = static_cast<std::uint32_t>(gpu_serving_own_state->regions.size());
+            session.hidden_width = 0u;
+            session.block_drafts = (cfg.dspark_cuda && request.drafts)
+                ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().proposalLimit()) : 0u;
+            session.batched_block_drafts = (session.block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
+            session.counted_pieces = servingCountedPieces(profile);
+            if (profile.deepseek_v4->image_bank_rows)
+            {
+                session.image_token = deepseek4::kImageSentinelBase;
+                session.image_tokens = static_cast<std::uint32_t>(deepseek4::kImageSentinelCount);
+            }
+        }
+        session.pages = gpu_serving_own_state ? GPUServingPages::of(*gpu_serving_own_state, request.geometry.page_tokens, cfg.device)
+                                              : GPUServingPages::of(*gpu_serving_attention, request.geometry.page_tokens, cfg.device);
+        // Every seat can fill its context, and prompts that nobody runs may use the budget of the prefix cache on the device.
+        const bool smallest = request.most_bytes && !*request.most_bytes;
+        const auto stagingPagesFor = [&](std::size_t avail) -> std::uint32_t {
+            if (!request.lower_tier) return 0u;
+            const std::size_t chunk = request.geometry.chunk_tokens / request.geometry.page_tokens;
+            return static_cast<std::uint32_t>(std::clamp(smallest ? chunk : avail / 16 / session.pages.frame_bytes, chunk, std::max(chunk, kMostGPUServingStagingPages)));
+        };
+        if (shadow_req.eligible())
+        {
+            // Keep Track 70 LMHead shadow headroom (slab + workspace + safety margin) out of greedy
+            // KV-pool sizing whenever the card fits both the shadow slab and at least one full context,
+            // preventing session.fit() from starving selectLMHeadShadowAdmission() into Standard1Pass.
+            const std::size_t candidate_left = (request.most_bytes && !smallest)
+                ? std::min(left_with_shadow, *request.most_bytes) : left_with_shadow;
+            auto probe = session;
+            probe.staging_pages = stagingPagesFor(candidate_left);
+            const std::size_t probe_staging = probe.stagingBytes();
+            const auto [least_pages, least_others] = probe.leastBytes();
+            if (candidate_left >= probe_staging && candidate_left - probe_staging >= least_pages + least_others)
+                left = left_with_shadow;
+        }
+        if (request.most_bytes && !smallest) left = std::min(left, *request.most_bytes);
+        const std::size_t kept = cfg.prefix_cache.enabled ? cfg.prefix_cache.device_budget_bytes / session.pages.frame_bytes : 0;
+        std::size_t staging = 0;
+        if (request.lower_tier)
+        {
+            // At least one prompt chunk, and at most a sixteenth of the memory that is left.
+            session.staging_pages = stagingPagesFor(left);
+            staging = session.stagingBytes();
+            if (staging >= left)
+                throw PhysicalMemoryCapacityExhausted("The GPU has " + std::to_string(left >> 20) + " MiB left for KV pages, and exchanging pages with RAM takes " +
+                    std::to_string(staging >> 20) + " MiB of it; use a smaller context (-c), a lower --parallel, or --prefix-cache-storage device");
+            left -= staging;
+        }
+        if (!session.fit(left, smallest ? session.pagesPerRequest() : std::size_t(session.seats) * session.pagesPerRequest() + kept, smallest ? 0 : kMostGPUServingCheckpoints))
+        {
+            const auto [pages, others] = session.leastBytes();
+            const auto mib = [](std::size_t bytes) { return std::to_string((bytes + (std::size_t(1) << 20) - 1) >> 20) + " MiB"; };
+            throw PhysicalMemoryCapacityExhausted("The GPU has " + std::to_string(left >> 20) + " MiB left to serve requests, but the pages of one context of " +
+                std::to_string(session.context) + " tokens take " + mib(pages) + " and the working memory of " + std::to_string(session.seats) + " requests " + mib(others) +
+                "; use a smaller context (-c) or a lower --parallel");
+        }
+        const std::size_t images = session.checkpointBytes();
+        if (auto reason = session.refusal(); !reason.empty()) throw std::invalid_argument("Serving on the GPU is refused: " + reason);
+        for (const auto &card : device_configs)
+        {
+            auto &row = rowOf(card);
+            PhysicalMemoryBOMBuilder complete(row.bom());
+            complete.add(PhysicalMemoryOwner::KVCache, session.frameBytes());
+            complete.add(PhysicalMemoryOwner::SequenceMetadata, session.controlBytes());
+            if (images) complete.add(PhysicalMemoryOwner::RecurrentCheckpointState, images);
+            if (staging) complete.add(PhysicalMemoryOwner::PrefixArchiveStaging, staging);
+            row = DeviceMemoryPlan(complete.build(), context, row.activation_seq_len());
+        }
+        if (request.lower_tier)
+        {
+            // This can add a row for the host, so the rows found before are not valid any more.
+            auto lower = planGPUServingLowerTier(profile, cfg, session,
+                gpu_serving_attention ? gpu_serving_attention->format : KVStorageFormat::FP32, context, result);
+            session.away_pages = static_cast<std::uint32_t>(lower.pool_geometry.frames);
+            result.gpu_serving_lower_tier_ = std::make_shared<const PagedKVInstancePlan>(std::move(lower));
+        }
+        result.gpu_serving_ = std::make_shared<const GPUServingGeometry>(std::move(session));
+    }
+
     /* Seal one aggregate before any fit decision. Per-device rows below are
      * presentation only; allocation authority comes from MemoryPlan::admit(). */
     result.sealPhysicalPlan();
@@ -3460,6 +4064,13 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
 {
     if (device_groups.empty())
         throw std::invalid_argument("Memory planning requires an explicit ownership-group inventory");
+    // Packed CPU admission currently belongs to one original rank-local continuation.
+    // Never price an elastic owner against a partial group of a shared allocator.
+    for (const auto &group : device_groups)
+        for (const auto &cfg : group)
+            if (cfg.packed_cpu_serving_request && (device_groups.size() != 1 || group.size() != 1 ||
+                !cfg.device.is_cpu() || cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph))
+                throw std::invalid_argument("Packed serving requires one original CPU continuation");
     SharedOwnerIdentities shared;
     std::map<std::pair<int,std::string>,std::vector<DevicePlanConfig>> adaptive_consumers;
     std::map<std::pair<int,std::string>,std::shared_ptr<const ResolvedImmutableRowTablePlacement>> resolved_host_providers;
@@ -3668,6 +4279,10 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
      * contract. Keep the smallest failed plan for a useful hard-failure
      * diagnostic when even the minimum captured graph cannot be resident.
      */
+    const bool has_gpu_serving = std::any_of(device_configs.begin(), device_configs.end(),
+        [&](const DevicePlanConfig &c) { return usesResidentGraphRows(c) && c.gpu_serving_request.has_value(); });
+    std::exception_ptr last_capacity_error;
+    int last_evaluated_rows = 0;
     for (const int candidate : candidates)
     {
         /*
@@ -3688,22 +4303,70 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
                     retained_graph_rows,
                     std::max(1, config.mtp_target_query_rows));
             }
+            if (usesResidentGraphRows(config) && config.gpu_serving_request)
+            {
+                const auto &geom = config.gpu_serving_request->geometry;
+                const int serving_min_rows = std::max(
+                    geom.page_tokens,
+                    static_cast<int>(servingCountedPieces(profile)));
+                // GPU serving bodies only capture power-of-two prompt chunks <= chunk_tokens,
+                // and serving workspace preflight declares capacity at chunk_tokens while
+                // ForwardExecutionEngine sizes against activation_seq_len. Keep both equal at
+                // a power-of-two chunk size so non-power-of-two buckets (e.g. 448) never cause
+                // activation/workspace divergence or waste VRAM on unlaunchable rows.
+                const int capped = std::min(retained_graph_rows, geom.chunk_tokens);
+                const int pow2_chunk = static_cast<int>(std::bit_floor(static_cast<unsigned>(std::max(1, capped))));
+                retained_graph_rows = std::max(pow2_chunk, serving_min_rows);
+            }
         }
+        if (has_gpu_serving)
+        {
+            const bool aligned = std::all_of(device_configs.begin(), device_configs.end(),
+                [&](const DevicePlanConfig &config) {
+                    if (!usesResidentGraphRows(config) || !config.gpu_serving_request) return true;
+                    const int page_tokens = config.gpu_serving_request->geometry.page_tokens;
+                    return retained_graph_rows > 0 &&
+                        (retained_graph_rows & (retained_graph_rows - 1)) == 0 &&
+                        retained_graph_rows % page_tokens == 0;
+                });
+            if (!aligned)
+                continue;
+        }
+        if (retained_graph_rows == last_evaluated_rows)
+            continue;
+        last_evaluated_rows = retained_graph_rows;
 
         std::vector<DevicePlanConfig> evaluated = device_configs;
         for (auto& config : evaluated)
         {
             if (usesResidentGraphRows(config))
+            {
                 config.activation_seq_len = retained_graph_rows;
+                if (config.gpu_serving_request)
+                    config.gpu_serving_request->geometry.chunk_tokens = retained_graph_rows;
+            }
         }
 
-        MemoryPlan candidate_plan = plan(profile, evaluated);
-        selection.resident_graph_rows = retained_graph_rows;
-        selection.memory_plan = std::move(candidate_plan);
-        selection.device_inputs = std::move(evaluated);
-        if (selection.memory_plan.fits())
-            return selection;
+        try
+        {
+            MemoryPlan candidate_plan = plan(profile, evaluated);
+            selection.resident_graph_rows = retained_graph_rows;
+            selection.memory_plan = std::move(candidate_plan);
+            selection.device_inputs = std::move(evaluated);
+            if (selection.memory_plan.fits())
+                return selection;
+        }
+        catch (const PhysicalMemoryCapacityExhausted &)
+        {
+            last_capacity_error = std::current_exception();
+        }
     }
+
+    if (selection.resident_graph_rows == 0 && last_capacity_error)
+        std::rethrow_exception(last_capacity_error);
+    if (selection.resident_graph_rows == 0)
+        throw std::invalid_argument(
+            "No prefill graph bucket satisfies the GPU serving page/chunk alignment requirement");
 
     return selection;
 }
@@ -3803,7 +4466,7 @@ std::optional<ImmutableRowTablePlacementInput> MemoryPlanner::immutableRowTableP
                 if (fixed_pipeline && fixed_pipeline != cfg.ngram_fixed_head_pipeline)
                     throw std::invalid_argument("Fixed PLE execution mixed original pipeline declarations");
                 fixed_pipeline = cfg.ngram_fixed_head_pipeline;
-                fixed_resources.push_back({cfg.world_rank, cfg.device, cfg.device_total_bytes, cfg.device_free_bytes});
+                fixed_resources.push_back(cfg.deviceResource());
             }
     if (fixed_pipeline)
         input = input.withFixedHeadPipeline(std::move(fixed_pipeline), fixed_resources);

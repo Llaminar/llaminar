@@ -223,7 +223,7 @@ namespace llaminar2::deepseek4::cuda::ingress::warp_rows
 #pragma unroll
             for (int k = 0; k < 4; ++k) x[p][k] = x[p][k] * inv * g[k];
         }
-        std::uint8_t *const entry = a.pool + static_cast<std::size_t>(block) * a.geometry.entryBytes();
+        std::uint8_t *const entry = a.paged.entry(a.pool, static_cast<std::uint32_t>(block), a.geometry.entryBytes());
         if constexpr (Attention)
         {
             // 448 E4M3 bytes, 64 BF16 channels, seven exponent bytes and a zero byte.
@@ -298,7 +298,8 @@ namespace llaminar2::deepseek4::cuda::ingress::warp_rows
         const auto &g = a.geometry;
         if (block >= g.poolRows || g.ratio != 4) cuda_detail::invalidDeviceState();
         const int d = g.headDim, width = 2 * d, states = g.stateRows();
-        const auto rowOf = [&](int p) { return static_cast<std::size_t>(p >= start ? p - start : p % states) * width; };
+        const auto home = a.paged.skip(static_cast<std::size_t>(states) * width);
+        const auto rowOf = [&](int p) { return p >= start ? static_cast<std::size_t>(p - start) * width : home + static_cast<std::size_t>(p % states) * width; };
         const auto scoreAt = [&](int p, int ch) {
             return p < start ? a.stateScore[rowOf(p) + ch] : a.score[rowOf(p) + ch] + a.ape[static_cast<std::size_t>(p % 4) * width + ch];
         };
@@ -325,7 +326,7 @@ namespace llaminar2::deepseek4::cuda::ingress::warp_rows
             bank.vec[c] = value;
             sq = fmaf(value, value, sq);
         }
-        cuda_detail::finishCompletedCompressorInterval(a, block, sq, bank);
+        cuda_detail::finishCompletedCompressorInterval<true>(a, block, sq, bank);
     }
 
     /** @brief Every warp of the grid serves the next of @p count tasks. */

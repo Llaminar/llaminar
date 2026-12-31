@@ -1,6 +1,6 @@
 /**
  * @file Q16QuantizeSIMD.h
- * @brief Bit-exact Scalar / AVX2 / AVX-512 quantization of FP32 spans into Q16_1 blocks.
+ * @brief Bit-exact AVX2 / AVX-512 / portable vector quantization of FP32 spans into Q16_1 blocks.
  *
  * Uses the exhaustively verified half-away-from-zero trick:
  *   trunc(clamped + copysign(0.4999999701976776123046875f, clamped))
@@ -15,6 +15,7 @@
 #pragma once
 
 #include "BlockStructures.h"
+#include "Q16AdaptiveBlockEncoder.h"
 #include "../utils/CPUFeatures.h"
 
 #include <algorithm>
@@ -326,8 +327,9 @@ namespace llaminar2::q16_detail
             return;
         }
 #endif
+        // Everywhere else, ARM64 included: the same definition, written once for the vectors of the target.
         (void)isa;
-        quantizeQ16BlockScalar(src, block, count);
+        encodeAdaptiveQ16Block(src, count, block);
     }
 
 } // namespace llaminar2::q16_detail

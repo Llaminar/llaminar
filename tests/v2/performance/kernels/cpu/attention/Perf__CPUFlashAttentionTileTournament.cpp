@@ -47,6 +47,7 @@
 #include "tensors/TQ8Tensor.h"
 #include "tensors/Tensors.h"
 #include "utils/CPUFeatures.h"
+#include "utils/NUMATopology.h"
 
 #include <algorithm>
 #include <array>
@@ -89,7 +90,7 @@ namespace
     void prepareBenchmarkCPUBackend()
     {
         const int cpu = sched_getcpu();
-        const int node = cpu >= 0 ? numa_node_of_cpu(cpu) : -1;
+        const int node = cpu < 0 ? -1 : nonNUMAKernelSingleNode(0) ? 0 : numa_node_of_cpu(cpu);
         if (node < 0)
             throw std::runtime_error("CPU FA2 benchmark cannot resolve its pinned NUMA participant");
         initCPUBackend(node);

@@ -493,8 +493,15 @@ namespace
             __trap();
 
         __shared__ GDNM1Shared sh;
+        __shared__ volatile std::uintptr_t s_conv_state_addr;
+        __shared__ volatile std::uintptr_t s_rec_state_addr;
         auto grid = cooperative_groups::this_grid();
         const unsigned tid = threadIdx.x;
+        if (tid == 0u)
+        {
+            s_conv_state_addr = reinterpret_cast<std::uintptr_t>(inv.convStatePtr());
+            s_rec_state_addr = reinterpret_cast<std::uintptr_t>(inv.recurrenceStatePtr());
+        }
         const unsigned warp = tid >> 5;
         const unsigned lane = tid & 31u;
         const unsigned bid = blockIdx.x;
@@ -1184,7 +1191,8 @@ namespace
                             inv.qkv.output[ch] = x;
                             const float4 cwv = __ldg(reinterpret_cast<const float4 *>(
                                 inv.conv_weight + static_cast<std::size_t>(ch) * 4u));
-                            float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                            float *cs = reinterpret_cast<float *>(static_cast<std::uintptr_t>(s_conv_state_addr))
+                                + static_cast<std::size_t>(ch) * 3u;
                             const float s0 = cs[0], s1 = cs[1], s2 = cs[2];
                             float y = 0.0f;
                             y += s0 * cwv.x;
@@ -1262,7 +1270,8 @@ namespace
                             inv.qkv.output[ch] = x;
                             const float4 cwv = __ldg(reinterpret_cast<const float4 *>(
                                 inv.conv_weight + static_cast<std::size_t>(ch) * 4u));
-                            float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                            float *cs = reinterpret_cast<float *>(static_cast<std::uintptr_t>(s_conv_state_addr))
+                                + static_cast<std::size_t>(ch) * 3u;
                             const float s0 = cs[0], s1 = cs[1], s2 = cs[2];
                             float y = 0.0f;
                             y += s0 * cwv.x;
@@ -1378,7 +1387,8 @@ namespace
                 const int v_begin = c * static_cast<int>(v_per_cta);
                 int source_head = (h + inv.global_v_offset) % n_k;
                 if (source_head < 0) source_head += n_k;
-                float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+                float *S_head = reinterpret_cast<float *>(static_cast<std::uintptr_t>(s_rec_state_addr))
+                    + static_cast<std::size_t>(h) * 128u * 128u;
 
                 if (warp == 0u)
                 {

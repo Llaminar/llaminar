@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -749,6 +750,61 @@ namespace
             EXPECT_EQ(firstBitwiseMismatchIndex(actual, expected), expected.size()) << "replay=" << replay;
         }
         expanded.unbindWorkspace(); native.unbindWorkspace();
+#endif
+    }
+
+    /**
+     * @test A Q6_K prefill with a live row count launches a kernel and gives the live rows of the full one.
+     *
+     * The count turned the full tiles off, and the checked twin of that tile does not
+     * exist because it spills. The projection failed without a message, and a server
+     * with a Q6_K recurrent output projection stopped at startup.
+     */
+    TEST_F(NativeQuantisedGEMMTest, Q6KPrefillWithLiveRowsLaunchesTheCheckedTile)
+    {
+#ifndef HAVE_ROCM
+        GTEST_SKIP() << "HAVE_ROCM not defined";
+#else
+        ASSERT_TRUE(has_gpu_) << "Explicit ROCm regression requires a physical device";
+        const DeviceId device = DeviceId::rocm(0);
+        constexpr int M = 512, N = 2048, K = 4096; // The projection of the server that stopped.
+        auto weights = TestTensorFactory::createQ6_KRandom({N, K});
+        ROCmPackedWeights packed;
+        ASSERT_TRUE(packWeightsToROCm(weights.get(), packed));
+        auto input = TestTensorFactory::createFP32Random({M, K});
+        auto output = TestTensorFactory::createFP32({M, N});
+        ASSERT_TRUE(input->ensureOnDevice(device, stream_));
+        ASSERT_TRUE(output->allocateOnDevice(device, stream_));
+        ROCmQuantisedGemmKernel kernel(&packed, 0);
+        kernel.setGPUStream(stream_);
+        ASSERT_TRUE(setupWorkspace(kernel, M, N, K));
+        void *memory = nullptr;
+        ASSERT_EQ(hipMalloc(&memory, sizeof(std::int32_t)), hipSuccess);
+        const std::unique_ptr<void, decltype(&hipFree)> count(memory, hipFree);
+
+        const auto run = [&](std::optional<DeviceRowRange> rows, std::vector<float> &values) {
+            values.assign(static_cast<std::size_t>(M) * N, 0.0f);
+            const ITensorGemm::PrefillLiveRowsScope scope(rows);
+            clearVNNIPrefillLaunch();
+            ASSERT_TRUE(kernel.multiply_tensor(input.get(), output.get(), M, N, K));
+            ASSERT_EQ(hipMemcpyAsync(values.data(), output->gpu_data_ptr(), values.size() * sizeof(float),
+                hipMemcpyDeviceToHost, stream_), hipSuccess);
+            ASSERT_TRUE(waitForROCmTestBoundary(stream_));
+        };
+        std::vector<float> all, some;
+        ASSERT_NO_FATAL_FAILURE(run(std::nullopt, all));
+        for (const std::int32_t live : {M, 333, 16, 1})
+        {
+            SCOPED_TRACE(live);
+            ASSERT_EQ(hipMemcpyAsync(memory, &live, sizeof(live), hipMemcpyHostToDevice, stream_), hipSuccess);
+            ASSERT_TRUE(waitForROCmTestBoundary(stream_));
+            ASSERT_NO_FATAL_FAILURE(run(DeviceRowRange::deviceCounted(M, static_cast<const std::int32_t *>(memory)), some));
+            const auto launch = lastVNNIPrefillLaunch();
+            ASSERT_TRUE(launch);
+            EXPECT_FALSE(launch->full_tiles);
+            EXPECT_EQ(std::memcmp(all.data(), some.data(), static_cast<std::size_t>(live) * N * sizeof(float)), 0);
+        }
+        kernel.unbindWorkspace();
 #endif
     }
 

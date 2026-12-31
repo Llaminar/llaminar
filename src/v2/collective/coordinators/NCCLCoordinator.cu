@@ -22,9 +22,12 @@
 
 #include "NCCLCoordinator.h"
 #include "backends/NativeDeviceBinding.h"
+#include "backends/BackendManager.h"
 #include "../NativeReduceScatterContract.h"
 #include "../NativeCollectiveRowsContract.h"
 #include "../CUDAPeerPushQuote.h"
+#include "../NativeCollectiveProcessMemory.h"
+#include "../NativeCollectiveQualifiedLimits.h"
 #include "../backends/CUDAPeerPushResources.h"
 #include "../../utils/DebugEnv.h"
 #include "../../utils/Logger.h"
@@ -35,8 +38,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <optional>
+#include <utility>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -540,6 +545,9 @@ namespace llaminar2
          * has returned, no operation can still own a live handle and ordinary
          * coordinator cleanup must see only null entries.
          */
+        // Their memory stays charged to the process on purpose: after an abort nobody can say what came back, and a plan may be too
+        // careful but never too small. A start that is refused before it was charged keeps its first reading for cleanupOnThread().
+        charged_setup_bytes_.clear();
         std::fill(comms_.begin(), comms_.end(), nullptr);
 
         for (size_t rank = 0; rank < communicators.size(); ++rank)
@@ -816,6 +824,15 @@ namespace llaminar2
             LOG_TRACE("[NCCLCoordinator] Created stream and event for device " << device_ordinals_[i]);
         }
 
+        const auto free_before = freeBytesOnThread();
+        if (!free_before)
+        {
+            LOG_ERROR("[NCCLCoordinator] " << last_error_);
+            cleanupOnThread();
+            return;
+        }
+        setup_free_bytes_ = *free_before;
+
         // Step 2: Create the shared communicator identity. Each rank below
         // receives this exact value, which lets NCCL construct one clique.
         nccl::ncclUniqueId unique_id{};
@@ -928,6 +945,13 @@ namespace llaminar2
                  {"network", "Socket"}});
         }
 
+        if (!connectCommunicatorsOnThread() || !chargeSetupMemoryOnThread())
+        {
+            LOG_ERROR("[NCCLCoordinator] " << last_error_);
+            cleanupOnThread();
+            return;
+        }
+
         // Evaluate arbitrary-size (N >= 2) complete directed CUDA P2P clique for direct peer-push.
         rank_ordered_push_selected_ = false;
         rank_ordered_resources_.clear();
@@ -997,10 +1021,162 @@ namespace llaminar2
 #endif
     }
 
+    std::optional<std::vector<long long>> NCCLCoordinator::freeBytesOnThread()
+    {
+#ifdef HAVE_NCCL
+        std::vector<long long> result;
+        for (const int ordinal : device_ordinals_)
+        {
+            std::size_t free = 0, total = 0;
+            auto error = cudaSetDevice(ordinal);
+            if (error == cudaSuccess) error = cudaMemGetInfo(&free, &total);
+            if (error != cudaSuccess)
+            {
+                last_error_ = "NCCL setup memory: free bytes of device " + std::to_string(ordinal) +
+                              " could not be read: " + cudaGetErrorString(error);
+                return std::nullopt;
+            }
+            result.push_back(static_cast<long long>(free));
+        }
+        return result;
+#else
+        return std::nullopt;
+#endif
+    }
+
+    bool NCCLCoordinator::chargeSetupMemoryOnThread()
+    {
+#ifdef HAVE_NCCL
+        const auto free_after = freeBytesOnThread();
+        if (!free_after) return false;
+        const auto before = std::exchange(setup_free_bytes_, {});
+        bool good = true;
+        for (std::size_t i = 0; i < before.size(); ++i)
+        {
+            const auto taken = before[i] - (*free_after)[i];
+            const auto device = DeviceId::cuda(device_ordinals_[i]);
+            const auto bound = static_cast<long long>(nativeCollectiveUpperBytes(
+                DeviceType::CUDA, 1, NativeCollectiveProcessMemory::heldBytes(device) != 0u, num_devices_ == 2).value());
+            const auto held = NativeCollectiveProcessMemory::charge(device, taken);
+            charged_setup_bytes_.push_back(static_cast<std::size_t>(std::max(taken, 0ll)));
+            LOG_INFO("[NCCLCoordinator] Setup memory on cuda:" << device_ordinals_[i] << ": this communicator "
+                     << taken << " bytes (bound " << bound << "), held by NCCL in this process " << held << " bytes");
+            if (taken > bound)
+                LOG_WARN("[NCCLCoordinator] " << cudaHardwareMetadata().at(device_ordinals_[i]).name << " took " << taken
+                         << " bytes for a communicator, more than the bound of " << bound
+                         << "; the plan uses the real amount, the row in NativeCollectiveQualifiedLimits.h needs a new value");
+            if (held > 0) continue;
+            last_error_ = "NCCL setup memory: device " + std::to_string(device_ordinals_[i]) + " holds " + std::to_string(held) +
+                          " bytes with a live communicator; something else changed its memory in that moment";
+            good = false;
+        }
+        return good;
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLCoordinator::connectCommunicatorsOnThread()
+    {
+#ifdef HAVE_NCCL
+        constexpr auto deadline = std::chrono::seconds(30);
+        // Sums from 2 MiB on take a further buffer, once in a process. FP32 takes the largest one, which the other sums and
+        // reduce-scatter share: 52 MiB beside the 658 MiB of the communicator on H100 with NCCL's automatic profile.
+        constexpr std::size_t sum_values = (std::size_t{2} << 20) / sizeof(float);
+        const std::size_t capacity = std::max(sum_values, static_cast<std::size_t>(num_devices_) + 1u);
+        std::vector<float *> values(static_cast<std::size_t>(num_devices_), nullptr);
+        const auto fail = [this](const char *what, int device, const char *why)
+        {
+            last_error_ = std::string("NCCL setup collective: ") + what + " failed for device " +
+                          std::to_string(device_ordinals_[device]) + ": " + why;
+            return false;
+        };
+        IBackend *const backend = getCUDABackend();
+        if (!backend) return fail("backend allocation", 0, "CUDA backend is unavailable");
+        const auto run = [&]
+        {
+            for (int i = 0; i < num_devices_; ++i)
+            {
+                const auto bytes = capacity * sizeof(float);
+                if (const auto error = cudaSetDevice(device_ordinals_[i]); error != cudaSuccess)
+                    return fail("cudaSetDevice", i, cudaGetErrorString(error));
+                values[i] = static_cast<float *>(backend->allocate(bytes, device_ordinals_[i]));
+                if (!values[i]) return fail("backend allocation", i, "CUDA backend returned null");
+                if (const auto error = cudaMemsetAsync(values[i], 0, bytes, static_cast<cudaStream_t>(streams_[i])); error != cudaSuccess)
+                    return fail("cudaMemsetAsync", i, cudaGetErrorString(error));
+            }
+            // NCCL may connect the algorithms of a sum and of a gather separately.
+            for (const bool gather : {false, true})
+            {
+                auto result = nccl::ncclGroupStart();
+                if (result != nccl::ncclSuccess) return fail("ncclGroupStart", 0, nccl::ncclGetErrorString(result));
+                int failed = -1;
+                for (int i = 0; i < num_devices_ && failed < 0; ++i)
+                {
+                    const auto type = toNcclDataTypeInt(toDataTypeInt(CollectiveDataType::FLOAT32));
+                    const auto comm = static_cast<nccl::ncclComm_t>(comms_[i]);
+                    const auto stream = static_cast<cudaStream_t>(streams_[i]);
+                    if (const auto error = cudaSetDevice(device_ordinals_[i]); error != cudaSuccess)
+                    {
+                        (void)nccl::ncclGroupEnd();
+                        return fail("cudaSetDevice", i, cudaGetErrorString(error));
+                    }
+                    result = gather
+                        ? nccl::ncclAllGather(values[i], values[i] + 1, 1, type, comm, stream)
+                        : nccl::ncclAllReduce(values[i], values[i], sum_values, type,
+                              toNcclRedOpInt(toOpInt(CollectiveOp::ALLREDUCE_SUM)), comm, stream);
+                    if (result != nccl::ncclSuccess) failed = i;
+                }
+                const auto ended = nccl::ncclGroupEnd();
+                if (failed >= 0) return fail(gather ? "ncclAllGather" : "ncclAllReduce", failed, nccl::ncclGetErrorString(result));
+                if (ended != nccl::ncclSuccess) return fail("ncclGroupEnd", 0, nccl::ncclGetErrorString(ended));
+            }
+            return true;
+        };
+        bool good = run();
+        // Also after a failure: a buffer may only go back once no queued work can touch it.
+        const auto until = std::chrono::steady_clock::now() + deadline;
+        for (int i = 0; i < num_devices_; ++i)
+        {
+            if (!values[i]) continue;
+            cudaError_t state = cudaSetDevice(device_ordinals_[i]);
+            if (state == cudaSuccess)
+                while ((state = cudaStreamQuery(static_cast<cudaStream_t>(streams_[i]))) == cudaErrorNotReady &&
+                       std::chrono::steady_clock::now() < until)
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+            if (state == cudaSuccess)
+            {
+                try
+                {
+                    backend->free(values[i], device_ordinals_[i]);
+                }
+                catch (const std::exception &error)
+                {
+                    if (good) good = fail("backend free", i, error.what());
+                }
+                continue;
+            }
+            if (good) good = fail("completion", i, state == cudaErrorNotReady ? "no end within 30 s" : cudaGetErrorString(state));
+            // The start is refused. Destroying would wait for the same work, so all ranks abort together. The buffers that this
+            // work may still touch stay with the process.
+            abortCommunicators();
+            return false;
+        }
+        return good;
+#else
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
     void NCCLCoordinator::cleanupOnThread()
     {
 #ifdef HAVE_NCCL
         LOG_TRACE("[NCCLCoordinator] Cleaning up NCCL resources on coordinator thread");
+
+        const bool charged = !charged_setup_bytes_.empty();
+        const auto failure = last_error_;
+        const auto free_before = charged ? freeBytesOnThread() : std::nullopt;
 
         // Destroy NCCL communicators
         for (int i = 0; i < static_cast<int>(comms_.size()); ++i)
@@ -1016,6 +1192,23 @@ namespace llaminar2
             }
         }
         comms_.clear();
+
+        // NCCL keeps a part for the process. An unreadable card stays charged in full; a refused start is charged with what is left of it.
+        if (charged || !setup_free_bytes_.empty())
+        {
+            const auto free_after = freeBytesOnThread();
+            for (std::size_t i = 0; free_after && i < free_after->size(); ++i)
+            {
+                const auto device = DeviceId::cuda(device_ordinals_[i]);
+                if (!charged)
+                    (void)NativeCollectiveProcessMemory::charge(device, std::max(setup_free_bytes_[i] - (*free_after)[i], 0ll));
+                else if (free_before)
+                    (void)NativeCollectiveProcessMemory::release(device, (*free_after)[i] - (*free_before)[i], charged_setup_bytes_[i]);
+            }
+            charged_setup_bytes_.clear();
+            setup_free_bytes_.clear();
+        }
+        last_error_ = failure; // The reason of a refused start survives this cleanup.
 
         // Release peer-push PMA-owned device buffers before tearing down streams.
         rank_ordered_state_ = RankOrderedPreparationState::Retired;

@@ -18,8 +18,10 @@
 
 #pragma once
 
+#include "app/modes/RequestGenerationLane.h"
 #include "multimodal/PromptImageEncoder.h"
 #include "app/modes/HttpRuntimeStats.h"
+#include "execution/prefix_cache/RetentionOwner.h"
 #include "utils/Sampler.h"
 #include "utils/ChatTemplate.h"
 #include "utils/ToolCallTypes.h"
@@ -133,6 +135,11 @@ namespace llaminar2
         std::optional<std::string> reasoning_effort;
         std::string model;          ///< Model identifier from request (optional)
 
+        /// Standard retention field (empty = absent). RetentionClassMap decides
+        /// which values exist; any other is an invalid_request_error.
+        std::string prompt_cache_retention;
+        std::string prompt_cache_key;
+
         /// Thinking budget: maximum tokens to spend in thinking mode.
         /// -1 = no budget (unlimited thinking), 0 = disable thinking.
         /// When exhausted, a stop-thinking sequence is injected into the stream.
@@ -227,6 +234,7 @@ namespace llaminar2
         /// Whether we're currently in the thinking phase
         bool inThinking() const { return phase_ == Phase::Reasoning; }
 
+
     private:
         /** @brief The same reasoning/answer lifecycle governs HTTP and SSE output. */
         enum class Phase
@@ -257,6 +265,45 @@ namespace llaminar2
      * Depends only on IOrchestrationRunner and ITokenizer interfaces,
      * enabling full mock-based unit testing.
      */
+    /** @brief Creates one request's generation lane. */
+    using GenerationLaneFactory = std::function<std::unique_ptr<IRequestGenerationLane>()>;
+
+    /**
+     * @brief Runs a live-state runner read on the thread that owns the runner.
+     *
+     * Under continuous batching the driver thread exclusively owns the runner,
+     * so diagnostic reads of mutable state (MoE optimization) are serialized
+     * through it instead of racing a shared step.
+     */
+    using RunnerReadSerializer = std::function<void(const std::function<void(IOrchestrationRunner &)> &)>;
+
+    /** @brief Immutable request metadata, snapshotted before concurrent serving. */
+    struct ChatRunnerMetadata
+    {
+        ThinkingMode default_thinking = ThinkingMode::Enabled;
+        SamplingParams recommended_thinking;
+        SamplingParams recommended_plain;
+        std::string stop_thinking_prompt;
+        ToolCallFormat tool_call_format = ToolCallFormat::HERMES_2_PRO;
+        DeviceId device = DeviceId::cpu();
+        MTPRuntimeConfig mtp;
+        bool serves_batch = false; ///< Requests run in a serving session on the paged pool.
+
+        static ChatRunnerMetadata snapshot(const IOrchestrationRunner &runner)
+        {
+            ChatRunnerMetadata metadata;
+            metadata.default_thinking = runner.getDefaultThinkingMode();
+            metadata.recommended_thinking = runner.getRecommendedSamplingParams(ThinkingMode::Enabled);
+            metadata.recommended_plain = runner.getRecommendedSamplingParams(ThinkingMode::Disabled);
+            metadata.stop_thinking_prompt = runner.getStopThinkingPrompt();
+            metadata.tool_call_format = runner.getToolCallFormat();
+            metadata.device = runner.primaryDeviceId();
+            metadata.mtp = runner.executionPlan().runtime.mtp;
+            metadata.serves_batch = runner.servingBatchUnsupportedReason().empty();
+            return metadata;
+        }
+    };
+
     class ChatCompletionHandler
     {
     public:
@@ -341,6 +388,21 @@ namespace llaminar2
         ChatCompletionResponse handleRawRequest(const std::string &json_body,
                                                 const StreamChunkCallback &stream_cb = nullptr);
 
+        /**
+         * @brief Connect the handler to the serving session, before the first request.
+         * @param factory Makes the lane of one request into the session.
+         * @param serializer Runs a function on the thread that owns the runner: reads of live runner
+         *        state, and image encoding, which computes with the same worker team.
+         */
+        void setGenerationLaneFactory(GenerationLaneFactory factory, RunnerReadSerializer serializer)
+        {
+            // Snapshot before any concurrent request runs: handler threads then
+            // never read the runner while the serving thread mutates it.
+            metadata_ = ChatRunnerMetadata::snapshot(runner_);
+            lane_factory_ = std::move(factory);
+            runner_reads_ = std::move(serializer);
+        }
+
         /// Generate a unique chat completion ID (e.g., "chatcmpl-a1b2c3d4e5f6")
         static std::string generateRequestId();
 
@@ -358,7 +420,8 @@ namespace llaminar2
         ///        attempt and null on bounded self-repair retries so prefill
         ///        timing is recorded exactly once per request.
         /// Returns prompt_tokens on success, or sets error response and returns -1.
-        int setupInference(const ChatCompletionRequest &request,
+        int setupInference(IRequestGenerationLane &lane,
+                           const ChatCompletionRequest &request,
                            ChatCompletionResponse &error_out,
                            std::vector<int32_t> &input_ids,
                            HttpRuntimeStats::Request *observation);
@@ -370,6 +433,10 @@ namespace llaminar2
         IOrchestrationRunner &runner_;
         ITokenizer &tokenizer_;
         std::string model_name_;
+        GenerationLaneFactory lane_factory_;
+        RunnerReadSerializer runner_reads_;
+        ChatRunnerMetadata metadata_;
+
         /// Request image pipeline (--mmproj); null rejects image parts with 400.
         std::shared_ptr<const multimodal::IPromptImageEncoder> image_encoder_;
     };

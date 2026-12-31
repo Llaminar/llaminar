@@ -27,6 +27,8 @@
  */
 
 #include "GDNRecurrenceStage.h"
+#include "kernels/common/HostRequestRows.h"
+#include "kernels/common/SeatStateScope.h"
 #include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 #include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "transfer/TransferEngine.h"
@@ -75,7 +77,7 @@ namespace llaminar2
                     std::uint64_t(params_.gpu_retained_workspace->terminalKind()), std::uint64_t{0x52455441494e4544}})
                 identity ^= word + 0x9e3779b97f4a7c15ULL + (identity << 6) + (identity >> 2);
         }
-        return identity;
+        return identity ^ reinterpret_cast<std::uintptr_t>(params_.serving_seats);
     }
 
     std::array<const TensorBase *, 6> GDNRecurrenceStage::retainedTensors() const
@@ -305,6 +307,11 @@ namespace llaminar2
          * tensor.  Keep both views synchronized so request boundaries remain
          * stable when the same graph object is prepared or replayed again.
          */
+        if (params_.requests_without_stride)
+        {
+            params_.seq_len = std::max(0, seq_len); // All rows. The kernel compares them with the rows of the requests.
+            return;
+        }
         params_.request_seq_len = seq_len;
         if (seq_len <= 0 ||
             params_.request_count <= 0 ||
@@ -867,21 +874,21 @@ namespace llaminar2
         if(params_.device_id.is_gpu() || !rows || requests<=0 || requests!=params_.request_count ||
             !hasVerifierStateCapture() || !ensureVerifierStateCaptureWorkspaceBound())return false;
         if(requests==1)return IComputeStage::planCPUVerifierStateRestoreRows(rows,requests,plans);
-        auto *owner=dynamic_cast<ICPURequestStateBankView *>(params_.kernel);
-        if(!owner || !params_.recurrence_state)return false;
-        const auto bank=owner->cpuRequestStateBankView();
-        const auto *capture=cpuVerifierStateCaptureWorkspace();
-        const int stride=params_.request_seq_len;
         const CPUGDNStateLayout layout(params_.n_heads,params_.d_k,params_.d_v);
-        if(!capture || stride<=0 || !bank.contains(requests,bank.stateElements) ||
-            bank.stateElements!=layout.floats() ||
-            verifier_capture_state_size_bound_!=bank.stateElements ||
+        const auto live=cpuRequestStates(params_.serving_row_states,params_.kernel,params_.recurrence_state,requests,layout.floats());
+        const auto *capture=cpuVerifierStateCaptureWorkspace();
+        if(!capture || live.empty() ||
+            verifier_capture_state_size_bound_!=layout.floats() ||
             verifier_capture_rows_bound_%requests ||
             (params_.request_seq_lens_host && params_.request_seq_lens_host->size()!=std::size_t(requests)))return false;
+        const std::vector<int> full_rows(params_.request_seq_lens_host ? 0 : static_cast<std::size_t>(requests),params_.request_seq_len);
+        HostRequestRows layout_of_rows;
+        if(!layout_of_rows.assign(params_.seq_len,params_.requests_without_stride ? 0 : params_.request_seq_len,
+            params_.request_seq_lens_host ? *params_.request_seq_lens_host : full_rows))return false;
         const int width=verifier_capture_rows_bound_/requests;
         const size_t head_span=CPUSharedGDNSnapshots::headFloats(layout,width);
         const size_t slots=bound_workspace_->getBufferSize(speculativeStateSlotsBufferName())/sizeof(float);
-        if(stride>width || head_span>slots/static_cast<size_t>(requests)/params_.n_heads)return false;
+        if(layout_of_rows.width()>width || head_span>slots/static_cast<size_t>(requests)/params_.n_heads)return false;
         const size_t request_span=head_span*static_cast<size_t>(params_.n_heads);
         const auto *cpu_gdn = dynamic_cast<const CPUGatedDeltaNet *>(params_.kernel);
         const float *preserved_bank_base =
@@ -891,36 +898,29 @@ namespace llaminar2
         // full state snapshots. The publisher validates every slice and all
         // destination spans before scattering any accepted state.
         for(int request=0;request<requests;++request) {
-            const int row=rows[request];
-            const int live=params_.request_seq_lens_host ? (*params_.request_seq_lens_host)[request] : stride;
-            const auto first=std::int64_t(request)*stride;
-            if(live<0 || live>stride || (row>=0 && (row<first || row>=first+live || row>=verifier_capture_rows_bound_)))return false;
+            const int row=rows[request],rows_used=layout_of_rows.live(request),first=layout_of_rows.first(request);
+            if(row>=0 && (row<first || row>=first+rows_used || row>=verifier_capture_rows_bound_))return false;
             if(row<0)continue;
-            const int local_row=static_cast<int>(row-first);
+            const int local_row=row-first;
             auto *selected=const_cast<float *>(capture)+static_cast<size_t>(request)*request_span;
             for(int head=0;head<params_.n_heads;++head)
                 if(!CPUSharedGDNSnapshots(layout,selected+static_cast<size_t>(head)*head_span,width).validRow(local_row))
                     return false;
-            const auto bytes=std::size_t(bank.stateElements)*sizeof(float);
-            auto *destination=bank.storage.data()+std::size_t(request)*bank.stateElements;
             CPUSharedGDNTransaction transaction{
                 .slots=selected,.slot_floats=request_span,.width=width,.requests=1,
-                .live_width=live,.heads=params_.n_heads,.dk=params_.d_k,.dv=params_.d_v,
-                .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_,
-                .immutable_initial_bank=
-                    (preserved_bank_base == bank.storage.data()) ? destination : nullptr};
-            plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
-                .destination=destination,.source=selected,.bytes=bytes,
-                .kind=CPUVerifierStateRestorePlanKind::SharedGDNPrefixScatter,
-                .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{transaction,local_row}});
-            if(request==0 && params_.recurrence_state!=destination)
+                .live_width=rows_used,.heads=params_.n_heads,.dk=params_.d_k,.dv=params_.d_v,
+                .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_};
+            const auto bytes=std::size_t(layout.floats())*sizeof(float);
+            const auto *initial=preserved_bank_base ? preserved_bank_base+std::size_t(request)*std::size_t(layout.floats()) : nullptr;
+            for(auto *destination:live[std::size_t(request)])
             {
-                CPUSharedGDNTransaction alias_transaction = transaction;
-                alias_transaction.immutable_initial_bank = nullptr;
+                // Only the bank that the verifier read still holds the state before its rows. A second copy of the
+                // state of the request, which the serial path keeps, is written completely.
+                transaction.immutable_initial_bank=destination==initial ? initial : nullptr;
                 plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
-                    .destination=params_.recurrence_state,.source=selected,.bytes=bytes,
+                    .destination=destination,.source=selected,.bytes=bytes,
                     .kind=CPUVerifierStateRestorePlanKind::SharedGDNPrefixScatter,
-                    .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{alias_transaction,local_row}});
+                    .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{transaction,local_row}});
             }
         }
         return true;
@@ -1350,6 +1350,7 @@ namespace llaminar2
         // =====================================================================
         if (device().is_gpu())
         {
+            const SeatStateScope seat_states(params_.serving_seats, params_.serving_drafts);
             if(std::holds_alternative<GDNPreparedQKBinding>(params_.qk_contract)&&
                 (params_.seq_len!=1||params_.request_count!=1||
                 (params_.request_seq_len!=0&&params_.request_seq_len!=1)||
@@ -1377,9 +1378,18 @@ namespace llaminar2
             const int nkh = (params_.n_k_heads > 0) ? params_.n_k_heads : params_.n_heads;
             // This is immutable input geometry, not a recovery/capability branch.
             const bool prepared_qk=std::holds_alternative<GDNPreparedQKBinding>(params_.qk_contract);
+            // One token of each request of a serving body, some with drafts, or a few of one: the scalar recurrence straight from the merged rows.
+            const bool seat_step = params_.serving_seats && (params_.serving_drafts || params_.seq_len == params_.request_count ||
+                (params_.request_count == 1 && params_.seq_len <= kServingDecodeRows));
+            if (params_.serving_seats && (!merged_qkv || prepared_qk || params_.request_seq_lens_device ||
+                                          (!seat_step && params_.request_count != 1)))
+            {
+                LOG_ERROR("[GDNRecurrenceStage] A serving body has merged rows without lengths: one of each request, or some of one");
+                return false;
+            }
             const bool direct_merged_m1 =
-                merged_qkv && params_.seq_len == 1 &&
-                (prepared_qk || nkh != params_.n_heads || params_.global_v_head_offset != 0);
+                merged_qkv && (seat_step || (params_.seq_len == 1 &&
+                (prepared_qk || nkh != params_.n_heads || params_.global_v_head_offset != 0)));
 
             const int prenorm_per_req = params_.request_count > 1 ? params_.request_seq_len : params_.seq_len;
             const bool use_prenorm_merged_prefill =
@@ -1494,7 +1504,11 @@ namespace llaminar2
                     LOG_ERROR("[GDNRecurrenceStage] Merged decode row stride exceeds native indexing");
                     return false;
                 }
-                if(const auto *p=std::get_if<GDNPreparedQKBinding>(&params_.qk_contract))
+                if (seat_step)
+                    ok = params_.kernel->recurrentStepOfSeats(static_cast<const float *>(q_base->gpu_data_ptr()),
+                        d_alpha, d_beta, d_alog, d_dtbias, d_output, params_.request_count, params_.seq_len / params_.request_count, nkh, params_.n_heads,
+                        params_.d_k, params_.d_v, params_.global_v_head_offset, params_.use_qk_l2norm);
+                else if(const auto *p=std::get_if<GDNPreparedQKBinding>(&params_.qk_contract))
                 {
                     auto execution=gpuExecution();execution.requirePreparedInput(p->storage);
                     const auto *bank=dynamic_cast<const TensorBase*>(p->storage);
@@ -1712,8 +1726,10 @@ namespace llaminar2
         const int nkh = (params_.n_k_heads > 0) ? params_.n_k_heads : params_.n_heads;
         const bool request_batched =
             params_.request_count > 1 &&
-            params_.request_seq_len > 0 &&
-            params_.seq_len == params_.request_count * params_.request_seq_len;
+            (params_.requests_without_stride ||
+             (params_.request_seq_len > 0 &&
+              params_.seq_len == params_.request_count * params_.request_seq_len));
+        const int request_stride = params_.requests_without_stride ? 0 : params_.request_seq_len;
         if (params_.request_count > 1 && !request_batched)
         {
             LOG_ERROR("[GDNRecurrenceStage] Request-batched CPU recurrence requires flattened "
@@ -1738,6 +1754,25 @@ namespace llaminar2
                 LOG_ERROR("[GDNRecurrenceStage] CPU backend lacks request-owned live recurrence state");
                 return false;
             }
+        }
+        // Serving rows address persistent per-slot states for this call only.
+        struct ServingRowStateBinding
+        {
+            ITensorGatedDeltaNet *kernel = nullptr;
+            ~ServingRowStateBinding()
+            {
+                if (kernel)
+                    (void)kernel->bindServingRowStates(nullptr);
+            }
+        } serving_row_binding;
+        if (request_batched && params_.serving_row_states)
+        {
+            if (!params_.kernel->bindServingRowStates(params_.serving_row_states))
+            {
+                LOG_ERROR("[GDNRecurrenceStage] CPU kernel cannot address serving-row states");
+                return false;
+            }
+            serving_row_binding.kernel = params_.kernel;
         }
         bool ok = false;
 
@@ -1768,7 +1803,7 @@ namespace llaminar2
                     params_.recurrence_state,
                     params_.seq_len,
                     params_.request_count,
-                    params_.request_seq_len,
+                    request_stride,
                     nkh,
                     params_.n_heads,
                     params_.d_k,
@@ -1931,7 +1966,7 @@ namespace llaminar2
                 alog_data, dtbias_data,
                 output_data, params_.recurrence_state,
                 params_.seq_len, params_.request_count,
-                params_.request_seq_len,
+                request_stride,
                 params_.n_heads, params_.d_k, params_.d_v,
                 params_.chunk_size, params_.use_qk_l2norm,
                 params_.request_seq_lens_host->data());

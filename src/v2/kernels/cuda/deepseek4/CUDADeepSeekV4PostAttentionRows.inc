@@ -22,44 +22,77 @@ static_assert(sizeof(PackedDecodePostRowTable) + sizeof(void *) + sizeof(std::ui
 
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
 #include "CUDADeepSeekV4PostAttentionRowsFlow.cuh"
+#if defined(LLAMINAR_DSV4_GROUPED_POST_TU)
+#include "CUDADeepSeekV4PostAttentionGroupedFlow.cuh"
+namespace llaminar2::deepseek4::cuda
+{
+static_assert(sizeof(WideGroupScratch) <= PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes);
+extern "C" const void *llaminarPostAttentionGroupedRowsFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionGroupedRowsFlowKernel);
+}
+extern "C" const void *llaminarPostAttentionGroupedDraftRowsFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionGroupedDraftRowsFlowKernel);
+}
+} // namespace llaminar2::deepseek4::cuda
+#else
 namespace llaminar2::deepseek4::cuda
 {
 extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept
 {
     return reinterpret_cast<const void *>(&postAttentionRowsFlowKernel);
 }
+extern "C" const void *llaminarPostAttentionWideRowsFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionWideRowsFlowKernel);
+}
 extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept
 {
     return reinterpret_cast<const void *>(&postAttentionDraftRowsFlowKernel);
 }
+extern "C" const void *llaminarPostAttentionHostedRowsFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionHostedRowsFlowKernel);
+}
 } // namespace llaminar2::deepseek4::cuda
+#endif
 #else
+#include <algorithm>
 #include <vector>
 namespace llaminar2::deepseek4::cuda
 {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
 extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept;
+extern "C" const void *llaminarPostAttentionWideRowsFlowEntry() noexcept;
+extern "C" const void *llaminarPostAttentionGroupedRowsFlowEntry() noexcept;
+extern "C" const void *llaminarPostAttentionGroupedDraftRowsFlowEntry() noexcept;
 extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept;
+extern "C" const void *llaminarPostAttentionHostedRowsFlowEntry() noexcept;
 #endif
 static_assert(std::is_trivially_copyable_v<PackedDecodePostRowTable>);
 
 struct PackedDecodePostAttentionRowsProgram::Impl
 {
     NativeCooperativeKernelAdmission admitted;
-    PackedDecodePostRowTable table;                ///< First argument of the entry: one image per row.
+    PackedDecodePostRowTable table;                ///< First argument of <=8-row entry: one image per row.
     decode_flow::PostAttentionBank *banks;         ///< Second argument: one bank per row.
     unsigned rows;                                 ///< Third argument.
     std::vector<PackedDecodePostAttentionProgram> sealed; ///< Keep the prepared weights of every row alive.
+    void *wideTableDevice = nullptr;               ///< First argument of wide/grouped entry (global memory).
+    void *groupedScratchDevice = nullptr;          ///< Shared WideGroupScratch for grouped entry.
+    unsigned grid = decode_flow::PostAttentionRowsSchedule::kGrid; ///< Resident grid width (up to 528 on H100).
 };
 
 PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepare(DeviceId device,
-    std::span<const PackedDecodePostAttentionBinding> rows, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+    std::span<const PackedDecodePostAttentionBinding> rows, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve,
+    void *wideTableDevice, std::size_t wideTableBytes, void *stream, void *groupedScratchDevice, std::size_t groupedScratchBytes)
 {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     using S = decode_flow::PostAttentionRowsSchedule;
     using Boundary = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
     const auto count = static_cast<unsigned>(rows.size());
-    if (!count || rows.size() > S::kMaxRows) throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows or too many rows");
+    if (!count || count > decode_flow::kMaxServingBodyRows) throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows or too many rows");
     std::vector<PackedDecodePostAttentionProgram> sealed;
     sealed.reserve(count);
     for (unsigned r = 0; r < count; ++r)
@@ -72,23 +105,72 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
             throw std::invalid_argument("DeepSeek-V4 post-attention rows: the rows belong to different layers");
         sealed.push_back(PackedDecodePostAttentionProgram::prepare(device, rows[r], workspaceGeneration));
     }
-    const auto admitted = Boundary::prepare(device, rows[0].staticExperts ? llaminarPostAttentionDraftRowsFlowEntry() : llaminarPostAttentionRowsFlowEntry(), kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
-    if (!S::admits(admitted.maximumGrid(), count))
+    const bool wide = count > S::kMaxRows;
+    const bool isHosted = sealed[0].impl_->args.ticket.outbound.valid();
+    const bool grouped = !isHosted && count >= kGroupedMinRows && wideTableDevice &&
+        wideTableBytes >= static_cast<std::size_t>(count) * sizeof(PackedDecodePostArguments) && stream &&
+        groupedScratchDevice && groupedScratchBytes >= kGroupedScratchBytes;
+    if (wide && !grouped && (rows[0].staticExperts || isHosted || !wideTableDevice ||
+        wideTableBytes < static_cast<std::size_t>(count) * sizeof(PackedDecodePostArguments) || !stream))
+        throw std::invalid_argument("DeepSeek-V4 wide post-attention rows: needs non-hosted placed experts, device table and stream");
+    const void *const entry = grouped
+        ? (rows[0].staticExperts ? llaminarPostAttentionGroupedDraftRowsFlowEntry() : llaminarPostAttentionGroupedRowsFlowEntry())
+        : wide ? llaminarPostAttentionWideRowsFlowEntry()
+        : rows[0].staticExperts ? llaminarPostAttentionDraftRowsFlowEntry()
+        : isHosted ? llaminarPostAttentionHostedRowsFlowEntry()
+                   : llaminarPostAttentionRowsFlowEntry();
+    const auto admitted = Boundary::prepare(device, entry, kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
+    if (!S::admits(admitted.maximumGrid(), wide ? S::kMaxRows : count))
         throw std::invalid_argument("DeepSeek-V4 post-attention rows: the device does not keep the whole grid resident");
+    const unsigned grid = grouped ? std::min(admitted.maximumGrid(), 528u) : S::kGrid;
     PackedDecodePostRowTable table{};
-    for (unsigned r = 0; r < count; ++r) table.row[r] = sealed[r].impl_->args;
-    return PackedDecodePostAttentionRowsProgram(std::make_shared<Impl>(Impl{admitted, table, rows[0].flow, count, std::move(sealed)}));
+    if (!wide && !grouped)
+    {
+        for (unsigned r = 0; r < count; ++r) table.row[r] = sealed[r].impl_->args;
+    }
+    else
+    {
+        std::vector<PackedDecodePostArguments> hostTable(count);
+        for (unsigned r = 0; r < count; ++r) hostTable[r] = sealed[r].impl_->args;
+        const auto bytes = static_cast<std::size_t>(count) * sizeof(PackedDecodePostArguments);
+        if (cudaMemcpyAsync(wideTableDevice, hostTable.data(), bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)) != cudaSuccess)
+            throw std::runtime_error("DeepSeek-V4 wide post-attention rows: failed to upload argument table");
+    }
+    return PackedDecodePostAttentionRowsProgram(std::make_shared<Impl>(Impl{admitted, table, rows[0].flow, count, std::move(sealed),
+        (wide || grouped) ? wideTableDevice : nullptr, grouped ? groupedScratchDevice : nullptr, grid}));
 #else
-    (void)device, (void)rows, (void)workspaceGeneration, (void)reserve;
+    (void)device, (void)rows, (void)workspaceGeneration, (void)reserve, (void)wideTableDevice, (void)wideTableBytes, (void)stream,
+        (void)groupedScratchDevice, (void)groupedScratchBytes;
     throw std::invalid_argument("DeepSeek-V4 post-attention rows: the Hopper entry was not built");
 #endif
 }
 
 void PackedDecodePostAttentionRowsProgram::record(void *stream, std::uint64_t workspaceGeneration) const
 {
-    auto table = impl_->table;
     auto *banks = impl_->banks;
     auto rows = impl_->rows;
+    if (impl_->groupedScratchDevice)
+    {
+        const auto *tablePtr = static_cast<const PackedDecodePostArguments *>(impl_->wideTableDevice);
+        auto *planPtr = impl_->groupedScratchDevice;
+        for (unsigned r = 0; r < rows; ++r)
+            if (!admitsPostAttentionArguments(impl_->sealed[r].impl_->args, decode_flow::PostAttentionRowsSchedule::kGrid))
+                throw std::logic_error("DeepSeek-V4 grouped post-attention rows would be launched with arguments that the dataflow does not compute");
+        void *params[] = {&tablePtr, &banks, &planPtr, &rows};
+        NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(impl_->admitted, params, impl_->grid, stream, workspaceGeneration);
+        return;
+    }
+    if (impl_->wideTableDevice)
+    {
+        const auto *tablePtr = static_cast<const PackedDecodePostArguments *>(impl_->wideTableDevice);
+        for (unsigned r = 0; r < rows; ++r)
+            if (!admitsPostAttentionArguments(impl_->sealed[r].impl_->args, decode_flow::PostAttentionRowsSchedule::kGrid))
+                throw std::logic_error("DeepSeek-V4 wide post-attention rows would be launched with arguments that the dataflow does not compute");
+        void *params[] = {&tablePtr, &banks, &rows};
+        NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(impl_->admitted, params, decode_flow::PostAttentionRowsSchedule::kGrid, stream, workspaceGeneration);
+        return;
+    }
+    auto table = impl_->table;
     for (unsigned r = 0; r < rows; ++r)
         if (!admitsPostAttentionArguments(table.row[r], decode_flow::PostAttentionRowsSchedule::kGrid))
             throw std::logic_error("DeepSeek-V4 post-attention rows would be launched with arguments that the dataflow does not compute");

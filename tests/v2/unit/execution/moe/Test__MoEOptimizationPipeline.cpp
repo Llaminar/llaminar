@@ -449,7 +449,6 @@ namespace llaminar2
                 RankOrchestrator::Config parent;
                 parent.mode = RankOrchestrator::ParallelismMode::TP_PP;
                 parent.prefix_cache.enabled = false;
-                parent.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
                 std::vector<std::unique_ptr<IInferenceRunner>> stages;
                 std::vector<PipelineReceiptRunner *> observations;
                 for (std::size_t i = 0; i < 2; ++i)

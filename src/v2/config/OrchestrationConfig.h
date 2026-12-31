@@ -40,10 +40,16 @@
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include <string>
 #include <vector>
-#include <cstdint>
 #include <optional>
+#include <cstdint>
 #include <utility>
 #include <memory>
+
+namespace llaminar2
+{
+    /** @brief Typed §9.4 intent; definition owned by execution/config/ServingCapacity.h. */
+    class ServingCapacityRequest;
+}
 
 namespace llaminar2
 {
@@ -383,8 +389,12 @@ namespace llaminar2
         std::string model_path; ///< Path to GGUF model file
         /** Explicit optional shared predictor artifact; main metadata and globals remain authoritative. */
         std::optional<SharedPredictorGGUFSource> shared_predictor;
+        /** Explicit device placement for the --mmproj vision tower (auto keeps it on the continuation device). */
+        enum class VisionTowerDevice : std::uint8_t { Auto, CPU, GPU };
         /** Optional vision projector GGUF (llama.cpp mmproj); enables image input for vision checkpoints. */
         std::string mmproj_path;
+        /** Placement of the --mmproj vision tower; cpu keeps its weights/workspace in host RAM to save GPU VRAM. */
+        VisionTowerDevice vision_tower_device = VisionTowerDevice::Auto;
         int max_seq_len = 4096; ///< Maximum sequence length
         /**
          * Explicit captured-prefill cap, distinct from KV context capacity.
@@ -401,9 +411,34 @@ namespace llaminar2
         std::string prompt; ///< Input prompt.
         bool prompt_was_explicitly_provided = false; ///< Distinguishes an omitted prompt from `--prompt ""`.
         int n_predict = -1; ///< Tokens to generate (-1 = until EOS)
-        int batch_size = 1; ///< Batch size
+        int batch_size = 1; ///< Seats of the runner; set by bindParallelToRunner().
         int n_threads = -1; ///< Thread count (-1 = auto)
         int seed = -1;      ///< RNG seed (-1 = random)
+
+        // =========================================================================
+        // Serving capacity
+        // =========================================================================
+
+        /** @brief Requests that run at the same time (--parallel; serve and benchmark). */
+        int parallel = 1;
+
+        /**
+         * @brief Serving capacity derived from --parallel.
+         * @return N running requests, up to 32 waiting or still being
+         *         delivered, and one response buffer per accepted request.
+         */
+        [[nodiscard]] ServingCapacityRequest servingCapacityRequest() const;
+
+        /**
+         * @brief Size the runner for --parallel before it is built.
+         *
+         * The runner gets one seat per concurrent request (batch_size), so PMA
+         * admits KV for all of them. A benchmark starts its requests together, and a
+         * runner without a page pool verifies their MTP drafts as one group.
+         * @param planning True for plan, whose document serve and benchmark apply.
+         * @throws std::invalid_argument When a mode that runs one request asks for more.
+         */
+        void bindParallelToRunner(bool planning);
 
         // =========================================================================
         // Sampling Configuration
@@ -440,8 +475,13 @@ namespace llaminar2
         // =========================================================================
 
         bool serve_mode = false;              ///< Run HTTP server (--serve)
-        int serve_port = 8080;                ///< Server port (--port)
-        std::string serve_host = "127.0.0.1"; ///< Server bind address (--host)
+        bool local_requests = false;          ///< The command runs requests in a serving session without HTTP (oneshot, chat, benchmark).
+        /** @return Whether requests run in a serving session. */
+        bool servesRequests() const noexcept { return serve_mode || local_requests; }
+        int serve_port = 8080;                        ///< Server port (--port)
+        std::string serve_host = "127.0.0.1";         ///< Server bind address (--host)
+        std::vector<std::string> served_model_names;  ///< Optional model aliases advertised on GET /v1/models (--served-model-name)
+        std::string api_key;                          ///< Optional Bearer token required on /v1/* routes (--api-key)
 
         // =========================================================================
         // Fused Attention Configuration
@@ -527,7 +567,7 @@ namespace llaminar2
         // Prefix Cache and MTP
         // =========================================================================
 
-        PrefixCacheRuntimeConfig prefix_cache; ///< Enabled bounded tiered prefix-state cache settings
+        PrefixCacheRuntimeConfig prefix_cache; ///< Typed prefix-cache intents and bounded tiered prefix-state cache settings
         bool prefix_cache_ram_budget_explicit = false; ///< True when user explicitly set prefix cache RAM budget via CLI/config.
         ImmutableRowTablePolicy ngram_table_policy; ///< Requested native PLE storage preference and bounded mmap windows; resolved only by final PMA admission.
         MoERoutedExpertStoragePolicy moe_expert_storage_policy{

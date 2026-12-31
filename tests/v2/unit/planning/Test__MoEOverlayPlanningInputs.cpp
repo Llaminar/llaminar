@@ -58,6 +58,8 @@ namespace llaminar2
             plan.continuation_domain = domain.name;
             plan.base_model_domain = domain.name;
             plan.shared_expert_domain = domain.name;
+            if (cross_rank)
+                plan.continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
             plan.domains = {domain};
             plan.routed_tiers = {{.name = "not-a-temperature", .domain = domain.name, .priority = 37, .fallback = true}};
             return plan;
@@ -965,7 +967,6 @@ namespace llaminar2
         fixture.rank.primary_device = GlobalDeviceAddress::cpu();
         fixture.rank.runtime.max_seq_len = 32;
         fixture.rank.runtime.prefix_cache.enabled = false;
-        fixture.rank.runtime.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         fixture.rank.runtime.mtp.enabled = true;
         auto &overlay = *fixture.config.moe_routed_expert_plan;
         overlay.first_model_layer = 47;

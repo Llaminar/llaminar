@@ -13,6 +13,8 @@
 
 #include "execution/runner/IOrchestrationRunner.h"
 #include "execution/runner/IOrchestrationRunnerFactory.h"
+#include "execution/config/ServingCapacity.h"
+#include "execution/serving/SingleRequestSession.h"
 #include <gmock/gmock.h>
 
 namespace llaminar2::test
@@ -38,6 +40,8 @@ namespace llaminar2::test
     class MockOrchestrationRunner : public IOrchestrationRunner
     {
     public:
+        std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const override { return nullptr; }
+
         MockOrchestrationRunner()
         {
             // Set up default return values
@@ -118,6 +122,8 @@ namespace llaminar2::test
         MOCK_METHOD(void, clearCache, (), (override));
         MOCK_METHOD(bool, purgePrefixCache, (), (override));
         MOCK_METHOD(DeviceId, primaryDeviceId, (), (const, override));
+        std::string serving_batch_refusal = "unsupported runner"; ///< Empty for a runner that serves requests in a batch.
+        std::string servingBatchUnsupportedReason() const override { return serving_batch_refusal; }
         MOCK_METHOD(uint64_t, moeRuntimeMovementEpoch, (), (const, override));
         MOCK_METHOD(MoEOptimizationStatus, moeOptimizationStatus, (), (const, override));
         /** @return Passive completed ledger; expectations distinguish opt-in export from routine logs. */
@@ -212,7 +218,31 @@ namespace llaminar2::test
             ON_CALL(*this, config()).WillByDefault(testing::ReturnRef(config_));
         }
 
+        // Serving: this runner holds one request at a time, so the production
+        // session for such runners drives the mocked calls.
+        using IOrchestrationRunner::beginServingBatch;
+        bool beginServingBatch(int, std::shared_ptr<PhysicalMemorySuballocationLease>, std::function<void()>) override
+        {
+            serving_session_ = std::make_unique<SingleRequestSession>(*this, config().max_seq_len, kServingWaitingRequests);
+            return true;
+        }
+        bool submitServingRequest(ServingBatchRequest request) override
+        {
+            return serving_session_->submit(std::move(request), serving_error_) != ServingSubmissionOutcome::Refused;
+        }
+        void cancelServingRequest(std::uint64_t id) override { serving_session_->cancel(id); }
+        void grantServingTokens(std::uint64_t id, int tokens) override { serving_session_->grant(id, tokens); }
+        void forceServingToken(std::uint64_t id, int32_t token) override { serving_session_->force(id, token); }
+        std::vector<ServingBatchEvent> stepServingBatch() override { return serving_session_->step(); }
+        std::string servingBatchFailure() const override { return serving_session_->failure(); }
+        ServingBatchOccupancy servingBatchOccupancy() const override { return serving_session_->occupancy(); }
+        bool servingBatchIdle() const override { return serving_session_->idle(); }
+        bool servingBatchHasRunnableWork() const override { return serving_session_->hasRunnableWork(); }
+        void endServingBatch() override { serving_session_->end(); }
+
     private:
+        std::unique_ptr<SingleRequestSession> serving_session_;
+        std::string serving_error_;
         std::string empty_error_;
         std::string error_;
         RankExecutionPlan default_plan_;

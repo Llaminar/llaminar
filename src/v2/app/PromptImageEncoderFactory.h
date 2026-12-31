@@ -33,5 +33,5 @@ class PhysicalMemoryAuthority;
  */
 std::shared_ptr<const multimodal::IPromptImageEncoder> createPromptImageEncoder(
     const std::string &mmproj_path, const std::string &model_path, const IMPIContext &mpi, DeviceId continuation,
-    const std::shared_ptr<PhysicalMemoryAuthority> &memory);
+    const std::shared_ptr<PhysicalMemoryAuthority> &memory, bool force_host = false);
 } // namespace llaminar2

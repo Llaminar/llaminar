@@ -378,8 +378,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     }
     binding.visit = {visits.data + GridVisit::offset(GridPhase::Prefill), 0, 1};
     const auto native = backend::NativeAttentionProgram::prepare(device, binding, generation, reserve);
-    Grid grid(device, rows, positions.data, csa,
-        nativeWo && !exact ? Grid::WoCut::JoinedNativeGrouped :
+    const auto woCut = nativeWo && !exact ? Grid::WoCut::JoinedNativeGrouped :
         nativeWo ? (general ? Grid::WoCut::JoinedNativeGeneral : Grid::WoCut::JoinedNativeHot) :
         variable ? Grid::WoCut::JoinedHopperVariable : general ? Grid::WoCut::JoinedHopperGeneral :
         exact ? (hasPool ? Grid::WoCut::JoinedExactDecoded : Grid::WoCut::JoinedExactWindow) :
@@ -387,8 +386,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         hasPool && !transposed ? Grid::WoCut::JoinedInteriorDecoded :
         csa ? Grid::IndexedCohort{64, 8, 2, capacity, poolRows, slab, bool(peer_)}.cut() :
         transposedWindow ? Grid::WoCut::JoinedTransposedWindow :
-        transposed ? Grid::WoCut::JoinedTransposed : Grid::WoCut::JoinedWindow,
-        family, binding.queryImage);
+        transposed ? Grid::WoCut::JoinedTransposed : Grid::WoCut::JoinedWindow;
+    Grid grid(device, rows, positions.data, csa, woCut, family, binding.queryImage);
     ASSERT_EQ(grid.exchangesShortlist(), bool(peer_));
     using Role = Grid::Role;
     grid.bind(post, stream_, generation);
@@ -751,6 +750,169 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             }
             else ASSERT_TRUE(reference.at(index) == image) << "Wo partial, raw ring, compressor or HC state changed";
             ++index;
+            first += count;
+        }
+    }
+    if (!peer_ && !priorTape)
+    {
+        // The same pieces for one request of a serving session: raw window and carry in a bank of seats, compressed rows and keys in scattered pages.
+        constexpr unsigned seats = 3, pageTokens = 256, mine = 1;
+        const unsigned pagesPerRequest = (unsigned(poolRows) * unsigned(hasPool ? ratio : 4) + pageTokens - 1u) / pageTokens;
+        const unsigned perPage = hasPool ? pageTokens / unsigned(ratio) : 1u;
+        const std::size_t kvBytes = format.entryBytes(), keyBytes = ix.entryBytes();
+        const std::size_t keysAt = (perPage * kvBytes + 255u) / 256u * 256u, frameBytes = keysAt + (perPage * keyBytes + 255u) / 256u * 256u;
+        const std::size_t frameCount = std::size_t(seats) * pagesPerRequest;
+        using ll::serving_pages::PageEntry;
+        std::vector<PageEntry> table(frameCount);
+        std::vector<unsigned> order(frameCount);
+        std::iota(order.begin(), order.end(), 0u);
+        std::shuffle(order.begin(), order.end(), std::mt19937(97));
+        for (std::size_t i = 0; i < frameCount; ++i) table[i] = PageEntry::make(ll::serving_pages::PagePlace::Resident, order[i]);
+        DeviceBuffer<PageEntry> pageTable(frameCount);
+        DeviceBuffer<std::uint32_t> seatWord(1);
+        DeviceBuffer<std::uint8_t> frames(hasPool ? frameCount * frameBytes : 0), rings(seats * ring.count);
+        DeviceBuffer<float> carries(seats * carry.count), carriesScores(carries.count), ixCarries(csa ? seats * ixCarry.count : 0), ixCarriesScores(ixCarries.count);
+        stage(pageTable, table);
+        stage(seatWord, std::vector<std::uint32_t>{mine});
+        const auto entriesAt = [&](std::size_t section, std::size_t bytes) {
+            return hasPool ? PagedEntries::of(frames.data, section, frameBytes, pageTable.data, pagesPerRequest, std::uint32_t(bytes), pageTokens, unsigned(ratio)) : PagedEntries{};
+        };
+        const PieceSeat ofKV{seatWord.data, entriesAt(0, kvBytes)}, ofKeys{seatWord.data, csa ? entriesAt(keysAt, keyBytes) : PagedEntries{}}, ofRing{seatWord.data, {}};
+        auto pagedSource = source;
+        const auto rebind = [](backend::IngressCompactStateBinding &s, float *kv, float *score, const PieceSeat &seat) {
+            s.pool.stateKV = s.stateKV = kv;
+            s.pool.stateScore = s.stateScore = score;
+            s.pool.pool = seat.entries.section;
+            s.pool.paged = seat;
+        };
+        if (hasPool) rebind(*pagedSource.compressedAttention, carries.data, carriesScores.data, ofKV);
+        if (csa) rebind(*pagedSource.compressedIndexer, ixCarries.data, ixCarriesScores.data, ofKeys);
+        auto pagedBinding = binding;
+        auto pagedRaw = raw;
+        pagedRaw.ring = rings.data;
+        pagedRaw.paged = ofRing;
+        pagedBinding.raw = pagedRaw;
+        pagedBinding.attention.rawRing = rings.data;
+        pagedBinding.attention.pool = hasPool ? ofKV.entries.section : nullptr;
+        pagedBinding.attention.paged = hasPool ? ofKV : ofRing;
+        if (csa) { pagedBinding.indexer->pool = ofKeys.entries.section; pagedBinding.indexer->paged = ofKeys; }
+        auto pagedOutput = output;
+        pagedOutput.raw = pagedRaw;
+        if (pagedBinding.originalWo) pagedBinding.originalWo = &pagedOutput;
+        if (pagedBinding.fusedWo)
+        {
+            auto fused = *cut;
+            fused.projection.raw = pagedRaw;
+            pagedBinding.fusedWo = std::make_shared<wo::FusedWoOutputCut>(fused);
+        }
+        const auto pagedIngress = backend::PrefillIngressProgram::prepare(device, pagedSource, generation, reserve);
+        const auto pagedNative = backend::NativeAttentionProgram::prepare(device, pagedBinding, generation, reserve);
+        Grid pagedGrid(device, rows, positions.data, csa, woCut, family, binding.queryImage);
+        pagedGrid.bind(post, stream_, generation);
+        pagedGrid.bind(pagedIngress, stream_, generation);
+        pagedGrid.bind(pagedNative, stream_, generation);
+        {
+            // Attention and raw window of different requests.
+            auto bad = pagedBinding;
+            bad.attention.paged.seat = seatWord.data + 1;
+            EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
+        }
+        ll::CUDAGraphCapture served(stream_, ordinal);
+        ASSERT_TRUE(served.beginCapture());
+        pagedGrid.record(Role::Attention, stream_, generation); // It sizes both kernels of the layer, so both are in the graph.
+        pagedGrid.record(Role::Post, stream_, generation);
+        ASSERT_TRUE(served.endCapture());
+        ASSERT_TRUE(served.instantiate());
+        // One state for every seat; only that of this request may change.
+        std::mt19937 bytes(211);
+        const auto dirty = [&](const auto &buffer) { std::vector<std::uint8_t> v(buffer.count); for (auto &b : v) b = std::uint8_t(bytes() & 0x3fu); return v; };
+        auto ringsNow = dirty(rings), framesNow = dirty(frames);
+        std::array<std::vector<float>, 4> carriesNow;
+        const std::array<DeviceBuffer<float> *, 4> banks{&carries, &carriesScores, &ixCarries, &ixCarriesScores}, single{&carry, &carryScores, &ixCarry, &ixCarryScores};
+        for (std::size_t i = 0; i < 4; ++i) carriesNow[i] = randomVector(banks[i]->count, 311 + int(i), 0.125f);
+        const auto place = [&](unsigned k, std::size_t section, std::size_t size) {
+            return framesNow.begin() + std::ptrdiff_t(table[mine * pagesPerRequest + k / perPage].index() * frameBytes + section + k % perPage * size);
+        };
+        const auto fromSession = [&] {
+            const auto cutOut = [](const auto &all, std::size_t each) {
+                using V = std::decay_t<decltype(all)>;
+                return V(all.begin() + std::ptrdiff_t(mine * each), all.begin() + std::ptrdiff_t((mine + 1) * each));
+            };
+            stage(ring, cutOut(ringsNow, ring.count));
+            for (std::size_t i = 0; i < 4; ++i) if (banks[i]->count) stage(*single[i], cutOut(carriesNow[i], single[i]->count));
+            std::vector<std::uint8_t> whole(pool.count), keys(ixPool.count);
+            for (unsigned k = 0; hasPool && k < unsigned(poolRows); ++k)
+            {
+                std::copy_n(place(k, 0, kvBytes), kvBytes, whole.begin() + std::ptrdiff_t(k * kvBytes));
+                if (csa) std::copy_n(place(k, keysAt, keyBytes), keyBytes, keys.begin() + std::ptrdiff_t(k * keyBytes));
+            }
+            if (hasPool) stage(pool, whole);
+            if (csa) stage(ixPool, keys);
+        };
+        /** Put the state of the contiguous run where the session keeps it. */
+        const auto toSession = [&] {
+            const auto put = [](auto &all, const auto &one) { std::ranges::copy(one, all.begin() + std::ptrdiff_t(mine * one.size())); };
+            put(ringsNow, download(ring));
+            for (std::size_t i = 0; i < 4; ++i) if (banks[i]->count) put(carriesNow[i], download(*single[i]));
+            const auto whole = hasPool ? download(pool) : std::vector<std::uint8_t>{}, keys = csa ? download(ixPool) : std::vector<std::uint8_t>{};
+            for (unsigned k = 0; hasPool && k < unsigned(poolRows); ++k)
+            {
+                std::copy_n(whole.begin() + std::ptrdiff_t(k * kvBytes), kvBytes, place(k, 0, kvBytes));
+                if (csa) std::copy_n(keys.begin() + std::ptrdiff_t(k * keyBytes), keyBytes, place(k, keysAt, keyBytes));
+            }
+        };
+        const auto results = [&] {
+            // The shortlist and the scores behind the live rows keep what an earlier launch left.
+            return std::tuple{download(partial), download(trunk), download(factors), download(comb), csa ? download(selected) : std::vector<int>{}};
+        };
+        ll::CUDAGraphCapture contiguous(stream_, ordinal);
+        ASSERT_TRUE(contiguous.beginCapture());
+        grid.record(Role::Attention, stream_, generation);
+        grid.record(Role::Post, stream_, generation);
+        ASSERT_TRUE(contiguous.endCapture());
+        ASSERT_TRUE(contiguous.instantiate());
+        const unsigned most = unsigned(capacity);
+        unsigned first = csa ? 4u * (top - 1) : hasPool ? 124u : 0u;
+        for (const unsigned count : {most, 1u, std::min(3u, most), 0u, std::min(129u, most), std::min(127u, most), most})
+        {
+            SCOPED_TRACE(::testing::Message() << "piece of a serving request: first=" << first << " count=" << count);
+            if (hasPool && first + count > unsigned(poolRows) * unsigned(ratio)) break;
+            std::vector<int> pos(capacity, -1);
+            std::iota(pos.begin(), pos.begin() + count, int(first));
+            stage(positions, pos);
+            stage(live, std::vector<int>{int(count)});
+            const auto inputs = [&] {
+                stage(visits, std::vector<int>(visits.count));
+                stage(trunk, trunkInput);
+                if (!exact) CUDA_OK(cudaMemsetAsync(postTrunk.data, 0, postTrunk.count * sizeof(float), stream_));
+                for (auto *b : {&partial, &comb}) stage(*b, std::vector<float>(b->count, -43.f));
+                stage(factors, std::vector<float>(factors.count, 0.375f));
+                if (csa) stage(selected, std::vector<int>(selected.count, -7));
+                if (csa) stage(ixQuery, std::vector<float>(ixQuery.count, -7.f));
+            };
+            stage(rings, ringsNow);
+            if (hasPool) stage(frames, framesNow);
+            for (std::size_t i = 0; i < 4; ++i) if (banks[i]->count) stage(*banks[i], carriesNow[i]);
+            ASSERT_NO_FATAL_FAILURE(fromSession());
+            ASSERT_NO_FATAL_FAILURE(inputs());
+            ASSERT_TRUE(contiguous.launch());
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto expected = results();
+            ASSERT_NO_FATAL_FAILURE(inputs());
+            ASSERT_TRUE(served.launch());
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto actual = results();
+            const auto same = [](const auto &x, const auto &y) { return x.size() == y.size() && !std::memcmp(x.data(), y.data(), x.size() * sizeof(x[0])); };
+            EXPECT_TRUE(same(std::get<0>(actual), std::get<0>(expected))) << "attention partial";
+            EXPECT_TRUE(same(std::get<1>(actual), std::get<1>(expected))) << "residual trunk";
+            EXPECT_TRUE(same(std::get<2>(actual), std::get<2>(expected))) << "write factors";
+            EXPECT_TRUE(same(std::get<3>(actual), std::get<3>(expected))) << "combination";
+            EXPECT_TRUE(same(std::get<4>(actual), std::get<4>(expected))) << "shortlist";
+            toSession();
+            EXPECT_TRUE(download(rings) == ringsNow) << "raw windows of the seats";
+            if (hasPool) { EXPECT_TRUE(download(frames) == framesNow) << "pages"; }
+            for (std::size_t i = 0; i < 4; ++i) if (banks[i]->count) { EXPECT_TRUE(same(download(*banks[i]), carriesNow[i])) << "carry bank " << i; }
+            if (HasFailure()) break;
             first += count;
         }
     }

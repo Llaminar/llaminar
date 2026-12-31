@@ -50,8 +50,6 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
     DeviceBuffer<std::int8_t> codes(capacity * hidden);
     DeviceBuffer<float> scales(capacity * hidden / 32);
     DeviceBuffer<std::int32_t> sums(scales.count);
-    DeviceBuffer<const float *> aRefs(1), bRefs(1);
-    DeviceBuffer<float *> cRefs(1);
     upload(matrix, randomVector(matrix.count, 942, 0.02f));
     std::vector<std::uint16_t> half(halfMatrix.count);
     const auto halfReference = randomVector(half.size(), 921, 0.03f);
@@ -140,13 +138,11 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
             const float *hostA[]{input};
             const float *hostB[]{static_cast<const float *>(w.weights)};
             float *hostC[]{p.output};
-            ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
-                hostA, hostB, hostC, 1, ordinal, stream_));
             if (w.encoding == Enc::FP32)
-                ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                ASSERT_TRUE(cudaFp32_tiny_batched_projection(hostA, hostB, hostC,
                     rows, p.columns, width, 1, ordinal, stream_));
             else
-                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(hostA, hostB, hostC,
                     rows, p.columns, width, 1, w.encoding == Enc::BF16 ? 1 : 0, ordinal, stream_));
         }
     };

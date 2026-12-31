@@ -185,6 +185,13 @@ namespace llaminar2
          */
         std::string toString() const;
 
+        /**
+         * Get socket ID for a CPU from topology
+         * @param cpu_id CPU ID to query
+         * @return Socket (physical_package_id), or 0 if detection fails
+         */
+        static int parseSocketId(int cpu_id);
+
     private:
         NodeTopology() = default;
 
@@ -225,13 +232,6 @@ namespace llaminar2
          * @return Memory size in bytes
          */
         static size_t parseMemoryInfo(const std::string &path);
-
-        /**
-         * Get socket ID for a CPU from topology
-         * @param cpu_id CPU ID to query
-         * @return Socket (physical_package_id), or 0 if detection fails
-         */
-        static int parseSocketId(int cpu_id);
 
         // =========================================================================
         // Instance data

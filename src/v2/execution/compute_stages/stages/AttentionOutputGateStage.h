@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "../ActivationQ8ProducerStage.h"
 #include "../IComputeStage.h"
 #include "../StageParamsBase.h"
 #include "../../../memory/BufferId.h"
@@ -28,7 +29,7 @@ namespace llaminar2
      * where gate is a learned projection (GEMM output) and input is
      * the attention output before residual addition.
      */
-    class AttentionOutputGateStage : public IComputeStage
+    class AttentionOutputGateStage : public IComputeStage, public ActivationQ8ProducerStage
     {
     public:
         /** @brief Participant-local packed geometry and borrowed arena tensors. */
@@ -42,6 +43,10 @@ namespace llaminar2
 
             int seq_len = 0;     ///< Required positive live row count, independent of buffer capacity.
             int feature_dim = 0; ///< Required positive live columns from resolved graph geometry.
+
+            /// Also write the output as INT8 blocks for the quantized projection right after this
+            /// stage. CUDA prefill only; the FP32 output does not change.
+            bool publish_q8 = false;
 
             // Optional BufferIds for contract-based coherence
             std::optional<BufferId> input_buffer_id;
@@ -93,6 +98,9 @@ namespace llaminar2
                        ? CPURetainedTeamMode::CollectiveTeam
                        : CPURetainedTeamMode::None;
         }
+
+        /** @return Whether the recorded kernel also writes INT8 rows. */
+        uint64_t graphCaptureVariantSignature() const override { return publishes() ? 0x5138524f57530001ull : 0u; }
 
         /** @brief Inspect immutable parameters without transferring ownership. */
         const Params &getParams() const { return params_; }

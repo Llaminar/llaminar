@@ -22,8 +22,10 @@
 #include "interfaces/IWorkspaceConsumer.h"
 #include "tensors/TensorKernels.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
+#include "kernels/cuda/serving/CUDAServingDrafts.h"
 #include "memory/BufferArena.h"
 #include "transfer/TransferEngine.h"
+#include <cuda_runtime.h>
 #endif
 #include <algorithm>
 #include <limits>
@@ -109,12 +111,22 @@ Footprint quote(const DeepSeekV4DrafterManifest &m, DeviceId device, int bucketR
     return f;
 }
 
+/** @brief External device pointers used when publishing into per-seat serving drafter rings. */
+struct ServingBinding
+{
+    const std::int32_t *pieceCount = nullptr;
+    const std::int32_t *positions = nullptr;
+    const std::uint32_t *seat = nullptr;
+    const serving_step::Window *window = nullptr;
+    serving_drafts::KeptRows kept{};
+    std::uint32_t seatCount = 0;
+    std::vector<std::uint8_t *> rings;
+};
+
 /** @brief All external roots resolve their original identities through the admitted arena. */
 struct Operands
 {
-    TensorBase *capture, *count, *positions, *ring;
-    B countId, positionsId;
-    std::size_t countWord;
+    TensorBase *capture = nullptr;
 };
 
 /** @brief One matrix and the FP32 gain of the norm behind it. */
@@ -129,8 +141,9 @@ class CountedContext final : public IComputeStage, public IWorkspaceConsumer, pu
 {
 public:
     /** @brief Pin matching cold quote, prepared weight encodings and original device roles. */
-    CountedContext(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Operands operands, int bucketRows)
-        : IComputeStage(owner->device()), owner_(std::move(owner)), operands_(operands), bucket_(bucketRows),
+    CountedContext(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Operands operands, int bucketRows,
+        ServingBinding serving)
+        : IComputeStage(owner->device()), owner_(std::move(owner)), operands_(operands), serving_(std::move(serving)), bucket_(bucketRows),
           footprint_(quote(owner_->manifest(), device(), bucket_)), layout_(ringLayout(owner_->manifest())),
           projections_(resolveProjections()), storage_(device(), roots()) {}
 
@@ -174,14 +187,33 @@ public:
         const auto exec = gpuExecution();
         const auto stream = exec.nativeStream();
         requireSeal(stream);
-        for (auto *root : {operands_.capture, operands_.count, operands_.positions, operands_.ring}) exec.requirePreparedInput(root);
+        exec.requirePreparedInput(operands_.capture);
+        if (serving_.window) exec.requirePreparedOutput(operands_.capture);
         for (const auto &p : projections_) exec.requirePreparedInput(p.gain);
-        exec.requirePreparedOutput(operands_.ring);
         const auto &m = owner_->manifest();
-        const auto *count = static_cast<const std::int32_t *>(operands_.count->gpu_data_ptr()) + operands_.countWord;
+        const std::int32_t *count = nullptr;
+        const std::int32_t *positions = nullptr;
+        DSparkCommittedSeats seats{};
+        if (serving_.window)
+        {
+            auto kept = serving_.kept;
+            kept.features = static_cast<float *>(operands_.capture->gpu_data_ptr());
+            kept.width = static_cast<std::uint32_t>(m.captureWidth());
+            kept.most_rows = static_cast<std::uint32_t>(bucket_);
+            if (cuda::serving::recordKeptRows(serving_.window, kept, bucket_, static_cast<cudaStream_t>(stream)) != cudaSuccess)
+                throw std::runtime_error("DeepSeek-V4 CUDA committed context: could not record kept-row compaction");
+            count = kept.count;
+            positions = kept.positions;
+            seats = {.seat = kept.seats, .count = static_cast<int>(serving_.seatCount), .eachRow = true};
+        }
+        else
+        {
+            count = serving_.pieceCount;
+            positions = serving_.positions;
+            seats = {.seat = serving_.seat, .count = static_cast<int>(serving_.seatCount), .eachRow = false};
+        }
         const CommittedProjectionRows rows{count, bucket_, footprint_.pitch};
-        const DSparkCommittedSuffixSource source{count, static_cast<const std::int32_t *>(operands_.positions->gpu_data_ptr()),
-            bucket_, m.window(), m.contextLimit()};
+        const DSparkCommittedSuffixSource source{count, positions, bucket_, m.window(), m.contextLimit(), seats};
         auto scratch = footprint_.scratch;
         if (a_) scratch.quant = static_cast<std::int8_t *>(a_->data());
         if (scales_) scratch.scales = static_cast<float *>(scales_->data());
@@ -193,6 +225,9 @@ public:
         const auto gain = [](const Projection &p) {
             return std::span<const float>{static_cast<const float *>(p.gain->gpu_data_ptr()), static_cast<std::size_t>(p.matrix.columns())};
         };
+        const auto ringSpan = [&](std::size_t l) -> std::span<std::uint8_t> {
+            return {serving_.rings[l], static_cast<std::size_t>(serving_.seatCount) * layout_.stageBytes()};
+        };
         const auto &fc = projections_.front();
         const auto *tape = static_cast<const float *>(operands_.capture->gpu_data_ptr());
         // Without a Q8_0 matrix everything below is one chain with one control launch.
@@ -203,7 +238,6 @@ public:
         recordCUDADeepSeekV4DSparkCommittedFCNorm(source, gain(fc), {projected, cells(fc.matrix.columns())}, m.normEps(), stream, chain);
         const auto packed = std::find_if(projections_.begin() + 1, projections_.end(), [](const Projection &p) { return p.matrix.quantized(); });
         if (packed != projections_.end()) packed->matrix.recordPack(rows, projected, scratch, ordinal, stream);
-        auto *ring = static_cast<std::uint8_t *>(operands_.ring->gpu_data_ptr());
         if (joinsLayers(footprint_.projections))
         {
             std::vector<DSparkCommittedBF16Projection> matrices;
@@ -213,7 +247,7 @@ public:
                 const auto &p = projections_[l + 1u];
                 const std::span<float> plane{latent + l * cells(p.matrix.columns()), cells(p.matrix.columns())};
                 matrices.push_back({p.matrix.floating(), {projected, cells(p.matrix.reduction())}, plane, p.matrix.columns(), p.matrix.reduction()});
-                layers.push_back({source, m.kvFormat(), m.rope(), m.normEps(), gain(p), plane, 1, {ring + l * layout_.stageBytes(), layout_.stageBytes()}});
+                layers.push_back({source, m.kvFormat(), m.rope(), m.normEps(), gain(p), plane, 1, ringSpan(l)});
             }
             recordCUDADeepSeekV4DSparkCommittedBF16({count, bucket_, footprint_.pitch}, matrices, stream, chain);
             recordCUDADeepSeekV4DSparkCommittedSuffixKV(layers, stream, chain);
@@ -224,9 +258,9 @@ public:
             const auto &p = projections_[l + 1u];
             const auto tiles = p.matrix.recordTiles(rows, projected, scratch, latent, ordinal, stream);
             recordCUDADeepSeekV4DSparkCommittedSuffixKV({source, m.kvFormat(), m.rope(), m.normEps(), gain(p),
-                {tiles.data, cells(p.matrix.columns()) * tiles.planes}, tiles.planes, {ring + l * layout_.stageBytes(), layout_.stageBytes()}}, stream);
+                {tiles.data, cells(p.matrix.columns()) * tiles.planes}, tiles.planes, ringSpan(l)}, stream);
         }
-        exec.publish(operands_.ring);
+        if (serving_.window) exec.publish(operands_.capture);
         return true;
     }
     /** @return Exact count of native device-mutated work definitions. */
@@ -250,9 +284,9 @@ public:
     /** @return Count, positions and tape are original inputs; untouched ring slots stay live across calls. */
     StageBufferContract bufferContract() const override
     {
-        auto out = StageBufferContract::build().addInput(B::DSPARK_CONTEXT_CAPTURE, "FP32")
-            .addInput(operands_.countId, "INT32").addInput(operands_.positionsId, "INT32")
-            .addInOut(B::DSPARK_RING, "INT32");
+        auto out = StageBufferContract::build();
+        if (serving_.window) out.addInOut(B::DSPARK_CONTEXT_CAPTURE, "FP32");
+        else out.addInput(B::DSPARK_CONTEXT_CAPTURE, "FP32");
         for (const auto &p : projections_) out.addWeight(p.gain);
         return out;
     }
@@ -264,8 +298,16 @@ public:
         auto h = 1469598103934665603ULL;
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
         mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
-        mix(bucket_); mix(footprint_.pitch); mix(footprint_.sites); mix(operands_.countWord);
-        mix(static_cast<std::uint64_t>(operands_.countId)); mix(static_cast<std::uint64_t>(operands_.positionsId));
+        mix(bucket_); mix(footprint_.pitch); mix(footprint_.sites);
+        mix(reinterpret_cast<std::uintptr_t>(serving_.pieceCount));
+        mix(reinterpret_cast<std::uintptr_t>(serving_.positions));
+        mix(reinterpret_cast<std::uintptr_t>(serving_.seat));
+        mix(reinterpret_cast<std::uintptr_t>(serving_.window));
+        mix(reinterpret_cast<std::uintptr_t>(serving_.kept.count));
+        mix(reinterpret_cast<std::uintptr_t>(serving_.kept.positions));
+        mix(reinterpret_cast<std::uintptr_t>(serving_.kept.seats));
+        mix(serving_.seatCount);
+        for (auto *ring : serving_.rings) mix(reinterpret_cast<std::uintptr_t>(ring));
         for (auto *root : roots()) mix(reinterpret_cast<std::uintptr_t>(root));
         for (const auto &p : projections_) mix(p.matrix.signature());
         return h ? h : 1;
@@ -278,9 +320,9 @@ private:
     /** @return All actual storage owners in stable physical order, including immutable gain operands. */
     std::vector<TensorBase *> roots() const
     {
-        std::vector roots{operands_.capture, operands_.count, operands_.positions, operands_.ring};
-        for (const auto &p : projections_) roots.push_back(p.gain);
-        return roots;
+        std::vector<TensorBase *> out{operands_.capture};
+        for (const auto &p : projections_) out.push_back(p.gain);
+        return out;
     }
     /** @brief Validate loaded representation and cold quote against the original prepared pair. */
     std::vector<Projection> resolveProjections() const
@@ -312,6 +354,7 @@ private:
 
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const Operands operands_;
+    const ServingBinding serving_;
     const int bucket_;
     const Footprint footprint_;
     const DeepSeekV4DrafterContextLayout layout_;
@@ -344,54 +387,62 @@ WorkspaceRequirements DSparkCUDACommittedContext::quoteWorkspace(const DeepSeekV
 #endif
 }
 
-std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeStage(
-    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows)
-{
-    return bindStage(std::move(owner), arena, bucketRows, Source::CountedPrefill);
-}
-
-std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeAcceptedStage(
-    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int maxRows)
-{
-    return bindStage(std::move(owner), arena, maxRows, Source::AcceptedVerifier);
-}
-
-std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::bindStage(
-    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows, Source source)
+std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeServingPieceStage(
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows,
+    const std::int32_t *count, const std::int32_t *positions, const std::uint32_t *seat, std::uint32_t seatCount,
+    std::vector<std::uint8_t *> rings)
 {
 #ifdef HAVE_CUDA
-    require(owner && arena.isAllocated(), "context requires its materialized paired arena and sidecar");
+    require(owner && arena.isAllocated() && count && positions && seat && seatCount > 0, "serving piece context requires arena, count, positions and seat");
     const auto device = owner->device();
     const auto &m = owner->manifest();
-    const auto root = [&](B id, TensorType type, std::size_t bytes) {
-        auto *t = dynamic_cast<TensorBase *>(arena.getTensor(id));
-        const char *problem = !t ? "is not registered" : t->native_type() != type ? "has another element type"
-            : t->transferStorageOwner() != t || t->is_view() ? "borrows its storage" : !t->gpu_data_ptr() ? "has no device storage"
-            : t->current_device() != device ? "is not current on this device" : t->size_bytes() < bytes ? "is too small" : nullptr;
-        if (problem) throw std::invalid_argument(std::string("DeepSeek-V4 CUDA committed context: ") + bufferIdName(id) + " " + problem);
-        return t;
-    };
-    const auto ring = declareRing(m, device);
-    require(bucketRows > 0 && bucketRows <= m.contextLimit(), "invalid counted bucket");
-    const bool verifier = source == Source::AcceptedVerifier;
-    require(!verifier || bucketRows <= m.window(), "accepted verifier tape must retain every offered row");
-    const auto count = verifier ? B::DSPARK_VERIFY_ACCEPTED_COUNTS : B::PREFILL_CHUNK_GEOMETRY;
-    const auto positions = verifier ? B::MTP_VERIFIER_POSITION_IDS : B::PREFILL_CHUNK_POSITION_IDS;
-    Operands operands{
-        root(B::DSPARK_CONTEXT_CAPTURE, TensorType::FP32, static_cast<std::size_t>(m.window()) * m.captureWidth() * sizeof(float)),
-        root(count, TensorType::INT32, 2u * sizeof(std::int32_t)),
-        root(positions, TensorType::INT32, static_cast<std::size_t>(bucketRows) * sizeof(std::int32_t)),
-        root(B::DSPARK_RING, TensorType::INT32, ring.descriptor.sizeBytes()),
-        count, positions, verifier ? 1u : 0u};
-    require(operands.count != operands.positions && operands.count->size_bytes() == 2u * sizeof(std::int32_t) &&
-        operands.capture->shape() == std::vector<std::size_t>{static_cast<std::size_t>(m.window()), static_cast<std::size_t>(m.captureWidth())} &&
-        operands.ring->shape() == ring.descriptor.shape && operands.ring != operands.positions, "inconsistent suffix/ring root geometry");
+    require(bucketRows > 0 && bucketRows <= m.contextLimit() && rings.size() == m.stages(), "invalid serving piece bucket or drafter rings");
+    for (auto *ring : rings) require(ring != nullptr, "serving piece drafter ring is null");
+    auto *capture = dynamic_cast<TensorBase *>(arena.getTensor(B::DSPARK_CONTEXT_CAPTURE));
+    const std::size_t captureBytes = static_cast<std::size_t>(m.window()) * m.captureWidth() * sizeof(float);
+    require(capture && capture->native_type() == TensorType::FP32 && capture->transferStorageOwner() == capture && !capture->is_view() &&
+        capture->gpu_data_ptr() && capture->current_device() == device && capture->size_bytes() >= captureBytes &&
+        capture->shape() == std::vector<std::size_t>{static_cast<std::size_t>(m.window()), static_cast<std::size_t>(m.captureWidth())},
+        "serving piece context lost its DSPARK_CONTEXT_CAPTURE root");
     const auto native = owner->target_->nativeContextPreparation();
-    require(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "paired tape/ring must share the original arena PMA");
-    for (auto *t : {operands.capture, operands.ring}) TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), device);
-    return std::make_unique<CountedContext>(std::move(owner), operands, bucketRows);
+    require(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "serving piece tape must share the original arena PMA");
+    TransferEngine::instance().requireGPUActivationRoot(*capture, *native->memory(), device);
+    Operands operands{.capture = capture};
+    ServingBinding serving{.pieceCount = count, .positions = positions, .seat = seat, .seatCount = seatCount, .rings = std::move(rings)};
+    return std::make_unique<CountedContext>(std::move(owner), operands, bucketRows, std::move(serving));
 #else
-    (void)owner; (void)arena; (void)bucketRows; (void)source;
+    (void)owner; (void)arena; (void)bucketRows; (void)count; (void)positions; (void)seat; (void)seatCount; (void)rings;
+    throw std::invalid_argument("DeepSeek-V4 CUDA committed context requires the native CUDA backend");
+#endif
+}
+
+std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeServingDecodeStage(
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int maxRows,
+    const serving_step::Window *window, serving_drafts::KeptRows kept, std::uint32_t seatCount,
+    std::vector<std::uint8_t *> rings)
+{
+#ifdef HAVE_CUDA
+    require(owner && arena.isAllocated() && window && kept.count && kept.positions && kept.seats && seatCount > 0,
+        "serving decode context requires arena, window, kept-row buffers and seats");
+    const auto device = owner->device();
+    const auto &m = owner->manifest();
+    require(maxRows > 0 && maxRows <= m.window() && maxRows <= m.contextLimit() && rings.size() == m.stages(),
+        "invalid serving decode rows or drafter rings");
+    for (auto *ring : rings) require(ring != nullptr, "serving decode drafter ring is null");
+    auto *capture = dynamic_cast<TensorBase *>(arena.getTensor(B::DSPARK_CONTEXT_CAPTURE));
+    const std::size_t captureBytes = static_cast<std::size_t>(m.window()) * m.captureWidth() * sizeof(float);
+    require(capture && capture->native_type() == TensorType::FP32 && capture->transferStorageOwner() == capture && !capture->is_view() &&
+        capture->gpu_data_ptr() && capture->current_device() == device && capture->size_bytes() >= captureBytes &&
+        capture->shape() == std::vector<std::size_t>{static_cast<std::size_t>(m.window()), static_cast<std::size_t>(m.captureWidth())},
+        "serving decode context lost its DSPARK_CONTEXT_CAPTURE root");
+    const auto native = owner->target_->nativeContextPreparation();
+    require(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "serving decode tape must share the original arena PMA");
+    TransferEngine::instance().requireGPUActivationRoot(*capture, *native->memory(), device);
+    Operands operands{.capture = capture};
+    ServingBinding serving{.window = window, .kept = kept, .seatCount = seatCount, .rings = std::move(rings)};
+    return std::make_unique<CountedContext>(std::move(owner), operands, maxRows, std::move(serving));
+#else
+    (void)owner; (void)arena; (void)maxRows; (void)window; (void)kept; (void)seatCount; (void)rings;
     throw std::invalid_argument("DeepSeek-V4 CUDA committed context requires the native CUDA backend");
 #endif
 }

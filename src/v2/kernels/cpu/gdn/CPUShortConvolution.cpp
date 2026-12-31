@@ -598,11 +598,12 @@ namespace llaminar2
         const int *host_request_seq_lens,
         bool apply_silu)
     {
+        // Not a member: every thread of a calling team runs this function.
+        HostRequestRows request_rows;
         if (!input || !weight || !output || !conv_state ||
             !host_request_seq_lens || seq_len <= 0 || request_count <= 0 ||
-            request_seq_len <= 0 || channels <= 0 || kernel_size <= 1 ||
-            request_seq_len > std::numeric_limits<int>::max() / request_count ||
-            seq_len != request_count * request_seq_len)
+            channels <= 0 || kernel_size <= 1 ||
+            !request_rows.assign(seq_len, request_seq_len, {host_request_seq_lens, static_cast<std::size_t>(request_count)}))
         {
             return false;
         }
@@ -621,16 +622,27 @@ namespace llaminar2
         }
         const int state_floats = static_cast<int>(state_floats_wide);
         const int total_state_floats = request_count * state_floats;
-        if (!ensureRequestStateBank(request_count, state_floats, conv_state))
-        {
-            return false;
-        }
-
         const bool capture_active =
             verifier_state_capture_ != nullptr &&
             verifier_state_capture_rows_ >= seq_len &&
             verifier_state_capture_size_ >= state_floats;
-        float *effective_states = request_state_bank_.data();
+        // Serving rows: each request advances its own persistent slot state in
+        // place, or a copy of it while the states after its rows are kept.
+        // There is no request bank and no request-zero mirror.
+        const std::vector<float *> *row_states = serving_row_states_;
+        if (row_states)
+        {
+            if (static_cast<int>(row_states->size()) != request_count)
+                return false;
+            for (float *slot_state : *row_states)
+                if (!slot_state)
+                    return false;
+        }
+        else if (!ensureRequestStateBank(request_count, state_floats, conv_state))
+        {
+            return false;
+        }
+        float *effective_states = row_states ? nullptr : request_state_bank_.data();
         if (capture_active)
         {
             if (speculative_state_work_)
@@ -645,10 +657,12 @@ namespace llaminar2
                     static_cast<size_t>(total_state_floats));
                 effective_states = owned_speculative_state_work_.data();
             }
-            std::memcpy(
-                effective_states,
-                request_state_bank_.data(),
-                static_cast<size_t>(total_state_floats) * sizeof(float));
+            for (int request = 0; request < request_count; ++request)
+                std::memcpy(
+                    effective_states + static_cast<size_t>(request) * state_floats,
+                    row_states ? (*row_states)[static_cast<size_t>(request)]
+                               : request_state_bank_.data() + static_cast<size_t>(request) * state_floats,
+                    state_floats_wide * sizeof(float));
         }
 
         const float *raw_input = input;
@@ -681,7 +695,7 @@ namespace llaminar2
             "prefill",
             "cpu",
             {{"request_count", std::to_string(request_count)},
-             {"request_row_width", std::to_string(request_seq_len)},
+             {"request_row_width", std::to_string(request_rows.width())},
              {"channels", std::to_string(channels)},
              {"execution_policy", "request_channel_block_grouped"}});
 
@@ -705,16 +719,15 @@ namespace llaminar2
                 const int c_start = block * channel_block_width;
                 const int c_width =
                     std::min(channel_block_width, channels - c_start);
-                const int real_rows = std::clamp(
-                    host_request_seq_lens[request], 0, request_seq_len);
+                const int real_rows = request_rows.live(request), first_row = request_rows.first(request);
                 float *request_state =
-                    effective_states +
-                    static_cast<size_t>(request) * state_floats;
+                    effective_states ? effective_states + static_cast<size_t>(request) * state_floats
+                                     : (*row_states)[static_cast<size_t>(request)];
                 alignas(64) float sums[16];
 
                 for (int row = 0; row < real_rows; ++row)
                 {
-                    const int flat_row = request * request_seq_len + row;
+                    const int flat_row = first_row + row;
                     const float *input_row =
                         raw_input + static_cast<size_t>(flat_row) * channels;
                     for (int ci = 0; ci < c_width; ++ci)
@@ -748,9 +761,9 @@ namespace llaminar2
                     }
                 }
 
-                for (int row = real_rows; row < request_seq_len; ++row)
+                for (int row = real_rows; row < request_rows.extent(request); ++row)
                 {
-                    const int flat_row = request * request_seq_len + row;
+                    const int flat_row = first_row + row;
                     std::memset(
                         output + static_cast<size_t>(flat_row) * channels + c_start,
                         0,
@@ -773,7 +786,7 @@ namespace llaminar2
         };
         OMP_WORKSHARE_REGION(grouped_requests);
 
-        if (!capture_active)
+        if (!capture_active && !row_states)
         {
             std::memcpy(
                 conv_state,

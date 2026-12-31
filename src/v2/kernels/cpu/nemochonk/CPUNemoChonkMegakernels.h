@@ -11,8 +11,10 @@
 
 #include "../../nemochonk/NemoChonkMegakernelABI.h"
 #include "../../../execution/moe/CpuRoutedExpertStoragePolicy.h"
+#include "../attention/CPUPagedRows.h"
 
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace llaminar2
@@ -22,6 +24,20 @@ namespace llaminar2
 
 namespace llaminar2::cpu::nemochonk
 {
+    /** @brief Consecutive rows of one request in a step, and its recurrent state. */
+    struct GDPRequest
+    {
+        int first_row = 0, rows = 0;
+        float *conv_state = nullptr; ///< [3, local channels] before the first row, updated in place.
+        float *ssm_state = nullptr;  ///< [local heads, d_k, d_v], updated in place.
+    };
+    /** @brief Consecutive rows of one request in a step, and its attention state. */
+    struct MQARequest
+    {
+        int first_row = 0, rows = 0;
+        CPUPagedRows key, value, index; ///< One row per token; the fresh ones belong to this step.
+    };
+
     /**
      * @brief Exact pre-mixer shortcut routing handoff between layer L's mixer and FFN/MoE stage.
      *
@@ -66,8 +82,14 @@ namespace llaminar2::cpu::nemochonk
         CpuRoutedExpertAccessPhase access_phase = CpuRoutedExpertAccessPhase::Decode;
     };
 
+    /** @brief The invocation's own state banks hold the only request. */
     void executeGDP(
         const llaminar2::nemochonk::GDPMegakernelInvocation &inv,
+        const CPUShortcutPrefetchContext *shortcut_prefetch = nullptr);
+    /** @brief The rows of every request advance its own state; the state banks of @p inv are not used. */
+    void executeGDP(
+        const llaminar2::nemochonk::GDPMegakernelInvocation &inv,
+        std::span<const GDPRequest> requests,
         const CPUShortcutPrefetchContext *shortcut_prefetch = nullptr);
     void restoreGDPSnapshotRow(
         float *conv_state,
@@ -77,8 +99,14 @@ namespace llaminar2::cpu::nemochonk
         const float *ssm_snapshot,
         std::size_t ssm_floats,
         int row);
+    /** @brief The invocation's own state banks hold the only request. */
     void executeMQADSA(
         const llaminar2::nemochonk::MQADSAMegakernelInvocation &inv,
+        const CPUShortcutPrefetchContext *shortcut_prefetch = nullptr);
+    /** @brief The rows of every request attend to its own history; the state banks of @p inv are not used. */
+    void executeMQADSA(
+        const llaminar2::nemochonk::MQADSAMegakernelInvocation &inv,
+        std::span<const MQARequest> requests,
         const CPUShortcutPrefetchContext *shortcut_prefetch = nullptr);
     void executeFFNMoE(
         const llaminar2::nemochonk::FFNMoEMegakernelInvocation &inv,

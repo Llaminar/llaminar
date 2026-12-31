@@ -101,6 +101,17 @@ enum class ModelCUDABuildRequirement : std::uint8_t
 /** @brief Capabilities of one model architecture. */
 struct ModelCapabilities
 {
+    /** @brief The graph wires request-local paged append and attention on CPU.
+     * Standard KV geometry alone is insufficient: dedicated model graph
+     * builders can use identical dimensions without consuming pooled pages.
+     */
+    bool packed_cpu_kv = false;
+    /** @brief The graph builds serving bodies over the page pool of one GPU. */
+    bool paged_gpu_kv = false;
+    /** @brief The same for several GPUs that compute every layer together. */
+    bool paged_gpu_group = false;
+    /** @brief Its predictor has serving bodies over the same pages. */
+    bool paged_gpu_predictor = false;
     /** @brief Owner of per-layer attention state (KV cache or model banks). */
     AttentionStateOwner attention_state = AttentionStateOwner::KVCache;
     /** @brief Source of the chat prompt format. */
@@ -183,12 +194,21 @@ struct ModelCapabilities
  */
 constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) noexcept
 {
+    // These builders implement the pooled QwenGraphBase append/read contract.
+    if (architecture == "qwen2" || architecture == "qwen3")
+        return {.packed_cpu_kv = true, .paged_gpu_kv = true};
+    if (architecture == "qwen35" || architecture == "qwen35moe")
+        return {.packed_cpu_kv = true, .paged_gpu_kv = true, .paged_gpu_predictor = true};
+    if (architecture == "qwen4exp")
+        return {.packed_cpu_kv = true, .paged_gpu_kv = true, .paged_gpu_predictor = true};
     if (architecture == kDeepSeekV4Architecture)
     {
         ModelCapabilities caps;
         caps.attention_state = AttentionStateOwner::ModelBanks;
         caps.chat_template = ModelChatTemplateSource::DeepSeekV4Native;
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV4;
+        caps.paged_gpu_group = true; // Its shards are the unit of the decode dataflow.
+        caps.paged_gpu_predictor = true; // Its DSpark block drafter has serving bodies over seat rings.
         // The resident ROCm layer programs own complete, undivided layers.
         // Shards, expert tiers and hosted experts have no ROCm program.
         caps.compute = {.cpu = true, .cuda = true, .rocm = true};
@@ -218,6 +238,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.drafter_message = "DeepSeek V4: this drafter method is not admitted on the continuation backend";
         // The vision tower has CPU and CUDA implementations only; image
         // support is flipped separately from `compute.rocm`.
+        caps.packed_cpu_kv = true;
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};
         caps.prompt_images_message = "DeepSeek V4: image prompts (--mmproj) are implemented on CPU and CUDA "
                                      "continuations only";
@@ -226,6 +247,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
     if (architecture == kNemoChonkArchitecture)
     {
         ModelCapabilities caps;
+        caps.packed_cpu_kv = true;
         caps.chat_template = ModelChatTemplateSource::MistralV15Native;
         caps.nongated_routed_experts = true;
         // NemoChonk propagates a 3xH Hyper-Connections trunk between layers;

@@ -3,11 +3,18 @@
  * @brief DeviceGraphOrchestrator method shard (13852..17630).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "execution/serving/GPUServingSeatStates.h"
+#include "kernels/qwen4exp/Qwen4ExpKernels.h"
+#include "kernels/qwen4exp/QwenSparseAttention.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
-#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -565,7 +572,21 @@ namespace llaminar2
         if(input.graph_submission_intent!=ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
             !executableForwardSubmissionIntent(input.graph_submission_intent))
             throw std::invalid_argument("DGO has an unknown forward graph construction intent");
+        if (input.serving_predictor != ForwardInput::ServingPredictor::None) return buildServingPredictorGraph(input);
         ForwardInput build_input = input;
+        // P2 pooled decode: the runner attached a pooled binding (or a
+        // GROUPED binding set); every forward graph built while attached
+        // consumes pooled pages (the graph builder refuses combinations it
+        // cannot support).
+        if (pooled_kv_binding_)
+            build_input.pooled_kv = pooled_kv_binding_;
+        if (!pooled_kv_binding_group_.empty())
+            build_input.pooled_kv_group = &pooled_kv_binding_group_;
+        // The packed route of a hybrid model keeps recurrent state in its
+        // serving bank, never in a cache (none exists on that route), so every
+        // graph it builds, including workspace declarations, borrows the bank.
+        if (serving_recurrent_bank_)
+            build_input.gdn_live_state = serving_recurrent_bank_.get();
         if(build_input.graph_submission_intent!=ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
             build_input.device.is_gpu() && build_input.batch_size==1 &&
             build_input.execution_role==ForwardExecutionRole::MainInference &&
@@ -1649,29 +1670,6 @@ namespace llaminar2
             dspark_cpu_program_->appendWorkspaceParticipants(paired_participants);
             participants = &paired_participants;
         }
-        else if (dspark_cuda_program_ && !forward_workspace_family_materialized_)
-        {
-            // The CUDA pair shares the original serial family the same way.
-            if (graph_family_policy != WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant)
-                throw std::logic_error("DSpark CUDA workspace must seal before the original serial continuation executes");
-            if (!dspark_cuda_program_->built())
-            {
-                auto *const worker = getWorkerGPUContext(state_.device_id);
-                if (!worker) throw std::logic_error("DSpark CUDA graphs require the original device worker");
-                std::function<void(ComputeGraph &)> enclose;
-                if (dspark_cuda_cold_->members() > 1)
-                    enclose = [this](ComputeGraph &target) {
-                        std::string error;
-                        if (!encloseInMoEOverlayEpochTransaction(target, &error))
-                            throw std::logic_error("DeepSeek-V4 speculative target cannot read its expert placement: " + error);
-                    };
-                dspark_cuda_program_->build(worker->defaultStream(), enclose);
-            }
-            hints.serial_family_max_compact_rows = dspark_cuda_program_->retainedRows();
-            paired_participants = exact_serial_participants;
-            dspark_cuda_program_->appendWorkspaceParticipants(paired_participants);
-            participants = &paired_participants;
-        }
         WorkspaceBudgetConfig workspace_budget;
         if (!workspace_allocator_->allocateForGraphFamily(
                 graph,
@@ -2566,7 +2564,124 @@ namespace llaminar2
             local_mpi_ctx = std::make_shared<MPIContext>(0, 1, MPI_COMM_NULL);
         }
 
-        if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
+        if (packed_cpu_serving_kv_)
+        {
+            const auto &packed = *packed_cpu_serving_kv_;
+            // A hybrid model's pool holds only its attention layers; its
+            // recurrent layers own a request-owned state bank instead.
+            const bool hybrid = config.hasRecurrentLayers();
+            // A pipeline stage has the pages and states of its own layers only.
+            const int first_layer = pp_stage_config_ ? pp_stage_config_->first_layer : 0;
+            const bool whole = !pp_stage_config_ || (first_layer == 0 && pp_stage_config_->has_embedding && pp_stage_config_->has_lm_head);
+            if (hybrid && config.layer_types.size() < static_cast<std::size_t>(first_layer + n_layers))
+                throw std::invalid_argument("Packed CPU serving of a hybrid model needs its complete layer map");
+            const auto layers = config.layer_types.begin() + (hybrid ? first_layer : 0);
+            const int attention_layers = hybrid
+                ? static_cast<int>(std::count(layers, layers + n_layers, "full_attention")) : n_layers;
+            const auto own_state = config.servingState();
+            // With tensor parallelism the pages of a participant hold the heads of its shard.
+            const int kv_heads = config.qkv_column_parallel ? config.local_n_kv_heads : config.n_kv_heads;
+            const auto &sections = packed.pool_geometry.page.sections;
+            const bool same_pages = own_state ? sections == own_state->sections && !packed.forward_workspaces->heads
+                : sections.size() == static_cast<std::size_t>(attention_layers) * (config.flash_next ? 2 : 1) &&
+                  packed.forward_workspaces->heads == kv_heads &&
+                  packed.forward_workspaces->dimension == config.head_dim;
+            // Routed experts need no seat state: one participant holds every
+            // expert and its placement is instance state. MTP keeps its
+            // shifted history in a second page class owned by the serving
+            // seats, and a verifier leaves the recurrent bank unchanged.
+            if (!device.is_cpu() || !packed.forward_workspaces ||
+                (!whole && (own_state || config.flash_next || retainsMTPGraphCapacity(config.mtp))) ||
+                (hybrid && config.prefix_cache.enabled) ||
+                packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
+                (attention_layers <= 0 && !own_state) || !same_pages)
+                throw std::invalid_argument("Packed CPU serving initialization has incompatible sealed native geometry: " +
+                    std::to_string(sections.size()) + " planned page sections for " +
+                    std::to_string(attention_layers) + " attention layers of the graph" +
+                    (packed.forward_workspaces ? ", " + std::to_string(packed.forward_workspaces->seats) + " seats of " +
+                        std::to_string(packed.forward_workspaces->heads) + " x " +
+                        std::to_string(packed.forward_workspaces->dimension) + " for " + std::to_string(batch_size) +
+                        " of " + std::to_string(kv_heads) + " x " + std::to_string(config.head_dim)
+                        : std::string(", no seats")) +
+                    (config.prefix_cache.enabled ? ", with a prefix cache of its own" : ""));
+            if (state_.kv_cache || servingSeatState())
+                throw std::logic_error("Packed CPU serving cannot duplicate an allocated ring cache or recurrent bank");
+            if ((hybrid || own_state) && !physical_memory_authority_)
+                throw std::logic_error("Packed CPU serving recurrent state has no physical-memory authority");
+            if (own_state && !own_state->regions.empty())
+                serving_state_bank_ = std::make_unique<CPUServingStateBank>(own_state->regions, batch_size, device,
+                    *physical_memory_authority_);
+            if (hybrid)
+            {
+                serving_recurrent_bank_ = std::make_unique<CPUServingRecurrentStateBank>(
+                    participantHybridKVCacheConfig(config, device, first_layer, n_layers), batch_size, device,
+                    *physical_memory_authority_);
+                if (auto pieces = graph_builder_->servingSeatPieces(); !pieces.empty())
+                    serving_joined_state_ = std::make_unique<JoinedServingSeatState>(*serving_recurrent_bank_, std::move(pieces));
+            }
+            // Every position keeps its token embedding until a request brings image rows.
+            if (const auto bank = graph_builder_->promptEmbeddingBank())
+                std::memset(bank->map->raw_mutable_data(), 0, bank->map->size_bytes());
+        }
+        else if (gpu_serving_ && gpu_serving_->pages.layers.empty())
+        {
+            const auto state = [&]() -> std::optional<ModelServingState> {
+                if (!config.deepseek_v4) return std::nullopt;
+                auto geom = DeepSeekV4MemoryGeometry::fromConfig(*config.deepseek_v4)
+                    .withIndexerStorage(deepseek4::indexerStorage(config.deepseek_v4_routed_prefill_arithmetic));
+                if (dspark_cuda_cold_ && gpu_serving_->block_drafts)
+                {
+                    const auto &m = dspark_cuda_cold_->weights().manifest();
+                    const std::size_t ringBytes = m.method() == DrafterMethod::LearnedNextN
+                        ? m.contextLayout().ringBytes() : m.contextLayout().stageBytes();
+                    geom = geom.withDrafterRings(static_cast<std::uint32_t>(m.stages()), ringBytes);
+                }
+                return geom.servingState();
+            }();
+            if (!state || !device.is_cuda() || batch_size != 1 || pp_stage_config_ || config.prefix_cache.enabled || !physical_memory_authority_ ||
+                (gpu_serving_->most_drafts && !gpu_serving_->block_drafts) ||
+                static_cast<bool>(gpu_serving_->block_drafts) != static_cast<bool>(dspark_cuda_cold_) ||
+                gpu_serving_->state_spans != state->regions.size() || gpu_serving_->pages.sections.size() != state->sections.size() || gpu_serving_->context != static_cast<std::uint32_t>(max_seq_len))
+                throw std::invalid_argument("The graph of a serving session on GPUs keeps another state than its admitted geometry");
+            gpu_serving_region_bank_ = std::make_unique<GPUServingRegionBank>(state->regions, static_cast<int>(gpu_serving_->seats), device,
+                explicitGPUStreamForOperation("serving_state"), physical_memory_authority_);
+            materializeDeepSeekV4ServingRoots(explicitGPUStreamForOperation("serving_rows"));
+        }
+        else if (gpu_serving_)
+        {
+            const int attention_layers = config.hasRecurrentLayers()
+                ? static_cast<int>(std::ranges::count(config.layer_types, "full_attention")) : n_layers;
+            const auto &heads = gpu_serving_->pages.layers.front().heads;
+            if (!device.is_cuda() || batch_size != 1 || pp_stage_config_ || config.prefix_cache.enabled || !physical_memory_authority_ ||
+                gpu_serving_->pages.layers.size() != static_cast<std::size_t>(attention_layers) + (gpu_serving_->most_drafts ? 1u : 0u) || gpu_serving_->context != static_cast<std::uint32_t>(max_seq_len) ||
+                heads.queries != config.n_heads || heads.keys != config.n_kv_heads || heads.width != config.head_dim)
+                throw std::invalid_argument("The graph of a serving session on a GPU differs from its admitted geometry: " +
+                    std::to_string(attention_layers) + " attention layers of " + std::to_string(config.n_heads) + "/" + std::to_string(config.n_kv_heads) + " x " +
+                    std::to_string(config.head_dim) + " for " + std::to_string(gpu_serving_->pages.layers.size()) + " page sections of " +
+                    std::to_string(heads.queries) + "/" + std::to_string(heads.keys) + " x " + std::to_string(heads.width));
+            if (config.hasRecurrentLayers())
+            {
+                GPUServingSparseSeatState sparse{};
+                if (config.flash_next)
+                {
+                    const auto &mixers = config.flash_next->mixers();
+                    const auto &ngrams = config.flash_next->ngrams();
+                    const auto main_layers = static_cast<std::ptrdiff_t>(config.flash_next->mainLayers());
+                    sparse.sparse_layers = static_cast<int>(std::count(mixers.begin(), mixers.begin() + main_layers, Qwen4ExpMixer::SparseAttention));
+                    sparse.pool_size = static_cast<int>(config.flash_next->sparseAttention().compression_ratio);
+                    sparse.index_dim = qwen4exp::QwenSparseIndexDim;
+                    sparse.residual_width = config.residualWidth();
+                    sparse.ple_conv_history = static_cast<int>(ngrams.convolution_history);
+                    sparse.ple_token_history = 2;
+                    sparse.ple_eos = static_cast<std::int32_t>(ngrams.hash_reset_token);
+                }
+                gpu_serving_recurrent_bank_ = std::make_unique<GPUServingRecurrentStateBank>(participantHybridKVCacheConfig(config, device, 0, n_layers),
+                    static_cast<int>(gpu_serving_->seats), device, explicitGPUStreamForOperation("serving_recurrent_state"), physical_memory_authority_,
+                    GPUServingDraftRows{static_cast<int>(gpu_serving_->hidden_width), gpu_serving_->most_drafts ? static_cast<int>(gpu_serving_->mostRows()) : 0},
+                    sparse);
+            }
+        }
+        else if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
         {
             return false;
         }
@@ -2582,7 +2697,11 @@ namespace llaminar2
         state_.d_model = config.d_model;
         state_.vocab_size = config.vocab_size;
         state_.device_id = device;
-        if (retainsMTPGraphCapacity(config.mtp) &&
+        // Pooled MTP keeps no ring rollback sets: rejected verifier rows are
+        // never published (commit of the visible prefix), and its only
+        // rollback state is the serving MTP state bank on the same line.
+        if (!gpu_serving_ && packedCPUServingKeepsRingMTPCheckpoints(retainsMTPGraphCapacity(config.mtp),
+                packed_cpu_serving_kv_ != nullptr) &&
             !initializeLiveCheckpointStoragePool())
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Failed to initialize transient MTP checkpoint storage");
@@ -2625,7 +2744,7 @@ namespace llaminar2
             // Every retained participant owns these initial arena publications,
             // including follower verifier-input banks and their ready events.
             // Predictor-only graph ownership does not remove common setup roots.
-            if (retainsMTPGraphCapacity(config.mtp) &&
+            if (retainsMTPGraphCapacity(ringMTPConfig()) &&
                 (!initializeAndPublishMTPTerminalHiddenArchiveOnStream(
                     initialization_stream,
                     "initial_inference_state") ||
@@ -2734,49 +2853,9 @@ namespace llaminar2
             std::unique_ptr<HybridKVCacheConfig> hybrid_config_storage;
             if (config.hasGDN() && !config.layer_types.empty())
             {
-                hybrid_config_storage = std::make_unique<HybridKVCacheConfig>();
-                // Freeze the physical recurrence format before bank allocation.
-                // Every graph, snapshot and prefix payload consumes that owner;
-                // execution never rereads this diagnostic environment policy.
-                hybrid_config_storage->recurrence_layout = gdnRecurrenceStateLayoutForDevice(
-                    device, debugEnv().execution.cuda_gdn_state_layout,
-                    debugEnv().execution.rocm_gdn_state_layout);
-                hybrid_config_storage->first_layer_index = kv_config.first_layer_index;
-                const int first_layer = std::max(0, kv_config.first_layer_index);
-                const int layer_count = std::max(0, kv_config.num_layers);
-                if (first_layer < static_cast<int>(config.layer_types.size()) &&
-                    layer_count > 0 &&
-                    first_layer + layer_count <= static_cast<int>(config.layer_types.size()))
-                {
-                    hybrid_config_storage->layer_types.assign(
-                        config.layer_types.begin() + first_layer,
-                        config.layer_types.begin() + first_layer + layer_count);
-                }
-                else
-                {
-                    hybrid_config_storage->first_layer_index = 0;
-                    hybrid_config_storage->layer_types = config.layer_types;
-                }
-                hybrid_config_storage->gdn_conv_kernel_size = config.gdn.conv_kernel_size;
-                hybrid_config_storage->gdn_state_size = config.gdn.state_size;
-                hybrid_config_storage->gdn_inner_size = config.gdn.inner_size;
-                hybrid_config_storage->gdn_group_count = config.gdn.group_count;
-                hybrid_config_storage->gdn_time_step_rank = config.gdn.time_step_rank;
-                hybrid_config_storage->n_heads = config.n_heads;
-                hybrid_config_storage->local_n_heads = config.local_n_heads;
-                /*
-                 * GraphConfig owns the resolved dense head interval.  In an
-                 * ExpertOverlay graph tp_device_idx can identify a sparse
-                 * collective participant while dense weights and GDN state
-                 * remain fully replicated.  Reconstructing an offset from
-                 * that participant index therefore invents a second, false
-                 * dense-sharding authority (participant 1 would begin after
-                 * the end of the full head range).  Assignment builders set
-                 * head_start for genuinely sharded graphs and full-dimension
-                 * builders set it to zero, so consume that typed interval
-                 * directly for both regimes.
-                 */
-                hybrid_config_storage->local_head_start = config.head_start;
+                hybrid_config_storage = std::make_unique<HybridKVCacheConfig>(
+                    participantHybridKVCacheConfig(config, device,
+                        kv_config.first_layer_index, kv_config.num_layers));
                 hybrid_config_storage->retain_distinct_full_bank = use_replicated_attention_state_cache;
                 kv_config.hybrid_config = hybrid_config_storage.get();
 

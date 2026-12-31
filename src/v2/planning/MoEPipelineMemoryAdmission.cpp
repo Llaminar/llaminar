@@ -75,6 +75,8 @@ namespace llaminar2
         runtime.lm_head_shadow_screen_policy = rank_plan_.runtime.lm_head_shadow_screen_policy;
         if (!rank_plan_.runtime.rank_ordered_resources.empty())
             runtime.rank_ordered_resources = rank_plan_.runtime.rank_ordered_resources;
+        if (!rank_plan_.runtime.native_collective_memory.empty())
+            runtime.native_collective_memory = rank_plan_.runtime.native_collective_memory;
     }
 
     AdmittedMoEPipelineMemory AdmittedMoEPipelineMemory::admit(
@@ -85,6 +87,13 @@ namespace llaminar2
         const auto &profile = model.memoryProfile();
         auto parent = topology.rankPlan();
         const bool global = topology.globalPipeline().has_value();
+        // SINGLE PARENT REQUEST/POOL AUTHORITY before aggregate admission: the
+        // global pipeline's vocabulary-head owner (or the sole local-process
+        // rank). Every child's overlay inputs are gated on THIS authority so
+        // only the parent serving rank is charged — never every stage root.
+        const std::optional<int> serving_pool_authority =
+            global ? std::optional<int>{requestAuthorityRank(*topology.globalPipeline())}
+                   : std::optional<int>{parent.rank};
         const int expected_profile_layers =
             (loader.architecture() == "qwen4exp" || loader.architecture() == "nemochonk")
                 ? mainLayerCountExcludingMTP(
@@ -117,6 +126,8 @@ namespace llaminar2
         bindOriginalPipelineSource(parent,policy.native_context_preparation);
         if (!policy.rank_ordered_resources.empty())
             parent.runtime.rank_ordered_resources = policy.rank_ordered_resources;
+        if (!policy.native_collective_memory.empty())
+            parent.runtime.native_collective_memory = policy.native_collective_memory;
         AdmittedMoEPipelineMemory result(parent);
         result.global_pipeline_ = topology.globalPipeline();
         result.stages_.reserve(topology.pipelineStages().size());
@@ -130,9 +141,15 @@ namespace llaminar2
             throw std::invalid_argument("MoE pipeline descriptor differs from the model's main-layer manifest");
         const auto declaration=[&](const ResolvedMoEPipelineStage& child,bool own_source) {
             AdmittedMoEPipelineStage stage(child);
+            // Every stage carries the total of its card; the planner charges a card once.
+            if (!policy.candidate_rank_budgets.empty())
+                stage.rank_plan_.runtime.native_collective_memory =
+                    policy.candidate_rank_budgets.at(stage.rank_plan_.rank).native_collective_memory;
             if(own_source)
             {
                 bindOriginalPipelineSource(stage.rank_plan_,policy.native_context_preparation);
+                if (!policy.native_collective_memory.empty())
+                    stage.rank_plan_.runtime.native_collective_memory = policy.native_collective_memory;
                 if (!policy.rank_ordered_resources.empty() && stage.rank_plan_.usesLocalTP())
                 {
                     stage.rank_plan_.runtime.rank_ordered_resources.clear();
@@ -269,7 +286,7 @@ namespace llaminar2
                 const auto &child = stage.topology_;
                 const auto original_cpu=std::find_if(cpu_programs.begin(),cpu_programs.end(),
                     [&](const auto& program){return program.stageId()==child.stageId();});
-                auto input = buildMoEOverlayMemoryPlanInputs({
+                auto input = buildMoEOverlayPipelineStageInputs({
                     .model = profile, .rank_plan = stage.rank_plan_, .config = child.config(),
                     .inventory = inventory, .execution = child.overlayExecution(),
                     .capacity_policy = stage.storage_policy_, .retained_mtp = stage.rank_plan_.runtime.mtp,
@@ -280,7 +297,18 @@ namespace llaminar2
                     .weight_precision=WeightPrecision::NATIVE,
                     .native_source_placement=loader.nativeWeightSourcePlacement(),
                     .native_pipeline_maintenance_budget=native_maintenance_budget,
-                    .original_cpu_stage_program=original_cpu==cpu_programs.end()?nullptr:&*original_cpu}, rows);
+                    .original_cpu_stage_program=original_cpu==cpu_programs.end()?nullptr:&*original_cpu},
+                    rows,
+                    // MANDATORY contribution plan (typed pipeline entry): only
+                    // the parent serving STAGE (vocabulary-head stage on the
+                    // parent authority) contributes — every other stage is an
+                    // explicit no-contribution. No default-to-child-root path.
+                    MoEOverlayPipelineStageContribution{
+                        .parent_authority = *serving_pool_authority,
+                        .contributes = stage.rank_plan_.has_lm_head &&
+                                        (global ? stage.rank_plan_.rank ==
+                                                      *serving_pool_authority
+                                                : true)});
                 input.local_capacity.original_cpu_pipeline_programs=cpu_programs;
                 const auto rank = owner_topology.rankPlan().rank;
                 const auto *budget = planning_candidate ? &policy.candidate_rank_budgets.at(rank) : nullptr;

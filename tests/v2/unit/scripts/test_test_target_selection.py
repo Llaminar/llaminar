@@ -1217,13 +1217,13 @@ if(NOT V2_PERF_TESTS_ONLY)
     if(NOT _cohort_original_unit_cases)
         message(FATAL_ERROR "Cohort module declares no original Unit cases")
     endif()
-    # Pooled sources are CUDA/ROCm-native: without a compiled GPU family the
-    # cohort executable declares REQUIRES_BACKEND and every case is omitted
-    # and counted, never registered to fail on "not compiled".
+    # The cohort executable drives CUDA devices: without the CUDA family it
+    # declares REQUIRES_BACKEND CUDA and every case is omitted and counted,
+    # never registered to fail on "not compiled". ROCm coverage is a follow-up.
     get_property(omitted GLOBAL PROPERTY V2_BACKEND_OMITTED_TESTS)
     foreach(case IN LISTS _cohort_original_unit_cases)
         string(REPLACE "." "_" case_id "${{case}}")
-        if(HAVE_CUDA OR HAVE_ROCM)
+        if(HAVE_CUDA)
             if(NOT "V2_Unit_PooledOriginal_${{case_id}}" IN_LIST tests)
                 message(FATAL_ERROR "Missing original cohort Unit registration: ${{case}}")
             endif()
@@ -1272,7 +1272,7 @@ endif()
                                          [entry["name"] for entry in tests])
                         # The owner-pin executable requires a compiled GPU
                         # family; CPU-only builds omit (and count) its cases.
-                        expected = (set() if performance_only or not (cuda or rocm)
+                        expected = (set() if performance_only or not cuda
                                     else {prefix + case + "Replay" for case in mixed_cases})
                         self.assertEqual({entry["name"] for entry in actual}, expected)
                         self.assertEqual(len(actual), len(expected), "Mixed-local registration duplicate")
@@ -1302,7 +1302,7 @@ endif()
                             self.assertTrue(opposite)
                             if cuda and rocm:
                                 self.assertTrue(cohort_names <= names, cohort_names - names)
-                            elif cuda or rocm:
+                            elif cuda:
                                 self.assertTrue(cohort_names - opposite <= names, cohort_names - opposite - names)
                                 self.assertFalse(opposite & names, opposite & names)
                             else:
@@ -1316,7 +1316,7 @@ endif()
                                         "V2_Integration_MPIRootRetirementBody"}
                             self.assertTrue(required <= names, required - names)
                             self.assertEqual(any(name.startswith("V2_Unit_PooledOriginal_")
-                                                 for name in names), cuda or rocm)
+                                                 for name in names), cuda)
                             for test in tests:
                                 properties = {p["name"]: p["value"] for p in test["properties"]}
                                 self.assertIn("ProcessOwned", properties["LABELS"])

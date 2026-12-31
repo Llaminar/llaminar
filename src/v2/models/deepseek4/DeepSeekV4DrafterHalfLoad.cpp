@@ -66,7 +66,7 @@ constexpr std::size_t largestPlane()
     return most;
 }
 
-void planSlots(LoadOrchestrator &pool, int device, std::size_t stages, int experts)
+void planSlots(LoadOrchestrator &pool, int device, std::size_t stages, int experts, bool withDensePlanes = true)
 {
     const auto *const format = native_quantised_formats::forQuantType("MXFP4");
     if (!format || experts < 1) throw std::logic_error("DeepSeek-V4 drafter halves need MXFP4 experts");
@@ -78,6 +78,7 @@ void planSlots(LoadOrchestrator &pool, int device, std::size_t stages, int exper
             pool.planWeight(device, expertSlot(stage, role), experts * e.rows, e.width, allocation.payload_bytes_per_block, allocation.has_mins, allocation.has_emins,
                 nativeQuantisedScalePlaneWidth(kNativeQuantisedMXFP4Codebook), std::size_t(experts) * e.rows * e.rowBytes());
         }
+    if (!withDensePlanes) return;
     for (std::size_t stage = 0; stage < stages; ++stage)
         for (std::size_t i = 0; i < L::kPlanes; ++i)
         {
@@ -111,22 +112,27 @@ private:
 };
 } // namespace
 
-bool hasDrafterHalves(const DeepSeekV4DrafterManifest &m)
+bool hasDrafterExpertHalves(const DeepSeekV4DrafterManifest &m)
 {
     for (std::size_t stage = 0; stage < m.stages(); ++stage)
-    {
         for (const auto &e : kExperts)
         {
             const auto &source = m.stage(stage, e.source).tensor;
             if (ggufToTensorType(source.type) != TensorType::MXFP4 || source.dimensions != e.wholeShape(m.block().experts)) return false;
         }
+    return true;
+}
+
+bool hasDrafterHalves(const DeepSeekV4DrafterManifest &m)
+{
+    if (!hasDrafterExpertHalves(m)) return false;
+    for (std::size_t stage = 0; stage < m.stages(); ++stage)
         for (const auto &[which, role] : kSources)
         {
             const auto &source = m.stage(stage, role).tensor;
             const auto cut = L::cut(which, 0u);
             if (ggufToTensorType(source.type) != TensorType::BF16 || source.dimensions != std::vector<std::size_t>{cut.rows, cut.width}) return false;
         }
-    }
     return true;
 }
 
@@ -160,38 +166,56 @@ DrafterHalfQuote quoteDrafterHalves(std::size_t stages, int experts, DeviceId de
     return quote;
 }
 
+DrafterHalfQuote quoteDrafterExpertHalves(std::size_t stages, int experts, DeviceId device)
+{
+    LoadOrchestrator pool; // Planning only: it cannot allocate.
+    pool.addDevice(device.ordinal);
+    planSlots(pool, device.ordinal, stages, experts, /*withDensePlanes=*/false);
+    DrafterHalfQuote quote;
+    quote.retainedBytes = pool.getPool(device.ordinal)->totalPlannedBytes();
+    quote.staging = resolveGPUWeightLoadMemoryGeometry(pool.getPool(device.ordinal)->maximumPlannedStagingBytes(), configuredGPUWeightLoadMemoryPolicy());
+    quote.hostStagingBytes = quote.staging.host_staging_bytes;
+    return quote;
+}
+
 std::shared_ptr<const DrafterHalves> DrafterHalves::load(const DeepSeekV4PreparedDrafter &drafter, unsigned half, IBackend &backend,
-    const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    const std::shared_ptr<PhysicalMemoryAuthority> &memory, bool withDensePlanes)
 {
     const auto &m = drafter.manifest();
     const int device = drafter.device().ordinal;
-    if (!drafter.device().is_cuda() || !memory || !hasDrafterHalves(m)) throw std::invalid_argument("DeepSeek-V4 drafter halves need a CUDA participant and BF16 matrices");
-    const auto geometry = quoteDrafterHalves(m.stages(), m.block().experts, drafter.device()).staging;
+    if (!drafter.device().is_cuda() || !memory || (withDensePlanes ? !hasDrafterHalves(m) : !hasDrafterExpertHalves(m)))
+        throw std::invalid_argument(withDensePlanes ? "DeepSeek-V4 drafter halves need a CUDA participant and BF16 matrices"
+                                                    : "DeepSeek-V4 drafter expert halves need a CUDA participant and MXFP4 experts");
+    const auto geometry = (withDensePlanes ? quoteDrafterHalves(m.stages(), m.block().experts, drafter.device())
+                                           : quoteDrafterExpertHalves(m.stages(), m.block().experts, drafter.device())).staging;
     auto pool = std::make_shared<LoadOrchestrator>(&backend, memory, PhysicalMemoryOwner::AdditionalModelWeights);
     pool->addDevice(device);
-    planSlots(*pool, device, m.stages(), m.block().experts);
+    planSlots(*pool, device, m.stages(), m.block().experts, withDensePlanes);
     pool->allocate(geometry.staging_slot_bytes, geometry.staging_stream_count);
     for (std::size_t stage = 0; stage < m.stages(); ++stage)
     {
-        const auto words = [&](S role) {
-            const auto *tensor = drafter.stage(stage, role).tensor;
-            const auto *data = static_cast<const std::uint16_t *>(tensor->raw_data());
-            if (!data || tensor->native_type() != TensorType::BF16) throw std::logic_error("DeepSeek-V4 drafter half lost its BF16 source");
-            return std::span<const std::uint16_t>(data, tensor->size_bytes() / sizeof(std::uint16_t));
-        };
-        const DrafterHalfSources sources{words(S::QueryA), words(S::KV), words(S::QueryB), words(S::AttentionOutputA), words(S::AttentionOutputB),
-            words(S::SharedGate), words(S::SharedUp), words(S::SharedDown)};
-        for (std::size_t i = 0; i < L::kPlanes; ++i)
+        if (withDensePlanes)
         {
-            const auto which = static_cast<P>(i);
-            WeightJob job{};
-            job.name = slotName(stage, which);
-            job.format = RepackFormat::RAW_FP;
-            job.raw_bytes = L::plane(which).bytes();
-            job.N = static_cast<int>(job.raw_bytes / kRecordBytes);
-            job.K = kRecordBytes;
-            job.bounded_source = std::make_shared<HalfSource>(sources, half, which, memory);
-            pool->addWeightJob(device, job);
+            const auto words = [&](S role) {
+                const auto *tensor = drafter.stage(stage, role).tensor;
+                const auto *data = static_cast<const std::uint16_t *>(tensor->raw_data());
+                if (!data || tensor->native_type() != TensorType::BF16) throw std::logic_error("DeepSeek-V4 drafter half lost its BF16 source");
+                return std::span<const std::uint16_t>(data, tensor->size_bytes() / sizeof(std::uint16_t));
+            };
+            const DrafterHalfSources sources{words(S::QueryA), words(S::KV), words(S::QueryB), words(S::AttentionOutputA), words(S::AttentionOutputB),
+                words(S::SharedGate), words(S::SharedUp), words(S::SharedDown)};
+            for (std::size_t i = 0; i < L::kPlanes; ++i)
+            {
+                const auto which = static_cast<P>(i);
+                WeightJob job{};
+                job.name = slotName(stage, which);
+                job.format = RepackFormat::RAW_FP;
+                job.raw_bytes = L::plane(which).bytes();
+                job.N = static_cast<int>(job.raw_bytes / kRecordBytes);
+                job.K = kRecordBytes;
+                job.bounded_source = std::make_shared<HalfSource>(sources, half, which, memory);
+                pool->addWeightJob(device, job);
+            }
         }
         for (std::size_t role = 0; role < kExperts.size(); ++role)
         {
@@ -213,11 +237,12 @@ std::shared_ptr<const DrafterHalves> DrafterHalves::load(const DeepSeekV4Prepare
     }
     pool->load();
     pool->finalize();
-    return std::shared_ptr<const DrafterHalves>(new DrafterHalves(std::move(pool), device, half, m.block().experts));
+    return std::shared_ptr<const DrafterHalves>(new DrafterHalves(std::move(pool), device, half, m.block().experts, withDensePlanes));
 }
 
 const std::uint8_t *DrafterHalves::data(std::size_t stage, DrafterHalfPlane which) const
 {
+    if (!hasDensePlanes_) throw std::logic_error("DeepSeek-V4 drafter expert halves have no dense FP8 planes");
     const auto slot = pool_->getPool(device_)->getSlot(slotName(stage, which));
     if (!slot || slot->payload_bytes != L::plane(which).bytes()) throw std::out_of_range("DeepSeek-V4 drafter half is missing");
     return reinterpret_cast<const std::uint8_t *>(slot->d_native_quantised_payload);

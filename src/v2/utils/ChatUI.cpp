@@ -17,7 +17,6 @@
 #include <sstream>
 #include <algorithm>
 #include <iomanip>
-#include <climits>
 #include <iostream>
 
 namespace llaminar2
@@ -30,9 +29,9 @@ namespace llaminar2
     // ========================================================================
 
     ChatUI::ChatUI(std::shared_ptr<ITokenizer> tokenizer,
-                   std::shared_ptr<IInferenceRunner> runner,
+                   IOrchestrationRunner &runner,
                    const ChatUIConfig &config)
-        : tokenizer_(std::move(tokenizer)), runner_(std::move(runner)), config_(config), screen_(ScreenInteractive::Fullscreen())
+        : tokenizer_(std::move(tokenizer)), runner_(runner), config_(config), screen_(ScreenInteractive::Fullscreen())
     {
         // Add system prompt to conversation if provided
         if (!config_.system_prompt.empty())
@@ -59,8 +58,11 @@ namespace llaminar2
             return 1;
         }
 
+        requests_.emplace(runner_);
         main_component_ = createLayout();
         screen_.Loop(main_component_);
+        stopGeneration();
+        requests_.reset();
         return 0;
     }
 
@@ -412,72 +414,25 @@ namespace llaminar2
                 return;
             }
 
-            // Run prefill forward pass
-            if (!runner_->forward(token_ids.data(), static_cast<int>(token_ids.size())))
-            {
-                LOG_ERROR("ChatUI: Prefill failed");
-                is_generating_ = false;
-                return;
-            }
-
-            // Get EOS token for stopping
-            int eos_token_id = tokenizer_->eos_token();
-
-            // Create sampler with configured parameters
-            Sampler sampler(0); // Random seed
-            SamplingParams sampling_params;
-            sampling_params.temperature = config_.temperature;
-            sampling_params.top_k = config_.top_k;
-            sampling_params.top_p = config_.top_p;
-
-            // Decode loop
-            // max_tokens = -1 means unlimited (generate until EOS)
-            int max_decode = (config_.max_tokens == -1) ? INT_MAX : config_.max_tokens;
-            for (int i = 0; i < max_decode && !stop_requested_; ++i)
-            {
-                // Get logits from last forward pass
-                const float *logits_ptr = runner_->logits();
-                if (!logits_ptr)
+            ServingBatchRequest request;
+            request.prompt.assign(token_ids.begin(), token_ids.end());
+            request.max_new_tokens = localOutputTokens(config_.max_tokens, static_cast<int>(token_ids.size()),
+                runner_.config().max_seq_len);
+            request.sampling.temperature = config_.temperature;
+            request.sampling.top_k = config_.top_k;
+            request.sampling.top_p = config_.top_p;
+            const auto stops = tokenizer_->stop_tokens();
+            request.stop_tokens.assign(stops.begin(), stops.end());
+            const auto end = requests_->run(std::move(request), [&](std::span<const std::int32_t> tokens) {
+                for (const auto token : tokens)
                 {
-                    LOG_ERROR("ChatUI: Failed to get logits");
-                    break;
+                    onTokenGenerated(tokenizer_->decode_token(token));
+                    ++token_count;
                 }
-
-                // Sample next token — zero-copy via raw pointer
-                size_t vocab_size = tokenizer_->vocab_size();
-
-                int next_token;
-                if (config_.temperature < 0.01f)
-                {
-                    next_token = sampler.sample_greedy(logits_ptr, vocab_size);
-                }
-                else
-                {
-                    next_token = sampler.sample(logits_ptr, vocab_size, sampling_params);
-                }
-                sampler.record_token(next_token);
-                token_count++;
-
-                // Check for EOS
-                if (next_token == eos_token_id)
-                {
-                    break;
-                }
-
-                // Decode token to text
-                std::string token_text = tokenizer_->decode_token(next_token);
-                onTokenGenerated(token_text);
-
-                // Forward next token for decode step
-                if (!runner_->forward(&next_token, 1))
-                {
-                    LOG_ERROR("ChatUI: Decode forward failed at token " << i);
-                    break;
-                }
-
-                // Trigger screen refresh
                 screen_.PostEvent(Event::Custom);
-            }
+                return !stop_requested_;
+            });
+            if (!end.error.empty()) LOG_ERROR("ChatUI: " << end.error);
         }
         catch (const std::exception &e)
         {
@@ -547,107 +502,6 @@ namespace llaminar2
     void ChatUI::scrollToBottom()
     {
         // FTXUI handles this automatically with yframe
-    }
-
-    // ========================================================================
-    // Single-Shot Chat
-    // ========================================================================
-
-    std::string runSingleShotChat(
-        std::shared_ptr<ITokenizer> tokenizer,
-        std::shared_ptr<IInferenceRunner> runner,
-        const std::string &prompt,
-        const std::string &system_prompt,
-        const ChatUIConfig &config)
-    {
-        if (!tokenizer || !tokenizer->hasChatTemplate())
-        {
-            LOG_ERROR("runSingleShotChat: Tokenizer has no chat template");
-            return "";
-        }
-
-        // Build conversation
-        std::vector<ChatMessage> conversation;
-        if (!system_prompt.empty())
-        {
-            conversation.push_back(ChatMessage("system", system_prompt));
-        }
-        conversation.push_back(ChatMessage("user", prompt));
-
-        // Encode with chat template
-        auto token_ids = tokenizer->encodeChat(conversation, true);
-        if (token_ids.empty())
-        {
-            LOG_ERROR("runSingleShotChat: Failed to encode conversation");
-            return "";
-        }
-
-        LOG_DEBUG("runSingleShotChat: Encoded " << token_ids.size() << " tokens");
-
-        // Run prefill
-        if (!runner->forward(token_ids.data(), static_cast<int>(token_ids.size())))
-        {
-            LOG_ERROR("runSingleShotChat: Prefill failed");
-            return "";
-        }
-
-        // Get EOS token
-        int eos_token_id = tokenizer->eos_token();
-
-        // Create sampler
-        Sampler sampler(0);
-        SamplingParams sampling_params;
-        sampling_params.temperature = config.temperature;
-        sampling_params.top_k = config.top_k;
-        sampling_params.top_p = config.top_p;
-
-        // Decode
-        std::string response;
-
-        // max_tokens = -1 means unlimited (generate until EOS)
-        int max_decode = (config.max_tokens == -1) ? INT_MAX : config.max_tokens;
-        for (int i = 0; i < max_decode; ++i)
-        {
-            const float *logits_ptr = runner->logits();
-            if (!logits_ptr)
-            {
-                break;
-            }
-
-            size_t vocab_size = tokenizer->vocab_size();
-            std::vector<float> logits_vec(logits_ptr, logits_ptr + vocab_size);
-
-            int next_token;
-            if (config.temperature < 0.01f)
-            {
-                next_token = sampler.sample_greedy(logits_vec);
-            }
-            else
-            {
-                next_token = sampler.sample(logits_vec, sampling_params);
-            }
-            sampler.record_token(next_token);
-
-            if (next_token == eos_token_id)
-            {
-                break;
-            }
-
-            std::string token_text = tokenizer->decode_token(next_token);
-            response += token_text;
-
-            // Print streaming output
-            std::cout << token_text << std::flush;
-
-            // Forward next token
-            if (!runner->forward(&next_token, 1))
-            {
-                break;
-            }
-        }
-
-        std::cout << std::endl;
-        return response;
     }
 
 } // namespace llaminar2

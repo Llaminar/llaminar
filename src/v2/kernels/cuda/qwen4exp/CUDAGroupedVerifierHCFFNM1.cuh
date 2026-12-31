@@ -4517,7 +4517,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
      * @brief Compact <=64-reg (4 CTAs/SM = 320 CTAs) M=1 persistent cooperative CUDA HC+MoE FFN megakernel
      *        (strict 0-ULP bit-identical to cudaGroupedVerifierHCFFNKernel!).
      */
-    template <PrefillHCFFNCodebookShard Shard>
+    template <PrefillHCFFNCodebookShard Shard, int HcUpSubMode = 0>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     __global__ __launch_bounds__(256, 3)
 #else
@@ -4781,7 +4781,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 const int ch_tiles16 = inv.hidden >> 4;
                 const int ch_tiles32 = inv.hidden >> 5;
                 const bool use_up160 =
-                    (Shard != PrefillHCFFNCodebookShard::ShardIQ3S) &&
+                    !(Shard == PrefillHCFFNCodebookShard::ShardIQ3S && HcUpSubMode == 0) &&
                     (inv.hc_up_weights.codebook_id == 19u) &&
                     (inv.hc_up_weights.blocks_per_row == 8 || inv.hc_up_weights.blocks_per_row == 10) &&
                     (inv.hc_mixed_out != nullptr) &&
@@ -4792,7 +4792,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     if (cta_id < ch_tiles16)
                         m1_detail::m1HCUpReadQ8Fused160(inv, sh, cta_id, ch_tiles16);
                 }
-                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S && HcUpSubMode == 0)
                 {
                     m1_detail::m1HCUpReadQ6KFused80(inv, sh, cta_id, num_ctas);
                 }
@@ -4845,7 +4845,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             inv.hc_read_logits_out, cta_id, num_ctas);
                     }
                 }
-                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S && HcUpSubMode == 0)
                 {
                     const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
                     for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))

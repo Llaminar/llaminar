@@ -84,10 +84,10 @@ namespace llaminar2
             .k = k,
             .a_buffer_id = trunk_id,
             .c_buffer_id = buffers.idFor(BufferId::DSV4_HC_MIXES),
-            .force_decode_equivalent_verifier_prefill =
-                device.is_cuda() && config.deepseek_v4_verifier &&
-                fn == core.weightBindings().deepseek_v4_head.fn && rows > 1 &&
-                prefill_arithmetic == PrefillProjectionArithmetic::Ordinary,
+            .force_decode_equivalent_verifier_prefill = config.serving_group_decode ||
+                (device.is_cuda() && config.deepseek_v4_verifier &&
+                 fn == core.weightBindings().deepseek_v4_head.fn && rows > 1 &&
+                 prefill_arithmetic == PrefillProjectionArithmetic::Ordinary),
             .prefill_projection_arithmetic = prefill_arithmetic,
             .prefill_live_rows = std::move(live_rows),
             .prepared_ref = core.preparedRefForGraphWeight(fn, device),

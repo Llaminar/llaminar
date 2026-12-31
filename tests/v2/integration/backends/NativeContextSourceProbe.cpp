@@ -10,6 +10,7 @@
 #include "NativeContextSourceProbeSupport.h"
 #include "NativeContextSourceProbePma.h"
 #include "backends/BackendManager.h"
+#include "backends/HostMemoryCapacity.h"
 #include "backends/IBackend.h"
 #include "backends/GPUDeviceProcessLifetime.h"
 #include "transfer/TransferEngine.h"
@@ -97,11 +98,11 @@ int run(const Options& options){
     receipt.metadata({{"birth_key",nativeSourceBirthKeyJson(key)},{"native_blas_providers",sdk},{"creator_symbols_interposed",false},{"existing_pool_worker",false}});
     receipt.checkpoint("startup_metadata_complete");
     if(*options.role==Role::KeyOnly){receipt.checkpoint("production_key_complete",{{"source_created",false},{"catalog_invoked",false},{"pool_worker_created",false}});return 0;}
-    const auto pages=::sysconf(_SC_PHYS_PAGES),available=::sysconf(_SC_AVPHYS_PAGES),page=::sysconf(_SC_PAGESIZE);require(pages>0 && available>0 && page>0,"Original host observation unavailable");
+    const auto host=observeSystemMemoryCapacity();require(host.valid(),"Original host observation unavailable");
     // Setup-only capacity observation precedes selected worker construction.
     const auto total=backend->deviceMemoryTotal(options.device.ordinal),free=backend->deviceMemoryFree(options.device.ordinal);
     require(total && free && free<=total,"Original preworker GPU capacity observation is incomplete");
-    const std::array observations{PhysicalMemoryResource{0,DeviceId::cpu(),static_cast<std::size_t>(pages)*page,static_cast<std::size_t>(available)*page},
+    const std::array observations{PhysicalMemoryResource{0,DeviceId::cpu(),host.total_bytes,host.admission_available_bytes},
         PhysicalMemoryResource{0,options.device,total,free}};
     receipt.checkpoint("preworker_observations_ready",{{"device_total_bytes",total},{"device_free_bytes",free},{"cpu_total_bytes",observations.front().total_bytes},{"cpu_free_bytes",observations.front().admission_available_bytes}});
     std::shared_ptr<NativeContextPreparation> source;std::optional<PreparedGPUContextUsePermit> permit;bool retired=false;

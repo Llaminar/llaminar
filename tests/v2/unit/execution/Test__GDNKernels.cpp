@@ -7842,3 +7842,105 @@ TEST(Test__GDNKernels, ShortConvPrefillRejectsWindowWiderThanSIMDRegisters)
     EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](float v) { return v == -7.0f; }));
     EXPECT_EQ(state, state_before);
 }
+
+/** @test Requests with different numbers of rows, one after the other without padding, have the bytes of each request alone. */
+TEST(Test__GDNKernels, CPURequestsOfDifferentLengthsEqualTheirRunAlone)
+{
+    using namespace llaminar2;
+    constexpr int kKeyHeads = 2, kHeads = 4, kKey = 16, kValue = 16, kKernel = 4;
+    constexpr int kChannels = 2 * kKeyHeads * kKey + kHeads * kValue;
+    const std::vector<int> live{4, 2, 0, 1, 3};
+    const int requests = static_cast<int>(live.size()), total = std::accumulate(live.begin(), live.end(), 0);
+    std::mt19937 random(9200);
+    std::uniform_real_distribution<float> uniform(-0.8f, 0.8f);
+    const auto values = [&](std::size_t count) {
+        std::vector<float> result(count);
+        for (float &value : result) value = uniform(random);
+        return result;
+    };
+    const auto weight = values(kChannels * kKernel), bias = values(kChannels), input = values(static_cast<std::size_t>(total) * kChannels);
+    const auto alpha = values(static_cast<std::size_t>(total) * kHeads), beta = values(static_cast<std::size_t>(total) * kHeads);
+    const auto a_log = values(kHeads), dt_bias = values(kHeads);
+    const std::size_t conv_floats = kChannels * (kKernel - 1);
+    const std::size_t state_floats = static_cast<std::size_t>(gdnRecurrenceStateFloats(GDNStateStorage::CPUFixedEpoch, kHeads, kKey, kValue));
+    std::vector<std::vector<float>> conv_start, start(static_cast<std::size_t>(requests), std::vector<float>(state_floats, 0.0f));
+    for (int request = 0; request < requests; ++request) conv_start.push_back(values(conv_floats));
+
+    struct Result { std::vector<float> convolution, output; std::vector<std::vector<float>> conv_states, states; };
+    // Two rounds, so that the second one starts from states that are not zero.
+    const auto run = [&](std::span<const int> which, int stride) {
+        CPUShortConvolution convolution;
+        CPUGatedDeltaNet recurrence;
+        Result result;
+        std::vector<float *> conv_rows, rows;
+        std::vector<int> lengths;
+        std::vector<float> own_input, own_alpha, own_beta;
+        for (const int request : which) { result.conv_states.push_back(conv_start[request]); result.states.push_back(start[request]); }
+        for (std::size_t i = 0; i < which.size(); ++i)
+        {
+            const int first = std::accumulate(live.begin(), live.begin() + which[i], 0), count = live[which[i]];
+            conv_rows.push_back(result.conv_states[i].data());
+            rows.push_back(result.states[i].data());
+            lengths.push_back(count);
+            own_input.insert(own_input.end(), input.begin() + first * kChannels, input.begin() + (first + count) * kChannels);
+            own_alpha.insert(own_alpha.end(), alpha.begin() + first * kHeads, alpha.begin() + (first + count) * kHeads);
+            own_beta.insert(own_beta.end(), beta.begin() + first * kHeads, beta.begin() + (first + count) * kHeads);
+        }
+        const int count = std::accumulate(lengths.begin(), lengths.end(), 0), group = static_cast<int>(which.size());
+        for (int round = 0; round < 2; ++round)
+        {
+            std::vector<float> between(static_cast<std::size_t>(count) * kChannels, -1.0f), output(static_cast<std::size_t>(count) * kHeads * kValue, -1.0f);
+            EXPECT_TRUE(convolution.bindServingRowStates(&conv_rows));
+            EXPECT_TRUE(recurrence.bindServingRowStates(&rows));
+            EXPECT_TRUE(convolution.forwardBatchedRequestsWithHostSeqLens(own_input.data(), weight.data(), bias.data(), between.data(), conv_rows[0],
+                count, group, stride, kChannels, kKernel, lengths.data(), true));
+            EXPECT_TRUE(recurrence.chunkForwardBatchedMergedQKVWithHostSeqLens(between.data(), kChannels, own_alpha.data(), own_beta.data(), a_log.data(),
+                dt_bias.data(), output.data(), rows[0], count, group, stride, kKeyHeads, kHeads, kKey, kValue, 0, true, lengths.data()));
+            EXPECT_TRUE(convolution.bindServingRowStates(nullptr));
+            EXPECT_TRUE(recurrence.bindServingRowStates(nullptr));
+            result.convolution = std::move(between);
+            result.output = std::move(output);
+        }
+        return result;
+    };
+    std::vector<int> all(static_cast<std::size_t>(requests));
+    std::iota(all.begin(), all.end(), 0);
+    const auto together = run(all, 0);
+    for (int request = 0, first = 0; request < requests; first += live[request++])
+    {
+        SCOPED_TRACE("request " + std::to_string(request) + " rows " + std::to_string(live[request]));
+        if (live[request] == 0)
+        {
+            EXPECT_EQ(together.states[request], start[request]);
+            EXPECT_EQ(together.conv_states[request], conv_start[request]);
+            continue;
+        }
+        const auto alone = run(std::span<const int>(&all[static_cast<std::size_t>(request)], 1), live[request]);
+        const auto equal = [](const float *got, const std::vector<float> &want, const char *what) {
+            EXPECT_EQ(std::memcmp(got, want.data(), want.size() * sizeof(float)), 0) << what;
+        };
+        equal(together.convolution.data() + first * kChannels, alone.convolution, "convolution");
+        equal(together.output.data() + first * kHeads * kValue, alone.output, "recurrence");
+        equal(together.states[request].data(), alone.states[0], "recurrent state");
+        equal(together.conv_states[request].data(), alone.conv_states[0], "convolution state");
+    }
+}
+
+/** @test Contradicting row numbers are refused, with and without a stride. */
+TEST(Test__GDNKernels, HostRequestRowsRefuseContradictions)
+{
+    llaminar2::HostRequestRows rows;
+    const std::vector<int> live{4, 2, 0, 1, 3};
+    ASSERT_TRUE(rows.assign(10, 0, live));
+    EXPECT_EQ(rows.width(), 4);
+    const std::vector<int> owners{0, 0, 0, 0, 1, 1, 3, 4, 4, 4};
+    for (int row = 0; row < 10; ++row) EXPECT_EQ(rows.requestOf(row), owners[static_cast<std::size_t>(row)]) << row;
+    ASSERT_TRUE(rows.assign(20, 4, live));
+    EXPECT_EQ(rows.first(4), 16);
+    EXPECT_EQ(rows.extent(1), 4);
+    EXPECT_FALSE(rows.assign(11, 0, live)) << "a row without an owner";
+    EXPECT_FALSE(rows.assign(9, 0, live));
+    EXPECT_FALSE(rows.assign(15, 3, live)) << "more rows than the stride";
+    EXPECT_FALSE(rows.assign(1, 0, std::vector<int>{2, -1}));
+    EXPECT_FALSE(rows.assign(0, 0, std::vector<int>{0, 0}));
+}

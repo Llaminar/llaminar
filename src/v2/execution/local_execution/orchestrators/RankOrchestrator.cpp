@@ -3,6 +3,7 @@
  * @brief RankOrchestrator construction, lifecycle, and rank_orchestrator_detail helpers.
  */
 #include "RankOrchestratorInternal.h"
+#include "execution/serving/GPUServingSession.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/ModelCapabilities.h"
 #include <chrono>
@@ -549,8 +550,16 @@ namespace llaminar2
         retireChildTopologyBeforeSharedStorageDetach();
     }
 
+    IServingWindowDevice *RankOrchestrator::gpuServingWindow() { return gpu_serving_group_.get(); }
+
+    std::string RankOrchestrator::servingRowsUnsupportedReason() const
+    {
+        return gpu_serving_group_ ? std::string{} : IInferenceRunner::servingRowsUnsupportedReason();
+    }
+
     void RankOrchestrator::retireChildTopologyBeforeSharedStorageDetach()
     {
+        gpu_serving_group_.reset();
         // The original follower parent owns finite storage siblings. Close
         // those exact native/cache borrows before any continuation source cache
         // revokes its preparation token or releases its original arena.
@@ -1380,6 +1389,7 @@ namespace llaminar2
                                                      if (member->participant().device == device_id) runner_config.dspark_cuda = member;
                                                  if (!config_.dspark_cuda.empty() && !runner_config.dspark_cuda)
                                                      throw std::logic_error("DeepSeek-V4 speculation has no declaration for " + device_id.toString());
+                                                 runner_config.gpu_serving = config_.gpu_serving;
                                                  runner_config.fused_attention_backend = config_.fused_attention_backend;
                                                  runner_config.kv_cache_scale_k = config_.kv_cache_scale_k;
                                                  runner_config.kv_cache_scale_v = config_.kv_cache_scale_v;
@@ -2783,6 +2793,21 @@ namespace llaminar2
         }
         if (!all_success)
             return false;
+
+        if (config_.gpu_serving)
+        {
+            std::vector<DeviceGraphOrchestrator *> cards;
+            for (const auto &runner : device_runners_) cards.push_back(dynamic_cast<DeviceGraphOrchestrator *>(runner.get()));
+            try
+            {
+                gpu_serving_group_ = DeviceGraphOrchestrator::openGPUServingGroup(cards, *tp_ctx_);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR("[Serving] The session over " << cards.size() << " GPUs could not be opened: " << e.what());
+                return false;
+            }
+        }
 
         if (rank_local_expert_endpoints_) {
             std::shared_ptr<qwen4exp::PooledImmutableRetainedParticipants> original;

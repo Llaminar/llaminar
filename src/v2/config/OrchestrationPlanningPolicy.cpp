@@ -22,14 +22,18 @@
 
 namespace llaminar2
 {
-    OrchestrationPlanningWorkload::OrchestrationPlanningWorkload(int prompt_tokens, int generation_tokens)
-        : prompt_tokens_(prompt_tokens), generation_tokens_(generation_tokens)
+    OrchestrationPlanningWorkload::OrchestrationPlanningWorkload(
+        int prompt_tokens, int generation_tokens, int concurrent_requests)
+        : prompt_tokens_(prompt_tokens),
+          generation_tokens_(generation_tokens),
+          concurrent_requests_(concurrent_requests)
     {
-        if (prompt_tokens <= 0 || generation_tokens <= 0)
-            throw std::invalid_argument("Automatic planning needs positive prompt and generation lengths");
+        if (prompt_tokens <= 0 || generation_tokens <= 0 || concurrent_requests <= 0)
+            throw std::invalid_argument("Automatic planning needs positive prompt, generation, and concurrency counts");
     }
 
-    OrchestrationPlanningWorkload OrchestrationPlanningWorkload::defaultsForContext(int context_tokens)
+    OrchestrationPlanningWorkload OrchestrationPlanningWorkload::defaultsForContext(
+        int context_tokens, int concurrent_requests)
     {
         if (context_tokens < 2)
             throw std::invalid_argument("Automatic orchestration requires context length >= 2");
@@ -44,13 +48,13 @@ namespace llaminar2
             constexpr int long_context_default_prompt = 4096;
             constexpr int long_context_default_generation = 1024;
             const int prompt = std::min(long_context_default_prompt, context_tokens / 2);
-            return {prompt, std::min(long_context_default_generation, context_tokens - prompt)};
+            return {prompt, std::min(long_context_default_generation, context_tokens - prompt), concurrent_requests};
         }
         // Keep a meaningful generation horizon instead of pricing one token.
         // Small contexts share their capacity without eliminating either phase.
         constexpr int default_phase_tokens = 256;
         const int prompt = std::min(default_phase_tokens, context_tokens / 2);
-        return {prompt, std::min(default_phase_tokens, context_tokens - prompt)};
+        return {prompt, std::min(default_phase_tokens, context_tokens - prompt), concurrent_requests};
     }
 
     void OrchestrationPlanningWorkload::requireFitsContext(int context_tokens) const

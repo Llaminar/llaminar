@@ -20,7 +20,10 @@
  */
 #include "planning/AutomaticOrchestrationCandidates.h"
 #include "planning/DeepSeekV4DenseTPAdmission.h"
+#include "planning/PersistentStateMemoryEstimator.h"
 #include "config/OrchestrationStartupPolicy.h"
+#include "execution/config/GPUServingSelection.h"
+#include "execution/config/PackedCPUServingSelection.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "config/GDNHeadAssignment.h"
 #include "models/ModelCapabilities.h"
@@ -1053,6 +1056,164 @@ namespace llaminar2
             if (!whole_groups) selectAutomaticIntermediateShardLayout(config, profile, pools);
             return config;
         }
+
+        /**
+         * @brief Return why @p proposal cannot open a paged continuous-batching serving pool, or empty if it can.
+         *
+         * Mirrors OrchestrationRunner and ResolvedRankOrchestration's serving pool admission rules so
+         * automatic planning with --parallel > 1 never selects a ring-only placement that ServerMode
+         * would reject or crash when opening multi-seat serving.
+         */
+        std::string continuousBatchingUnsupportedReason(
+            const AutomaticOrchestrationCandidate &proposal,
+            const PlanningModelMetadata &model,
+            const ClusterInventory &inventory)
+        {
+            const auto &profile = model.memoryProfile();
+            const auto &cfg = proposal.config;
+            const int world_ranks = static_cast<int>(proposal.membership.discoveryRanks().size());
+            const auto &leader = inventory.ranks.at(proposal.membership.discoveryRanks().front());
+
+            bool drafter_active = false;
+            bool block_drafter_active = false;
+            if (model.drafterPair() && cfg.mtp_activation_policy != MTPActivationPolicy::Disabled)
+            {
+                auto spec_cfg = cfg;
+                spec_cfg.batch_size = std::max(cfg.parallel, cfg.batch_size);
+                drafter_active = !ResolvedRankOrchestration::speculationUnsupported(
+                    spec_cfg, model, world_ranks, leader).has_value();
+                block_drafter_active = drafter_active &&
+                    (model.drafterPair()->method == DrafterMethod::DSparkBlock ||
+                     model.drafterPair()->method == DrafterMethod::LearnedNextN);
+            }
+            const bool retains_mtp = !model.drafterPair() && retainsMTPGraphCapacity(cfg.mtp);
+
+            // Single-device continuation (CPU, CUDA, or ROCm).
+            if (cfg.device_for_this_rank && !cfg.moe_routed_expert_plan)
+            {
+                if (cfg.device_for_this_rank->isCPU())
+                {
+                    const auto sel = resolvePackedCPUServingRoute({
+                        .serving = true,
+                        .single_cpu_participant = true,
+                        .drafter = drafter_active,
+                        .ranks = 1,
+                        .unsharded_feature = "",
+                        .architecture = profile.architecture,
+                    });
+                    return sel.packed() ? std::string{} : sel.ring_reason;
+                }
+                if (cfg.device_for_this_rank->isCUDA())
+                {
+                    return gpuServingRefusal({
+                        .serving = true,
+                        .cuda_cards = 1,
+                        .mtp = retains_mtp,
+                        .drafter = drafter_active,
+                        .block_drafter = drafter_active && model.drafterPair()->method == DrafterMethod::DSparkBlock,
+                        .architecture = profile.architecture,
+                    });
+                }
+                return gpuServingRefusal({
+                    .serving = true,
+                    .cuda_cards = 0,
+                    .mtp = retains_mtp,
+                    .drafter = drafter_active,
+                    .block_drafter = false,
+                    .architecture = profile.architecture,
+                });
+            }
+
+            // MoE overlay or single-tier local TP overlay.
+            if (const auto *overlay = cfg.moe_routed_expert_plan.get())
+            {
+                const bool whole_cuda_group =
+                    world_ranks == 1 &&
+                    overlay->domains.size() == 1 &&
+                    overlay->routed_tiers.size() == 1 &&
+                    overlay->domains.front().scope == ExecutionDomainScope::RANK_LOCAL &&
+                    !overlay->domains.front().participants.empty() &&
+                    std::ranges::all_of(overlay->domains.front().participants, [](const auto &member) {
+                        return member.isCUDA();
+                    });
+                return gpuServingRefusal({
+                    .serving = true,
+                    .cuda_cards = whole_cuda_group
+                        ? static_cast<int>(overlay->domains.front().participants.size()) : 0,
+                    .mtp = retains_mtp,
+                    .drafter = drafter_active,
+                    .block_drafter = whole_cuda_group && block_drafter_active,
+                    .architecture = profile.architecture,
+                });
+            }
+
+            // Non-MoE local GPU tensor parallel.
+            if (!cfg.tp_devices.empty())
+            {
+                const bool all_cuda = world_ranks == 1 &&
+                    std::ranges::all_of(cfg.tp_devices, [](const auto &member) { return member.isCUDA(); });
+                return gpuServingRefusal({
+                    .serving = true,
+                    .cuda_cards = all_cuda ? static_cast<int>(cfg.tp_devices.size()) : 0,
+                    .mtp = retains_mtp,
+                    .drafter = drafter_active,
+                    .block_drafter = all_cuda && block_drafter_active,
+                    .architecture = profile.architecture,
+                });
+            }
+
+            // Cross-rank named domains (multi-rank CPU TP / PP vs GPU or mixed PP).
+            if (!cfg.domain_definitions.empty())
+            {
+                const bool all_cpu = std::ranges::all_of(cfg.domain_definitions, [](const auto &domain) {
+                    return !domain.devices.empty() &&
+                        std::ranges::all_of(domain.devices, [](const auto &member) { return member.isCPU(); });
+                });
+                if (all_cpu)
+                {
+                    const bool stages = cfg.pp_stage_definitions.size() > 1;
+                    const auto attentionLayers = [&profile](int first, int last) {
+                        int count = 0;
+                        const int bounded = last >= 0 ? std::min(last, profile.mainLayerCount() - 1)
+                                                      : profile.mainLayerCount() - 1;
+                        for (int layer = first; layer <= bounded; ++layer)
+                            count += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
+                        return count;
+                    };
+                    const bool stage_without_pages = stages && std::any_of(
+                        cfg.pp_stage_definitions.begin(), cfg.pp_stage_definitions.end(),
+                        [&](const PPStageDefinition &stage) {
+                            return attentionLayers(stage.first_layer, stage.last_layer) == 0;
+                        });
+                    const auto sel = resolvePackedCPUServingRoute({
+                        .serving = true,
+                        .single_cpu_participant = true,
+                        .drafter = drafter_active,
+                        .ranks = world_ranks,
+                        .unsharded_feature =
+                            profile.expert_count > 0 ? "routed experts"
+                            : profile.servingState() || profile.sparseServingState()
+                                ? "state besides K and V"
+                            : stage_without_pages ? "a pipeline stage without attention layers"
+                            : stages && retains_mtp ? "MTP with pipeline stages"
+                            : stages && packedCPUServingUsesDisk(cfg.prefix_cache)
+                                ? "a disk tier with pipeline stages (--prefix-cache-storage ram)"
+                            : "",
+                        .architecture = profile.architecture,
+                    });
+                    return sel.packed() ? std::string{} : sel.ring_reason;
+                }
+            }
+
+            return gpuServingRefusal({
+                .serving = true,
+                .cuda_cards = 0,
+                .mtp = retains_mtp,
+                .drafter = drafter_active,
+                .block_drafter = false,
+                .architecture = profile.architecture,
+            });
+        }
     }
 
     void visitAutomaticOrchestrationCandidates(const OrchestrationConfig &request,
@@ -1079,11 +1240,29 @@ namespace llaminar2
         std::map<std::pair<bool, int>, bool> source_degree_support;
         // A demanded drafter constrains the placement like any other hard request.
         const bool speculation_required = ResolvedRankOrchestration::speculationRequired(request, model);
-        std::optional<std::string> rejected_speculation;
+        std::vector<std::string> rejected_speculation; ///< Every distinct reason: the placement the user meant need not be the last one tried.
+        // Serving with --parallel > 1 requires a paged continuous-batching pool.
+        const int requested_serving_parallel = std::max(request.parallel, request.batch_size);
+        const bool continuous_batching_required =
+            request.servesRequests() && !request.benchmark_mode && requested_serving_parallel > 1;
+        std::vector<std::string> rejected_continuous_batching;
         const auto rejectUnsupportedExactRequest = [&] {
-            if (!emitted && rejected_speculation)
-                throw std::invalid_argument("DeepSeek V4: no automatic placement can use the requested drafter: " +
-                    *rejected_speculation + ". Name one supported device, or use --no-mtp");
+            if (!emitted && !rejected_speculation.empty())
+            {
+                std::string reasons;
+                for (const auto &reason : rejected_speculation) reasons += (reasons.empty() ? "" : "; or: ") + reason;
+                throw std::invalid_argument("DeepSeek V4: no automatic placement can use the requested drafter: " + reasons +
+                    ". Name one supported device, or use --no-mtp");
+            }
+            if (!emitted && !rejected_continuous_batching.empty())
+            {
+                std::string reasons;
+                for (const auto &reason : rejected_continuous_batching)
+                    reasons += (reasons.empty() ? "" : "; or: ") + reason;
+                throw std::invalid_argument("--parallel " + std::to_string(requested_serving_parallel) +
+                    " requests continuous batching, which is unavailable on any admissible placement: " + reasons +
+                    ". Use --parallel 1, or choose a backend/model configuration that supports paged serving");
+            }
             if (!emitted && policy->options().device_counts && rejected_shard_degree)
             {
                 const auto [gpu, degree] = *rejected_shard_degree;
@@ -1176,9 +1355,20 @@ namespace llaminar2
                         static_cast<int>(proposal.membership.discoveryRanks().size()),
                         inventory.ranks.at(proposal.membership.discoveryRanks().front())))
                 {
-                    rejected_speculation = std::move(reason);
+                    if (std::ranges::find(rejected_speculation, *reason) == rejected_speculation.end())
+                        rejected_speculation.push_back(std::move(*reason));
                     return;
                 }
+            if (continuous_batching_required)
+            {
+                if (std::string reason = continuousBatchingUnsupportedReason(proposal, model, inventory);
+                    !reason.empty())
+                {
+                    if (std::ranges::find(rejected_continuous_batching, reason) == rejected_continuous_batching.end())
+                        rejected_continuous_batching.push_back(std::move(reason));
+                    return;
+                }
+            }
             emitted = true;
             const auto [cpu_ple, cpu_tp_degree] = cpuPLETopology(proposal);
             if (!cpu_ple)
@@ -1228,8 +1418,11 @@ namespace llaminar2
                 // PMA or cost-model failure as an ordinary topology rejection.
                 try
                 {
+                    // A server has one request outside its session, see ResolvedRankOrchestration::resolve().
+                    // A DeepSeek-V4 drafter replaces the recurrent MTP projection; resolveSpeculation() clears config.mtp.
                     (void)deepseek4::DenseTPAdmission::bind(placement, model, default_config,
-                        default_config.batch_size, default_config.mtp);
+                        default_config.servesRequests() ? 1 : default_config.batch_size,
+                        model.drafterPair() ? MTPRuntimeConfig{} : default_config.mtp);
                 }
                 catch (const std::invalid_argument &) { return; }
                 publish({strategy, std::move(membership), std::move(default_config)});
@@ -1393,8 +1586,8 @@ namespace llaminar2
                 publish({strategy, base_membership, ssd_config});
                 constexpr std::size_t kAutoSsdMoEPrefixRamBudgetBytes = 256ULL * 1024ULL * 1024ULL;
                 if (!request.prefix_cache_ram_budget_explicit &&
+                    !request.prefix_cache.ram_budget_authored &&
                     ssd_config.prefix_cache.enabled &&
-                    ssd_config.prefix_cache.storage_mode != PrefixCacheStorageMode::Disabled &&
                     ssd_config.prefix_cache.ram_budget_bytes > kAutoSsdMoEPrefixRamBudgetBytes)
                 {
                     auto trimmed_prefix_ssd = ssd_config;

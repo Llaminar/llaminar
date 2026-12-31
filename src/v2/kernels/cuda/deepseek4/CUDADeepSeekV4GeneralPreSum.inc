@@ -8,21 +8,6 @@ namespace llaminar2::deepseek4::cuda
 {
 namespace
 {
-    /** @brief Wo-B borrows its original K32 workspace only after the joined Wo-A wave. */
-    struct GeneralPreSumArguments
-    {
-        DecodeIngressArgs ingress;
-        GroupedProjectionArgs lowRank;
-        IngressProjectionWave<1> output;
-        std::int8_t *codes;
-        float *scales;
-        NativeAttentionDecodeMode mode;
-        bool lookahead;
-        PeerPushBinding sum; ///< Declared inline: this kernel pushes the finished partial, because the collective stage launches nothing.
-        bool codebooks; ///< Some matrix is neither Q8_0 nor floating and needs the dispatch over all codebooks.
-    };
-    static_assert(sizeof(GeneralPreSumArguments) + sizeof(ResidentSparseDecode) + 16u < 32764u);
-
     /** @brief Every submitted CTA owns work in a compulsory projection wave.
      * Sparse tasks stride the same grid at the actual device position. No sparse
      * position, score count or assignment is read by the host at record time.

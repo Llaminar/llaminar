@@ -1585,19 +1585,20 @@ namespace llaminar2::cpu::nemochonk
             if (ep.kind == PrevEpilogueKind::MoELatentUpWideResWrite ||
                 ep.kind == PrevEpilogueKind::MTPPlainResidualMoELatentUp)
             {
+                const int eff_d_latent = (ep.latent_up.cols > 0) ? ep.latent_up.cols : D_latent;
                 const std::size_t mark = scratch.mark();
-                const int stride = H + D_latent;
-                float *normed_latent = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(D_latent));
+                const int stride = H + eff_d_latent;
+                float *normed_latent = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(eff_d_latent));
                 for (int m = 0; m < M; ++m)
                 {
                     const float *routed_in = ep.prev_ar_buf + static_cast<std::size_t>(m) * static_cast<std::size_t>(stride) + H;
                     rmsNormRow(routed_in, ep.routed_norm_w,
-                               normed_latent + static_cast<std::size_t>(m) * static_cast<std::size_t>(D_latent),
-                               D_latent, ep.rms_eps);
+                               normed_latent + static_cast<std::size_t>(m) * static_cast<std::size_t>(eff_d_latent),
+                               eff_d_latent, ep.rms_eps);
                 }
                 float *ffn_out = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
                 matmulRows(normed_latent, ep.latent_up, ffn_out, M, verifier_serial_mode, scratch);
-                finishMoELatentUpEpilogueSerial(ep, streams, ffn_out, M, H, D_latent);
+                finishMoELatentUpEpilogueSerial(ep, streams, ffn_out, M, H, eff_d_latent);
                 scratch.rewind(mark);
             }
         }
@@ -2106,7 +2107,8 @@ namespace llaminar2::cpu::nemochonk
             int head,
             int hl,
             int dk,
-            int M,
+            int t_begin,
+            int t_end,
             int q_dim,
             int v_dim,
             float ssm_a_h,
@@ -2125,7 +2127,7 @@ namespace llaminar2::cpu::nemochonk
             alignas(64) float qt_buf[256];
             alignas(64) float kt_buf[256];
 
-            for (int t = 0; t < M; ++t)
+            for (int t = t_begin; t < t_end; ++t)
             {
                 const float *qt_src = q_raw + static_cast<std::size_t>(t) * static_cast<std::size_t>(q_dim) + head * dk;
                 std::memcpy(qt_buf, qt_src, static_cast<std::size_t>(dk) * sizeof(float));
@@ -2413,6 +2415,16 @@ namespace llaminar2::cpu::nemochonk
         const GDPMegakernelInvocation &inv,
         const CPUShortcutPrefetchContext *shortcut_prefetch)
     {
+        const GDPRequest only{.rows = inv.device_live_rows ? *inv.device_live_rows : inv.max_rows,
+            .conv_state = inv.conv_state, .ssm_state = inv.ssm_state};
+        executeGDP(inv, {&only, 1}, shortcut_prefetch);
+    }
+
+    void executeGDP(
+        const GDPMegakernelInvocation &inv,
+        std::span<const GDPRequest> requests,
+        const CPUShortcutPrefetchContext *shortcut_prefetch)
+    {
         const int M = inv.device_live_rows ? *inv.device_live_rows : inv.max_rows;
         if (M <= 0)
             return;
@@ -2516,29 +2528,32 @@ namespace llaminar2::cpu::nemochonk
                     const __m512 vw1 = _mm512_load_ps(w1_a);
                     const __m512 vw2 = _mm512_load_ps(w2_a);
                     const __m512 vw3 = _mm512_load_ps(w3_a);
-                    __m512 h0 = _mm512_loadu_ps(inv.conv_state + 0 * local_ch + gc);
-                    __m512 h1 = _mm512_loadu_ps(inv.conv_state + 1 * local_ch + gc);
-                    __m512 h2 = _mm512_loadu_ps(inv.conv_state + 2 * local_ch + gc);
-                    for (int t = 0; t < M; ++t)
+                    for (const auto &request : requests)
                     {
-                        float *slot = sl.data + static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + c;
-                        const __m512 xt = _mm512_loadu_ps(slot);
-                        const __m512 y = _mm512_fmadd_ps(xt, vw3, _mm512_fmadd_ps(h2, vw2, _mm512_fmadd_ps(h1, vw1, _mm512_mul_ps(h0, vw0))));
-                        _mm512_storeu_ps(slot, fastSiluAVX512(y));
-                        h0 = h1;
-                        h1 = h2;
-                        h2 = xt;
-                        if (save_conv_snap)
+                        __m512 h0 = _mm512_loadu_ps(request.conv_state + 0 * local_ch + gc);
+                        __m512 h1 = _mm512_loadu_ps(request.conv_state + 1 * local_ch + gc);
+                        __m512 h2 = _mm512_loadu_ps(request.conv_state + 2 * local_ch + gc);
+                        for (int t = request.first_row; t < request.first_row + request.rows; ++t)
                         {
-                            float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
-                            _mm512_storeu_ps(snap_t + 0 * local_ch + gc, h0);
-                            _mm512_storeu_ps(snap_t + 1 * local_ch + gc, h1);
-                            _mm512_storeu_ps(snap_t + 2 * local_ch + gc, h2);
+                            float *slot = sl.data + static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + c;
+                            const __m512 xt = _mm512_loadu_ps(slot);
+                            const __m512 y = _mm512_fmadd_ps(xt, vw3, _mm512_fmadd_ps(h2, vw2, _mm512_fmadd_ps(h1, vw1, _mm512_mul_ps(h0, vw0))));
+                            _mm512_storeu_ps(slot, fastSiluAVX512(y));
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = xt;
+                            if (save_conv_snap)
+                            {
+                                float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
+                                _mm512_storeu_ps(snap_t + 0 * local_ch + gc, h0);
+                                _mm512_storeu_ps(snap_t + 1 * local_ch + gc, h1);
+                                _mm512_storeu_ps(snap_t + 2 * local_ch + gc, h2);
+                            }
                         }
+                        _mm512_storeu_ps(request.conv_state + 0 * local_ch + gc, h0);
+                        _mm512_storeu_ps(request.conv_state + 1 * local_ch + gc, h1);
+                        _mm512_storeu_ps(request.conv_state + 2 * local_ch + gc, h2);
                     }
-                    _mm512_storeu_ps(inv.conv_state + 0 * local_ch + gc, h0);
-                    _mm512_storeu_ps(inv.conv_state + 1 * local_ch + gc, h1);
-                    _mm512_storeu_ps(inv.conv_state + 2 * local_ch + gc, h2);
                     continue;
                 }
 #elif defined(__AVX2__) && defined(__FMA__)
@@ -2554,64 +2569,70 @@ namespace llaminar2::cpu::nemochonk
                     const __m256 vw1 = _mm256_load_ps(w1_a);
                     const __m256 vw2 = _mm256_load_ps(w2_a);
                     const __m256 vw3 = _mm256_load_ps(w3_a);
-                    __m256 h0 = _mm256_loadu_ps(inv.conv_state + 0 * local_ch + gc);
-                    __m256 h1 = _mm256_loadu_ps(inv.conv_state + 1 * local_ch + gc);
-                    __m256 h2 = _mm256_loadu_ps(inv.conv_state + 2 * local_ch + gc);
-                    for (int t = 0; t < M; ++t)
+                    for (const auto &request : requests)
                     {
-                        float *slot = sl.data + static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + c;
-                        const __m256 xt = _mm256_loadu_ps(slot);
-                        const __m256 y = _mm256_fmadd_ps(xt, vw3, _mm256_fmadd_ps(h2, vw2, _mm256_fmadd_ps(h1, vw1, _mm256_mul_ps(h0, vw0))));
-                        _mm256_storeu_ps(slot, fastSiluAVX2(y));
-                        h0 = h1;
-                        h1 = h2;
-                        h2 = xt;
-                        if (save_conv_snap)
+                        __m256 h0 = _mm256_loadu_ps(request.conv_state + 0 * local_ch + gc);
+                        __m256 h1 = _mm256_loadu_ps(request.conv_state + 1 * local_ch + gc);
+                        __m256 h2 = _mm256_loadu_ps(request.conv_state + 2 * local_ch + gc);
+                        for (int t = request.first_row; t < request.first_row + request.rows; ++t)
                         {
-                            float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
-                            _mm256_storeu_ps(snap_t + 0 * local_ch + gc, h0);
-                            _mm256_storeu_ps(snap_t + 1 * local_ch + gc, h1);
-                            _mm256_storeu_ps(snap_t + 2 * local_ch + gc, h2);
+                            float *slot = sl.data + static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + c;
+                            const __m256 xt = _mm256_loadu_ps(slot);
+                            const __m256 y = _mm256_fmadd_ps(xt, vw3, _mm256_fmadd_ps(h2, vw2, _mm256_fmadd_ps(h1, vw1, _mm256_mul_ps(h0, vw0))));
+                            _mm256_storeu_ps(slot, fastSiluAVX2(y));
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = xt;
+                            if (save_conv_snap)
+                            {
+                                float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
+                                _mm256_storeu_ps(snap_t + 0 * local_ch + gc, h0);
+                                _mm256_storeu_ps(snap_t + 1 * local_ch + gc, h1);
+                                _mm256_storeu_ps(snap_t + 2 * local_ch + gc, h2);
+                            }
                         }
+                        _mm256_storeu_ps(request.conv_state + 0 * local_ch + gc, h0);
+                        _mm256_storeu_ps(request.conv_state + 1 * local_ch + gc, h1);
+                        _mm256_storeu_ps(request.conv_state + 2 * local_ch + gc, h2);
                     }
-                    _mm256_storeu_ps(inv.conv_state + 0 * local_ch + gc, h0);
-                    _mm256_storeu_ps(inv.conv_state + 1 * local_ch + gc, h1);
-                    _mm256_storeu_ps(inv.conv_state + 2 * local_ch + gc, h2);
                     continue;
                 }
 #endif
                 const int lim = std::min(kConvVec, rem);
-                for (int j = 0; j < lim; ++j)
+                for (const auto &request : requests)
                 {
-                    const int cj = c + j;
-                    const int gcj = gc + j;
-                    float h0 = inv.conv_state[0 * local_ch + gcj];
-                    float h1 = inv.conv_state[1 * local_ch + gcj];
-                    float h2 = inv.conv_state[2 * local_ch + gcj];
-                    const float w0 = sl.conv_w[cj * 4 + 0];
-                    const float w1 = sl.conv_w[cj * 4 + 1];
-                    const float w2 = sl.conv_w[cj * 4 + 2];
-                    const float w3 = sl.conv_w[cj * 4 + 3];
-                    for (int t = 0; t < M; ++t)
+                    for (int j = 0; j < lim; ++j)
                     {
-                        float &slot = sl.data[static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + cj];
-                        const float xt = slot;
-                        const float y = std::fma(xt, w3, std::fma(h2, w2, std::fma(h1, w1, h0 * w0)));
-                        slot = silu(y);
-                        h0 = h1;
-                        h1 = h2;
-                        h2 = xt;
-                        if (save_conv_snap)
+                        const int cj = c + j;
+                        const int gcj = gc + j;
+                        float h0 = request.conv_state[0 * local_ch + gcj];
+                        float h1 = request.conv_state[1 * local_ch + gcj];
+                        float h2 = request.conv_state[2 * local_ch + gcj];
+                        const float w0 = sl.conv_w[cj * 4 + 0];
+                        const float w1 = sl.conv_w[cj * 4 + 1];
+                        const float w2 = sl.conv_w[cj * 4 + 2];
+                        const float w3 = sl.conv_w[cj * 4 + 3];
+                        for (int t = request.first_row; t < request.first_row + request.rows; ++t)
                         {
-                            float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
-                            snap_t[0 * local_ch + gcj] = h0;
-                            snap_t[1 * local_ch + gcj] = h1;
-                            snap_t[2 * local_ch + gcj] = h2;
+                            float &slot = sl.data[static_cast<std::size_t>(t) * static_cast<std::size_t>(sl.width) + cj];
+                            const float xt = slot;
+                            const float y = std::fma(xt, w3, std::fma(h2, w2, std::fma(h1, w1, h0 * w0)));
+                            slot = silu(y);
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = xt;
+                            if (save_conv_snap)
+                            {
+                                float *snap_t = inv.conv_snapshot + static_cast<std::size_t>(t) * conv_stride;
+                                snap_t[0 * local_ch + gcj] = h0;
+                                snap_t[1 * local_ch + gcj] = h1;
+                                snap_t[2 * local_ch + gcj] = h2;
+                            }
                         }
+                        request.conv_state[0 * local_ch + gcj] = h0;
+                        request.conv_state[1 * local_ch + gcj] = h1;
+                        request.conv_state[2 * local_ch + gcj] = h2;
                     }
-                    inv.conv_state[0 * local_ch + gcj] = h0;
-                    inv.conv_state[1 * local_ch + gcj] = h1;
-                    inv.conv_state[2 * local_ch + gcj] = h2;
                 }
             }
         };
@@ -2620,22 +2641,25 @@ namespace llaminar2::cpu::nemochonk
         auto do_gdp = [&]() {
             #pragma omp for schedule(static)
             for (int head = 0; head < hl; ++head)
+            for (const auto &request : requests)
             {
-                float *S = inv.ssm_state + static_cast<std::size_t>(head) * static_cast<std::size_t>(dk) * static_cast<std::size_t>(dv);
+                float *S = request.ssm_state + static_cast<std::size_t>(head) * static_cast<std::size_t>(dk) * static_cast<std::size_t>(dv);
+                const int t_begin = request.first_row;
+                const int t_end = request.first_row + request.rows;
                 if (dv == 64 && dk <= 256)
                 {
                     runGDPHeadRecurrence64(
                         S, q_raw, k_raw[0], k_raw[1], k_raw[2],
                         v_raw[0], v_raw[1], v_raw[2], gate, alpha,
                         beta[0], beta[1], beta[2], inv.ssm_norm_w, gdp_out,
-                        inv.ssm_snapshot, head, hl, dk, M, q_dim, v_dim,
+                        inv.ssm_snapshot, head, hl, dk, t_begin, t_end, q_dim, v_dim,
                         inv.ssm_a[head], inv.ssm_dt_bias[head], inv.decay_min,
                         q_scale, inv.rms_eps, inv.save_mtp_snapshot && inv.ssm_snapshot != nullptr);
                 }
                 else
                 {
                     std::vector<float> proj(static_cast<std::size_t>(dv));
-                    for (int t = 0; t < M; ++t)
+                    for (int t = t_begin; t < t_end; ++t)
                     {
                         float *qt = q_raw + static_cast<std::size_t>(t) * q_dim + head * dk;
                         l2NormRow(qt, dk, 1e-6f);
@@ -3054,24 +3078,69 @@ namespace llaminar2::cpu::nemochonk
         const MQADSAMegakernelInvocation &inv,
         const CPUShortcutPrefetchContext *shortcut_prefetch)
     {
+        const int rows = inv.device_live_rows ? *inv.device_live_rows : inv.max_rows;
+        const int past = inv.device_past_len ? *inv.device_past_len : inv.past_len;
+        std::byte *const banks[] = {reinterpret_cast<std::byte *>(inv.kv_k_cache),
+            reinterpret_cast<std::byte *>(inv.kv_v_cache), reinterpret_cast<std::byte *>(inv.idx_k_cache)};
+        const auto bank = [&](int index, int width) { // A contiguous bank is one long page.
+            return CPUPagedRows(&banks[index], 0, static_cast<std::size_t>(width) * sizeof(float),
+                std::numeric_limits<int>::max(), past + rows, past);
+        };
+        const MQARequest only{.rows = rows, .key = bank(0, inv.head_dim), .value = bank(1, inv.head_dim),
+            .index = bank(2, inv.idx_dim)};
+        executeMQADSA(inv, {&only, 1}, shortcut_prefetch);
+        if (rows > 0 && inv.device_cached_tokens_mut)
+        {
+            const int next = *inv.device_cached_tokens_mut + rows;
+            *inv.device_cached_tokens_mut = (inv.max_ctx > 0 && next > inv.max_ctx) ? inv.max_ctx : next;
+            if (inv.device_ring_head_mut && inv.max_ctx > 0)
+                *inv.device_ring_head_mut = (*inv.device_ring_head_mut + rows) % inv.max_ctx;
+        }
+    }
+
+    void executeMQADSA(
+        const MQADSAMegakernelInvocation &inv,
+        std::span<const MQARequest> requests,
+        const CPUShortcutPrefetchContext *shortcut_prefetch)
+    {
         const int M = inv.device_live_rows ? *inv.device_live_rows : inv.max_rows;
         if (M <= 0)
             return;
         const int H = inv.d_model;
         const int qh = inv.local_q_heads;
         const int hd = inv.head_dim;
-        const int past = inv.device_past_len ? *inv.device_past_len : inv.past_len;
-        const int total_kv = past + M;
         const int q_dim = qh * hd;
 
         BumpScratch scratch(inv.scratch, inv.scratch_bytes);
+        struct MQARowMeta
+        {
+            const MQARequest *req = nullptr;
+            int pos = 0;
+            int causal_len = 0;
+        };
+        MQARowMeta *row_meta = scratch.alloc<MQARowMeta>(static_cast<std::size_t>(M));
+        for (int t = 0; t < M; ++t)
+            row_meta[t] = MQARowMeta{};
+        for (const auto &request : requests)
+        {
+            for (int row = 0; row < request.rows; ++row)
+            {
+                const int t = request.first_row + row;
+                if (t >= 0 && t < M)
+                {
+                    const int pos = request.key.firstFresh() + row;
+                    row_meta[t] = MQARowMeta{&request, pos, pos + 1};
+                }
+            }
+        }
         float *cur = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
         float *Q = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(q_dim));
         float *K = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(hd));
         float *V = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(hd));
         float *idx_k_raw = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(inv.idx_dim));
 
-        const bool use_sparse = (!inv.kv_cache_only) && (total_kv > inv.idx_top_k);
+        const bool use_sparse = (!inv.kv_cache_only) && std::any_of(requests.begin(), requests.end(),
+            [&](const MQARequest &request) { return request.key.rows() > inv.idx_top_k; });
         const bool ep_needs_latent_up =
             (inv.prev_epilogue.kind == PrevEpilogueKind::MoELatentUpWideResWrite ||
              inv.prev_epilogue.kind == PrevEpilogueKind::MTPPlainResidualMoELatentUp);
@@ -3316,17 +3385,20 @@ namespace llaminar2::cpu::nemochonk
                 #pragma omp for schedule(static)
                 for (int t = 0; t < M; ++t)
                 {
-                    const int pos = past + t;
-                    std::memcpy(inv.kv_k_cache + static_cast<std::size_t>(pos) * static_cast<std::size_t>(hd),
-                                K + static_cast<std::size_t>(t) * static_cast<std::size_t>(hd),
-                                static_cast<std::size_t>(hd) * sizeof(float));
-                    std::memcpy(inv.kv_v_cache + static_cast<std::size_t>(pos) * static_cast<std::size_t>(hd),
-                                V + static_cast<std::size_t>(t) * static_cast<std::size_t>(hd),
-                                static_cast<std::size_t>(hd) * sizeof(float));
-                    layerNormRow(idx_k_raw + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_dim),
-                                 inv.idx_k_norm_w, inv.idx_k_norm_b,
-                                 inv.idx_k_cache + static_cast<std::size_t>(pos) * static_cast<std::size_t>(inv.idx_dim),
-                                 inv.idx_dim, inv.ln_eps);
+                    const auto &rm = row_meta[t];
+                    if (rm.req)
+                    {
+                        std::memcpy(rm.req->key.fresh(rm.pos),
+                                    K + static_cast<std::size_t>(t) * static_cast<std::size_t>(hd),
+                                    static_cast<std::size_t>(hd) * sizeof(float));
+                        std::memcpy(rm.req->value.fresh(rm.pos),
+                                    V + static_cast<std::size_t>(t) * static_cast<std::size_t>(hd),
+                                    static_cast<std::size_t>(hd) * sizeof(float));
+                        layerNormRow(idx_k_raw + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_dim),
+                                     inv.idx_k_norm_w, inv.idx_k_norm_b,
+                                     reinterpret_cast<float *>(rm.req->index.fresh(rm.pos)),
+                                     inv.idx_dim, inv.ln_eps);
+                    }
                     if (use_sparse)
                     {
                         layerNormRow(cur + static_cast<std::size_t>(t) * static_cast<std::size_t>(H),
@@ -3359,15 +3431,16 @@ namespace llaminar2::cpu::nemochonk
                         #pragma omp for schedule(dynamic, 1)
                         for (int t = 0; t < M; ++t)
                         {
-                            const int causal_len = past + t + 1;
-                            if (causal_len <= inv.idx_top_k)
+                            const auto &rm = row_meta[t];
+                            if (!rm.req || rm.causal_len <= inv.idx_top_k)
                                 continue;
+                            const int causal_len = rm.causal_len;
                             std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(causal_len));
                             const float *iq_t = idx_q + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_heads) * static_cast<std::size_t>(inv.idx_dim);
                             const float *iw_t = idx_w + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_heads);
                             for (int ik = 0; ik < causal_len; ++ik)
                             {
-                                const float *ik_vec = inv.idx_k_cache + static_cast<std::size_t>(ik) * static_cast<std::size_t>(inv.idx_dim);
+                                const auto *ik_vec = reinterpret_cast<const float *>(rm.req->index(ik));
                                 float sc = 0.0f;
                                 for (int h = 0; h < inv.idx_heads; ++h)
                                 {
@@ -3393,7 +3466,14 @@ namespace llaminar2::cpu::nemochonk
                     {
                         const int t = th / qh;
                         const int h = th % qh;
-                        const int causal_len = past + t + 1;
+                        const auto &rm = row_meta[t];
+                        float *oh_vec = attn_out + (static_cast<std::size_t>(t) * static_cast<std::size_t>(qh) + static_cast<std::size_t>(h)) * static_cast<std::size_t>(hd);
+                        if (!rm.req)
+                        {
+                            std::memset(oh_vec, 0, static_cast<std::size_t>(hd) * sizeof(float));
+                            continue;
+                        }
+                        const int causal_len = rm.causal_len;
                         const bool row_sparse = use_sparse && (causal_len > inv.idx_top_k);
                         const int n_attend = row_sparse ? inv.idx_top_k : causal_len;
                         const int *sel_t = row_sparse ? (selected_all + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_top_k)) : nullptr;
@@ -3401,12 +3481,11 @@ namespace llaminar2::cpu::nemochonk
                             tl_logits.resize(static_cast<std::size_t>(n_attend));
 
                         const float *qh_vec = Q + (static_cast<std::size_t>(t) * static_cast<std::size_t>(qh) + static_cast<std::size_t>(h)) * static_cast<std::size_t>(hd);
-                        float *oh_vec = attn_out + (static_cast<std::size_t>(t) * static_cast<std::size_t>(qh) + static_cast<std::size_t>(h)) * static_cast<std::size_t>(hd);
                         float max_v = -std::numeric_limits<float>::infinity();
                         for (int i = 0; i < n_attend; ++i)
                         {
                             const int ik = row_sparse ? sel_t[i] : i;
-                            const float *kv_k = inv.kv_k_cache + static_cast<std::size_t>(ik) * static_cast<std::size_t>(hd);
+                            const auto *kv_k = reinterpret_cast<const float *>(rm.req->key(ik));
                             const float s = dot16LaneFP32(qh_vec, kv_k, hd) * attn_scale;
                             tl_logits[static_cast<std::size_t>(i)] = s;
                             if (s > max_v)
@@ -3425,7 +3504,7 @@ namespace llaminar2::cpu::nemochonk
                         {
                             const float w = tl_logits[static_cast<std::size_t>(i)] * inv_sum;
                             const int ik = row_sparse ? sel_t[i] : i;
-                            const float *kv_v = inv.kv_v_cache + static_cast<std::size_t>(ik) * static_cast<std::size_t>(hd);
+                            const auto *kv_v = reinterpret_cast<const float *>(rm.req->value(ik));
                             int d = 0;
 #if defined(__AVX512F__)
                             const __m512 vw = _mm512_set1_ps(w);
@@ -3459,14 +3538,6 @@ namespace llaminar2::cpu::nemochonk
 
             if (team_failed.load(std::memory_order_relaxed))
                 throw std::runtime_error("CPUNemoChonkMegakernels: fused MQADSA projection failed");
-
-            if (inv.device_cached_tokens_mut)
-            {
-                const int next = *inv.device_cached_tokens_mut + M;
-                *inv.device_cached_tokens_mut = (inv.max_ctx > 0 && next > inv.max_ctx) ? inv.max_ctx : next;
-                if (inv.device_ring_head_mut && inv.max_ctx > 0)
-                    *inv.device_ring_head_mut = (*inv.device_ring_head_mut + M) % inv.max_ctx;
-            }
             return;
         }
 
@@ -3507,29 +3578,19 @@ namespace llaminar2::cpu::nemochonk
             matmulRowsBundle(cur, M, H, qkv_mats, qkv_outs, 4, inv.verifier_serial_mode, scratch);
         }
 
-        for (int t = 0; t < M; ++t)
-        {
-            const int pos = past + t;
-            std::memcpy(inv.kv_k_cache + static_cast<std::size_t>(pos) * hd,
-                        K + static_cast<std::size_t>(t) * hd, static_cast<std::size_t>(hd) * sizeof(float));
-            std::memcpy(inv.kv_v_cache + static_cast<std::size_t>(pos) * hd,
-                        V + static_cast<std::size_t>(t) * hd, static_cast<std::size_t>(hd) * sizeof(float));
-            layerNormRow(idx_k_raw + static_cast<std::size_t>(t) * inv.idx_dim,
-                         inv.idx_k_norm_w, inv.idx_k_norm_b,
-                         inv.idx_k_cache + static_cast<std::size_t>(pos) * inv.idx_dim,
-                         inv.idx_dim, inv.ln_eps);
-        }
-        if (inv.kv_cache_only)
-        {
-            if (inv.device_cached_tokens_mut)
+        // Append K, V, and LayerNormed idx_k
+        for (const auto &request : requests)
+            for (int row = 0; row < request.rows; ++row)
             {
-                const int next = *inv.device_cached_tokens_mut + M;
-                *inv.device_cached_tokens_mut = (inv.max_ctx > 0 && next > inv.max_ctx) ? inv.max_ctx : next;
-                if (inv.device_ring_head_mut && inv.max_ctx > 0)
-                    *inv.device_ring_head_mut = (*inv.device_ring_head_mut + M) % inv.max_ctx;
+                const auto t = static_cast<std::size_t>(request.first_row + row);
+                const int pos = request.key.firstFresh() + row;
+                std::memcpy(request.key.fresh(pos), K + t * static_cast<std::size_t>(hd), static_cast<std::size_t>(hd) * sizeof(float));
+                std::memcpy(request.value.fresh(pos), V + t * static_cast<std::size_t>(hd), static_cast<std::size_t>(hd) * sizeof(float));
+                layerNormRow(idx_k_raw + t * static_cast<std::size_t>(inv.idx_dim), inv.idx_k_norm_w, inv.idx_k_norm_b,
+                             reinterpret_cast<float *>(request.index.fresh(pos)), inv.idx_dim, inv.ln_eps);
             }
+        if (inv.kv_cache_only)
             return;
-        }
 
         float *idx_q = nullptr;
         float *idx_w = nullptr;
@@ -3551,15 +3612,16 @@ namespace llaminar2::cpu::nemochonk
                 #pragma omp for schedule(dynamic, 1)
                 for (int t = 0; t < M; ++t)
                 {
-                    const int causal_len = past + t + 1;
-                    if (causal_len <= inv.idx_top_k)
+                    const auto &rm = row_meta[t];
+                    if (!rm.req || rm.causal_len <= inv.idx_top_k)
                         continue;
+                    const int causal_len = rm.causal_len;
                     std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(causal_len));
                     const float *iq_t = idx_q + static_cast<std::size_t>(t) * inv.idx_heads * inv.idx_dim;
                     const float *iw_t = idx_w + static_cast<std::size_t>(t) * inv.idx_heads;
                     for (int ik = 0; ik < causal_len; ++ik)
                     {
-                        const float *ik_vec = inv.idx_k_cache + static_cast<std::size_t>(ik) * inv.idx_dim;
+                        const auto *ik_vec = reinterpret_cast<const float *>(rm.req->index(ik));
                         float sc = 0.0f;
                         for (int h = 0; h < inv.idx_heads; ++h)
                         {
@@ -3591,7 +3653,14 @@ namespace llaminar2::cpu::nemochonk
             {
                 const int t = th / qh;
                 const int h = th % qh;
-                const int causal_len = past + t + 1;
+                const auto &rm = row_meta[t];
+                float *oh_vec = attn_out + (static_cast<std::size_t>(t) * qh + h) * hd;
+                if (!rm.req)
+                {
+                    std::memset(oh_vec, 0, static_cast<std::size_t>(hd) * sizeof(float));
+                    continue;
+                }
+                const int causal_len = rm.causal_len;
                 const bool row_sparse = use_sparse && (causal_len > inv.idx_top_k);
                 const int n_attend = row_sparse ? inv.idx_top_k : causal_len;
                 const int *sel_t = row_sparse ? (selected_all + static_cast<std::size_t>(t) * inv.idx_top_k) : nullptr;
@@ -3599,12 +3668,11 @@ namespace llaminar2::cpu::nemochonk
                     tl_logits.resize(static_cast<std::size_t>(n_attend));
 
                 const float *qh_vec = Q + (static_cast<std::size_t>(t) * qh + h) * hd;
-                float *oh_vec = attn_out + (static_cast<std::size_t>(t) * qh + h) * hd;
                 float max_v = -std::numeric_limits<float>::infinity();
                 for (int i = 0; i < n_attend; ++i)
                 {
                     const int ik = row_sparse ? sel_t[i] : i;
-                    const float *kv_k = inv.kv_k_cache + static_cast<std::size_t>(ik) * hd;
+                    const auto *kv_k = reinterpret_cast<const float *>(rm.req->key(ik));
                     const float s = dot16LaneFP32(qh_vec, kv_k, hd) * attn_scale;
                     tl_logits[static_cast<std::size_t>(i)] = s;
                     if (s > max_v)
@@ -3623,7 +3691,7 @@ namespace llaminar2::cpu::nemochonk
                 {
                     const float w = tl_logits[static_cast<std::size_t>(i)] * inv_sum;
                     const int ik = row_sparse ? sel_t[i] : i;
-                    const float *kv_v = inv.kv_v_cache + static_cast<std::size_t>(ik) * hd;
+                    const auto *kv_v = reinterpret_cast<const float *>(rm.req->value(ik));
                     int d = 0;
 #if defined(__AVX512F__)
                     const __m512 vw = _mm512_set1_ps(w);
@@ -3642,13 +3710,6 @@ namespace llaminar2::cpu::nemochonk
         OMP_WORKSHARE_REGION(do_attn);
 
         matmulRows(attn_out, inv.wo, inv.mixer_out, M, inv.verifier_serial_mode, scratch);
-        if (inv.device_cached_tokens_mut)
-        {
-            const int next = *inv.device_cached_tokens_mut + M;
-            *inv.device_cached_tokens_mut = (inv.max_ctx > 0 && next > inv.max_ctx) ? inv.max_ctx : next;
-            if (inv.device_ring_head_mut && inv.max_ctx > 0)
-                *inv.device_ring_head_mut = (*inv.device_ring_head_mut + M) % inv.max_ctx;
-        }
     }
 
     // =========================================================================

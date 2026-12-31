@@ -12,12 +12,16 @@ namespace llaminar2
 {
 
     InferenceRunnerAdapter::InferenceRunnerAdapter(IOrchestrationRunner *orch_runner)
-        : orch_runner_(orch_runner), position_(0) {}
+        : orch_runner_(orch_runner), position_(0)
+    {
+        if (orch_runner_ && orch_runner_->config().servesRequests() && orch_runner_->servingBatchUnsupportedReason().empty())
+            session_ = std::make_unique<BenchmarkSession>(*orch_runner_);
+    }
 
     bool InferenceRunnerAdapter::forward(const int *tokens, int seq_len)
     {
         std::vector<int32_t> token_vec(tokens, tokens + seq_len);
-        bool result = orch_runner_->prefill(token_vec);
+        bool result = session_ ? session_->start({token_vec}, sampling_params_, stop_tokens_) : orch_runner_->prefill(token_vec);
         if (result)
             position_ += seq_len;
         return result;
@@ -25,6 +29,7 @@ namespace llaminar2
 
     bool InferenceRunnerAdapter::supportsPrefillBatchForBenchmark(int request_batch) const
     {
+        if (session_) return request_batch > 0 && request_batch <= orch_runner_->servingBatchCapacity();
         return orch_runner_ != nullptr && orch_runner_->supportsPrefillBatch(request_batch);
     }
 
@@ -41,7 +46,8 @@ namespace llaminar2
             converted.emplace_back(tokens.begin(), tokens.end());
         }
 
-        const bool result = orch_runner_->prefillBatch(converted);
+        const bool result = session_ ? session_->start(converted, sampling_params_, stop_tokens_)
+                                     : orch_runner_->prefillBatch(converted);
         if (result && !converted.empty())
         {
             /*
@@ -66,12 +72,14 @@ namespace llaminar2
 
     void InferenceRunnerAdapter::clear_cache()
     {
-        orch_runner_->clearCache();
+        if (session_) session_->clear();
+        else orch_runner_->clearCache();
         position_ = 0;
     }
 
     bool InferenceRunnerAdapter::purgePrefixCache()
     {
+        if (session_) return true; // A benchmark on the pool runs without cached prompts.
         return orch_runner_ && orch_runner_->purgePrefixCache();
     }
 
@@ -122,6 +130,7 @@ namespace llaminar2
 
     bool InferenceRunnerAdapter::supportsDecodeStepBatchForBenchmark(int request_batch) const
     {
+        if (session_) return supportsPrefillBatchForBenchmark(request_batch);
         return orch_runner_ != nullptr && orch_runner_->supportsDecodeStepBatch(request_batch);
     }
 
@@ -133,18 +142,20 @@ namespace llaminar2
                 "Cannot configure decode sampling on a null orchestration runner");
         }
         sampling_params_ = params;
-        orch_runner_->setSamplingParams(sampling_params_);
+        if (!session_) orch_runner_->setSamplingParams(sampling_params_);
     }
 
     void InferenceRunnerAdapter::setDecodeStepTokenBudget(int max_tokens)
     {
-        if (orch_runner_)
+        budget_ = max_tokens;
+        if (orch_runner_ && !session_)
             orch_runner_->setDecodeStepTokenBudget(max_tokens);
     }
 
     void InferenceRunnerAdapter::setDecodeStepBudget(DecodeStepBudget budget)
     {
-        if (orch_runner_) orch_runner_->setDecodeStepBudget(budget);
+        if (session_) budget_ = budget.tokens();
+        else if (orch_runner_) orch_runner_->setDecodeStepBudget(budget);
     }
 
     DecodeStepOutput InferenceRunnerAdapter::decodeStepForBenchmark()
@@ -154,6 +165,12 @@ namespace llaminar2
             return DecodeStepOutput{{}, false, "orchestration runner unavailable"};
         }
 
+        if (session_)
+        {
+            auto step = decodeBatchStepForBenchmark(1);
+            return {step.tokens_by_request.empty() ? std::vector<int32_t>{} : std::move(step.tokens_by_request.front()),
+                !step.is_complete_by_request.empty() && step.is_complete_by_request.front(), std::move(step.error)};
+        }
         GenerationResult result = orch_runner_->decodeStep();
         return DecodeStepOutput{std::move(result.tokens), result.is_complete, std::move(result.error)};
     }
@@ -165,7 +182,8 @@ namespace llaminar2
             return DecodeBatchStepOutput{{}, {}, "orchestration runner unavailable"};
         }
 
-        GenerationBatchResult result = orch_runner_->decodeStepBatch(request_batch);
+        GenerationBatchResult result = session_ ? session_->decode(budget_ > 0 ? budget_ : 1)
+                                                : orch_runner_->decodeStepBatch(request_batch);
         DecodeBatchStepOutput output;
         output.error = std::move(result.error);
         output.tokens_by_request.reserve(result.requests.size());
@@ -185,6 +203,7 @@ namespace llaminar2
     bool InferenceRunnerAdapter::maybeApplyDecodeBoundaryMaintenance(
         uint64_t committed_tokens)
     {
+        if (session_) return true; // Part of its steps.
         return orch_runner_
                    ? orch_runner_->maybeApplyMoERebalance(committed_tokens)
                    : false;
@@ -198,8 +217,7 @@ namespace llaminar2
 
     bool InferenceRunnerAdapter::waitForLastInferenceCompletionForBenchmark()
     {
-        return orch_runner_ &&
-               orch_runner_->waitForLastInferenceCompletionForBenchmark();
+        return session_ || (orch_runner_ && orch_runner_->waitForLastInferenceCompletionForBenchmark());
     }
 
     InferenceReadiness
@@ -243,7 +261,9 @@ namespace llaminar2
     PrefixRuntimeStateSnapshot InferenceRunnerAdapter::prefixStateProbe(
         const PrefixProbeCapturePolicy &capture_policy) const
     {
-        return orch_runner_ ? orch_runner_->prefixStateProbe(capture_policy) : PrefixRuntimeStateSnapshot{};
+        auto snapshot = orch_runner_ ? orch_runner_->prefixStateProbe(capture_policy) : PrefixRuntimeStateSnapshot{};
+        if (session_) session_->addTo(snapshot);
+        return snapshot;
     }
 
     uint64_t InferenceRunnerAdapter::moeRuntimeMovementEpoch() const
@@ -267,7 +287,8 @@ namespace llaminar2
                 "Cannot configure MTP request stop tokens on a null "
                 "orchestration runner");
         }
-        orch_runner_->setStopTokens(stop_tokens);
+        stop_tokens_ = stop_tokens;
+        if (!session_) orch_runner_->setStopTokens(stop_tokens);
         return true;
     }
 
@@ -283,7 +304,7 @@ namespace llaminar2
         sampling_params_.presence_penalty = policy.presence_penalty;
         sampling_params_.frequency_penalty = policy.frequency_penalty;
         sampling_params_.repetition_penalty = policy.repetition_penalty;
-        orch_runner_->setSamplingParams(sampling_params_);
+        if (!session_) orch_runner_->setSamplingParams(sampling_params_);
         return true;
     }
 

@@ -5,10 +5,11 @@ if(NOT V2_PERF_TESTS_ONLY)
     add_executable(v2_test_pooled_native_program_diagnostic
         unit/backends/Test__PooledNativeProgramDiagnostic.cpp
         integration/core_gtest_main.cpp)
-    # Pooled immutable sources are CUDA/ROCm-native objects (no CPU
-    # implementation); every registration requires a GPU backend family.
+    # The pooled immutable replays drive CUDA devices (DeviceType::CUDA), so the
+    # registrations require the CUDA backend family; a ROCm-only build omits
+    # them exactly as a CPU-only build does. ROCm coverage is a follow-up.
     if(TARGET v2_test_pooled_native_program_diagnostic)
-        set_target_properties(v2_test_pooled_native_program_diagnostic PROPERTIES V2_TEST_REQUIRED_BACKEND GPU)
+        set_target_properties(v2_test_pooled_native_program_diagnostic PROPERTIES V2_TEST_REQUIRED_BACKEND CUDA)
     endif()
     if(TARGET v2_test_pooled_native_program_diagnostic)
         target_compile_definitions(v2_test_pooled_native_program_diagnostic PRIVATE LLAMINAR_POOLED_NATIVE_PROGRAM_DIAGNOSTIC=1)

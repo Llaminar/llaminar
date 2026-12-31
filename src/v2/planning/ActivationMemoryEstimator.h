@@ -34,6 +34,7 @@ struct ActivationGraphMemoryGeometry
     int batch_size = 1;             ///< Requests represented by the main graph.
     int resident_graph_rows = 1;    ///< Largest retained prefill bucket.
     int context_tokens = 0;         ///< Explicit admitted per-request context; required for sparse state.
+    bool paged_serving_state = false; ///< Serving requests keep attention state in pages and seats, not in the arena.
     int local_d_ff = 0;             ///< Participant-local dense FFN width.
     int local_n_heads = 0;          ///< Participant-local query head count.
     int local_n_kv_heads = 0;       ///< Participant-local KV head count.
@@ -55,6 +56,7 @@ struct ActivationGraphMemoryGeometry
     RoutedProjectionWorkspaceOwnership routed_projection_workspace =
         RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
     int mtp_target_query_rows = 2;  ///< Flattened maximum verifier-row capacity.
+    int serving_pair_rows = 0; ///< Hidden rows that the predictor of a paged serving session reads at once.
     int retained_mtp_candidate_rows = 0; ///< Explicit retained QSA target bank; zero when MTP capacity is absent.
     MTPTerminalLogitsLayout mtp_terminal_logits_layout =
         MTPTerminalLogitsLayout::FullVocabularyPerParticipant;

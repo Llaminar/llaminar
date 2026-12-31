@@ -53,13 +53,17 @@ namespace
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid;
         std::optional<NativeAttentionRegion::PeerStripe> peer = {};
         std::optional<DecodeAttentionLayout> decodeLayout = {};
+        std::optional<PreAttentionSeats> seats = {}; ///< See ExactPrefillIngressRows.
 
         /** @return Fixed decode only when the original position publication admits an exact row. */
         static AttentionAuthority from(const AttentionIngressRows &original)
         {
             if (const auto *prefill = std::get_if<ExactPrefillIngressRows>(&original))
+            {
+                prefill->requireOwnState();
                 return {prefill->device, prefill->rows, prefill->positions, cuda::NativeAttentionPhase::CountedPrefill,
-                    prefill->denseGrid};
+                    prefill->denseGrid, {}, {}, prefill->seats};
+            }
             const auto &decode = std::get<ExactDecodeRow>(original);
             return {decode.device(), DeviceRowRange::fullyActive(1), decode.snapshot().position,
                 cuda::NativeAttentionPhase::FixedDecodePosition, {}};
@@ -309,6 +313,21 @@ namespace
                     boundPeer_ = peer;
                 }
             }
+            if (const auto &own = rows_.seats)
+            {
+                checkAttention(own->seat && own->ring && (!a.pool || own->attention.entries.table) && (!indexer_ || own->indexer.entries.table),
+                    "DeepSeek-V4 prompt piece lacks the raw window or the pages of its request");
+                binding.raw.ring = own->ring;
+                binding.raw.paged = own->pieceRing();
+                binding.attention.rawRing = own->ring;
+                binding.attention.pool = a.pool ? own->attention.entries.section : nullptr;
+                binding.attention.paged = a.pool ? own->piece(own->attention) : own->pieceRing();
+                if (binding.indexer)
+                {
+                    binding.indexer->pool = own->indexer.entries.section;
+                    binding.indexer->paged = own->piece(own->indexer);
+                }
+            }
             if (visit_) binding.visit = visit_->native(device(), rows_.counted() ? GridPhase::Prefill : GridPhase::Decode);
             generation_ = workspace_->id();
             if (decoded_)
@@ -429,6 +448,7 @@ namespace
             const auto fp = [&](float f) { mix(std::bit_cast<std::uint32_t>(f)); };
             const auto &a = attention_;
             if (visit_) mix(visit_->captureIdentity());
+            if (rows_.seats) rows_.seats->identify(mix);
             if (terminalRow_) pointer(terminalRow_->gpu_data_ptr());
             pointer(rows_.positions); pointer(rows_.rows.countOwner()); mix(rows_.rows.physicalRows()); mix(static_cast<unsigned>(rows_.phase));
             // Retained-plan matching reads this before launch preparation and after

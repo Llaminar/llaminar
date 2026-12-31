@@ -35,7 +35,7 @@ public:
      * @return Mixer, HC post/combination, normalized rows and query bottleneck declarations.
      */
     [[nodiscard]] static std::array<GraphArenaStorageEntry, 5> declareActivations(
-        const DeepSeekV4DrafterManifest &manifest, DeviceId device);
+        const DeepSeekV4DrafterManifest &manifest, DeviceId device, int maxRequests = 1);
 
     /**
      * @brief Quote only the reusable native Q8 activation/scale banks needed by manifested matrices.

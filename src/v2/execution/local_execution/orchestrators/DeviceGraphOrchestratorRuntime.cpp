@@ -568,8 +568,8 @@ namespace llaminar2
         if (!graph_builder_ || !state_.kv_cache) return {};
         const auto &config = graph_builder_->config().prefix_cache;
         const bool ram = config.enabled &&
-            config.storage_mode != PrefixCacheStorageMode::Disabled &&
-            config.storage_mode != PrefixCacheStorageMode::Device;
+            config.storage_mode != PrefixCacheStorageMode::Device &&
+            config.storage_mode != PrefixCacheStorageMode::Disk;
         const bool disk = ram && config.storage_mode == PrefixCacheStorageMode::Tiered &&
             config.disk_budget_bytes > 0;
         return {{.participant = state_.device_id.toString(),

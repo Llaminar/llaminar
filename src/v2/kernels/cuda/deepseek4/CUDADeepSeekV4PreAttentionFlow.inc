@@ -103,13 +103,14 @@ namespace llaminar2::deepseek4::cuda
             };
             state("compressor state", h.compressedAttention);
             state("shortlist state", h.compressedIndexer);
-            if (a.pool)
+            // Pages belong to the page pool alone, and their sections do not overlap (GPUServingPages).
+            if (a.pool && !binding.paged)
                 written.push_back({"compressed pool", a.pool, static_cast<std::size_t>(h.compressedAttention.pool.geometry.poolRows) * a.format.entryBytes()});
             if (const auto &i = binding.indexer)
             {
                 written.push_back(floats("shortlist scores", i->scores, i->poolRows));
                 written.push_back({"shortlist", i->selected, static_cast<std::size_t>(i->topK) * sizeof(std::int32_t)});
-                written.push_back({"shortlist pool", i->pool, static_cast<std::size_t>(i->poolRows) * i->format.entryBytes()});
+                if (!binding.paged) written.push_back({"shortlist pool", i->pool, static_cast<std::size_t>(i->poolRows) * i->format.entryBytes()});
             }
             if (h.priorFFN.write.output) read.push_back(floats("preceding FFN output", h.priorFFN.write.block, hidden));
             if (h.priorFFN.routed) read.push_back(floats("preceding routed output", h.priorFFN.routed, hidden));

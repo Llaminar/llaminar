@@ -35,7 +35,17 @@ inline ForwardInput mtpForwardConstructionInput(const MTPForwardInput &input)
     default:
         throw std::invalid_argument("Unknown original sidecar cache role");
     }
+    if ((input.pooled_kv || input.pooled_kv_group) &&
+        (!input.device.is_cpu() || input.kv_cache || input.first_sequence_index != 0 ||
+         (input.pooled_kv ? input.pooled_kv_group || input.batch_size != 1
+                          : input.pooled_kv_group->size() != static_cast<std::size_t>(input.batch_size))))
+        throw std::invalid_argument("Pooled MTP needs one CPU seat per request and no ring cache");
+    if (input.paged_body && (!input.device.is_gpu() || input.kv_cache || input.pooled_kv || input.pooled_kv_group || input.sequence_lengths_device))
+        throw std::invalid_argument("A predictor body on a GPU has the page pool as the only owner of its KV");
     ForwardInput result;
+    result.paged_body = input.paged_body;
+    result.pooled_kv = input.pooled_kv;
+    result.pooled_kv_group = input.pooled_kv_group;
     result.mtp_sidecar_capture_role = input.kv_cache_only
         ? MTPSidecarCaptureRole::KVOnly : input.capture_role;
     result.graph_submission_intent = input.graph_submission_intent;

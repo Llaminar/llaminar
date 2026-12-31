@@ -327,15 +327,17 @@ __global__ void publishDraftInputKernel(const __grid_constant__ CUDADSparkDraftI
     const auto row = index / static_cast<unsigned>(a.hidden);
     const auto column = static_cast<unsigned>(index % static_cast<unsigned>(a.hidden));
     const auto &b = a.inputs;
-    const int frontier = *b.committedFrontier, anchor = *b.anchor;
+    const unsigned req = static_cast<unsigned>(row) / static_cast<unsigned>(b.blockRows);
+    const unsigned localRow = static_cast<unsigned>(row) % static_cast<unsigned>(b.blockRows);
+    const int frontier = b.committedFrontier[req], anchor = b.anchor[req];
     if (frontier <= 0 || frontier > b.contextLimit - b.blockRows || anchor < 0 || anchor >= b.vocab) __trap();
-    const int token = row == 0 ? anchor : b.noiseToken;
+    const int token = localRow == 0u ? anchor : b.noiseToken;
     const auto value = draftEmbeddingColumn<Source>(a, token, column);
     a.embedding[index] = value;
     for (int j = 0; j < a.hc; ++j) a.trunk[(row * a.hc + j) * a.hidden + column] = value;
     if (!column)
     {
-        b.positions[row] = frontier + static_cast<int>(row);
+        b.positions[row] = frontier + static_cast<int>(localRow);
         b.tokens[row] = token;
     }
 }
@@ -373,13 +375,13 @@ void llaminar2::deepseek4::runCUDADSparkDraftInput(const CUDADSparkDraftInput &a
     const auto stream = static_cast<cudaStream_t>(exactStream);
     const auto &b = a.inputs;
     if (!stream || stream == cudaStreamLegacy || stream == cudaStreamPerThread ||
-        b.blockRows <= 0 || b.contextLimit < b.blockRows || b.vocab <= 0 || b.noiseToken < 0 || b.noiseToken >= b.vocab ||
+        b.blockRows <= 0 || b.requests <= 0 || b.contextLimit < b.blockRows || b.vocab <= 0 || b.noiseToken < 0 || b.noiseToken >= b.vocab ||
         !b.committedFrontier || !b.anchor || !b.positions || !b.tokens || b.positions == b.tokens ||
         b.positions == b.committedFrontier || b.positions == b.anchor || b.tokens == b.committedFrontier || b.tokens == b.anchor ||
         a.hidden <= 0 || a.hc <= 0 || !a.embeddingSource || !a.embedding || !a.trunk || a.embedding == a.trunk ||
         a.embeddingSource == a.embedding || a.embeddingSource == a.trunk)
         throw std::invalid_argument("DSpark draft input requires original source, exact stream and disjoint arena views");
-    const auto values = size_t(b.blockRows) * size_t(a.hidden);
+    const auto values = size_t(b.requests) * size_t(b.blockRows) * size_t(a.hidden);
     constexpr unsigned threads = 256;
     const auto blocks = values / threads + (values % threads != 0u);
     if (values > std::numeric_limits<size_t>::max() / sizeof(float) / a.hc ||

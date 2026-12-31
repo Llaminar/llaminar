@@ -23,7 +23,7 @@ namespace llaminar2
 {
 std::shared_ptr<const multimodal::IPromptImageEncoder> createPromptImageEncoder(
     const std::string &mmproj_path, const std::string &model_path, const IMPIContext &mpi, DeviceId continuation,
-    const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    const std::shared_ptr<PhysicalMemoryAuthority> &memory, bool force_host)
 {
     if (mmproj_path.empty()) return nullptr;
     // Metadata only: no weight payload of the text model is touched.
@@ -35,12 +35,12 @@ std::shared_ptr<const multimodal::IPromptImageEncoder> createPromptImageEncoder(
         throw std::invalid_argument(std::string(caps.prompt_images_message));
     if (!profile.deepseek_v4 || profile.deepseek_v4->image_bank_rows == 0)
         throw std::invalid_argument("--mmproj requires a DeepSeek-V4 vision checkpoint (exp_probs_b_vl on every layer)");
-    const auto placement = deepseek4::selectVisionTowerPlacement(continuation);
+    const auto placement = deepseek4::selectVisionTowerPlacement(continuation, force_host);
     if (placement == deepseek4::VisionTowerPlacement::CUDADevice)
     {
         if (!memory)
             throw std::invalid_argument("DeepSeek-V4 device vision tower requires the rank's physical-memory authority");
-        const auto demand = deepseek4::visionTowerMemoryDemand(mmproj_path, mpi, profile.d_model, continuation);
+        const auto demand = deepseek4::visionTowerMemoryDemand(mmproj_path, mpi, profile.d_model, continuation, force_host);
         auto tower = deepseek4::DeepSeekV4DeviceVisionTower::load(mmproj_path, mpi, profile.d_model, continuation,
                                                                   *memory);
         // Fail-closed exactness: the claim equals the admitted metadata demand.

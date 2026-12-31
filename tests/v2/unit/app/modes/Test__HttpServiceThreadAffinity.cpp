@@ -14,7 +14,8 @@
  */
 #include "app/modes/HttpServiceThreadAffinity.h"
 #include "app/modes/HttpProcessStats.h"
-#include "app/modes/SerializedInferenceExecutor.h"
+#include "app/modes/ServingBatchDriver.h"
+#include "mocks/MockOrchestrationRunner.h"
 #include "app/modes/ServerMode.h"
 #include "execution/prefix_cache/DiskPrefixStorageBackend.h"
 #include "httplib.h"
@@ -202,10 +203,16 @@ TEST(HttpServiceThreadAffinity, HttpChildrenUseAdmittedPartitionWhileInferenceKe
 {
     const auto original = observedMask();
     const auto partition = expectedPartition();
-    SerializedInferenceExecutor inference;
-    auto reservation = inference.tryReserve();
-    ASSERT_NE(reservation, nullptr);
-    const auto inference_before = reservation->run(observedMask);
+    testing::NiceMock<llaminar2::test::MockOrchestrationRunner> runner;
+    ServingBatchDriver inference(runner, 1, 64);
+    std::string error;
+    ASSERT_TRUE(inference.start(error)) << error;
+    const auto on_inference_thread = [&] {
+        cpu_set_t mask{};
+        inference.call([&](IOrchestrationRunner &) { mask = observedMask(); });
+        return mask;
+    };
+    const auto inference_before = on_inference_thread();
     {
         const HttpServiceThreadAffinity service;
         const auto listener = observedMask();
@@ -213,9 +220,7 @@ TEST(HttpServiceThreadAffinity, HttpChildrenUseAdmittedPartitionWhileInferenceKe
         auto worker = std::async(std::launch::async, observedMask);
         const auto child = worker.get();
         EXPECT_TRUE(CPU_EQUAL(&child, &partition));
-        auto next = inference.tryReserve();
-        ASSERT_NE(next, nullptr);
-        const auto inference_during = next->run(observedMask);
+        const auto inference_during = on_inference_thread();
         EXPECT_TRUE(CPU_EQUAL(&inference_before, &inference_during));
     }
     const auto restored = observedMask();
@@ -258,9 +263,8 @@ TEST(HttpServiceThreadAffinity, RejectsOpenMPComputeRegionsBeforeChangingPlaceme
 TEST(HttpServiceThreadAffinity, ProductionListenerPlacesActualHttpPoolAndRestoresItsCaller)
 {
     const auto partition = expectedPartition();
-    SerializedInferenceExecutor inference;
     httplib::Server server;
-    configureInferenceHttpServer(server, inference);
+    configureInferenceHttpServer(server, 2);
     std::promise<cpu_set_t> worker_mask;
     server.Get("/worker-mask", [&](const httplib::Request &, httplib::Response &response) {
         worker_mask.set_value(observedMask());

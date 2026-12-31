@@ -6,6 +6,7 @@
 #include "CUDADeepSeekV4NativeAttention.h"
 #include "CUDADeepSeekV4RowArguments.cuh"
 #include "CUDADeepSeekV4VerifierUndo.cuh"
+#include "kernels/common/ServingStepRules.h"
 
 #include <array>
 #include <stdexcept>
@@ -14,15 +15,18 @@
 
 namespace llaminar2::deepseek4::cuda
 {
+static_assert(decode_flow::kMaxServingBodyRows == serving_step::kMaxBodyRows, "serving row cap drift");
 namespace
 {
     /** @brief One block per layer and row keeps what that row will replace. A descriptor that nobody stored stops the device. */
-    __global__ void saveVerifierRows(const VerifierUndoLayer *layers, const std::int32_t *positions, unsigned rows)
+    __global__ void saveVerifierRows(const VerifierUndoLayer *layers, const std::int32_t *positions, const std::uint32_t *seats, unsigned seatCount, unsigned rows, unsigned perSeatRows)
     {
         const unsigned row = blockIdx.x % rows;
         const VerifierUndoLayer u = layers[blockIdx.x / rows];
-        if (!u.saved || !u.valid(rows)) __trap();
-        verifier_undo::save(u, row, unsigned(positions[row]));
+        const int position = positions[row];
+        const unsigned seat = seats ? seats[row / perSeatRows] : 0u;
+        if (!u.saved || !u.valid(perSeatRows) || position < 0 || seat >= seatCount) __trap();
+        verifier_undo::save(u, row, static_cast<unsigned>(position), seat);
     }
 
     /** @brief Block b restores layer b. Counts outside their ranges stop the device: the transaction would publish a wrong state. */
@@ -33,6 +37,24 @@ namespace
         if (rows < 1 || rows > int(maximumRows) || kept < 0 || kept > rows) __trap();
 #pragma unroll 1
         for (int row = kept; row < rows; ++row) verifier_undo::restore(u, unsigned(row));
+    }
+
+    /** @brief Block b restores the rejected rows of every request in layer b, using the seat and position that saveVerifierRows() kept. */
+    __global__ void restoreServingVerifierRows(const VerifierUndoLayer *layers, unsigned maximumRows, const serving_step::Window *window)
+    {
+        const VerifierUndoLayer u = layers[blockIdx.x];
+        const std::uint32_t requests = window->settled, width = window->settle_width;
+        if (!requests || !width || requests > maximumRows / width) __trap();
+        const std::uint32_t rows = requests * width;
+        if (!u.saved || !u.valid(width)) __trap();
+#pragma unroll 1
+        for (std::uint32_t request = 0u; request < requests; ++request)
+        {
+            const std::uint32_t last = window->settle_row[request], first = last - last % width;
+            if (last >= rows || first + width > rows) __trap();
+#pragma unroll 1
+            for (std::uint32_t row = last + 1u; row < first + width; ++row) verifier_undo::restore(u, row);
+        }
     }
 }
 
@@ -84,15 +106,19 @@ struct VerifierSaveProgram::Impl
 {
     const VerifierUndoLayer *table;
     const std::int32_t *positions;
-    unsigned layers, rows;
+    const std::uint32_t *seats;
+    unsigned layers, rows, seatCount, perSeatRows;
 };
 
-VerifierSaveProgram VerifierSaveProgram::prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows)
+VerifierSaveProgram VerifierSaveProgram::prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows,
+    const std::uint32_t *seats, unsigned seatCount, unsigned perSeatRows)
 {
+    const unsigned width = perSeatRows ? perSeatRows : rows;
     if (!device.is_cuda() || !table || reinterpret_cast<std::uintptr_t>(table) % 8u || !layers || !positions || !rows ||
-        rows > decode_flow::PreAttentionRowsSchedule::kMaxRows)
-        throw std::invalid_argument("DeepSeek-V4 verifier save: no descriptors, no position words or a wrong number of rows");
-    return VerifierSaveProgram(std::make_shared<const Impl>(Impl{table, positions, static_cast<unsigned>(layers), rows}));
+        rows > serving_step::kMaxBodyRows || !seatCount || (!seats && (seatCount != 1u || width != rows)) ||
+        width == 0u || width > rows || rows % width != 0u)
+        throw std::invalid_argument("DeepSeek-V4 verifier save: no descriptors, no position words, wrong seats or a wrong number of rows");
+    return VerifierSaveProgram(std::make_shared<const Impl>(Impl{table, positions, seats, static_cast<unsigned>(layers), rows, seatCount, width}));
 }
 
 void VerifierSaveProgram::record(void *stream) const
@@ -100,7 +126,7 @@ void VerifierSaveProgram::record(void *stream) const
     const auto native = static_cast<cudaStream_t>(stream);
     if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread)
         throw std::invalid_argument("DeepSeek-V4 verifier save requires the stream of its forward");
-    saveVerifierRows<<<impl_->layers * impl_->rows, 256, 0, native>>>(impl_->table, impl_->positions, impl_->rows);
+    saveVerifierRows<<<impl_->layers * impl_->rows, 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->seatCount, impl_->rows, impl_->perSeatRows);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier save could not be recorded");
 }
 
@@ -109,6 +135,7 @@ struct VerifierUndoProgram::Impl
     const VerifierUndoLayer *table;
     unsigned layers, maximumRows;
     const std::int32_t *executedRows, *committedRows;
+    const serving_step::Window *window;
 };
 
 VerifierUndoProgram VerifierUndoProgram::prepare(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
@@ -122,7 +149,22 @@ VerifierUndoProgram VerifierUndoProgram::prepare(DeviceId device, std::span<cons
     for (std::size_t i = 0; i < layers.size(); ++i)
         if (!layers[i].valid(rows) || !layers[i].saved || reinterpret_cast<std::uintptr_t>(layers[i].saved) % 16u)
             throw std::invalid_argument("DeepSeek-V4 verifier undo: layer " + std::to_string(i) + " has no usable state or bank");
-    return VerifierUndoProgram(std::make_shared<const Impl>(Impl{images, static_cast<unsigned>(layers.size()), rows, executedRows, committedRows}));
+    return VerifierUndoProgram(std::make_shared<const Impl>(Impl{images, static_cast<unsigned>(layers.size()), rows, executedRows, committedRows, nullptr}));
+}
+
+VerifierUndoProgram VerifierUndoProgram::prepareServing(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
+    const serving_step::Window *window, std::span<const std::byte> table, unsigned perSeatRows)
+{
+    const unsigned rows = maximumRows;
+    const unsigned width = perSeatRows ? perSeatRows : rows;
+    if (!device.is_cuda() || layers.empty() || !rows || !width || width > rows || !window || table.size() < tableBytes(layers.size()) ||
+        reinterpret_cast<std::uintptr_t>(table.data()) % 8u)
+        throw std::invalid_argument("DeepSeek-V4 verifier undo: no layer, no rows, no serving window or no descriptors");
+    const auto *const images = reinterpret_cast<const VerifierUndoLayer *>(table.data());
+    for (std::size_t i = 0; i < layers.size(); ++i)
+        if (!layers[i].valid(width) || !layers[i].saved || reinterpret_cast<std::uintptr_t>(layers[i].saved) % 16u)
+            throw std::invalid_argument("DeepSeek-V4 verifier undo: layer " + std::to_string(i) + " has no usable state or bank");
+    return VerifierUndoProgram(std::make_shared<const Impl>(Impl{images, static_cast<unsigned>(layers.size()), rows, nullptr, nullptr, window}));
 }
 
 void VerifierUndoProgram::record(void *stream) const
@@ -130,7 +172,10 @@ void VerifierUndoProgram::record(void *stream) const
     const auto native = static_cast<cudaStream_t>(stream);
     if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread)
         throw std::invalid_argument("DeepSeek-V4 verifier undo requires the stream of its forward");
-    restoreVerifierRows<<<impl_->layers, 256, 0, native>>>(impl_->table, impl_->maximumRows, impl_->executedRows, impl_->committedRows);
+    if (impl_->window)
+        restoreServingVerifierRows<<<impl_->layers, 256, 0, native>>>(impl_->table, impl_->maximumRows, impl_->window);
+    else
+        restoreVerifierRows<<<impl_->layers, 256, 0, native>>>(impl_->table, impl_->maximumRows, impl_->executedRows, impl_->committedRows);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier undo could not be recorded");
 }
 

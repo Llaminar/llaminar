@@ -20,6 +20,7 @@ namespace llaminar2::deepseek4
     struct DSparkBlockInputs
     {
         int blockRows = 0;                       ///< Exact noncausal width from the drafter manifest.
+        int requests = 1;                        ///< Live concurrent requests drafted together (1 for single-request, 1..8 for serving).
         int contextLimit = 0;                    ///< Drafter coordinate limit, not the target's active request limit.
         int vocab = 0;                           ///< Whole original target vocabulary; no local remapping.
         std::int32_t noiseToken = -1;             ///< Manifest noise ID; positions after the anchor always use it.

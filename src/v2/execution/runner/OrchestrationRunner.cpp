@@ -52,13 +52,18 @@
  */
 
 
+#include "collective/NativeCollectiveQualifiedLimits.h"
 #include "OrchestrationRunnerInternal.h"
+#include "planning/ServingPoolAgreement.h"
+#include "execution/global/HostedPipelineActivationStorage.h"
+#include "execution/serving/GPUServingPooledTier.h" // Completes a type that the runner owns.
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
+#include <omp.h>
 #include <iostream>
 #include <chrono>
 #include <filesystem>
@@ -566,7 +571,7 @@ namespace llaminar2
             // Step 3.5: Setup LOCAL PP context
             if (!run_phase(
                     "setupLocalPPContext",
-                    [&] { return setupLocalPPContext(); }))
+                    [&] { return setupLocalPPContext() && publishNativeCollectiveMemory(); }))
             {
                 return false;
             }
@@ -656,6 +661,23 @@ namespace llaminar2
                     [&]
                     {
                         return initializeMoEExpertOverlayResidencyAuthority();
+                    }))
+            {
+                return false;
+            }
+
+            // Step 5a: RESOLVE AND SEAL the request authority BEFORE BOM
+            // admission (the compute graph's vocabulary-head source at plan
+            // time), so the serving pool charge and the graph frontend consume
+            // ONE authority — never a pre-graph default.
+            if (!run_phase(
+                    "sealRequestAuthority",
+                    [&] {
+                        sealed_request_authority_rank_.emplace(
+                            resolveSealedRequestAuthority());
+                        mpi_coordinated_root_rank_ =
+                            *sealed_request_authority_rank_;
+                        return true;
                     }))
             {
                 return false;
@@ -1069,7 +1091,7 @@ namespace llaminar2
             return false;
         if (!run_phase(
                 "setupLocalPPContext",
-                [&] { return setupLocalPPContext(); }))
+                [&] { return setupLocalPPContext() && publishNativeCollectiveMemory(); }))
             return false;
         if (!run_phase(
                 "loadWeights",
@@ -1112,6 +1134,16 @@ namespace llaminar2
                 [&]
                 {
                     return initializeContinuationRequestGroup();
+                }))
+            return false;
+        if (!run_phase(
+                "sealRequestAuthority",
+                [&] {
+                    sealed_request_authority_rank_.emplace(
+                        resolveSealedRequestAuthority());
+                    mpi_coordinated_root_rank_ =
+                        *sealed_request_authority_rank_;
+                    return true;
                 }))
             return false;
         if (!run_phase(
@@ -1162,6 +1194,9 @@ namespace llaminar2
         {
             return;
         }
+        // An open session holds memory and graphs of the device. It ends before the device retires, also when the
+        // object that opened it lives longer than this call.
+        if (serving_session_) endServingBatch();
 
         std::string reuse_seal_error;
         std::vector<ModelDeviceMemoryRetention>
@@ -1737,7 +1772,34 @@ namespace llaminar2
         requested_routed_weight_authority_identity_ = std::move(identity);
     }
 
-    bool OrchestrationRunner::buildExecutionPlan()
+    GlobalPPTopology OrchestrationRunner::namedDomainTopology() const
+{
+    ModelConfig model;
+    model.n_layers = mainLayerCountExcludingMTP(
+        model_ctx_->concreteLoader(), model_ctx_->architecture(),
+        model_ctx_->totalBlockCount());
+    model.n_heads = model_ctx_->headCount();
+    model.n_kv_heads = model_ctx_->headCountKV();
+    model.hidden_size = model_ctx_->embeddingLength();
+    model.vocab_size = model_ctx_->vocabSize();
+    auto topology = plan_builder_->buildGlobalPPTopology(config_, model, cluster_inventory_);
+    const auto errors = topology.validate();
+    if (!errors.empty())
+        throw std::runtime_error("Invalid admitted named-domain topology: " + errors.front());
+    return topology;
+}
+
+int OrchestrationRunner::resolveSealedRequestAuthority()
+{
+    if (requiresNamedDomainGlobalGraph(config_) && plan_builder_)
+        return requestAuthorityRank(namedDomainTopology());
+    const auto overlay_execution_plan = resolveOverlayExecutionPlanForRunner(
+        config_.moe_routed_expert_plan,
+        moe_expert_overlay_mpi_ctx_ ? moe_expert_overlay_mpi_ctx_ : mpi_ctx_);
+    return overlay_execution_plan ? overlay_execution_plan->continuation_root_rank : 0;
+}
+
+bool OrchestrationRunner::buildExecutionPlan()
     {
         if (plan_built_)
             return true;
@@ -1857,6 +1919,45 @@ namespace llaminar2
         return *llaminar2::gatherClusterInventory(mpi_ctx_, config_.hostfile);
     }
 
+    bool OrchestrationRunner::checkRoomForNativeCollective(const std::vector<GlobalDeviceAddress> &devices)
+    {
+        if (devices.size() < 2) return true;
+        for (const auto &address : devices)
+        {
+            const auto device = address.toLocalDeviceId();
+            if (!device.is_gpu()) return true; // Not a native collective.
+            const auto held = NativeCollectiveProcessMemory::heldBytes(device);
+            const auto bound = nativeCollectiveUpperBytes(device.type, 1, held != 0u, devices.size() == 2);
+            if (!bound) continue;
+            const auto &gpus = cluster_inventory_.ranks.at(plan_.rank).gpus;
+            const auto observed = std::find_if(gpus.begin(), gpus.end(), [&](const auto &gpu)
+                { return gpu.type == device.type && gpu.local_device_id == device.ordinal; });
+            if (observed == gpus.end())
+                return setError("Native collective setup: " + device.toString() + " is absent from the rank inventory");
+            const auto room = PhysicalMemoryAuthority::admissionCapacity(
+                observed->free_memory_bytes, config_.memoryLimitBytes(device.type));
+            const auto unseen = NativeCollectiveProcessMemory::unseenBytes(held, observed->native_collective_held_bytes);
+            if (unseen > room || *bound > room - unseen)
+                return setError("Native collective setup: " + device.toString() + " (" + observed->name + ") needs up to " +
+                    std::to_string(*bound) + " bytes for a communicator, but " + std::to_string(room > unseen ? room - unseen : 0u) +
+                    " bytes are available within its memory limit");
+        }
+        return true;
+    }
+
+    bool OrchestrationRunner::publishNativeCollectiveMemory()
+    {
+        plan_.runtime.native_collective_memory.clear();
+        for (const auto &gpu : cluster_inventory_.ranks.at(plan_.rank).gpus)
+        {
+            const DeviceId device{gpu.type, gpu.local_device_id};
+            const auto bytes = NativeCollectiveProcessMemory::unseenBytes(
+                NativeCollectiveProcessMemory::heldBytes(device), gpu.native_collective_held_bytes);
+            if (bytes) plan_.runtime.native_collective_memory.push_back({device, bytes});
+        }
+        return true;
+    }
+
     bool OrchestrationRunner::setupLocalTPContext()
     {
         // Pipeline graphs (both named-domain global PP and rank-local PP) own
@@ -1889,6 +1990,7 @@ namespace llaminar2
                     all_cuda_local_tp;
                 if (!admit_measured_peer_push)
                     return true;
+                if (!checkRoomForNativeCollective(devices)) return false;
                 auto stage_ctx = createLocalTPContext(
                     devices,
                     weights,
@@ -1966,6 +2068,7 @@ namespace llaminar2
         const bool admit_measured_peer_push =
             (config_.moe_routed_expert_plan && config_.moe_routed_expert_plan->usesGFX906MI50Kernels()) ||
             all_cuda_local_tp;
+        if (!checkRoomForNativeCollective(plan_.local_tp_devices)) return false;
         local_tp_ctx_ = createLocalTPContext(
             plan_.local_tp_devices,
             plan_.local_tp_weights,
@@ -2748,7 +2851,12 @@ namespace llaminar2
         }
     }
 
-    bool OrchestrationRunner::publishPhysicalMemoryAuthority()
+    std::shared_ptr<PhysicalMemoryAuthority> OrchestrationRunner::physicalMemoryAuthority() const
+{
+    return physical_memory_authority_;
+}
+
+bool OrchestrationRunner::publishPhysicalMemoryAuthority()
     {
         if (!model_ctx_ || !physical_memory_admission_)
         {
@@ -2822,6 +2930,17 @@ namespace llaminar2
         {
             return setError(
                 "Graph snapshot capture requires a complete pre-initialization device-memory capacity declaration");
+        }
+
+        // MoE pipeline and ExpertOverlay runs keep the ring prefix cache,
+        // unless their GPUs opened a serving session. The packed pool (dense
+        // single-participant CPU) is selected below for the remaining path.
+        if (!admitted_gpu_serving_ && (moe_pipeline_topology_ ||
+            (config_.moe_routed_expert_plan && config_.moe_routed_expert_plan->usesExpertOverlayAuthority())))
+        {
+            const std::string refusal = ringPrefixCacheStorageRefusal(plan_.runtime.prefix_cache);
+            if (!refusal.empty())
+                return setError(refusal);
         }
 
         if (moe_pipeline_topology_)
@@ -2936,11 +3055,10 @@ namespace llaminar2
         if (retained_prepared_weight_plan_validated_)
         {
             /*
-             * The retained pool is already absent from driver-reported free
-             * memory and is credited explicitly below. Refresh after the
-             * previous runner's topology has retired; a process-start snapshot
-             * would otherwise reject valid reuse or admit against bytes owned
-             * by a now-retired external process.
+             * The retained pool is credited explicitly below. This borrows the
+             * original source and reads no free memory: the plan keeps the
+             * reading of buildExecutionPlan(), and what the native collective
+             * library took since then is an item of its own.
              */
             if (!prepareRankLocalGPUContexts(
                     rankLocalGPUExecutionDevices(
@@ -2979,6 +3097,10 @@ namespace llaminar2
         std::optional<std::vector<int>> captured_prefill_buckets;
         if (debugEnv().execution.gpu_graphs && debugEnv().execution.prefill_graph_buckets)
             captured_prefill_buckets = debugEnv().execution.prefill_graph_bucket_sizes;
+        // A serving runner's MTP graphs are priced and built for every seat.
+        if (retainsMTPGraphCapacity(plan_.runtime.mtp))
+            plan_.runtime.mtp.max_request_batch = servingMTPRequestEnvelope(
+                plan_.runtime.mtp.max_request_batch, plan_.runtime.batch_size, config_.servesRequests());
         auto device_configs = buildRankMemoryPlanInputs({
             .model = profile,
             .plan = plan_,
@@ -2994,9 +3116,147 @@ namespace llaminar2
             .captured_prefill_buckets = std::move(captured_prefill_buckets),
             .max_gpu_memory_bytes = config_.memoryLimitBytes(DeviceType::CUDA),
             .max_cpu_memory_bytes = config_.memoryLimitBytes(DeviceType::CPU),
+            // SERVING POOL CHARGE IS BOUND TO THE RESOLVED REQUEST AUTHORITY:
+            // only the authority rank constructs the HTTP serving executor
+            // (ServerMode is_authority); members run the worker loop, so only
+            // the authority's rank-local host BOM carries the owner line.
+            .serving_pool_demand_bytes = servingPoolDemandForRank(
+                config_.serve_mode, sealed_request_authority_rank_, plan_.rank,
+                config_.servingCapacityRequest(),
+                ServingSlotDecisionGeometry::forVocabulary(profile.vocab_size)),
             // Runtime admission: local backend contexts and hardware metadata exist.
             .local_runtime_device_policy = true,
         });
+
+        // A CPU stage receives the rows of the stage before it in a bank that GlobalOrchestrator owns.
+        if (requiresNamedDomainGlobalGraph(config_) && plan_builder_ && !device_configs.empty() &&
+            device_configs.front().device.is_cpu())
+        {
+            const auto topology = namedDomainTopology();
+            if (HostedPipelineActivationStorage::requiresBank(topology, GlobalPPRankPlanBuilder::build(topology, plan_.rank)))
+                device_configs.front().hosted_pipeline_activation_rows = device_configs.front().activation_seq_len;
+        }
+
+        {
+            const int ranks = mpi_ctx_ ? mpi_ctx_->world_size() : 1;
+            const bool stages = config_.pp_stage_definitions.size() > 1;
+            // Every rank answers this alike, so all of them ask each other below or none does.
+            const bool over_ranks = ranks > 1 && config_.servesRequests() && !config_.moe_routed_expert_plan &&
+                (requiresNamedDomainGlobalGraph(config_) || (plan_.usesGlobalTP() && plan_.global_tp_domain_size == ranks));
+            const auto attentionLayers = [&profile](int first, int last) {
+                int count = 0;
+                for (int layer = first; layer <= std::min(last, profile.mainLayerCount() - 1); ++layer)
+                    count += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
+                return count;
+            };
+            // Attention layers of this rank: all of them, or those of its pipeline stage.
+            const int attention_layers = attentionLayers(plan_.first_layer, plan_.last_layer);
+            const bool stage_without_pages = stages && std::any_of(config_.pp_stage_definitions.begin(),
+                config_.pp_stage_definitions.end(), [&](const PPStageDefinition &stage) {
+                    return attentionLayers(stage.first_layer, stage.last_layer) == 0; });
+            bool single_cpu = device_configs.size() == 1 && device_configs.front().device.is_cpu() &&
+                (over_ranks || (!plan_.usesGlobalTP() && ranks == 1)) && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
+                !config_.moe_routed_expert_plan && !retained_prepared_weight_plan_validated_;
+            if (over_ranks) single_cpu = agreeWithAllRanks(*mpi_ctx_, single_cpu);
+            // Routed experts (MoE) are admitted: on this single participant
+            // every expert is resident and placement is fixed instance state.
+            // An ExpertOverlay placement plan is excluded by single_cpu above.
+            const auto kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true);
+            const auto selection = resolvePackedCPUServingRoute({
+                .serving = config_.servesRequests(),
+                .single_cpu_participant = single_cpu,
+                .drafter = static_cast<bool>(plan_.speculation),
+                .ranks = ranks,
+                .unsharded_feature =
+                    profile.expert_count > 0 ? "routed experts"
+                    : profile.servingState() || profile.sparseServingState()
+                        ? "state besides K and V"
+                    : stage_without_pages ? "a pipeline stage without attention layers"
+                    : stages && retainsMTPGraphCapacity(plan_.runtime.mtp) ? "MTP with pipeline stages"
+                    : stages && packedCPUServingUsesDisk(plan_.runtime.prefix_cache) ? "a disk tier with pipeline stages (--prefix-cache-storage ram)"
+                    : "",
+                .architecture = profile.architecture,
+            });
+            if (single_cpu) no_paged_pool_reason_ = selection.ring_reason;
+            // Every measured prompt is computed, also when a group has the same one several times.
+            if (selection.packed() && config_.benchmark_mode)
+                plan_.runtime.prefix_cache.enabled = device_configs.front().prefix_cache.enabled = false;
+            const auto &prefix = plan_.runtime.prefix_cache;
+            auto limits = resolvePackedCPUServingLimits(prefix);
+            // The zero-budget refusal belongs to the pool only; ring routes
+            // keep develop's handling of small RAM budgets.
+            if (const std::string refusal = packedCPUServingRamBudgetRefusal(prefix);
+                selection.packed() && !refusal.empty())
+                return setError(refusal);
+            auto serving_geometry = servingGeometry();
+            if (const auto state = profile.servingState())
+                for (const auto &kept : {state->sections, state->predictor})
+                    serving_geometry.page_tokens = servingPageTokens(serving_geometry.page_tokens, kept);
+            if (const auto sparse = profile.sparseServingState())
+                serving_geometry.page_tokens = servingPageTokens(serving_geometry.page_tokens, {&sparse->index, 1});
+            // One engine-owned subdirectory per model artifact, codec and
+            // KV geometry: servers sharing the prefix directory never
+            // share (or retire) each other's extents.
+            const auto store_directory = [&](const std::string &parent, ActivationPrecision codec, int layers, std::string &identity_error) {
+                return pagedStoreDirectory(parent, codec, layers, serving_geometry.page_tokens, device_configs.front().mtp_enabled, stages ? plan_.first_layer : 0, identity_error);
+            };
+            if (std::string geometry_error;
+                selection.packed() && !serving_geometry.aligned(&geometry_error))
+                return setError("Packed CPU serving page geometry refused: " + geometry_error);
+            if (selection.packed() && limits.diskEnabled())
+            {
+                std::string identity_error;
+                limits.disk_dir = store_directory(limits.disk_dir, kv_storage, attention_layers, identity_error);
+                if (!identity_error.empty()) return setError(identity_error);
+            }
+            if (selection.packed())
+            {
+                auto &participant = device_configs.front();
+                // Geometry is an input, not a byte claim. The planner resolves this only
+                // after every mandatory owner is represented on the original allocator,
+                // and seals the resolved KV codec into the packed table geometry. The
+                // prefix-cache RAM budget bounds the pool and its disk settings bound
+                // the disk tier.
+                // MTP on the pool adds the shifted page class, sized for the
+                // same verifier rows the runner's graph family retains.
+                participant.packed_cpu_serving_request = PackedCPUServingRequest{
+                    limits, serving_geometry,
+                    participant.mtp_enabled ? resolveMTPRetainedDraftCapacity(plan_.runtime.mtp) + 1 : 0};
+                // The planner prices the packed owner's checkpoint rows rather
+                // than a second ring tier. Keep the user's terminal-state policy.
+                participant.prefix_cache = prefix;
+            }
+            else if (device_configs.size() == 1 && device_configs.front().device.is_cuda())
+            {
+                auto &participant = device_configs.front();
+                const bool whole = ranks == 1 && !plan_.usesGlobalTP() && !plan_.usesLocalTP() && !plan_.usesLocalPP() && !stages &&
+                    !config_.moe_routed_expert_plan && !retained_prepared_weight_plan_validated_;
+                std::optional<PagedKVTierLimits> lower_tier;
+                no_paged_pool_reason_ = gpuServingRefusal({.serving = config_.servesRequests(), .cuda_cards = whole ? 1 : 0,
+                    .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp), .drafter = static_cast<bool>(plan_.speculation),
+                    .block_drafter = plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock, .architecture = profile.architecture});
+                if (no_paged_pool_reason_.empty())
+                {
+                    if (serving_geometry.page_tokens < 16 || (serving_geometry.page_tokens & (serving_geometry.page_tokens - 1)) != 0)
+                        return setError("Serving on the GPU is refused: the page size on a GPU must be a power of two and at least 16 tokens, it is " +
+                                        std::to_string(serving_geometry.page_tokens));
+                    if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
+                        return setError("Serving on the GPU is refused: " + geometry_error);
+                    if (std::string refusal; !resolveGPULowerTier(prefix, attention_layers, serving_geometry.page_tokens, participant.mtp_enabled, 1, lower_tier, refusal)) return setError(refusal);
+                    participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps,
+                        gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp)), std::move(lower_tier), records_serving_logits_};
+                    participant.batch_size = 1;
+                    // As on the CPU: every measured prompt is computed.
+                    if (config_.benchmark_mode) plan_.runtime.prefix_cache.enabled = participant.prefix_cache.enabled = false;
+                }
+                else if (const std::string refusal = ringPrefixCacheStorageRefusal(prefix); !refusal.empty())
+                    return setError(refusal);
+            }
+            else if (const std::string refusal = ringPrefixCacheStorageRefusal(prefix); !refusal.empty())
+            {
+                return setError(refusal);
+            }
+        }
 
         if (const auto &block = plan_.speculation)
         {
@@ -3225,7 +3485,7 @@ namespace llaminar2
         }
         else
         {
-            plan = MemoryPlanner::plan(profile, device_configs);
+            plan = planServingPools(profile, device_configs, mpi_ctx_.get());
             plan_.runtime.resident_graph_rows =
                 device_configs.empty()
                     ? 0
@@ -3367,6 +3627,33 @@ namespace llaminar2
             const PhysicalMemoryPlanAdmissionCertificate>(final_plan);
         if (!publishPhysicalMemoryAuthority())
             return false;
+        admitted_packed_serving_kv_ = plan.packedCPUServingKV();
+        admitted_packed_serving_shifted_kv_ = plan.packedCPUServingShiftedKV();
+        publishGPUServing(plan);
+        if (admitted_packed_serving_shifted_kv_)
+            LOG_INFO("Packed CPU MTP-shifted KV pool: " << (admitted_packed_serving_shifted_kv_->total_bytes >> 20)
+                     << " MB (" << admitted_packed_serving_shifted_kv_->pool_geometry.frames << " pages)");
+        if (admitted_packed_serving_kv_)
+        {
+            // Report the size actually chosen: an authored RAM budget is exact,
+            // the default adapts to one full-context request and the machine.
+            LOG_INFO("Packed CPU KV pool: " << (admitted_packed_serving_kv_->total_bytes >> 20) << " MB ("
+                     << admitted_packed_serving_kv_->pool_geometry.frames << " pages of "
+                     << admitted_packed_serving_kv_->table_geometry.page_tokens << " tokens; "
+                     << (plan_.runtime.prefix_cache.ram_budget_authored
+                             ? "--prefix-cache-ram-budget-mb"
+                             : "adaptive default, set --prefix-cache-ram-budget-mb to fix it")
+                     << ")");
+            if (plan_.runtime.prefix_cache.enabled)
+                LOG_INFO("Pooled prefix index: up to " << admitted_packed_serving_kv_->idle_prefixes
+                         << " idle prompts, " << admitted_packed_serving_kv_->terminal_rows << " terminal rows");
+            if (const auto images = admitted_packed_serving_kv_->recurrent_checkpoint_images)
+                LOG_INFO("Recurrent prefix checkpoints: " << images << " images in the same RAM budget");
+            else if (const auto image = admitted_packed_serving_kv_->recurrent_image_bytes)
+                LOG_WARN("The prefix cache will not reuse any prompt: one saved state of this model takes "
+                         << (image >> 20) + 1 << " MB, and a quarter of the pool may hold such states. Use at least "
+                         << "--prefix-cache-ram-budget-mb " << 4 * ((image >> 20) + 1) << ", or --no-prefix-cache");
+        }
         plan_.runtime.attention_participants =
             projectAdmittedQwenSparseAttentionPrograms(profile, device_configs, plan_.rank);
 
@@ -3385,16 +3672,8 @@ namespace llaminar2
 
         // Phase 1: Cluster topology
         data.cluster = &cluster_inventory_;
-        if (config_.n_threads > 0)
-            data.threads_per_rank = config_.n_threads;
-        else
-        {
-            // cpu_cores is per-socket (this rank's local cores) — use directly as threads/rank
-            if (!cluster_inventory_.ranks.empty())
-            {
-                data.threads_per_rank = cluster_inventory_.ranks[0].cpu_cores;
-            }
-        }
+        // The real team of this rank. A container can allow fewer threads than the socket has cores.
+        data.threads_per_rank = omp_get_max_threads();
         data.bind_policy = "socket";
 
         // Phase 2: Inference configuration
@@ -3704,12 +3983,16 @@ namespace llaminar2
                 return setError("Named-domain graph has no topology builder");
             runner_ = buildNamedDomainGlobalGraph(
                 config_, plan_, cluster_inventory_, *plan_builder_, model_ctx_, mpi_ctx_,
-                moe_pipeline_stage_bindings_, &pipeline_stage_local_tp_ctxs_);
-            // Resolve before readiness, while every rank still follows the
-            // common initialization schedule. The public frontend then runs
-            // on the same tail that owns logits, with no vocabulary transfer.
-            mpi_coordinated_root_rank_ = coordinatedRootRankForRunner(
-                config_.moe_routed_expert_plan, mpi_ctx_, runner_.get());
+                moe_pipeline_stage_bindings_, &pipeline_stage_local_tp_ctxs_, admitted_packed_serving_kv_);
+            // The graph MUST agree with the sealed request authority (one
+            // ownership source; divergence is fatal). The public frontend then
+            // runs on the same tail that owns logits.
+            // UNCONDITIONAL authority requirement (shared guard): the graph MUST
+            // publish its request authority and it MUST equal the sealed one.
+            const auto graph_authority = runner_->requestAuthorityRank();
+            requireRequestAuthorityAgreement(sealed_request_authority_rank_,
+                                             graph_authority);
+            mpi_coordinated_root_rank_ = *graph_authority;
             return static_cast<bool>(runner_);
         }
 
@@ -3831,6 +4114,13 @@ namespace llaminar2
         // Build config from execution plan via canonical factory
         auto mdo_config = RankOrchestrator::Config::fromPlan(plan_);
         mdo_config.dspark_cuda = dspark_cuda_requirements_;
+        mdo_config.gpu_serving = admitted_gpu_serving_;
+        if (mdo_config.gpu_serving)
+        {
+            // As on one device: the seats and the kept prompts belong to the session.
+            mdo_config.prefix_cache.enabled = false;
+            mdo_config.batch_size = 1;
+        }
         mdo_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (retained_prepared_weight_plan_validated_)
         {
@@ -4053,6 +4343,13 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto runner_config = InferenceRunnerConfig::fromPlan(plan_);
+        runner_config.packed_cpu_serving_kv = admitted_packed_serving_kv_;
+        runner_config.gpu_serving = admitted_gpu_serving_;
+        if (runner_config.packed_cpu_serving_kv || runner_config.gpu_serving)
+            runner_config.prefix_cache.enabled = false;
+        // The seats belong to the session. A body has as many rows as it needs, but the runner has no requests of its own.
+        if (runner_config.gpu_serving)
+            runner_config.batch_size = 1;
         runner_config.dspark_cpu = dspark_cpu_requirements_;
         runner_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (!dspark_cuda_requirements_.empty()) runner_config.dspark_cuda = dspark_cuda_requirements_.front();

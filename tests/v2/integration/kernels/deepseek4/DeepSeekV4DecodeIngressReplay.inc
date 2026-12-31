@@ -37,8 +37,6 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
     DeviceBuffer<std::uint16_t> halfMatrix(heads * dim * rank);
     DeviceBuffer<std::int8_t> codes(hidden);
     DeviceBuffer<float> scales(hidden / 32);
-    DeviceBuffer<const float *> aRefs(1), bRefs(1);
-    DeviceBuffer<float *> cRefs(1);
     upload(matrix, randomVector(matrix.count, 942, 0.02f));
     std::vector<std::uint16_t> half(halfMatrix.count);
     const auto halfReference = randomVector(half.size(), 921, 0.03f);
@@ -83,13 +81,11 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
             const float *hostA[]{input};
             const float *hostB[]{static_cast<const float *>(w.weights)};
             float *hostC[]{p.output};
-            ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
-                hostA, hostB, hostC, 1, ordinal, stream_));
             if (w.encoding == Enc::FP32)
-                ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                ASSERT_TRUE(cudaFp32_tiny_batched_projection(hostA, hostB, hostC,
                     1, p.columns, width, 1, ordinal, stream_));
             else
-                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(hostA, hostB, hostC,
                     1, p.columns, width, 1, w.encoding == Enc::BF16 ? 1 : 0, ordinal, stream_));
         }
     };

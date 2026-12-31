@@ -11,6 +11,8 @@
 #include "loaders/ImmutableRowTable.h"
 #include "memory/NUMAAllocator.h"
 #include <gtest/gtest.h>
+#include "utils/HostPageSize.h"
+#include "utils/NUMATopology.h"
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -56,7 +58,10 @@ public:
         int fd=::open(path.c_str(),O_RDONLY);if(fd<0)throw std::runtime_error("cannot inspect native source");
         void*view=::mmap(nullptr,Bytes,PROT_READ,MAP_SHARED,fd,0);::close(fd);
         if(view==MAP_FAILED)throw std::runtime_error("cannot map placement observation");
-        unsigned char resident=0;const auto status=::mincore(static_cast<char*>(view)+Bytes-4096,4096,&resident);
+        // mincore requires a page-aligned address and length: probe the last
+        // whole host page instead of assuming 4 KiB pages.
+        const auto page=llaminar2::hostPageBytes();
+        unsigned char resident=0;const auto status=::mincore(static_cast<char*>(view)+Bytes-page,page,&resident);
         ::munmap(view,Bytes);if(status)throw std::runtime_error("cannot query native source residency");
         return !(resident&1u);
     }
@@ -64,7 +69,7 @@ public:
 /** @brief Admit the exact same RAM owner that construction must materialize. */
 std::shared_ptr<PhysicalMemoryAuthority> authority(const ImmutableRowTableSource &source,DeviceId device)
 {
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,4096,1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0,.device=device,.total_bytes=1ull<<30,.admission_available_bytes=1ull<<30},
              PhysicalMemoryOwner::ImmutableTableStorage,ImmutableRowTable::physicalBytes(source,policy));
@@ -75,15 +80,21 @@ std::shared_ptr<PhysicalMemoryAuthority> authority(const ImmutableRowTableSource
 class SourceSocket final
 {
     cpu_set_t affinity_{};std::array<unsigned long,16> nodes_{};int mode_=MPOL_DEFAULT;
+    bool policy_bound_=false;
 public:
     /** @brief Establish an actual source socket, independently from the table's target node. */
     SourceSocket(int cpu,int node)
     {
-        if(::sched_getaffinity(0,sizeof(affinity_),&affinity_) ||
-           ::get_mempolicy(&mode_,nodes_.data(),nodes_.size()*64,nullptr,0))
+        if(::sched_getaffinity(0,sizeof(affinity_),&affinity_))
+            throw std::runtime_error("cannot capture source socket state");
+        // A kernel without NUMA support exposes no memory-policy API; there the
+        // source socket is the CPU affinity alone and no policy is bound.
+        policy_bound_=::get_mempolicy(&mode_,nodes_.data(),nodes_.size()*64,nullptr,0)==0;
+        if(!policy_bound_&&!llaminar2::nonNUMAKernelSingleNode(0))
             throw std::runtime_error("cannot capture source socket state");
         cpu_set_t target;CPU_ZERO(&target);CPU_SET(cpu,&target);
         if(::sched_setaffinity(0,sizeof(target),&target))throw std::runtime_error("cannot bind source CPU");
+        if(!policy_bound_)return;
         auto selected=nodes_;selected.fill(0);selected.at(node/64)|=1ul<<(node%64);
         if(::set_mempolicy(MPOL_BIND,selected.data(),selected.size()*64))
         {
@@ -94,7 +105,8 @@ public:
     /** @brief Restore exact incoming thread state after the owned table has retired. */
     ~SourceSocket()
     {
-        ::set_mempolicy(mode_,mode_==MPOL_DEFAULT?nullptr:nodes_.data(),mode_==MPOL_DEFAULT?0:nodes_.size()*64);
+        if(policy_bound_)
+            ::set_mempolicy(mode_,mode_==MPOL_DEFAULT?nullptr:nodes_.data(),mode_==MPOL_DEFAULT?0:nodes_.size()*64);
         ::sched_setaffinity(0,sizeof(affinity_),&affinity_);
     }
 };
@@ -150,7 +162,7 @@ TEST(ImmutableRowTableNUMA, OwnedRAMIsCertifiedOrRejectedBeforeNativeRead)
     ASSERT_NE(control,MAP_FAILED);
     const bool capable=numa.prepareExternalReceiveRangeOnNode(control,4096,target);
     ::munmap(control,4096);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,4096,1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1);
     if(!capable)
     {
         EXPECT_THROW(ImmutableRowTable(source,policy,device,memory,ImmutableRowTableHostPlacement::onNode(target)),std::runtime_error);
@@ -164,7 +176,13 @@ TEST(ImmutableRowTableNUMA, OwnedRAMIsCertifiedOrRejectedBeforeNativeRead)
         added.erase(std::remove_if(added.begin(),added.end(),[](auto r){return r.end-r.begin!=SparseRows::Bytes;}),added.end());
         ASSERT_EQ(added.size(),1u) << "One exact, separately owned RAM mapping must become immutable";
         for(const auto offset:{size_t{0},SparseRows::Bytes/2,SparseRows::Bytes-4096})
-            EXPECT_EQ(numa.getNUMANodeForAddress(reinterpret_cast<void*>(added[0].begin+offset)),target);
+            if(numa.isNUMAAvailable())
+                EXPECT_EQ(numa.getNUMANodeForAddress(reinterpret_cast<void*>(added[0].begin+offset)),target);
+            else
+                // Kernel without NUMA support: the address-to-node query is
+                // unobservable; the single implicit node owns every page, which
+                // the capability probe above already certified.
+                EXPECT_EQ(numa.getNUMANodeForAddress(reinterpret_cast<void*>(added[0].begin+offset)),-1);
         EXPECT_EQ(table.hostDevice(),device);
         EXPECT_EQ(memory->claimedBytes(device,PhysicalMemoryOwner::ImmutableTableStorage,
                   PhysicalMemoryMaterializationKind::NewAllocation),SparseRows::Bytes);
@@ -179,10 +197,64 @@ TEST(ImmutableRowTableNUMA, InvalidOwnedNodeRejectsBeforeReadingPayload)
 {
     SparseRows file;const auto source=file.source();const DeviceId device=DeviceId::cpu();
     auto memory=authority(source,device);
-    EXPECT_THROW(ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,4096,1),device,memory,ImmutableRowTableHostPlacement::onNode(INT_MAX)),std::runtime_error);
+    EXPECT_THROW(ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1),device,memory,ImmutableRowTableHostPlacement::onNode(INT_MAX)),std::runtime_error);
     EXPECT_TRUE(file.cold());
     EXPECT_EQ(memory->claimedBytes(device,PhysicalMemoryOwner::ImmutableTableStorage,
               PhysicalMemoryMaterializationKind::NewAllocation),0u);
+}
+
+/** @return Whether the mapping containing @p address carries the kernel's huge-page advice flag. */
+bool carriesHugePageAdvice(uintptr_t address)
+{
+    std::ifstream smaps("/proc/self/smaps");if(!smaps)throw std::runtime_error("cannot inspect mapping flags");
+    std::string line;bool selected=false;
+    while(std::getline(smaps,line))
+    {
+        std::istringstream fields(line);std::string first;fields>>first;
+        const auto dash=first.find('-');
+        if(dash!=std::string::npos && first.back()!=':')
+            selected=std::stoull(first.substr(0,dash),nullptr,16)<=address &&
+                     address<std::stoull(first.substr(dash+1),nullptr,16);
+        else if(selected && first=="VmFlags:")
+        {
+            for(std::string flag;fields>>flag;)if(flag=="hg")return true;
+            return false;
+        }
+    }
+    throw std::runtime_error("mapping flags are not observable");
+}
+
+/**
+ * @test An exact-node table must not request huge pages; a task-policy table must.
+ *
+ * A hinted fault may leave the bound node when it has no free huge page. The
+ * advice flag is checked instead of page placement, so the result does not
+ * depend on how much memory happens to be free.
+ */
+TEST(ImmutableRowTableNUMA, OnlyTaskPolicyRequestsHugePages)
+{
+    const auto page=llaminar2::hostPageBytes();
+    void *control=::mmap(nullptr,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    ASSERT_NE(control,MAP_FAILED);
+    const bool advice_supported=::madvise(control,page,MADV_HUGEPAGE)==0;
+    ::munmap(control,page);
+    if(!advice_supported)GTEST_SKIP()<<"kernel has no transparent huge pages";
+    const int node=::numa_node_of_cpu(::sched_getcpu());
+    if(node<0)GTEST_SKIP()<<"kernel exposes no NUMA node";
+    SparseRows file;const auto source=file.source();const DeviceId device=DeviceId::cpu();
+    auto memory=authority(source,device);
+    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,page,1);
+    for(const bool exact:{true,false})
+    {
+        SCOPED_TRACE(exact?"exact node":"task policy");
+        const auto before=immutableAnonymousRanges();
+        ImmutableRowTable table(source,policy,device,memory,
+            exact?ImmutableRowTableHostPlacement::onNode(node):ImmutableRowTableHostPlacement::taskPolicy());
+        auto added=addedRanges(before,immutableAnonymousRanges());
+        added.erase(std::remove_if(added.begin(),added.end(),[](auto r){return r.end-r.begin!=SparseRows::Bytes;}),added.end());
+        ASSERT_EQ(added.size(),1u);
+        EXPECT_EQ(carriesHugePageAdvice(added[0].begin),!exact);
+    }
 }
 
 /** @test Parallel RAM materialization (>32 MiB) preserves exact bytes across worker chunks and NUMA placement. */

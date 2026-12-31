@@ -928,6 +928,7 @@ namespace
         }
     }
 
+#if !defined(LLAMINAR_DSV4_GROUPED_POST_TU)
     /** @brief The local-route shared-FP8 program as a dataflow, three blocks per SM. */
     __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionFlowKernel(const __grid_constant__ PackedDecodePostArguments a,
         decode_flow::PostAttentionBank *memory)
@@ -937,5 +938,6 @@ namespace
         __shared__ post_attention_flow::Slab slab;
         post_attention_flow::execute(a, *memory, slab);
     }
+#endif
 }
 }

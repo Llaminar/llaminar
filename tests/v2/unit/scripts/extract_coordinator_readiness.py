@@ -48,6 +48,8 @@ def main() -> None:
         header_text = header.read_text()
         fields = ["device_ordinals_", "num_devices_", "initialized_", "last_error_", "coordinator_thread_", "comms_", "abort_mutex_",
                   "running_", "init_success_", "init_complete_", "work_queue_", "queue_mutex_", "queue_cv_"]
+        if vendor == "NCCL":
+            fields.extend(("setup_free_bytes_", "charged_setup_bytes_"))
         if vendor == "RCCL":
             fields.extend(("collective_performed_", "rank_ordered_request_", "rank_ordered_push_selected_"))
         original_fields = []

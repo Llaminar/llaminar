@@ -11,6 +11,7 @@
 #include "../../kernels/IHybridKVCache.h"
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../memory/BufferId.h"
+#include "../../tensors/NativeQuantisedFormatInfo.h"
 #include "../../tensors/Tensors.h"
 #include "../../utils/Logger.h"
 #include "../../utils/MPIContext.h"
@@ -623,12 +624,12 @@ namespace llaminar2
         : owner_(owner), previous_(owner.prefill_collective_rows_)
     {
         std::optional<DeviceRowRange> rows;
-        if (input.device_prefill_chunk)
+        if (input.device_prefill_chunk || input.serving_piece_rows_device)
         {
-            if (!devicePrefillChunkOwnsInput(input))
+            const auto *const owner = prefillRowsOwner(input);
+            if (!owner)
                 throw std::invalid_argument("Native prefill collective has no authenticated chunk materializer");
-            rows = DeviceRowRange::deviceCounted(input.seq_len,
-                                                 input.device_prefill_chunk->chunk_real_rows_device);
+            rows = DeviceRowRange::deviceCounted(input.seq_len, owner);
         }
         owner_.prefill_collective_rows_ = rows;
     }
@@ -645,6 +646,17 @@ namespace llaminar2
         if (prefill_collective_rows_->capacity() != rows)
             throw std::logic_error("Native prefill collective changed its materializer-owned row capacity");
         return prefill_collective_rows_;
+    }
+
+    bool ParticipantGraphCore::prefillPublishesQ8(DeviceId device, int rows, int batch_size, int width,
+                                                  const TensorBase *activation, const TensorBase *next_weights) const
+    {
+        // The rows of one prompt, or one row of each of several serving requests. The rows of an MTP verifier have a
+        // device count, which the producers do not read.
+        const bool complete_rows = config_.servingDecodeRows() || (batch_size == 1 && !config_.usesMTPGroupedDecodeEquivalentRows());
+        return device.is_cuda() && rows > 1 && complete_rows && width > 0 && width % 32 == 0 && !config_.usesResidualTrunk() &&
+               activation && activation->native_type() == TensorType::FP32 && next_weights &&
+               native_quantised_formats::forQuantType(tensorTypeName(next_weights->native_type())) != nullptr;
     }
 
     void ParticipantGraphCore::narrowPrefillCollectiveRows(const std::int32_t *count)
@@ -699,10 +711,14 @@ namespace llaminar2
         if (!forward_input_construction_)
             return rows;
         const auto &input = *forward_input_construction_;
-        if (input.batch_size != 1)
+        // A serving step has no padding: it is one exact prompt chunk, or one row per request.
+        const bool serving = !input.servingSeats().empty() || input.paged_body != nullptr;
+        if (input.batch_size != 1 && !serving)
             throw std::invalid_argument("Model extension requires explicit per-request row views for a padded request batch");
-        if (capacity != input.seq_len)
+        if (capacity != input.seq_len * input.batch_size)
             throw std::invalid_argument("Model primitive rows do not match their complete forward invocation");
+        if (serving)
+            return rows;
         const int32_t *count = nullptr;
         if (device.is_gpu())
         {
@@ -726,6 +742,9 @@ namespace llaminar2
     DeviceRowRange ParticipantGraphCore::singleRequestProjectionQueryRows(int capacity, DeviceId device) const
     {
         const auto &input = modelForwardInput();
+        // Every row of a serving step is live; a grouped one has one row per request.
+        if (!input.servingSeats().empty() || input.paged_body != nullptr)
+            return DeviceRowRange::fullyActive(modelExtensionRows(input.seq_len * input.batch_size, device).capacity);
         if (capacity <= 0 || input.seq_len != capacity || input.batch_size != 1 || input.device != device ||
             (input.execution_phase != ForwardExecutionPhase::Prefill && input.execution_phase != ForwardExecutionPhase::Decode) ||
             (input.execution_role != ForwardExecutionRole::MainInference &&
@@ -753,13 +772,12 @@ namespace llaminar2
         {
             if (input.execution_phase != ForwardExecutionPhase::Prefill ||
                 input.execution_role != ForwardExecutionRole::MainInference ||
-                !devicePrefillChunkOwnsInput(input) || !native ||
-                query->countOwner() != native->data ||
-                query->countOwner() != input.device_prefill_chunk->chunk_real_rows_device)
+                !native || query->countOwner() != native->data ||
+                query->countOwner() != prefillRowsOwner(input))
                 throw std::invalid_argument("Counted projection has a foreign native prefill query authority");
             return *query;
         }
-        if (input.device_prefill_chunk)
+        if (input.device_prefill_chunk || input.serving_piece_rows_device)
             throw std::invalid_argument("Counted projection is missing its authenticated native prefill scope");
         if (device.is_cpu())
         {

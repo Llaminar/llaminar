@@ -1,0 +1,278 @@
+/**
+ * @file CUDAServingWindowGroup.cpp
+ * @brief Drive the windows of several cards and compare what they report.
+ */
+#include "execution/serving/CUDAServingWindowGroup.h"
+
+#include "backends/IWorkerGPUContext.h"
+#include "utils/Logger.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+namespace llaminar2
+{
+using serving_group::Failure;
+using serving_group::Stop;
+namespace
+{
+/** @brief The staging memory of all cards side by side, as a lower tier sees it. */
+struct JoinedPages
+{
+    std::vector<std::uint8_t> bytes, image;
+    std::vector<float> logits;
+    ServingPageBuffer buffer;
+    void allocate(const GPUServingGeometry &g)
+    {
+        const std::size_t page = g.cards * g.pages.frame_bytes;
+        bytes.resize(g.staging_pages * page);
+        image.resize(g.cards * g.state_bytes);
+        logits.resize(g.staging_pages ? g.vocabulary : 0u);
+        buffer = {bytes, page, image, logits, 0u};
+    }
+};
+std::string describe(const ServingGroupReport &r)
+{
+    std::string text = r.stop == Stop::Different ? "found a difference" : r.stop == Stop::Failed ? "stopped with the others" : r.stop == Stop::Aborted ? "was stopped" : "ended";
+    if (r.failed & Failure::kLaunchSize) text += ", could not size a launch";
+    if (r.failed & Failure::kBookkeeping) text += ", its page bookkeeping is wrong";
+    return text;
+}
+} // namespace
+
+struct CUDAServingWindowGroup::Impl
+{
+    std::vector<Card> cards;
+    Limits limits;
+    std::vector<std::unique_ptr<CUDAServingWindowDevice>> windows;
+    JoinedPages upward, downward;
+    std::string sealed;       ///< Why no window may start any more.
+    bool aborted = false;
+    bool stuck = false;       ///< A card did not end after the abort.
+
+    /** @brief Do the same on the worker of every card, at the same time. @return Whether all succeeded; @p error is that of the first which did not. */
+    template <class Work> bool onAll(std::string &error, const Work &work)
+    {
+        std::vector<std::string> errors(cards.size());
+        std::vector<char> good(cards.size(), 0);
+        std::vector<std::future<void>> pending;
+        for (std::size_t i = 0; i < cards.size(); ++i)
+            pending.push_back(cards[i].context->submitAsync([&, i] { good[i] = work(i, errors[i]); }));
+        std::exception_ptr thrown;
+        for (auto &p : pending) try { p.get(); } catch (...) { if (!thrown) thrown = std::current_exception(); }
+        if (thrown) std::rethrow_exception(thrown);
+        const auto bad = std::ranges::find(good, 0);
+        if (bad == good.end()) return true;
+        error = "card " + std::to_string(bad - good.begin()) + ": " + errors[bad - good.begin()];
+        return false;
+    }
+    bool seal(std::string &error, std::string why)
+    {
+        sealed = error = std::move(why);
+        return false;
+    }
+    void abort()
+    {
+        if (std::exchange(aborted, true)) return;
+        if (!limits.abort || !limits.abort()) LOG_ERROR("[Serving] The exchange between the cards could not be ended");
+    }
+    /** @brief Poll the first @p count cards round-robin until all have ended, interleaving @c limits.poll when provided. @return False if @p most expires or @c limits.poll fails. */
+    bool wait(std::size_t count, std::chrono::milliseconds most, std::string *poll_error = nullptr)
+    {
+        const auto until = std::chrono::steady_clock::now() + most;
+        std::vector<char> done(count, 0);
+        std::size_t remaining = count;
+        while (remaining > 0)
+        {
+            // Poll each card non-blockingly so no worker thread is held for the whole window
+            // and the caller thread stays free to interleave host-side work between rounds.
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                if (done[i]) continue;
+                bool finished = false;
+                cards[i].context->submitAndWait([&] { finished = windows[i]->ended(); });
+                if (finished)
+                {
+                    done[i] = 1;
+                    --remaining;
+                }
+            }
+            if (remaining == 0) return true;
+            if (limits.poll)
+            {
+                std::string why;
+                if (!limits.poll(why) && poll_error)
+                {
+                    *poll_error = why.empty() ? "host poll callback failed while serving window was active" : std::move(why);
+                    return false;
+                }
+            }
+            if (std::chrono::steady_clock::now() >= until) return false;
+            std::this_thread::yield();
+        }
+        return true;
+    }
+    /** @brief End the exchange and wait for the first @p count cards. */
+    void stop(std::size_t count)
+    {
+        abort();
+        stuck = !wait(count, limits.after_abort);
+        if (stuck) LOG_ERROR("[Serving] A card did not end its window after the exchange was ended; the process has to end");
+    }
+};
+
+CUDAServingWindowGroup::CUDAServingWindowGroup(const GPUServingGeometry &geometry, std::vector<Card> cards, const GPUServingCodecParameters &codec, Limits limits)
+    : impl_(std::make_unique<Impl>())
+{
+    auto &d = *impl_;
+    if (cards.size() < 2 || geometry.cards != cards.size()) throw std::invalid_argument("a group of serving windows needs two cards or more, and their number in its geometry");
+    for (std::size_t i = 0; i < cards.size(); ++i)
+        if (!cards[i].context || !cards[i].source || cards[i].exchange.rank != static_cast<int>(i)) throw std::invalid_argument("a card of the group is incomplete or in the wrong place");
+    d.cards = std::move(cards);
+    d.limits = std::move(limits);
+    d.windows.resize(d.cards.size());
+    std::string error;
+    const bool built = d.onAll(error, [&](std::size_t i, std::string &why) {
+        auto &c = d.cards[i];
+        try
+        {
+            d.windows[i] = std::make_unique<CUDAServingWindowDevice>(geometry, *c.context, c.authority, codec, *c.source, c.recurrent, c.exchange);
+            return true;
+        }
+        catch (const std::exception &e)
+        {
+            why = e.what();
+            return false;
+        }
+    });
+    if (built)
+        for (const auto &window : d.windows)
+            if (window->arithmeticIdentity() != d.windows.front()->arithmeticIdentity()) error = "the cards have different architectures, so their results could differ";
+    if (!error.empty())
+    {
+        std::string ignored;
+        d.onAll(ignored, [&](std::size_t i, std::string &) { d.windows[i].reset(); return true; });
+        throw std::runtime_error(error);
+    }
+    d.upward.allocate(geometry);
+    d.downward.allocate(geometry);
+}
+CUDAServingWindowGroup::~CUDAServingWindowGroup()
+{
+    if (impl_->stuck)
+    {
+        // A kernel still uses the memory, so nothing can be freed in order.
+        LOG_ERROR("[Serving] The process ends because a GPU does not finish its work");
+        std::_Exit(EXIT_FAILURE);
+    }
+    std::string ignored;
+    impl_->onAll(ignored, [&](std::size_t i, std::string &) { impl_->windows[i].reset(); return true; });
+}
+
+CUDAServingWindowDevice &CUDAServingWindowGroup::card(std::size_t i) const { return *impl_->windows.at(i); }
+int CUDAServingWindowGroup::seats() const { return card(0).seats(); }
+int CUDAServingWindowGroup::context() const { return card(0).context(); }
+std::uint64_t CUDAServingWindowGroup::arithmeticIdentity() const
+{
+    const std::int32_t cards = static_cast<std::int32_t>(impl_->cards.size());
+    return serving_pages::pageKey(card(0).arithmeticIdentity(), &cards, 1u);
+}
+bool CUDAServingWindowGroup::reusesPrefixes() const { return card(0).reusesPrefixes(); }
+int CUDAServingWindowGroup::pageTokens() const { return card(0).pageTokens(); }
+int CUDAServingWindowGroup::mostDrafts() const { return card(0).mostDrafts(); }
+bool CUDAServingWindowGroup::usesPromptRows(const ServingBatchRequest &request) const { return impl_->windows.front()->usesPromptRows(request); }
+std::string CUDAServingWindowGroup::refuses(const ServingBatchRequest &request) const { return card(0).refuses(request); }
+bool CUDAServingWindowGroup::prepareSeat(int seat, const ServingBatchRequest &request, std::span<const std::int32_t> depth, std::string &error)
+{
+    return impl_->onAll(error, [&](std::size_t i, std::string &why) { return impl_->windows[i]->prepareSeat(seat, request, depth, why); });
+}
+bool CUDAServingWindowGroup::writeTokens(int seat, std::uint32_t first, std::span<const std::int32_t> tokens, std::string &error)
+{
+    return impl_->onAll(error, [&](std::size_t i, std::string &why) { return impl_->windows[i]->writeTokens(seat, first, tokens, why); });
+}
+ServingPageBuffer &CUDAServingWindowGroup::staging() { return impl_->upward.buffer; }
+bool CUDAServingWindowGroup::stage(std::uint32_t rows, bool image, bool logits, std::string &error)
+{
+    const auto &from = impl_->upward.buffer;
+    const std::size_t pages = (rows + pageTokens() - 1u) / pageTokens();
+    if (!rows || pages > from.capacity() || (image && from.image.empty())) { error = "more rows than the staging memory of the GPUs holds"; return false; }
+    return impl_->onAll(error, [&](std::size_t i, std::string &why) {
+        auto &to = impl_->windows[i]->staging();
+        for (std::size_t page = 0; page < pages; ++page) std::memcpy(to.page(page).data(), from.page(page).data() + i * to.page_bytes, to.page_bytes);
+        if (image) std::memcpy(to.image.data(), from.image.data() + i * to.image.size(), to.image.size());
+        if (logits) std::ranges::copy(from.logits, to.logits.begin());
+        return impl_->windows[i]->stage(rows, image, logits, why);
+    });
+}
+const ServingPageBuffer *CUDAServingWindowGroup::collect(int seat, std::uint32_t first_page, std::uint32_t rows, ServingStateSource state, bool logits, std::string &error)
+{
+    auto &to = impl_->downward.buffer;
+    const std::size_t pages = (rows + pageTokens() - 1u) / pageTokens();
+    if (pages > to.capacity() || (state != ServingStateSource::None && to.image.empty())) { error = "rows of a request cannot be collected at once"; return nullptr; }
+    std::vector<const ServingPageBuffer *> parts(impl_->cards.size());
+    if (!impl_->onAll(error, [&](std::size_t i, std::string &why) {
+            const auto *from = parts[i] = impl_->windows[i]->collect(seat, first_page, rows, state, logits, why);
+            if (!from) return false;
+            for (std::size_t page = 0; page < pages; ++page) std::memcpy(to.page(page).data() + i * from->page_bytes, from->page(page).data(), from->page_bytes);
+            if (state != ServingStateSource::None) std::memcpy(to.image.data() + i * from->image.size(), from->image.data(), from->image.size());
+            return true;
+        })) return nullptr;
+    const auto &first = *parts.front();
+    for (const auto *part : parts)
+        if (part->image_tokens != first.image_tokens || (logits && std::memcmp(part->logits.data(), first.logits.data(), first.logits.size_bytes())))
+        {
+            impl_->seal(error, "the cards collected different rows of a request");
+            return nullptr;
+        }
+    if (logits) std::ranges::copy(first.logits, to.logits.begin());
+    to.image_tokens = first.image_tokens;
+    return &to;
+}
+bool CUDAServingWindowGroup::run(std::span<const serving_step::Command> commands, std::uint32_t steps, ServingWindowResult &result, std::string &error)
+{
+    auto &d = *impl_;
+    if (!d.sealed.empty()) { error = d.sealed; return false; }
+    if (!d.onAll(error, [&](std::size_t i, std::string &why) { return d.windows[i]->begin(commands, steps, why); })) return d.seal(error, error);
+    if (!d.onAll(error, [&](std::size_t i, std::string &why) { return d.windows[i]->launch(why); }))
+    {
+        // Cards that run wait for one that does not.
+        const std::string why = error;
+        d.stop(d.cards.size());
+        return d.seal(error, "a serving window did not start on every card: " + why);
+    }
+    std::string poll_error;
+    if (!d.wait(d.cards.size(), d.limits.window, &poll_error))
+    {
+        d.stop(d.cards.size());
+        if (!poll_error.empty())
+            return d.seal(error, "a serving window stopped during host poll: " + poll_error);
+        return d.seal(error, "a serving window took longer than " + std::to_string(d.limits.window.count()) + " ms");
+    }
+    std::vector<ServingWindowResult> results(d.cards.size());
+    std::vector<ServingGroupReport> reports(d.cards.size());
+    if (!d.onAll(error, [&](std::size_t i, std::string &why) { return d.windows[i]->finish(results[i], why, &reports[i]); }))
+    {
+        std::string cards;
+        for (std::size_t i = 0; i < reports.size(); ++i) cards += (i ? ", card " : "card ") + std::to_string(i) + " " + describe(reports[i]);
+        return d.seal(error, "a serving window failed: " + cards + " (" + error + ")");
+    }
+    for (std::size_t i = 0; i < results.size(); ++i)
+    {
+        const auto &a = results.front(), &b = results[i];
+        if (reports[i].failed || reports[i].stop != Stop::None) return d.seal(error, "a serving window failed: card " + std::to_string(i) + " " + describe(reports[i]));
+        if (reports[i].fingerprint != reports.front().fingerprint || a.late != b.late || a.outputs != b.outputs || a.seats.size() != b.seats.size() ||
+            std::memcmp(a.seats.data(), b.seats.data(), a.seats.size() * sizeof(serving_step::Seat)))
+            return d.seal(error, "card " + std::to_string(i) + " ended a serving window in another state than card 0");
+        for (std::size_t seat = 0; seat < a.logits.size(); ++seat)
+            if (a.logits[seat].size() != b.logits[seat].size() || std::memcmp(a.logits[seat].data(), b.logits[seat].data(), a.logits[seat].size() * sizeof(float)))
+                return d.seal(error, "card " + std::to_string(i) + " has other logits than card 0");
+    }
+    result = std::move(results.front());
+    return true;
+}
+} // namespace llaminar2

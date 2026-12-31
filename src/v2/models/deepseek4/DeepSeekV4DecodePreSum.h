@@ -36,7 +36,7 @@ namespace llaminar2::deepseek4
         if (local.head_start != local.group_start * heads || local.head_count != local.group_count * heads)
             return std::nullopt;
         if (ratio == 4 && (!state.indexer.valid() || state.indexer.headDim != m.index_head_dim ||
-            state.csaPoolRows < 1 + (context - 1) / 4 || state.indexerScoreRows < 1)) return std::nullopt;
+            state.csaBlocks < 1 + (context - 1) / 4 || state.indexerScoreRows < 1)) return std::nullopt;
         if (major != 9 || minor != 0 || ingress != HopperIngressKernel::HotBF16 ||
             woA != TensorType::BF16 || woB != TensorType::BF16 || m.hidden != 4096 || m.hc != 4 ||
             m.q_rank != 1024 || m.o_rank != 1024 || heads != 8 || m.head_dim != 512 ||

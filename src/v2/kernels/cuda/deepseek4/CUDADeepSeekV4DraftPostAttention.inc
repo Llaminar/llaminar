@@ -15,6 +15,8 @@ namespace llaminar2::deepseek4::cuda
 {
 namespace
 {
+    namespace post = post_attention;
+    namespace moe = ::llaminar2::cuda::moe;
     using DraftBoundary = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
     struct NativeDraftPost
     {
@@ -28,6 +30,7 @@ namespace
         post::NativeGroupedPostExperts routed;
         post::NativeDenseSharedPrefill shared;
         post::PreweightedFFNCommit commit;
+        PeerPushBinding routedSum;
         std::int8_t *hiddenCodes;
         float *hiddenScales;
         unsigned rows;
@@ -164,7 +167,58 @@ namespace
             post::publishOrderedLocalRouted(a.routed, {a.plan.ids, a.plan.groupedSlots, a.plan.originalToGrouped,
                 a.plan.experts, a.plan.topK}, a.rows, scratch.ordered, grid);
         post::publishDenseSharedPrefill<Domain>(a.shared, a.rows, scratch.layer.shared, grid);
-        post::commitCompactLocalFFN<false>(a.commit, a.plan.originalToGrouped, a.routed.down.output, a.rows, grid);
+        if (a.routedSum.endpoints)
+        {
+            namespace inlined = ::llaminar2::cuda::inline_rank_sum;
+            const auto width = static_cast<std::size_t>(a.commit.trunk.hidden);
+            const auto routeCapacity = static_cast<std::size_t>(a.rows) * a.commit.topK;
+            const auto total = a.rows * width;
+            const auto stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+            const auto tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            for (auto i = tid; i < total; i += stride)
+            {
+                const auto row = i / width, column = i % width;
+                const auto *const route = a.plan.originalToGrouped + row * a.commit.topK;
+                float routed = 0.0f;
+                for (int k = 0; k < a.commit.topK; ++k)
+                {
+                    const int slot = route[k];
+                    if (slot < -1 || (slot >= 0 && static_cast<std::size_t>(slot) >= routeCapacity)) __trap();
+                    routed = device_fp32_contract::add(routed,
+                        slot < 0 ? 0.0f : a.routed.down.output[static_cast<std::size_t>(slot) * width + column]);
+                }
+                a.commit.routed[i] = routed;
+            }
+            grid.sync();
+            const auto channelOf = [&](std::size_t row) {
+                auto ch = a.routedSum;
+                ch.endpoints += row * static_cast<std::size_t>(ch.layout.participants);
+                ch.channels = 1;
+                return ch;
+            };
+            for (auto i = tid; i < total; i += stride)
+            {
+                const auto row = i / width;
+                const auto column = static_cast<unsigned>(i % width);
+                const auto ch = channelOf(row);
+                inlined::send(ch, column, a.commit.routed[i], inlined::epochOf(ch, column));
+            }
+            grid.sync();
+            for (auto i = tid; i < total; i += stride)
+            {
+                const auto row = i / width;
+                const auto column = static_cast<unsigned>(i % width);
+                const auto ch = channelOf(row);
+                const float summed = inlined::receive(ch, column, a.commit.routed[i], inlined::epochOf(ch, column));
+                post::commitFoldedFFNColumn<false>(a.commit, row, column, i, summed);
+            }
+            grid.sync();
+            if (!blockIdx.x)
+                for (unsigned row = 0; row < a.rows; ++row)
+                    inlined::retire(channelOf(row), static_cast<unsigned>(width));
+        }
+        else
+            post::commitCompactLocalFFN<false>(a.commit, a.plan.originalToGrouped, a.routed.down.output, a.rows, grid);
     }
 }
 
@@ -244,11 +298,13 @@ PackedDraftPostAttentionProgram PackedDraftPostAttentionProgram::prepare(DeviceI
         s, experts, width);
     const auto shared = bindDenseSharedPrefill(device, b.shared, rows, width, b.ffnRead.output,
         b.combined.data(), b.routed.routed.data(), false); // the fixed draft keeps the original FP32 chain
+    if (b.routedSum.endpoints && (b.routedSum.layout.participants != 2 || b.routedSum.channels < static_cast<unsigned>(rows)))
+        throw std::invalid_argument("DeepSeek-V4 resident draft post peer sum requires 2 participants and one channel per row");
     const NativeDraftPost args{attention, b.ffnMix, b.ffnRead, routes, routerBf16, routerFp32,
         {b.router.ids.data(), b.router.weights.data(), b.routed.expertCounts.data(), b.routed.expertOffsets.data(),
             b.routed.originalToGrouped.data(), b.routed.groupedRoutes.data(), b.routed.groupedWeights.data(), experts, topK},
         routed, shared, {nullptr, topK, b.routed.routed.data(), b.shared.down.output, b.combined.data(), b.terminal},
-        b.expertHiddenCodes.data(), b.expertHiddenScales.data(), static_cast<unsigned>(rows)};
+        b.routedSum, b.expertHiddenCodes.data(), b.expertHiddenScales.data(), static_cast<unsigned>(rows)};
     using Domain = post::tiles::ResidentBK64TileDomain;
     const bool onlyQ8 = post::wave::waveUsesOnlyQ8PackedTiles(attention.projection.output) &&
         post::wave::waveUsesOnlyQ8PackedTiles(shared.gateUp) && post::wave::waveUsesOnlyQ8PackedTiles(shared.down);

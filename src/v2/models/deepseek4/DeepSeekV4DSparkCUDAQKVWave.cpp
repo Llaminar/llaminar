@@ -249,13 +249,13 @@ private:
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 5> DSparkCUDAQKVWave::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 5> DSparkCUDAQKVWave::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device, int maxRequests)
 {
-    verify(device.is_cuda() && device.is_valid(), "activation declaration needs an admitted CUDA participant");
+    verify(device.is_cuda() && device.is_valid() && maxRequests > 0, "activation declaration needs an admitted CUDA participant");
     const auto &g = m.block();
     const auto shape = [&](B id, int cols) -> GraphArenaStorageEntry {
         return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::SCRATCH,
-            .shape = {static_cast<std::size_t>(m.blockSize()), static_cast<std::size_t>(cols)},
+            .shape = {static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests), static_cast<std::size_t>(cols)},
             .tensor_type = BufferTensorType::FP32, .device = device}};
     };
     return {shape(B::DSPARK_HC_MIX, g.hcMix), shape(B::DSPARK_HC_POST, g.hc), shape(B::DSPARK_HC_COMB, g.hc * g.hc),

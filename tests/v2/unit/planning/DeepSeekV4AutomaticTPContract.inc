@@ -5,6 +5,7 @@
  */
 #include "planning/AutomaticOrchestrationPlanner.h"
 #include "collective/CUDAPeerPushQuote.h"
+#include "collective/NativeCollectiveQualifiedLimits.h"
 #include "planning/PlanningForwardStateWork.h"
 #include "planning/WeightMemoryEstimator.h"
 #include <array>
@@ -176,14 +177,16 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDACompetesAndMatchesAuthoredPl
     const auto authored = AdmittedOrchestrationCandidate::admit(
         {Strategy::TensorParallel, ExecutionRankMembership(observed, {0}), parse(arguments)}, source, memory);
     // A pair's two inbox banks, cache-line flags and endpoint table are
-    // additional to the 4-byte NCCL control, not a replacement for it.
+    // additional to the 4-byte NCCL control, not a replacement for it. The bound
+    // of the library itself is behind all of it, once per card.
     const auto &bill = authored.physicalAdmission().plan();
+    const auto library = *nativeCollectiveUpperBytes(DeviceType::CUDA, 1, false, true);
     for (const auto device : {DeviceId::cuda(0), DeviceId::cuda(1)})
     {
         const auto *gpu = bill.find({0, device});
         ASSERT_NE(gpu, nullptr);
         // Inbox, flags and one endpoint table per inline row, and the four further bytes this bill always had. The tables are 6 rows x 2 cards x 16 bytes.
-        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), 4'227'268u);
+        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), library + 4'227'268u);
     }
     auto disabled = memory;
     disabled.cuda_peer_push->at(0) = {RankOrderedPeerPushRequest::Disabled, {}};
@@ -200,7 +203,7 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDACompetesAndMatchesAuthoredPl
     {
         const auto *gpu = ordinary_bill.find({0, device});
         ASSERT_NE(gpu, nullptr);
-        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), 4u);
+        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), library + 4u);
     }
     const auto request = parse(common);
     for (const auto best : {Strategy::TensorParallel, Strategy::SingleDevice, Strategy::ExpertOverlay})

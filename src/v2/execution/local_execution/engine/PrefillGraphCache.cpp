@@ -5,13 +5,13 @@
 
 #include "PrefillGraphCache.h"
 #include "backends/GPUGraphComputeNodeBudget.h"
+#include "backends/GPUGraphKernelCensus.h"
 #include "execution/local_execution/graph/DeviceGraphCaptureController.h"
 #include "utils/DebugEnv.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAGraphCapture.h"
 #endif
 #include "../../../utils/Logger.h"
-#include <map>
 
 #include <chrono>
 #include <exception>
@@ -522,20 +522,7 @@ namespace llaminar2
             catch (const GPUGraphComputeNodeBudgetExceededError &)
             {
                 reset_entry_on_capture_failure();
-                if (Logger::getInstance().shouldLog(LogLevel::VERBOSITY_DEBUG))
-                {
-                    // The native graph is closed but never instantiated or launched.
-                    std::vector<GPUGraphKernelNodeInfo> nodes;
-                    std::string error;
-                    if (pending_capture->inspectKernelNodes(nodes, &error))
-                    {
-                        std::map<std::string, std::size_t> census;
-                        for (const auto &node : nodes) ++census[node.name];
-                        for (const auto &[name, count] : census)
-                            LOG_DEBUG("[RejectedPrefillKernel] device=" << key.device_id.toString() << " count=" << count << " " << name);
-                    }
-                    else LOG_DEBUG("[RejectedPrefillKernel] " << error);
-                }
+                logRejectedGraphKernels(*pending_capture, "RejectedPrefillKernel", "device=" + key.device_id.toString());
                 throw;
             }
             catch (...)

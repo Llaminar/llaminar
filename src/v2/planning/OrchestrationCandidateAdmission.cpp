@@ -8,19 +8,28 @@
  * exhaustion permits another graph-row candidate; invalid geometry, overflow
  * and unsupported codebooks remain their original errors.
  */
+#include "execution/config/ServingCapacity.h"
+#include "collective/NativeCollectiveQualifiedLimits.h"
+#include "execution/config/ServingPoolMemoryDemand.h"
 #include "planning/OrchestrationCandidateAdmission.h"
 #include "execution/mtp/MTPWeightManifest.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "planning/PlanningAdmissionPreparation.h"
 #include "config/OrchestrationStartupPolicy.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "planning/GPUServingDeclaration.h"
 #include "planning/LMHeadShadowAdmission.h"
+#include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
+#include "execution/config/GPUServingSelection.h"
+#include "execution/config/PackedCPUServingSelection.h"
+#include "execution/global/NamedDomainGraphBuilder.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "loaders/ModelLoader.h"
 #include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include <algorithm>
@@ -33,6 +42,26 @@ namespace llaminar2
 {
     namespace
     {
+        /** @return The bound for the communicators of @p rank: one for each LocalTP stage of a pipeline, or the one of plain LocalTP. */
+        std::vector<NativeCollectiveDeviceMemory> candidateCollectiveBounds(const ResolvedRankOrchestration &rank)
+        {
+            std::vector<std::vector<DeviceId>> communicators;
+            const auto add = [&](const std::vector<GlobalDeviceAddress> &members) {
+                auto &group = communicators.emplace_back();
+                for (const auto &member : members) group.push_back(member.toLocalDeviceId());
+            };
+            const auto &plan = rank.rankPlan();
+            if (!rank.pipelineStages().empty())
+            {
+                for (const auto &stage : rank.pipelineStages())
+                    if (stage.rankPlan().usesLocalTP()) add(stage.rankPlan().local_tp_devices);
+            }
+            else if (plan.usesLocalPP())
+                for (const auto &stage : plan.local_pp_stage_tp_info) add(stage.devices);
+            else if (plan.usesLocalTP()) add(plan.local_tp_devices);
+            return nativeCollectiveBounds(communicators);
+        }
+
         /** @brief Project final per-rank table inputs from already frozen graph geometry.
          * @param profile Complete original source directory and immutable model metadata.
          * @param ranks Compiled execution ranks carrying the lossless requested policy.
@@ -197,6 +226,9 @@ namespace llaminar2
         candidate.config = compiled.front().config();
         note = compiled.front().speculationNote();
         const auto &config = candidate.config;
+        // No communicator exists yet: a candidate gets the bound, so that the automatic choice and the admission agree.
+        for (std::size_t rank = 0; rank < ranks.size(); ++rank)
+            ranks[rank].runtime.native_collective_memory = candidateCollectiveBounds(compiled[rank]);
         if (!compiled.front().pipelineStages().empty())
         {
             if (std::any_of(compiled.begin(), compiled.end(), [](const auto &rank) {
@@ -215,7 +247,8 @@ namespace llaminar2
                 budgets.push_back({
                     .host = projectPlanningHostServiceBudget(policy.retained_host_services, candidate.membership, rank.rank),
                     .native_contexts = native != policy.native_context_budgets.end()
-                        ? native->second : std::vector<PlanningNativeContextDeclaration>{}});
+                        ? native->second : std::vector<PlanningNativeContextDeclaration>{},
+                    .native_collective_memory = rank.runtime.native_collective_memory});
             }
             auto pipeline = std::make_shared<const AdmittedMoEPipelineMemory>(AdmittedMoEPipelineMemory::admit(
                 compiled.front(), model, loader, inventory, {
@@ -259,7 +292,8 @@ namespace llaminar2
 
         if (!overlay)
         {
-            std::vector<DevicePlanConfig> devices;
+            std::vector<std::vector<DevicePlanConfig>> per_rank_local;
+            per_rank_local.reserve(ranks.size());
             for (auto &rank : ranks)
             {
                 auto local = buildRankMemoryPlanInputs({
@@ -270,7 +304,13 @@ namespace llaminar2
                     .native_source_placement = loader.nativeWeightSourcePlacement(),
                     .captured_prefill_buckets = policy.prefill_bucket_rows,
                     .max_gpu_memory_bytes = config.memoryLimitBytes(DeviceType::CUDA),
-                    .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU)});
+                    .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU),
+                    .serving_pool_demand_bytes = config.serve_mode
+                        ? std::optional<std::uint64_t>{servingPoolMemoryDemand(
+                              resolveInstalledServingCapacity(config.servingCapacityRequest()),
+                              ServingPoolPerResponseBudget::defaultPolicy(),
+                              ServingSlotDecisionGeometry::forVocabulary(profile.vocab_size))}
+                        : std::nullopt});
                 if (rank.speculation)
                 {
                     if (local.size() != 1) throw std::logic_error("DeepSeek-V4 speculation requires one participant");
@@ -285,6 +325,137 @@ namespace llaminar2
                 }
                 const auto graph_objects=policy.native_graph_objects.projectedOnto(candidate.membership.discoveryRanks());
                 for(auto& cfg:local){cfg.native_ordering_events=policy.native_ordering_events;cfg.native_graph_objects=graph_objects;}
+                per_rank_local.push_back(std::move(local));
+            }
+            // Mirror OrchestrationRunner's paged serving pool admission so automatic
+            // planning prices the same single-GPU CUDA or packed CPU session that
+            // runtime materializes, instead of the per-request ring cache.
+            {
+                const int world_ranks = static_cast<int>(ranks.size());
+                const bool stages = config.pp_stage_definitions.size() > 1;
+                const bool over_ranks = world_ranks > 1 && config.servesRequests() && !config.moe_routed_expert_plan &&
+                    (requiresNamedDomainGlobalGraph(config) ||
+                     (ranks.front().usesGlobalTP() && ranks.front().global_tp_domain_size == world_ranks));
+                const auto attentionLayers = [&profile](int first, int last) {
+                    int count = 0;
+                    const int bounded = last >= 0 ? std::min(last, profile.mainLayerCount() - 1)
+                                                  : profile.mainLayerCount() - 1;
+                    for (int layer = first; layer <= bounded; ++layer)
+                        count += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
+                    return count;
+                };
+                const bool stage_without_pages = stages && std::any_of(
+                    config.pp_stage_definitions.begin(), config.pp_stage_definitions.end(),
+                    [&](const PPStageDefinition &stage) {
+                        return attentionLayers(stage.first_layer, stage.last_layer) == 0;
+                    });
+                bool all_single_cpu = !ranks.empty() && !config.moe_routed_expert_plan;
+                for (std::size_t idx = 0; idx < ranks.size() && all_single_cpu; ++idx)
+                {
+                    const auto &r = ranks[idx];
+                    const auto &loc = per_rank_local[idx];
+                    all_single_cpu = loc.size() == 1 && loc.front().device.is_cpu() &&
+                        (over_ranks || (!r.usesGlobalTP() && world_ranks == 1)) &&
+                        !r.usesLocalTP() && !r.usesLocalPP();
+                }
+                const auto &lead_rank = ranks.front();
+                const auto cpu_selection = resolvePackedCPUServingRoute({
+                    .serving = config.servesRequests(),
+                    .single_cpu_participant = all_single_cpu,
+                    .drafter = static_cast<bool>(lead_rank.speculation),
+                    .ranks = world_ranks,
+                    .unsharded_feature =
+                        profile.expert_count > 0 ? "routed experts"
+                        : profile.servingState() || profile.sparseServingState()
+                            ? "state besides K and V"
+                        : stage_without_pages ? "a pipeline stage without attention layers"
+                        : stages && retainsMTPGraphCapacity(lead_rank.runtime.mtp) ? "MTP with pipeline stages"
+                        : stages && packedCPUServingUsesDisk(lead_rank.runtime.prefix_cache)
+                            ? "a disk tier with pipeline stages (--prefix-cache-storage ram)"
+                        : "",
+                    .architecture = profile.architecture,
+                });
+                if (cpu_selection.packed())
+                {
+                    for (std::size_t idx = 0; idx < ranks.size(); ++idx)
+                    {
+                        auto &rank = ranks[idx];
+                        auto &participant = per_rank_local[idx].front();
+                        if (config.benchmark_mode)
+                            rank.runtime.prefix_cache.enabled = participant.prefix_cache.enabled = false;
+                        const auto &prefix = rank.runtime.prefix_cache;
+                        if (const std::string refusal = packedCPUServingRamBudgetRefusal(prefix); !refusal.empty())
+                            throw std::invalid_argument(refusal);
+                        const auto serving_geometry = resolveServingGeometry(
+                            profile, prefix.block_size, config.prefill_max_bucket_size);
+                        if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
+                            throw std::invalid_argument("Packed CPU serving page geometry refused: " + geometry_error);
+                        auto limits = resolvePackedCPUServingLimits(prefix);
+                        participant.packed_cpu_serving_request = PackedCPUServingRequest{
+                            limits, serving_geometry,
+                            participant.mtp_enabled ? resolveMTPRetainedDraftCapacity(rank.runtime.mtp) + 1 : 0};
+                        participant.prefix_cache = prefix;
+                    }
+                }
+                else if (ranks.size() == 1 && per_rank_local.front().size() == 1 &&
+                         per_rank_local.front().front().device.is_cuda())
+                {
+                    auto &rank = ranks.front();
+                    auto &participant = per_rank_local.front().front();
+                    const bool whole = !rank.usesGlobalTP() && !rank.usesLocalTP() && !rank.usesLocalPP() &&
+                        !stages && !config.moe_routed_expert_plan;
+                    const std::string refusal = gpuServingRefusal({
+                        .serving = config.servesRequests(),
+                        .cuda_cards = whole ? 1 : 0,
+                        .mtp = retainsMTPGraphCapacity(rank.runtime.mtp),
+                        .drafter = static_cast<bool>(rank.speculation),
+                        .block_drafter = rank.speculation &&
+                            rank.speculation->method() == DrafterMethod::DSparkBlock,
+                        .architecture = profile.architecture,
+                    });
+                    if (refusal.empty())
+                    {
+                        std::optional<PagedKVTierLimits> lower_tier;
+                        if (const std::string tier_refusal = gpuServingLowerTierLimits(
+                                rank.runtime.prefix_cache, config.benchmark_mode, lower_tier);
+                            !tier_refusal.empty())
+                            throw std::invalid_argument(tier_refusal);
+                        const int drafts = participant.mtp_enabled
+                            ? gpuServingDrafts(resolveMTPRetainedDraftCapacity(rank.runtime.mtp)) : 0;
+                        // Price the smallest session (one full context, zero checkpoints) so optional
+                        // VRAM tables (PLE/Ngram) and LMHead shadow admission are not starved during
+                        // candidate admission; runtime admission then gives remaining VRAM to the pool.
+                        declareSingleGPUServing(participant, {
+                            .profile = profile,
+                            .seats = std::max(1, rank.runtime.batch_size),
+                            .block_size = rank.runtime.prefix_cache.block_size,
+                            .most_chunk_rows = config.prefill_max_bucket_size,
+                            .drafts = drafts,
+                            .lower_tier = std::move(lower_tier),
+                            .records_logits = false,
+                            .most_bytes = std::size_t{0},
+                        });
+                        if (config.benchmark_mode)
+                            rank.runtime.prefix_cache.enabled = participant.prefix_cache.enabled = false;
+                    }
+                    else if (const std::string ring_refusal = ringPrefixCacheStorageRefusal(rank.runtime.prefix_cache);
+                             !ring_refusal.empty())
+                    {
+                        throw std::invalid_argument(ring_refusal);
+                    }
+                }
+                else if (!ranks.empty())
+                {
+                    if (const std::string ring_refusal = ringPrefixCacheStorageRefusal(ranks.front().runtime.prefix_cache);
+                        !ring_refusal.empty())
+                        throw std::invalid_argument(ring_refusal);
+                }
+            }
+            std::vector<DevicePlanConfig> devices;
+            for (std::size_t idx = 0; idx < ranks.size(); ++idx)
+            {
+                auto &rank = ranks[idx];
+                auto &local = per_rank_local[idx];
                 rank.runtime.retained_host_services = MemoryPlanner::declareRetainedHostServices(
                     profile, local, rank.rank, nullptr, inventory,
                     projectPlanningHostServiceBudget(policy.retained_host_services, candidate.membership, rank.rank));
@@ -406,6 +577,23 @@ namespace llaminar2
                             deepseek4::declareSpeculativeMemory(source.drafterLoader(), model, *ranks[index].speculation,
                                 config.top_k, member, members);
                         };
+                    // A server opens one session over these GPUs: price it as the runner will.
+                    if (const auto &serving = ranks[index].runtime; serving.gpu_serving_group_seats > 0)
+                    {
+                        std::optional<PagedKVTierLimits> lower_tier;
+                        if (const std::string refusal = gpuServingLowerTierLimits(serving.prefix_cache, config.benchmark_mode, lower_tier); !refusal.empty())
+                            throw std::invalid_argument(refusal);
+                        const auto *drafter = ranks[index].speculation ? &*ranks[index].speculation : nullptr;
+                        const int drafts = drafter && (drafter->method() == DrafterMethod::DSparkBlock || drafter->method() == DrafterMethod::LearnedNextN)
+                            ? gpuServingDrafts(drafter->comparisons()) : 0;
+                        inputs.local_capacity.declare_serving = [&, lower_tier, drafts](DevicePlanConfig &card, int cards) {
+                            // Price the smallest session (one context, zero checkpoints) so routed experts fit first;
+                            // runtime admission then gives the remaining device memory to the shared pool.
+                            (void)declareGPUServingGroup(card, {.profile = profile, .seats = serving.gpu_serving_group_seats,
+                                .block_size = serving.prefix_cache.block_size, .most_chunk_rows = config.prefill_max_bucket_size,
+                                .drafts = drafts, .lower_tier = lower_tier, .most_bytes = std::size_t{0}}, cards);
+                        };
+                    }
                     local.push_back(MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity));
                     segments.push_back(inputs.prefill_segment_rows);
                     budgets.insert(budgets.end(), local.back().physical_budgets.begin(), local.back().physical_budgets.end());

@@ -1033,6 +1033,15 @@ namespace llaminar2
         std::optional<LastExecutedForwardGraphView> lastAllPositionVerifierForwardGraph();
 
         /**
+         * @brief The most recent verifier graph when it was not cached (serving rows).
+         *
+         * Its stages own the recurrent state after every verifier row. It stays until
+         * clearLastAllPositionVerifierForwardGraph(), so that the accepted row can
+         * still become live state. @return Null without such a graph.
+         */
+        ComputeGraph *uncachedVerifierGraph() const noexcept { return uncached_verifier_graph_.get(); }
+
+        /**
          * @brief Export the last successful forward as a device-loop graph template.
          *
          * @param error Optional diagnostic describing the first violated hard
@@ -1596,6 +1605,7 @@ namespace llaminar2
         uint64_t prefill_forward_eviction_count_ = 0;
         LastExecutedForwardGraphState last_executed_forward_graph_;
         LastExecutedForwardGraphState last_all_position_verifier_graph_;
+        std::unique_ptr<ComputeGraph> uncached_verifier_graph_;
 
         /*
          * Shifted MTP KV mutation is verifier-input mutation, not ordinary

@@ -1241,6 +1241,7 @@ TEST(NgramExecutionProvision, CPUFixedHeadShardedRAMAdmitsExactHalfRangesAndWire
         plan.last_layer = profile.mainLayerCount() - 1;
         plan.has_embedding = true;
         plan.has_lm_head = true;
+        plan.global_tp_domain_id = 0;
         plan.global_tp_domain_size = 2;
         plan.global_tp_rank_in_domain = shard;
         plan.weight_shard.total_shards = 2;

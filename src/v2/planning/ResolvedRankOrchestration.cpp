@@ -13,6 +13,7 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/ResolvedRankOrchestration.h"
+#include "execution/config/GPUServingSelection.h"
 #include "planning/SpeculativePlacement.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "planning/PlanningModelMetadata.h"
@@ -549,10 +550,11 @@ namespace llaminar2
         const auto backend = sharded ? DeviceType::CUDA : config.device_for_this_rank->device_type;
         const auto &admitted = pair.method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
         if (!admitted.admits(backend)) return std::string(capabilities.drafter_message);
+        std::size_t cards = 0;
         if (sharded)
         {
             const auto &plan = *config.moe_routed_expert_plan;
-            const auto cards = std::ranges::find(plan.domains, plan.continuation_domain, &RoutedExpertDomain::name)->participants.size();
+            cards = std::ranges::find(plan.domains, plan.continuation_domain, &RoutedExpertDomain::name)->participants.size();
             if (std::cmp_not_equal(cards, capabilities.drafter_cuda_tensor_parallel_members))
                 return supported + "it has not been qualified on " + std::to_string(cards) + " cards";
             if (mixed && !capabilities.drafter_cuda_cpu_experts) return supported + "CPU expert shards have not been qualified";
@@ -562,7 +564,14 @@ namespace llaminar2
         if (backend == DeviceType::CUDA && !pair.cudaContext)
             return "its dense matrices must be Q8_0 or BF16 on CUDA; export the drafter with --dense q8_0 or without --dense";
         if (backend == DeviceType::CUDA && !config.use_mmap) return "CUDA loads it from the mapped model file; remove --no-mmap";
-        if (config.batch_size != 1 || config.mtp.max_request_batch != 1) return "it serves one request at a time";
+        // Paged GPU serving opens one multi-seat session over the whole CUDA group while keeping each graph's batch size at one.
+        const bool paged_gpu_serving = config.servesRequests() &&
+            placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel &&
+            gpuServingRefusal({.serving = true, .cuda_cards = static_cast<int>(cards), .drafter = true,
+                .block_drafter = pair.method == DrafterMethod::DSparkBlock || pair.method == DrafterMethod::LearnedNextN,
+                .architecture = model.memoryProfile().architecture}).empty();
+        if ((!paged_gpu_serving && config.batch_size != 1) || config.mtp.max_request_batch != 1)
+            return "it serves one request at a time";
         // Cards that each hold a shard of every expert have no other place for one, so the default of dynamic maintenance has nothing to do there.
         const bool stationary = config.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic &&
             placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel && deepseek4::shardsEveryExpertOnce(config);
@@ -890,6 +899,18 @@ namespace llaminar2
         // same immutable value, after simple MoE TP has normalized to overlay.
         const auto &profile = model.memoryProfile();
         const auto *overlay = config.moe_routed_expert_plan.get();
+        // If the GPUs of this rank hold the whole model together, experts included, a server opens one session over them.
+        if (overlay && config.servesRequests() && inventory.world_size == 1 && rank_plan.usesLocalTP() && !rank_plan.usesLocalPP() && !rank_plan.usesGlobalTP() &&
+            overlay->routed_tiers.size() == 1 && overlay->domains.size() == 1 &&
+            std::ranges::all_of(rank_plan.local_tp_devices, [](const auto &device) { return device.toLocalDeviceId().is_cuda(); }))
+        {
+            auto &runtime = rank_plan.runtime;
+            runtime.gpu_serving_group_refusal = gpuServingRefusal({.serving = true, .cuda_cards = static_cast<int>(rank_plan.local_tp_devices.size()),
+                .mtp = retainsMTPGraphCapacity(runtime.mtp), .drafter = static_cast<bool>(speculation),
+                .block_drafter = speculation && (speculation->method() == DrafterMethod::DSparkBlock || speculation->method() == DrafterMethod::LearnedNextN),
+                .architecture = profile.architecture});
+            if (runtime.gpu_serving_group_refusal.empty()) runtime.gpu_serving_group_seats = std::exchange(runtime.batch_size, 1);
+        }
         if (profile.deepseek_v4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))
         {
             // Other declared expert policies do not acquire a dense assignment;

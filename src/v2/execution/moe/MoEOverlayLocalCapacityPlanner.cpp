@@ -853,8 +853,6 @@ namespace llaminar2
                     role == DeviceExecutionMemoryRole::ContinuationGraph &&
                     config.prefix_cache.enabled &&
                     config.prefix_cache.storage_mode !=
-                        PrefixCacheStorageMode::Disabled &&
-                    config.prefix_cache.storage_mode !=
                         PrefixCacheStorageMode::Device;
                 if (device.is_gpu() &&
                     (owns_host_prefix_tier ||
@@ -1249,6 +1247,8 @@ namespace llaminar2
             for(auto& config:configs){
                 config.native_context_preparation=rank_plan.runtime.native_context_preparation;
                 config.rank_ordered_resources=rankOrderedResourcesForDevice(rank_plan.runtime.rank_ordered_resources,config.device);
+                for(const auto& native:rank_plan.runtime.native_collective_memory)
+                    if(native.device==config.device)config.native_collective_bytes=native.bytes;
                 if(!config.native_context_preparation)continue;
                 const auto& source=config.native_context_preparation;
                 if(source->memory()->worldRank()!=rank_plan.rank)throw std::logic_error("ExpertOverlay source crossed original rank authority");
@@ -1340,6 +1340,10 @@ namespace llaminar2
                     for (auto &cfg : configs)
                         if (nativeShard(cfg)) cfg.deepseek_v4_resolved_routed_prefill_arithmetic = grouped;
             }
+            if (input.declare_serving)
+                for (auto &cfg : configs)
+                    if (cfg.device.is_cuda() && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph)
+                        input.declare_serving(cfg, static_cast<int>(rank_plan.local_tp_devices.size()));
             if (rank_plan.speculation)
             {
                 const auto owner = [](const DevicePlanConfig &cfg) {
@@ -1400,6 +1404,26 @@ namespace llaminar2
                     usableMemory(available, device, input)}, inventory);
             };
             PhysicalMemoryPlanBuilder physical_plan_builder;
+            // SERVING POOL (host owner line, exact typed demand, added ONCE for
+            // this rank when the fail-closed owner decision produced it).
+            if (input.serving_pool_demand_bytes)
+            {
+                // CANONICAL host-resource authority (same as every other host
+                // contributor): inventory observation + usableMemory (explicit
+                // CPU ceiling honored), not raw free bytes.
+                const auto inventory = input.cluster_inventory
+                    ? &input.cluster_inventory->ranks.at(input.rank_plan->rank)
+                    : input.rank_inventory;
+                const auto [total, available] = inventoryMemory(*inventory, DeviceId::cpu());
+                const PhysicalMemoryResource host_res{
+                    .world_rank = input.rank_plan->rank,
+                    .device = DeviceId::cpu(),
+                    .total_bytes = total,
+                    .admission_available_bytes = usableMemory(available, DeviceId::cpu(), input)};
+                physical_plan_builder.add(
+                    host_res, PhysicalMemoryOwner::ServingResponsePool,
+                    *input.serving_pool_demand_bytes);
+            }
             for (const auto &device_plan : result.fixed_memory_plan.devices)
             {
                 resource_devices.insert(device_plan.device());
@@ -1858,8 +1882,26 @@ namespace llaminar2
                 // or continuation participants materialize these executables.
                 const bool owns_stage_graphs = device.is_gpu() &&
                     (endpoint_devices.contains(device) || continuation != result.device_inputs.end());
-                const std::size_t captured_graph_bytes = owns_stage_graphs
+                if (device.is_cuda() && profile.deepseek_v4 &&
+                    continuation != result.device_inputs.end() && continuation->gpu_serving_request &&
+                    captured_inventory.bounded_megakernel_executable_count == 0u)
+                {
+                    // DeepSeek-V4 paged CUDA serving bodies have <= 155 kernels (well below kBoundedMegakernelMaxNodes = 448).
+                    // Price them at the 4 MiB BoundedMegakernel unit rather than the 28 MiB General ring-graph unit.
+                    captured_inventory.bounded_megakernel_executable_count =
+                        captured_inventory.model_graph_identity_count * captured_inventory.model_graph_topology_variant_count +
+                        captured_inventory.auxiliary_executable_count;
+                }
+                std::size_t captured_graph_bytes = owns_stage_graphs
                     ? estimateCapturedGraphExecutableBytes(device, captured_inventory) : 0u;
+                if (device.is_cuda() && profile.deepseek_v4 &&
+                    continuation != result.device_inputs.end() && continuation->gpu_serving_request && owns_stage_graphs)
+                {
+                    // Measured on 2x H100 NVL: 48 MiB at parallel=1, 80-86 MiB at parallel=8 (default drafts=3),
+                    // 104-106 MiB at parallel=8 (drafts=5). Keep headroom while staying well below the 334 MiB General over-estimate.
+                    constexpr std::size_t kMeasuredServingWindowGraphFloor = std::size_t{128} << 20;
+                    captured_graph_bytes = std::max(captured_graph_bytes, kMeasuredServingWindowGraphFloor);
+                }
                 // Keep source births distinct from the retained model family:
                 // saved Apply must quote both through the same original BOM.
                 std::size_t source_graph_bytes = 0;
