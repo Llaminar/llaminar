@@ -114,8 +114,10 @@ row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and th
 - Results must not depend on rows per chunk. Every sum feeding a stored record has one fixed order. The engine can
   then require bounded and full prefill to be **byte identical**, which the reference itself cannot reach.
 - Exact score ties occur (all heads rectified to zero). Order: higher score, then lower position.
-- FP32 activations, with official rounding at stored KV, index keys and queries, and the attention output, as in the oracle. The official
-  per-linear FP8 activation rounding is a separate, later comparison.
+- Floating matrices take FP32 activations: in the released file all dense projections and the shared experts (BF16) and the mixers (FP32).
+  Routed experts (MXFP4) round theirs to Q8, by the project contract (`MoEProjectionNumericalContract`, the same on CPU, CUDA and ROCm).
+  Stored KV, index keys and queries, and the attention output get the
+  official rounding, as in the oracle. The official per-linear FP8 activation rounding is a separate, later comparison.
 
 ### Weight formats
 
@@ -124,12 +126,13 @@ All NativeQuantised and floating encodings go through the general program. On SM
 
 ## Reuse
 
-| Shared as is | Needs geometry parameters | New |
-|---|---|---|
-| ExpertOverlay, tickets, residency, peer sums, grid visits, admission, MXFP4, chat tokenizer class | HC, projection, router, expert, Wo tiles: V4 fixes H = 4096, F = 1024, E = 256 as constants | config, schema, graph, banks and records, four pre kinds, single-pass HC order, candidate selection, Engram stage, bounded suffix, 32x32 planes |
+| Shared as is | New |
+|---|---|
+| ExpertOverlay, tickets, residency, peer sums, grid visits, admission, MXFP4, chat tokenizer class | config, schema, graph, banks and records, four pre kinds, single-pass HC order, candidate selection, Engram stage, bounded suffix, 32x32 planes, and the CUDA kernels with their HC, projection, router, expert and Wo tiles |
 
-`deepseek41` gets its own `src/v2/models/deepseek41/`, with no inheritance from `DeepSeekV4Graph`. Tiles become
-templates on geometry in shared headers; V4 instantiations must stay byte identical (its replays are the gate).
+`deepseek41` gets its own `src/v2/models/deepseek41/`, with no inheritance from `DeepSeekV4Graph`, and its own CUDA kernels in
+`src/v2/kernels/cuda/deepseek41/`. V4's tiles fix H = 4096, F = 1024 and E = 256 as constants; they stay as they are and are not
+turned into templates.
 
 ## Order of work
 
@@ -138,7 +141,7 @@ Each step ends with its own proof; later steps do not start on a red one.
 1. Oracle: long-context run (> 2,541 tokens) so the shortlist and the suffix act on real weights; freeze banks.
 2. Config, schema, records, Engram hash and table: device-free tests against the oracle.
 3. CPU graph on a layer slice, then the CPU expert tier. This is the second oracle for CUDA.
-4. Tile templates, V4 byte identity.
+4. CUDA tiles for the V4.1 geometry in `kernels/cuda/deepseek41/`, replayed one by one against the CPU primitives.
 5. Decode grids (four kinds + post), then prefill grids, replayed against step 3.
 6. TP2, mixed `2xCUDA + 2xCPU`, bounded suffix, prefix archive.
 7. Verification on the full model: KLD panel, terminal-row comparison, grid census (exactly 40 pre + 40 post per
@@ -150,4 +153,3 @@ Not planned here: DSpark, image prompts, several requests per graph, ROCm. All f
 
 - CPU expert bandwidth is unmeasured. At 200-216 GPU experts about 44-48% of routed work is on the host when
   routing is uniform, roughly 1.8-2.0 GiB of weights per token. This, not the GPU grids, is likely to bound decode.
-- The two-card `gpu-lease.sh` is missing from `~/ds-perf-findings/prefill-lane`; only `gpu-lease-one.sh` remains.
