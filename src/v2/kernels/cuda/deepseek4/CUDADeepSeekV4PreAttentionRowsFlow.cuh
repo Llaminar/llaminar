@@ -123,6 +123,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         asm volatile("ld.shared.u32 %0,[%1];" : "=r"(v) : "r"(static_cast<unsigned>(__cvta_generic_to_shared(&word))) : "memory");
         return v;
     }
+    __device__ __forceinline__ std::uint64_t preNowNs()
+    {
+        std::uint64_t t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        return t;
+    }
 
     /** @brief What a value task carries from wave to wave. A block has at most three of them, so they wait in shared memory. */
     struct KeptValues
@@ -459,7 +465,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         held::awaitAllBut<0>();
         __syncthreads();
-        rows_panel::projectWide(all.rows, [&](unsigned r, unsigned at) {
+        rows_panel::projectWide<Wide>(all.rows, [&](unsigned r, unsigned at) {
             // One base for all threads and an offset of 32 bits: at the tightest place of the product no thread has two registers for an address.
             const unsigned offset = r * unsigned(sizeof(RowScratch)) + unsigned(offsetof(RowScratch, limbs)) + parked(s.peak[kBlock]) * RowInputs::kBytes + at;
             return reinterpret_cast<const std::uint8_t *>(all.table.scratch) + std::size_t(offset);
@@ -861,6 +867,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto before = [&](unsigned r) { return r - first(r); };
         __syncthreads();
         all.phase(0).arrive(Opened);
+        if constexpr (Wide)
+            if (!b() && !threadIdx.x) banks[0].discarded[240] = preNowNs();
         // One block tests the positions, too: for all others the loads would be a second trip to memory before their first request.
         // In a serving body each request has a run of its own.
         if (flow::again(blockIdx.x + 1u) == gridDim.x && threadIdx.x < rows &&
@@ -887,30 +895,71 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto scoring = [&] { return Selected && parked(frame.scoring) != 0u; };
         const auto busyScorers = [&](unsigned visible) { return min(roles().early - 1u, (visible + kKeysPerTask - 1u) / kKeysPerTask); };
 
-        // ---- residual streams, 32 blocks per row
+        // ---- residual streams, 32 blocks per row (1-wave batched on Wide to read mixer weights ONCE)
         const auto stateBlocks = [&] { return RowsSchedule::stateBlocks(roles(), scoring()).count; };
         const auto holder = [&] { return b() >= roles().early + Schedule::kRowBlocks ? roles().holder(b()) : ~0u; };
         {
-            const unsigned rowStride = max(1u, roles().query / residual::kWorkers) * residual::kWorkers;
-            if (holder() < min(rowStride, residual::kWorkers * rows))
+            if constexpr (Wide)
             {
-                auto &bank = *reinterpret_cast<residual::Scratch *>(storage);
-                const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
-#pragma unroll 1
-                for (unsigned task = holder(); task < residual::kWorkers * rows; task += rowStride)
+                const unsigned numGroups = max(1u, roles().query / residual::kWorkers);
+                const unsigned resBatch = (rows + numGroups - 1u) / numGroups;
+                const unsigned resGroups = (rows + resBatch - 1u) / resBatch;
+                const unsigned activeBlocks = resGroups * residual::kWorkers;
+                if (holder() < activeBlocks)
                 {
-                    const unsigned row = task / residual::kWorkers, worker = task % residual::kWorkers;
-                    const auto &own = all[row];
-                    if (own.prior) residual::update(writeOf(args, own), weights, worker, bank, residual::Arriving{own.priorSum, own.prior, own.routed}, [&] { all.common().hint(Streams); }, !Wide || Block || task < rowStride);
-                    else residual::loadStreams(own.streams, weights, worker, bank, [&] { all.common().hint(Streams); });
-                    residual::mix(banks[row].residual, all.tag(row), worker, bank);
-                    residual::collapse(readOf(args, own), banks[row].residual, all.tag(row), worker, bank);
-                    if constexpr (Wide && !Block) __syncthreads();
-                    all.phase(row).arrive(Hidden);
+                    auto &bank = *reinterpret_cast<residual::BatchedScratch *>(storage);
+                    static_assert(sizeof(residual::BatchedScratch) <= decode_flow::kSharedBytes);
+                    const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
+                    const unsigned group = holder() / residual::kWorkers, worker = holder() % residual::kWorkers;
+                    const unsigned rBase = group * resBatch, count = min(resBatch, rows - rBase);
+#pragma unroll 1
+                    for (unsigned rr = 0u; rr < count; ++rr)
+                    {
+                        const auto &own = all[rBase + rr];
+                        if (own.prior)
+                            residual::updateBatchSlot(writeOf(args, own), weights, worker, rr, rr == 0u, bank,
+                                residual::Arriving{own.priorSum, own.prior, own.routed}, [&] { all.common().hint(Streams); });
+                        else
+                            residual::loadStreamsBatchSlot(own.streams, weights, worker, rr, rr == 0u, bank,
+                                [&] { all.common().hint(Streams); });
+                    }
+                    residual::mixBatch<residual::BatchedScratch::kMaxBatch>(weights, count, worker, bank,
+                        [&](unsigned rr) -> residual::Packets & { return banks[rBase + rr].residual; },
+                        [&](unsigned rr) { return all.tag(rBase + rr); });
+#pragma unroll 1
+                    for (unsigned rr = 0u; rr < count; ++rr)
+                    {
+                        const unsigned row = rBase + rr;
+                        residual::collapseBatch(readOf(args, all[row]), banks[row].residual, all.tag(row), worker, rr, bank);
+                        all.phase(row).arrive(Hidden);
+                    }
+                    if (!holder() && !threadIdx.x) banks[0].discarded[241] = preNowNs();
                 }
+                else if (holder() != ~0u && RowsSchedule::stateUnit(roles(), scoring(), b()) == RowsSchedule::kNone)
+                    all.common().await(Streams, residual::kWorkers * rows);
             }
-            else if (holder() != ~0u && RowsSchedule::stateUnit(roles(), scoring(), b()) == RowsSchedule::kNone)
-                all.common().await(Streams, residual::kWorkers * rows); // As in the one-row program: weights that are needed later do not compete with the streams.
+            else
+            {
+                const unsigned rowStride = max(1u, roles().query / residual::kWorkers) * residual::kWorkers;
+                if (holder() < min(rowStride, residual::kWorkers * rows))
+                {
+                    auto &bank = *reinterpret_cast<residual::Scratch *>(storage);
+                    const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
+#pragma unroll 1
+                    for (unsigned task = holder(); task < residual::kWorkers * rows; task += rowStride)
+                    {
+                        const unsigned row = task / residual::kWorkers, worker = task % residual::kWorkers;
+                        const auto &own = all[row];
+                        if (own.prior) residual::update(writeOf(args, own), weights, worker, bank, residual::Arriving{own.priorSum, own.prior, own.routed}, [&] { all.common().hint(Streams); }, true);
+                        else residual::loadStreams(own.streams, weights, worker, bank, [&] { all.common().hint(Streams); });
+                        residual::mix(banks[row].residual, all.tag(row), worker, bank);
+                        residual::collapse(readOf(args, own), banks[row].residual, all.tag(row), worker, bank);
+                        all.phase(row).arrive(Hidden);
+                    }
+                }
+                else if (holder() != ~0u && RowsSchedule::stateUnit(roles(), scoring(), b()) == RowsSchedule::kNone)
+                    all.common().await(Streams, residual::kWorkers * rows); // As in the one-row program: weights that are needed later do not compete with the streams.
+            }
         }
         const auto rawRow = [&] { return b() - 1u - RowsSchedule::lentBlocks(roles(), scoring()); }; // Huge for the blocks in front.
         if constexpr (Wide)
@@ -926,6 +975,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     finishHead(head, 0u, constants, scratch.head);
                     all.phase(r).arrive(RawReady);
                 }
+                if (!r0 && !threadIdx.x) banks[0].discarded[243] = preNowNs();
             }
         }
         else if (rawRow() < rows)
@@ -973,6 +1023,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             projectRows(all, block(), [&](unsigned r, const RowInputs::Arrival &from) { frame.inverse[r] = from.inverse; },
                 [&](unsigned r, unsigned column, float y) { all[r].normal[raw() ? 1 : 0][16u * number() + column] = y; }, panel);
             all.common().arrive(raw() ? RawState : QueryA); // Joins the block.
+            if constexpr (Wide)
+                if (!unit() && !threadIdx.x) banks[0].discarded[242] = preNowNs();
         }
         if constexpr (Wide && Selected)
         {
@@ -1056,6 +1108,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             rows_panel::projectNarrow(rows, [&](unsigned r) { return table.scratch[r].query; }, matrix.exponents + (number >> 1) * 8u,
                 [&](unsigned r, unsigned column, float y) { (index ? all[r].indexQuery : all[r].query)[64u * number + column] = y; }, panel);
             all.common().arrive(index ? IndexQuery : QueryB);
+            if constexpr (Wide)
+                if (!holder() && !index && !threadIdx.x) banks[0].discarded[244] = preNowNs();
         }
         if (Selected && scoring() && b() && b() < roles().early) // Block zero has no head.
         {
@@ -1120,6 +1174,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     scoreWide(indexerOf(indexer, all[r]), all[r].partial, visible, firstKey, bank);
                     if (shardRows() || firstKey + stride() >= visible) all.phase(r).arrive(Scores);
                 }
+                if (b() == 1u && !threadIdx.x) banks[0].discarded[254] = preNowNs();
             }
             else
             {
@@ -1153,6 +1208,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 splitQueryHead(attentionOf(sparseArgs.attention, all[row]), task, scratch.head);
                 all.phase(row).arrive(Heads);
             }
+            if constexpr (Wide)
+                if (!holder() && !threadIdx.x) banks[0].discarded[245] = preNowNs();
         }
         // ---- Wide CSA (scoring) compressor state projections (CompKV + CompScore, 2048 cols) shared across all row + non-reserved holder blocks
         const auto compBlocks = [&] { return (Wide && Selected && scoring()) ? (flow::again(parked(frame.grid)) - roles().early - Jobs::kReserved) : stateBlocks(); };
@@ -1181,6 +1238,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
                             [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
                             [&](unsigned r, unsigned) { all.phase(r).arrive(States); });
+                        if (!compUnit() && !threadIdx.x) banks[0].discarded[247] = preNowNs();
                     }
                 }
             }
@@ -1391,36 +1449,33 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         }
                         put(frame.dealt, (parked(frame.dealt) + tasks0) % blocks());
                     }
+                    if (!worker() && !threadIdx.x) banks[0].discarded[248] = preNowNs();
                     put(frame.values, parked(frame.dealt));
 #pragma unroll 1
                     for (put(frame.row, 0u); now() < rows; put(frame.row, now() + rowWidth(now())))
                     {
-                        const unsigned gs = unsigned(plan().strip.groups), pvSlices = plan().strip.pv / gs, rw = rowWidth(now());
-                        const unsigned stask = turn(parked(frame.values));
-                        if (stask < pvSlices)
+                        const unsigned pvTotal = unsigned(plan().strip.pv), rw = rowWidth(now());
+                        const unsigned task = turn(parked(frame.values));
+                        put(frame.values, (parked(frame.values) + pvTotal) % blocks());
+                        if (task < pvTotal)
                         {
                             auto &bank = *reinterpret_cast<ValueBank *>(storage);
-                            const unsigned task0 = (stask & 7u) + 8u * gs * (stask >> 3);
                             awaitRows(plan(), now(), 0, plan().strip.live);
-                            stageValueRows<false, true, true>(sparseArgs.attention, all, now(), 0u, plan(), task0, 0, bank);
+                            stageValueRows<false, true, true>(sparseArgs.attention, all, now(), 0u, plan(), task, 0, bank);
 #pragma unroll 1
                             for (unsigned dr = 0; dr < rw; ++dr)
                             {
                                 const unsigned r = now() + dr;
+                                if (dr) __syncthreads();
                                 all.phase(r).await(Logits, plan().tasks(0));
-#pragma unroll 1
-                                for (unsigned g = 0; g < gs; ++g)
-                                {
-                                    if (dr || g) __syncthreads();
-                                    float m = 0.f, l = 0.f, o[4] = {};
-                                    multiplyValues(attentionOf(sparseArgs.attention, all[r]), plan(), task0 + 8u * g, 0, bank,
-                                        sparse::QKWave{all[r].attention, all[r].low, heads}, m, l, o, Results{banks[r].discarded, true});
-                                }
+                                float m = 0.f, l = 0.f, o[4] = {};
+                                multiplyValues(attentionOf(sparseArgs.attention, all[r]), plan(), task, 0, bank,
+                                    sparse::QKWave{all[r].attention, all[r].low, heads}, m, l, o, Results{banks[r].discarded, true});
                                 all.phase(r).arrive(Values);
                             }
                         }
-                        put(frame.values, (parked(frame.values) + pvSlices) % blocks());
                     }
+                    if (!worker() && !threadIdx.x) banks[0].discarded[249] = preNowNs();
                 }
                 else if constexpr (Wide && !Block)
                 {
@@ -1469,13 +1524,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             }
                             put(frame.dealt, (parked(frame.dealt) + tileJobs) % blocks());
                         }
-                        if (!wave()) put(frame.values, parked(frame.dealt));
+                        if (!worker() && !threadIdx.x) banks[0].discarded[248] = preNowNs();
+                        if (!wave()) put(frame.kept, parked(frame.dealt));
+                        put(frame.values, parked(frame.kept));
 #pragma unroll 1
                         for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
                         {
                             const unsigned gs = unsigned(plan().strip.groups), pvSlices = plan().strip.pv / gs;
-                            const unsigned sliceStride = (kValueBlocks + gs - 1u) / gs;
-                            const unsigned stask = turn(parked(frame.values) + now() * sliceStride);
+                            const unsigned stask = turn(parked(frame.values));
+                            put(frame.values, (parked(frame.values) + pvSlices) % blocks());
                             if (stask >= pvSlices || wave() >= plan().waves()) continue;
                             auto &bank = *reinterpret_cast<ValueBank *>(storage);
                             const unsigned task0 = (stask & 7u) + 8u * gs * (stask >> 3);
@@ -1496,6 +1553,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             all.phase(now()).arrive(Values);
                         }
                     }
+                    if (!worker() && !threadIdx.x) banks[0].discarded[249] = preNowNs();
                 }
                 else
                 {
@@ -1570,22 +1628,43 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     }
                 }
             }
-            // The output blocks load their panels now, so only the attention blocks merge: all of them, also those that took no keys and values.
+            // The output blocks load their panels now, so only attention blocks merge (preserving row-by-row OutputA pipelining).
+            // On Wide, each attention block merges a full 512-dim head at once (2x fewer atomics/expfs/barriers, 0-ULP).
             if (b() < roles().attention)
             {
-                const unsigned totalMerges = rows * halves;
-#pragma unroll 1
-                for (unsigned m = b(); m < totalMerges; m += roles().attention)
+                if constexpr (Wide)
                 {
-                    const unsigned r = m / halves, half = m % halves;
-                    const auto op = attentionOf(sparseArgs.attention, all[r]);
-                    AttentionPlan p(sparseArgs.attention, int(at(r)), sparseArgs.groups);
-                    if constexpr (Block) planBlock(p, Seats ? at(first(r)) : start(), Seats ? rowWidth(r) : rows);
-                    const float2 rotation = outputRotation(op, p.position, half);
-                    const unsigned pvArrivals = (Wide && (!Block || Seats)) ? (p.strip.pv / unsigned(p.strip.groups)) : p.strip.pv;
-                    all.phase(r).await(Values, unsigned(p.waves()) * pvArrivals);
-                    mergeHalf(op, p.chunks, half, rotation);
-                    all.phase(r).arrive(Merged);
+                    const unsigned totalHeads = rows * heads;
+#pragma unroll 1
+                    for (unsigned m = b(); m < totalHeads; m += roles().attention)
+                    {
+                        const unsigned r = m / heads, h = m % heads;
+                        const auto op = attentionOf(sparseArgs.attention, all[r]);
+                        AttentionPlan p(sparseArgs.attention, int(at(r)), sparseArgs.groups);
+                        if constexpr (Block) planBlock(p, Seats ? at(first(r)) : start(), Seats ? rowWidth(r) : rows);
+                        const float2 rotation = outputRotation(op, p.position, 1u);
+                        const unsigned pvArrivals = (!Block) ? (p.strip.pv / unsigned(p.strip.groups)) : p.strip.pv;
+                        all.phase(r).await(Values, unsigned(p.waves()) * pvArrivals);
+                        mergeFullHead(op, p.chunks, h, rotation);
+                        all.phase(r).arrive(Merged);
+                    }
+                    if (!b() && !threadIdx.x) banks[0].discarded[250] = preNowNs();
+                }
+                else
+                {
+                    const unsigned totalMerges = rows * halves;
+#pragma unroll 1
+                    for (unsigned m = b(); m < totalMerges; m += roles().attention)
+                    {
+                        const unsigned r = m / halves, half = m % halves;
+                        const auto op = attentionOf(sparseArgs.attention, all[r]);
+                        AttentionPlan p(sparseArgs.attention, int(at(r)), sparseArgs.groups);
+                        if constexpr (Block) planBlock(p, Seats ? at(first(r)) : start(), Seats ? rowWidth(r) : rows);
+                        const float2 rotation = outputRotation(op, p.position, half);
+                        all.phase(r).await(Values, unsigned(p.waves()) * p.strip.pv);
+                        mergeHalf(op, p.chunks, half, rotation);
+                        all.phase(r).arrive(Merged);
+                    }
                 }
             }
         }
@@ -1605,7 +1684,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
 #pragma unroll 1
                     for (unsigned r = r0; r < rows; r += RowsSchedule::kHolders)
                     {
-                        all.phase(r).await(Merged, halves);
+                        all.phase(r).await(Merged, heads);
                         publishStoredInputs(all[r].attention + (number() >> 6) * 4096u, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel);
                     }
                 }
@@ -1619,6 +1698,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             projectRows(all, block(), [](unsigned, const RowInputs::Arrival &) {},
                 [&](unsigned r, unsigned column, float y) { all[r].low[16u * number() + column] = y; }, panel);
             all.common().arrive(LowRank);
+            if constexpr (Wide)
+                if (!number() && !threadIdx.x) banks[0].discarded[251] = preNowNs();
         }
         // ---- the ring, behind its last reader: every row is merged before LowRank
         if (!Block && RowsSchedule::ringRow(roles(), b()) < (Wide ? kMaxRows : rows))
@@ -1681,6 +1762,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         if (own().count)
         {
             __syncthreads();
+            if constexpr (Wide)
+                if (!b() && !threadIdx.x) banks[0].discarded[252] = preNowNs();
             {
                 const auto *const codes = exact.outputB.codes + std::size_t(own().first) * 4096u;
                 if (b() < roles().attention) rows_panel::holdWide<4>(codes, 64u, panel);
@@ -1689,12 +1772,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             const auto block = [&] { return RowInputs::kOutputB + own().first / 128u; };
             if constexpr (Wide)
             {
-                if (const unsigned r0 = RowsSchedule::outputProducer(roles(), b()); r0 < kMaxRows && r0 < rows)
+                const unsigned blockStart = own().first & ~127u, halvesAt = 16u * roles().attention;
+                const unsigned fullInBlock = halvesAt <= blockStart ? 0u : min(128u, halvesAt - blockStart) / 16u;
+                const unsigned producers = fullInBlock + (128u - fullInBlock * 16u) / 8u;
+                if (const unsigned r0 = RowsSchedule::outputProducer(roles(), b()); r0 < producers && r0 < rows)
                 {
                     const unsigned exponent = held_panel::factor<4096>(exact.outputB, own().first);
                     all.common().await(LowRank, kOutputBlocks);
 #pragma unroll 1
-                    for (unsigned r = r0; r < rows; r += kMaxRows)
+                    for (unsigned r = r0; r < rows; r += producers)
                         publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel);
                 }
             }
@@ -1718,6 +1804,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         if (!b())
         {
+            if constexpr (Wide)
+                if (!threadIdx.x) banks[0].discarded[253] = preNowNs();
             all.phase(0).await(Opened, parked(frame.grid)); // Every block has read the launch numbers.
 #pragma unroll 1
             for (unsigned r = 0; r < rows; ++r) all.phase(r).close();

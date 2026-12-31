@@ -906,6 +906,49 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         }
         a.output[static_cast<std::size_t>(h) * 512 + d] = value;
     }
+    /** @brief Full-head merge (512 dims = 2 floats/thread): bit-exact to 2x mergeHalf with half the atomics/expfs/loop overhead. */
+    __device__ __forceinline__ void mergeFullHead(const SparseAttentionArgs &a, int chunks, unsigned h, float2 rotation)
+    {
+        constexpr int stride = 16 * (512 + 2);
+        const int si = int(h & 15u), d0 = threadIdx.x, d1 = 256 + threadIdx.x;
+        const float *base = a.partial + static_cast<std::size_t>(h >> 4) * kDeepSeekV4SparseAttentionChunks * stride;
+        float top[4], weight[4], p0[4], p1[4];
+#pragma unroll
+        for (int c = 0; c < kDeepSeekV4SparseAttentionChunks; ++c)
+        {
+            const float *p = base + (c < chunks ? c : 0) * stride;
+            top[c] = __uint_as_float(issueWord(p + si));
+            weight[c] = __uint_as_float(issueWord(p + 16 + si));
+            p0[c] = __uint_as_float(issueWord(p + 32 + si * 512 + d0));
+            p1[c] = __uint_as_float(issueWord(p + 32 + si * 512 + d1));
+        }
+        float m = -FLT_MAX;
+#pragma unroll
+        for (int c = 0; c < kDeepSeekV4SparseAttentionChunks; ++c)
+            if (c < chunks) m = fmaxf(m, top[c]);
+        float denom = 0.f, v0 = 0.f, v1 = 0.f;
+#pragma unroll
+        for (int c = 0; c < kDeepSeekV4SparseAttentionChunks; ++c)
+            if (c < chunks)
+            {
+                const float e = expf(top[c] - m);
+                denom += weight[c] * e;
+                v0 += p0[c] * e;
+                v1 += p1[c] * e;
+            }
+        v0 /= denom;
+        v1 /= denom;
+        if (d1 >= 448)
+        {
+            const float mate = __shfl_xor_sync(0xffffffffu, v1, 1);
+            const float x0 = (d1 & 1) ? mate : v1, x1 = (d1 & 1) ? v1 : mate;
+            const float y0 = fmaf(x0, rotation.x, -(x1 * rotation.y)), y1 = fmaf(x1, rotation.x, x0 * rotation.y);
+            v1 = (d1 & 1) ? y1 : y0;
+        }
+        float *const out = a.output + static_cast<std::size_t>(h) * 512;
+        out[d0] = v0;
+        out[d1] = v1;
+    }
 
     // ---------------------------------------------------------------------------------------------- work beside the critical path
     /** Jobs of single output blocks, see PreAttentionSchedule::firstJob(). */

@@ -646,6 +646,7 @@ namespace llaminar2
         // Stored as void* to avoid including nccl.h in public header
         RankOrderedPeerPushRequest rank_ordered_request_ = RankOrderedPeerPushRequest::Disabled;
         bool rank_ordered_push_selected_ = false;
+        std::size_t rank_ordered_bank_elements_ = 0;
         std::vector<RankOrderedNativeResources> rank_ordered_resources_;
         struct RankOrderedAttachment;
         std::unique_ptr<RankOrderedAttachment> rank_ordered_attachment_;

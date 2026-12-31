@@ -337,43 +337,64 @@ namespace
                     for (unsigned k = 0; k < 2; ++k)
                         held_columns::copy16(gs.router.weights[r] + (threadIdx.x + 256u * k) * 16u,
                             reinterpret_cast<const char *>(gate) + std::size_t(first + r) * 8192u + (threadIdx.x + 256u * k) * 16u);
-                held_columns::closeGroup();
-                if (r + 1u < kRowsPerRouter) held_columns::awaitAllBut<0>();
             }
+            held_columns::closeGroup();
         }
 
-        /** @brief High-ILP 1-row exact router scoring (parallelized across 2x86=172 router blocks on H100, 0-ULP). */
-        __device__ __forceinline__ void scoreRowGrouped(const PackedDecodePostArguments &a, unsigned first, Bank &memory, unsigned tag, GroupedScratch &gs)
+        /** @brief 2-row batched exact router scoring: reads held BF16 weights & gain ONCE per 2 rows (0 spills, 0-ULP). */
+        __device__ __forceinline__ void scoreRowsGrouped2(const PackedDecodePostArguments *table, unsigned first, Bank *banks,
+            unsigned r0, unsigned stride, unsigned totalRows, unsigned tag, GroupedScratch &gs)
         {
             const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-            const float inverse = residual::inverseRMS(a.read, memory.residual.square[t], gs.router.chains);
-            float sum[kRowsPerRouter] = {};
-#pragma unroll 4
+            const unsigned r1 = r0 + stride;
+            const bool has1 = r1 < totalRows;
+            const float inv0 = residual::inverseRMS(table[r0].read, banks[r0].residual.square[t], gs.router.chains);
+            const float inv1 = has1 ? residual::inverseRMS(table[r1].read, banks[r1].residual.square[t], gs.router.chains) : 0.f;
+            float s0[kRowsPerRouter] = {}, s1[kRowsPerRouter] = {};
+#pragma unroll 2
             for (unsigned j = 0; j < 16; ++j)
             {
                 const unsigned idx = t + 256u * j;
-                const float x = __ldg(memory.residual.collapsed + idx) * inverse * gs.router.gain[idx];
+                const float g = gs.router.gain[idx];
+                const float x0 = __ldg(banks[r0].residual.collapsed + idx) * inv0 * g;
+                const float x1 = has1 ? (__ldg(banks[r1].residual.collapsed + idx) * inv1 * g) : 0.f;
 #pragma unroll
                 for (unsigned r = 0; r < kRowsPerRouter; ++r)
-                    sum[r] += x * __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(gs.router.weights[r])[idx]);
+                {
+                    const float w = __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(gs.router.weights[r])[idx]);
+                    s0[r] += x0 * w;
+                    s1[r] += x1 * w;
+                }
             }
 #pragma unroll
             for (unsigned r = 0; r < kRowsPerRouter; ++r)
             {
-                float v = sum[r];
+                float v0 = s0[r], v1 = s1[r];
 #pragma unroll
-                for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
-                if (!lane) gs.router.chains[r * 8u + warp] = v;
+                for (int d = 16; d; d >>= 1)
+                {
+                    v0 += __shfl_down_sync(0xffffffffu, v0, d);
+                    v1 += __shfl_down_sync(0xffffffffu, v1, d);
+                }
+                if (!lane)
+                {
+                    gs.router.chains[r * 8u + warp] = v0;
+                    gs.router.chains[(kRowsPerRouter + r) * 8u + warp] = v1;
+                }
             }
             __syncthreads();
-            if (t < 32u)
+            if (t < 64u)
             {
-                const unsigned r = t >> 3, sub = t & 7u;
-                float v = r < kRowsPerRouter ? gs.router.chains[r * 8u + sub] : 0.f;
+                const unsigned slot = t >> 3, sub = t & 7u;
+                const bool valid = slot < 2u * kRowsPerRouter;
+                const bool second = slot >= kRowsPerRouter;
+                const unsigned r = second ? (slot - kRowsPerRouter) : slot;
+                float v = valid ? gs.router.chains[slot * 8u + sub] : 0.f;
                 v += __shfl_down_sync(0xffffffffu, v, 4, 8);
                 v += __shfl_down_sync(0xffffffffu, v, 2, 8);
                 v += __shfl_down_sync(0xffffffffu, v, 1, 8);
-                if (!sub && r < kRowsPerRouter && first + r < kExperts) flow::send(memory.logit + first + r, tag, v);
+                if (!sub && valid && (!second || has1) && first + r < kExperts)
+                    flow::send(banks[second ? r1 : r0].logit + first + r, tag, v);
             }
             __syncthreads();
         }
@@ -509,7 +530,7 @@ namespace
 #pragma unroll
                 for (auto &v : part) warpgroup_fence_operand(v);
                 warpgroup_arrive();
-#pragma unroll
+#pragma unroll 1
                 for (int j = 0; j < 4; ++j)
                 {
                     unsigned w[4];
@@ -619,8 +640,10 @@ namespace
             }
             __syncthreads();
             const unsigned numUnique = gs.plan.numUnique;
+            const unsigned chunkShift = (rows <= 12u && numUnique <= 8u) ? 2u : 3u;
+            const unsigned chunkCap = 1u << chunkShift;
             const unsigned lptCnt = t < numUnique ? gs.plan.cnt[gs.plan.lptExp[t]] : 0u;
-            const unsigned nChunks = (lptCnt + WideGroupScratch::kChunkRows - 1u) / WideGroupScratch::kChunkRows;
+            const unsigned nChunks = (lptCnt + chunkCap - 1u) >> chunkShift;
             unsigned numChunks = 0u;
             const unsigned chunkBase = blockExclScan256(nChunks, gs.plan.warpSum, numChunks);
             if (!t) plan->numChunks = numChunks;
@@ -631,9 +654,9 @@ namespace
                 const unsigned pBase = gs.plan.off[eid];
                 for (unsigned ci = 0; ci < nChunks; ++ci)
                 {
-                    const unsigned pIdx = pBase + ci * WideGroupScratch::kChunkRows;
-                    const unsigned rem = lptCnt - ci * WideGroupScratch::kChunkRows;
-                    const unsigned cnt = rem < WideGroupScratch::kChunkRows ? rem : WideGroupScratch::kChunkRows;
+                    const unsigned pIdx = pBase + ci * chunkCap;
+                    const unsigned rem = lptCnt - ci * chunkCap;
+                    const unsigned cnt = rem < chunkCap ? rem : chunkCap;
                     plan->chunkExpert[chunkBase + ci] = t;
                     plan->chunkCount[chunkBase + ci] = cnt;
 #pragma unroll
@@ -670,6 +693,7 @@ namespace
         {
             unsigned old;
             asm volatile("atom.add.release.gpu.u32 %0,[%1],%2;" : "=r"(old) : "l"(p), "r"(delta) : "memory");
+            (void)old;
         }
 
         /** @brief Streaming 128-bit weight packet load (512 B/warp in 1 LDG.E.128, evict-first for L2 activations). */
@@ -792,10 +816,9 @@ namespace
             }
         }
 
-        /** @brief Fine-grained 32-col Gate or fused Up+SwiGLU tile for c=2..8 using Hopper IMMA + prefetched payloads & exponents. */
-        template <bool IsUp>
-        __device__ __forceinline__ void gateOrUpTileGrouped(const PackedDecodePostArguments *table, const WideGroupScratch *plan,
-            const Pointers &mat, unsigned c, GroupedScratch &gs)
+        /** @brief Fine-grained 32-col Gate or Up tile for c=2..8 using Hopper INT8 Tensor-Core IMMA (Wave 3e exact, 0 spills). */
+        __device__ __forceinline__ void gateOrUpTileGrouped(const Pointers &mat, unsigned c, GroupedScratch &gs,
+            float (&outBuf)[WideGroupScratch::kChunkRows][32])
         {
             const Plane w = plane(mat);
             const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
@@ -810,14 +833,12 @@ namespace
                 const std::uint8_t *epCur = w.exponent + std::size_t(kBase) * kMiddlePitch + colBase;
                 unsigned w0L = loadWeightWordStream(wpCur + g * 4u + j);
                 unsigned w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
-                unsigned e0 = unsigned(__ldg(epCur + g)) | (unsigned(__ldg(epCur + g + 8u)) << 8);
 #pragma unroll 1
                 for (unsigned h = 0u; h < 8u; ++h)
                 {
                     const unsigned k = kBase + h;
                     const unsigned w1L = loadWeightWordStream(wpCur + (g + 16u) * 4u + j);
                     const unsigned w1H = loadWeightWordStream(wpCur + (g + 24u) * 4u + j);
-                    const unsigned e1 = unsigned(__ldg(epCur + g + 16u)) | (unsigned(__ldg(epCur + g + 24u)) << 8);
                     unsigned a0, a1, a2, a3;
                     int d[4];
                     ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0L, a0, a2);
@@ -826,20 +847,18 @@ namespace
                     {
                         const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
                         const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
-                        const float ws0L = mxWeightScale(e0 & 255u);
+                        const float ws0L = mxWeightScale(__ldg(epCur + g));
                         acc0[0] = foldBlockScaled(acc0[0], d[0], s0, ws0L);
                         acc0[1] = foldBlockScaled(acc0[1], d[1], s1, ws0L);
-                        const float ws0H = mxWeightScale(e0 >> 8);
+                        const float ws0H = mxWeightScale(__ldg(epCur + g + 8u));
                         acc0[2] = foldBlockScaled(acc0[2], d[2], s0, ws0H);
                         acc0[3] = foldBlockScaled(acc0[3], d[3], s1, ws0H);
                     }
                     if (h + 1u < 8u)
                     {
                         wpCur += kMiddlePitch * 4u;
-                        epCur += kMiddlePitch;
                         w0L = loadWeightWordStream(wpCur + g * 4u + j);
                         w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
-                        e0 = unsigned(__ldg(epCur + g)) | (unsigned(__ldg(epCur + g + 8u)) << 8);
                     }
                     ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1L, a0, a2);
                     ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1H, a1, a3);
@@ -847,13 +866,14 @@ namespace
                     {
                         const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
                         const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
-                        const float ws1L = mxWeightScale(e1 & 255u);
+                        const float ws1L = mxWeightScale(__ldg(epCur + g + 16u));
                         acc1[0] = foldBlockScaled(acc1[0], d[0], s0, ws1L);
                         acc1[1] = foldBlockScaled(acc1[1], d[1], s1, ws1L);
-                        const float ws1H = mxWeightScale(e1 >> 8);
+                        const float ws1H = mxWeightScale(__ldg(epCur + g + 24u));
                         acc1[2] = foldBlockScaled(acc1[2], d[2], s0, ws1H);
                         acc1[3] = foldBlockScaled(acc1[3], d[3], s1, ws1H);
                     }
+                    epCur += kMiddlePitch;
                 }
                 if (r0 < c)
                 {
@@ -872,25 +892,12 @@ namespace
                 __syncthreads();
                 if (const unsigned rw = t >> 5; rw < c)
                 {
-                    auto &buf = IsUp ? gs.gu.up : gs.gu.gate;
-                    float v = half ? buf[rw][lane] : 0.f;
+                    float v = half ? outBuf[rw][lane] : 0.f;
 #pragma unroll
                     for (unsigned p = 0u; p < 8u; ++p) v = ::moe_accumulate_rn(v, gs.gu.part[rw][p][lane]);
-                    if constexpr (IsUp)
-                    {
-                        if (half)
-                        {
-                            const unsigned cj = parkedU32(gs.job);
-                            const unsigned pair = plan->chunkPairs[cj >> 5][rw];
-                            const auto &ro = table[pair >> 3].experts.routed;
-                            const std::size_t off = std::size_t(pair & 7u) * 1024u + (cj & 31u) * 32u;
-                            rank_experts::publishExpertDecodeSwiGLUK32(gs.gu.gate[rw][lane], v, ro.codes + off, ro.scales + off / 32u, int(lane), ro.operandLimit);
-                        }
-                        else buf[rw][lane] = v;
-                    }
-                    else buf[rw][lane] = v;
+                    outBuf[rw][lane] = v;
                 }
-                if (!IsUp || !half) __syncthreads();
+                __syncthreads();
             }
         }
 
@@ -1097,8 +1104,8 @@ namespace
                 const unsigned firstExp = (team ? (bb - kRouter2Start) : (bb - Rows::kFirstRouter)) * kRowsPerRouter;
                 p.await(Hidden, residual::kWorkers * totalRows);
 #pragma unroll 1
-                for (unsigned r = team; r < totalRows; r += stride)
-                    scoreRowGrouped(table[r], firstExp, banks[r], curTag, gs);
+                for (unsigned r = team; r < totalRows; r += stride * 2u)
+                    scoreRowsGrouped2(table, firstExp, banks, r, stride, totalRows, curTag, gs);
             }
 
             // ---- Rankers (24 parallel blocks on H100: 6 base + 18 extra -> 1 block per row at rows=24!)
@@ -1288,20 +1295,29 @@ namespace
                         __syncthreads();
                     }
                     {
-                        const unsigned c = plan->chunkCount[parkedU32(gs.job) >> 5];
-                        if (c == 1u)
+                        if (plan->chunkCount[parkedU32(gs.job) >> 5] == 1u)
                         {
                             gateAndUpSwiGLU1(table, plan, gs);
                         }
                         else
                         {
+                            const unsigned c = plan->chunkCount[parkedU32(gs.job) >> 5];
                             {
                                 const unsigned u = plan->chunkExpert[parkedU32(gs.job) >> 5];
-                                gateOrUpTileGrouped<false>(table, plan, Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]}, c, gs);
+                                gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]}, c, gs, gs.gu.gate);
                             }
                             {
                                 const unsigned u = plan->chunkExpert[parkedU32(gs.job) >> 5];
-                                gateOrUpTileGrouped<true>(table, plan, Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]}, c, gs);
+                                gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]}, c, gs, gs.gu.up);
+                            }
+                            if (const unsigned rw = t >> 5, lane = t & 31u; rw < c)
+                            {
+                                const unsigned cj = parkedU32(gs.job);
+                                const unsigned pair = plan->chunkPairs[cj >> 5][rw];
+                                const auto &ro = table[pair >> 3].experts.routed;
+                                const std::size_t off = std::size_t(pair & 7u) * 1024u + (cj & 31u) * 32u;
+                                rank_experts::publishExpertDecodeSwiGLUK32(gs.gu.gate[rw][lane], gs.gu.up[rw][lane],
+                                    ro.codes + off, ro.scales + off / 32u, int(lane), ro.operandLimit);
                             }
                         }
                         __syncthreads();
