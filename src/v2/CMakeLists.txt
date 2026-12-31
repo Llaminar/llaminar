@@ -2444,6 +2444,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek41/DeepSeekV41MemoryGeometry.cpp
     models/deepseek41/DeepSeekV41BufferLayout.cpp
     models/deepseek41/DeepSeekV41AuxiliaryState.cpp
+    models/deepseek41/DeepSeekV41EngramLookup.cpp
     models/deepseek4/DeepSeekV4DrafterManifest.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.cpp
     models/deepseek4/DeepSeekV4DrafterHalfLoad.cpp
