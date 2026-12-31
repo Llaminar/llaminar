@@ -27,6 +27,7 @@
 #include "mocks/MockTokenizer.h"
 #include "utils/Logger.h"
 #include "utils/DebugEnv.h"
+#include "utils/ToolCallParser.h"
 #include "nlohmann/json.hpp"
 
 #include <ctime>
@@ -6391,4 +6392,169 @@ TEST_F(Test__ChatCompletionHandler, MalformedToolCallRetrySetupFailureFallsBackV
         EXPECT_EQ(content, bad_call);
         EXPECT_EQ(handler->runtimeStats()["requests"]["completed"], 1);
     }
+}
+
+TEST_F(Test__ChatCompletionHandler, ParseRequest_SplitsMergedMultiStepToolCallsForPrefixCache)
+{
+    auto handler = makeHandler();
+    const std::string body = R"({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "Inspect and patch main.cpp"},
+            {
+                "role": "assistant",
+                "content": "Final summary after tools.",
+                "reasoning_content": "Step 2 thought",
+                "tool_calls": [
+                    {"id": "call_0123456789abcdef_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.cpp\"}"}},
+                    {"id": "call_0123456789abcdef_2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"b.cpp\"}"}},
+                    {"id": "call_fedcba9876543210_1", "type": "function", "function": {"name": "edit", "arguments": "{\"path\":\"a.cpp\"}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_0123456789abcdef_1", "content": "contents-a"},
+            {"role": "tool", "tool_call_id": "call_0123456789abcdef_2", "content": "contents-b"},
+            {"role": "tool", "tool_call_id": "call_fedcba9876543210_1", "content": "patched-a"},
+            {"role": "user", "content": "Now run tests."}
+        ]
+    })";
+
+    ChatCompletionResponse error_out;
+    auto parsed = handler->parseRequest(body, error_out);
+    ASSERT_TRUE(parsed.has_value()) << error_out.json_body;
+
+    // Expected order: user, asst(step0: 2 calls), tool(a), tool(b), asst(step1: 1 call + reasoning),
+    // tool(patched), closing asst(content), user.
+    ASSERT_EQ(parsed->messages.size(), 8u);
+    EXPECT_EQ(parsed->messages[0].role, "user");
+    EXPECT_EQ(parsed->messages[1].role, "assistant");
+    EXPECT_EQ(parsed->messages[1].tool_calls.size(), 2u);
+    EXPECT_TRUE(parsed->messages[1].content.empty());
+    EXPECT_FALSE(parsed->messages[1].reasoning_content.has_value());
+    EXPECT_EQ(parsed->messages[2].role, "tool");
+    EXPECT_EQ(parsed->messages[2].tool_call_id, "call_0123456789abcdef_1");
+    EXPECT_EQ(parsed->messages[3].role, "tool");
+    EXPECT_EQ(parsed->messages[3].tool_call_id, "call_0123456789abcdef_2");
+    EXPECT_EQ(parsed->messages[4].role, "assistant");
+    EXPECT_EQ(parsed->messages[4].tool_calls.size(), 1u);
+    EXPECT_EQ(parsed->messages[4].reasoning_content, "Step 2 thought");
+    EXPECT_EQ(parsed->messages[5].role, "tool");
+    EXPECT_EQ(parsed->messages[5].tool_call_id, "call_fedcba9876543210_1");
+    EXPECT_EQ(parsed->messages[6].role, "assistant");
+    EXPECT_EQ(parsed->messages[6].content, "Final summary after tools.");
+    EXPECT_EQ(parsed->messages[7].role, "user");
+    EXPECT_EQ(parsed->messages[7].content, "Now run tests.");
+}
+
+TEST_F(Test__ChatCompletionHandler, ParseRequest_LeavesForeignOrInterleavedToolCallsUntouched)
+{
+    auto handler = makeHandler();
+    // Foreign IDs (not matching call_<16-hex>_<n>) must pass through verbatim.
+    const std::string foreign_body = R"({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_foreign_1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_foreign_2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_foreign_1", "content": "1"},
+            {"role": "tool", "tool_call_id": "call_foreign_2", "content": "2"}
+        ]
+    })";
+    ChatCompletionResponse err1;
+    auto parsed1 = handler->parseRequest(foreign_body, err1);
+    ASSERT_TRUE(parsed1.has_value()) << err1.json_body;
+    ASSERT_EQ(parsed1->messages.size(), 4u);
+    EXPECT_EQ(parsed1->messages[1].tool_calls.size(), 2u);
+
+    // Non-contiguous repeated step marker must pass through verbatim.
+    const std::string interleaved_body = R"({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_0123456789abcdef_1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_fedcba9876543210_1", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                    {"id": "call_0123456789abcdef_2", "type": "function", "function": {"name": "c", "arguments": "{}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_0123456789abcdef_1", "content": "1"},
+            {"role": "tool", "tool_call_id": "call_fedcba9876543210_1", "content": "2"},
+            {"role": "tool", "tool_call_id": "call_0123456789abcdef_2", "content": "3"}
+        ]
+    })";
+    ChatCompletionResponse err2;
+    auto parsed2 = handler->parseRequest(interleaved_body, err2);
+    ASSERT_TRUE(parsed2.has_value()) << err2.json_body;
+    ASSERT_EQ(parsed2->messages.size(), 5u);
+    EXPECT_EQ(parsed2->messages[1].tool_calls.size(), 3u);
+
+    // Multi-step assistant message with no following tool results must not split
+    // into consecutive assistant messages.
+    const std::string orphan_body = R"({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_0123456789abcdef_1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_fedcba9876543210_1", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]
+            }
+        ]
+    })";
+    ChatCompletionResponse err3;
+    auto parsed3 = handler->parseRequest(orphan_body, err3);
+    ASSERT_TRUE(parsed3.has_value()) << err3.json_body;
+    ASSERT_EQ(parsed3->messages.size(), 2u);
+    EXPECT_EQ(parsed3->messages[1].tool_calls.size(), 2u);
+}
+
+TEST_F(Test__ChatCompletionHandler, HandleRequest_EmitsSharedStepMarkerAcrossCallsInOneResponse)
+{
+    auto handler = makeHandler();
+    const std::string model_output =
+        "<tool_call>\n{\"name\":\"a\",\"arguments\":{}}\n</tool_call>"
+        "<tool_call>\n{\"name\":\"b\",\"arguments\":{}}\n</tool_call>";
+
+    ON_CALL(*tokenizer_, encodeChat(_, _, _)).WillByDefault(Return(std::vector<int>{1, 2, 3}));
+    ON_CALL(*runner_, prefill(_)).WillByDefault(Return(true));
+    ON_CALL(*tokenizer_, is_stop_token(_)).WillByDefault(Return(false));
+    ON_CALL(*runner_, getToolCallFormat()).WillByDefault(Return(ToolCallFormat::HERMES_2_PRO));
+    int idx = 0;
+    EXPECT_CALL(*runner_, decodeStep()).WillRepeatedly(Invoke([&]() -> GenerationResult {
+        return (idx < static_cast<int>(model_output.size())) ? makeToken(100 + idx++) : makeToken(0, true);
+    }));
+    ON_CALL(*tokenizer_, decode_token(_)).WillByDefault(Invoke([&](int t) -> std::string {
+        const int off = t - 100;
+        return (off >= 0 && off < static_cast<int>(model_output.size())) ? std::string(1, model_output[off]) : "";
+    }));
+
+    ChatCompletionRequest req;
+    req.messages = {ChatMessage("user", "Run both tools")};
+    req.max_tokens = 256;
+    req.tools = json::parse(R"([
+        {"type":"function","function":{"name":"a"}},
+        {"type":"function","function":{"name":"b"}}
+    ])");
+
+    const auto resp = handler->handleRequest(req);
+    ASSERT_TRUE(resp.ok);
+    const auto calls = json::parse(resp.json_body)["choices"][0]["message"]["tool_calls"];
+    ASSERT_EQ(calls.size(), 2u);
+    const auto m0 = extractToolCallStepMarker(calls[0]["id"].get<std::string>());
+    const auto m1 = extractToolCallStepMarker(calls[1]["id"].get<std::string>());
+    ASSERT_TRUE(m0.has_value());
+    ASSERT_TRUE(m1.has_value());
+    EXPECT_EQ(*m0, *m1);
+    EXPECT_NE(calls[0]["id"], calls[1]["id"]);
 }

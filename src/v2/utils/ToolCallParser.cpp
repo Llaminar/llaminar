@@ -1260,6 +1260,7 @@ namespace llaminar2
             if (!name.empty() && !parsed.is_discarded() && parsed.is_object())
             {
                 ToolCall call;
+                call.id_from_model = !call_id.empty();
                 call.id = call_id.empty() ? generateToolCallId() : call_id;
                 call.name = std::move(name);
                 call.arguments = parsed.dump();
@@ -1648,6 +1649,51 @@ namespace llaminar2
         std::ostringstream ss;
         ss << "call_" << std::hex << std::setfill('0') << std::setw(12) << val;
         return ss.str();
+    }
+
+    std::string generateToolCallStepMarker()
+    {
+        static thread_local std::mt19937_64 gen{std::random_device{}()};
+        std::uniform_int_distribution<uint64_t> dist;
+        const uint64_t val = dist(gen);
+
+        std::ostringstream ss;
+        ss << std::hex << std::setfill('0') << std::setw(16) << val;
+        return ss.str();
+    }
+
+    std::string makeStepScopedToolCallId(std::string_view step_marker, size_t ordinal)
+    {
+        std::string out;
+        out.reserve(5 + step_marker.size() + 1 + 20);
+        out.append("call_");
+        out.append(step_marker);
+        out.push_back('_');
+        out.append(std::to_string(ordinal));
+        return out;
+    }
+
+    std::optional<std::string_view> extractToolCallStepMarker(std::string_view call_id)
+    {
+        // Expected grammar: "call_" + 16 lowercase hex digits + "_" + 1+ ASCII digits.
+        if (call_id.size() < 23 || call_id.substr(0, 5) != "call_" || call_id[21] != '_')
+            return std::nullopt;
+        const std::string_view marker = call_id.substr(5, 16);
+        for (char c : marker)
+        {
+            const bool is_lower_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!is_lower_hex)
+                return std::nullopt;
+        }
+        const std::string_view suffix = call_id.substr(22);
+        if (suffix.empty())
+            return std::nullopt;
+        for (char c : suffix)
+        {
+            if (c < '0' || c > '9')
+                return std::nullopt;
+        }
+        return marker;
     }
 
     nlohmann::json toolCallToJson(const ToolCall &tc)

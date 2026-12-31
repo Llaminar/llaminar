@@ -546,3 +546,49 @@ TEST_F(Test__CPUEmbeddingGroupedVerifier, NativeQ6KAndQ4KAdversarialScalesPreser
     requireOriginalEmbeddingRows<BF16Tensor>(*wide_source);
     requireOriginalEmbeddingRows<Q8_1Tensor>(*wide_source);
 }
+
+/** @test Parallel prefill-sized batches (>= 64 rows) match serial M=1 bit-for-bit across formats. */
+TEST_F(Test__CPUEmbeddingGroupedVerifier, ParallelPrefillRowBatchMatchesSerialDecodeBytes)
+{
+    constexpr int kVocab = 384;
+    constexpr int kDim = 256;
+    constexpr int kRows = 257; // Exercises OpenMP parallel path (> kParallelEmbeddingMinRows) + odd tail.
+
+    std::vector<int> tokens(kRows);
+    for (int i = 0; i < kRows; ++i)
+        tokens[i] = (i * 37 + 11) % kVocab;
+
+    auto verifyBitExact = [&](TensorBase &table, const char *label)
+    {
+        auto checkFormat = [&]<typename OutputT>(const char *out_label)
+        {
+            CPUEmbeddingKernelT<OutputT> kernel;
+            OutputT batch_out({static_cast<size_t>(kRows), static_cast<size_t>(kDim)});
+            OutputT serial_out({static_cast<size_t>(kRows), static_cast<size_t>(kDim)});
+            ASSERT_TRUE(kernel.apply_tensor(&table, tokens.data(), kRows, kDim, &batch_out));
+            const size_t row_bytes = serial_out.size_bytes() / static_cast<size_t>(kRows);
+            for (int r = 0; r < kRows; ++r)
+            {
+                OutputT one_row({1, static_cast<size_t>(kDim)});
+                ASSERT_TRUE(kernel.apply_tensor(&table, &tokens[r], 1, kDim, &one_row));
+                std::memcpy(static_cast<uint8_t *>(serial_out.raw_mutable_data()) + static_cast<size_t>(r) * row_bytes,
+                            one_row.raw_data(), row_bytes);
+            }
+            expectByteExact(batch_out.raw_data(), serial_out.raw_data(), batch_out.size_bytes(),
+                            std::string(label) + "->" + out_label);
+        };
+        checkFormat.template operator()<FP32Tensor>("FP32");
+        checkFormat.template operator()<BF16Tensor>("BF16");
+        checkFormat.template operator()<FP16Tensor>("FP16");
+        checkFormat.template operator()<Q8_1Tensor>("Q8_1");
+    };
+
+    auto fp32_table = TestTensorFactory::createFP32Random({kVocab, kDim}, 101);
+    auto bf16_table = TestTensorFactory::createBF16Random({kVocab, kDim}, 102);
+    auto q8_0_table = TestTensorFactory::createQ8_0Random({kVocab, kDim}, 103);
+    auto q6_k_table = TestTensorFactory::createQ6_KRandom({kVocab, kDim}, 104);
+    verifyBitExact(*fp32_table, "FP32");
+    verifyBitExact(*bf16_table, "BF16");
+    verifyBitExact(*q8_0_table, "Q8_0");
+    verifyBitExact(*q6_k_table, "Q6_K");
+}

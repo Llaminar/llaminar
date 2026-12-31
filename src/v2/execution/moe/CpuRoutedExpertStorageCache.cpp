@@ -46,6 +46,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <linux/magic.h>
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#endif
 
 namespace llaminar2
 {
@@ -1764,6 +1770,24 @@ struct CpuRoutedExpertStorageCache::Impl final
             }
             if (used_direct)
                 any_direct = true;
+#if defined(__linux__)
+            {
+                struct statfs fs_info{};
+                if (::fstatfs(fd, &fs_info) == 0 &&
+                    static_cast<unsigned long>(fs_info.f_type) == static_cast<unsigned long>(BTRFS_SUPER_MAGIC))
+                {
+                    int inode_flags = 0;
+                    if (::ioctl(fd, FS_IOC_GETFLAGS, &inode_flags) == 0 &&
+                        (inode_flags & FS_NOCOW_FL) == 0)
+                    {
+                        LOG_WARN("[MoEStorageCache] GGUF shard '" << path
+                                 << "' sits on btrfs with data checksums enabled; per-4KiB checksum "
+                                    "verification can cap random NVMe reads by ~2.5x. Consider placing "
+                                    "SSD-streamed shards in a 'chattr +C' (nodatasum) directory.");
+                    }
+                }
+            }
+#endif
             open_files[path] = OpenShardFile{.fd = fd, .direct_io = used_direct};
         }
         direct_io_active = any_direct;
