@@ -1244,7 +1244,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 bool ready = false;
                 // Full tiles of raw keys need no shortlist. The last key blocks, which have no selected tile, finish them while it is being made.
                 const unsigned rawJobs = Selected ? min(unsigned(plan.strip.raw / 16 * plan.strip.groups), kRawBlocks) : 0u;
-                bool raw = b >= keyBlocks - kRawBlocks && b - (keyBlocks - kRawBlocks) < rawJobs;
+                bool raw = false;
+                if constexpr (Selected) raw = b >= keyBlocks - kRawBlocks && b - (keyBlocks - kRawBlocks) < rawJobs;
                 // The leader of the shortlist is the last key block that is free for a tile with selected rows. It takes the last place, which stays
                 // empty unless every other key block has such a tile.
                 const unsigned place = Selected ? (b ? b - 1u : keyBlocks - 1u) : b;

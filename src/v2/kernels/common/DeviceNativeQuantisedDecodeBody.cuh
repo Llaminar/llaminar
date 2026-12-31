@@ -579,6 +579,7 @@
 #endif
     }
 
+#if !defined(LLAMINAR_DECODE_IQ_GRID_LOOKUPS_PROVIDED)
     template <uint8_t CODEBOOK_ID>
     __device__ __forceinline__ uint32_t iq3_grid_lookup(int idx)
     {
@@ -637,6 +638,7 @@
         return d_iq1s_grid[idx];
 #endif
     }
+#endif
 
     // No extra source means the enclosing decoder's original grid owner.
     // The body is also included as the member functions of the paired Q8

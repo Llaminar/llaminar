@@ -136,13 +136,13 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
     source.banks[0].expert_count = experts;
     source.prefill_route_capacity = topK;
     source.route_participant_ids = owners.data;
-    std::vector<decltype(format.create({intermediate, width}, 0u))> sources;
+    std::vector<decltype(format.create({std::size_t(intermediate), std::size_t(width)}, 0u))> sources;
     std::vector<llaminar2::TensorBase *> views;
     for (int i = 0; i <= experts; ++i)
     {
-        sources.push_back(format.create({intermediate, width}, 9281u + 3u * i));
-        sources.push_back(format.create({intermediate, width}, 9282u + 3u * i));
-        sources.push_back(format.create({width, intermediate}, 9283u + 3u * i));
+        sources.push_back(format.create({std::size_t(intermediate), std::size_t(width)}, 9281u + 3u * i));
+        sources.push_back(format.create({std::size_t(intermediate), std::size_t(width)}, 9282u + 3u * i));
+        sources.push_back(format.create({std::size_t(width), std::size_t(intermediate)}, 9283u + 3u * i));
     }
     for (const auto &w : sources) views.push_back(w.get());
     auto originalWeights = llaminar2::test::makeGpuPreparedGemmBatch(views, device, "dsv4.qfn.decode.post");
@@ -282,10 +282,10 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             std::get<backend::FloatingDecodeRoutedExpertWorkspace>(foreign.routedScratch).gateScratch = span(routedGate).first(1);
         else
             std::get<backend::PackedDecodeExpertWorkspace>(foreign.routedScratch).codes = span(swigluCodes).first(intermediate);
-        EXPECT_THROW(backend::PackedDecodePostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        EXPECT_THROW((void)backend::PackedDecodePostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
         foreign = binding;
         foreign.canonical = span(canonical).subspan(1, topK * width);
-        EXPECT_THROW(backend::PackedDecodePostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        EXPECT_THROW((void)backend::PackedDecodePostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
         const auto post = backend::PackedDecodePostAttentionProgram::prepare(device, binding, generation,
             llaminar2::NativeCoResidencyReservation::reserveProcessors(1u));
         EXPECT_THROW(post.record(stream_, generation + 1u), std::logic_error);

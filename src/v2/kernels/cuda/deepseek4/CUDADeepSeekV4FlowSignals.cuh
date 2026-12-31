@@ -22,7 +22,7 @@ namespace llaminar2::deepseek4::cuda::flow
     // The orderings that cooperative_groups uses for its grid barrier.
     __device__ __forceinline__ void addRelease(std::uint32_t *p)
     {
-        unsigned old;
+        [[maybe_unused]] unsigned old;
         asm volatile("atom.add.release.gpu.u32 %0,[%1],1;" : "=r"(old) : "l"(p) : "memory");
     }
     __device__ __forceinline__ unsigned loadAcquire(const std::uint32_t *p)
@@ -126,7 +126,7 @@ namespace llaminar2::deepseek4::cuda::flow
          */
         __device__ __forceinline__ void hint(unsigned event) const
         {
-            unsigned old;
+            [[maybe_unused]] unsigned old;
             asm volatile("atom.add.relaxed.gpu.u32 %0,[%1],1;" : "=r"(old) : "l"(counter(event)) : "memory");
         }
         /** @brief Continue after @p count arrivals, with all their writes visible to the whole block. */

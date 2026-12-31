@@ -221,7 +221,7 @@ void DeepSeekV4CUDAKernels::replayHopperPrefillIngress(llaminar2::cuda::Floating
     DeviceBuffer<std::uint16_t> planes(words + 128u);
     backend::PrefillIngressBinding binding{.rows=llaminar2::DeviceRowRange::deviceCounted(M,count.data+1),.operators=inv,
         .queryArithmetic=PrefillQueryArithmetic::CountedDenseTensorParallel};
-    EXPECT_THROW(backend::PrefillIngressProgram::prepare(device,binding,3u),std::invalid_argument);
+    EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device,binding,3u),std::invalid_argument);
     binding.splitPlanes={planes.data,words-1u};
     EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device,binding,3u),std::invalid_argument);
     binding.splitPlanes={planes.data,words};

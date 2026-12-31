@@ -93,7 +93,8 @@ namespace llaminar2::test
         deepseek4::IndexerArithmetic mode = deepseek4::IndexerArithmetic::Exact);
 }
 
-namespace
+// Named, not anonymous: the included replays define classes with members of these types.
+namespace deepseek4_kernels_test
 {
 #define CUDA_OK(expr) ASSERT_EQ((expr), cudaSuccess) << #expr
 
@@ -146,6 +147,8 @@ std::array<double, 2> warmAndColdMicroseconds(cudaStream_t stream, const Launch 
     const double warm = mean(false, true), both = mean(true, true), fills = mean(true, false);
     return {warm, both - fills};
 }
+} // namespace deepseek4_kernels_test
+using namespace deepseek4_kernels_test;
 
 class DeepSeekV4CUDAKernels : public ::testing::Test
 {
@@ -299,7 +302,6 @@ protected:
     cudaStream_t stream_ = nullptr;
     std::unique_ptr<IDeepSeekV4Kernels> cpu_, gpu_;
 };
-} // namespace
 
 TEST_F(DeepSeekV4CUDAKernels, QATPostOperationsAreByteExact)
 {

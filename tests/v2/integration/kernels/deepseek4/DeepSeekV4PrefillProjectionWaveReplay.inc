@@ -51,19 +51,19 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillProjectionWaveReplay)
         // Q8_0 admits a single K32 block in the last K64 tile. Its direct
         // copy must not read the nonexistent second payload or scale plane.
         const int k = format.device_execution_codebook_id == 19u ? q8TailK : canonicalK;
-        auto source = format.create({n,k}, 91711u);
+        auto source = format.create({n, std::size_t(k)}, 91711u);
         auto prepared = prepared_test::makeGpuPreparedGemm(source.get(), device, std::string("dsv4.qfn.prefill.wave.") + format.label);
         llaminar2::DeviceNativeQuantisedMatrixDesc weights;
         ASSERT_TRUE(prepared.kernel->inspectPreparedNativeQuantisedMatrixDesc(weights));
         ASSERT_EQ(weights.codebook_id, format.device_execution_codebook_id);
         const auto live = DeviceRowRange::deviceCounted(capacity, count.data + 1);
-        EXPECT_THROW(backend::ResidentBK64WaveProgram::prepare(device, live, weights, input.data, output.data + 1,
-            {codes.data + 1, capacity * k}, {scales.data + 1, packedBlocks}, generation), std::invalid_argument);
-        EXPECT_THROW(backend::ResidentBK64WaveProgram::prepare(device, live.slice(1, capacity - 1),
-            weights, input.data, output.data + 1, {codes.data + 16, capacity * k},
+        EXPECT_THROW((void)backend::ResidentBK64WaveProgram::prepare(device, live, weights, input.data, output.data + 1,
+            {codes.data + 1, std::size_t(capacity * k)}, {scales.data + 1, packedBlocks}, generation), std::invalid_argument);
+        EXPECT_THROW((void)backend::ResidentBK64WaveProgram::prepare(device, live.slice(1, capacity - 1),
+            weights, input.data, output.data + 1, {codes.data + 16, std::size_t(capacity * k)},
             {scales.data + 1, packedBlocks}, generation), std::invalid_argument);
         const auto wave = backend::ResidentBK64WaveProgram::prepare(device, live, weights, input.data, output.data + 1,
-            {codes.data + 16, capacity * k}, {scales.data + 1, packedBlocks}, generation);
+            {codes.data + 16, std::size_t(capacity * k)}, {scales.data + 1, packedBlocks}, generation);
         EXPECT_THROW(wave.record(stream_, generation + 1u), std::invalid_argument);
         llaminar2::CUDAGraphCapture capture(stream_, ordinal);
         ASSERT_TRUE(capture.beginCapture());

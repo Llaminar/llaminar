@@ -865,6 +865,8 @@ namespace llaminar2::cpu::native_quantised
         throw std::logic_error("Invalid NativeQuantised AVX2 nibble dot domain");
     }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wignored-attributes" // A vector type as template argument keeps its size and alignment here.
     /** @brief Decode nibble factors in the caller's registers, without a hidden result buffer.
      * @tparam Domain Admitted nibble family which determines the possible factor layouts.
      * @param packed Prepared nibble matrix owning the source factor representation.
@@ -905,6 +907,7 @@ namespace llaminar2::cpu::native_quantised
                         reinterpret_cast<const __m128i *>(scale + 64))) : _mm256_setzero_ps()};
         }
     }
+#pragma GCC diagnostic pop
 
     static_assert(native_quantised_formats::Q4_K.codebook_id == native_quantised_formats::Q4_1.codebook_id);
     static_assert(native_quantised_formats::IQ4_XS.codebook_id == native_quantised_formats::IQ4_NL.codebook_id);

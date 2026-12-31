@@ -222,7 +222,7 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
             binding.priorTape = backend::DSparkHCTape{{tape.data, tape.count}, kept, tapeLayers, tapeOrdinal};
             auto foreignPrior = binding;
             foreignPrior.priorFFN->write.extent.liveRows = count.data;
-            EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreignPrior, 9u), std::invalid_argument);
+            EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, foreignPrior, 9u), std::invalid_argument);
         }
         std::optional<CompactArchive> compressedReference, indexerReference;
         if (compressed) binding.compressedAttention = bindArchive(*compressed, *inv.compressor);
@@ -243,26 +243,26 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
         }
         auto foreign = binding;
         foreign.operators.rawFinish.extent.liveRows = count.data;
-        EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
+        EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
         if (inv.indexer)
         {
             foreign = binding;
             foreign.operators.indexer->queryFinish.headDim = 96;
             foreign.operators.indexer->query.columns = idxHeads * 96;
-            EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
+            EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
         }
         if (compressed)
         {
             foreign = binding;
             ++foreign.compressedAttention->stateKV;
-            EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
+            EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
         }
         // Replay the same archived state through the physically reserved
         // competitive ingress case as well as the unreserved W/HCA cases.
         const auto reserve = ratio == 4
             ? llaminar2::NativeCoResidencyReservation::reserveProcessors(1u)
             : llaminar2::NativeCoResidencyReservation::none();
-        EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, binding, 9u,
+        EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, binding, 9u,
             llaminar2::NativeCoResidencyReservation::reserveProcessors(~0u)), std::invalid_argument);
         const auto candidateProgram = backend::PrefillIngressProgram::prepare(device, binding, 9u, reserve);
         llaminar2::CUDAGraphCapture candidate(stream_, ordinal);

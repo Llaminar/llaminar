@@ -287,7 +287,7 @@
                         const int32_t low_dot = kStreamContributions
                             ? streamed_dots[element * kStreamThreads + stream_lane]
                             : dot_lo[element];
-                        int32_t high_dot = 0;
+                        [[maybe_unused]] int32_t high_dot = 0;
                         if constexpr (kStreamContributions && CodebookId == 13)
                             high_dot = element < 2
                                 ? reinterpret_cast<const int32_t *>(shared_b)[element * 32 + lane]

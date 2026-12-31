@@ -139,9 +139,10 @@ namespace llaminar2::cuda::moe
         return device_native_quantised_contract::singleScaleBlock(lo + hi, weight_scale, activation_scale);
     }
 
-    /** @brief General all-23-codebook HC Down partition fold. */
+    /** @brief General all-23-codebook HC Down partition fold. A template: only its callers need the IQ grid tables. */
+    template <class Prefix>
     __device__ __forceinline__ float retainedHCDownPartialGeneral(
-        const RetainedHCPrefix& prefix, int column, int partition)
+        const Prefix& prefix, int column, int partition)
     {
         const auto& down = prefix.down;
         const int first = partition * prefix.down_partitions.blocks_per_partition;
@@ -159,9 +160,10 @@ namespace llaminar2::cuda::moe
         return sum;
     }
 
-    /** @brief General all-23-codebook HC Up dual-term column fold. */
+    /** @brief General all-23-codebook HC Up dual-term column fold. A template: only its callers need the IQ grid tables. */
+    template <class Correction>
     __device__ __forceinline__ float retainedHCUpColumnGeneral(
-        const GPUQ8ResidualCorrectionArgs& up, int column)
+        const Correction& up, int column)
     {
         const auto& weight = up.weights;
         float primary = 0.0f;

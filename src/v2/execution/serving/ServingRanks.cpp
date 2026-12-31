@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 
@@ -260,6 +261,7 @@ auto ServingRankLeader::everywhere(std::int32_t kind, std::vector<std::int32_t> 
     catch (const std::exception &error)
     {
         link_.abandon(std::string(name(kind)) + ": " + error.what());
+        std::terminate(); // GCC does not see [[noreturn]] through the virtual call.
     }
 }
 

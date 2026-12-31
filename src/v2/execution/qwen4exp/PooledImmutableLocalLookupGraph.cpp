@@ -262,8 +262,8 @@ PooledImmutableLookupGraphEndpoints appendPooledImmutablePLELookupGraph(ComputeG
         throw std::invalid_argument("PLE split lookup requires its exact original source and token-count authority");
     const auto expanded=tokens.repeatEachRow(16);const auto storage=boundary->pooledStorage();
     const auto& declared=storage->geometry().parameters();
-    if(ids.bytes!=std::size_t{expanded.physicalRows()}*sizeof(std::uint64_t) || ids.offset%alignof(std::uint64_t) ||
-       output.bytes!=std::size_t{expanded.physicalRows()}*declared.row_elements*sizeof(float))
+    if(ids.bytes!=static_cast<std::size_t>(expanded.physicalRows())*sizeof(std::uint64_t) || ids.offset%alignof(std::uint64_t) ||
+       output.bytes!=static_cast<std::size_t>(expanded.physicalRows())*declared.row_elements*sizeof(float))
         throw std::invalid_argument("PLE split lookup requires complete original INT64 hash IDs and matching embedding rows");
     q::PooledNativeOperandSpans begin{};
     begin[static_cast<unsigned>(q::PooledNativeOperand::Ids)]=std::move(ids);

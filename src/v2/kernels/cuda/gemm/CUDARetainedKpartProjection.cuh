@@ -87,9 +87,14 @@ namespace llaminar2::cuda::retained_projection
         }
     }
 
-    /** @brief Runtime-dispatched all-23-codebook K32 block dot contribution. */
-    static __device__ __forceinline__ float retainedNativeQuantisedBlockDynamic(
-        const DeviceNativeQuantisedMatrixDesc& desc,
+    /**
+     * @brief Runtime-dispatched all-23-codebook K32 block dot contribution.
+     * A template, so that only its callers need the IQ grid tables: some units
+     * that include this header cannot link them.
+     */
+    template <class Matrix>
+    __device__ __forceinline__ float retainedNativeQuantisedBlockDynamic(
+        const Matrix& desc,
         unsigned block_idx,
         unsigned column,
         const int8_t* codes,
