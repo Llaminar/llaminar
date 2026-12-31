@@ -510,29 +510,39 @@ namespace llaminar2
     }
 
     /**
-     * @return The cost curve that was measured for this placement, or None.
-     * @details On CUDA that is one pair of Hopper cards whose drafter layers exist as halves, the condition under which the graph splits them. Any
-     * other CUDA placement has different ratios between draft and verification, and a wrong curve could make automatic depth slower than no drafter.
+     * @return The cost-curve source for this placement, or None.
+     * @details CPU uses its static baseline (with optional runtime calibration). Any single CUDA card or homogeneous
+     * local CUDA tensor-parallel group calibrates its exact affine step cost ledger once at runtime startup on the live
+     * GPU(s), model weights, and quantization, without hardcoding per-GPU cost curves.
      */
-    static deepseek4::SpeculativeCostCurve speculativeCostCurve(const OrchestrationConfig &config, const DrafterPlanningPair &pair,
+    static deepseek4::SpeculativeCostCurve speculativeCostCurve(const OrchestrationConfig &config, const DrafterPlanningPair &,
         deepseek4::SpeculativePlacement placement, const RankInventory &leader)
     {
         using Curve = deepseek4::SpeculativeCostCurve;
+        const auto findCuda = [&](int ordinal) -> const DeviceInfo * {
+            const auto found = std::ranges::find_if(leader.gpus, [&](const DeviceInfo &gpu) {
+                return gpu.type == DeviceType::CUDA && gpu.local_device_id == ordinal; });
+            return found != leader.gpus.end() ? &*found : nullptr;
+        };
         if (placement == deepseek4::SpeculativePlacement::WholeDevice)
         {
             if (config.device_for_this_rank->device_type == DeviceType::CPU) return Curve::CPU;
-            if (config.device_for_this_rank->device_type == DeviceType::CUDA) return Curve::SingleCUDA;
+            if (config.device_for_this_rank->device_type == DeviceType::CUDA)
+                return findCuda(config.device_for_this_rank->device_ordinal) ? Curve::RuntimeCalibrated : Curve::None;
             return Curve::None;
         }
-        if (placement != deepseek4::SpeculativePlacement::LocalCUDATensorParallel || !pair.cudaHalves) return Curve::None;
+        if (placement != deepseek4::SpeculativePlacement::LocalCUDATensorParallel) return Curve::None;
         const auto &cards = config.moe_routed_expert_plan->domains.front().participants;
-        const auto measured = [&](const auto &card) {
-            const auto found = std::ranges::find_if(leader.gpus, [&](const DeviceInfo &gpu) {
-                return gpu.type == DeviceType::CUDA && gpu.local_device_id == card.device_ordinal; });
-            return found != leader.gpus.end() && deepseek4::decode_flow::admitsDevice(
-                found->compute_capability_major, found->compute_capability_minor, found->compute_units);
-        };
-        return cards.size() == 2 && std::ranges::all_of(cards, measured) ? Curve::SplitOnCUDAPair : Curve::None;
+        if (cards.empty()) return Curve::None;
+        const auto *first = findCuda(cards.front().device_ordinal);
+        if (!first) return Curve::None;
+        const bool homogeneous = std::ranges::all_of(cards, [&](const auto &card) {
+            const auto *gpu = findCuda(card.device_ordinal);
+            return gpu && gpu->compute_capability_major == first->compute_capability_major &&
+                gpu->compute_capability_minor == first->compute_capability_minor &&
+                gpu->compute_units == first->compute_units;
+        });
+        return homogeneous ? Curve::RuntimeCalibrated : Curve::None;
     }
 
     // The reasons are the same for a required and an automatic request; only
@@ -639,8 +649,9 @@ namespace llaminar2
         // DSpark computes its whole block at once. Each NextN proposal costs a
         // forward of its own, whether or not it is verified later, so its automatic cap stays at a few steps. On two
         // Hopper cards the third step costs more than it gains: after two accepted proposals only about 40 percent of the third are.
-        const auto costs = speculativeCostCurve(config, pair, deepseek4::speculativePlacement(config, worldSize), leader);
-        const int steps = costs == deepseek4::SpeculativeCostCurve::SplitOnCUDAPair ? 2 : 3;
+        const auto placement = deepseek4::speculativePlacement(config, worldSize);
+        const auto costs = speculativeCostCurve(config, pair, placement, leader);
+        const int steps = placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel ? 2 : 3;
         const int automatic = std::min({pair.method == DrafterMethod::DSparkBlock ? limit : std::min(limit, steps),
             static_cast<int>(pair.window) - 1, config.max_seq_len - 1});
         const int proposals = fixed ? authored.draft_tokens

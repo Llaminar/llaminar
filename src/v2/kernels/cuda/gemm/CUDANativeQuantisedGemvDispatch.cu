@@ -954,6 +954,7 @@ __global__ __launch_bounds__(128, 2) void nativeQuantisedGemvDirectPublishQ6MmaC
                         }
                     }
                 }
+                __syncwarp();
             }
 
 #pragma unroll
@@ -1014,7 +1015,8 @@ __global__ __launch_bounds__(128, 2) void nativeQuantisedGemvDirectPublishQ6MmaC
 #endif
 }
 
-static bool g_dispatch_grouped_override = false;
+static bool g_dispatch_grouped_rows_override = false;
+static bool g_dispatch_tensor_core_override = false;
 
 bool tryLaunchQ6MmaCoalesced(
     const int8_t *d_A_int8,
@@ -1045,7 +1047,8 @@ bool tryLaunchQ6MmaCoalesced(
         (reinterpret_cast<uintptr_t>(d_payload) & 15u) != 0u ||
         (row_range && row_range->physicalRows() != M) ||
         cudaNativeQuantisedGemvSweep_isActive_shard_0() ||
-        g_dispatch_grouped_override ||
+        g_dispatch_grouped_rows_override ||
+        g_dispatch_tensor_core_override ||
         cudaNativeQuantisedGemvTuned_getSerialPartitionN_shard_0() != 0)
     {
         return false;
@@ -1528,14 +1531,14 @@ void cudaNativeQuantisedGemvSweep_setConfig(
 
 void cudaNativeQuantisedGemvSweep_clearConfig()
 {
-    g_dispatch_grouped_override = false;
+    g_dispatch_grouped_rows_override = false;
     LLAMINAR_FOR_EACH_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvSweep_clearConfig);
 }
 
 void cudaNativeQuantisedGemvSweep_setGroupedRows(int rows_per_tile)
 {
-    g_dispatch_grouped_override = (rows_per_tile != 0);
+    g_dispatch_grouped_rows_override = (rows_per_tile != 0);
     LLAMINAR_FOR_EACH_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvSweep_setGroupedRows,
         rows_per_tile);
@@ -1543,7 +1546,7 @@ void cudaNativeQuantisedGemvSweep_setGroupedRows(int rows_per_tile)
 
 void cudaNativeQuantisedGroupedVerifier_setTensorCoreOverride(int enabled)
 {
-    g_dispatch_grouped_override = (enabled != 0);
+    g_dispatch_tensor_core_override = (enabled != 0);
     LLAMINAR_FOR_EACH_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGroupedVerifier_setTensorCoreOverride,
         enabled);
@@ -1557,6 +1560,8 @@ bool cudaNativeQuantisedGemvSweep_isActive()
 
 void cudaNativeQuantisedGemvTuned_clearStaticState()
 {
+    g_dispatch_grouped_rows_override = false;
+    g_dispatch_tensor_core_override = false;
     LLAMINAR_FOR_EACH_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvTuned_clearStaticState);
 }

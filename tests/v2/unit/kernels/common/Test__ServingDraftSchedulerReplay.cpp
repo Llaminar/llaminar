@@ -2,6 +2,7 @@
  * @file Test__ServingDraftSchedulerReplay.cpp
  * @brief Replay and exactness tests for cross-request load-dependent draft scheduling (Issue #135).
  */
+#include "kernels/common/ServingCostCalibration.h"
 #include "kernels/common/ServingDraftScheduler.h"
 
 #include <gtest/gtest.h>
@@ -307,6 +308,116 @@ TEST(Test__ServingDraftSchedulerReplay, ScheduleStepDraftsHeterogeneousMixedAndL
     EXPECT_GE(w.step.drafts[0], 4u);
     EXPECT_EQ(w.step.drafts[1], 0u);
     EXPECT_EQ(w.step.drafts[2], 3u);
+}
+
+TEST(Test__ServingDraftSchedulerReplay, StartupCalibrationRecoversExactAffineLedgersAcrossRegimes)
+{
+    using namespace llaminar2::serving_cost;
+
+    const auto simulate = [](const CalibrationGeometry &g, double base, double row, double start, double per) {
+        const auto probes = planCalibrationProbes(g);
+        EXPECT_FALSE(probes.empty());
+        std::vector<CalibrationSample> samples;
+        samples.reserve(probes.size());
+        for (const auto &p : probes)
+        {
+            const double R = static_cast<double>(p.seats * (1u + p.draft_depth));
+            double t = base + row * R;
+            if (p.draft_depth > 0u)
+            {
+                const double draft_once = start + per * static_cast<double>(p.seats);
+                t += g.block_drafts ? draft_once : static_cast<double>(p.draft_depth) * draft_once;
+            }
+            samples.push_back({p, t});
+        }
+        return fitStepCostLedger(g, samples);
+    };
+
+    // 1) 1x H100 IQ1_S DeepSeek-V4 + batched DSpark (seats=32, B=32)
+    {
+        const CalibrationGeometry g{32u, 32u, 5u, 5u, 1u, 1u, 4096u, 128u, 64u};
+        const auto fit = simulate(g, 19800.0, 1760.0, 4600.0, 80.0);
+        EXPECT_EQ(fit.target_base_us, 19800u);
+        EXPECT_EQ(fit.target_row_us, 1760u);
+        EXPECT_EQ(fit.draft_start_us, 4600u);
+        EXPECT_EQ(fit.draft_per_us, 80u);
+    }
+
+    // 2) 2x H100 NVL FP8 DeepSeek-V4 + batched DSpark (seats=16, B=32)
+    {
+        const CalibrationGeometry g{16u, 32u, 5u, 5u, 1u, 1u, 4096u, 128u, 64u};
+        const auto fit = simulate(g, 6000.0, 970.0, 1200.0, 300.0);
+        EXPECT_EQ(fit.target_base_us, 6000u);
+        EXPECT_EQ(fit.target_row_us, 970u);
+        EXPECT_EQ(fit.draft_start_us, 1200u);
+        EXPECT_EQ(fit.draft_per_us, 300u);
+    }
+
+    // 3) Inline MTP (Qwen4Exp on L4/A100, block_drafts=0, seats=16, B=16)
+    {
+        const CalibrationGeometry g{16u, 16u, 3u, 0u, 0u, 0u, 4096u, 128u, 64u};
+        const auto fit = simulate(g, 14000.0, 2900.0, 1200.0, 400.0);
+        EXPECT_EQ(fit.target_base_us, 14000u);
+        EXPECT_EQ(fit.target_row_us, 2900u);
+        EXPECT_EQ(fit.draft_start_us, 1200u);
+        EXPECT_EQ(fit.draft_per_us, 400u);
+    }
+
+    // 4) Unbatched block drafter (LearnedNextN, batched_block_drafts=0, w_draft=1)
+    {
+        const CalibrationGeometry g{8u, 32u, 3u, 3u, 0u, 0u, 4096u, 128u, 64u};
+        const auto fit = simulate(g, 8200.0, 1150.0, 0.0, 2400.0);
+        EXPECT_EQ(fit.target_base_us, 8200u);
+        EXPECT_EQ(fit.target_row_us, 1150u);
+        EXPECT_EQ(fit.draft_start_us, 0u);
+        EXPECT_EQ(fit.draft_per_us, 2400u);
+    }
+
+    // 5) Single-seat session (seats=1, --parallel 1) with DSpark block drafter
+    {
+        const CalibrationGeometry g{1u, 32u, 5u, 5u, 1u, 1u, 4096u, 64u, 64u};
+        const auto fit = simulate(g, 19800.0, 1760.0, 4600.0, 80.0);
+        EXPECT_EQ(fit.target_base_us, 19800u);
+        EXPECT_EQ(fit.target_row_us, 1760u);
+        EXPECT_EQ(fit.draft_start_us, 0u);
+        EXPECT_EQ(fit.draft_per_us, 4680u); // Exact total draft(1) = start + per
+    }
+
+    // 6) Small multi-seat sessions (seats=2 and seats=4) with batched DSpark
+    for (const std::uint32_t seats : {2u, 4u})
+    {
+        const CalibrationGeometry g{seats, 32u, 5u, 5u, 1u, 1u, 4096u, 64u, 64u};
+        const auto fit = simulate(g, 11000.0, 1300.0, 3100.0, 210.0);
+        EXPECT_EQ(fit.target_base_us, 11000u) << "seats=" << seats;
+        EXPECT_EQ(fit.target_row_us, 1300u) << "seats=" << seats;
+        EXPECT_EQ(fit.draft_start_us, 3100u) << "seats=" << seats;
+        EXPECT_EQ(fit.draft_per_us, 210u) << "seats=" << seats;
+    }
+
+    // 7) Noisy/non-monotonic timings remain positive, finite, and valid; activeStepCostLedger honors calibrated 0s.
+    {
+        const CalibrationGeometry g{8u, 32u, 5u, 5u, 1u, 1u, 4096u, 64u, 64u};
+        const auto probes = planCalibrationProbes(g);
+        std::vector<CalibrationSample> noisy;
+        for (const auto &p : probes) noisy.push_back({p, 500.0}); // Flat noisy durations
+        const auto fit = fitStepCostLedger(g, noisy);
+        EXPECT_TRUE(fit.valid());
+        EXPECT_GE(fit.target_base_us, 1u);
+        EXPECT_GE(fit.target_row_us, 1u);
+        EXPECT_GE(fit.draft_start_us + fit.draft_per_us, 1u);
+
+        llaminar2::serving_step::State s{};
+        s.block_drafts = 5u;
+        s.cost_target_base_us = 10000u;
+        s.cost_target_row_us = 1200u;
+        s.cost_draft_start_us = 0u;
+        s.cost_draft_per_us = 3500u;
+        const auto active = llaminar2::serving_step::activeStepCostLedger(s);
+        EXPECT_EQ(active.target_base_us, 10000u);
+        EXPECT_EQ(active.target_row_us, 1200u);
+        EXPECT_EQ(active.draft_start_us, 0u); // Zero must not fall back to default 1200u
+        EXPECT_EQ(active.draft_per_us, 3500u);
+    }
 }
 
 } // namespace

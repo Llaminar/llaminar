@@ -107,7 +107,7 @@ __device__ __forceinline__ void stageCountedSparseRecords(const SparseAttentionA
         {
             int record = index - rawCount;
             if (a.access == CompressedAccess::Selected) record = a.selected[static_cast<std::size_t>(r) * a.topK + record];
-            if (record >= 0) source = a.paged.entry(a.pool, static_cast<std::uint32_t>(record), entryBytes);
+            if (record >= 0) source = a.paged.entryValidated(a.pool, static_cast<std::uint32_t>(record), entryBytes);
         }
         if (source)
         {
@@ -300,6 +300,23 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     }
     else start = contiguousStart(a.positions, r);
     const int pos = start + localR;
+    if constexpr (!draftBlock && !predecoded)
+    {
+        if (a.access != CompressedAccess::None && a.paged.seat)
+        {
+            const std::uint32_t compEntries = static_cast<std::uint32_t>((pos + 1) / a.ratio);
+            if (compEntries)
+            {
+                const std::uint32_t lastPage = (compEntries - 1u) >> a.paged.entries.shift;
+                const std::uint32_t seatId = *a.paged.seat;
+                for (std::uint32_t p = launchThread(); p <= lastPage; p += kThreads)
+                    if (p >= a.paged.entries.pages_per_request ||
+                        !a.paged.entries.table[std::size_t(seatId) * a.paged.entries.pages_per_request + p].readable())
+                        invalidDeviceState();
+                __syncthreads();
+            }
+        }
+    }
     const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
     const int slice0 = warp * kAttentionSliceDims;
     const bool sliceActive = slice0 < dim; // warp-uniform

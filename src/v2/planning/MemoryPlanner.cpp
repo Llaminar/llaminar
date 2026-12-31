@@ -3849,26 +3849,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             session.batched_block_drafts = is_dspark_block;
             session.mixed_block_verify = is_dspark_block;
             session.confidence_scheduled = is_dspark_block;
-            if (is_dspark_block)
-            {
-                if (session.cards == 1u)
-                {
-                    // Single-GPU H100 80GB ExactQ8 IQ1_S target + BF16 DSpark drafter affine step ledger (us),
-                    // calibrated to Release sweeps across p=1..16, k=0..5, R=1..48 (waves 1..2 at B=32).
-                    session.cost_target_base_us = 19800u;
-                    session.cost_target_row_us = 1760u;
-                    session.cost_draft_start_us = 4600u;
-                    session.cost_draft_per_us = 80u;
-                }
-                else
-                {
-                    // 2x H100 NVL split FP8 target + held-bias DSpark drafter affine step ledger (us).
-                    session.cost_target_base_us = 6000u;
-                    session.cost_target_row_us = 970u;
-                    session.cost_draft_start_us = 1200u;
-                    session.cost_draft_per_us = 300u;
-                }
-            }
+            // Leave session.cost_*_us at 0 so the serving window calibrates the affine step cost
+            // ledger once at runtime startup on the live GPU(s), model weights, and quantization.
             session.counted_pieces = servingCountedPieces(profile);
             if (profile.deepseek_v4->image_bank_rows)
             {

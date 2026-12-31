@@ -4,7 +4,7 @@
  *
  * Preserves 100% 0-ULP bitwise equivalence with M=1 serial decode across every phase:
  *  - Reduced attention HC write, inline F32/BF16/Q8_0 HC mixer, full-CTA parallel cell-Sinkhorn HC read
- *    (256 threads/row, 16-lane Sinkhorn), exact 4x2 BF16 router (128 CTAs at R=1..4), scored top-k selection;
+ *    (256 threads/row, 16-lane Sinkhorn), exact 4x2 (serving) / 4x8 (prefill) BF16 router, scored top-k selection;
  *  - Inline zero-ABI owner count + 1-CTA parallel 256-expert prefix scan (simultaneously writing expert_offsets
  *    and the compact 4-row pass list, fused with hidden K32 quantization) + skip-empty stable route scatter;
  *  - Specialized zero-ABI 4-row weight-reusing routed Gate/Up & 16-partition-parallel Down (IQ1_S/IQ1_S,
@@ -263,8 +263,7 @@ namespace
         unsigned live,
         std::int8_t *swigluCodes,
         float *swigluScales,
-        ServingExactPostScratch::GateUpParts &scratch,
-        const std::uint16_t *iq1Lut = nullptr)
+        ServingExactPostScratch::GateUpParts &scratch)
     {
         constexpr int parts = CUDAMoEBatchInvariantPolicy::gate_up_k_partitions;
         static_assert(parts == 16);
@@ -1247,6 +1246,7 @@ namespace
             if constexpr (BuildPassList)
             {
                 const int passes = c > 0 ? (c + 3) / 4 : 0;
+                if (passes > 0x10000) __trap();
                 const auto passScanned = llaminar2::device_integer_scan::exclusive(passes, scan);
                 if (e < owner.experts && passes > 0)
                 {
@@ -1643,8 +1643,7 @@ namespace
         unsigned live,
         std::int8_t *swigluCodes,
         float *swigluScales,
-        ServingExactPostScratch::GateUpParts &scratch,
-        const std::uint16_t *iq1Lut = nullptr)
+        ServingExactPostScratch::GateUpParts &scratch)
     {
         if (gateDesc.codebook_id == nqf::Q8_0.codebook_id && upDesc.codebook_id == nqf::Q8_0.codebook_id)
         {
@@ -1718,8 +1717,7 @@ namespace
         unsigned firstCol,
         unsigned g0,
         unsigned live,
-        ServingExactPostScratch::DownParts &scratch,
-        const std::uint16_t *iq1Lut = nullptr)
+        ServingExactPostScratch::DownParts &scratch)
     {
         if (downDesc.codebook_id == nqf::Q8_0.codebook_id)
         {
@@ -2153,6 +2151,12 @@ namespace
         const auto maxSlots = static_cast<std::size_t>(a.routed.packed.groups.slots);
         const auto maxPassesNeeded = std::min(maxSlots,
             static_cast<std::size_t>(a.ownership.experts) + (maxSlots + 3u) / 4u);
+        const auto sharedPayloadAligned16 = [](const DeviceNativeQuantisedMatrixDesc &d) {
+            return (d.codebook_id != nqf::Q8_0.codebook_id &&
+                    d.codebook_id != nqf::IQ1_S.codebook_id &&
+                    d.codebook_id != nqf::MXFP4.codebook_id) ||
+                   (reinterpret_cast<std::uintptr_t>(d.payload) & 15u) == 0u;
+        };
         const bool quantSharedGeometryOk = !a.commit.shared ||
             (!a.verifierShared.floating() &&
              a.verifierShared.gateParts == CUDAMoEBatchInvariantPolicy::gate_up_k_partitions &&
@@ -2162,7 +2166,13 @@ namespace
              a.verifierShared.codes && a.verifierShared.scales &&
              a.verifierShared.gate.codebook_id < 32u &&
              a.verifierShared.up.codebook_id < 32u &&
-             a.verifierShared.down.codebook_id < 32u);
+             a.verifierShared.down.codebook_id < 32u &&
+             a.verifierShared.gate.codebook_id == a.verifierShared.gate.arithmeticPolicyCodebookId() &&
+             a.verifierShared.up.codebook_id == a.verifierShared.up.arithmeticPolicyCodebookId() &&
+             a.verifierShared.down.codebook_id == a.verifierShared.down.arithmeticPolicyCodebookId() &&
+             sharedPayloadAligned16(a.verifierShared.gate) &&
+             sharedPayloadAligned16(a.verifierShared.up) &&
+             sharedPayloadAligned16(a.verifierShared.down));
         const bool q8OrNoShared = quantSharedGeometryOk && (!a.commit.shared ||
             (a.verifierShared.gate.codebook_id == nqf::Q8_0.codebook_id &&
              a.verifierShared.up.codebook_id == nqf::Q8_0.codebook_id &&
@@ -2195,7 +2205,8 @@ namespace
         if (multiRowEligible && quantSharedGeometryOk)
         {
             std::uint32_t mask = routedCodebookMask;
-            if (!mask && uniformRoutedCodebooks)
+            if (!mask && uniformRoutedCodebooks &&
+                uniformRoutedCodebooks->first < 32u && uniformRoutedCodebooks->second < 32u)
                 mask = (std::uint32_t{1} << uniformRoutedCodebooks->first) |
                        (std::uint32_t{1} << uniformRoutedCodebooks->second);
             if (mask)
@@ -2230,7 +2241,7 @@ namespace
         alignas(16) std::uint32_t w[2][32][68]; // 17,408 B: 2-bank warp-private 32 outputs/CTA (4 outputs/warp)
     };
 
-    /** @brief 43.9 KB scratch for Wave 7 1-barrier 3-bank-a / 2-bank-w 4-pkt cp.async IQ1_S MoE (warp-split Gate/Up + 256-col Down). */
+    /** @brief ~48 KB scratch for Wave 8 1-barrier 3-bank-a / 2-bank-w 4-pkt cp.async IQ1_S MoE (warp-split Gate/Up + 256-col Down). */
     struct alignas(16) CountedPrefillCp4IQ1Scratch
     {
         alignas(16) uint2         iq1Lut8[2048];           // 16,384 B: pre-expanded 8x int8 per 11-bit code
@@ -2275,12 +2286,11 @@ namespace
         unsigned                *jobDynPtr;
         unsigned                 jobStripes;
         unsigned                 jobTotalJobs;
-        unsigned                 jobPhase;
         std::uint8_t             jobCpFlags[8]; // bit 0: cpPayOk, bit 1: cpMetaOk, bit 2: cpSbOk
     };
     static_assert(sizeof(CountedPrefillCp4IQ1Scratch) <= 49152u);
 
-    /** @brief 43.9 KB scratch for Wave 7 1-barrier 3-bank-a / 2-bank-w 4-pkt cp.async Q2_K Down Tensor-Core m16n8k16 tile. */
+    /** @brief ~48 KB scratch for Wave 8 1-barrier 3-bank-a / 2-bank-w 4-pkt cp.async Q2_K Down Tensor-Core m16n8k16 tile. */
     struct alignas(16) CountedPrefillCp4Q2KScratch
     {
         alignas(16) std::uint32_t s_a[3][4][16][8];        //  6,144 B: 3-bank 0-conflict XOR-swizzled 4-pkt x 16-row activations (1 BAR/step!)
@@ -2313,7 +2323,7 @@ namespace
     };
     static_assert(sizeof(CountedPrefillCp4Q2KScratch) <= 49152u);
 
-    /** @brief 43.9 KB CTA scratch union (fits 4+ CTAs/SM on H100!). */
+    /** @brief <=48 KB CTA scratch union (2 CTAs/SM on H100). */
     union alignas(16) CountedPrefillFastScratch
     {
         CountedPrefillLowRankScratch lowRank;
@@ -2502,6 +2512,7 @@ namespace
                         }
                     }
                 }
+                __syncwarp();
                 xBank = nextX;
                 wBank = nextW;
             }
@@ -2688,13 +2699,12 @@ namespace
         }
     }
 
-    /** @brief Cold fallback for non-PerBlockPlanes IQ1_S metadata (0 STACK/LOCAL). */
+    /** @brief Cold fallback for general IQ1_S metadata layouts (PerBlockPlanes or SuperblockCoded, 0 STACK/LOCAL). */
     __device__ __forceinline__ std::uint32_t loadCodedIQ1SMetaPacked(
         const DeviceNativeQuantisedMatrixDesc &desc, unsigned pkt, unsigned col, unsigned columns)
     {
         const auto meta = native_quantised_scale::metadataPlanes(desc);
-        const auto dm = native_quantised_scale::loadBlockMetadataAs<nqf::IQ1_S.codebook_id,
-            ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadForm::Coded>(
+        const auto dm = native_quantised_scale::loadBlockMetadata<nqf::IQ1_S.codebook_id>(
             meta, native_quantised_scale::blockMajorAddress(meta, static_cast<int>(pkt), static_cast<int>(col), static_cast<int>(columns)));
         return static_cast<std::uint32_t>(dm.primary) | (static_cast<std::uint32_t>(dm.secondary) << 16u);
     }
@@ -2951,13 +2961,14 @@ namespace
             const unsigned branch = IsDown ? 0u : (lWarp >> 2u);
             const unsigned firstCol = mma.jobCtaCol0 + (IsDown ? lWarp : (lWarp & 3u)) * 32u;
             const bool warpActive = (flags & 64u) != 0u;
+            const bool cpPayOk = (flags & 1u) != 0u;
             const bool perBlock = (flags & 8u) != 0u;
             const bool fastCoded = (flags & 16u) != 0u;
             const unsigned tok0 = mma.srcRows[0];
             float tot = 0.0f, part = 0.0f;
             unsigned nextFold = mma.jobWidth;
             auto fetchP = [&](unsigned pkt) __attribute__((always_inline)) -> uint4 {
-                if (!warpActive || lLane >= 12u) return make_uint4(0u, 0u, 0u, 0u);
+                if (!cpPayOk || lLane >= 12u) return make_uint4(0u, 0u, 0u, 0u);
                 const std::uint8_t *const payBase = (!IsDown && branch) ? mma.uPay : mma.gPay;
                 const std::size_t off = (static_cast<std::size_t>(pkt) * cols + firstCol) * 6u;
                 return ldGlobalCsV4(reinterpret_cast<const uint4 *>(payBase + off) + lLane);
@@ -2975,13 +2986,23 @@ namespace
                 const auto &desc = * ((!IsDown && branch) ? mma.uDescPtr : mma.gDescPtr);
                 return loadCodedIQ1SMetaPacked(desc, pkt, firstCol + lLane, cols);
             };
-            uint4 nextP = packets > 0u ? fetchP(0u) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 nextP = (cpPayOk && packets > 0u) ? fetchP(0u) : make_uint4(0u, 0u, 0u, 0u);
             std::uint32_t nextM = (!fastCoded && packets > 0u) ? fetchM(0u) : 0u;
             std::uint16_t curSbD = 0u;
 #pragma unroll 1
             for (unsigned pkt = 0u; pkt < packets; ++pkt)
             {
-                if (lLane < 12u) reinterpret_cast<uint4 *>(mma.s_pay[0][lWarp][0])[lLane] = nextP;
+                if (cpPayOk)
+                {
+                    if (lLane < 12u) reinterpret_cast<uint4 *>(mma.s_pay[0][lWarp][0])[lLane] = nextP;
+                }
+                else if (warpActive && (firstCol + lLane) < cols)
+                {
+                    const std::uint8_t *const payBase = (!IsDown && branch) ? mma.uPay : mma.gPay;
+                    const std::size_t off = (static_cast<std::size_t>(pkt) * cols + firstCol + lLane) * 6u;
+                    for (unsigned b = 0u; b < 6u; ++b)
+                        mma.s_pay[0][lWarp][0][lLane * 6u + b] = payBase[off + b];
+                }
                 std::uint32_t curM = nextM;
                 if (fastCoded && (pkt & 7u) == 0u && warpActive && (firstCol + lLane) < cols)
                 {
@@ -2991,7 +3012,7 @@ namespace
                 __syncwarp();
                 if (pkt + 1u < packets)
                 {
-                    nextP = fetchP(pkt + 1u);
+                    if (cpPayOk) nextP = fetchP(pkt + 1u);
                     if (!fastCoded) nextM = fetchM(pkt + 1u);
                 }
                 if (warpActive)
@@ -3050,6 +3071,8 @@ namespace
                     nextFold += mma.jobWidth;
                 }
             }
+            if (packets <= (kParts - 1u) * mma.jobWidth)
+                tot = moe_accumulate_rn(tot, 0.0f);
             if constexpr (IsDown)
             {
                 if (warpActive && (firstCol + lLane) < cols)
@@ -3234,7 +3257,23 @@ namespace
                         if (nextPkt == nextFold || nextPkt == packets) foldParts();
                     }
                 }
+                __syncwarp();
                 abuf = nabuf;
+            }
+            if (packets <= (kParts - 1u) * mma.jobWidth)
+            {
+#pragma unroll
+                for (unsigned sub = 0u; sub < 4u; ++sub)
+                {
+                    tot[sub][0] = moe_accumulate_rn(tot[sub][0], 0.0f);
+                    tot[sub][1] = moe_accumulate_rn(tot[sub][1], 0.0f);
+                    if constexpr (HasHi)
+                    {
+                        if (sub < 3u) tot2[sub] = moe_accumulate_rn(tot2[sub], 0.0f);
+                        else mma.tot2Spill[warp][lane] = moe_accumulate_rn(mma.tot2Spill[warp][lane], 0.0f);
+                        mma.totSpill[warp][sub][lane] = moe_accumulate_rn(mma.totSpill[warp][sub][lane], 0.0f);
+                    }
+                }
             }
 
             // Coalesced epilogue reusing s_pay+s_sc+s_mn union (20 KB >= 16 KB needed for epiDown/epiGU!).
@@ -3559,8 +3598,7 @@ namespace
                         }
                         else
                         {
-                            const auto dm = native_quantised_scale::loadBlockMetadataAs<nqf::Q2_K.codebook_id,
-                                ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadForm::Coded>(
+                            const auto dm = native_quantised_scale::loadBlockMetadata<nqf::Q2_K.codebook_id>(
                                 meta, native_quantised_scale::blockMajorAddress(meta, static_cast<int>(pkt0 + bk),
                                     static_cast<int>(stFirstCol + lane), static_cast<int>(stCols)));
                             q2k.s_sc[buf][warp][bk][lane] = dm.primary;
@@ -3645,8 +3683,7 @@ namespace
                     else
                     {
                         const auto meta = native_quantised_scale::metadataPlanes(*q2k.dDescPtr);
-                        const auto dm = native_quantised_scale::loadBlockMetadataAs<nqf::Q2_K.codebook_id,
-                            ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadForm::Coded>(
+                        const auto dm = native_quantised_scale::loadBlockMetadata<nqf::Q2_K.codebook_id>(
                             meta, native_quantised_scale::blockMajorAddress(meta, static_cast<int>(pkt),
                                 static_cast<int>(firstCol + lane), static_cast<int>(columns)));
                         sLoB = dm.primary; sHiB = dm.secondary; emB = dm.emin;
@@ -3663,6 +3700,8 @@ namespace
                     nextFold += width;
                 }
             }
+            if (packets <= (kParts - 1u) * width)
+                tot = moe_accumulate_rn(tot, 0.0f);
             if (warpActive && (firstCol + lane) < columns)
             {
                 const std::size_t gIdx = static_cast<std::size_t>(q2k.jobG0);
@@ -3810,7 +3849,22 @@ namespace
                         nextFold += q2k.jobWidth;
                     }
                 }
+                __syncwarp();
                 abuf = nabuf;
+            }
+            if (packets <= (kParts - 1u) * q2k.jobWidth)
+            {
+#pragma unroll
+                for (unsigned sub = 0u; sub < 4u; ++sub)
+                {
+                    tot[sub][0] = moe_accumulate_rn(tot[sub][0], 0.0f);
+                    tot[sub][1] = moe_accumulate_rn(tot[sub][1], 0.0f);
+                    if constexpr (HasHi)
+                    {
+                        q2k.totSpill[warp][sub][0][lane] = moe_accumulate_rn(q2k.totSpill[warp][sub][0][lane], 0.0f);
+                        q2k.totSpill[warp][sub][1][lane] = moe_accumulate_rn(q2k.totSpill[warp][sub][1][lane], 0.0f);
+                    }
+                }
             }
 
             __syncthreads();
@@ -3874,14 +3928,13 @@ namespace
 #endif
     }
 
-    /** @brief Dynamic work-stealing job counters for counted prefill routed MoE (0: rGU, 1: rDN). */
-    __device__ unsigned g_prefill_dyn_job[2];
-
     /**
      * @brief Wave 8 slim-SMEM zero-ABI counted prefill post megakernel.
      * @details Uses 3-bank/2-bank cp.async Q8_0 wo_a, CTA-staged 16x256 Tensor-Core Q8_0 wo_b & shared,
-     *          4x4 FFN mixer + 4x8 BF16 router, 3-bucket LPT pass ordering (live>8, 2..8, 1) + dynamic work-stealing,
-     *          and unified unrolled SuperblockCoded cp.async Warp-Split IQ1_S / Q2_K Tensor-Core MoE (100% 0-ULP).
+     *          4x4 FFN mixer + 4x8 BF16 router, 3-bucket LPT pass ordering (live>8, 2..8, 1) + per-invocation
+     *          workspace-owned dynamic work-stealing counters (staged in a.commit.routed[0..1] before Phase 7
+     *          overwrites a.commit.routed), and unified unrolled SuperblockCoded cp.async Warp-Split IQ1_S / Q2_K
+     *          Tensor-Core MoE (100% 0-ULP).
      */
     template<std::uint8_t DownCB>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
@@ -3945,8 +3998,9 @@ namespace
             {
                 if (threadIdx.x == 0u)
                 {
-                    g_prefill_dyn_job[0] = 0u;
-                    g_prefill_dyn_job[1] = 0u;
+                    auto *const dynJob = reinterpret_cast<unsigned *>(a.commit.routed);
+                    dynJob[0] = 0u;
+                    dynJob[1] = 0u;
                 }
                 int offsetRunning = 0;
 #pragma unroll 1
@@ -3960,7 +4014,7 @@ namespace
                     offsetRunning += offScanned.total;
                 }
                 if (offsetRunning > slots) __trap();
-                int totHi = 0, totMid = 0, totOne = 0;
+                std::uint32_t totHi = 0u, totMid = 0u, totOne = 0u;
                 std::uint32_t runHi = 0u, runMid = 0u, runOne = 0u;
 #pragma unroll 1
                 for (int phase = 0; phase < 2; ++phase)
@@ -3974,11 +4028,13 @@ namespace
                         const int nHi = (c >> 4) + (rem > 8 ? 1 : 0);
                         const int nMid = (rem >= 2 && rem <= 8) ? 1 : 0;
                         const int nOne = (rem == 1) ? 1 : 0;
-                        const auto sc = llaminar2::device_integer_scan::exclusive(
-                            nHi | (nMid << 13) | (nOne << 22), scratch.grouping);
-                        const int tHi = sc.total & 0x1fff;
-                        const int tMid = (sc.total >> 13) & 0x1ff;
-                        const int tOne = (sc.total >> 22) & 0x1ff;
+                        if (nHi > 0xffff || (nHi == 0xffff && (nMid || nOne))) __trap();
+                        const auto scHi = llaminar2::device_integer_scan::exclusive(nHi, scratch.grouping);
+                        const auto scRest = llaminar2::device_integer_scan::exclusive(
+                            nMid | (nOne << 16), scratch.grouping);
+                        const std::uint32_t tHi = static_cast<std::uint32_t>(scHi.total);
+                        const std::uint32_t tMid = static_cast<std::uint32_t>(scRest.total & 0xffff);
+                        const std::uint32_t tOne = static_cast<std::uint32_t>((scRest.total >> 16) & 0xffff);
                         if (phase == 0)
                         {
                             totHi += tHi;
@@ -3989,9 +4045,9 @@ namespace
                         {
                             if (e < owner.experts && c > 0)
                             {
-                                const std::uint32_t exHi = static_cast<std::uint32_t>(sc.exclusive & 0x1fff);
-                                const std::uint32_t exMid = static_cast<std::uint32_t>((sc.exclusive >> 13) & 0x1ff);
-                                const std::uint32_t exOne = static_cast<std::uint32_t>((sc.exclusive >> 22) & 0x1ff);
+                                const std::uint32_t exHi = static_cast<std::uint32_t>(scHi.exclusive);
+                                const std::uint32_t exMid = static_cast<std::uint32_t>(scRest.exclusive & 0xffff);
+                                const std::uint32_t exOne = static_cast<std::uint32_t>((scRest.exclusive >> 16) & 0xffff);
                                 for (int p = 0; p < nHi; ++p)
                                     a.routed.packed.live.tiles[runHi + exHi + static_cast<std::uint32_t>(p)] =
                                         (static_cast<std::uint32_t>(e) << 16u) | static_cast<std::uint32_t>(p);
@@ -4002,19 +4058,19 @@ namespace
                                     a.routed.packed.live.tiles[runOne + exOne] =
                                         (static_cast<std::uint32_t>(e) << 16u) | static_cast<std::uint32_t>(nHi);
                             }
-                            runHi += static_cast<std::uint32_t>(tHi);
-                            runMid += static_cast<std::uint32_t>(tMid);
-                            runOne += static_cast<std::uint32_t>(tOne);
+                            runHi += tHi;
+                            runMid += tMid;
+                            runOne += tOne;
                         }
                     }
                     if (phase == 0)
                     {
-                        const std::uint32_t totalPasses = static_cast<std::uint32_t>(totHi + totMid + totOne);
+                        const std::uint32_t totalPasses = totHi + totMid + totOne;
                         if (totalPasses > a.routed.packed.live.capacity) __trap();
                         if (threadIdx.x == 0u) *a.routed.packed.live.extent = totalPasses;
                         runHi = 0u;
-                        runMid = static_cast<std::uint32_t>(totHi);
-                        runOne = static_cast<std::uint32_t>(totHi + totMid);
+                        runMid = totHi;
+                        runOne = totHi + totMid;
                     }
                 }
             }
@@ -4051,7 +4107,7 @@ namespace
                 const unsigned stripes = (static_cast<unsigned>(args.compute.routed.packed.gateUp.columns) + kPrefillIQ1GateStripe - 1u) / kPrefillIQ1GateStripe;
                 scratch.mma.jobStripes = stripes;
                 scratch.mma.jobTotalJobs = (*args.compute.routed.packed.live.extent) * stripes;
-                scratch.mma.jobDynPtr = &g_prefill_dyn_job[0];
+                scratch.mma.jobDynPtr = &reinterpret_cast<unsigned *>(args.compute.commit.routed)[0];
             }
             __syncthreads();
 #pragma unroll 1
@@ -4094,7 +4150,7 @@ namespace
                 const unsigned stripes = (static_cast<unsigned>(args.compute.routed.packed.down.columns) + kPrefillIQ1DownStripe - 1u) / kPrefillIQ1DownStripe;
                 scratch.mma.jobStripes = stripes;
                 scratch.mma.jobTotalJobs = (*args.compute.routed.packed.live.extent) * stripes;
-                scratch.mma.jobDynPtr = &g_prefill_dyn_job[1];
+                scratch.mma.jobDynPtr = &reinterpret_cast<unsigned *>(args.compute.commit.routed)[1];
             }
             __syncthreads();
 #pragma unroll 1
@@ -4133,7 +4189,7 @@ namespace
                 const unsigned stripes = (static_cast<unsigned>(args.compute.routed.packed.down.columns) + kPrefillIQ1DownStripe - 1u) / kPrefillIQ1DownStripe;
                 scratch.q2k.jobStripes = stripes;
                 scratch.q2k.jobTotalJobs = (*args.compute.routed.packed.live.extent) * stripes;
-                scratch.q2k.jobDynPtr = &g_prefill_dyn_job[1];
+                scratch.q2k.jobDynPtr = &reinterpret_cast<unsigned *>(args.compute.commit.routed)[1];
             }
             __syncthreads();
 #pragma unroll 1
@@ -4284,6 +4340,13 @@ namespace
             down.columns > 0 && (down.columns % static_cast<int>(kServingDownStripe)) == 0 &&
             gate.reduction > 0 && (gate.reduction % 32) == 0 && (gate.reduction / 32) <= 128 &&
             down.reduction > 0 && (down.reduction % 32) == 0 && (down.reduction / 32) <= 128 &&
+            a.commit.routed != nullptr && a.commit.trunk.hidden >= 32 &&
+            a.commit.routed != a.prefix.ffnRead.output &&
+            a.commit.routed != a.scatter.compactOutput &&
+            a.commit.routed != a.commit.shared &&
+            static_cast<const void *>(a.commit.routed) != static_cast<const void *>(a.routed.packed.live.tiles) &&
+            static_cast<const void *>(a.commit.routed) != static_cast<const void *>(a.hiddenCodes) &&
+            static_cast<const void *>(a.commit.routed) != static_cast<const void *>(a.routed.packed.gateUp.swigluCodes) &&
             a.routed.packed.live.capacity >= maxPassesNeeded;
         if (!ok) return std::nullopt;
         const void *entry = (dn == nqf::IQ1_S.codebook_id)

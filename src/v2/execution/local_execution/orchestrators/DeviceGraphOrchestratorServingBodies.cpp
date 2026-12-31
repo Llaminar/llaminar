@@ -443,6 +443,8 @@ std::unique_ptr<IServingWindowDevice> DeviceGraphOrchestrator::openGPUServingGro
     }
     auto group = std::make_unique<CUDAServingWindowGroup>(*runners.front()->gpu_serving_, std::move(cards), runners.front()->servingCodecParameters(),
         CUDAServingWindowGroup::Limits{.abort = [&exchange] { return exchange.signalNativeCompletionAbort(); }, .poll = std::move(host_poll)});
+    if (runners.front()->gpu_serving_->most_drafts && !runners.front()->gpu_serving_->cost_target_base_us)
+        (void)group->calibrateStepCostLedger();
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     for (std::size_t i = 0; i < runners.size(); ++i) runners[i]->reportGPUServingWindow(group->card(i), seconds);
     return group;
@@ -474,6 +476,8 @@ bool DeviceGraphOrchestrator::openGPUServingWindow()
         auto window = std::make_unique<CUDAServingWindowDevice>(*gpu_serving_, GPUDeviceContextPool::instance().getNvidiaContext(state_.device_id.cuda_ordinal()),
             physical_memory_authority_, servingCodecParameters(),
             *this, seat_states, PeerPushBinding{}, std::move(storage));
+        if (gpu_serving_->most_drafts && !gpu_serving_->cost_target_base_us)
+            (void)window->calibrateStepCostLedger();
         reportGPUServingWindow(*window, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         gpu_serving_window_ = std::move(window);
         return true;

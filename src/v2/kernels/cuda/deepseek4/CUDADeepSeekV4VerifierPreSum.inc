@@ -607,7 +607,7 @@ namespace
     }
 
     /** @brief Pack per-seat raw keys (staged until attention finishes), commit compressor intervals/carries, select CSA shortlists and run paged sparse attention. */
-    template<class Scratch, bool RunLowRank = true>
+    template<class Scratch>
     __device__ __forceinline__ void publishServingHistory(const PrefillIngressArgs &a, const ServingVerifierArguments &sv,
         unsigned rows, std::uint8_t *shared, std::uint32_t &sServingSeat, cooperative_groups::grid_group grid)
     {
@@ -623,7 +623,12 @@ namespace
         for (unsigned row = blockIdx.x; row < rows; row += gridDim.x)
         {
             const int pos = a.rawFinish.positions[row];
-            if (pos < 0 || pos >= sv.layer.contextLimit) cuda_detail::invalidDeviceState();
+            const unsigned rf = sv.reqFirst ? static_cast<unsigned>(sv.reqFirst[row]) : (row / sv.seatWidth) * sv.seatWidth;
+            const unsigned rw = sv.reqWidth ? static_cast<unsigned>(sv.reqWidth[row]) : sv.seatWidth;
+            if (pos < 0 || pos >= sv.layer.contextLimit || rf > row || rw < 1u || rf + rw > rows ||
+                rw > static_cast<unsigned>(sv.layer.window) || servingSeatOf(sv, row) != servingSeatOf(sv, rf) ||
+                pos != a.rawFinish.positions[rf] + static_cast<int>(row - rf))
+                cuda_detail::invalidDeviceState();
             cuda_detail::packPendingRawRow<cuda_detail::kThreads>(pendingPack, row);
             __syncthreads();
         }
@@ -757,8 +762,6 @@ namespace
                 cuda_detail::ServingSparseRow{row, pos, live, 0u, 0, 0}, static_cast<int>(task % groups));
         }
         grid.sync();
-        if constexpr (RunLowRank)
-            publishServingLowRankFast<true>(sv.output.lowRank, rows, scratch.lowRankFast, grid);
     }
 
     /** @brief General all-codebook serving ingress (split from history/output so all 5 CUDA archs stay zero-spill). */
@@ -889,7 +892,7 @@ namespace
         if (!rows || rows != static_cast<unsigned>(sv.layer.rows)) cuda_detail::invalidDeviceState();
         extern __shared__ __align__(16) std::uint8_t servingHistoryShared[];
         __shared__ std::uint32_t sServingSeat;
-        publishServingHistory<ServingHistoryScratch, false>(a, sv, rows, servingHistoryShared, sServingSeat,
+        publishServingHistory<ServingHistoryScratch>(a, sv, rows, servingHistoryShared, sServingSeat,
             cooperative_groups::this_grid());
     }
 
@@ -935,7 +938,6 @@ struct VerifierPreSumProgram::Impl
     NativeCooperativeKernelAdmission native;
     unsigned blocks;
     bool rowTiles;
-    bool isServing;
     bool splitServing = false;
     std::optional<NativeCooperativeKernelAdmission> servingHistory;
     std::optional<NativeCooperativeKernelAdmission> servingOutput;
@@ -1026,31 +1028,49 @@ VerifierPreSumProgram VerifierPreSumProgram::prepareServing(DeviceId device, con
         s.format.headDim == a.queryFinish.headDim && s.format.headDim == a.rawFinish.headDim &&
         s.format.valid() && s.format.ropeDim == s.rope.ropeDim && s.scale > 0.0f && std::isfinite(s.scale) &&
         s.query == a.queryFinish.data && s.currentKeys == a.rawFinish.data && s.sinks && s.output && s.partial &&
-        a.rawFinish.positions, "serving pre-sum lost its projected queries, keys or attention outputs");
-    check(seats.seat && seats.ring && serving.pendingRaw && (serving.reqFirst != nullptr) == (serving.reqWidth != nullptr) &&
-        (serving.reqFirst || (serving.seatWidth >= 1u && static_cast<unsigned>(rows) % serving.seatWidth == 0u)),
-        "serving pre-sum requires per-seat ring, pending raw scratch and valid request-width layout");
+        s.output != s.partial && s.output != s.query && s.output != s.currentKeys &&
+        a.rawFinish.positions && a.queryFinish.positions == a.rawFinish.positions,
+        "serving pre-sum lost its projected queries, keys or attention outputs");
+    check(seats.seat && seats.ring && serving.pendingRaw && seats.ring != serving.pendingRaw &&
+        (reinterpret_cast<std::uintptr_t>(seats.ring) % sizeof(std::uint32_t)) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(serving.pendingRaw) % sizeof(std::uint32_t)) == 0u &&
+        (static_cast<std::size_t>(s.format.entryBytes()) % sizeof(std::uint32_t)) == 0u &&
+        (serving.reqFirst != nullptr) == (serving.reqWidth != nullptr) &&
+        (serving.reqFirst || (serving.seatWidth >= 1u && static_cast<unsigned>(rows) % serving.seatWidth == 0u &&
+            serving.seatWidth <= static_cast<unsigned>(s.window))),
+        "serving pre-sum requires aligned per-seat ring, pending raw scratch and valid request-width layout");
     check(s.attentionCarry == (s.ratio != 0) && s.indexerCarry == (s.ratio == 4) && s.index == (s.ratio == 4),
         "serving pre-sum operations do not match the compression of the layer");
+    const auto role = [&](NormalizedRole r) {
+        const auto i = static_cast<unsigned>(r);
+        return i < a.normalized.count ? a.normalized.projections[i].output : nullptr;
+    };
     if (s.attentionCarry)
         check(seats.attention.kv && seats.attention.score && seats.attention.entries.table &&
-            seats.attention.entries.entry_bytes == static_cast<std::uint32_t>(s.attention.geometry.entryBytes()),
-            "serving pre-sum lost its per-seat attention compressor state");
+            seats.attention.entries.entry_bytes == static_cast<std::uint32_t>(s.attention.geometry.entryBytes()) &&
+            s.attention.geometry.stream == CompressedStream::Attention && s.attention.geometry.ratio == s.ratio &&
+            s.attention.projectedKV == role(NormalizedRole::CompressorKV) &&
+            s.attention.projectedScore == role(NormalizedRole::CompressorGate),
+            "serving pre-sum lost its per-seat attention compressor state or projection roles");
     if (s.indexerCarry)
         check(seats.indexer.kv && seats.indexer.score && seats.indexer.entries.table &&
-            seats.indexer.entries.entry_bytes == static_cast<std::uint32_t>(s.indexer.geometry.entryBytes()),
-            "serving pre-sum lost its per-seat indexer compressor state");
+            seats.indexer.entries.entry_bytes == static_cast<std::uint32_t>(s.indexer.geometry.entryBytes()) &&
+            s.indexer.geometry.stream == CompressedStream::Indexer && s.indexer.geometry.ratio == 4 &&
+            s.indexer.projectedKV == role(NormalizedRole::IndexKV) &&
+            s.indexer.projectedScore == role(NormalizedRole::IndexGate),
+            "serving pre-sum lost its per-seat indexer compressor state or projection roles");
     auto outTiles = post_attention::preparePrefillProjectionTiles(device, a.rows, output);
     check(outTiles.lowRank.input == s.output && static_cast<std::int64_t>(outTiles.lowRank.groups) * outTiles.lowRank.groupWidth ==
         static_cast<std::int64_t>(s.heads) * s.format.headDim, "the output projection does not read this attention");
-    const bool fastServing = outTiles.stripeReader != post_attention::PrefillOutputStripeReader::CountedFixedKDouble &&
-        outTiles.fullReader != post_attention::PrefillOutputFullReader::CountedFixedKDouble &&
-        verifier_rows::admitsQ8OrFloat(a.mix) && verifier_rows::admitsQ8OrFloat(a.normalized) &&
-        verifier_rows::admitsQ8OrFloat(a.query) && verifier_rows::admitsQ8OrFloat(outTiles.output);
-    const bool pureQ8Ingress = fastServing &&
+    const bool fastIngress = verifier_rows::admitsQ8OrFloat(a.mix) &&
+        verifier_rows::admitsQ8OrFloat(a.normalized) && verifier_rows::admitsQ8OrFloat(a.query);
+    const bool pureQ8Ingress = fastIngress &&
         verifier_rows::admitsQ8Only(a.mix) && verifier_rows::admitsQ8Only(a.normalized) &&
         verifier_rows::admitsQ8Only(a.query);
-    const bool pureQ8Output = fastServing && outTiles.lowRank.format == WeightFormat::Q8_0 &&
+    const bool fastOutput = outTiles.stripeReader != post_attention::PrefillOutputStripeReader::CountedFixedKDouble &&
+        outTiles.fullReader != post_attention::PrefillOutputFullReader::CountedFixedKDouble &&
+        verifier_rows::admitsQ8OrFloat(outTiles.output);
+    const bool pureQ8Output = fastOutput && outTiles.lowRank.format == WeightFormat::Q8_0 &&
         verifier_rows::admitsQ8Only(outTiles.output);
     std::size_t idxSharedTotal = 0u;
     if (s.index)
@@ -1058,7 +1078,8 @@ VerifierPreSumProgram VerifierPreSumProgram::prepareServing(DeviceId device, con
         const auto &i = s.shortlist;
         check(i.heads == a.indexFinish.heads && i.format.headDim == a.indexFinish.headDim && i.format.valid() && !i.format.fp8() &&
             i.topK > 0 && i.weightScale > 0.0f && std::isfinite(i.weightScale) && i.query == a.indexFinish.data &&
-            i.weights && i.selected && (s.contextLimit < 4 || i.scores), "serving pre-sum lost its indexer operands");
+            i.weights == role(NormalizedRole::IndexWeight) && i.selected && (s.contextLimit < 4 || i.scores),
+            "serving pre-sum lost its indexer operands");
         const auto idxShared = cuda_detail::indexerScoreSharedBytes(i.heads, i.format.headDim);
         check(idxShared + sizeof(float) * cuda_detail::kIndexerHeadTile * cuda_detail::kIndexerDotStride <= 48 * 1024,
             "serving pre-sum indexer query exceeds the shared-memory budget");
@@ -1078,39 +1099,39 @@ VerifierPreSumProgram VerifierPreSumProgram::prepareServing(DeviceId device, con
         static_cast<unsigned>(kDeepSeekV4SparseAttentionChunks);
     const unsigned idxWork = s.index ? live * static_cast<unsigned>((s.contextLimit / 4 + static_cast<int>(cuda_detail::kThreads) - 1) / static_cast<int>(cuda_detail::kThreads)) : 0u;
     const unsigned historyBlocks = std::min(historyNative.maximumGrid(), std::max({headWork, sparseWork, idxWork, live}));
-    if (fastServing)
-    {
-        const auto ingressNative = Native::prepare(device,
+
+    const auto ingressNative = fastIngress
+        ? Native::prepare(device,
             pureQ8Ingress ? reinterpret_cast<const void *>(deepSeekV4ServingIngressQ8)
                           : reinterpret_cast<const void *>(deepSeekV4ServingIngressFast),
-            cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve);
-        const auto outputNative = Native::prepare(device,
+            cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve)
+        : Native::prepare(device,
+            reinterpret_cast<const void *>(deepSeekV4ServingIngressGeneral),
+            cuda_detail::kThreads, sizeof(ServingGeneralIngressScratch), generation, NativeResidentLaunchPolicy::Cooperative, reserve);
+    const auto outputNative = fastOutput
+        ? Native::prepare(device,
             pureQ8Output ? reinterpret_cast<const void *>(deepSeekV4ServingOutputQ8)
                          : reinterpret_cast<const void *>(deepSeekV4ServingOutputFast),
-            cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve);
+            cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve)
+        : Native::prepare(device,
+            reinterpret_cast<const void *>(deepSeekV4ServingOutputGeneral),
+            cuda_detail::kThreads, sizeof(post_attention::PrefillOutputScratch), generation, NativeResidentLaunchPolicy::Cooperative, reserve);
 
-        unsigned ingressWork = prefillIngressGrid(a, live, ingressNative.maximumGrid());
+    unsigned ingressWork = prefillIngressGrid(a, live, ingressNative.maximumGrid());
+    if (fastIngress)
+    {
         ingressWork = std::max(ingressWork, verifier_rows::q8OrFloatWork(a.mix, live));
         ingressWork = std::max(ingressWork, verifier_rows::q8OrFloatWork(a.normalized, live));
         ingressWork = std::max(ingressWork, verifier_rows::q8OrFloatWork(a.query, live));
-        const unsigned ingressBlocks = std::min(ingressNative.maximumGrid(), ingressWork);
-        const unsigned outputWork = std::max(woWork, verifier_rows::q8OrFloatWork(sv.output.output, live));
-        const unsigned outputBlocks = std::min(outputNative.maximumGrid(), outputWork);
-
-        return VerifierPreSumProgram(std::make_shared<const Impl>(Impl{
-            a, {}, sv, ingressNative, ingressBlocks, true, true, true,
-            historyNative, outputNative, historyBlocks, outputBlocks}));
     }
-    const auto ingressNative = Native::prepare(device,
-        reinterpret_cast<const void *>(deepSeekV4ServingIngressGeneral),
-        cuda_detail::kThreads, sizeof(ServingGeneralIngressScratch), generation, NativeResidentLaunchPolicy::Cooperative, reserve);
-    const auto outputNative = Native::prepare(device,
-        reinterpret_cast<const void *>(deepSeekV4ServingOutputGeneral),
-        cuda_detail::kThreads, sizeof(post_attention::PrefillOutputScratch), generation, NativeResidentLaunchPolicy::Cooperative, reserve);
-    const unsigned ingressBlocks = std::min(ingressNative.maximumGrid(), prefillIngressGrid(a, live, ingressNative.maximumGrid()));
-    const unsigned outputBlocks = std::min(outputNative.maximumGrid(), std::max(post_attention::prefillProjectionWork(sv.output, live), woWork));
+    const unsigned ingressBlocks = std::min(ingressNative.maximumGrid(), ingressWork);
+    const unsigned outputWork = fastOutput
+        ? std::max(woWork, verifier_rows::q8OrFloatWork(sv.output.output, live))
+        : std::max(post_attention::prefillProjectionWork(sv.output, live), woWork);
+    const unsigned outputBlocks = std::min(outputNative.maximumGrid(), outputWork);
+
     return VerifierPreSumProgram(std::make_shared<const Impl>(Impl{
-        a, {}, sv, ingressNative, ingressBlocks, false, true, true,
+        a, {}, sv, ingressNative, ingressBlocks, fastIngress && fastOutput, true,
         historyNative, outputNative, historyBlocks, outputBlocks}));
 }
 
@@ -1126,13 +1147,6 @@ void VerifierPreSumProgram::record(void *stream, std::uint64_t generation) const
         Native::launch(impl_->native, inArgs, impl_->blocks, stream, generation);
         Native::launch(*impl_->servingHistory, histArgs, impl_->historyBlocks, stream, generation);
         Native::launch(*impl_->servingOutput, outArgs, impl_->outputBlocks, stream, generation);
-        return;
-    }
-    if (impl_->isServing)
-    {
-        auto serving = impl_->serving;
-        void *arguments[]{&ingress, &serving};
-        Native::launch(impl_->native, arguments, impl_->blocks, stream, generation);
         return;
     }
     auto banks = impl_->banks;

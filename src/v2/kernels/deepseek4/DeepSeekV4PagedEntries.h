@@ -50,6 +50,32 @@ struct PagedEntries
         const auto frame = table[std::size_t(seat) * pages_per_request + (entry >> shift)].index();
         return section + std::size_t(frame) * frame_bytes + std::size_t(entry & ((1u << shift) - 1u)) * entry_bytes;
     }
+    /** @return Address of an entry, loading its page-table record once and trapping if unmapped. */
+    SERVING_PAGE_RULE std::uint8_t *atChecked(std::uint32_t seat, std::uint32_t entry) const
+    {
+        const std::uint32_t page = entry >> shift;
+#if defined(__CUDA_ARCH__)
+        // Single-basic-block predicated PTX traps preserve straight-line register allocation
+        // inside 128-reg Hopper fused-Wo kernels while trapping before any out-of-range read.
+        asm volatile("{ .reg .pred p; setp.ge.u32 p, %0, %1; @p trap; }" :: "r"(page), "r"(pages_per_request));
+        const std::uint32_t raw = table[std::size_t(seat) * pages_per_request + page].bits;
+        asm volatile("{ .reg .pred p; setp.ne.u32 p, %0, %1; @p trap; }"
+            :: "r"(raw >> serving_pages::PageEntry::kIndexBits),
+               "n"(static_cast<std::uint32_t>(serving_pages::PagePlace::Resident)));
+        const std::uint32_t frame = raw & serving_pages::PageEntry::kIndexMask;
+        return section + std::size_t(frame) * frame_bytes + std::size_t(entry & ((1u << shift) - 1u)) * entry_bytes;
+#else
+        const serving_pages::PageEntry e =
+            page < pages_per_request ? table[std::size_t(seat) * pages_per_request + page] : serving_pages::PageEntry{};
+        if (!e.readable())
+        {
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_trap();
+#endif
+        }
+        return section + std::size_t(e.index()) * frame_bytes + std::size_t(entry & ((1u << shift) - 1u)) * entry_bytes;
+#endif
+    }
 };
 
 /**
@@ -64,6 +90,11 @@ struct PieceSeat
     PagedEntries entries{};
     /** @return Address of pool entry @p k. @param pool, bytes The pool in one block and its entry size. */
     template <class Byte> SERVING_PAGE_RULE Byte *entry(Byte *pool, std::uint32_t k, std::size_t bytes) const
+    {
+        return seat ? static_cast<Byte *>(entries.atChecked(*seat, k)) : pool + std::size_t(k) * bytes;
+    }
+    /** @return Address of pool entry @p k after the caller validated every page in range upfront. */
+    template <class Byte> SERVING_PAGE_RULE Byte *entryValidated(Byte *pool, std::uint32_t k, std::size_t bytes) const
     {
         return seat ? static_cast<Byte *>(entries.at(*seat, k)) : pool + std::size_t(k) * bytes;
     }

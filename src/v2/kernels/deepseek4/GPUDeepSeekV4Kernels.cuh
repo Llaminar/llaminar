@@ -417,10 +417,10 @@ void runCUDADeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, vo
             a.output != a.query && a.output != a.blockKV && std::isfinite(a.scale) && a.scale > 0.0f &&
             a.format.valid() && a.format.headDim <= kMaxHeadDim && a.format.headDim % 2 == 0 &&
             a.format.ropeDim == a.rope.ropeDim && a.blockRows > 0 && a.heads > 0 && a.window > 0 &&
+            a.requests > 0 && (a.requests == 1 || a.seat != nullptr) &&
             a.heads <= INT_MAX - (kAttentionHeadTile - 1) &&
             a.window <= INT_MAX - (kAttentionKeyTile - 1) - a.blockRows, "DSpark block attention operands or geometry");
-    const int requests = a.requests > 0 ? a.requests : 1;
-    const std::size_t totalRows = static_cast<std::size_t>(a.blockRows) * static_cast<std::size_t>(requests);
+    const std::size_t totalRows = static_cast<std::size_t>(a.blockRows) * static_cast<std::size_t>(a.requests);
     const std::size_t groups = (static_cast<std::size_t>(a.heads) + kAttentionHeadTile - 1) / kAttentionHeadTile;
     require(groups <= static_cast<std::size_t>(INT_MAX) / totalRows, "DSpark block attention grid exceeds device indexing");
     sparseAttentionKernel<false, DSparkBlockAttentionArgs>

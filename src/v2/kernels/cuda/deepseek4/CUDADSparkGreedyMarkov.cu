@@ -424,9 +424,10 @@ namespace
             sum[3] = fmaf(static_cast<float>(dot[3]), s1 * w1, sum[3]);
         }
         const unsigned c0 = column + g, c1 = column + g + 8u;
+        const int logitRowStride = a.peer.endpoints ? a.rows : a.blockStride;
         if (r0 < unsigned(a.requests))
         {
-            float *const logits0 = a.base.logits + std::size_t(int(r0) * a.rows + row) * columns - a.firstColumn;
+            float *const logits0 = a.base.logits + std::size_t(int(r0) * logitRowStride + row) * columns - a.firstColumn;
             if (c0 < unsigned(a.endColumn))
             {
                 const float v = __fadd_rn(logits0[c0], sum[0]);
@@ -442,7 +443,7 @@ namespace
         }
         if (r1 < unsigned(a.requests))
         {
-            float *const logits1 = a.base.logits + std::size_t(int(r1) * a.rows + row) * columns - a.firstColumn;
+            float *const logits1 = a.base.logits + std::size_t(int(r1) * logitRowStride + row) * columns - a.firstColumn;
             if (c0 < unsigned(a.endColumn))
             {
                 const float v = __fadd_rn(logits1[c0], sum[1]);
@@ -575,7 +576,7 @@ namespace
             grid.sync();
         }
         const int totalConf = a.requests * a.rows;
-        if (const int idx = static_cast<int>(blockIdx.x); idx < totalConf)
+        for (int idx = static_cast<int>(blockIdx.x); idx < totalConf; idx += static_cast<int>(gridDim.x))
         {
             const int req = idx / a.rows, row = idx % a.rows;
             const int token = row ? a.proposal[req * a.rows + row - 1] : a.anchor[req];
@@ -1037,20 +1038,33 @@ namespace
             grid.sync();
         }
         const int totalConf = a.requests * a.rows;
-        for (int idx = static_cast<int>(blockIdx.x); idx < totalConf; idx += static_cast<int>(gridDim.x))
+        if (a.base.hidden + a.base.rank <= kHeldConfidence)
         {
-            const int req = idx / a.rows, row = idx % a.rows;
-            const int token = row ? a.proposal[req * a.rows + row - 1] : a.anchor[req];
-            auto operands = a.base;
-            operands.preNorm += std::size_t(req * a.blockStride + row) * a.base.hidden;
-            operands.confidence += idx;
-            if (operands.hidden + operands.rank <= kHeldConfidence)
-                publishHeldConfidence(operands, scratch.conf, [&](int k) { return inputColumn(a, token, k); }, false);
-            else if (t < 32u)
+            for (int idx = static_cast<int>(blockIdx.x); idx < totalConf; idx += static_cast<int>(gridDim.x))
             {
+                const int req = idx / a.rows, row = idx % a.rows;
+                const int token = row ? a.proposal[req * a.rows + row - 1] : a.anchor[req];
+                auto operands = a.base;
+                operands.preNorm += std::size_t(req * a.blockStride + row) * a.base.hidden;
+                operands.confidence += idx;
+                publishHeldConfidence(operands, scratch.conf, [&](int k) { return inputColumn(a, token, k); }, false);
+            }
+        }
+        else if (blockIdx.x == 0u && t < 32u)
+        {
+            // Serialize across requests/rows on CTA 0 warp 0 so shared a.base.embedding/confidenceInput never race across CTAs.
+#pragma unroll 1
+            for (int idx = 0; idx < totalConf; ++idx)
+            {
+                const int req = idx / a.rows, row = idx % a.rows;
+                const int token = row ? a.proposal[req * a.rows + row - 1] : a.anchor[req];
+                auto operands = a.base;
+                operands.preNorm += std::size_t(req * a.blockStride + row) * a.base.hidden;
+                operands.confidence += idx;
                 for (int c = static_cast<int>(t); c < operands.rank; c += 32) operands.embedding[c] = inputColumn(a, token, c);
                 __syncwarp();
                 cuda_markov::publishConfidence(operands);
+                __syncwarp();
             }
         }
     }
@@ -1112,6 +1126,13 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
     const int blockStride = b.blockStride > 0 ? b.blockStride : b.blockRows;
     if (requests > 8 || blockStride < b.blockRows || (requests > 1 && shared && !hasBias))
         throw std::invalid_argument("DeepSeek-V4 resident Markov batched requests require 1..8 requests (single-card or bias plane)");
+    if (shared && (requests > 1 || hasBias))
+    {
+        const std::size_t peerWords = static_cast<std::size_t>(2) * static_cast<std::size_t>(b.peer.layout.participants) *
+            static_cast<std::size_t>(requests);
+        if (peerWords > 64u || peerWords > b.peer.layout.bank_elements)
+            throw std::invalid_argument("DeepSeek-V4 resident Markov batched peer exchange exceeds scratch or inbox capacity");
+    }
     if (hasBias && (!b.bias.scales || b.bias.first != b.firstColumn || b.bias.columns != own || b.bias.width != a.rank ||
         a.rank != CUDADSparkGreedyMarkovProgram::kHeldBiasRank || a.hidden + a.rank > kHeldConfidence))
         throw std::invalid_argument("DeepSeek-V4 resident Markov has a bias copy of other columns");
@@ -1120,7 +1141,7 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
         static_cast<std::size_t>(cudaHardwareMetadata().at(device.ordinal).sm_count) * kResidents,
         b.partialIds.size() / static_cast<std::size_t>(requests),
         b.partialValues.size() / static_cast<std::size_t>(requests)}));
-    const bool useHeld = hasBias && admitsHeldBias(own, a.rank, smEstBlocks);
+    bool useHeld = hasBias && admitsHeldBias(own, a.rank, smEstBlocks);
     std::size_t dynamicShared = 0u;
     if (useHeld && requests > 1)
     {
@@ -1142,15 +1163,25 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
     const NativeArgs args{a, w2, b.inputWeights, b.inputFormat, stride, b.blockRows, requests, blockStride, b.anchor,
         b.codes.data(), b.scales.data(), b.partialIds.data(), b.partialValues.data(), b.supportStride, b.support, b.probability, b.proposal,
         b.firstColumn, b.firstColumn + own, b.peer, b.bias};
-    const auto native = Boundary::prepare(device, function, threads, dynamicShared, workspaceGeneration);
+    auto native = Boundary::prepare(device, function, threads, dynamicShared, workspaceGeneration);
     // Every block has columns of its own. The winner does not depend on their number: ties go to the lowest identifier.
     const auto perReqPartials = b.partialIds.size() / static_cast<std::size_t>(requests);
-    const auto blocks = static_cast<unsigned>(std::min({dsparkMarkovPartials(own), static_cast<std::size_t>(native.maximumGrid()),
-        perReqPartials, b.partialValues.size() / static_cast<std::size_t>(requests)}));
+    auto computeBlocks = [&](const NativeCooperativeKernelAdmission &adm) {
+        return static_cast<unsigned>(std::min({dsparkMarkovPartials(own), static_cast<std::size_t>(adm.maximumGrid()),
+            perReqPartials, b.partialValues.size() / static_cast<std::size_t>(requests)}));
+    };
+    auto blocks = computeBlocks(native);
+    if (useHeld && (!admitsHeldBias(own, a.rank, blocks) || (requests == 1 && static_cast<unsigned>(b.blockRows) > blocks)))
+    {
+        // Targets with 100 KB SMEM (sm_86/sm_89/sm_121) can only run 1 CTA/SM of 51 KB HeldBiasBatchScratch;
+        // fall back cleanly to L2-resident 8-bit W2 Markov (<= 40 KB static SMEM) on the same bias plane.
+        useHeld = false;
+        function = reinterpret_cast<const void *>(residentDSparkL2BiasMarkovKernel);
+        native = Boundary::prepare(device, function, threads, 0u, workspaceGeneration);
+        blocks = computeBlocks(native);
+    }
     if (!blocks)
         throw std::invalid_argument("DeepSeek-V4 resident Markov lost its original vocabulary partials");
-    if (useHeld && (!admitsHeldBias(own, a.rank, blocks) || static_cast<unsigned>(b.blockRows * requests) > blocks))
-        throw std::invalid_argument("DeepSeek-V4 resident Markov cannot hold its bias columns on this device");
     return CUDADSparkGreedyMarkovProgram(std::make_shared<const Impl>(Impl{args, native, blocks}));
 }
 

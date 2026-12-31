@@ -1727,5 +1727,42 @@ TEST(Test__ServingStepRulesReplay, PlanConfidenceDraftGateRespectsCalibratedH100
     EXPECT_GT(planConfidenceDraftGate(s, 8u), 0u);
     EXPECT_EQ(s.sched_best[0], 5u);
     for (std::uint32_t i = 1u; i < 8u; ++i) EXPECT_EQ(s.sched_best[i], 0u);
+
+    // 4) Confidence-trimmed rounds (reserved_drafts > 0, drafts == 0) must feed back into
+    //    trimmed_draft_rounds and shut off planConfidenceDraftGate without mutating Seat::drafted/rounds.
+    s.seats[0].rounds = s.seats[0].drafted = s.seats[0].accepted = 0u;
+    s.trimmed_draft_rounds[0] = 0u;
+    std::fill_n(policyOf(s, 0) + kDeviceGenerationControlMtp2DraftConfQ0, 8, 0);
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 5; // non-probe clock
+    for (int t = 0; t < 20; ++t)
+    {
+        Step step{};
+        step.decode_rows = 1u;
+        step.decode_seat[0] = 0u;
+        step.decode_position[0] = s.pages.rows[0];
+        step.drafts[0] = 0u;
+        step.reserved_drafts[0] = 5u;
+        ASSERT_TRUE(grantAppend(s.pages, 0u, 6u));
+        Decoded dec{};
+        dec.accepted[0] = 0u;
+        dec.token[0] = 42;
+        commit(s, step, dec, 0);
+    }
+    EXPECT_EQ(s.seats[0].rounds, 0u);
+    EXPECT_EQ(s.seats[0].drafted, 0u);
+    EXPECT_EQ(s.trimmed_draft_rounds[0], 20u);
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 5; // non-probe clock
+    EXPECT_EQ(planConfidenceDraftGate(s, 8u), 0u);
+    EXPECT_EQ(s.sched_best[0], 0u);
+
+    // 5) Quadratic probe accounting across a wave boundary (B=32, 29 locked rows -> only 3 rows before wave 2):
+    //    subsequent paused seats must observe full reserved probe_rows and must not stampede into wave 2.
+    s.most_body_rows = 12u; // 8 seats anchored + 4 rows left in wave 1
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 3; // probeDue(4) == true
+    EXPECT_GT(planConfidenceDraftGate(s, 8u), 0u);
+    std::uint32_t probed = 0u;
+    for (std::uint32_t i = 0u; i < 8u; ++i)
+        if (s.sched_best[i] > 0u) ++probed;
+    EXPECT_LE(probed, 2u); // Must not stampede all 8 seats past wave 1!
 }
 } // namespace

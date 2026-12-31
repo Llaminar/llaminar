@@ -91,7 +91,7 @@ namespace llaminar2::deepseek4::cuda::prefill_q8
                     else
                         warpTasks += tiles8 * passes16;
                 }
-                else if (AllowWide32x256 && p.columns >= 2048u)
+                else if (AllowWide32x256 && p.columns >= 4096u && (!p.packed.orderedReducer || p.packed.serial.count <= 1))
                     ctaTasks += ((p.columns + 255u) / 256u) * passes16;
                 else
                     ctaTasks += ((p.columns + 127u) / 128u) * passes16;

@@ -15,6 +15,7 @@
 #include "execution/local_execution/graph/IRetainedGraphStorageBoundary.h"
 #include "execution/local_execution/graph/RetainedStoragePerfStats.h"
 #include "execution/serving/GPUServingSeatStates.h"
+#include "execution/serving/ServingWindowCalibrator.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/serving/CUDAServingSampler.h"
 #include "kernels/cuda/serving/CUDAServingWindow.h"
@@ -75,6 +76,8 @@ struct CUDAServingWindowDevice::Impl
     std::uint8_t *report = nullptr;       ///< Pinned; what it reads after it.
     std::size_t report_bytes = 0;
     void *done = nullptr;                 ///< Event after the report.
+    cudaEvent_t cal_start = nullptr;      ///< Timing event before calibration graph launch (lazy).
+    cudaEvent_t cal_stop = nullptr;       ///< Timing event after calibration graph launch (lazy).
     std::optional<std::chrono::steady_clock::time_point> last_end; ///< Of the last window.
     std::chrono::steady_clock::time_point started;
     PeerPushBinding cards{};              ///< The exchange of a group.
@@ -114,6 +117,8 @@ struct CUDAServingWindowDevice::Impl
         // The graphs hold addresses of everything below.
         graph.reset();
         captures.clear();
+        if (cal_start) cudaEventDestroy(cal_start);
+        if (cal_stop) cudaEventDestroy(cal_stop);
         if (done) backend->destroyEvent(done, ordinal);
         if (staging) backend->freePinned(staging, ordinal);
         if (report) backend->freePinned(report, ordinal);
@@ -147,6 +152,83 @@ struct CUDAServingWindowDevice::Impl
         try { storage_perf_stats.publish(storage.boundary->terminalObservation(), DeviceId::cuda(ordinal).toString()); }
         catch (...) { if (!failure) throw; }
         if (failure) std::rethrow_exception(failure);
+    }
+
+    /** @brief Join an active retained host-storage interval without publishing telemetry (calibration probes). */
+    void awaitStorageTerminalQuiet()
+    {
+        if (!storage.boundary || !storage.boundary->hasActiveInterval()) return;
+        storage.boundary->awaitTerminal();
+    }
+
+    /** @brief Construct the clean initial serving_step::State using current geometry and installed cost ledger. */
+    serving_step::State initialState() const
+    {
+        serving_step::State state{};
+        state.seats = at<Seat>("seats");
+        state.tokens = at<std::int32_t>("tokens");
+        state.pages = {at<rules::FrameRecord>("records"), at<std::uint32_t>("free"), at<rules::PageEntry>("table"), at<std::uint32_t>("rows"),
+            g.frames, g.seats, g.pagesPerRequest(), g.page_rows, g.frames, 0u, 0u};
+        state.seat_count = g.seats;
+        state.context = g.context;
+        state.most_chunk_rows = g.most_chunk_rows;
+        state.most_body_rows = g.most_body_rows;
+        state.counted_pieces = g.counted_pieces;
+        if (g.image_tokens) state.prompt_keys = at<std::int32_t>("prompt_keys");
+        state.penalty_history = at<std::int32_t>("history");
+        state.vocabulary = g.vocabulary;
+        state.staging_rows = g.staging_pages * g.page_rows;
+        state.away_pages = g.staging_pages ? g.away_pages : 0u;
+        state.most_drafts = g.most_drafts;
+        state.block_drafts = g.block_drafts;
+        state.batched_block_drafts = g.batched_block_drafts;
+        state.mixed_block_verify = g.mixed_block_verify;
+        state.confidence_scheduled = g.confidence_scheduled;
+        state.cost_target_base_us = g.cost_target_base_us;
+        state.cost_target_row_us = g.cost_target_row_us;
+        state.cost_draft_start_us = g.cost_draft_start_us;
+        state.cost_draft_per_us = g.cost_draft_per_us;
+        if (g.most_drafts) state.depth_policies = at<std::int32_t>("depth_policies");
+        if (g.buckets())
+        {
+            state.prefixes = {at<rules::KeptPage>("kept"), at<std::int32_t>("kept_tokens"), at<std::uint32_t>("buckets"), g.buckets(), 0u, 0u};
+            state.page_keys = at<std::uint64_t>("page_keys");
+            state.prefixes.slot = g.checkpoints ? at<std::uint32_t>("checkpoint_entries") : nullptr;
+            state.prefixes.slots = g.checkpoints;
+            state.prefixes.needs_checkpoint = g.state_bytes != 0u;
+        }
+        return state;
+    }
+
+    /** @brief Reset all mutable control buffers, free-frame stack, initial state, and seat states cleanly. */
+    void resetMutableState()
+    {
+        finishWindow();
+        auto isReadOnly = [](const char *name) {
+            return std::strcmp(name, "state_spans") == 0 || std::strcmp(name, "sections") == 0 ||
+                std::strcmp(name, "rope_low") == 0 || std::strcmp(name, "rope_high") == 0 ||
+                std::strcmp(name, "rotation") == 0 || std::strcmp(name, "codes") == 0 ||
+                std::strcmp(name, "traced_states") == 0;
+        };
+        for (const auto &arr : g.arrays())
+        {
+            if (!arr.bytes || isReadOnly(arr.name)) continue;
+            if (!backend->memset(control.getBuffer(arr.name), 0, arr.bytes, ordinal, stream))
+                throw std::runtime_error(std::string("serving window reset failed on buffer ") + arr.name);
+        }
+        const auto state = initialState();
+        upload(state_at, &state, sizeof(state));
+        std::vector<std::uint32_t> free(g.frames);
+        std::iota(free.rbegin(), free.rend(), 0u);
+        upload(state.pages.free_frames, free.data(), free.size() * sizeof(std::uint32_t));
+        if (recurrent)
+        {
+            for (std::uint32_t seat = 0u; seat < g.seats; ++seat)
+                if (!recurrent->resetSeat(static_cast<int>(seat), stream))
+                    throw std::runtime_error("serving window reset failed to clear recurrent seat state");
+        }
+        last_end.reset();
+        finishWindow();
     }
 
     void allocate(const GPUServingCodecParameters &codec)
@@ -185,39 +267,7 @@ struct CUDAServingWindowDevice::Impl
         done = backend->createEvent(ordinal);
         if (!staging || !report || !done) throw std::runtime_error("the host memory of the serving session could not be allocated");
 
-        serving_step::State state{};
-        state.seats = at<Seat>("seats");
-        state.tokens = at<std::int32_t>("tokens");
-        state.pages = {at<rules::FrameRecord>("records"), at<std::uint32_t>("free"), at<rules::PageEntry>("table"), at<std::uint32_t>("rows"),
-            g.frames, g.seats, g.pagesPerRequest(), g.page_rows, g.frames, 0u, 0u};
-        state.seat_count = g.seats;
-        state.context = g.context;
-        state.most_chunk_rows = g.most_chunk_rows;
-        state.most_body_rows = g.most_body_rows;
-        state.counted_pieces = g.counted_pieces;
-        if (g.image_tokens) state.prompt_keys = at<std::int32_t>("prompt_keys");
-        state.penalty_history = at<std::int32_t>("history");
-        state.vocabulary = g.vocabulary;
-        state.staging_rows = g.staging_pages * g.page_rows;
-        state.away_pages = g.staging_pages ? g.away_pages : 0u;
-        state.most_drafts = g.most_drafts;
-        state.block_drafts = g.block_drafts;
-        state.batched_block_drafts = g.batched_block_drafts;
-        state.mixed_block_verify = g.mixed_block_verify;
-        state.confidence_scheduled = g.confidence_scheduled;
-        state.cost_target_base_us = g.cost_target_base_us;
-        state.cost_target_row_us = g.cost_target_row_us;
-        state.cost_draft_start_us = g.cost_draft_start_us;
-        state.cost_draft_per_us = g.cost_draft_per_us;
-        if (g.most_drafts) state.depth_policies = at<std::int32_t>("depth_policies");
-        if (g.buckets())
-        {
-            state.prefixes = {at<rules::KeptPage>("kept"), at<std::int32_t>("kept_tokens"), at<std::uint32_t>("buckets"), g.buckets(), 0u, 0u};
-            state.page_keys = at<std::uint64_t>("page_keys");
-            state.prefixes.slot = g.checkpoints ? at<std::uint32_t>("checkpoint_entries") : nullptr;
-            state.prefixes.slots = g.checkpoints;
-            state.prefixes.needs_checkpoint = g.state_bytes != 0u;
-        }
+        const serving_step::State state = initialState();
         state_at = at<serving_step::State>("state");
         upload(state_at, &state, sizeof(state));
         std::vector<std::uint32_t> free(g.frames);
@@ -839,5 +889,96 @@ std::uint32_t CUDAServingWindowDevice::freeFrames() const
     if (!d.backend->deviceToHostOnStream(&state, d.state_at, sizeof(state), d.ordinal, d.stream)) throw std::runtime_error("the state of the serving session could not be read");
     d.finishWindow();
     return state.pages.free_count + state.pages.idle;
+}
+
+bool CUDAServingWindowDevice::launchCalibration(std::string &error)
+{
+    auto &d = *impl_;
+    try
+    {
+        check(cudaSetDevice(d.ordinal), "selecting device for calibration launch");
+        if (!d.cal_start) check(cudaEventCreate(&d.cal_start), "creating calibration start event");
+        if (!d.cal_stop) check(cudaEventCreate(&d.cal_stop), "creating calibration stop event");
+        if (d.storage.boundary) d.storage.boundary->beginAdmission(++d.storage_epoch, d.stream);
+        const auto cu_stream = static_cast<cudaStream_t>(d.stream);
+        check(cudaEventRecord(d.cal_start, cu_stream), "recording calibration start event");
+        if (!d.graph->launch()) throw std::runtime_error("the calibration serving window did not start");
+        check(cudaEventRecord(d.cal_stop, cu_stream), "recording calibration stop event");
+        if (!d.backend->deviceToHostOnStream(d.report, d.reporting.report, sizeof(WindowReport), d.ordinal, d.stream))
+            throw std::runtime_error("the calibration window report could not be read");
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        if (d.storage.boundary && d.storage.boundary->hasActiveInterval())
+        {
+            try
+            {
+                d.storage.boundary->recordTerminalClose(d.stream);
+                d.finishWindow();
+                d.awaitStorageTerminalQuiet();
+            }
+            catch (...) {}
+        }
+        error = e.what();
+        return false;
+    }
+}
+
+bool CUDAServingWindowDevice::finishCalibration(double &elapsed_us, std::string &error, ServingGroupReport *group)
+{
+    auto &d = *impl_;
+    try
+    {
+        check(cudaSetDevice(d.ordinal), "selecting device for calibration finish");
+        d.finishWindow();
+        d.awaitStorageTerminalQuiet();
+        float ms = 0.0f;
+        check(cudaEventElapsedTime(&ms, d.cal_start, d.cal_stop), "reading calibration GPU elapsed time");
+        elapsed_us = static_cast<double>(ms) * 1000.0;
+        WindowReport report;
+        std::memcpy(&report, d.report, sizeof(report));
+        if (group) *group = {report.stop, report.failed, report.fingerprint};
+        if (report.refused) throw std::runtime_error("calibration window page bookkeeping refused " + std::to_string(report.refused) + " ops");
+        if (report.late) throw std::runtime_error("calibration window rejected " + std::to_string(report.late) + " commands");
+        if (!report.healthy) throw std::runtime_error("calibration window ended unhealthy");
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        error = e.what();
+        return false;
+    }
+}
+
+bool CUDAServingWindowDevice::runCalibrationWindow(std::span<const Command> commands, std::uint32_t steps, double &elapsed_us, std::string &error)
+{
+    return begin(commands, steps, error) && launchCalibration(error) && finishCalibration(elapsed_us, error);
+}
+
+void CUDAServingWindowDevice::setStepCostLedger(const serving_cost::StepCostLedger &ledger)
+{
+    auto &d = *impl_;
+    d.g.cost_target_base_us = ledger.target_base_us;
+    d.g.cost_target_row_us = ledger.target_row_us;
+    d.g.cost_draft_start_us = ledger.draft_start_us;
+    d.g.cost_draft_per_us = ledger.draft_per_us;
+    const std::uint32_t costs[4]{
+        ledger.target_base_us, ledger.target_row_us, ledger.draft_start_us, ledger.draft_per_us};
+    static_assert(offsetof(serving_step::State, cost_target_row_us) == offsetof(serving_step::State, cost_target_base_us) + 4u);
+    static_assert(offsetof(serving_step::State, cost_draft_start_us) == offsetof(serving_step::State, cost_target_base_us) + 8u);
+    static_assert(offsetof(serving_step::State, cost_draft_per_us) == offsetof(serving_step::State, cost_target_base_us) + 12u);
+    d.upload(reinterpret_cast<std::uint8_t *>(d.state_at) + offsetof(serving_step::State, cost_target_base_us), costs, sizeof(costs));
+    d.finishWindow();
+}
+
+void CUDAServingWindowDevice::resetAfterCalibration()
+{
+    impl_->resetMutableState();
+}
+
+serving_cost::StepCostLedger CUDAServingWindowDevice::calibrateStepCostLedger()
+{
+    return serving_cost::calibrateServingWindow(*this, impl_->g);
 }
 } // namespace llaminar2

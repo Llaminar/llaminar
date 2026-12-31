@@ -354,7 +354,7 @@ WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4Draf
         keep(kHeadPlane, bytes);
         if (copiesBias(m)) keep(kBiasPlane, CUDADraftHeadPlane::bytes(mostColumns(m.block().vocab, participants), m.markovRank()));
     }
-    else if (participants == 1 && copiesBias(m) && m.block().vocab >= 32768)
+    else if (copiesBias(m) && m.block().vocab >= 32768)
     {
         keep(kBiasPlane, CUDADraftHeadPlane::bytes(m.block().vocab, m.markovRank()));
     }

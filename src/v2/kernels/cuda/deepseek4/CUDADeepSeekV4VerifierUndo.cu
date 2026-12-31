@@ -48,7 +48,7 @@ namespace
         if (window->settle_max_width <= 1u && window->settle_width <= 1u) return; // Fast-exit when no request had draft rows.
         const VerifierUndoLayer u = layers[blockIdx.x];
         const std::uint32_t requests = window->settled, width = window->settle_width;
-        if (!requests) __trap();
+        if (!requests || requests > serving_step::kMaxSeats) __trap();
         const bool mixed = window->settle_end[0] != 0u;
         if (!mixed && (!width || requests > maximumRows / width)) __trap();
         const std::uint32_t maxWidth = window->settle_max_width ? window->settle_max_width : width;
@@ -60,7 +60,7 @@ namespace
             const std::uint32_t last = window->settle_row[request];
             const std::uint32_t first = mixed ? window->settle_first[request] : (last - last % width);
             const std::uint32_t end = mixed ? window->settle_end[request] : (first + width);
-            if (last < first || last >= end || end > maximumRows || (!mixed && end > uniformRows)) __trap();
+            if (last < first || last >= end || (end - first) > maxWidth || end > maximumRows || (!mixed && end > uniformRows)) __trap();
 #pragma unroll 1
             for (std::uint32_t row = last + 1u; row < end; ++row) verifier_undo::restore(u, row);
         }

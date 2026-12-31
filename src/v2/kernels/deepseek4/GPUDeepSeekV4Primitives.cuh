@@ -846,7 +846,7 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                     }
                     else if constexpr (serving)
                     {
-                        source = a.pool.at(row.seat, static_cast<std::uint32_t>(block));
+                        source = a.pool.atChecked(row.seat, static_cast<std::uint32_t>(block));
                     }
                     else source = a.pool + static_cast<std::size_t>(block) * entryBytes;
                 }
@@ -1116,13 +1116,13 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
     __syncthreads();
     if (sj == 0) rowScale[si] = l;
     __syncthreads();
-    if (fixed || verifier || chunks > 1)
+    if (fixed || verifier || serving || chunks > 1)
     {
         // Split decode: publish this chunk's online-softmax partials. The 16
         // threads of a head agree on (m, l); one writes them and every slice
         // thread stores its two head rows of the o accumulator. Region =
         // [m:16][l:16][o: 16 heads x headDim] of chunk c in ascending order.
-        if (fixed || verifier || a.partial)
+        if (fixed || verifier || serving || a.partial)
         {
             const int regionSize = kAttentionHeadTile * (2 + dim);
             float *chunkBase = a.partial +

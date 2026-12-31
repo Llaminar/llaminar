@@ -407,9 +407,9 @@ namespace
             const unsigned passes = (rows + prefill_q8::kNarrow8Rows - 1u) / prefill_q8::kNarrow8Rows;
             if (p.kind == wave::ResidentProjectionEncoding::Packed)
             {
-                if (a.mix.packs) wave::publishResidentDenseK32(a.mix.input, a.mix.reduction, rows, a.bank, grid);
                 if (verifier_rows::isQ8NarrowHighK(p))
                 {
+                    if (a.mix.packs) wave::publishResidentDenseK32(a.mix.input, a.mix.reduction, rows, a.bank, grid);
                     const unsigned tasks = p.columns * passes;
 #pragma unroll 1
                     for (unsigned task = blockIdx.x; task < tasks; task += gridDim.x)

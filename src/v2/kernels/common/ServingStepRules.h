@@ -125,6 +125,7 @@ struct State
     std::uint32_t growth[kMaxSeats], release[kMaxSeats];
     std::uint32_t sched_cap[kMaxSeats], sched_admitted[kMaxSeats], sched_best[kMaxSeats];
     std::uint32_t sched_surv_q20[kMaxSeats * kMaxDrafts];
+    std::uint32_t trimmed_draft_rounds[kMaxSeats]; ///< Confidence-scheduled rounds where DSpark ran (reserved_drafts > 0) but scheduler trimmed drafts to 0.
     /** Seats x context, or null without image prompts: what identifies a prompt token, see promptKey(). */
     std::int32_t *prompt_keys;
     std::uint32_t counted_pieces;           ///< As in BodyLimits.
@@ -132,10 +133,10 @@ struct State
     std::uint32_t batched_block_drafts;     ///< Non-zero when a block drafter (DSpark) batches up to mostRequests(l, 1) requests in one graph.
     std::uint32_t mixed_block_verify;       ///< As in BodyLimits: heterogeneous verification widths packed into total-row bodies 1..most_body_rows.
     std::uint32_t confidence_scheduled;     ///< Non-zero when DSpark confidence logits schedule per-request verified depths after drafting (Issue #135).
-    std::uint32_t cost_target_base_us;      ///< Measured target-forward fixed overhead (us); 0 uses placement default.
-    std::uint32_t cost_target_row_us;       ///< Measured target-forward marginal cost per live row (us); 0 uses placement default.
-    std::uint32_t cost_draft_start_us;      ///< Measured drafter wave launch overhead (us); 0 uses placement default.
-    std::uint32_t cost_draft_per_us;        ///< Measured drafter marginal cost per drafted request (us); 0 uses placement default.
+    std::uint32_t cost_target_base_us;      ///< Runtime-calibrated target-forward fixed overhead (us); 0 uses synthetic replay default.
+    std::uint32_t cost_target_row_us;       ///< Runtime-calibrated target-forward marginal cost per live row (us).
+    std::uint32_t cost_draft_start_us;      ///< Runtime-calibrated drafter wave launch overhead (us).
+    std::uint32_t cost_draft_per_us;        ///< Runtime-calibrated drafter marginal cost per drafted request (us).
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -248,12 +249,14 @@ SERVING_PAGE_RULE bool admit(State &s, std::uint32_t seat, const Seat &request)
     to.tokens = to.forced_until = request.prompt_tokens;
     if (to.loadable > request.prompt_tokens || !s.staging_rows) to.loadable = 0u;
     to.asks = to.staged_rows = to.rounds = to.drafted = to.accepted = 0u;
+    s.trimmed_draft_rounds[seat] = 0u;
     return true;
 }
 SERVING_PAGE_RULE void finish(State &s, std::uint32_t seat, Finish why)
 {
     s.seats[seat].phase = Phase::Finished;
     s.seats[seat].finish = why;
+    s.trimmed_draft_rounds[seat] = 0u;
     serving_pages::truncate(s.pages, seat, 0u);
 }
 SERVING_PAGE_RULE bool cancel(State &s, std::uint32_t seat, std::uint64_t id)
@@ -369,6 +372,39 @@ SERVING_PAGE_RULE std::int32_t *policyOf(const State &s, std::uint32_t i)
     return s.depth_policies + static_cast<std::uint64_t>(i) * sampling_math::kDeviceGenerationControlCount;
 }
 
+/** @brief Affine serving step cost ledger in microseconds. */
+struct StepCostLedger
+{
+    std::uint64_t target_base_us;
+    std::uint64_t target_row_us;
+    std::uint64_t draft_start_us;
+    std::uint64_t draft_per_us;
+};
+
+/**
+ * @brief Active affine step cost ledger in microseconds.
+ *
+ * Production serving sessions calibrate these four values once at runtime startup on the live
+ * GPU(s), model weights, and quantization (setting cost_target_base_us > 0). Using
+ * cost_target_base_us != 0 as the single sentinel lets calibrated zero start or zero per-request
+ * draft costs stand without falling back to synthetic defaults.
+ */
+SERVING_PAGE_RULE StepCostLedger activeStepCostLedger(const State &s)
+{
+    if (s.cost_target_base_us != 0u)
+    {
+        return {
+            s.cost_target_base_us,
+            s.cost_target_row_us ? s.cost_target_row_us : 1u,
+            s.cost_draft_start_us,
+            s.cost_draft_per_us
+        };
+    }
+    return s.block_drafts
+        ? StepCostLedger{6000u, 970u, 1200u, 300u}
+        : StepCostLedger{14000u, 2900u, 1200u, 400u};
+}
+
 SERVING_PAGE_RULE std::uint32_t logicalDepth(const State &s, std::uint32_t i, std::uint32_t k)
 {
     const Seat &r = s.seats[i];
@@ -413,10 +449,14 @@ SERVING_PAGE_RULE std::uint32_t advanceSurvival(State &s, std::uint32_t i, std::
 {
     const auto *z = policyOf(s, i) + sampling_math::kDeviceGenerationControlMtp2DraftConfQ0;
     const Seat &r = s.seats[i];
-    const std::uint64_t pool_den = s.block_drafts ? (3ull * r.drafted + 6ull) : (5ull * r.drafted + 10ull);
+    // Include confidence-trimmed rounds (drafter ran, scheduler trimmed d=0) in hop-0 risk and pool
+    // without mutating Seat::drafted/Seat::rounds or learnDepth, preventing a pre-draft gate blind spot.
+    const std::uint32_t trimmed = s.confidence_scheduled ? s.trimmed_draft_rounds[i] : 0u;
+    const std::uint64_t eff_drafted = std::uint64_t(r.drafted) + trimmed;
+    const std::uint64_t pool_den = s.block_drafts ? (3ull * eff_drafted + 6ull) : (5ull * eff_drafted + 10ull);
     const std::uint64_t pool_num = s.block_drafts ? (3ull * r.accepted + 4ull) : (5ull * r.accepted + 8ull);
     const std::uint64_t p_pool = (pool_num * kUnit + pool_den / 2u) / pool_den;
-    const std::uint32_t n = j ? static_cast<std::uint32_t>(z[j - 1u]) : r.rounds;
+    const std::uint32_t n = j ? static_cast<std::uint32_t>(z[j - 1u]) : (r.rounds + trimmed);
     const std::uint32_t pass = j < 4u ? static_cast<std::uint32_t>(z[4u + j])
         : r.accepted - static_cast<std::uint32_t>(z[4] + z[5] + z[6] + z[7]);
     const std::uint64_t den = n + 2ull;
@@ -485,12 +525,13 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
     const bool due = probeDue(max_clock + 1u);
     const auto B = s.most_body_rows;
     const auto w = !s.block_drafts ? B : !s.batched_block_drafts ? 1u : B < 8u ? B : 8u;
-    // Monotone pure-decode affine ledgers (us): configured placement costs, or defaults (DSpark 2xH100 / inline Qwen4Exp).
-    const auto base = s.cost_target_base_us ? s.cost_target_base_us : (s.block_drafts ? 6000u : 14000u);
-    const auto row = s.cost_target_row_us ? s.cost_target_row_us : (s.block_drafts ? 970u : 2900u);
-    const auto start = s.cost_draft_start_us ? s.cost_draft_start_us : 1200u;
-    const auto per = s.cost_draft_per_us ? s.cost_draft_per_us : (s.block_drafts ? 300u : 400u);
-    std::uint32_t cost = row * rows, reward = live * kUnit;
+    const auto ledger = activeStepCostLedger(s);
+    const std::uint64_t base = ledger.target_base_us;
+    const std::uint64_t row = ledger.target_row_us;
+    const std::uint64_t start = ledger.draft_start_us;
+    const std::uint64_t per = ledger.draft_per_us;
+    std::uint64_t cost = row * rows;
+    std::uint32_t reward = live * kUnit;
     // Price all locked groups once, excluding the movable seats' predictor work.
     if (s.mixed_block_verify)
     {
@@ -511,7 +552,8 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
             if (!s.block_drafts || j == 1u) cost += start * turns(active, w) + per * active;
         }
         const std::uint32_t baseReward = reward;
-        std::uint32_t best = 0u, bestReward = 0u, bestCost = 1u, probeCap = 0u;
+        std::uint32_t best = 0u, bestReward = 0u, probeCap = 0u;
+        std::uint64_t bestCost = 1u;
         for (std::uint32_t k = 0u; k <= cap; ++k)
         {
             if (k)
@@ -531,7 +573,7 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
                     cost += start * (turns(active + dyn, w) - turns(active, w)) + per * dyn;
                 }
             }
-            const auto us = cost + base * turns(rows + k * dyn, B);
+            const std::uint64_t us = cost + base * turns(rows + k * dyn, B);
             if (std::uint64_t(reward) * bestCost > std::uint64_t(bestReward) * us)
             {
                 best = k;
@@ -565,7 +607,8 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
         if (j && (!s.block_drafts || j == 1u)) cost += start * turns(active, w) + per * active;
     }
     const std::uint32_t baseReward = reward;
-    std::uint32_t best = 0u, bestReward = 0u, bestCost = 1u, probeCap = 0u;
+    std::uint32_t best = 0u, bestReward = 0u, probeCap = 0u;
+    std::uint64_t bestCost = 1u;
     for (std::uint32_t k = 0u; k <= cap; ++k)
     {
         const auto width = B / (k + 1u);
@@ -584,7 +627,7 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
             if (!s.block_drafts || k == 1u)
                 cost += start * (turns(active + dyn, w) - turns(active, w)) + per * dyn;
         }
-        const auto us = cost + base * (turns(equal + dyn, width) - turns(equal, width));
+        const std::uint64_t us = cost + base * (turns(equal + dyn, width) - turns(equal, width));
         if (std::uint64_t(reward) * bestCost > std::uint64_t(bestReward) * us)
         {
             best = k;
@@ -657,10 +700,11 @@ SERVING_PAGE_RULE std::uint32_t planConfidenceDraftGate(State &s, std::uint32_t 
     if (!dyn) return kClosed;
     const auto B = s.most_body_rows;
     const auto w = !s.block_drafts ? B : !s.batched_block_drafts ? 1u : B < 8u ? B : 8u;
-    const std::uint64_t base = s.cost_target_base_us ? s.cost_target_base_us : 6000u;
-    const std::uint64_t row = s.cost_target_row_us ? s.cost_target_row_us : 970u;
-    const std::uint64_t start = s.cost_draft_start_us ? s.cost_draft_start_us : 1200u;
-    const std::uint64_t per = s.cost_draft_per_us ? s.cost_draft_per_us : 300u;
+    const auto ledger = activeStepCostLedger(s);
+    const std::uint64_t base = ledger.target_base_us;
+    const std::uint64_t row = ledger.target_row_us;
+    const std::uint64_t start = ledger.draft_start_us;
+    const std::uint64_t per = ledger.draft_per_us;
     const auto step_cost = [&](std::uint32_t total_rows, std::uint32_t drafters) -> std::uint64_t {
         const std::uint64_t target = base * turns(total_rows, B) + row * total_rows;
         const std::uint64_t draft = drafters ? (start * turns(drafters, w) + per * drafters) : 0ull;
@@ -770,21 +814,31 @@ SERVING_PAGE_RULE std::uint32_t planConfidenceDraftGate(State &s, std::uint32_t 
     }
     if (due)
     {
+        std::uint64_t probe_reward = best_reward;
+        std::uint64_t probe_cost = step_cost(probe_rows, probe_drafters);
         for (std::uint32_t i = 0u; i < s.seat_count; ++i)
         {
             if (!s.sched_cap[i] || s.sched_best[i]) continue;
-            bool beats = false;
+            std::uint32_t best_k = 0u;
+            std::uint64_t best_cand_r = probe_reward, best_cand_c = probe_cost;
             for (std::uint32_t k = 1u; k <= s.sched_cap[i]; ++k)
             {
-                const std::uint64_t cand_r = best_reward + std::uint64_t(k) * kUnit;
+                const std::uint64_t cand_r = probe_reward + std::uint64_t(k) * kUnit;
                 const std::uint64_t cand_c = step_cost(probe_rows + k, probe_drafters + 1u);
-                if (cand_r * best_cost > best_reward * cand_c) { beats = true; break; }
+                if (cand_r * best_cand_c > best_cand_r * cand_c)
+                {
+                    best_k = k;
+                    best_cand_r = cand_r;
+                    best_cand_c = cand_c;
+                }
             }
-            if (beats)
+            if (best_k)
             {
                 s.sched_best[i] = s.sched_cap[i];
-                ++probe_rows;
+                probe_rows += best_k;
                 ++probe_drafters;
+                probe_reward = best_cand_r;
+                probe_cost = best_cand_c;
                 if (!any_draft) any_draft = 1u;
             }
         }
@@ -1181,6 +1235,10 @@ SERVING_PAGE_RULE void commit(State &s, Step &step, const Decoded &decoded, std:
                 observeHops(s, seat, d, a);
                 const auto c = static_cast<std::uint32_t>(p[sampling_math::kDeviceGenerationControlCurrentDraftDepth]);
                 if (a > c) first = c + 1u;
+            }
+            else if (s.confidence_scheduled && granted > 0u)
+            {
+                ++s.trimmed_draft_rounds[seat];
             }
         }
         // Publish the prefix of the verified rows matching the individual controller's

@@ -259,10 +259,11 @@ LLAMINAR_SERVING_DRAFT_SCHED_HD void scheduleStepDrafts(serving_step::State &s, 
 
     const std::uint32_t B = s.most_body_rows;
     const std::uint32_t w_draft = !s.batched_block_drafts ? 1u : (B < 8u ? B : 8u);
-    const std::uint64_t base_us = s.cost_target_base_us ? s.cost_target_base_us : 6000u;
-    const std::uint64_t row_us = s.cost_target_row_us ? s.cost_target_row_us : 970u;
-    const std::uint64_t start_us = s.cost_draft_start_us ? s.cost_draft_start_us : 1200u;
-    const std::uint64_t per_us = s.cost_draft_per_us ? s.cost_draft_per_us : 300u;
+    const auto ledger = serving_step::activeStepCostLedger(s);
+    const std::uint64_t base_us = ledger.target_base_us;
+    const std::uint64_t row_us = ledger.target_row_us;
+    const std::uint64_t start_us = ledger.draft_start_us;
+    const std::uint64_t per_us = ledger.draft_per_us;
 
     std::uint32_t drafted_requests = 0u;
     std::uint32_t mandatory_rows = 0u;

@@ -536,16 +536,17 @@ TEST(DeepSeekV4DSparkDepthSelectionReplay, LaterConfidenceCannotDecideWhetherAPr
 }
 
 /**
- * @test The measured prices are usable at every depth, for both drafters.
- * @details Costs grow with every proposal, so a hopeless draft is not verified and a certain one uses the whole width. A
- * backend without a measurement has no price instead of borrowing the CPU's.
+ * @test Static CPU prices cover every depth, while unmeasured or runtime-calibrated GPU placements have no hardcoded static table.
  */
 TEST(DeepSeekV4DSparkDepthSelectionReplay, MeasuredPricesCoverEveryDepth)
 {
     for (const auto method : {DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN})
-    for (const auto curve : {SpeculativeCostCurve::CPU, SpeculativeCostCurve::SplitOnCUDAPair})
     {
-        const auto price = speculativeTransactionPrice(method, curve);
+        EXPECT_TRUE(hasSpeculativeTransactionPrice(method, SpeculativeCostCurve::CPU));
+        EXPECT_TRUE(hasSpeculativeTransactionPrice(method, SpeculativeCostCurve::RuntimeCalibrated));
+        EXPECT_FALSE(hasSpeculativeTransactionPrice(method, SpeculativeCostCurve::None));
+
+        const auto price = speculativeTransactionPrice(method, SpeculativeCostCurve::CPU);
         ASSERT_EQ(price.entries, kMaxPricedProposals + 1);
         for (int k = 0; k < kMaxPricedProposals; ++k)
             EXPECT_LT(price.transactionNanoseconds[k], price.transactionNanoseconds[k + 1]) << "proposal " << k + 1;
@@ -558,8 +559,8 @@ TEST(DeepSeekV4DSparkDepthSelectionReplay, MeasuredPricesCoverEveryDepth)
             EXPECT_TRUE(chosen.valid());
             EXPECT_EQ(chosen.proposals, depth);
         }
-        EXPECT_FALSE(hasSpeculativeTransactionPrice(method, SpeculativeCostCurve::None));
         EXPECT_THROW((void)speculativeTransactionPrice(method, SpeculativeCostCurve::None), std::invalid_argument);
+        EXPECT_THROW((void)speculativeTransactionPrice(method, SpeculativeCostCurve::RuntimeCalibrated), std::invalid_argument);
     }
 }
 } // namespace llaminar2::test
