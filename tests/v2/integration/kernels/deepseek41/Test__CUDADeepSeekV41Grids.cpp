@@ -48,6 +48,15 @@ template <class T> void expectSame(const char *stage, const std::vector<T> &actu
         if (std::memcmp(&actual[i], &expected[i], sizeof(T)) != 0 && differ++ == 0) first = i;
     EXPECT_EQ(differ, 0u) << stage << ": first at " << first << ", " << +actual[first] << " instead of " << +expected[first];
 }
+/** @brief Every grid fits its registers and shared memory, two blocks per processor, without private memory. */
+void expectResources(const char *grid, const IGridProgram &program)
+{
+    const auto r = program.resources();
+    std::cout << "    resources " << grid << ": " << r.blocks << " blocks of " << r.threads << ", " << r.registers << " registers, " << r.sharedBytes << " shared bytes, " << r.privateBytes
+              << " private bytes, " << r.blocksPerProcessor << " blocks per processor\n";
+    EXPECT_EQ(r.privateBytes, 0u);
+    EXPECT_GE(r.blocksPerProcessor, 2u);
+}
 /** @brief Repeat a launch from the same state: equal bytes everywhere and nothing outside a buffer. */
 void expectReplay(GridFixture &f, const IGridProgram &program, const std::map<std::string, std::vector<std::uint8_t>> &before)
 {
@@ -280,6 +289,7 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
     }
 
     const auto program = preparePreGrid(DeviceId::cuda(0), admitGridGeometry(GridShape::of<G>()), a);
+    expectResources(c.name, *program);
     const auto before = f.snapshot();
     f.run(*program);
 
@@ -555,6 +565,7 @@ template <class G> void replayPostGrid(TensorType dense, unsigned seed)
     a.runtime = f.upload("runtime", runtime);
 
     const auto program = preparePostGrid(DeviceId::cuda(0), admitGridGeometry(GridShape::of<G>()), a);
+    expectResources("post", *program);
     const auto before = f.snapshot();
     f.run(*program);
 

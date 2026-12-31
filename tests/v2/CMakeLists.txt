@@ -11591,9 +11591,16 @@ if(HAVE_CUDA)
     target_compile_definitions(v2_integration_cuda_deepseek41_engine PRIVATE DEEPSEEK41_TINY_MODEL="${DSV41_TINY_MODEL}.gguf"
         DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf" DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf")
     target_link_libraries(v2_integration_cuda_deepseek41_engine llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    # Runs by hand on a slice of the released weights; it is no CTest test, because no shared host has the slice.
+    add_executable(v2_integration_cuda_deepseek41_slice
+        integration/models/deepseek41/Test__CUDADeepSeekV41Slice.cpp integration/mpi_gtest_main.cpp)
+    target_include_directories(v2_integration_cuda_deepseek41_slice PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+    target_link_libraries(v2_integration_cuda_deepseek41_slice llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
     foreach(case
             "Refusal;CUDADeepSeekV41Engine.UsersAreRefused"
             "Formats;CUDADeepSeekV41Engine.UnsupportedFilesAreRefused"
+            "Census;CUDADeepSeekV41Engine.CapturedGraphsHoldTwoGridsPerLayer"
             "StagesBF16;Models/CUDADeepSeekV41Encodings.EveryStageOfEveryRowMatchesTheCPUEngine/BF16_MXFP4"
             "StagesQ8;Models/CUDADeepSeekV41Encodings.EveryStageOfEveryRowMatchesTheCPUEngine/Q8_0_MXFP4"
             "ReplayBF16;Models/CUDADeepSeekV41Encodings.ReplayAndDecodeGiveTheSameBytes/BF16_MXFP4"

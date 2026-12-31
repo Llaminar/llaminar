@@ -125,7 +125,7 @@ TEST_P(CUDADeepSeekV41Encodings, EveryStageOfEveryRowMatchesTheCPUEngine)
     std::vector<Logits> logits[2];
     for (const int side : {0, 1})
     {
-        DeepSeekV41LaunchTrace trace;
+        DeepSeekV41LaunchTrace trace(8);
         const auto runner = makeRunner(GetParam(), side ? DeviceId::cuda(0) : DeviceId::cpu());
         const auto keep = [&] {
             // Reading the logits waits for the card; the trace is complete only then.
@@ -255,3 +255,72 @@ TEST_P(CUDADeepSeekV41Encodings, ReplayAndDecodeGiveTheSameBytes)
 }
 INSTANTIATE_TEST_SUITE_P(Models, CUDADeepSeekV41Encodings, ::testing::Values(DEEPSEEK41_TINY_MODEL_BF16, DEEPSEEK41_TINY_MODEL_Q8_0),
                          [](const auto &info) { return std::string(info.index ? "Q8_0_MXFP4" : "BF16_MXFP4"); });
+
+/**
+ * @brief The captured graphs hold one pre and one post grid per layer and nothing else that computes a layer.
+ * @details The engine exports the kernel nodes of every graph it captures. The other nodes are the exchange, the control launches and
+ * the shared stages around the layers.
+ */
+TEST(CUDADeepSeekV41Engine, CapturedGraphsHoldTwoGridsPerLayer)
+{
+    struct Collect
+    {
+        Collect()
+        {
+            ::setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+            mutableDebugEnv().runtime_debug.gpu_graph_kernel_inventory = true;
+            PerfStatsCollector::reset();
+        }
+        ~Collect()
+        {
+            ::unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+            mutableDebugEnv().runtime_debug.gpu_graph_kernel_inventory = false;
+        }
+    } collect;
+    const DeepSeekV41DecodeOnlyScope admission;
+    const ChunkRows chunk(1);
+    const auto runner = makeRunner(DEEPSEEK41_TINY_MODEL_BF16, DeviceId::cuda(0));
+    (void)prefill(*runner, prompt(5));
+    for (int next = 5; next < 12; ++next) feed(*runner, kTokens[next]);
+    (void)lastRow(*runner);
+    struct Count { int pre = 0, post = 0, head = 0, exchange = 0, other = 0; };
+    std::map<std::string, Count> graphs;
+    double downloaded = 0;
+    for (const auto &record : PerfStatsCollector::snapshot({}))
+    {
+        if (record.domain == "gpu_graph_inventory" && record.name == "kernel_nodes")
+        {
+            const auto &t = record.tags;
+            const auto &kernel = t.at("kernel");
+            const int nodes = static_cast<int>(record.value);
+            auto &c = graphs[t.at("fragment")];
+            const auto has = [&](const char *text) { return kernel.find(text) != std::string::npos; };
+            // PreGridKind::Head is the fifth kind.
+            if (has("deepSeekV41PreGrid")) (has("PreGridKindE4") || has("(llaminar2::deepseek41::PreGridKind)4") ? c.head : c.pre) += nodes;
+            else if (has("deepSeekV41PostGrid")) c.post += nodes;
+            else if (has("EngramRows")) c.exchange += nodes;
+            else
+            {
+                c.other += nodes;
+                const std::initializer_list<const char *> shared{"embedding", "Projection", "RowSelect", "sequence_state_advance", "verifier_geometry", "argmax"};
+                EXPECT_TRUE(std::ranges::any_of(shared, has)) << "unexpected launch " << kernel;
+            }
+        }
+        else if (record.domain == "transfer" && record.name == "d2h_bytes") downloaded += record.value;
+    }
+    int decoding = 0;
+    for (const auto &[name, c] : graphs)
+    {
+        std::cout << "graph " << name << ": pre " << c.pre << ", post " << c.post << ", head " << c.head << ", exchange " << c.exchange << ", other " << c.other << "\n";
+        if (c.pre + c.post == 0) continue;
+        ++decoding;
+        // One name may stand for several captured variants; each reads the head once.
+        ASSERT_GE(c.head, 1) << name;
+        EXPECT_EQ(c.pre, 8 * c.head) << name;
+        EXPECT_EQ(c.post, 8 * c.head) << name;
+        EXPECT_EQ(c.exchange, 2 * c.head) << name;
+    }
+    EXPECT_GE(decoding, 2) << "prompt rows and decoded rows have their own graphs";
+    // Twelve rows were computed and two rows of logits read.
+    EXPECT_EQ(downloaded, 2.0 * kVocab * sizeof(float));
+}

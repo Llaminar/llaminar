@@ -102,14 +102,14 @@ class DeepSeekV41LaunchTrace
 {
 public:
     struct Value { std::size_t rows, columns; bool written; std::vector<float> host; void *device = nullptr; };
-    DeepSeekV41LaunchTrace()
+    explicit DeepSeekV41LaunchTrace(int modelLayers) : layers(modelLayers)
     {
         DeepSeekV41LaunchObserver::observer_ = [this](const DeepSeekV41LaunchObservation &o) {
             if (!o.valid) return;
             // The stream stages of the CPU carry no layer in their name, but each runs once per layer and forward.
             const bool stream_stage = !o.stream && o.stage.find("_FFN") != std::string::npos;
             if (stream_stage && std::string(o.operand) == "streams") ++passes[o.stage];
-            const auto key = (stream_stage ? o.stage + "_L" + std::to_string((passes[o.stage] - 1) % 8) : o.stage) + "/" + o.operand;
+            const auto key = (stream_stage ? o.stage + "_L" + std::to_string((passes[o.stage] - 1) % layers) : o.stage) + "/" + o.operand;
             const auto bytes = o.rows * o.columns * 4;
             if (!values.contains(key)) order.push_back(key);
             auto &v = values[key];
@@ -128,6 +128,7 @@ public:
         for (auto &[key, v] : values)
             if (v.device && cudaMemcpy(v.host.data(), v.device, v.host.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) throw std::runtime_error("trace download");
     }
+    const int layers;
     std::vector<std::string> order;
     std::map<std::string, Value> values;
     std::map<std::string, int> passes;

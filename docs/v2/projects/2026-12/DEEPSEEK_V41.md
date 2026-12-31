@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card decodes the tiny model with two grids per layer; GPU prefill does not exist, so users are refused and only tests reach the grids. No expert tier, prefix archive or full-model run exists yet.**
+contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card decodes both with two grids per layer; GPU prefill does not exist, so users are refused and only tests reach the grids. No expert tier, prefix archive or full-model run exists yet.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -19,6 +19,8 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | Real weights, first 10 layers, against the reference | With the engine's own inputs every stage of a prefill and one decode step closes to about 1e-6 or to values on a rounding boundary, for 17 and 1,600 tokens. No shortlist pick differs. End to end the engine is as far from 8-12 seeded runs of the reference as these are from each other (KL about 2e-2 to 5e-2) once the reference rounds expert activations to Q8 like every quantized expert of the engine |
 | Two small arithmetic differences act in every layer | One FP32 chain over the mixer's 20,480 products is 20x less accurate than partial sums, and `base^-e` instead of `1 / base^e` shifts rotary angles by up to 0.015 rad at 1M tokens. The V4.1 primitives avoid both; the GPU kernels must too |
 | The CUDA decode grids compute the CPU's rows | Tiny model, each of 61 rows from the CPU's own state, BF16 and Q8_0 dense weights: 59 and 60 rows agree in every stage to 1.2e-6; in the others one value falls to the other side of a rounding boundary. Release shapes: records, index scores, shortlists, mixer products, stream writes and routed experts have the CPU's bytes |
+| The grids are right on the real weights, first 10 layers | One decoded row behind 17 and 1,600 prompt tokens, every stage from the card's own input: within 2.3e-7 of FP64, no other route or shortlist entry, 2 of 655,360 attention values on another rounding step. KL to seeded runs of the reference is close to that of the CPU engine |
+| First decode step, not tuned | H100 NVL, 10 layers and head: 4.7 ms at a few hundred tokens, 5.5 ms at 1,500. Reading the 6.2 GB of weights once takes 1.6 ms |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
