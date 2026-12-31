@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: reference and design only. No engine code exists yet.**
+contracts stay backend neutral. **Status: reference, design, directory parser, records and Engram hash. No graph or kernel exists yet.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -14,7 +14,8 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | The sparse path is **not** yet proven on real weights | 25 tokens give at most 24 compressed entries, below top-512, so nothing was ever excluded |
 | Prefill may stop early in layers 20-39 | Tiny-model test: bounded suffix equals full recompute; one row fewer does not |
 | Everything fits without disk reads | Table below, from the GGUF directory |
-| Engram cannot be served from the model volume | O_DIRECT 4 KiB random reads: 7.7K IOPS (1 thread), 50K (64), 53K (256). 48 rows per token caps prefill near 1,100 tok/s |
+| Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
+| Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
 | V4's FP8 planes do not fit these weights | 21 sampled dense matrices plus `engram_kv`: 11-99% of 128x128 blocks are exact E4M3 with one power of two, 100% of 32x32 blocks |
 
 ## Model
@@ -54,7 +55,9 @@ keep one fixed score order; that costs about 0.05 GiB per card.
 Engram rows live in one host-owned immutable table. Host CPUs hash (integer exact) and gather 48 rows, 13 KB per
 token. This is the same in-step lookup exchange already accepted for Qwen4, the one exception to device residency.
 Prefill gathers a chunk ahead. In decode the sampled token must reach the host first: layer 1 waits for its rows,
-layer 14 does not. Admission fails if the table is not RAM resident; there is no disk path.
+layer 14 does not. RAM is the default. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
+explicit, separately measured mode, never entered automatically; the NFS volume is not a supported source for it.
+On this node the full 209 GB table would take the root file system that holds `/scratch` from 72% to about 86%.
 
 ## The two grids
 

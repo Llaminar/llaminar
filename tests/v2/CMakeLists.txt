@@ -11451,6 +11451,14 @@ target_include_directories(v2_test_deepseek4_image_preprocess PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
     ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
 target_link_libraries(v2_test_deepseek4_image_preprocess llaminar2_core GTest::gtest GTest::gtest_main)
+# DeepSeek-V4.1: directory contract, stored records and Engram hash against the Python reference.
+add_executable(v2_test_deepseek41_config unit/models/deepseek41/Test__DeepSeekV41Config.cpp)
+target_link_libraries(v2_test_deepseek41_config llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41Config
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_config>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
 add_v2_test(V2_Unit_DeepSeekV4ImagePreprocess
     COMMAND $<TARGET_FILE:v2_test_deepseek4_image_preprocess>
     LABELS "V2;Unit;DeepSeekV4;Vision;Multimodal"
