@@ -14,6 +14,7 @@
 #include "../../../tensors/TensorSlice.h"
 #include "../../../tensors/FP16Utils.h"
 #include "../../../utils/KernelProfiler.h"
+#include "../../../utils/OpenMPUtils.h"
 #include "../../../utils/PerfStatsCollector.h"
 #include <cstring>
 #include <string>
@@ -25,6 +26,45 @@ namespace llaminar2
 
     namespace
     {
+        /**
+         * @brief Minimum token count before standalone CPU embedding lookup forks an OpenMP team.
+         *
+         * Keeps M=1 decode and compact grouped verifier batches fork-free outside a
+         * retained team while parallelizing large prefill chunks (e.g. 512..16384 rows)
+         * across physical cores with bit-exact independent row evaluation.
+         */
+        constexpr int kParallelEmbeddingMinRows = 64;
+
+        /**
+         * @brief Execute an independent per-row embedding kernel across [0, num_tokens).
+         *
+         * EmbeddingStage opts into CPURetainedTeamMode::MasterSingle inside a
+         * retained OpenMP team, so only Thread 0 invokes the kernel while workers
+         * wait or prefetch. Therefore, any call already inside an enclosing OpenMP
+         * region (@ref ::llaminar::v2::inLexicalWorkshare) must stay strictly
+         * serial and never emit a worksharing construct or inner team fork.
+         * Outside an enclosing team, small batches (< @ref kParallelEmbeddingMinRows)
+         * also run serially to avoid decode fork overhead, while large prefill
+         * chunks fork one tracked team via @ref OMP_WORKSHARE_REGION.
+         */
+        template <typename RowFn>
+        void forEachEmbeddingRow(int num_tokens, RowFn &&fn)
+        {
+            if (num_tokens < kParallelEmbeddingMinRows ||
+                ::llaminar::v2::inLexicalWorkshare())
+            {
+                for (int row = 0; row < num_tokens; ++row)
+                    fn(row);
+                return;
+            }
+            auto work = [&]()
+            {
+#pragma omp for schedule(static)
+                for (int row = 0; row < num_tokens; ++row)
+                    fn(row);
+            };
+            OMP_WORKSHARE_REGION(work);
+        }
         /**
          * @brief Publish proof that a compact verifier lookup used one grouped API call.
          *
@@ -81,30 +121,31 @@ namespace llaminar2
             // Direct memcpy for FP32 output (with vocab-parallel sharding support)
             if (!vocab_parallel_)
             {
-                for (int i = 0; i < num_tokens; ++i)
+                forEachEmbeddingRow(num_tokens, [&](int i)
                 {
                     int token_id = token_ids[i];
-                    std::memcpy(output + i * d_model,
-                                embed_data + token_id * d_model,
-                                d_model * sizeof(float));
-                }
+                    std::memcpy(output + static_cast<size_t>(i) * d_model,
+                                embed_data + static_cast<size_t>(token_id) * d_model,
+                                static_cast<size_t>(d_model) * sizeof(float));
+                });
                 return true;
             }
 
-            for (int i = 0; i < num_tokens; ++i)
+            forEachEmbeddingRow(num_tokens, [&](int i)
             {
                 int token_id = token_ids[i];
                 int local_id = token_id - vocab_offset_;
                 if (local_id < 0 || local_id >= local_vocab_size_)
                 {
                     // Token belongs to a different rank's shard — output zeros
-                    std::memset(output + i * d_model, 0, d_model * sizeof(float));
-                    continue;
+                    std::memset(output + static_cast<size_t>(i) * d_model, 0,
+                                static_cast<size_t>(d_model) * sizeof(float));
+                    return;
                 }
-                std::memcpy(output + i * d_model,
-                            embed_data + local_id * d_model,
-                            d_model * sizeof(float));
-            }
+                std::memcpy(output + static_cast<size_t>(i) * d_model,
+                            embed_data + static_cast<size_t>(local_id) * d_model,
+                            static_cast<size_t>(d_model) * sizeof(float));
+            });
 
             return true;
         }
@@ -135,24 +176,25 @@ namespace llaminar2
             }
 
             // Lookup FP32 embeddings, convert to BF16 (with vocab-parallel sharding support)
-            for (int i = 0; i < num_tokens; ++i)
+            forEachEmbeddingRow(num_tokens, [&](int i)
             {
                 int token_id = token_ids[i];
                 int local_id = vocab_parallel_ ? token_id - vocab_offset_ : token_id;
                 if (vocab_parallel_ && (local_id < 0 || local_id >= local_vocab_size_))
                 {
                     // Token belongs to a different rank's shard — output zeros
-                    std::memset(output + i * d_model, 0, d_model * sizeof(uint16_t));
-                    continue;
+                    std::memset(output + static_cast<size_t>(i) * d_model, 0,
+                                static_cast<size_t>(d_model) * sizeof(uint16_t));
+                    return;
                 }
-                const float *embed_row = embed_data + local_id * d_model;
-                uint16_t *out_row = output + i * d_model;
+                const float *embed_row = embed_data + static_cast<size_t>(local_id) * d_model;
+                uint16_t *out_row = output + static_cast<size_t>(i) * d_model;
 
                 for (int j = 0; j < d_model; ++j)
                 {
                     out_row[j] = simd::fp32_to_bf16(embed_row[j]);
                 }
-            }
+            });
 
             return true;
         }
@@ -183,24 +225,25 @@ namespace llaminar2
             }
 
             // Lookup FP32 embeddings, convert to FP16 (with vocab-parallel sharding support)
-            for (int i = 0; i < num_tokens; ++i)
+            forEachEmbeddingRow(num_tokens, [&](int i)
             {
                 int token_id = token_ids[i];
                 int local_id = vocab_parallel_ ? token_id - vocab_offset_ : token_id;
                 if (vocab_parallel_ && (local_id < 0 || local_id >= local_vocab_size_))
                 {
                     // Token belongs to a different rank's shard — output zeros
-                    std::memset(output + i * d_model, 0, d_model * sizeof(uint16_t));
-                    continue;
+                    std::memset(output + static_cast<size_t>(i) * d_model, 0,
+                                static_cast<size_t>(d_model) * sizeof(uint16_t));
+                    return;
                 }
-                const float *embed_row = embed_data + local_id * d_model;
-                uint16_t *out_row = output + i * d_model;
+                const float *embed_row = embed_data + static_cast<size_t>(local_id) * d_model;
+                uint16_t *out_row = output + static_cast<size_t>(i) * d_model;
 
                 for (int j = 0; j < d_model; ++j)
                 {
                     out_row[j] = simd::fp32_to_fp16(embed_row[j]);
                 }
-            }
+            });
 
             return true;
         }
@@ -240,24 +283,24 @@ namespace llaminar2
             Q8_1Block *output_blocks = static_cast<Q8_1Block *>(output);
 
             // Lookup FP32 embeddings, quantize to Q8_1 (with vocab-parallel sharding support)
-            for (int i = 0; i < num_tokens; ++i)
+            forEachEmbeddingRow(num_tokens, [&](int i)
             {
                 int token_id = token_ids[i];
                 int local_id = vocab_parallel_ ? token_id - vocab_offset_ : token_id;
-                Q8_1Block *out_row = output_blocks + i * blocks_per_row;
+                Q8_1Block *out_row = output_blocks + static_cast<size_t>(i) * blocks_per_row;
 
                 if (vocab_parallel_ && (local_id < 0 || local_id >= local_vocab_size_))
                 {
                     // Token belongs to a different rank's shard — output zero blocks
-                    std::memset(out_row, 0, blocks_per_row * sizeof(Q8_1Block));
-                    continue;
+                    std::memset(out_row, 0, static_cast<size_t>(blocks_per_row) * sizeof(Q8_1Block));
+                    return;
                 }
 
-                const float *embed_row = embed_data + local_id * d_model;
+                const float *embed_row = embed_data + static_cast<size_t>(local_id) * d_model;
 
                 // Quantize FP32 row to Q8_1 blocks using SIMD primitives
                 simd::quantize_fp32_to_q8_1_blocks(embed_row, out_row, d_model);
-            }
+            });
 
             return true;
         }
@@ -414,7 +457,6 @@ namespace llaminar2
                 return false;
             }
 
-            alignas(64) float row_buffer[kMaxStackEmbeddingWidth];
             auto *output_bytes = static_cast<uint8_t *>(output->raw_mutable_data());
             /*
              * Graph outputs are arena roots sized for the resident row capacity,
@@ -434,41 +476,47 @@ namespace llaminar2
             }
             const size_t row_bytes = output->size_bytes() / output_rows;
 
-            for (int row = 0; row < num_tokens; ++row)
+            forEachEmbeddingRow(num_tokens, [&](int row)
             {
                 const int local_id = token_ids[row] - vocab_offset_;
                 auto *destination = output_bytes + static_cast<size_t>(row) * row_bytes;
                 if (local_id < 0 || local_id >= local_vocab_size_)
                 {
                     std::memset(destination, 0, row_bytes);
-                    continue;
+                    return;
                 }
 
-                embed_table->to_fp32_row(static_cast<size_t>(local_id), row_buffer);
                 if constexpr (std::is_same_v<TensorT, FP32Tensor>)
                 {
-                    std::memcpy(destination, row_buffer, static_cast<size_t>(d_model) * sizeof(float));
+                    embed_table->to_fp32_row(
+                        static_cast<size_t>(local_id),
+                        reinterpret_cast<float *>(destination));
                 }
-                else if constexpr (std::is_same_v<TensorT, BF16Tensor>)
+                else
                 {
-                    auto *typed_destination = reinterpret_cast<uint16_t *>(destination);
-                    for (int column = 0; column < d_model; ++column)
-                        typed_destination[column] = simd::fp32_to_bf16(row_buffer[column]);
+                    alignas(64) float row_buffer[kMaxStackEmbeddingWidth];
+                    embed_table->to_fp32_row(static_cast<size_t>(local_id), row_buffer);
+                    if constexpr (std::is_same_v<TensorT, BF16Tensor>)
+                    {
+                        auto *typed_destination = reinterpret_cast<uint16_t *>(destination);
+                        for (int column = 0; column < d_model; ++column)
+                            typed_destination[column] = simd::fp32_to_bf16(row_buffer[column]);
+                    }
+                    else if constexpr (std::is_same_v<TensorT, FP16Tensor>)
+                    {
+                        auto *typed_destination = reinterpret_cast<uint16_t *>(destination);
+                        for (int column = 0; column < d_model; ++column)
+                            typed_destination[column] = simd::fp32_to_fp16(row_buffer[column]);
+                    }
+                    else if constexpr (std::is_same_v<TensorT, Q8_1Tensor>)
+                    {
+                        simd::quantize_fp32_to_q8_1_blocks(
+                            row_buffer,
+                            reinterpret_cast<Q8_1Block *>(destination),
+                            d_model);
+                    }
                 }
-                else if constexpr (std::is_same_v<TensorT, FP16Tensor>)
-                {
-                    auto *typed_destination = reinterpret_cast<uint16_t *>(destination);
-                    for (int column = 0; column < d_model; ++column)
-                        typed_destination[column] = simd::fp32_to_fp16(row_buffer[column]);
-                }
-                else if constexpr (std::is_same_v<TensorT, Q8_1Tensor>)
-                {
-                    simd::quantize_fp32_to_q8_1_blocks(
-                        row_buffer,
-                        reinterpret_cast<Q8_1Block *>(destination),
-                        d_model);
-                }
-            }
+            });
 
             recordCPUGroupedEmbeddingCall(
                 embed_table,
@@ -493,7 +541,7 @@ namespace llaminar2
             if (output->native_type() != TensorType::FP32)
                 return false;
             float *out = output->mutable_data();
-            for (int row = 0; row < num_tokens; ++row)
+            forEachEmbeddingRow(num_tokens, [&](int row)
             {
                 const int64_t local_id = static_cast<int64_t>(token_ids[row]) - vocab_offset_;
                 float *destination = out + static_cast<size_t>(row) * d_model;
@@ -501,7 +549,7 @@ namespace llaminar2
                     std::memset(destination, 0, static_cast<size_t>(d_model) * sizeof(float));
                 else
                     embed_table->to_fp32_row(static_cast<size_t>(local_id), destination);
-            }
+            });
         }
         else
         {
@@ -537,9 +585,9 @@ namespace llaminar2
             else return false;
             auto *typed_output = dynamic_cast<TensorT *>(output);
             if (!typed_output) return false;
-            alignas(64) float source_block[256];
-            for (int row = 0; row < num_tokens; ++row)
+            forEachEmbeddingRow(num_tokens, [&](int row)
             {
+                alignas(64) float source_block[256];
                 const int64_t local_id = static_cast<int64_t>(token_ids[row]) - vocab_offset_;
                 if (local_id < 0 || local_id >= local_vocab_size_)
                 {
@@ -548,7 +596,7 @@ namespace llaminar2
                         : static_cast<size_t>(d_model) * sizeof(uint16_t);
                     std::memset(static_cast<uint8_t *>(output->raw_mutable_data()) +
                                     static_cast<size_t>(row) * bytes_per_row, 0, bytes_per_row);
-                    continue;
+                    return;
                 }
                 const size_t block_values = decoder->block_size();
                 for (size_t block = 0, first = 0; first < static_cast<size_t>(d_model);
@@ -577,7 +625,7 @@ namespace llaminar2
                         simd::quantize_fp32_to_q8_1_blocks(source_block, destination, static_cast<int>(count));
                     }
                 }
-            }
+            });
         }
         recordCPUGroupedEmbeddingCall(embed_table, output, num_tokens, d_model, "native_quantized");
         return true;

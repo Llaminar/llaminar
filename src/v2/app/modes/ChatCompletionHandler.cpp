@@ -1267,8 +1267,173 @@ namespace llaminar2
             }
         }
 
+        /**
+         * @brief Restore original multi-step `(assistant, tool...)` boundaries when a client
+         *        merges all tool calls of a user turn into one assistant message.
+         *
+         * Some agentic OpenAI clients keep a single assistant message per user turn and append
+         * every tool call of the turn into its `tool_calls` array, followed by all `tool`
+         * results. Because each new tool call is inserted ahead of earlier tool results, the
+         * rendered prompt diverges right after the user message on every step and invalidates
+         * the KV prefix cache.
+         *
+         * Server-synthesized IDs carry a per-response step marker (`call_<16-hex>_<n>`). When
+         * an assistant message spans >= 2 distinct contiguous step markers, every call ID is
+         * unique, and every following contiguous `tool` message cleanly references one of
+         * those IDs, this pass reconstructs the original interleaved sequence. Any foreign,
+         * interleaved, or unexpected shape is preserved verbatim.
+         */
+        const auto splitMergedToolCallSteps = [](const nlohmann::ordered_json &raw_messages) -> nlohmann::ordered_json
+        {
+            nlohmann::ordered_json out = nlohmann::ordered_json::array();
+            const size_t total = raw_messages.size();
+            size_t i = 0;
+            while (i < total)
+            {
+                const auto &msg = raw_messages[i];
+                ++i;
+
+                const bool is_assistant_with_calls =
+                    msg.is_object() &&
+                    msg.contains("role") && msg["role"].is_string() &&
+                    msg["role"].get_ref<const std::string &>() == "assistant" &&
+                    msg.contains("tool_calls") && msg["tool_calls"].is_array() &&
+                    msg["tool_calls"].size() >= 2;
+                if (!is_assistant_with_calls)
+                {
+                    out.push_back(msg);
+                    continue;
+                }
+
+                const auto &calls = msg["tool_calls"];
+                struct StepGroup
+                {
+                    std::string marker;
+                    nlohmann::ordered_json calls = nlohmann::ordered_json::array();
+                };
+                std::vector<StepGroup> steps;
+                std::unordered_set<std::string> seen_markers;
+                std::unordered_map<std::string, size_t> owner_step;
+                bool valid_split = true;
+
+                for (const auto &call : calls)
+                {
+                    if (!call.is_object() || !call.contains("id") || !call["id"].is_string())
+                    {
+                        valid_split = false;
+                        break;
+                    }
+                    const auto &id = call["id"].get_ref<const std::string &>();
+                    const auto marker = extractToolCallStepMarker(id);
+                    if (!marker)
+                    {
+                        valid_split = false;
+                        break;
+                    }
+                    std::string marker_str(*marker);
+                    if (steps.empty() || steps.back().marker != marker_str)
+                    {
+                        if (!seen_markers.insert(marker_str).second)
+                        {
+                            // Same step marker reappeared non-contiguously: leave untouched.
+                            valid_split = false;
+                            break;
+                        }
+                        steps.push_back(StepGroup{std::move(marker_str), nlohmann::ordered_json::array()});
+                    }
+                    if (!owner_step.emplace(id, steps.size() - 1).second)
+                    {
+                        // Duplicate call ID: leave untouched.
+                        valid_split = false;
+                        break;
+                    }
+                    steps.back().calls.push_back(call);
+                }
+
+                size_t j = i;
+                while (j < total &&
+                       raw_messages[j].is_object() &&
+                       raw_messages[j].contains("role") &&
+                       raw_messages[j]["role"].is_string() &&
+                       raw_messages[j]["role"].get_ref<const std::string &>() == "tool")
+                {
+                    ++j;
+                }
+
+                if (!valid_split || steps.size() < 2)
+                {
+                    out.push_back(msg);
+                    continue;
+                }
+
+                for (size_t k = i; k < j; ++k)
+                {
+                    const auto &tool_msg = raw_messages[k];
+                    if (!tool_msg.contains("tool_call_id") ||
+                        !tool_msg["tool_call_id"].is_string() ||
+                        owner_step.find(tool_msg["tool_call_id"].get_ref<const std::string &>()) == owner_step.end())
+                    {
+                        valid_split = false;
+                        break;
+                    }
+                }
+
+                if (!valid_split)
+                {
+                    out.push_back(msg);
+                    continue;
+                }
+
+                const bool went_on = (j < total);
+                const bool has_nonempty_content =
+                    msg.contains("content") &&
+                    ((msg["content"].is_string() && !msg["content"].get_ref<const std::string &>().empty()) ||
+                     (msg["content"].is_array() && !msg["content"].empty()));
+
+                for (size_t step_idx = 0; step_idx < steps.size(); ++step_idx)
+                {
+                    nlohmann::ordered_json step_msg = nlohmann::ordered_json::object();
+                    step_msg["role"] = "assistant";
+                    if (step_idx == 0 && !went_on && msg.contains("content"))
+                        step_msg["content"] = msg["content"];
+                    else
+                        step_msg["content"] = nullptr;
+                    step_msg["tool_calls"] = std::move(steps[step_idx].calls);
+                    if (step_idx + 1 == steps.size())
+                    {
+                        if (msg.contains("reasoning") && msg["reasoning"].is_string() &&
+                            !msg["reasoning"].get_ref<const std::string &>().empty())
+                            step_msg["reasoning"] = msg["reasoning"];
+                        else if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
+                                 !msg["reasoning_content"].get_ref<const std::string &>().empty())
+                            step_msg["reasoning_content"] = msg["reasoning_content"];
+                    }
+                    out.push_back(std::move(step_msg));
+
+                    for (size_t k = i; k < j; ++k)
+                    {
+                        const auto &tool_id = raw_messages[k]["tool_call_id"].get_ref<const std::string &>();
+                        if (owner_step[tool_id] == step_idx)
+                            out.push_back(raw_messages[k]);
+                    }
+                }
+
+                if (went_on && has_nonempty_content)
+                {
+                    nlohmann::ordered_json closing = nlohmann::ordered_json::object();
+                    closing["role"] = "assistant";
+                    closing["content"] = msg["content"];
+                    out.push_back(std::move(closing));
+                }
+
+                i = j;
+            }
+            return out;
+        };
+
         // Build conversation with full tool-calling support
-        for (const auto &msg : ordered_body["messages"])
+        const auto normalized_messages = splitMergedToolCallSteps(ordered_body["messages"]);
+        for (const auto &msg : normalized_messages)
         {
             ChatMessage cm;
             cm.role = msg["role"].get<std::string>();
@@ -1940,11 +2105,27 @@ namespace llaminar2
         json message = {{"role", "assistant"}};
         if (has_tool_calls)
         {
+            // Stamp all server-synthesized tool calls from this response with one
+            // shared step marker so merged multi-step client histories can be split
+            // back to preserve prefix-cache continuity.
+            const std::string step_marker = generateToolCallStepMarker();
+            size_t step_ordinal = 0;
             // Tool call response: content may be null, tool_calls array present
             message["content"] = content.empty() ? json(nullptr) : json(content);
             json tc_array = json::array();
             for (const auto &tc : tool_result.tool_calls)
-                tc_array.push_back(toolCallToJson(tc));
+            {
+                if (!tc.id_from_model)
+                {
+                    ToolCall stamped = tc;
+                    stamped.id = makeStepScopedToolCallId(step_marker, ++step_ordinal);
+                    tc_array.push_back(toolCallToJson(stamped));
+                }
+                else
+                {
+                    tc_array.push_back(toolCallToJson(tc));
+                }
+            }
             message["tool_calls"] = tc_array;
         }
         else
@@ -2168,6 +2349,8 @@ namespace llaminar2
         int total_committed_tokens = 0;
         std::string finish_reason = "length";
         size_t streamed_tool_call_index = 0;
+        const std::string streamed_tool_step_marker = generateToolCallStepMarker();
+        size_t streamed_tool_step_ordinal = 0;
         bool emitted_tool_call = false;
         bool client_connected = true;
         std::optional<RequestRuntimeSummary> cached_runtime_summary;
@@ -2245,9 +2428,12 @@ namespace llaminar2
                         if (!flush_held_malformed())
                             return false;
                         const auto &call = event.tool_call;
+                        const std::string call_id = call.id_from_model
+                            ? call.id
+                            : makeStepScopedToolCallId(streamed_tool_step_marker, ++streamed_tool_step_ordinal);
                         json call_delta = {
                             {"index", static_cast<int>(streamed_tool_call_index++)},
-                            {"id", call.id},
+                            {"id", call_id},
                             {"type", "function"},
                             {"function", {
                                 {"name", call.name},

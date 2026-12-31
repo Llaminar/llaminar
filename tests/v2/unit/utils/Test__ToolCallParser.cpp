@@ -782,3 +782,30 @@ TEST(Test__ToolCallParser, MalformedToolCallDiagnosticsRecordedForSelfRepair)
     ASSERT_EQ(hermes_res.malformed_tool_calls.size(), 1u);
     EXPECT_NE(hermes_res.malformed_tool_calls[0].error.find("invalid JSON"), std::string::npos);
 }
+
+TEST(Test__ToolCallParser, StepScopedToolCallIdsRoundTripAndRejectForeignFormats)
+{
+    const std::string marker = generateToolCallStepMarker();
+    ASSERT_EQ(marker.size(), 16u);
+    const std::string id1 = makeStepScopedToolCallId(marker, 1);
+    const std::string id2 = makeStepScopedToolCallId(marker, 2);
+    EXPECT_EQ(extractToolCallStepMarker(id1), std::optional<std::string_view>(marker));
+    EXPECT_EQ(extractToolCallStepMarker(id2), std::optional<std::string_view>(marker));
+
+    // Reject foreign / malformed IDs cleanly.
+    EXPECT_FALSE(extractToolCallStepMarker("call_abc123").has_value());
+    EXPECT_FALSE(extractToolCallStepMarker("call_0123456789ABCDEF_1").has_value()); // uppercase hex
+    EXPECT_FALSE(extractToolCallStepMarker("call_0123456789abcdef_").has_value());  // empty ordinal
+    EXPECT_FALSE(extractToolCallStepMarker("call_0123456789abcdef_1a").has_value());
+    EXPECT_FALSE(extractToolCallStepMarker("other_0123456789abcdef_1").has_value());
+
+    // Mistral V15 explicit [CALL_ID] sets id_from_model=true, synthesized sets false.
+    const std::string wire =
+        "[TOOL_CALLS]read[ARGS]{\"path\":\"a\"}"
+        "[TOOL_CALLS]edit[CALL_ID]call_explicit_9[ARGS]{\"path\":\"b\"}";
+    const auto parsed = parseToolCalls(wire, ToolCallFormat::MISTRAL_V15);
+    ASSERT_EQ(parsed.tool_calls.size(), 2u);
+    EXPECT_FALSE(parsed.tool_calls[0].id_from_model);
+    EXPECT_TRUE(parsed.tool_calls[1].id_from_model);
+    EXPECT_EQ(parsed.tool_calls[1].id, "call_explicit_9");
+}
