@@ -388,6 +388,7 @@ message(STATUS "V2: Found Python3: ${Python3_EXECUTABLE}")
 # Register allocation is a build invariant, including standalone test kernels.
 # Install the policy before targets inherit their compiler launchers/options.
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/GpuSpillGuard.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CompilerDiagnostics.cmake)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CanonicalCollective.cmake")
 
 # CUDA backend (separate .cu compilation unit)

@@ -15,6 +15,12 @@
  * schedule are unchanged; the coefficient is storage metadata, never a minimum.
  * IQ3_S physical11 similarly widens its original base and multiplies the raw
  * source odd coefficient in FP32 before the unchanged single-dot contribution.
+ *
+ * The tables live in one relocatable device image. A whole-program translation
+ * unit (`-rdc=false`) cannot link to them: nvcc would turn each `extern` table
+ * into a private zero-filled copy that no initializer reaches. Such a unit
+ * therefore gets no table at all, and instantiating an IQ grid lookup there
+ * fails to compile.
  */
 
 #pragma once
@@ -38,8 +44,7 @@
 
 namespace llaminar2::cuda_native_quantised
 {
-    extern __device__ __constant__ int8_t d_iq4nl_values[16];
-
+#if defined(__CUDACC_RDC__)
     extern __device__ uint32_t d_iq3s_grid[512];
     extern __device__ uint32_t d_iq3xxs_grid[256];
     extern __device__ uint64_t d_iq2s_grid[1024];
@@ -84,8 +89,35 @@ namespace llaminar2::cuda_native_quantised
     }
 
 #define LLAMINAR_CUDA_HAS_IQ1S_TERNARY_GRID 1
+#else
+    /** @brief Reject an IQ3 lookup in a unit that cannot link the shared tables. */
+    template <uint8_t CODEBOOK_ID>
+    __device__ __forceinline__ uint32_t iq3_grid_lookup(int)
+    {
+        static_assert(CODEBOOK_ID != CODEBOOK_ID, "IQ3 grids need relocatable device code (-rdc=true)");
+        return 0u;
+    }
+
+    /** @brief Reject an IQ2 lookup in a unit that cannot link the shared tables. */
+    template <uint8_t CODEBOOK_ID>
+    __device__ __forceinline__ uint64_t iq2_grid_lookup(int)
+    {
+        static_assert(CODEBOOK_ID != CODEBOOK_ID, "IQ2 grids need relocatable device code (-rdc=true)");
+        return 0u;
+    }
+
+    /** @brief Reject an IQ1 lookup in a unit that cannot link the shared tables. */
+    template <class Index>
+    __device__ __forceinline__ uint64_t iq1_grid_lookup(Index)
+    {
+        static_assert(sizeof(Index) == 0, "IQ1 grids need relocatable device code (-rdc=true)");
+        return 0u;
+    }
+#define LLAMINAR_DECODE_IQ_GRID_LOOKUPS_PROVIDED 1
+#endif
 #include "kernels/common/DeviceNativeQuantisedDecodeBody.cuh"
 #undef LLAMINAR_CUDA_HAS_IQ1S_TERNARY_GRID
+#undef LLAMINAR_DECODE_IQ_GRID_LOOKUPS_PROVIDED
 
     /** @brief Default grid source in the ordinary CUDA backend's linked image. */
     struct SymbolBackedIQGrids
@@ -94,6 +126,7 @@ namespace llaminar2::cuda_native_quantised
         __device__ __forceinline__ uint32_t iq3(int idx) const { return iq3_grid_lookup<Codebook>(idx); }
         template <uint8_t Codebook>
         __device__ __forceinline__ uint64_t iq2(int idx) const { return iq2_grid_lookup<Codebook>(idx); }
-        __device__ __forceinline__ uint64_t iq1(int idx) const { return iq1_grid_lookup(idx); }
+        template <class Index>
+        __device__ __forceinline__ uint64_t iq1(Index idx) const { return iq1_grid_lookup(idx); }
     };
 }

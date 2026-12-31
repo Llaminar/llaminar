@@ -4010,8 +4010,6 @@ namespace llaminar2
             static Error dependencies(Node n, Node *d, std::size_t *s) { return cudaGraphNodeGetDependencies(n, d, nullptr, s); }
             /** @brief Query a node's complete outgoing frontier. */
             static Error dependents(Node n, Node *d, std::size_t *s) { return cudaGraphNodeGetDependentNodes(n, d, nullptr, s); }
-            /** @brief Clone only a small branch fragment, never the original body. */
-            static Error child(Node *n, Graph g, const Node *d, std::size_t s, Graph c) { return cudaGraphAddChildGraphNode(n, g, d, s, c); }
             /** @brief Bind an explicit native producer/consumer edge set. */
             static Error edges(Graph g, const Node *f, const Node *t, std::size_t s) { return cudaGraphAddDependencies(g, f, t, nullptr, s); }
             /** @brief Join the bounded worker and the inference-owned Close. */

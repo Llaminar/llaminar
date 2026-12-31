@@ -427,22 +427,6 @@ namespace
     }
 
 
-    /** @brief Load one contiguous expert weight using the published format tag. */
-    __device__ __forceinline__ float load_floating_moe_weight(
-        const void *__restrict__ data,
-        size_t index,
-        llaminar2::DeviceMoEWeightFormat format)
-    {
-        if (format == llaminar2::DeviceMoEWeightFormat::FP32)
-            return static_cast<const float *>(data)[index];
-        if (format == llaminar2::DeviceMoEWeightFormat::BF16)
-        {
-            return __bfloat162float(
-                static_cast<const __nv_bfloat16 *>(data)[index]);
-        }
-        return __half2float(static_cast<const __half *>(data)[index]);
-    }
-
     /**
      * @brief Fixed-tree gate/up decode for a device-selected floating expert.
      *
@@ -1438,7 +1422,6 @@ extern "C"
         // Step 1: blockwise-quantize the shared hidden activation row once.
         if (!hidden_prequantized)
         {
-            const int blocks_per_row = K / 32;
             if (!cudaMoE_internal_quantize_hidden_blockwise(d_hidden, d_hidden_int8, d_hidden_scales, K, cuda_stream)) return false;
             if (!finishLaunch("cudaMoE_grouped_gate_up_kpart_hidden_quantize"))
                 return false;
@@ -1561,7 +1544,6 @@ extern "C"
         cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
         if (!hidden_prequantized)
         {
-            const int blocks_per_row = K / 32;
             if (!cudaMoE_internal_quantize_hidden_blockwise(d_hidden, d_hidden_int8, d_hidden_scales, K, cuda_stream)) return false;
             if (!finishLaunch("cudaMoE_grouped_gate_up_runtime_kpart_hidden_quantize"))
                 return false;

@@ -22,7 +22,7 @@ namespace llaminar2
     {
     public:
         /** @return Unassigned target; never a synthetic whole owner. */
-        LLAMINAR_ROUTE_TARGET_HD constexpr MoEOverlayRouteTarget() noexcept = default;
+        constexpr MoEOverlayRouteTarget() noexcept = default;
         /**
          * @brief Encode one canonical whole-owner destination.
          * @param participant Canonical global whole participant.
@@ -61,7 +61,7 @@ namespace llaminar2
             return word_;
         }
         /** @param other Original typed target. @return Equality of the complete encoded alternative. */
-        LLAMINAR_ROUTE_TARGET_HD constexpr bool operator==(const MoEOverlayRouteTarget &other) const noexcept = default;
+        constexpr bool operator==(const MoEOverlayRouteTarget &other) const noexcept = default;
         /** @return Whether this target selects one whole participant. */
         LLAMINAR_ROUTE_TARGET_HD constexpr bool isWhole() const noexcept
         {

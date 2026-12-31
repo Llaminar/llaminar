@@ -155,6 +155,8 @@ namespace llaminar2::cpu::native_quantised::q5
     template <int Lanes, std::size_t Rows>
     inline constexpr int kStripsPerPass = Lanes == 16 ? (Rows <= 4 ? 4 : Rows <= 6 ? 2 : 1) : 1;
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wignored-attributes" // A vector type as template argument keeps its size and alignment here.
     /**
      * @brief Expand one compile-time K group of an eight-column strip.
      * @tparam Group Low-nibble group in [0,3]; its high nibbles form group + 4.
@@ -197,8 +199,11 @@ namespace llaminar2::cpu::native_quantised::q5
         };
         return {unpack(nibbles, bits), unpack(_mm256_srli_epi16(nibbles, 4), _mm256_srli_epi16(bits, 4))};
     }
+#pragma GCC diagnostic pop
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wignored-attributes" // A vector type as template argument keeps its size and alignment here.
     /**
      * @brief Expand one compile-time K group of a sixteen-column strip.
      * @tparam Group Low-nibble group in [0,3]; its high nibbles form group + 4.
@@ -227,6 +232,7 @@ namespace llaminar2::cpu::native_quantised::q5
         return {merge(nibbles, _mm512_set1_epi32(0x08040201)),
                 merge(_mm512_srli_epi16(nibbles, 4), _mm512_set1_epi32(static_cast<int>(0x80402010u)))};
     }
+#pragma GCC diagnostic pop
 #endif
 
     /**

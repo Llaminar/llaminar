@@ -1531,6 +1531,8 @@ namespace llaminar2::cpu::native_quantised
             return _mm512_shuffle_epi8(decode_lut, hi);
     }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wignored-attributes" // A vector type as template argument keeps its size and alignment here.
     /** @brief Decode nibble factors in the caller's registers, without a hidden result buffer.
      * @param packed Prepared nibble matrix owning the source factor representation.
      * @param chunk Physical 64-column chunk.
@@ -1554,6 +1556,7 @@ namespace llaminar2::cpu::native_quantised
                 .secondary = packed.is_asymmetric ? _mm512_cvtph_ps(_mm256_load_si256(
                     reinterpret_cast<const __m256i *>(packed.chunkMins(chunk, block) + column))) : _mm512_setzero_ps()};
     }
+#pragma GCC diagnostic pop
 
         template <CPUProjectionNumericalPolicy Policy, bool IsAsymmetric>
         [[gnu::noinline]] inline void accumulateNonUniformNibbleFactors512(

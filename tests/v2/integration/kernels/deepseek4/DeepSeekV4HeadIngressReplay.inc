@@ -5,8 +5,6 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 
-namespace
-{
 TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
 {
     for (auto role : {HeadReplay::Original, HeadReplay::MappedRoot, HeadReplay::MappedReceiver})
@@ -324,4 +322,3 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
 #endif
     }
 }
-} // namespace

@@ -107,6 +107,13 @@ namespace llaminar2
         return true;
     }(), "Expert source identities must be unique");
 
+    /// Catalog entries as constants, so that device code compares fields and never calls a host catalog function.
+    inline constexpr std::size_t kTierSourceFormatCount = native_quantised_formats::kAllSourceFormats.size();
+    template <std::size_t Index>
+    inline constexpr NativeQuantisedFormatInfo kTierSourceFormat = *native_quantised_formats::kAllSourceFormats[Index].metadata;
+    template <std::size_t Index>
+    inline constexpr NativeQuantisedDeviceFormat kTierPhysicalFormat = canonicalDeviceVnniFormat(kTierSourceFormat<Index>);
+
     /**
      * @brief Reject original K origins the resident coded CPU header cannot represent.
      * @param source Authenticated original format, not the device decoder ID.
@@ -389,15 +396,15 @@ namespace llaminar2
         {
             return [this]<std::size_t... Index>(std::index_sequence<Index...>) {
                 return (([this] {
-                    constexpr auto source = *native_quantised_formats::kAllSourceFormats[Index].metadata;
-                    constexpr auto physical = canonicalDeviceVnniFormat(source);
+                    constexpr auto source = kTierSourceFormat<Index>;
+                    constexpr auto physical = kTierPhysicalFormat<Index>;
                     return gpu_source_codebook_id == source.codebook_id &&
                         gpu_source_is_superblock == source.is_superblock &&
                         gpu_codebook_id == physical.codebook_id &&
                         gpu_payload_bytes_per_block == physical.payload_bytes_per_block &&
                         gpu_is_asymmetric == physical.is_asymmetric && gpu_has_emins == physical.has_emins;
                 }()) || ...);
-            }(std::make_index_sequence<native_quantised_formats::kAllSourceFormats.size()>{});
+            }(std::make_index_sequence<kTierSourceFormatCount>{});
         }
 
         /**

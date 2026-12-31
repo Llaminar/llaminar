@@ -164,6 +164,13 @@ namespace
                 unsigned char exponent[32][16];
             };
             static_assert(sizeof(Expert) <= sizeof(Route));
+            /** @brief The half tile's weights, with its expert in the last route slot: the others are filled while it is computed. */
+            struct Early
+            {
+                unsigned char gateUp[8][4096 + kRowSkew];
+                unsigned char gap[(kRoutes - 1u) * sizeof(Route) - 8u * (4096u + kRowSkew)];
+                Expert expert;
+            };
             struct Down
             {
                 unsigned input[kRoutes][32][8];
@@ -175,12 +182,7 @@ namespace
                 struct
                 {
                     union {
-                        struct
-                        {
-                            unsigned char gateUp[8][4096 + kRowSkew];
-                            unsigned char gap[(kRoutes - 1u) * sizeof(Route) - 8u * (4096u + kRowSkew)];
-                            Expert expert; ///< In the last route slot: the others are filled while the half tile is computed.
-                        } early;
+                        Early early;
                         Route ring[kRoutes]; ///< 51 KB. Follows the shared Gate and Up weights.
                         struct { unsigned char router[kRowsPerRouter][8192]; float chains[256]; };
                         Team team;
@@ -202,7 +204,7 @@ namespace
         };
         static_assert(sizeof(DeviceNativeQuantisedMatrixDesc) <= 80 && sizeof(DeviceNativeQuantisedMatrixDesc) % 8 == 0);
         static_assert(sizeof(Slab) <= decode_flow::kSharedBytes);
-        static_assert(offsetof(Slab, early.expert) - offsetof(Slab, ring) == (kRoutes - 1u) * sizeof(Slab::Route));
+        static_assert(offsetof(Slab::Early, expert) == (kRoutes - 1u) * sizeof(Slab::Route)); // early and ring share one union
         // ------------------------------------------------------------------------------------------ router
         __device__ __forceinline__ void holdRouterRows(const __nv_bfloat16 *gate, unsigned first, Slab &s)
         {
