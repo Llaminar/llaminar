@@ -51,6 +51,11 @@ public:
     bool execute(IDeviceContext *context) override;
     ComputeStageType type() const override;
     std::size_t estimatedFlops() const override;
+    /**
+     * @brief The expansion also declares what the vocabulary head keeps between graphs.
+     * @details The first graph fixes the workspace of all later ones. For a long prompt that is a chunk without a head.
+     */
+    WorkspaceRequirements getWorkspaceRequirements(int m, int n, int k) const override;
 
 private:
     Params params_;

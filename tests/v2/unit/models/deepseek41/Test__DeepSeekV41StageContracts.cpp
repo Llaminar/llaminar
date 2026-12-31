@@ -6,7 +6,9 @@
  * have to agree with the layer policy, and every read must name the region that its source layer wrote last.
  */
 #include "DeepSeekV41MetadataFixture.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/compute_stages/stages/deepseek41/DeepSeekV41PreAttentionStage.h"
+#include "execution/compute_stages/stages/deepseek41/DeepSeekV41StreamStage.h"
 #include "kernels/KernelFactory.h"
 #include "loaders/HostImmutableRowProvider.h"
 #include "loaders/PreparedWeightStore.h"
@@ -91,6 +93,15 @@ public:
         if (model_->layer(layer).engramIndex >= 0)
             params.engram = {.lookup = lookup_, .tokens = tokens_.data(), .storesHistory = layer == model_->engram.layers.back()};
         return std::make_unique<DeepSeekV41PreAttentionStage>(std::move(params));
+    }
+    /** @brief The first stage of every graph, for a vocabulary of another size. */
+    std::unique_ptr<DeepSeekV41StreamStage> expansion(int vocab)
+    {
+        auto model = std::make_shared<DeepSeekV41Config>(*model_);
+        model->vocab = vocab;
+        return std::make_unique<DeepSeekV41StreamStage>(DeepSeekV41StreamStage::Params{
+            .device = DeviceId::cpu(), .arena = &arena_, .store = &store_, .model = model, .chunkRows = kChunk, .rows = kChunk,
+            .operation = DeepSeekV41StreamStage::Expand{}});
     }
     const DeepSeekV41Config &model() const { return *model_; }
 
@@ -233,4 +244,23 @@ TEST(DeepSeekV41StageContracts, ASourceWithoutQueriesWritesItsPoolsOnly)
     EXPECT_EQ(use(contract, BufferId::DSV41_RING), kBoth);
     for (const auto root : {BufferId::DSV41_SHORTLIST, BufferId::DSV41_CANDIDATES, BufferId::DSV41_POST, BufferId::DSV41_COMB, BufferId::ATTN_PROJ})
         EXPECT_EQ(use(contract, root), kNone);
+}
+
+/** @brief The first graph of a long prompt has no head, but it fixes the workspace in which the last chunk runs its head. */
+TEST(DeepSeekV41StageContracts, EveryGraphDeclaresTheWorkspaceThatTheHeadKeeps)
+{
+    Participant participant;
+    for (const int vocab : {50, 129280})
+    {
+        const auto head = cpu::lm_head_shadow::terminalWorkspaceRequirements(vocab, false, false);
+        EXPECT_EQ(head.buffers.empty(), vocab == 50);
+        const auto declared = participant.expansion(vocab)->getWorkspaceRequirements(kChunk, 0, 0);
+        for (const auto &buffer : head.buffers)
+        {
+            const auto found = std::ranges::find(declared.buffers, buffer.name, &WorkspaceDescriptor::name);
+            ASSERT_NE(found, declared.buffers.end()) << buffer.name;
+            EXPECT_GE(found->size_bytes, buffer.size_bytes);
+            EXPECT_EQ(found->content_lifetime, buffer.content_lifetime);
+        }
+    }
 }

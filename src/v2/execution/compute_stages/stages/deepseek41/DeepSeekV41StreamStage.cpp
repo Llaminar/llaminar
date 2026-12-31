@@ -4,6 +4,7 @@
  */
 #include "DeepSeekV41StreamStage.h"
 
+#include "../CPULMHeadShadowScreen.h"
 #include "../../../../kernels/KernelFactory.h"
 #include "../../../../tensors/Tensors.h"
 #include "../../../../utils/OpenMPUtils.h"
@@ -104,6 +105,14 @@ bool DeepSeekV41StreamStage::execute(IDeviceContext *context)
         [&](const WriteFFN &) { write(); },
         [&](const ReadHead &) { read(); }}, params_.operation);
     return true;
+}
+
+WorkspaceRequirements DeepSeekV41StreamStage::getWorkspaceRequirements(int m, int n, int k) const
+{
+    auto requirements = DeepSeekV41Stage::getWorkspaceRequirements(m, n, k);
+    if (std::holds_alternative<Expand>(params_.operation) && params_.device.is_cpu())
+        requirements.merge(cpu::lm_head_shadow::terminalWorkspaceRequirements(params_.model->vocab, /*screened=*/false, /*shortlist=*/false));
+    return requirements;
 }
 
 ComputeStageType DeepSeekV41StreamStage::type() const
