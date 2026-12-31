@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "DeepSeekV41BufferLayout.h"
 #include "../common/MoERoutedFFNService.h"
 #include "../common/ParticipantGraphCore.h"
 #include "../../execution/local_execution/graph/IGraphBuilder.h"
@@ -20,6 +21,8 @@
 namespace llaminar2
 {
 class DeepSeekV41EngramLookup;
+class PhysicalMemoryAuthority;
+namespace qwen4exp { class ImmutableLookupExecutionBoundary; }
 
 /** @brief Standalone graph builder of the deepseek41 GGUF architecture for one CPU participant. */
 class DeepSeekV41Graph final : public IGraphBuilder
@@ -57,8 +60,19 @@ public:
     bool setComputeRowIndexedAllPositionLogits(bool enabled, int row_count) override { return core_.setComputeRowIndexedAllPositionLogits(enabled, row_count); }
     bool setRowIndexedAllPositionLogitRows(const std::vector<int> &selected_rows) override { return core_.setRowIndexedAllPositionLogitRows(selected_rows); }
 
+    /** @name Bindings that the shared GPU generation installs for every model
+     * @{ */
+    bool setGroupedMTPVerifier(bool enabled) override { return core_.setGroupedMTPVerifier(enabled); }
+    bool setMTPVerifierOutcomeGraphMode(MTPVerifierOutcomeGraphMode mode) override { return core_.setMTPVerifierOutcomeGraphMode(mode); }
+    bool setMTPVerifierOutcomeGraphBinding(const MTPVerifierOutcomeGraphBinding &binding) override { return core_.setMTPVerifierOutcomeGraphBinding(binding); }
+    bool setLiveMTPRequestBatchCondition(bool enabled) override { return core_.setLiveMTPRequestBatchCondition(enabled); }
+    /** @} */
+
     int relevantPromptRowsAfter(int rows) const override;
     void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream) override;
+    /** @brief Lookup lane of the card's n-gram rows; empty on the CPU, whose stages read the table themselves. */
+    std::shared_ptr<IRetainedGraphStorageBoundary> retainedStorageBoundary(DeviceId device) override;
+    void bindStorageMemoryAuthority(std::shared_ptr<PhysicalMemoryAuthority> authority) override;
 
     ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
     ComputeGraph buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
@@ -95,9 +109,14 @@ private:
     /** @return Trailing rows of the current chunk that a layer reads; the layer count names the vocabulary head. */
     int inputRows(int layer, int chunk) const;
     std::shared_ptr<const DeepSeekV41EngramLookup> engramLookup();
+    DeepSeekV41ArenaProgram arenaProgram() const;
+    /** @brief Add the request of the n-gram rows before the first layer and their arrival before the first layer that reads them. */
+    std::string addEngramExchange(ComputeGraph &graph, const ForwardInput &input, int layer, DeviceId device, const std::string &dependency);
 
     ParticipantGraphCore core_;
     MoERoutedFFNService moe_;
     std::shared_ptr<const DeepSeekV41EngramLookup> engram_; ///< Made for the first Engram layer, after the table is materialized.
+    std::shared_ptr<PhysicalMemoryAuthority> memory_;
+    std::shared_ptr<qwen4exp::ImmutableLookupExecutionBoundary> lookup_; ///< Made once, before the first graph of the card.
 };
 } // namespace llaminar2

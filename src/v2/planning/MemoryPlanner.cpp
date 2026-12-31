@@ -784,9 +784,14 @@ NgramModeMemory ngramModeMemory(const ModelMemoryProfile &profile, const DeviceP
     if (!profile.flash_next)
     {
         // The model's own arena layout already declares the ids, native rows and decoded rows of a host lookup.
-        if (!cfg.device.is_cpu() || storage != ImmutableRowLookupExecution::HostProvider)
+        if (storage != ImmutableRowLookupExecution::HostProvider)
             throw std::invalid_argument("This model reads its ngram table on the host only");
-        return {};
+        if (cfg.device.is_cpu()) return {};
+        // A card receives the rows of one token at a time, for all reading layers together, over one mapped lookup lane.
+        const auto table = immutableRowTableDescription(profile);
+        const auto ids = checkedMultiply(table->rows_per_token, table->reader_layers.size(), "n-gram ids of one token");
+        const auto layout = qwen4exp::ImmutableLookupLayout::create((ids + 15u) / 16u * 16u, table->row_bytes);
+        return {0u, qwen4exp::ImmutableLookupService::hostBytes(layout), GPUGraphMemoryContract::reservationBytesPerExecutable(cfg.device)};
     }
     const int rows = ngramActivationRows(profile, cfg);
     const int heads = cfg.tensor_parallel_assignment ? cfg.tensor_parallel_assignment->head_count :

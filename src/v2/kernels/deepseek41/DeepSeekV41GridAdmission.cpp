@@ -87,6 +87,13 @@ MatrixFormat admitDenseFormat(std::string_view tensor, TensorType type, bool gro
     }
 }
 
+MatrixFormat admitTableFormat(std::string_view tensor, TensorType type)
+{
+    if (type != TensorType::FP32 && type != TensorType::BF16 && type != TensorType::Q8_0)
+        refuse(std::string(tensor) + " is " + tensorTypeName(type) + "; the n-gram table needs FP32, BF16 or Q8_0");
+    return admitDenseFormat(tensor, type, true);
+}
+
 void admitExpertFormat(std::string_view tensor, TensorType type)
 {
     if (type != TensorType::MXFP4) refuse(std::string(tensor) + " is " + tensorTypeName(type) + "; routed experts need MXFP4");
@@ -113,6 +120,9 @@ void admitPreGrid(const PreGridArguments &a)
     {
         requireMatrices({{"engram_kv", &a.engram}});
         require({{"n-gram rows", a.engramRows}, {"n-gram projection", a.engramProjected}}, 16);
+        require({{"n-gram table rows", a.engramNative}}, 4);
+        if (a.engramTable != MatrixFormat::FP32 && a.engramTable != MatrixFormat::BF16 && a.engramTable != MatrixFormat::Q8Blocks)
+            refuse("n-gram table rows need FP32, BF16 or Q8_0");
         require({{"engram_gate", a.engramWeight}}, 4);
         if (a.extents.inputLimit) refuse("n-gram layers behind the last KV source are not supported");
     }

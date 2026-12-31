@@ -358,6 +358,14 @@ namespace llaminar2
             return "DEEPSEEK_V41_WRITE_FFN";
         case ComputeStageType::DEEPSEEK_V41_HEAD_READ:
             return "DEEPSEEK_V41_HEAD_READ";
+        case ComputeStageType::DEEPSEEK_V41_POST_ATTENTION:
+            return "DEEPSEEK_V41_POST_ATTENTION";
+        case ComputeStageType::DEEPSEEK_V41_ENGRAM_REQUEST:
+            return "DEEPSEEK_V41_ENGRAM_REQUEST";
+        case ComputeStageType::DEEPSEEK_V41_ENGRAM_RECEIVE:
+            return "DEEPSEEK_V41_ENGRAM_RECEIVE";
+        case ComputeStageType::DEEPSEEK_V41_SEQUENCE_FRONTIER:
+            return "DEEPSEEK_V41_SEQUENCE_FRONTIER";
         default:
             return "UNKNOWN";
         }

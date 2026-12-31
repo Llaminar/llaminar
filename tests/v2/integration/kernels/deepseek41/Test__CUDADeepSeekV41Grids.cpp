@@ -11,7 +11,9 @@
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/KernelFactory.h"
+#include "kernels/deepseek41/DeepSeekV41EngramExchange.h"
 #include "mocks/MockComputeStage.h"
+#include "models/deepseek41/DeepSeekV41Config.h"
 #include "utils/CPUExpertStageTestAdmission.h"
 #include "utils/CPUProjectionTestWorkspace.h"
 
@@ -29,6 +31,7 @@ using namespace llaminar2::test::deepseek41;
 
 namespace
 {
+#include "deepseek41_release_hash.inc"
 constexpr float kNormEps = 1e-6f, kHCEps = 1e-6f;
 constexpr int kSinkhorn = 20;
 
@@ -137,13 +140,33 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
     const auto mixer = Mixer::make<G>(f, a.mixer, "mixer");
 
     // N-gram rows.
-    const auto engramRows = f.normal(G::engramInputs), engramWeight = f.gain(4u * G::hidden);
+    auto engramRows = f.normal(G::engramInputs);
+    const auto engramWeight = f.gain(4u * G::hidden);
     TestMatrix engram;
     if (c.engram)
     {
         engram = f.matrix("engram_kv", 5 * G::hidden, G::engramInputs, dense);
         a.engram = engram.grid;
-        a.engramRows = f.upload("engram_rows", engramRows);
+        // The released table is Q8_0; the tiny model's rows are narrower than a block and stay FP32.
+        if (G::engramInputs % 256 == 0)
+        {
+            std::vector<std::uint8_t> raw(static_cast<std::size_t>(G::engramInputs) / 32 * sizeof(Q8_0Block));
+            auto *block = reinterpret_cast<Q8_0Block *>(raw.data());
+            for (int i = 0; i < G::engramInputs; ++i)
+            {
+                if (i % 32 == 0) block[i / 32].d = static_cast<std::uint16_t>(0x2C00 + f.random() % 1024);
+                block[i / 32].qs[i % 32] = static_cast<std::int8_t>(static_cast<int>(f.random() % 255) - 127);
+                engramRows[i] = deepseek4::math::halfToFloat(block[i / 32].d) * static_cast<float>(block[i / 32].qs[i % 32]);
+            }
+            a.engramNative = reinterpret_cast<const std::byte *>(f.upload("engram_native", raw));
+            a.engramTable = MatrixFormat::Q8Blocks;
+        }
+        else
+        {
+            a.engramNative = reinterpret_cast<const std::byte *>(f.upload("engram_native", engramRows));
+            a.engramTable = MatrixFormat::FP32;
+        }
+        a.engramRows = f.buffer<float>("engram_rows", G::engramInputs);
         a.engramProjected = f.buffer<float>("engram_projected", 5u * G::hidden);
         a.engramWeight = f.upload("engram_gate", engramWeight);
     }
@@ -282,6 +305,7 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
     if (!c.engram) expectSame("streams (CPU bytes)", streams, written);
     else
     {
+        expectSame("decoded n-gram rows", f.read("engram_rows"), engramRows);
         const auto projected = f.read("engram_projected");
         expectClose("n-gram projection", relativeError(projected.data(), engram.times(engramRows.data())), 5e-7);
         std::vector<double> exact(trunk.size());
@@ -308,14 +332,16 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
     rotated(exactKV.data(), G::headDim, G::ropeDim, a.frequencies, c.position, false);
     const auto kv = f.read("kv");
     std::vector<float> nearest(exactKV.begin(), exactKV.end());
-    std::vector<std::uint8_t> record(window.bytes());
+    std::vector<std::uint8_t> record(window.bytes(), 0xA5); // Padding keeps the poison of the ring.
     window.pack(nearest.data(), record.data());
     int moved = 0;
     for (int i = 0; i < G::headDim; ++i) moved += window.value(record.data(), i) != kv[i];
     EXPECT_LE(moved, 1) << "window values away from the rounded FP64 value";
     const auto newRing = f.read<std::uint8_t>("ring");
     window.pack(kv.data(), record.data());
-    for (int i = 0; i < G::headDim; ++i) ASSERT_EQ(window.value(newRing.data() + static_cast<std::size_t>(c.position % G::window) * window.bytes(), i), kv[i]) << i;
+    const auto *slot = newRing.data() + static_cast<std::size_t>(c.position % G::window) * window.bytes();
+    expectSame("window record (CPU bytes)", std::vector<std::uint8_t>(slot, slot + window.bytes()), record);
+    for (int i = 0; i < G::headDim; ++i) ASSERT_EQ(window.value(slot, i), kv[i]) << i;
     for (std::size_t i = 0; i < ring.size(); ++i)
         if (i / window.bytes() != static_cast<std::size_t>(c.position % G::window)) ASSERT_EQ(newRing[i], ring[i]) << "another window slot changed";
     const auto low = f.read("query_low"), query = f.read("query");
@@ -683,6 +709,76 @@ TEST(CUDADeepSeekV41Grids, CosinesAreExactToTheLastBit)
         ASSERT_EQ(c[i], static_cast<float>(std::cos(static_cast<double>(angles[i])))) << angles[i];
         ASSERT_EQ(s[i], static_cast<float>(std::sin(static_cast<double>(angles[i])))) << angles[i];
     }
+}
+
+/**
+ * @brief The card publishes the row ids that the CPU hash gives, with the released multipliers and 768 million buckets.
+ * @details The tokens form sequences that start at position 0, so the padding, the history on the card and its reuse by a later
+ * sequence take part. Every step also has to publish a complete request.
+ */
+TEST(CUDADeepSeekV41Grids, EngramRowIdsAreTheOnesOfTheCPUHash)
+{
+    GridFixture f(8);
+    DeepSeekV41EngramGeometry g;
+    g.layers = {1, 14};
+    g.maximumOrder = 4;
+    g.headsPerOrder = 8;
+    g.multipliers.assign(std::begin(kReleaseMultipliers), std::end(kReleaseMultipliers));
+    g.primes.assign(std::begin(kReleasePrimes), std::end(kReleasePrimes));
+    std::int64_t next = 0;
+    for (const auto prime : g.primes) { g.offsets.push_back(next); next += prime; }
+    ASSERT_EQ(next, kReleaseRows);
+    g.compressedPad = kReleasePad;
+    // The largest token gets the largest compressed id, whose products use the most bits.
+    for (int token = 0; token < kReleaseVocab; ++token) g.tokenMap.push_back((token + kReleaseCompressed * 2 - kReleaseVocab) % kReleaseCompressed);
+    ASSERT_EQ(g.tokenMap.back(), kReleaseCompressed - 1);
+    const auto *map = f.upload("token_map", g.tokenMap);
+
+    EngramExchangeArguments a{.hash = EngramHash::from(g, map)};
+    const int rows = a.hash.rows();
+    ASSERT_EQ(rows, 48);
+    auto *token = f.buffer<std::int32_t>("token", 1), *position = f.buffer<std::int32_t>("position", 1);
+    a.token = token;
+    a.position = position;
+    a.history = f.buffer<std::int32_t>("history", 3);
+    a.channel = {.request = f.buffer<qwen4exp::ImmutableLookupRequest>("request", 1), .completion = f.buffer<qwen4exp::ImmutableLookupCompletion>("completion", 1),
+                 .acknowledgement = f.buffer<qwen4exp::ImmutableLookupAcknowledgement>("acknowledgement", 1), .ids = f.buffer<std::int64_t>("ids", rows),
+                 .nativeRows = f.buffer<std::byte>("mapped_rows", 272u * rows), .table = 77, .maximumIds = 48, .rowBytes = 272};
+    a.generation = f.upload("generation", std::vector<std::uint64_t>{5});
+    auto *state = f.upload("state", std::vector<qwen4exp::ImmutableLookupDeviceState>(1));
+    a.state = state;
+    a.nativeRows = f.buffer<std::byte>("rows", 272u * rows);
+    a.healthy = f.buffer<int>("healthy", 1);
+    a.error = f.buffer<int>("error", 1);
+    const auto exchange = prepareEngramExchange(DeviceId::cuda(0), a);
+
+    std::vector<std::int32_t> newest(4);
+    std::vector<std::int64_t> expected(rows), actual(rows);
+    std::uint64_t sequence = 0;
+    for (int step = 0; step < 100000;)
+    {
+        const int length = step < 64 ? 1 + step % 5 : 1 + static_cast<int>(f.random() % 5000);
+        std::vector<std::int32_t> tokens;
+        for (int p = 0; p < length && step < 100000; ++p, ++step)
+        {
+            tokens.push_back(step % 11 == 0 ? kReleaseVocab - 1 : step % 11 == 1 ? 0 : step % 11 == 2 ? 2 : static_cast<std::int32_t>(f.random() % kReleaseVocab));
+            for (int back = 0; back < 4; ++back) newest[back] = p < back ? g.compressedPad : g.tokenMap[tokens[p - back]];
+            for (int layer = 0; layer < 2; ++layer) g.hash(layer, newest, std::span(expected).subspan(layer * 24, 24));
+            cudaOk(cudaMemcpyAsync(token, &tokens.back(), 4, cudaMemcpyHostToDevice, f.stream));
+            cudaOk(cudaMemcpyAsync(position, &p, 4, cudaMemcpyHostToDevice, f.stream));
+            exchange->request(f.stream);
+            cudaOk(cudaMemcpyAsync(actual.data(), a.channel.ids, 8u * rows, cudaMemcpyDeviceToHost, f.stream));
+            // The worker is not part of this test, so the next step finds an answered request.
+            cudaOk(cudaMemcpyAsync(&state->consumedSequence, &state->issuedSequence, 8, cudaMemcpyDeviceToDevice, f.stream));
+            cudaOk(cudaStreamSynchronize(f.stream));
+            ++sequence;
+            ASSERT_EQ(actual, expected) << "step " << step << ", position " << p;
+        }
+    }
+    const auto request = f.read<qwen4exp::ImmutableLookupRequest>("request").front();
+    EXPECT_EQ(request.publication, sequence);
+    EXPECT_EQ(qwen4exp::ImmutableLookupProtocol::validateRequest(request, sequence, 5, 77, sequence - 1, 48, 272), qwen4exp::ImmutableLookupStatus::Success);
+    f.expectGuards();
 }
 
 TEST(CUDADeepSeekV41Grids, TinyPreGrids)

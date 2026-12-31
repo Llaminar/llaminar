@@ -25,10 +25,11 @@ void require(bool condition, const char *name, const char *message)
 std::uint64_t address(const void *pointer) { return reinterpret_cast<std::uintptr_t>(pointer); }
 } // namespace
 
-DeepSeekV41Stage::DeepSeekV41Stage(DeviceId device, BufferArena &arena, PreparedWeightStore *store)
+DeepSeekV41Stage::DeepSeekV41Stage(DeviceId device, BufferArena &arena, PreparedWeightStore *store, Participant participant)
     : IComputeStage(device), arena_(arena), store_(store)
 {
-    if (!device.is_valid() || !device.is_cpu()) throw std::invalid_argument("DeepSeek-V4.1 stages exist for the CPU only");
+    if (!device.is_valid() || (participant == Participant::CPU ? !device.is_cpu() : !device.is_gpu()))
+        throw std::invalid_argument(participant == Participant::CPU ? "This DeepSeek-V4.1 stage exists for the CPU only" : "A DeepSeek-V4.1 grid needs a GPU");
 }
 
 TensorBase &DeepSeekV41Stage::declare(BufferId root, TensorType type, std::size_t rows, std::size_t columns, Access access,
@@ -84,9 +85,27 @@ const float *DeepSeekV41Stage::gain(const TensorBase *weight, std::size_t elemen
 const void *DeepSeekV41Stage::native(const TensorBase *weight, const char *name)
 {
     require(weight && weight->raw_data(), name, "the weight has no native payload");
-    weights_.push_back(weight);
-    identify(address(weight));
+    declareWeight(*weight);
     return weight->raw_data();
+}
+
+void DeepSeekV41Stage::declareWeight(const TensorBase &weight)
+{
+    weights_.push_back(&weight);
+    identify(address(&weight));
+}
+
+ITensorGemm &DeepSeekV41Stage::declareMatrix(const DeepSeekV41PreparedMatrix &matrix, int rows, int outputs, int inputs, const char *name)
+{
+    require(rows > 0 && inputs > 0 && outputs > 0, name, "geometry must be positive");
+    require(matrix.weight && matrix.weight->rows() == static_cast<std::size_t>(outputs) && matrix.weight->cols() == static_cast<std::size_t>(inputs),
+            name, "the weight has another shape");
+    require(store_ != nullptr, name, "the prepared weight store is missing");
+    auto *engine = store_->gemmKernel(matrix.ref);
+    require(engine != nullptr, name, "no engine was prepared for the weight");
+    matrices_.push_back({matrix, rows, outputs, inputs, name});
+    identify(address(engine));
+    return *engine;
 }
 
 std::shared_ptr<TensorBase> DeepSeekV41Stage::view(BufferId root, std::size_t rows, std::size_t columns, std::size_t offset, const char *name) const
@@ -101,25 +120,28 @@ std::shared_ptr<TensorBase> DeepSeekV41Stage::view(BufferId root, std::size_t ro
 deepseek41::Projection DeepSeekV41Stage::project(const DeepSeekV41PreparedMatrix &matrix, int rows, BufferId input, std::size_t inputOffset,
                                                  int inputs, BufferId output, std::size_t outputOffset, int outputs, const char *name)
 {
-    require(rows > 0 && inputs > 0 && outputs > 0, name, "geometry must be positive");
-    require(matrix.weight && matrix.weight->rows() == static_cast<std::size_t>(outputs) && matrix.weight->cols() == static_cast<std::size_t>(inputs),
-            name, "the weight has another shape");
-    require(store_ != nullptr, name, "the prepared weight store is missing");
-    auto *engine = store_->gemmKernel(matrix.ref);
-    require(engine != nullptr, name, "no engine was prepared for the weight");
+    auto *const engine = &declareMatrix(matrix, rows, outputs, inputs, name);
     const auto r = static_cast<std::size_t>(rows);
     // Regions of the scratch root are declared by the kernel that reads them, which also knows how long they stay valid.
     const auto access = [](BufferId root, Access use) { return root == BufferId::DSV41_SCRATCH ? Access::Private : use; };
     (void)declare(input, TensorType::FP32, r, static_cast<std::size_t>(inputs), access(input, Access::Read), name, inputOffset);
     (void)declare(output, TensorType::FP32, r, static_cast<std::size_t>(outputs), access(output, Access::Write), name, outputOffset);
-    matrices_.push_back({matrix, rows, outputs, inputs, name});
-    identify(address(engine));
     const auto from = view(input, r, static_cast<std::size_t>(inputs), inputOffset, name), to = view(output, r, static_cast<std::size_t>(outputs), outputOffset, name);
     views_.insert(views_.end(), {from, to});
     return {.engine = engine, .input = from.get(), .output = to.get(), .inputs = inputs, .outputs = outputs};
 }
 
 void DeepSeekV41Stage::identify(float value) noexcept { identify(static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(value))); }
+
+void DeepSeekV41Stage::observe(void *stream) const
+{
+    if (!DeepSeekV41LaunchObserver::observer_) return;
+    for (const auto &o : operands_)
+    {
+        const auto *base = static_cast<const std::byte *>(device().is_cpu() ? o.tensor->raw_data() : o.tensor->gpu_data_ptr());
+        DeepSeekV41LaunchObserver::observer_({name(), o.name, base + o.offset * 4, o.rows, o.columns, o.access != Access::Read, o.access != Access::Private, stream});
+    }
+}
 
 void DeepSeekV41Stage::requireContext(const IDeviceContext *context) const
 {
@@ -178,7 +200,8 @@ StageDumpInfo DeepSeekV41Stage::buildDumpInfoImpl() const
     {
         if (operand.access == Access::Private) continue;
         const auto offset = operand.offset * 4, bytes = operand.rows * operand.columns * 4;
-        const auto *data = static_cast<const std::byte *>(operand.tensor->raw_data()) + offset;
+        // A device root has no host image; the dump reads it through the tensor.
+        const auto *data = device().is_cpu() ? static_cast<const std::byte *>(operand.tensor->raw_data()) + offset : nullptr;
         const char *dtype = tensorTypeName(operand.tensor->native_type());
         if (operand.access != Access::Write) dump.inputs.push_back({operand.name, data, operand.rows, operand.columns, dtype, 4, bytes, operand.tensor, offset});
         if (operand.access != Access::Read) dump.outputs.push_back({operand.name, data, operand.rows, operand.columns, dtype, 4, bytes, operand.tensor, {}, offset});

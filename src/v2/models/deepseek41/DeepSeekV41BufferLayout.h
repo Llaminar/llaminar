@@ -34,16 +34,40 @@ struct DeepSeekV41PreAttentionScratch
     static DeepSeekV41PreAttentionScratch resolve(const DeepSeekV41StateLayout &layout, int rows);
 };
 
+/** @brief Word offsets of the regions that a GPU grid needs for one decode row. No region outlives its grid. */
+struct DeepSeekV41GridScratch
+{
+    std::size_t mixes = 0;
+    // Pre grid. The n-gram regions are dead before the regions behind them are written.
+    std::size_t selection = 0, engramRows = 0, engramProjected = 0;
+    std::size_t windowKV = 0, compressorKV = 0, compressorScore = 0, latent = 0, indexKey = 0, queryRank = 0, query = 0, indexQuery = 0, indexWeights = 0,
+                scores = 0, blockScores = 0, attentionWeights = 0, attended = 0, outputLow = 0;
+    // Post grid.
+    std::size_t routerLogits = 0, experts = 0, inputCodes = 0, inputScales = 0, activationCodes = 0, activationScales = 0, sharedGate = 0, sharedUp = 0;
+    std::size_t words = 0; ///< Extent of the whole root.
+    static DeepSeekV41GridScratch resolve(const DeepSeekV41StateLayout &layout);
+};
+/** @brief Element offsets inside BufferId::DSV41_FFN_OUTPUT. */
+struct DeepSeekV41FFNOutput
+{
+    std::size_t slots = 0, shared = 0, routeWeights = 0, routeIds = 0, elements = 0;
+    static DeepSeekV41FFNOutput resolve(const DeepSeekV41MemoryGeometry &geometry);
+};
+
+/** @brief Which program computes the layers: the CPU stages for a chunk of rows, or the GPU grids for one row. */
+enum class DeepSeekV41ArenaProgram : std::uint8_t { CPUStages, GPUGrids };
+
 /** @brief One registered buffer and its schema allocation contract. */
 struct DeepSeekV41BufferDeclaration
 {
     BufferId id;
     BufferSpec spec;
 };
-std::span<const DeepSeekV41BufferDeclaration> deepSeekV41BufferDeclarations();
+std::span<const DeepSeekV41BufferDeclaration> deepSeekV41BufferDeclarations(DeepSeekV41ArenaProgram program = DeepSeekV41ArenaProgram::CPUStages);
 
 /** @brief Widen the trunk to four streams and append every model-owned root. @throws std::invalid_argument when applied twice. */
-void applyDeepSeekV41BufferLayout(GraphSchema &schema);
+void applyDeepSeekV41BufferLayout(GraphSchema &schema, DeepSeekV41ArenaProgram program = DeepSeekV41ArenaProgram::CPUStages);
 /** @brief Publish the dimension formulas and buffer identities for one admitted row and context envelope. */
-void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens);
+void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens,
+                                    DeepSeekV41ArenaProgram program = DeepSeekV41ArenaProgram::CPUStages);
 } // namespace llaminar2

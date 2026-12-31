@@ -19,7 +19,7 @@ namespace llaminar2
 {
 class TensorBase;
 
-/** @brief Borrowed arena banks of one CPU request. */
+/** @brief Borrowed arena banks of one request, in the memory of its participant. */
 class DeepSeekV41AuxiliaryState final : public ICacheAuxiliaryState
 {
 public:

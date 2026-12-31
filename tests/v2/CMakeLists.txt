@@ -11583,6 +11583,30 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Grids)
+    # The same tiny model as above through the engine on one card, fed row by row.
+    add_executable(v2_integration_cuda_deepseek41_engine
+        integration/models/deepseek41/Test__CUDADeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp
+        "${DSV41_TINY_MODEL}.gguf" "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
+    target_include_directories(v2_integration_cuda_deepseek41_engine PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(v2_integration_cuda_deepseek41_engine PRIVATE DEEPSEEK41_TINY_MODEL="${DSV41_TINY_MODEL}.gguf"
+        DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf" DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf")
+    target_link_libraries(v2_integration_cuda_deepseek41_engine llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    foreach(case
+            "Refusal;CUDADeepSeekV41Engine.UsersAreRefused"
+            "Formats;CUDADeepSeekV41Engine.UnsupportedFilesAreRefused"
+            "StagesBF16;Models/CUDADeepSeekV41Encodings.EveryStageOfEveryRowMatchesTheCPUEngine/BF16_MXFP4"
+            "StagesQ8;Models/CUDADeepSeekV41Encodings.EveryStageOfEveryRowMatchesTheCPUEngine/Q8_0_MXFP4"
+            "ReplayBF16;Models/CUDADeepSeekV41Encodings.ReplayAndDecodeGiveTheSameBytes/BF16_MXFP4"
+            "ReplayQ8;Models/CUDADeepSeekV41Encodings.ReplayAndDecodeGiveTheSameBytes/Q8_0_MXFP4")
+        list(GET case 0 name)
+        list(GET case 1 filter)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV41Engine_${name}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_engine> --gtest_filter=${filter}
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV41;GraphCapture;Replay;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Engine_${name})
+    endforeach()
 endif()
 
 add_v2_test(V2_Unit_DeepSeekV4ImagePreprocess

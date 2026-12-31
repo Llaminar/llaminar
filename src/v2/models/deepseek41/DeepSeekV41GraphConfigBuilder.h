@@ -19,6 +19,8 @@ public:
     bool buildGraphConfig(const RankExecutionPlan &plan, const ModelConfig &model_config, IWeightManager &weight_manager,
                           GraphConfig &config) override;
     bool populateFromModelContext(IModelContext &ctx, GraphConfig &config) override;
+    /** @brief The CPU engines read every encoding; a GPU grid reads those of deepseek41::admitDenseFormat and admitExpertFormat. */
+    void admitTensorFormats(IModelContext &ctx, DeviceId device) const override;
     /**
      * @brief Apply an exact directory.
      * @throws std::invalid_argument for a malformed directory or a partial layer range.

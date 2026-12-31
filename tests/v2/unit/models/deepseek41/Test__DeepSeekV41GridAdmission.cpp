@@ -112,6 +112,8 @@ TEST(DeepSeekV41GridAdmission, FormatsAreNamedWithTheirTensor)
     for (const auto type : {TensorType::FP16, TensorType::Q4_0, TensorType::Q6_K, TensorType::MXFP4})
         EXPECT_REFUSED(std::string("blk.3.attn_q_b.weight is ") + tensorTypeName(type) + "; dense matrices need FP32, BF16 or Q8_0",
                        (void)admitDenseFormat("blk.3.attn_q_b.weight", type));
+    EXPECT_EQ(admitTableFormat("t", TensorType::Q8_0), MatrixFormat::Q8Blocks);
+    EXPECT_REFUSED("per_layer_token_embd.weight is Q4_0; the n-gram table needs FP32, BF16 or Q8_0", (void)admitTableFormat("per_layer_token_embd.weight", TensorType::Q4_0));
     admitExpertFormat("blk.0.ffn_gate_exps.weight", TensorType::MXFP4);
     for (const auto type : {TensorType::FP32, TensorType::BF16, TensorType::Q8_0, TensorType::Q4_K})
         EXPECT_REFUSED(std::string("blk.0.ffn_gate_exps.weight is ") + tensorTypeName(type) + "; routed experts need MXFP4", admitExpertFormat("blk.0.ffn_gate_exps.weight", type));
@@ -148,6 +150,8 @@ TEST(DeepSeekV41GridAdmission, PreGridNamesWhatItsKindMissesOrCannotUse)
     refused(source(), [](auto &a) {
         a.engram = matrix();
         a.engramRows = a.engramProjected = somewhere<float>();
+        a.engramNative = somewhere<std::byte>();
+        a.engramTable = MatrixFormat::Q8Blocks;
         a.engramWeight = somewhere<float>();
         a.extents.inputLimit = a.extents.queryLimit = 3;
     }, "n-gram layers behind the last KV source are not supported");

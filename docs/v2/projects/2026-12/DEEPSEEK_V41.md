@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. No GPU kernel, expert tier, prefix archive or full-model run exists yet.**
+contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card decodes the tiny model with two grids per layer; GPU prefill does not exist, so users are refused and only tests reach the grids. No expert tier, prefix archive or full-model run exists yet.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -18,6 +18,7 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | The production engine meets it too | The tiny model as a GGUF through loader, planner and executor: logits within 2e-4 of the reference; bounded prefill in chunks of 1 to 64 rows, decode, request order and 1, 3 or 8 threads give identical bytes for FP32, BF16 and Q8_0 dense weights. The release shapes of every dense projection give a row the same bytes alone and in a chunk |
 | Real weights, first 10 layers, against the reference | With the engine's own inputs every stage of a prefill and one decode step closes to about 1e-6 or to values on a rounding boundary, for 17 and 1,600 tokens. No shortlist pick differs. End to end the engine is as far from 8-12 seeded runs of the reference as these are from each other (KL about 2e-2 to 5e-2) once the reference rounds expert activations to Q8 like every quantized expert of the engine |
 | Two small arithmetic differences act in every layer | One FP32 chain over the mixer's 20,480 products is 20x less accurate than partial sums, and `base^-e` instead of `1 / base^e` shifts rotary angles by up to 0.015 rad at 1M tokens. The V4.1 primitives avoid both; the GPU kernels must too |
+| The CUDA decode grids compute the CPU's rows | Tiny model, each of 61 rows from the CPU's own state, BF16 and Q8_0 dense weights: 59 and 60 rows agree in every stage to 1.2e-6; in the others one value falls to the other side of a rounding boundary. Release shapes: records, index scores, shortlists, mixer products, stream writes and routed experts have the CPU's bytes |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
@@ -57,10 +58,12 @@ A card has 93.58 GiB. Leaving 12 GiB for workspace and runtime admits 200 of 384
 makes the real decision. The indexer `q_b`/`proj` row counts as sharded here but will be replicated, as in V4, to
 keep one fixed score order; that costs about 0.05 GiB per card.
 
-Engram rows live in one host-owned immutable table. Host CPUs hash (integer exact) and gather 48 rows, 13 KB per
-token. This is the same in-step lookup exchange already accepted for Qwen4, the one exception to device residency.
-Prefill gathers a chunk ahead. In decode the sampled token must reach the host first: layer 1 waits for its rows,
-layer 14 does not. RAM is the default. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
+Engram rows live in one host-owned immutable table. A CPU participant hashes (integer exact) and gathers its rows itself. **A card
+hashes too**, so the sampled token never leaves it: one launch hashes the token with its three predecessors, publishes the 48 row ids
+over the retained lookup lane of Qwen4 and keeps the token for later positions; a CPU worker copies the 48 rows, 13 KB; a second launch,
+before layer 1, waits for them. Layer 14 finds its rows on the card. These two launches are the one exception to device residency. The
+rows are decoded inside the pre grid. The token map (0.5 MB) is a constant of the card's arena. Prefill will gather a chunk ahead.
+RAM is the default. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
 explicit, separately measured mode, never entered automatically; the NFS volume is not a supported source for it.
 On this node the full 209 GB table would take the root file system that holds `/scratch` from 72% to about 86%.
 
@@ -114,6 +117,8 @@ row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and th
 - Results must not depend on rows per chunk. Every sum feeding a stored record has one fixed order. The engine can
   then require bounded and full prefill to be **byte identical**, which the reference itself cannot reach.
 - Exact score ties occur (all heads rectified to zero). Order: higher score, then lower position.
+- Q8_0 matrices round activations to Q8. The dense projections and the shared expert use the dense rule of the CPU engines (codes from
+  `127 / max`), the routed experts the expert contract. The two give different codes, so a kernel must not mix them.
 - Floating matrices take FP32 activations: in the released file all dense projections and the shared experts (BF16) and the mixers (FP32).
   Routed experts (MXFP4) round theirs to Q8, by the project contract (`MoEProjectionNumericalContract`, the same on CPU, CUDA and ROCm).
   Stored KV, index keys and queries, and the attention output get the
@@ -142,7 +147,7 @@ Each step ends with its own proof; later steps do not start on a red one.
 2. Config, schema, records, Engram hash and table: device-free tests against the oracle.
 3. CPU graph on a layer slice, then the CPU expert tier. This is the second oracle for CUDA.
 4. CUDA tiles for the V4.1 geometry in `kernels/cuda/deepseek41/`, replayed one by one against the CPU primitives.
-5. Decode grids (four kinds + post), then prefill grids, replayed against step 3.
+5. Decode grids (four kinds + post): done for one card. Then prefill grids, replayed against step 3.
 6. TP2, mixed `2xCUDA + 2xCPU`, bounded suffix, prefix archive.
 7. Verification on the full model: KLD panel, terminal-row comparison, grid census (exactly 40 pre + 40 post per
    forward on each card), reset replay, zero spills, then Release timing against a measured roofline.

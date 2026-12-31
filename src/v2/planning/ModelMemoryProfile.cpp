@@ -70,7 +70,7 @@ namespace llaminar2
         /** @brief Stable marker preceding every serialized memory profile. */
         constexpr uint32_t kProfileWireMagic = 0x4C4D5032U; // "LMP2"
         /** @brief Current profile layout, including exact MoE geometry. */
-        constexpr uint32_t kProfileWireVersion = 10U;
+        constexpr uint32_t kProfileWireVersion = 11U;
 
         /** Exact stable order of fixed-width Flash Next geometry scalars. */
         /** @brief Wire order of the DeepSeek-V4 activation geometry. */
@@ -83,7 +83,7 @@ namespace llaminar2
             &DeepSeekV4MemoryGeometry::experts_used, &DeepSeekV4MemoryGeometry::csa_layers,
             &DeepSeekV4MemoryGeometry::hca_layers, &DeepSeekV4MemoryGeometry::rope_dim,
             &DeepSeekV4MemoryGeometry::image_bank_rows};
-        constexpr std::array<uint32_t DeepSeekV41MemoryGeometry::*, 18> kDeepSeekV41Fields{
+        constexpr std::array<uint32_t DeepSeekV41MemoryGeometry::*, 22> kDeepSeekV41Fields{
             &DeepSeekV41MemoryGeometry::layers,
             &DeepSeekV41MemoryGeometry::hidden,
             &DeepSeekV41MemoryGeometry::heads,
@@ -97,6 +97,10 @@ namespace llaminar2
             &DeepSeekV41MemoryGeometry::index_topk,
             &DeepSeekV41MemoryGeometry::candidate_blocks,
             &DeepSeekV41MemoryGeometry::candidate_block_size,
+            &DeepSeekV41MemoryGeometry::vocab,
+            &DeepSeekV41MemoryGeometry::experts,
+            &DeepSeekV41MemoryGeometry::routes,
+            &DeepSeekV41MemoryGeometry::expert_width,
             &DeepSeekV41MemoryGeometry::engram_order,
             &DeepSeekV41MemoryGeometry::engram_rows_per_layer,
             &DeepSeekV41MemoryGeometry::engram_row_elements,

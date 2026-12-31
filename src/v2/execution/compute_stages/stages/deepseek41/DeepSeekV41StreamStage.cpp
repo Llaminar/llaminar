@@ -104,6 +104,7 @@ bool DeepSeekV41StreamStage::execute(IDeviceContext *context)
         },
         [&](const WriteFFN &) { write(); },
         [&](const ReadHead &) { read(); }}, params_.operation);
+    observe(nullptr);
     return true;
 }
 

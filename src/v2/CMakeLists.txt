@@ -688,6 +688,7 @@ if(HAVE_CUDA)
 
     # The DeepSeek-V4.1 grids call no device function of another unit either.
     add_library(cuda_deepseek41_grids OBJECT
+        kernels/cuda/deepseek41/CUDADeepSeekV41EngramExchange.cu
         kernels/cuda/deepseek41/CUDADeepSeekV41PreGridRelease.cu
         kernels/cuda/deepseek41/CUDADeepSeekV41PreGridTiny.cu
         kernels/cuda/deepseek41/CUDADeepSeekV41PostGridRelease.cu
@@ -2461,6 +2462,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierPreSumLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp
     kernels/cpu/deepseek41/CPUDeepSeekV41Kernels.cpp
+    kernels/deepseek41/DeepSeekV41EngramExchange.cpp
     kernels/deepseek41/DeepSeekV41GridAdmission.cpp
     models/deepseek41/DeepSeekV41Config.cpp
     models/deepseek41/DeepSeekV41GraphConfigBuilder.cpp
@@ -2473,6 +2475,9 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek41/DeepSeekV41StageOperands.cpp
     execution/compute_stages/stages/deepseek41/DeepSeekV41PreAttentionStage.cpp
     execution/compute_stages/stages/deepseek41/DeepSeekV41StreamStage.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41GridStage.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41EngramExchangeStage.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41SequenceFrontierStage.cpp
     models/deepseek4/DeepSeekV4DrafterManifest.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.cpp
     models/deepseek4/DeepSeekV4DrafterHalfLoad.cpp

@@ -7,8 +7,7 @@
 #pragma once
 
 #include "backends/BackendManager.h"
-#include "kernels/common/DeviceQ8ActivationNumericalContract.h"
-#include "kernels/common/DeviceSwiGLUNumericalContract.h"
+#include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
 #include "kernels/deepseek41/DeepSeekV41Grids.h"
 #include "tensors/Tensors.h"
@@ -90,14 +89,13 @@ struct TestMatrix
         std::vector<float> rounded;
         if (grid.format == MatrixFormat::Q8Planes)
         {
-            namespace q8 = device_q8_activation_contract;
+            // The activation blocks of the CPU engines themselves.
             rounded.resize(static_cast<std::size_t>(inputs));
             for (int b = 0; b < inputs; b += 32)
             {
-                float top = 0;
-                for (int i = 0; i < 32; ++i) top = q8::maximumAbsoluteValue(top, x[b + i]);
-                const float scale = q8::scale(top);
-                for (int i = 0; i < 32; ++i) rounded[b + i] = static_cast<float>(q8::quantize(x[b + i], scale)) * scale;
+                Q8_1Block block;
+                cpu::native_quantised::quantizeActivationBlock(x + b, block, 32, CPUProjectionNumericalPolicy::BackendNative);
+                for (int i = 0; i < 32; ++i) rounded[b + i] = static_cast<float>(block.qs[i]) * deepseek4::math::halfToFloat(block.d);
             }
             x = rounded.data();
         }

@@ -10,12 +10,34 @@
 #include "../../interfaces/IModelContext.h"
 #include "../../loaders/IModelLoader.h"
 #include "../../loaders/ModelLoader.h"
+#include "../../kernels/deepseek41/DeepSeekV41Grids.h"
 #include "DeepSeekV41Config.h"
 
 #include <stdexcept>
 
 namespace llaminar2
 {
+namespace
+{
+/** @brief Name the first tensor that no GPU grid can read, before any weight is loaded. */
+void admitGridFormats(const GGUFModel &model, const DeepSeekV41Config &config)
+{
+    const auto type = [&](const std::string &name) { return ggufToTensorType(model.findTensor(name)->type); };
+    for (int layer = 0; layer < config.layers; ++layer)
+    {
+        const auto prefix = "blk." + std::to_string(layer) + ".";
+        for (const char *role : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}) deepseek41::admitExpertFormat(prefix + role + ".weight", type(prefix + role + ".weight"));
+        for (const char *role : {"attn_q_a", "attn_q_b", "attn_kv", "attn_output_b", "attn_compressor_kv", "attn_compressor_gate", "indexer.attn_k", "indexer.attn_q_b",
+                                 "indexer.proj", "engram_kv", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"})
+            if (const auto name = prefix + role + ".weight"; model.findTensor(name)) (void)deepseek41::admitDenseFormat(name, type(name));
+        // The router is read as published, for which only floating rows exist.
+        if (const auto name = prefix + "ffn_gate_inp.weight"; type(name) != TensorType::FP32 && type(name) != TensorType::BF16)
+            throw std::invalid_argument("DeepSeek-V4.1 GPU grid: " + name + " is " + tensorTypeName(type(name)) + "; the router needs FP32 or BF16");
+    }
+    (void)deepseek41::admitTableFormat("per_layer_token_embd.weight", type("per_layer_token_embd.weight"));
+}
+} // namespace
+
 GraphConfigBuildResult DeepSeekV41GraphConfigBuilder::buildConfig(const RankExecutionPlan &plan, const ModelConfig &model_config,
                                                                  IWeightManager & /*weight_manager*/)
 {
@@ -35,6 +57,13 @@ bool DeepSeekV41GraphConfigBuilder::populateFromModelContext(IModelContext &ctx,
     config.n_layers = ctx.blockCount();
     populateFromDirectory(*loader->ggufDirectory(), config);
     return true;
+}
+
+void DeepSeekV41GraphConfigBuilder::admitTensorFormats(IModelContext &ctx, DeviceId device) const
+{
+    if (!device.is_gpu()) return;
+    const auto &directory = *ctx.loader()->ggufDirectory();
+    admitGridFormats(directory, DeepSeekV41Config(directory));
 }
 
 void DeepSeekV41GraphConfigBuilder::populateFromDirectory(const GGUFModel &model, GraphConfig &config)

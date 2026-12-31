@@ -341,7 +341,11 @@ namespace llaminar2
         DSV41_CARRY_KV, ///< KV projections of open compressor groups.
         DSV41_CARRY_SCORE, ///< Gate projections of open compressor groups.
         DSV41_TOKEN_HISTORY, ///< Compressed ids of the last n-gram order - 1 tokens (INT32).
-        DSV41_SCRATCH, ///< Overlaid regions of one pre-attention stage.
+        DSV41_SCRATCH, ///< Overlaid regions of one pre-attention stage, or of one GPU grid.
+        DSV41_FFN_OUTPUT, ///< GPU: route outputs, shared output, route weights and ids of one FFN, folded by the next grid.
+        DSV41_TOKEN_MAP, ///< GPU: compressed id of every vocabulary id (INT32), constant after setup.
+        DSV41_ENGRAM_NATIVE, ///< GPU: table rows received for the current token, in the table's encoding.
+        DSV41_ENGRAM_LOOKUP_STATE, ///< GPU: position of the retained lookup protocol, one lane.
 
         // NemoChonk (Mistral 5 Nano/Flash) persistent megakernel & auxiliary state buffers.
         NEMOCHONK_EMBEDDING_ROWS,       ///< H-wide vocabulary lookup before 3-stream wide-res expansion.
@@ -798,6 +802,10 @@ namespace llaminar2
         case BufferId::DSV41_CARRY_SCORE: return "DSV41_CARRY_SCORE";
         case BufferId::DSV41_TOKEN_HISTORY: return "DSV41_TOKEN_HISTORY";
         case BufferId::DSV41_SCRATCH: return "DSV41_SCRATCH";
+        case BufferId::DSV41_FFN_OUTPUT: return "DSV41_FFN_OUTPUT";
+        case BufferId::DSV41_TOKEN_MAP: return "DSV41_TOKEN_MAP";
+        case BufferId::DSV41_ENGRAM_NATIVE: return "DSV41_ENGRAM_NATIVE";
+        case BufferId::DSV41_ENGRAM_LOOKUP_STATE: return "DSV41_ENGRAM_LOOKUP_STATE";
         case BufferId::NEMOCHONK_EMBEDDING_ROWS: return "NEMOCHONK_EMBEDDING_ROWS";
         case BufferId::NEMOCHONK_STREAMS: return "NEMOCHONK_STREAMS";
         case BufferId::NEMOCHONK_SHORTCUT: return "NEMOCHONK_SHORTCUT";

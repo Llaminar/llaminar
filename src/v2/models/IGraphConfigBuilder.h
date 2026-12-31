@@ -147,6 +147,18 @@ namespace llaminar2
             GraphConfig &config) = 0;
 
         /**
+         * @brief Refuse a file whose tensors no kernel of the participant's backend can read, before weights are loaded.
+         * @param ctx Model context with the exact directory.
+         * @param device Compute device of the participant; its configuration is already populated.
+         * @throws std::invalid_argument naming the tensor. The default accepts every file.
+         */
+        virtual void admitTensorFormats(IModelContext &ctx, DeviceId device) const
+        {
+            (void)ctx;
+            (void)device;
+        }
+
+        /**
          * @brief Build model weights from a generic weight accessor
          *
          * Centralizes architecture-specific weight name knowledge so callers

@@ -24,6 +24,7 @@ DeepSeekV41MemoryGeometry DeepSeekV41MemoryGeometry::fromConfig(const DeepSeekV4
         .output_groups = u(m.outputGroups), .output_rank = u(m.outputLoraRank), .window = u(m.window),
         .index_heads = u(m.indexerHeads), .index_dim = u(m.indexerHeadDim), .index_topk = u(m.indexerTopK),
         .candidate_blocks = u(m.candidateBlocks), .candidate_block_size = u(m.candidateBlockSize),
+        .vocab = u(m.vocab), .experts = u(m.experts), .routes = u(m.expertsUsed), .expert_width = u(m.expertIntermediate),
         .engram_order = u(m.engram.maximumOrder), .engram_rows_per_layer = u(m.engram.rowsPerLayer()),
         .engram_row_elements = u(m.engram.rowElements), .engram_table_type = m.engram.tableType,
         .engram_row_bytes = static_cast<std::uint32_t>(m.engram.rowBytes), .engram_table_rows = m.engram.rows};
@@ -44,7 +45,7 @@ void DeepSeekV41MemoryGeometry::validate() const
         if (!condition) throw std::invalid_argument(std::string("DeepSeek-V4.1 memory geometry: ") + message);
     };
     require(layers && hidden && heads && q_rank && output_groups && output_rank && window && index_heads && index_topk &&
-                candidate_blocks && candidate_block_size && engram_order && engram_rows_per_layer && engram_row_elements &&
+                candidate_blocks && candidate_block_size && vocab && experts && routes && expert_width && engram_order && engram_rows_per_layer && engram_row_elements &&
                 engram_row_bytes && engram_table_rows,
             "every dimension must be positive");
     require(windowFormat().valid() && compressedFormat().valid() && indexFormat().valid(), "a stored record is not representable");

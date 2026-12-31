@@ -24,14 +24,18 @@ std::unique_ptr<IKVCache> cache(int requests)
 using Banks = std::vector<DeepSeekV41AuxiliaryState::Bank>;
 } // namespace
 
-TEST(DeepSeekV41AuxiliaryState, BorrowsExactBanksOfOneCPURequest)
+TEST(DeepSeekV41AuxiliaryState, BorrowsExactBanksOfOneRequest)
 {
     FP32Tensor carry({8});
     const Banks banks{{&carry, BufferId::DSV41_CARRY_KV, 32}};
     const auto one = cache(1), two = cache(2);
     EXPECT_NO_THROW(DeepSeekV41AuxiliaryState(*one, DeviceId::cpu(), banks));
     EXPECT_THROW(DeepSeekV41AuxiliaryState(*two, DeviceId::cpu(), banks), std::invalid_argument);
-    EXPECT_THROW(DeepSeekV41AuxiliaryState(*one, DeviceId::cuda(0), banks), std::invalid_argument);
+    EXPECT_THROW(DeepSeekV41AuxiliaryState(*one, DeviceId::invalid(), banks), std::invalid_argument);
+    // A card's state is written on its own stream; without one nothing may touch the banks.
+    DeepSeekV41AuxiliaryState card(*one, DeviceId::cuda(0), banks);
+    EXPECT_THROW(card.initialize(nullptr), std::invalid_argument);
+    EXPECT_THROW(card.requireReady(nullptr), std::invalid_argument);
     EXPECT_THROW(DeepSeekV41AuxiliaryState(*one, DeviceId::cpu(), {}), std::invalid_argument);
     EXPECT_THROW(DeepSeekV41AuxiliaryState(*one, DeviceId::cpu(), Banks{{&carry, BufferId::DSV41_CARRY_KV, 28}}), std::invalid_argument);
     EXPECT_THROW(DeepSeekV41AuxiliaryState(*one, DeviceId::cpu(), Banks{{nullptr, BufferId::DSV41_CARRY_KV, 32}}), std::invalid_argument);

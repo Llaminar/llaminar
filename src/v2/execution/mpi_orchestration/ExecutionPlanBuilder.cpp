@@ -23,6 +23,8 @@
 #include "../../utils/Logger.h"
 #include "../../backends/ComputeBackend.h"
 #include <optional>
+#include "../../models/deepseek41/DeepSeekV41DecodeOnlyAdmission.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -541,7 +543,8 @@ namespace llaminar2
                 }));
         };
         if (caps.compute != ModelBackendSupport{} && any_device([&](const GlobalDeviceAddress &device) {
-                return !caps.compute.admits(device.device_type);
+                return !caps.compute.admits(device.device_type) &&
+                    !(model_config.name == kDeepSeekV41Architecture && device.device_type == DeviceType::CUDA && DeepSeekV41DecodeOnlyAdmission::open());
             }))
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
         if (caps.automatic_row_table_in_ram)

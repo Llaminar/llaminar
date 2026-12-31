@@ -223,6 +223,7 @@ bool DeepSeekV41PreAttentionStage::execute(IDeviceContext *context)
         if (params_.engram.storesHistory) lookup.storeHistory(tokens, call_.positions[0], token_history_);
     }
     deepseek41::cpuPreAttention(call_, *shared_, getWorkspace());
+    observe(nullptr);
     return true;
 }
 

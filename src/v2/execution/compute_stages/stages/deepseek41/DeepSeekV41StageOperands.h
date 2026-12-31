@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +31,29 @@ struct DeepSeekV41PreparedMatrix
 {
     const TensorBase *weight = nullptr;
     PreparedWeightRef ref{};
+};
+
+namespace test { class DeepSeekV41LaunchTrace; }
+
+/**
+ * @brief What a test sees of a stage right after it was executed or, on a GPU, recorded.
+ * @details The address is valid until the next launch overwrites the region. Copies that a test enqueues on @c stream become part of the
+ * recorded graph. No option installs an observer; production stages find none.
+ */
+struct DeepSeekV41LaunchObservation
+{
+    std::string stage;
+    const char *operand;
+    const void *address;
+    std::size_t rows, columns;
+    bool written, valid; ///< Not valid: private scratch without a defined end state.
+    void *stream;
+};
+class DeepSeekV41LaunchObserver
+{
+    friend class DeepSeekV41Stage;
+    friend class test::DeepSeekV41LaunchTrace;
+    static inline std::function<void(const DeepSeekV41LaunchObservation &)> observer_;
 };
 
 /** @brief Base of the stages; an operand can only be declared during construction. */
@@ -57,8 +81,10 @@ public:
     /** @} */
 
 protected:
-    /** @throws std::invalid_argument for a participant other than one CPU. */
-    DeepSeekV41Stage(DeviceId device, BufferArena &arena, PreparedWeightStore *store);
+    /** @brief The participant that a stage type computes on. */
+    enum class Participant : std::uint8_t { CPU, GPU };
+    /** @throws std::invalid_argument for a device of the other participant type. */
+    DeepSeekV41Stage(DeviceId device, BufferArena &arena, PreparedWeightStore *store, Participant participant = Participant::CPU);
 
     /** @brief Declare @p rows x @p columns elements of an arena root from element @p offset. @return Its address. */
     float *f32(BufferId root, std::size_t rows, std::size_t columns, Access access, const char *name, std::size_t offset = 0);
@@ -77,6 +103,14 @@ protected:
      */
     deepseek41::Projection project(const DeepSeekV41PreparedMatrix &matrix, int rows, BufferId input, std::size_t inputOffset, int inputs,
                                    BufferId output, std::size_t outputOffset, int outputs, const char *name);
+    /** @brief Declare a region of an arena root without reading its address. @return The root. */
+    TensorBase &declare(BufferId root, TensorType type, std::size_t rows, std::size_t columns, Access access, const char *name, std::size_t offset);
+    /** @brief Declare a weight without reading its address. */
+    void declareWeight(const TensorBase &weight);
+    /** @brief Declare the engine of a matrix. @return The engine that was prepared for it. */
+    ITensorGemm &declareMatrix(const DeepSeekV41PreparedMatrix &matrix, int rows, int outputs, int inputs, const char *name);
+    /** @brief Show every operand to a test's observer, if there is one. */
+    void observe(void *stream) const;
     /** @brief Add a policy scalar to the capture identity. */
     void identify(std::uint64_t value) noexcept { identity_ = (identity_ ^ value) * 1099511628211ull; }
     void identify(float value) noexcept;
@@ -84,6 +118,7 @@ protected:
     void requireContext(const IDeviceContext *context) const;
 
 private:
+protected:
     struct Operand
     {
         TensorBase *tensor;
@@ -92,13 +127,15 @@ private:
         Access access;
         const char *name;
     };
+    const std::vector<Operand> &operands() const noexcept { return operands_; }
+
+private:
     struct Matrix
     {
         DeepSeekV41PreparedMatrix source;
         int rows, outputs, inputs;
         const char *name;
     };
-    TensorBase &declare(BufferId root, TensorType type, std::size_t rows, std::size_t columns, Access access, const char *name, std::size_t offset);
     std::shared_ptr<TensorBase> view(BufferId root, std::size_t rows, std::size_t columns, std::size_t offset, const char *name) const;
 
     BufferArena &arena_;

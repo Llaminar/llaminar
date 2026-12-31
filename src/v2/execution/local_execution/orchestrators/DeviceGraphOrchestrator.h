@@ -4855,6 +4855,8 @@ namespace llaminar2
         friend struct DeviceGraphOrchestratorMTPZeroHiddenTestAccess;
         /** @brief Device-free peer of the actual cold serving-family buffer scope. */
         friend struct DeviceGraphOrchestratorServingBuffersTestAccess;
+        /** @brief Moves the request state of a model without a prefix archive between two participants of a test. */
+        friend struct DeviceGraphOrchestratorModelStateTestAccess;
         /** @brief Device-free peer of exact publication-child ownership and retirement. */
         friend struct DeviceGraphOrchestratorPublicationProgramsTestAccess;
         // =========================================================================

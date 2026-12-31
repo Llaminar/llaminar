@@ -76,6 +76,8 @@ enum class MatrixFormat : std::uint8_t
  * @throws std::invalid_argument naming @p tensor and its type for anything but FP32, BF16 and Q8_0.
  */
 MatrixFormat admitDenseFormat(std::string_view tensor, TensorType type, bool grouped = false);
+/** @brief Encoding of the n-gram table, whose rows are decoded inside the grid. @throws std::invalid_argument like admitDenseFormat. */
+MatrixFormat admitTableFormat(std::string_view tensor, TensorType type);
 /** @throws std::invalid_argument naming @p tensor and its type for anything but MXFP4. */
 void admitExpertFormat(std::string_view tensor, TensorType type);
 
@@ -155,7 +157,9 @@ struct PreGridArguments
     int sinkhornIters = 0;
     // N-gram write.
     GridMatrix engram;
-    const float *engramRows = nullptr; ///< [engramInputs] decoded table rows, published before the launch.
+    const std::byte *engramNative = nullptr; ///< Table rows of this layer in the table's encoding, received before the launch.
+    MatrixFormat engramTable = MatrixFormat::None; ///< FP32, BF16 or Q8Blocks.
+    float *engramRows = nullptr;       ///< [engramInputs] decoded rows.
     float *engramProjected = nullptr;  ///< [5, hidden].
     const float *engramWeight = nullptr;
     // Raw window.

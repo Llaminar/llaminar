@@ -27,6 +27,7 @@ DeepSeekV41MemoryGeometry release()
 {
     return {.layers = 40, .hidden = 5120, .heads = 64, .head_dim = 512, .q_rank = 1280, .output_groups = 8, .output_rank = 1024,
             .window = 128, .index_heads = 32, .index_dim = 128, .index_topk = 512, .candidate_blocks = 2048, .candidate_block_size = 8,
+            .vocab = 129280, .experts = 384, .routes = 6, .expert_width = 2304,
             .engram_order = 4, .engram_rows_per_layer = 24, .engram_row_elements = 256, .engram_table_type = 8, .engram_row_bytes = 272,
             .engram_table_rows = 768022850, .engram_layers = {1, 14},
             .source_layers = {2, 8, 14, 20}, .source_ratios = {2, 2, 2, 1}};
@@ -97,6 +98,50 @@ TEST(DeepSeekV41BufferLayout, ScratchRegionsOfOneStageDoNotOverlap)
             EXPECT_GE(s.scoreRows, 1);
             EXPECT_TRUE(s.scoreRows == 1 || s.scoreRows * s.scoreStride * sizeof(float) <= kDeepSeekV41ScoreBudgetBytes);
         }
+}
+
+/** @brief A GPU grid's regions: what one wave writes and a later wave reads must not share words. */
+TEST(DeepSeekV41BufferLayout, GridRegionsThatLiveTogetherDoNotOverlap)
+{
+    for (const auto &g : {tiny(), release()})
+    {
+        const DeepSeekV41StateLayout layout(g, 70000);
+        const auto s = DeepSeekV41GridScratch::resolve(layout);
+        const auto apart = [&](std::vector<std::pair<std::size_t, std::size_t>> regions) {
+            std::ranges::sort(regions);
+            for (std::size_t i = 0; i + 1 < regions.size(); ++i) EXPECT_LE(regions[i].first + regions[i].second, regions[i + 1].first) << i;
+            EXPECT_LE(regions.back().first + regions.back().second, s.words);
+            for (const auto &[offset, extent] : regions) EXPECT_EQ(offset % 4, 0u) << "vector loads need sixteen bytes";
+        };
+        std::size_t entries = 0;
+        for (std::size_t source = 0; source < layout.sources(); ++source) entries = std::max<std::size_t>(entries, layout.poolRows(source));
+        const std::pair<std::size_t, std::size_t> mixes{s.mixes, 25}, selection{s.selection, 6144};
+        apart({mixes, selection, {s.engramRows, g.engram_rows_per_layer * g.engram_row_elements}, {s.engramProjected, 5 * g.hidden}});
+        apart({mixes, selection, {s.windowKV, g.head_dim}, {s.compressorKV, g.head_dim}, {s.compressorScore, g.head_dim}, {s.latent, g.head_dim}, {s.indexKey, g.index_dim},
+               {s.queryRank, g.q_rank}, {s.query, g.heads * g.head_dim}, {s.indexQuery, g.index_heads * g.index_dim}, {s.indexWeights, g.index_heads}, {s.scores, entries},
+               {s.blockScores, entries / g.candidate_block_size + 1}, {s.attentionWeights, g.heads * (g.window + g.index_topk)}, {s.attended, g.heads * g.head_dim},
+               {s.outputLow, g.output_groups * g.output_rank}});
+        apart({mixes, {s.routerLogits, g.experts}, {s.experts, 2 * g.routes}, {s.inputCodes, g.hidden / 4}, {s.inputScales, g.hidden / 32},
+               {s.activationCodes, g.routes * g.expert_width / 4}, {s.activationScales, g.routes * g.expert_width / 32}, {s.sharedGate, g.expert_width}, {s.sharedUp, g.expert_width}});
+        const auto f = DeepSeekV41FFNOutput::resolve(g);
+        EXPECT_EQ(f.elements, g.routes * g.hidden + g.hidden + 2 * g.routes);
+    }
+}
+
+/** @brief A card holds the token map and the lookup lane; a CPU participant does not pay for them. */
+TEST(DeepSeekV41BufferLayout, OnlyAGPUArenaHoldsTheExchange)
+{
+    const auto cpu = deepSeekV41BufferDeclarations(), gpu = deepSeekV41BufferDeclarations(DeepSeekV41ArenaProgram::GPUGrids);
+    for (const auto id : {BufferId::DSV41_TOKEN_MAP, BufferId::DSV41_ENGRAM_NATIVE, BufferId::DSV41_ENGRAM_LOOKUP_STATE, BufferId::DSV41_FFN_OUTPUT})
+    {
+        EXPECT_EQ(std::ranges::count(cpu, id, &DeepSeekV41BufferDeclaration::id), 0);
+        EXPECT_EQ(std::ranges::count(gpu, id, &DeepSeekV41BufferDeclaration::id), 1);
+    }
+    GraphResolverConfig resolver;
+    applyDeepSeekV41BufferGeometry(resolver, release(), 1, 1 << 20, DeepSeekV41ArenaProgram::GPUGrids);
+    EXPECT_EQ(resolver.custom_formulas.at("dsv41_vocab"), 129280u);
+    EXPECT_EQ(resolver.custom_formulas.at("dsv41_engram_native_words") * 4, 48u * 272u);
+    EXPECT_EQ(resolver.custom_formulas.at("dsv41_engram_lookup_words") * 4, 64u);
 }
 
 TEST(DeepSeekV41BufferLayout, SchemaDeclaresEveryRootOnce)

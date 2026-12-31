@@ -104,6 +104,22 @@ template <class G> __device__ __forceinline__ void compressWarp(const PreGridArg
     x.packCompressed(a.kvPool + static_cast<std::size_t>(entry) * CompressedKVFormat{G::headDim}.bytes());
 }
 
+/** @brief Decode the received table rows; the whole grid takes part. Rows hold whole encoded blocks, so the layer's rows form one array. */
+template <class G> __device__ __forceinline__ void decodeEngramRowsWave(const PreGridArguments &a)
+{
+    for (unsigned i = blockIdx.x * kThreads + threadIdx.x; i < G::engramInputs; i += gridDim.x * kThreads)
+        switch (a.engramTable)
+        {
+        case MatrixFormat::FP32: a.engramRows[i] = reinterpret_cast<const float *>(a.engramNative)[i]; break;
+        case MatrixFormat::BF16: a.engramRows[i] = v4qat::decodeBF16(reinterpret_cast<const std::uint16_t *>(a.engramNative)[i]); break;
+        default:
+        {
+            const std::byte *block = a.engramNative + i / 32 * 34;
+            const float scale = __half2float(*reinterpret_cast<const __half *>(block));
+            a.engramRows[i] = __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(block[2 + i % 32])));
+        }
+        }
+}
 /** @brief `match = <h * w, key> / (|h| |key|)`, squashed to a gate for the value; one block per stream. */
 template <class G> __device__ __forceinline__ void engramWriteTile(const PreGridArguments &a, unsigned stream, double (&bank)[3][kWarps])
 {
@@ -251,6 +267,7 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
         {
         case PreWave::Prologue:
             streamPrologueWave<G>(a.prologue, a.trunk, a.mixer.pre);
+            if constexpr (Engram) decodeEngramRowsWave<G>(a);
             if constexpr (kSelects)
                 if (blockIdx.x == 0) clearSelection(a.selection);
             break;
@@ -288,6 +305,9 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
                         kv.load(a.kv);
                         kv.normalize(a.normEps, a.kvGain);
                         kv.template rotate<G::ropeDim>(a.frequencies, position, false);
+                        // As on the CPU the record is made from the rounded values. When a block's largest value was rounded down to a
+                        // power-of-two step, its scale halves; the values are the same, the bytes only this way.
+                        kv.roundWindow(nullptr);
                         kv.roundWindow(a.ring + static_cast<std::size_t>(position % G::window) * WindowKVFormat{G::headDim}.bytes());
                         kv.store(a.kv);
                     }

@@ -3552,6 +3552,7 @@ namespace llaminar2
         // CRITICAL: Set default device for kernel dispatch
         // This determines which kernels (CPU vs CUDA) are selected for execution
         graph_config.default_device = device;
+        config_builder->admitTensorFormats(*model_ctx, device);
         LOG_DEBUG("[InferenceRunner] Default device: " << graph_config.default_device.to_string());
 
         // Propagate activation precision from runtime config
@@ -4601,6 +4602,7 @@ namespace llaminar2
         graph_config.max_seq_len = config.max_seq_len;
         graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (graph_config.deepseek_v4 || graph_config.flash_next));
         graph_config.default_device = device;
+        config_builder->admitTensorFormats(*model_ctx, device);
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(
             config,

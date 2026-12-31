@@ -159,6 +159,22 @@ __device__ __forceinline__ float publishedQ8Output(const float *input, const voi
     return foldWarp(sum);
 }
 
+/**
+ * @brief Q8 activation block of a dense projection, as the CPU engines make it: `d = max / 127`, codes from `1 / d`, and only the
+ * stored scale rounded to half precision. The shared expert is dense in this sense too; routed experts have another contract
+ * (publishExpertK32). One warp.
+ */
+__device__ __forceinline__ void packDenseActivation(float value, std::int8_t *codes, float *scale, int lane)
+{
+    float top = fabsf(value);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) top = fmaxf(top, __shfl_xor_sync(kFullWarp, top, mask));
+    const float step = divide(top, 127.0f);
+    const bool empty = top < 1e-10f;
+    codes[lane] = empty ? std::int8_t{0} : static_cast<std::int8_t>(fminf(127.0f, fmaxf(-128.0f, rintf(__fmul_rn(value, divide(1.0f, step))))));
+    if (lane == 0) *scale = empty ? 0.0f : canonicalPreparedHalfValue(step);
+}
+
 /** @brief One dense matrix product of a wave. */
 struct DenseTask
 {
@@ -189,9 +205,8 @@ template <int MaxInputs> __device__ __forceinline__ void denseTile(const DenseTa
     if (task.matrix.format == MatrixFormat::Q8Planes)
     {
         if (task.inputs > MaxInputs) __trap();
-        // The activation rounding of the expert contract is the one of the CPU engines.
         for (int block = static_cast<int>(warp); block < task.inputs / 32; block += static_cast<int>(kWarps))
-            llaminar2::cuda::moe::publishExpertK32(task.input[block * 32 + lane], scratch.codes + block * 32, scratch.scales + block, static_cast<int>(lane));
+            packDenseActivation(task.input[block * 32 + lane], scratch.codes + block * 32, scratch.scales + block, static_cast<int>(lane));
         __syncthreads();
         const int column = static_cast<int>(tile * kThreads + threadIdx.x);
         if (column < task.outputs)

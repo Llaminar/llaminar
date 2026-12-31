@@ -39,7 +39,7 @@ def encode(values, kind):
             exponent = math.ceil(math.log2(largest / 6)) if largest else 0
             codes = [min(range(8), key=lambda c: abs(abs(v) / 2.0**exponent - E2M1[c])) | (8 if v < 0 else 0) for v in block]
             out.append(exponent + 127)
-            out += bytes(codes[i] | codes[i + 1] << 4 for i in range(0, 32, 2))
+            out += bytes(codes[i] | codes[i + 16] << 4 for i in range(16))  # Low nibbles hold the first half of a block.
     return bytes(out)
 
 

@@ -530,6 +530,10 @@ namespace llaminar2
         DEEPSEEK_V41_ENTER_FFN, ///< DeepSeek-V4.1 attention write, FFN read and FFN mixer.
         DEEPSEEK_V41_WRITE_FFN, ///< DeepSeek-V4.1 FFN write.
         DEEPSEEK_V41_HEAD_READ, ///< DeepSeek-V4.1 read of the vocabulary head's input.
+        DEEPSEEK_V41_POST_ATTENTION, ///< DeepSeek-V4.1 FFN half of a layer as one GPU grid.
+        DEEPSEEK_V41_ENGRAM_REQUEST, ///< DeepSeek-V4.1 hash of the current token and request of its table rows.
+        DEEPSEEK_V41_ENGRAM_RECEIVE, ///< DeepSeek-V4.1 arrival of the table rows on the GPU.
+        DEEPSEEK_V41_SEQUENCE_FRONTIER, ///< DeepSeek-V4.1 advance of the device-held request length.
     };
 
     /**
