@@ -6,7 +6,7 @@
  * a directory for the results in DEEPSEEK41_OUTPUT; without them the tests are skipped. DEEPSEEK41_CHUNK is the largest chunk, 512 by
  * default. PrefillsAndDecodes writes, per case:
  *   rows/<case>.f32  logits of the last prompt row and of the decoded rows, in the form that scripts/deepseek41/frozen_history_panel.py scores,
- *   <case>.trace     every stage value of the last prompt chunk (side 0) and of the first decoded row (side 1).
+ *   <case>.trace     every stage value of the last prompt chunk (side 0) and of every decoded row (sides 1, 2, ...).
  */
 #include "DeepSeekV41EngineTrace.h"
 
@@ -39,13 +39,13 @@ struct Case
     int decoded = 0;
 };
 
-std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, int context, int chunk)
+std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, int context, std::vector<int> buckets)
 {
     if (!hasCPUBackend()) initCPUBackend(0);
     auto config = TestOrchestrationHelper::buildSimpleConfig(model, DeviceId::cuda(0), context);
     config.prefix_cache.enabled = false;
     config.ngram_table_policy.storage = ImmutableRowStoragePreference::MemoryMapped;
-    mutableDebugEnv().execution.prefill_graph_bucket_sizes = prefillGraphBucketSizes(chunk);
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = std::move(buckets);
     auto runner = TestOrchestrationHelper::create(config);
     if (!runner || !runner->initialize()) throw std::runtime_error(runner ? runner->lastError() : "no runner");
     return runner;
@@ -132,7 +132,8 @@ TEST(CUDADeepSeekV41Slice, PrefillsAndDecodes)
     if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
     // The observer adds copies to the graphs that it sees being captured.
     DeepSeekV41LaunchTrace trace(work.layers);
-    const auto runner = makeRunner(work.model, 2048, work.chunk);
+    // One graph size, so that the trace of the last chunk is not beside older values of a larger graph.
+    const auto runner = makeRunner(work.model, 2048, {work.chunk});
     std::map<std::string, std::vector<float>> first;
     for (const auto &c : work.cases)
     {
@@ -141,10 +142,14 @@ TEST(CUDADeepSeekV41Slice, PrefillsAndDecodes)
         trace.download();
         std::ofstream stages(work.directory / (c.id + ".trace"), std::ios::binary);
         write(stages, 0, trace);
-        for (const int n : {0, 1}) feed(*runner, c.continuation[static_cast<std::size_t>(n)]);
-        (void)logitsOf(*runner, work.vocab);
-        trace.download();
-        write(stages, 1, trace);
+        feed(*runner, c.continuation[0]);
+        for (int row = 1; row <= c.decoded; ++row)
+        {
+            feed(*runner, c.continuation[static_cast<std::size_t>(row)]);
+            (void)logitsOf(*runner, work.vocab);
+            trace.download();
+            write(stages, row, trace);
+        }
         first[c.id] = rowsOf(*runner, c, work.vocab);
         ASSERT_TRUE(std::ranges::all_of(first[c.id], [](float v) { return std::isfinite(v); })) << c.id;
         std::ofstream out(work.directory / "rows" / (c.id + ".f32"), std::ios::binary);
@@ -160,7 +165,7 @@ TEST(CUDADeepSeekV41Slice, OtherChunksGiveTheSameBytes)
 {
     const Workload work;
     if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
-    const auto runner = makeRunner(work.model, 2048, work.chunk);
+    const auto runner = makeRunner(work.model, 2048, prefillGraphBucketSizes(work.chunk));
     for (const auto &c : work.cases)
     {
         const auto rows = rowsOf(*runner, c, work.vocab);
@@ -177,7 +182,7 @@ TEST(CUDADeepSeekV41Slice, GeneratesWithSampling)
 {
     const Workload work;
     if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
-    const auto runner = makeRunner(work.model, 2048, work.chunk);
+    const auto runner = makeRunner(work.model, 2048, prefillGraphBucketSizes(work.chunk));
     runner->setStopTokens({});
     for (const auto &c : work.cases)
     {
@@ -213,7 +218,7 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
 {
     const Workload work;
     if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
-    const auto runner = makeRunner(work.model, 8704, work.chunk);
+    const auto runner = makeRunner(work.model, 8704, prefillGraphBucketSizes(work.chunk));
     const auto now = [] { return std::chrono::steady_clock::now(); };
     const auto milliseconds = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
     prefill(*runner, work.longPrompt(300));
