@@ -542,7 +542,12 @@ namespace llaminar2
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
         const bool mapped = graph_builder_ && graph_builder_->config().deepseek_v4 &&
             deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get());
-        if ((!mapped && (!placement || !placement->fixedHeadPipeline())) || !serving_graph_family_plan_)
+        if (!serving_graph_family_plan_)
+            return std::nullopt;
+        // Chunks with and without a vocabulary head are two graphs of one bucket, and a long prompt runs both.
+        if (state_.device_id.is_gpu() && graph_builder_ && graph_builder_->relevantPromptRowsAfter(1) > 0)
+            return 2 * serving_graph_family_plan_->prefill_bucket_rows.size() + kExpertOverlayPrefillGraphIdentityReserve;
+        if (!mapped && (!placement || !placement->fixedHeadPipeline()))
             return std::nullopt;
         return serving_graph_family_plan_->prefill_bucket_rows.size() + kExpertOverlayPrefillGraphIdentityReserve;
     }

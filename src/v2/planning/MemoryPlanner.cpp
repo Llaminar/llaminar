@@ -91,6 +91,7 @@
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
 #include "memory/CPUStorageRoot.h"
 #include "utils/Logger.h"
@@ -787,9 +788,10 @@ NgramModeMemory ngramModeMemory(const ModelMemoryProfile &profile, const DeviceP
         if (storage != ImmutableRowLookupExecution::HostProvider)
             throw std::invalid_argument("This model reads its ngram table on the host only");
         if (cfg.device.is_cpu()) return {};
-        // A card receives the rows of one token at a time, for all reading layers together, over one mapped lookup lane.
+        // A card receives the rows of one prompt chunk at a time, for all reading layers together, over one mapped lookup lane.
         const auto table = immutableRowTableDescription(profile);
-        const auto ids = checkedMultiply(table->rows_per_token, table->reader_layers.size(), "n-gram ids of one token");
+        const auto ids = checkedMultiply(checkedMultiply(table->rows_per_token, table->reader_layers.size(), "n-gram ids of one token"),
+                                         static_cast<std::size_t>(ngramActivationRows(profile, cfg)), "n-gram ids of one chunk");
         const auto layout = qwen4exp::ImmutableLookupLayout::create((ids + 15u) / 16u * 16u, table->row_bytes);
         return {0u, qwen4exp::ImmutableLookupService::hostBytes(layout), GPUGraphMemoryContract::reservationBytesPerExecutable(cfg.device)};
     }
@@ -1806,7 +1808,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     cfg.captured_serving_graphs.sparse_query_program_count)
                 throw std::invalid_argument("Captured prefill program roster has invalid or overflowing native-owner quantity");
             const std::size_t prefill_executable_count = prefill_roster_count *
-                cfg.captured_serving_graphs.sparse_query_program_count;
+                cfg.captured_serving_graphs.sparse_query_program_count * (profile.deepseek_v41 ? kDeepSeekV41GraphsPerBucket : 1u);
             // A serving session captures one body for each number of requests and each size of a prompt piece. The
             // window holds all of them once more, which is as much as each body has.
             const auto serving_bodies = [&](auto count) -> std::size_t {
@@ -1849,6 +1851,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 // the resident-input definition, not the source executable.
                 arrival.add({CUDAArrivalOwnerRole::GenerationParent, programs, decode_sites});
             }
+            if (profile.deepseek_v41 && cfg.device.is_cuda())
+                arrival.add({CUDAArrivalOwnerRole::Prefill, prefill_executable_count, deepSeekV41ChunkLaunches(profile.deepseek_v41->layers)});
             CapturedGraphExecutableInventory exec_inventory{
                 .model_graph_identity_count = executable_count,
                 .model_graph_topology_variant_count = 1u,

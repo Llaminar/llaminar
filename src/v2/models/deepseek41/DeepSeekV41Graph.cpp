@@ -25,7 +25,6 @@
 #include "../../memory/BufferArena.h"
 #include "../../tensors/Tensors.h"
 #include "../../transfer/TransferEngine.h"
-#include "DeepSeekV41DecodeOnlyAdmission.h"
 
 #include <algorithm>
 #include <limits>
@@ -52,12 +51,13 @@ DeepSeekV41PreparedMatrix preparedMatrix(const ParticipantGraphCore &core, const
 {
     return {binding ? binding->tensor : nullptr, core.preparedRefForGraphWeight(binding, device).value_or(PreparedWeightRef{})};
 }
-std::unique_ptr<DeepSeekV41GridStage> gridStage(const ParticipantGraphCore &core, DeviceId device, DeepSeekV41GridStage::Operation operation)
+std::unique_ptr<DeepSeekV41GridStage> gridStage(const ParticipantGraphCore &core, const std::shared_ptr<DeepSeekV41ChunkGraph> &chunk, DeviceId device,
+                                                DeepSeekV41GridStage::Operation operation)
 {
     return std::make_unique<DeepSeekV41GridStage>(DeepSeekV41GridStage::Params{
         .device = device, .arena = core.arena(), .store = core.preparedWeightStore(), .model = core.config().deepseek_v41,
         .contextTokens = core.config().max_seq_len, .positions = static_cast<const std::int32_t *>(core.modelForwardInput().position_ids_device),
-        .operation = std::move(operation)});
+        .chunk = chunk, .operation = std::move(operation)});
 }
 /** @brief Stands for a stream operation that a grid computes, in the FFN graph that only declares the shared experts of a layer. */
 class DeclaredStreamOperation final : public IComputeStage
@@ -77,7 +77,7 @@ DeepSeekV41Graph::DeepSeekV41Graph(const GraphConfig &config, std::shared_ptr<IM
     const auto &c = core_.config();
     const auto caps = modelCapabilitiesOf(kDeepSeekV41Architecture);
     if (!c.deepseek_v41) throw std::invalid_argument("DeepSeek-V4.1 graph requires an authenticated deepseek41 GGUF configuration");
-    if (!c.default_device.is_cpu() && !(c.default_device.is_cuda() && DeepSeekV41DecodeOnlyAdmission::open()))
+    if (!c.default_device.is_cpu() && !c.default_device.is_cuda())
         throw std::invalid_argument(std::string(caps.unsupported_backend_message));
     if ((c.tp_config && c.tp_config->worldSize() > 1) || c.pp_layer_offset != 0 || c.n_layers != c.deepseek_v41->layers || c.moe.routed_expert_plan)
         throw std::invalid_argument(std::string(caps.single_participant_message));
@@ -205,7 +205,7 @@ ParticipantForwardHooks DeepSeekV41Graph::makeForwardHooks()
                                           BufferId, const int32_t *) {
         if (device.is_gpu())
         {
-            graph.addNode("final_norm", gridStage(core_, device, DeepSeekV41GridStage::ReadHead{.norm = core_.modelFinalNorm()}), device);
+            graph.addNode("final_norm", gridStage(core_, chunk_, device, DeepSeekV41GridStage::ReadHead{.norm = core_.modelFinalNorm()}), device);
             graph.addDependency("final_norm", dependency);
             return std::string("final_norm");
         }
@@ -232,14 +232,38 @@ std::string DeepSeekV41Graph::addEngramExchange(ComputeGraph &graph, const Forwa
         graph.setRetainedStorageBoundary(boundary);
         graph.addNode(node, std::make_unique<DeepSeekV41EngramExchangeStage>(DeepSeekV41EngramExchangeStage::Params{
             .device = device, .arena = core_.arena(), .model = model, .boundary = boundary, .tokens = static_cast<const std::int32_t *>(input.token_ids_device),
-            .positions = static_cast<const std::int32_t *>(input.position_ids_device), .step = step}), device);
+            .positions = static_cast<const std::int32_t *>(input.position_ids_device), .chunk = chunk_, .step = step}), device);
         if (!behind.empty()) graph.addDependency(node, behind);
         return node;
     };
     auto last = dependency;
     if (layer == 0) last = add(DeepSeekV41EngramExchangeStage::Step::Request, "engram_request", last);
-    if (layer == model->engram.layers.front()) last = add(DeepSeekV41EngramExchangeStage::Step::Receive, "engram_receive", last);
+    if (layer != model->engram.layers.front()) return last;
+    last = add(DeepSeekV41EngramExchangeStage::Step::Receive, "engram_receive", last);
+    // The rows of the chunk behind this one are gathered while this one computes.
+    if (chunk_ && input.prompt_rows_after > 0) last = add(DeepSeekV41EngramExchangeStage::Step::AskAhead, "engram_ask_ahead", last);
     return last;
+}
+
+std::shared_ptr<DeepSeekV41ChunkGraph> DeepSeekV41Graph::chunkGraph(const ForwardInput &input) const
+{
+    if (!core_.config().default_device.is_gpu() || input.execution_phase == ForwardExecutionPhase::Decode) return {};
+    DeepSeekV41ChunkGraph::Binding b{.capacity = input.seq_len, .tokens = static_cast<const std::int32_t *>(input.token_ids_device),
+                                     .positions = static_cast<const std::int32_t *>(input.position_ids_device), .everyRow = core_.config().compute_all_position_logits};
+    if (input.device_prefill_chunk)
+    {
+        const auto &chunk = *input.device_prefill_chunk;
+        b.rows = prefillRowsOwner(input);
+        if (!b.rows) throw std::invalid_argument("DeepSeek-V4.1: a prompt chunk does not own the inputs of its graph");
+        b.requestTokens = chunk.request_token_ids_device;
+        b.requestPosition = chunk.request_position_ids_device;
+        b.requestRows = chunk.request_total_rows_device;
+        // The schedule takes the largest retained bucket as long as the prompt fills it, and the rest at once.
+        b.nextCapacity = std::max(input.seq_len, core_.config().max_activation_rows);
+    }
+    else if (input.prompt_rows_after > 0)
+        throw std::invalid_argument("DeepSeek-V4.1: the card finds the rows behind a chunk in the admitted prompt only");
+    return std::make_shared<DeepSeekV41ChunkGraph>(b);
 }
 
 void DeepSeekV41Graph::bindStorageMemoryAuthority(std::shared_ptr<PhysicalMemoryAuthority> authority)
@@ -259,10 +283,10 @@ std::shared_ptr<IRetainedGraphStorageBoundary> DeepSeekV41Graph::retainedStorage
     const auto state = core_.arena()->getSharedTensor(BufferId::DSV41_ENGRAM_LOOKUP_STATE);
     if (!state) throw std::logic_error("DeepSeek-V4.1 lookup state has no arena root");
     TransferEngine::allocateDeviceStorage(state.get(), device);
-    // The lane counts its capacity in groups of sixteen ids.
+    // The lane counts its capacity in groups of sixteen ids. It holds the rows of the largest prompt chunk.
     constexpr std::size_t kIdsPerLaneRow = 16;
     const auto &engram = core_.config().deepseek_v41->engram;
-    const auto rows = engram.layers.size() * static_cast<std::size_t>(engram.rowsPerLayer());
+    const auto rows = engram.layers.size() * static_cast<std::size_t>(engram.rowsPerLayer()) * static_cast<std::size_t>(std::max(1, core_.config().max_activation_rows));
     lookup_ = qwen4exp::ImmutableLookupExecutionBoundary::create(
         context->hostImmutableRowProvider(), device, state, (rows + kIdsPerLaneRow - 1) / kIdsPerLaneRow, memory_,
         context->borrowRetainedHostService({memory_->worldRank(), device}, RetainedHostServiceRole::ImmutableLookupIO, memory_));
@@ -271,6 +295,8 @@ std::shared_ptr<IRetainedGraphStorageBoundary> DeepSeekV41Graph::retainedStorage
 
 int DeepSeekV41Graph::relevantPromptRowsAfter(int rows) const
 {
+    // A card reads the number of rows from device memory; its graph only differs in having a vocabulary head or not.
+    if (core_.config().default_device.is_gpu()) return std::min(rows, 1);
     // Behind this many rows no layer after the last KV source has anything to compute, however long the prompt is.
     const auto &model = *core_.config().deepseek_v41;
     return std::min(rows, model.suffixInputs(model.lastKVSource() + 1, std::numeric_limits<int>::max()));
@@ -294,11 +320,11 @@ ComputeGraph DeepSeekV41Graph::buildForwardGraph(const ForwardInput &input, Forw
     if (input.execution_role != ForwardExecutionRole::MainInference || input.servingSeats().size() ||
         (gpu ? !input.token_ids_device || !input.position_ids_device || !input.device_state_publication_stream : !input.token_ids || !input.position_ids))
         throw std::invalid_argument("DeepSeek-V4.1 forward needs one ordinary request with tokens and positions on its own participant");
-    if (gpu && input.seq_len != 1)
-        throw std::invalid_argument("DeepSeek-V4.1: the GPU grids compute one row; prefill of " + std::to_string(input.seq_len) + " rows is not implemented on GPUs");
     if (input.prompt_rows_after < 0 || (input.prompt_rows_after > 0 && core_.config().compute_all_position_logits))
         throw std::invalid_argument("DeepSeek-V4.1 leaves rows out of a prompt chunk only when the head reads the last prompt row");
+    chunk_ = chunkGraph(input);
     auto graph = core_.buildForwardGraph(input, output, makeForwardHooks());
+    chunk_.reset();
     output.without_head = input.prompt_rows_after > 0;
     return graph;
 }
@@ -324,7 +350,7 @@ ComputeGraph DeepSeekV41Graph::buildAttentionGraph(const LayerWeights &layer, Ac
     if (device.is_gpu())
     {
         const std::string grid = prefixOf(layer_idx) + "pre_attention";
-        graph.addNode(grid, gridStage(core_, device, DeepSeekV41GridStage::PreAttention{
+        graph.addNode(grid, gridStage(core_, chunk_, device, DeepSeekV41GridStage::PreAttention{
             .layer = layer_idx, .norm = layer.attn_norm, .weights = preparedWeights(core_, layer_idx, device)}), device);
         if (kv_cache && layer_idx + 1 == core_.numLayers())
         {
@@ -360,7 +386,7 @@ ComputeGraph DeepSeekV41Graph::buildFFNGraph(const LayerWeights &layer, Activati
         if (!placement) throw std::invalid_argument("DeepSeek-V4.1 layer " + std::to_string(layer_idx) + " has no expert placement table on its card");
         const auto bindings = core_.layerWeightBindingsForGraph(layer_idx);
         ComputeGraph graph;
-        graph.addNode(prefixOf(layer_idx) + "post_attention", gridStage(core_, device, DeepSeekV41GridStage::PostAttention{
+        graph.addNode(prefixOf(layer_idx) + "post_attention", gridStage(core_, chunk_, device, DeepSeekV41GridStage::PostAttention{
             .layer = layer_idx, .norm = layer.ffn_norm, .mixer = preparedWeights(core_, layer_idx, device).hc_ffn,
             .router = preparedMatrix(core_, bindings.moe_gate, device), .sharedGate = preparedMatrix(core_, bindings.shared_expert_gate, device),
             .sharedUp = preparedMatrix(core_, bindings.shared_expert_up, device), .sharedDown = preparedMatrix(core_, bindings.shared_expert_down, device),
@@ -395,10 +421,13 @@ void DeepSeekV41Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publ
         TransferEngine::allocateDeviceStorage(map.get(), c.default_device);
         if (const auto result = TransferEngine::instance().upload(map.get(), c.default_device); !result.success)
             throw std::runtime_error("DeepSeek-V4.1 token map upload failed: " + result.error);
-        const auto state = core_.arena()->getSharedTensor(BufferId::DSV41_ENGRAM_LOOKUP_STATE);
-        TransferEngine::allocateDeviceStorage(state.get(), c.default_device);
-        llaminar::v2::kernels::KernelFactory::createDeepSeekV4(c.default_device)->zeroBank(state->gpu_data_ptr(), state->size_bytes(), publicationStream);
-        TransferEngine::publishDeviceWrite(state.get(), c.default_device, publicationStream);
+        for (const auto id : {BufferId::DSV41_ENGRAM_LOOKUP_STATE, BufferId::DSV41_CHUNK_WORDS})
+        {
+            const auto words = core_.arena()->getSharedTensor(id);
+            TransferEngine::allocateDeviceStorage(words.get(), c.default_device);
+            llaminar::v2::kernels::KernelFactory::createDeepSeekV4(c.default_device)->zeroBank(words->gpu_data_ptr(), words->size_bytes(), publicationStream);
+            TransferEngine::publishDeviceWrite(words.get(), c.default_device, publicationStream);
+        }
     }
     cache.attachAuxiliaryState(std::make_unique<DeepSeekV41AuxiliaryState>(cache, c.default_device, std::move(banks)), publicationStream);
 }

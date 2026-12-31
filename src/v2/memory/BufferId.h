@@ -346,6 +346,7 @@ namespace llaminar2
         DSV41_TOKEN_MAP, ///< GPU: compressed id of every vocabulary id (INT32), constant after setup.
         DSV41_ENGRAM_NATIVE, ///< GPU: table rows received for the current token, in the table's encoding.
         DSV41_ENGRAM_LOOKUP_STATE, ///< GPU: position of the retained lookup protocol, one lane.
+        DSV41_CHUNK_WORDS, ///< GPU: rows behind the current prompt chunk, and the rows whose table rows were asked for ahead (INT32).
 
         // NemoChonk (Mistral 5 Nano/Flash) persistent megakernel & auxiliary state buffers.
         NEMOCHONK_EMBEDDING_ROWS,       ///< H-wide vocabulary lookup before 3-stream wide-res expansion.
@@ -806,6 +807,7 @@ namespace llaminar2
         case BufferId::DSV41_TOKEN_MAP: return "DSV41_TOKEN_MAP";
         case BufferId::DSV41_ENGRAM_NATIVE: return "DSV41_ENGRAM_NATIVE";
         case BufferId::DSV41_ENGRAM_LOOKUP_STATE: return "DSV41_ENGRAM_LOOKUP_STATE";
+        case BufferId::DSV41_CHUNK_WORDS: return "DSV41_CHUNK_WORDS";
         case BufferId::NEMOCHONK_EMBEDDING_ROWS: return "NEMOCHONK_EMBEDDING_ROWS";
         case BufferId::NEMOCHONK_STREAMS: return "NEMOCHONK_STREAMS";
         case BufferId::NEMOCHONK_SHORTCUT: return "NEMOCHONK_SHORTCUT";

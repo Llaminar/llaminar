@@ -688,6 +688,7 @@ if(HAVE_CUDA)
 
     # The DeepSeek-V4.1 grids call no device function of another unit either.
     add_library(cuda_deepseek41_grids OBJECT
+        kernels/cuda/deepseek41/CUDADeepSeekV41ChunkSizing.cu
         kernels/cuda/deepseek41/CUDADeepSeekV41EngramExchange.cu
         kernels/cuda/deepseek41/CUDADeepSeekV41PreGridRelease.cu
         kernels/cuda/deepseek41/CUDADeepSeekV41PreGridTiny.cu

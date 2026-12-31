@@ -9,7 +9,6 @@
 #include "DeepSeekV41GridFixture.h"
 
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
-#include "execution/moe/MoERuntimeTable.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/deepseek41/DeepSeekV41EngramExchange.h"
 #include "mocks/MockComputeStage.h"
@@ -87,7 +86,7 @@ struct Mixer
         grid.weight = f.upload(name + "_fn", m.weight);
         grid.scale = f.upload(name + "_scale", m.scale);
         grid.base = f.upload(name + "_base", m.base);
-        grid.products = f.buffer<float>(name + "_products", 25);
+        grid.products = f.buffer<float>(name + "_products", kMixStride);
         return m;
     }
     void check(const GridFixture &f, const std::vector<float> &trunk, const std::string &name, const std::string &pre, const std::string &post, const std::string &comb) const
@@ -175,6 +174,7 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
             a.engramNative = reinterpret_cast<const std::byte *>(f.upload("engram_native", engramRows));
             a.engramTable = MatrixFormat::FP32;
         }
+        a.engramNativeStride = f.buffers.at("engram_native")->bytes();
         a.engramRows = f.buffer<float>("engram_rows", G::engramInputs);
         a.engramProjected = f.buffer<float>("engram_projected", 5u * G::hidden);
         a.engramWeight = f.upload("engram_gate", engramWeight);
@@ -485,17 +485,6 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
     expectReplay(f, *program, before);
 }
 
-/** @brief Random MXFP4 matrix whose sums depend on their order. */
-std::shared_ptr<MXFP4Tensor> expertMatrix(std::mt19937 &random, int outputs, int inputs)
-{
-    std::vector<std::uint8_t> raw(static_cast<std::size_t>(outputs) * static_cast<std::size_t>(inputs) / MXFP4Block::BLOCK_SIZE * sizeof(MXFP4Block));
-    auto *const words = reinterpret_cast<std::uint32_t *>(raw.data());
-    for (std::size_t i = 0; i < raw.size() / 4; ++i) words[i] = random();
-    for (auto *block = reinterpret_cast<MXFP4Block *>(raw.data()), *end = block + raw.size() / sizeof(MXFP4Block); block != end; ++block)
-        block->e = static_cast<std::uint8_t>(118 + random() % 4);
-    return std::make_shared<MXFP4Tensor>(std::vector{static_cast<std::size_t>(outputs), static_cast<std::size_t>(inputs)}, raw);
-}
-
 template <class G> void replayPostGrid(TensorType dense, unsigned seed)
 {
     SCOPED_TRACE(tensorTypeName(dense));
@@ -540,29 +529,10 @@ template <class G> void replayPostGrid(TensorType dense, unsigned seed)
     a.sharedUpRow = f.buffer<float>("shared_up", G::expertWidth);
     a.shared = f.buffer<float>("shared", G::hidden);
 
-    // Experts share a few triples; the placement table names one of them for every expert.
-    constexpr int kTriples = 6;
-    std::vector<std::shared_ptr<MXFP4Tensor>> sources;
-    std::vector<TensorBase *> views;
-    for (int i = 0; i < kTriples; ++i)
-        for (const auto &[outputs, inputs] : {std::pair{G::expertWidth, G::hidden}, {G::expertWidth, G::hidden}, {G::hidden, G::expertWidth}})
-            views.push_back(sources.emplace_back(expertMatrix(f.random, outputs, inputs)).get());
-    const auto prepared = makeGpuPreparedGemmBatch(views, DeviceId::cuda(0), "dsv41.grid.experts");
-    std::vector<DeviceNativeQuantisedMatrixDesc> descriptors(prepared.size());
-    for (std::size_t i = 0; i < prepared.size(); ++i) ASSERT_TRUE(prepared[i].kernel->inspectPreparedNativeQuantisedMatrixDesc(descriptors[i]));
-    std::vector<DeviceMoELayerRuntime> runtime(1);
-    auto &table = runtime.front();
-    table.active_epoch = table.banks[0].epoch = 1;
-    table.expert_count = table.banks[0].expert_count = G::experts;
-    table.top_k = table.prefill_route_capacity = G::routes;
-    table.route_participant_ids = f.buffer<std::int32_t>("owners", G::routes);
-    for (int e = 0; e < G::experts; ++e)
-    {
-        const auto *triple = descriptors.data() + 3 * (e % kTriples);
-        table.banks[0].local_compute_mask[e] = table.banks[0].resident_participant_mask[e] = 1;
-        table.banks[0].experts[e] = {.gate = triple[0], .up = triple[1], .down = triple[2], .logical_expert_id = e, .owner_participant = 0, .local_slot = e};
-    }
-    a.runtime = f.upload("runtime", runtime);
+    ExpertBank<G> bank(f);
+    const auto &sources = bank.sources;
+    constexpr int kTriples = ExpertBank<G>::kTriples;
+    a.runtime = bank.runtime;
 
     const auto program = preparePostGrid(DeviceId::cuda(0), admitGridGeometry(GridShape::of<G>()), a);
     expectResources("post", *program);
@@ -722,14 +692,9 @@ TEST(CUDADeepSeekV41Grids, CosinesAreExactToTheLastBit)
     }
 }
 
-/**
- * @brief The card publishes the row ids that the CPU hash gives, with the released multipliers and 768 million buckets.
- * @details The tokens form sequences that start at position 0, so the padding, the history on the card and its reuse by a later
- * sequence take part. Every step also has to publish a complete request.
- */
-TEST(CUDADeepSeekV41Grids, EngramRowIdsAreTheOnesOfTheCPUHash)
+/** @brief Hash of the released model: its multipliers and 768 million buckets. */
+DeepSeekV41EngramGeometry releaseHash()
 {
-    GridFixture f(8);
     DeepSeekV41EngramGeometry g;
     g.layers = {1, 14};
     g.maximumOrder = 4;
@@ -738,11 +703,23 @@ TEST(CUDADeepSeekV41Grids, EngramRowIdsAreTheOnesOfTheCPUHash)
     g.primes.assign(std::begin(kReleasePrimes), std::end(kReleasePrimes));
     std::int64_t next = 0;
     for (const auto prime : g.primes) { g.offsets.push_back(next); next += prime; }
-    ASSERT_EQ(next, kReleaseRows);
+    EXPECT_EQ(next, kReleaseRows);
     g.compressedPad = kReleasePad;
     // The largest token gets the largest compressed id, whose products use the most bits.
     for (int token = 0; token < kReleaseVocab; ++token) g.tokenMap.push_back((token + kReleaseCompressed * 2 - kReleaseVocab) % kReleaseCompressed);
-    ASSERT_EQ(g.tokenMap.back(), kReleaseCompressed - 1);
+    EXPECT_EQ(g.tokenMap.back(), kReleaseCompressed - 1);
+    return g;
+}
+
+/**
+ * @brief The card publishes the row ids that the CPU hash gives, with the released multipliers and 768 million buckets.
+ * @details The tokens form sequences that start at position 0, so the padding, the history on the card and its reuse by a later
+ * sequence take part. Every step also has to publish a complete request.
+ */
+TEST(CUDADeepSeekV41Grids, EngramRowIdsAreTheOnesOfTheCPUHash)
+{
+    GridFixture f(8);
+    const auto g = releaseHash();
     const auto *map = f.upload("token_map", g.tokenMap);
 
     EngramExchangeArguments a{.hash = EngramHash::from(g, map)};
@@ -777,7 +754,7 @@ TEST(CUDADeepSeekV41Grids, EngramRowIdsAreTheOnesOfTheCPUHash)
             for (int layer = 0; layer < 2; ++layer) g.hash(layer, newest, std::span(expected).subspan(layer * 24, 24));
             cudaOk(cudaMemcpyAsync(token, &tokens.back(), 4, cudaMemcpyHostToDevice, f.stream));
             cudaOk(cudaMemcpyAsync(position, &p, 4, cudaMemcpyHostToDevice, f.stream));
-            exchange->request(f.stream);
+            exchange->record(EngramStep::Request, f.stream);
             cudaOk(cudaMemcpyAsync(actual.data(), a.channel.ids, 8u * rows, cudaMemcpyDeviceToHost, f.stream));
             // The worker is not part of this test, so the next step finds an answered request.
             cudaOk(cudaMemcpyAsync(&state->consumedSequence, &state->issuedSequence, 8, cudaMemcpyDeviceToDevice, f.stream));
@@ -789,6 +766,105 @@ TEST(CUDADeepSeekV41Grids, EngramRowIdsAreTheOnesOfTheCPUHash)
     const auto request = f.read<qwen4exp::ImmutableLookupRequest>("request").front();
     EXPECT_EQ(request.publication, sequence);
     EXPECT_EQ(qwen4exp::ImmutableLookupProtocol::validateRequest(request, sequence, 5, 77, sequence - 1, 48, 272), qwen4exp::ImmutableLookupStatus::Success);
+    f.expectGuards();
+}
+
+/**
+ * @brief A prompt in chunks: the first chunk asks for its own rows, every chunk asks for those of the next one, and the ids are the CPU's.
+ * @details The prompt starts behind earlier tokens, which only the history on the card knows. The test plays the worker: it answers
+ * every request with bytes that depend on the id. An answer for other rows ends the generation instead of being used.
+ */
+TEST(CUDADeepSeekV41Grids, EngramChunksAskAheadForTheRowsOfTheCPUHash)
+{
+    using namespace llaminar2::qwen4exp;
+    GridFixture f(9);
+    const auto g = releaseHash();
+    constexpr int kEarlier = 7, kPrompt = 4700, kChunk = 2048, kRows = 48, kRowBytes = 272;
+    std::vector<std::int32_t> tokens(kEarlier + kPrompt);
+    for (auto &token : tokens) token = static_cast<std::int32_t>(f.random() % kReleaseVocab);
+    std::vector<std::int32_t> history(3), positions(kPrompt);
+    for (int p = kEarlier - 3; p < kEarlier; ++p) history[p % 3] = g.tokenMap[tokens[p]];
+    for (int i = 0; i < kPrompt; ++i) positions[i] = kEarlier + i;
+    auto *request_tokens = f.upload("request_tokens", std::vector<std::int32_t>(tokens.begin() + kEarlier, tokens.end())), *request_positions = f.upload("request_positions", positions);
+    auto *chunk_tokens = f.buffer<std::int32_t>("tokens", kChunk), *chunk_position = f.buffer<std::int32_t>("position", 1), *rows = f.buffer<std::int32_t>("rows", 1);
+    EngramExchangeArguments a{.hash = EngramHash::from(g, f.upload("token_map", g.tokenMap)), .token = chunk_tokens, .position = chunk_position};
+    a.window = {.capacity = kChunk, .rows = rows, .requestTokens = request_tokens, .requestPosition = request_positions, .requestRows = f.upload("request_rows", std::vector{kPrompt}),
+                .nextCapacity = kChunk, .asked = f.buffer<std::int32_t>("asked", 2), .blocks = f.buffer<std::int32_t>("blocks", 1)};
+    a.history = f.upload("history", history);
+    a.channel = {.request = f.buffer<ImmutableLookupRequest>("request", 1), .completion = f.buffer<ImmutableLookupCompletion>("completion", 1),
+                 .acknowledgement = f.buffer<ImmutableLookupAcknowledgement>("acknowledgement", 1), .ids = f.buffer<std::int64_t>("ids", kChunk * kRows),
+                 .nativeRows = f.buffer<std::byte>("mapped_rows", static_cast<std::size_t>(kChunk) * kRows * kRowBytes), .table = 77, .maximumIds = kChunk * kRows, .rowBytes = kRowBytes};
+    a.generation = f.upload("generation", std::vector<std::uint64_t>{5});
+    a.state = f.upload("state", std::vector<ImmutableLookupDeviceState>(1));
+    a.nativeRows = f.buffer<std::byte>("native", static_cast<std::size_t>(kChunk) * kRows * kRowBytes);
+    a.healthy = f.upload("healthy", std::vector{1});
+    a.error = f.upload("error", std::vector{0});
+    const auto exchange = prepareEngramExchange(DeviceId::cuda(0), a);
+    const auto run = [&](EngramStep step, int live) {
+        exchange->record(step, f.stream, live);
+        cudaOk(cudaStreamSynchronize(f.stream));
+        EXPECT_EQ(f.read<std::int32_t>("blocks").front(), exchange->work(step).blocks(live));
+    };
+    const auto idsOf = [&](int first, int count) {
+        std::vector<std::int64_t> ids(static_cast<std::size_t>(count) * kRows);
+        for (int i = 0; i < count; ++i)
+        {
+            std::vector<std::int32_t> newest(4);
+            for (int back = 0; back < 4; ++back) newest[back] = first + i < back ? g.compressedPad : g.tokenMap[tokens[first + i - back]];
+            for (int layer = 0; layer < 2; ++layer) g.hash(layer, newest, std::span(ids).subspan(static_cast<std::size_t>(i * kRows + layer * 24), 24));
+        }
+        return ids;
+    };
+    std::uint64_t sequence = 0;
+    std::vector<std::uint8_t> answered;
+    const auto answer = [&](int first, int count) {
+        const auto expected = idsOf(first, count);
+        auto ids = f.read<std::int64_t>("ids");
+        ids.resize(expected.size());
+        ASSERT_EQ(ids, expected) << "tokens from " << first;
+        const auto request = f.read<ImmutableLookupRequest>("request").front();
+        ++sequence;
+        ASSERT_EQ(ImmutableLookupProtocol::validateRequest(request, sequence, 5, 77, sequence - 1, kChunk * kRows, kRowBytes), ImmutableLookupStatus::Success);
+        ASSERT_EQ(request.idCount, expected.size());
+        answered.resize(expected.size() * kRowBytes);
+        for (std::size_t i = 0; i < answered.size(); ++i) answered[i] = static_cast<std::uint8_t>(expected[i / kRowBytes] >> i % 5 * 7);
+        f.buffers.at("mapped_rows")->upload(answered.data(), answered.size());
+        ImmutableLookupCompletion c{.publication = sequence, .sequenceComplement = ~sequence, .generation = 5, .generationComplement = ~std::uint64_t{5}, .table = 77, .tableComplement = ~std::uint64_t{77},
+                                    .idCount = expected.size(), .idCountComplement = ~std::uint64_t{expected.size()}, .nativeBytes = answered.size(), .nativeBytesComplement = ~std::uint64_t{answered.size()}};
+        f.buffers.at("completion")->upload(&c, sizeof(c));
+    };
+    for (int first = 0; first < kPrompt; first += kChunk)
+    {
+        const int live = std::min(kChunk, kPrompt - first), next = std::min(kChunk, kPrompt - first - live), position = kEarlier + first;
+        f.buffers.at("tokens")->upload(tokens.data() + position, static_cast<std::size_t>(live) * 4);
+        f.buffers.at("position")->upload(&position, 4);
+        f.buffers.at("rows")->upload(&live, 4);
+        if (first == 0)
+        {
+            run(EngramStep::Request, live);
+            answer(position, live);
+        }
+        run(EngramStep::Receive, live);
+        auto received = f.read<std::uint8_t>("native");
+        received.resize(answered.size());
+        ASSERT_EQ(received, answered) << "chunk at " << first;
+        EXPECT_EQ(f.read<ImmutableLookupAcknowledgement>("acknowledgement").front().consumedSequence, sequence);
+        const auto kept = f.read<std::int32_t>("history");
+        for (int p = position + live - 3; p < position + live; ++p) EXPECT_EQ(kept[p % 3], g.tokenMap[tokens[p]]) << p;
+        if (!next) break;
+        run(EngramStep::AskAhead, next);
+        answer(position + live, next);
+    }
+    EXPECT_EQ(sequence, 3u);
+    EXPECT_EQ(f.read<int>("healthy").front(), 1);
+    // The rows of the last chunk answer no other one.
+    const int position = kEarlier, live = 100;
+    f.buffers.at("position")->upload(&position, 4);
+    f.buffers.at("rows")->upload(&live, 4);
+    run(EngramStep::Receive, live);
+    EXPECT_EQ(f.read<int>("healthy").front(), 0);
+    auto received = f.read<std::uint8_t>("native");
+    EXPECT_TRUE(std::all_of(received.begin(), received.begin() + live * kRows * kRowBytes, [](auto b) { return b == 0; })) << "rows of an earlier chunk were kept";
     f.expectGuards();
 }
 

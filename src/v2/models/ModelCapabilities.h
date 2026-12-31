@@ -148,11 +148,12 @@ struct ModelCapabilities
     /** @brief Admission diagnostic for an enabled prefix cache. */
     std::string_view prefix_archive_message{};
     /**
-     * @brief A CPU participant prefills in chunks of the largest prefill bucket, as GPUs do.
-     * @details Its activation arena then holds one chunk instead of the whole context, also when GPU graph capture or its
-     * buckets are switched off. The model must give every row the same bytes for every chunk split.
+     * @brief Every prompt runs through the chunk schedule, in chunks of the largest prefill bucket.
+     * @details A CPU participant's activation arena then holds one chunk instead of the whole context, also when GPU graph capture or its
+     * buckets are switched off. A GPU participant has no other prefill, also for a prompt of one bucket. The model must give every row the
+     * same bytes for every chunk split.
      */
-    bool cpu_prefill_in_chunks = false;
+    bool prefill_in_chunks = false;
     /**
      * @brief Automatic n-gram storage means RAM, and only RAM.
      * @details The table is so large, and read so often, that serving it from a file is a separate decision. A plan without
@@ -288,10 +289,10 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
     {
         ModelCapabilities caps;
         caps.attention_state = AttentionStateOwner::ModelBanks;
-        caps.compute = {.cpu = true, .cuda = false, .rocm = false};
-        caps.unsupported_backend_message = "DeepSeek V4.1: only the CPU backend is implemented; CUDA and ROCm are not";
+        caps.compute = {.cpu = true, .cuda = true, .rocm = false};
+        caps.unsupported_backend_message = "DeepSeek V4.1: the CPU and CUDA backends are implemented; ROCm is not";
         caps.single_participant_only = true;
-        caps.single_participant_message = "DeepSeek V4.1: one CPU participant runs the whole model; tensor parallelism, "
+        caps.single_participant_message = "DeepSeek V4.1: one CPU or one CUDA card runs the whole model; tensor parallelism, "
                                           "pipeline parallelism and expert tiers are not implemented";
         caps.single_request_message = "DeepSeek V4.1: one request at a time; --parallel above 1 is not implemented";
         caps.pipeline_parallel = false;
@@ -305,7 +306,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.row_table_storage_message = "DeepSeek V4.1: only --ngram-storage ram and mmap are implemented for the Engram table";
         caps.routed_expert_ssd_storage = false;
         caps.routed_expert_storage_message = "DeepSeek V4.1: SSD-backed routed experts are not implemented; remove --moe-expert-storage ssd";
-        caps.cpu_prefill_in_chunks = true;
+        caps.prefill_in_chunks = true;
         caps.learned_mtp_message = "DeepSeek V4.1: speculative decoding is not implemented; remove --mtp";
         caps.predictor_pairing = ModelPredictorPairing::None;
         caps.drafter_message = "DeepSeek V4.1: drafters are not implemented; remove --mtp-model";

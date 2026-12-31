@@ -41,7 +41,12 @@ void admitEngramExchange(const EngramExchangeArguments &a)
     require(a.token && a.position && a.history, "token, position or history is not bound");
     require(a.channel.request && a.channel.completion && a.channel.acknowledgement && a.channel.ids && a.channel.nativeRows && a.channel.table && a.channel.rowBytes,
             "the lookup channel is not bound");
-    require(static_cast<std::uint64_t>(a.hash.rows()) <= a.channel.maximumIds, "the rows of one token exceed the lookup channel");
+    const auto &w = a.window;
+    require(w.capacity >= 0 && w.nextCapacity >= 0 && !w.requestTokens == !w.requestRows && !w.requestRows == !w.requestPosition &&
+                (w.capacity == 0 ? !w.rows && !w.requestRows && !w.nextCapacity : w.asked != nullptr) && (w.nextCapacity == 0 || w.requestRows),
+            "the rows of the chunk are not described completely");
+    const auto rows = static_cast<std::uint64_t>(std::max({1, w.capacity, w.nextCapacity}));
+    require(static_cast<std::uint64_t>(a.hash.rows()) * rows <= a.channel.maximumIds, "the table rows of the forward exceed the lookup channel");
     require(a.generation && a.state && a.healthy && a.error, "the generation words are not bound");
     require(a.nativeRows && reinterpret_cast<std::uintptr_t>(a.nativeRows) % 4 == 0 && a.channel.rowBytes % 4 == 0, "the row copy needs whole aligned words");
 }

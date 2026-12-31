@@ -127,18 +127,18 @@ namespace llaminar2
                                        plan_.runtime.resident_graph_rows,
                                        exec.prefill_graph_min_seq);
         // The CPU arena of such a model holds one chunk, whatever the switches of GPU graph capture say.
-        const bool cpu_prefill_in_chunks = model_ctx_ && plan_.primary_device.isCPU() &&
-            modelCapabilitiesOf(model_ctx_->architecture()).cpu_prefill_in_chunks;
+        const bool model_prefill_in_chunks = model_ctx_ && modelCapabilitiesOf(model_ctx_->architecture()).prefill_in_chunks;
         const bool long_bucketed_prefill =
-            (cpu_prefill_in_chunks || (exec.gpu_graphs && exec.prefill_graph_buckets)) &&
+            ((model_prefill_in_chunks && plan_.primary_device.isCPU()) || (exec.gpu_graphs && exec.prefill_graph_buckets)) &&
             !buckets.empty() &&
             token_count > buckets.back();
         const bool overlay_scheduled_prefill =
             exec.gpu_graphs && exec.prefill_graph_buckets &&
             overlay_schedule.enabled() && !buckets.empty() &&
             token_count > 1;
+        // A GPU has no other prefill for such a model: its grids take the chunk that the device cut out of the prompt.
         const bool native_captured_prefill =
-            local_executes_physical_buckets && exec.gpu_graphs &&
+            (local_executes_physical_buckets || (model_prefill_in_chunks && !plan_.primary_device.isCPU())) && exec.gpu_graphs &&
             exec.prefill_graph_buckets && !buckets.empty();
 
         /*

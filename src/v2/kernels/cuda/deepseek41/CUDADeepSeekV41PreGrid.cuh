@@ -23,12 +23,12 @@ enum class PreWave : int
     Normalize,     ///< Query rank row; window record; compressor latent and record.
     ProjectQuery,  ///< Query, index query, index key.
     Rotate,        ///< Query heads, index query, index record.
-    Score,
+    Score,         ///< A chunk scores and selects here, some rows at a time.
     Select,        ///< Shortlist, then candidate blocks; joins between its own steps.
-    Logits,
+    Logits,        ///< A chunk attends here, some rows at a time.
     Softmax,
     Values,
-    FinishHeads,   ///< Rotate back and round.
+    FinishHeads,   ///< Rotate back and round; a chunk stores its window records.
     OutputDown,
     OutputUp,
     Count
@@ -61,70 +61,152 @@ template <class G> struct PreScratch
     };
 };
 
-/** @brief Keys of one decode row: the raw window by position, then the shortlist by entry. */
-template <class G> struct RowKeys
+/** @brief Keys of one row: the raw window by position, then the shortlist by entry. */
+template <class G, bool Chunk> struct RowKeys
 {
     int first = 0, raw = 0, count = 0;
-    __device__ __forceinline__ RowKeys(const PreGridArguments &a, int position)
+    const std::int32_t *shortlist = nullptr;
+    const float *chunk = nullptr; ///< Rounded KV of row 0 of the chunk; positions before @c chunkFirst are in the ring.
+    int chunkFirst = 0;
+    __device__ __forceinline__ RowKeys(const PreGridArguments &a, const LiveSpan &span, int row)
+        : shortlist(a.ratio ? atRow(a.shortlist, row, G::topK) : nullptr), chunk(a.kv), chunkFirst(span.first)
     {
+        const int position = span.first + row;
         first = max(0, position - G::window + 1);
         raw = position + 1 - first;
-        count = raw + (a.ratio ? usedSlots(a.shortlist, G::topK) : 0);
+        count = raw + (shortlist ? usedSlots(shortlist, G::topK) : 0);
+    }
+    /** @brief Stored values of @p Count adjacent channels of raw key @p key. They lie in one block of the record. */
+    template <int Count> __device__ __forceinline__ void window(const PreGridArguments &a, int key, int base, float (&k)[Count]) const
+    {
+        constexpr WindowKVFormat format{G::headDim};
+        const int position = first + key;
+        if constexpr (Chunk)
+            if (position >= chunkFirst)
+            {
+                const float *const values = atRow(chunk, position - chunkFirst, G::headDim) + base;
+#pragma unroll
+                for (int i = 0; i < Count; ++i) k[i] = values[i];
+                return;
+            }
+        const std::uint8_t *record = a.ring + static_cast<std::size_t>(position % G::window) * format.bytes();
+        const float scale = v4qat::exp2i(static_cast<int>(record[format.scaleOffset() + base / WindowKVFormat::kBlock]) - 127);
+#pragma unroll
+        for (int i = 0; i < Count; ++i) k[i] = v4qat::mulRn(v4qat::decodeE4M3(record[base + i]), scale);
+    }
+};
+/** @brief Groups of the compressor that end in the chunk. */
+struct GroupSpan
+{
+    int first = 0, count = 0;
+    __device__ __forceinline__ GroupSpan(const PreGridArguments &a, const LiveSpan &span)
+    {
+        if (!a.ratio) return;
+        first = span.first / a.ratio;
+        count = span.end() / a.ratio - first;
     }
 };
 
-/** @brief One latent per warp: pool the group that ends at this row, normalize it, and store its record. Keeps an open group instead. */
-template <class G> __device__ __forceinline__ void compressWarp(const PreGridArguments &a, int position)
+/** @brief Pool group @p g of the chunk, normalize it, keep the latent and store its record; one warp. */
+template <class G> __device__ __forceinline__ void compressWarp(const PreGridArguments &a, const LiveSpan &span, const GroupSpan &groups, int g)
 {
-    const int slot = position % a.ratio, begin = position - slot, lane = static_cast<int>(threadIdx.x & 31u);
+    const int begin = (groups.first + g) * a.ratio, lane = static_cast<int>(threadIdx.x & 31u), entry = groups.first + g;
+    if (entry >= a.poolRows || span.inputs != span.rows) __trap();
+    const auto rowOf = [&](const float *chunk, const float *carry, int position) {
+        return position >= span.first ? atRow(chunk, position - span.first, G::headDim) : atRow(carry, position % a.ratio, G::headDim);
+    };
     HeadVector<G::headDim> x;
-    if (slot + 1 < a.ratio)
-    {
-        x.load(a.compressorKVRow);
-        x.store(a.carryKV + slot * G::headDim);
-        x.load(a.compressorScoreRow);
-        x.store(a.carryScore + slot * G::headDim);
-        return;
-    }
-    if (a.ratio == 1) x.load(a.compressorKVRow);
+    if (a.ratio == 1) x.load(rowOf(a.compressorKVRow, nullptr, begin));
     else
+    {
+        const float *const kv0 = rowOf(a.compressorKVRow, a.carryKV, begin), *const kv1 = rowOf(a.compressorKVRow, a.carryKV, begin + 1),
+                    *const score0 = rowOf(a.compressorScoreRow, a.carryScore, begin), *const score1 = rowOf(a.compressorScoreRow, a.carryScore, begin + 1);
 #pragma unroll
         for (int b = 0; b < HeadVector<G::headDim>::kBlocks; ++b)
         {
             const int c = 32 * b + lane;
-            const float s0 = a.carryScore[c], s1 = a.compressorScoreRow[c], top = fmaxf(s0, s1);
+            const float s0 = score0[c], s1 = score1[c], top = fmaxf(s0, s1);
             const float w0 = expRounded(__fsub_rn(s0, top)), w1 = expRounded(__fsub_rn(s1, top));
-            x.v[b] = divide(__fmaf_rn(w1, a.compressorKVRow[c], __fmul_rn(w0, a.carryKV[c])), __fadd_rn(w0, w1));
+            x.v[b] = divide(__fmaf_rn(w1, kv1[c], __fmul_rn(w0, kv0[c])), __fadd_rn(w0, w1));
         }
+    }
     x.normalize(a.normEps, a.latentGain);
-    x.store(a.latent);
+    x.store(atRow(a.latent, g, G::headDim));
     x.template rotate<G::ropeDim>(a.frequencies, begin, false);
-    const int entry = begin / a.ratio;
-    if (entry >= a.poolRows) __trap();
     x.packCompressed(a.kvPool + static_cast<std::size_t>(entry) * CompressedKVFormat{G::headDim}.bytes());
 }
-
-/** @brief Decode the received table rows; the whole grid takes part. Rows hold whole encoded blocks, so the layer's rows form one array. */
-template <class G> __device__ __forceinline__ void decodeEngramRowsWave(const PreGridArguments &a)
+/** @brief Keep the projections of the open group for the next chunk, after the pools were filled; one warp. */
+template <class G> __device__ __forceinline__ void carryWarp(const PreGridArguments &a, const LiveSpan &span)
 {
-    for (unsigned i = blockIdx.x * kThreads + threadIdx.x; i < G::engramInputs; i += gridDim.x * kThreads)
+    if (a.ratio == 1 || span.end() % a.ratio == 0) return;
+    const int row = span.rows - 1, slot = (span.end() - 1) % a.ratio;
+    HeadVector<G::headDim> x;
+    x.load(atRow(a.compressorKVRow, row, G::headDim));
+    x.store(a.carryKV + slot * G::headDim);
+    x.load(atRow(a.compressorScoreRow, row, G::headDim));
+    x.store(a.carryScore + slot * G::headDim);
+}
+/** @brief Rotate the index key of group @p g and store its record; one warp. */
+template <class G> __device__ __forceinline__ void indexKeyWarp(const PreGridArguments &a, const GroupSpan &groups, int g)
+{
+    HeadVector<G::indexDim> x;
+    x.load(atRow(a.indexKeyRow, g, G::indexDim));
+    x.normalize(a.normEps, a.indexKeyGain);
+    x.template rotate<G::ropeDim>(a.frequencies, (groups.first + g) * a.ratio, false);
+    x.roundIndex(a.indexPool + static_cast<std::size_t>(groups.first + g) * IndexKeyFormat{G::indexDim}.bytes());
+}
+/** @brief RMS norm of the query rank row, which is too long for the registers of one warp and is read twice. */
+template <class G> __device__ __forceinline__ void queryRankWarp(const PreGridArguments &a, float *low)
+{
+    double sum = 0;
+    for (int c = static_cast<int>(threadIdx.x & 31u); c < G::queryRank; c += 32) sum += square(low[c]);
+    const float inverse = inverseRms(foldWarpToAll(sum), G::queryRank, a.normEps);
+    for (int c = static_cast<int>(threadIdx.x & 31u); c < G::queryRank; c += 32) low[c] = __fmul_rn(__fmul_rn(low[c], inverse), a.queryGain[c]);
+}
+/**
+ * @brief Normalize, rotate and round the window KV of one row; one warp.
+ * @details As on the CPU the record is made from the rounded values. When a block's largest value was rounded down to a power-of-two
+ * step, its scale halves; the values are the same, the bytes only this way.
+ */
+template <class G, bool Chunk> __device__ __forceinline__ void windowWarp(const PreGridArguments &a, int position, float *row)
+{
+    HeadVector<G::headDim> kv;
+    kv.load(row);
+    kv.normalize(a.normEps, a.kvGain);
+    kv.template rotate<G::ropeDim>(a.frequencies, position, false);
+    kv.roundWindow(nullptr);
+    // In decode the slot of this row held the row that just left the window. A chunk still reads the rows before it.
+    if constexpr (!Chunk) kv.roundWindow(a.ring + static_cast<std::size_t>(position % G::window) * WindowKVFormat{G::headDim}.bytes());
+    kv.store(row);
+}
+
+/** @brief Decode the received table rows; the whole grid takes part. The table rows of one token are whole encoded blocks and form one array. */
+template <class G> __device__ __forceinline__ void decodeEngramRowsWave(const RowRange &rows, const PreGridArguments &a)
+{
+    forRowTiles(rows, kElementTiles<G::engramInputs>, [&](int row, int tile) {
+        const int i = tile * static_cast<int>(kThreads) + static_cast<int>(freshThread());
+        if (i >= G::engramInputs) return;
+        const std::byte *const native = a.engramNative + static_cast<std::size_t>(row) * a.engramNativeStride;
+        float &value = atRow(a.engramRows, row, G::engramInputs)[i];
         switch (a.engramTable)
         {
-        case MatrixFormat::FP32: a.engramRows[i] = reinterpret_cast<const float *>(a.engramNative)[i]; break;
-        case MatrixFormat::BF16: a.engramRows[i] = v4qat::decodeBF16(reinterpret_cast<const std::uint16_t *>(a.engramNative)[i]); break;
+        case MatrixFormat::FP32: value = reinterpret_cast<const float *>(native)[i]; break;
+        case MatrixFormat::BF16: value = v4qat::decodeBF16(reinterpret_cast<const std::uint16_t *>(native)[i]); break;
         default:
         {
-            const std::byte *block = a.engramNative + i / 32 * 34;
+            const std::byte *block = native + i / 32 * 34;
             const float scale = __half2float(*reinterpret_cast<const __half *>(block));
-            a.engramRows[i] = __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(block[2 + i % 32])));
+            value = __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(block[2 + i % 32])));
         }
         }
+    });
 }
-/** @brief `match = <h * w, key> / (|h| |key|)`, squashed to a gate for the value; one block per stream. */
-template <class G> __device__ __forceinline__ void engramWriteTile(const PreGridArguments &a, unsigned stream, double (&bank)[3][kWarps])
+/** @brief `match = <h * w, key> / (|h| |key|)`, squashed to a gate for the value; one block per stream of a row. */
+template <class G> __device__ __forceinline__ void engramWriteTile(const PreGridArguments &a, int row, int stream, double (&bank)[3][kWarps])
 {
-    float *h = a.trunk + stream * G::hidden;
-    const float *key = a.engramProjected + stream * G::hidden, *value = a.engramProjected + kStreams * G::hidden, *weight = a.engramWeight + stream * G::hidden;
+    float *h = atRow(a.trunk, row, kStreams * G::hidden) + stream * G::hidden;
+    const float *const projected = atRow(a.engramProjected, row, (kStreams + 1) * G::hidden), *const key = projected + stream * G::hidden,
+                *const value = projected + kStreams * G::hidden, *const weight = a.engramWeight + stream * G::hidden;
     double dot = 0, own = 0, other = 0;
     for (int c = static_cast<int>(threadIdx.x); c < G::hidden; c += static_cast<int>(kThreads))
     {
@@ -141,92 +223,90 @@ template <class G> __device__ __forceinline__ void engramWriteTile(const PreGrid
     for (int c = static_cast<int>(threadIdx.x); c < G::hidden; c += static_cast<int>(kThreads)) h[c] = __fmaf_rn(gate, value[c], h[c]);
 }
 
-/** @brief Eight keys, one per warp, against sixteen heads. */
-template <class G> __device__ __forceinline__ void logitsTile(const PreGridArguments &a, const RowKeys<G> &keys, int firstKey, int firstHead)
+/** @brief Eight keys, one per warp, against sixteen heads. @p slot is the row's place in the weight scratch. */
+template <class G, bool Chunk>
+__device__ __forceinline__ void logitsTile(const PreGridArguments &a, const RowKeys<G, Chunk> &keys, int row, int slot, int firstKey, int firstHead)
 {
     constexpr int kPerLane = G::headDim / 32;
-    constexpr WindowKVFormat window{G::headDim};
     constexpr CompressedKVFormat compressed{G::headDim};
-    const int key = firstKey + static_cast<int>(threadIdx.x >> 5), lane = static_cast<int>(threadIdx.x & 31u), base = lane * kPerLane;
+    const int thread = static_cast<int>(freshThread()), key = firstKey + thread / 32, lane = thread % 32, base = lane * kPerLane;
     if (key >= keys.count) return;
     float k[kPerLane];
-    if (key < keys.raw)
-    {
-        const std::uint8_t *record = a.ring + static_cast<std::size_t>((keys.first + key) % G::window) * window.bytes();
-        const float scale = v4qat::exp2i(static_cast<int>(record[window.scaleOffset() + base / WindowKVFormat::kBlock]) - 127);
-#pragma unroll
-        for (int i = 0; i < kPerLane; ++i) k[i] = v4qat::mulRn(v4qat::decodeE4M3(record[base + i]), scale);
-    }
+    if (key < keys.raw) keys.window(a, key, base, k);
     else
     {
-        const std::uint8_t *record = a.kvPool + static_cast<std::size_t>(a.shortlist[key - keys.raw]) * compressed.bytes();
+        const std::uint8_t *record = a.kvPool + static_cast<std::size_t>(keys.shortlist[key - keys.raw]) * compressed.bytes();
         const float scale = v4qat::decodeE4M3(record[compressed.scaleOffset() + base / CompressedKVFormat::kBlock]);
 #pragma unroll
         for (int i = 0; i < kPerLane; ++i)
             k[i] = v4qat::mulRn(v4qat::decodeE2M1(static_cast<std::uint8_t>(record[(base + i) / 2] >> (base + i) % 2 * 4 & 15)), scale);
     }
+    float *const weights = atRow(a.attentionWeights, slot, G::heads * (G::window + G::topK));
+    const float *const queries = atRow(a.query, row, G::heads * G::headDim);
     const float scale = divide(1.0f, __fsqrt_rn(static_cast<float>(G::headDim)));
 #pragma unroll 1
     for (int h = firstHead; h < min(firstHead + 16, G::heads); ++h)
     {
-        const float *query = a.query + h * G::headDim + base;
+        const float *query = queries + h * G::headDim + base;
         float sum = 0;
 #pragma unroll
         for (int i = 0; i < kPerLane; ++i) sum = __fmaf_rn(query[i], k[i], sum);
         sum = foldWarp(sum);
-        if (lane == 0) a.attentionWeights[h * (G::window + G::topK) + key] = __fmul_rn(sum, scale);
+        if (lane == 0) weights[h * (G::window + G::topK) + key] = __fmul_rn(sum, scale);
     }
 }
 /** @brief Softmax of one head over its keys and its zero-valued sink; one block. */
-template <class G> __device__ __forceinline__ void softmaxTile(const PreGridArguments &a, int count, int head, double (&bank)[kWarps])
+template <class G> __device__ __forceinline__ void softmaxTile(const PreGridArguments &a, int slot, int count, int head, double (&bank)[kWarps])
 {
-    float *weights = a.attentionWeights + head * (G::window + G::topK);
+    const int thread = static_cast<int>(freshThread());
+    float *weights = atRow(a.attentionWeights, slot, G::heads * (G::window + G::topK)) + head * (G::window + G::topK);
     const float sink = a.sinks[head];
     float top = sink;
-    for (int k = static_cast<int>(threadIdx.x); k < count; k += static_cast<int>(kThreads)) top = fmaxf(top, weights[k]);
+#pragma unroll 1
+    for (int k = thread; k < count; k += static_cast<int>(kThreads)) top = fmaxf(top, weights[k]);
 #pragma unroll
     for (int stride = 16; stride > 0; stride >>= 1) top = fmaxf(top, __shfl_down_sync(kFullWarp, top, stride));
-    if ((threadIdx.x & 31u) == 0) bank[threadIdx.x >> 5] = top;
+    if (thread % 32 == 0) bank[thread / 32] = top;
     __syncthreads();
     top = static_cast<float>(bank[0]);
 #pragma unroll
     for (unsigned w = 1; w < kWarps; ++w) top = fmaxf(top, static_cast<float>(bank[w]));
     __syncthreads();
     double sum = 0;
-    for (int k = static_cast<int>(threadIdx.x); k < count; k += static_cast<int>(kThreads))
+#pragma unroll 1
+    for (int k = thread; k < count; k += static_cast<int>(kThreads))
     {
         weights[k] = expRounded(__fsub_rn(weights[k], top));
         sum += weights[k];
     }
     const double denominator = foldBlock(sum, bank) + static_cast<double>(expRounded(__fsub_rn(sink, top)));
-    for (int k = static_cast<int>(threadIdx.x); k < count; k += static_cast<int>(kThreads)) weights[k] = static_cast<float>(weights[k] / denominator);
+#pragma unroll 1
+    for (int k = thread; k < count; k += static_cast<int>(kThreads)) weights[k] = static_cast<float>(weights[k] / denominator);
 }
 /** @brief Weighted values of 32 channels for four heads. Warp w sums the w-th eighth of the keys; warp 0 folds the eighths in order. */
-template <class G> __device__ __forceinline__ void valuesTile(const PreGridArguments &a, const RowKeys<G> &keys, int channels, int firstHead, float (&partial)[kWarps][4][32])
+template <class G, bool Chunk>
+__device__ __forceinline__ void valuesTile(const PreGridArguments &a, const RowKeys<G, Chunk> &keys, int row, int slot, int channels, int firstHead, float (&partial)[kWarps][4][32])
 {
-    constexpr WindowKVFormat window{G::headDim};
     constexpr CompressedKVFormat compressed{G::headDim};
-    const int warp = static_cast<int>(threadIdx.x >> 5), lane = static_cast<int>(threadIdx.x & 31u), c = 32 * channels + lane;
+    const int thread = static_cast<int>(freshThread()), warp = thread / 32, lane = thread % 32, c = 32 * channels + lane;
     const int share = (keys.count + static_cast<int>(kWarps) - 1) / static_cast<int>(kWarps), last = min(keys.count, (warp + 1) * share);
+    const float *const weights = atRow(a.attentionWeights, slot, G::heads * (G::window + G::topK));
+    float *const output = atRow(a.attended, row, G::heads * G::headDim);
     float sum[4] = {};
 #pragma unroll 1
     for (int key = warp * share; key < last; ++key)
     {
-        float value;
-        if (key < keys.raw)
-        {
-            const std::uint8_t *record = a.ring + static_cast<std::size_t>((keys.first + key) % G::window) * window.bytes();
-            value = v4qat::mulRn(v4qat::decodeE4M3(record[c]), v4qat::exp2i(static_cast<int>(record[window.scaleOffset() + channels]) - 127));
-        }
+        float value[1];
+        if (key < keys.raw) keys.window(a, key, c, value);
         else
         {
-            const std::uint8_t *record = a.kvPool + static_cast<std::size_t>(a.shortlist[key - keys.raw]) * compressed.bytes();
-            value = v4qat::mulRn(v4qat::decodeE2M1(static_cast<std::uint8_t>(record[c / 2] >> c % 2 * 4 & 15)),
-                                 v4qat::decodeE4M3(record[compressed.scaleOffset() + c / CompressedKVFormat::kBlock]));
+            const std::uint8_t *record = a.kvPool + static_cast<std::size_t>(keys.shortlist[key - keys.raw]) * compressed.bytes();
+            value[0] = v4qat::mulRn(v4qat::decodeE2M1(static_cast<std::uint8_t>(record[c / 2] >> c % 2 * 4 & 15)),
+                                    v4qat::decodeE4M3(record[compressed.scaleOffset() + c / CompressedKVFormat::kBlock]));
         }
 #pragma unroll
         for (int h = 0; h < 4; ++h)
-            sum[h] = __fmaf_rn(a.attentionWeights[(firstHead + h) * (G::window + G::topK) + key], value, sum[h]);
+            sum[h] = __fmaf_rn(weights[(firstHead + h) * (G::window + G::topK) + key], value[0], sum[h]);
     }
 #pragma unroll
     for (int h = 0; h < 4; ++h) partial[warp][h][lane] = sum[h];
@@ -238,23 +318,85 @@ template <class G> __device__ __forceinline__ void valuesTile(const PreGridArgum
             float total = partial[0][h][lane];
 #pragma unroll
             for (unsigned w = 1; w < kWarps; ++w) total = __fadd_rn(total, partial[w][h][lane]);
-            a.attended[(firstHead + h) * G::headDim + c] = total;
+            output[(firstHead + h) * G::headDim + c] = total;
         }
     __syncthreads();
 }
 
-template <class G, PreGridKind Kind, bool Engram>
+/** @brief Score and select @p a.scoreRows rows at a time, one block per row for the selection; the whole grid takes part. */
+template <class G> __device__ __forceinline__ void selectChunkWave(const PreGridArguments &a, const LiveSpan &span, PreScratch<G> &scratch, cooperative_groups::grid_group &grid)
+{
+#pragma unroll 1
+    for (int from = span.firstQuery(); from < span.rows; from += a.scoreRows)
+    {
+        const RowRange rows{from, min(a.scoreRows, span.rows - from)};
+        const int most = mostEntries<G>(a, span.first + rows.first + rows.count - 1);
+        if (most > a.scoreStride) __trap();
+        __syncthreads();
+        forRowTiles(rows, scoreTiles(most), [&](int row, int tile) {
+            const auto entries = scoredEntries<G>(a, span.first + row, row);
+            if (tile >= scoreTiles(entries.count)) return;
+            loadScoreWeights<G>(a, row, scratch.scores);
+            scoreTile<G>(a, entries, row, tile, atRow(a.scores, row - from, a.scoreStride), scratch.scores);
+        });
+        grid.sync();
+        forRowTiles(rows, 1, [&](int row, int) {
+            const auto entries = scoredEntries<G>(a, span.first + row, row);
+            const float *const scores = atRow(a.scores, row - from, a.scoreStride);
+            selectBestTile(SelectionJob{scores, entries.count, G::topK, nullptr, atRow(a.shortlist, row, G::topK)}, scratch.selection, [&](int i) { return entries.entry(i); });
+            if (a.candidateUse != CandidateUse::Publish) return;
+            const int blocks = (entries.count + G::candidateBlockSize - 1) / G::candidateBlockSize;
+            float *const best = atRow(a.blockScores, row - from, a.blockStride);
+            if (blocks > a.blockStride) __trap();
+#pragma unroll 1
+            for (int b = static_cast<int>(freshThread()); b < blocks; b += static_cast<int>(kThreads)) best[b] = blockScore<G::candidateBlockSize>(scores, entries.count, b);
+            __syncthreads();
+            selectBestTile(SelectionJob{best, blocks, G::candidateBlocks, nullptr, atRow(a.candidates, row, G::candidateBlocks)}, scratch.selection, [](int i) { return i; });
+        });
+        grid.sync();
+    }
+}
+/** @brief Attend with @p a.attentionRows rows at a time; the whole grid takes part. */
+template <class G> __device__ __forceinline__ void attendChunkWave(const PreGridArguments &a, const LiveSpan &span, PreScratch<G> &scratch, cooperative_groups::grid_group &grid)
+{
+    using Keys = RowKeys<G, true>;
+    constexpr int kHeadGroups = (G::heads + 15) / 16, kChannelGroups = G::headDim / 32;
+#pragma unroll 1
+    for (int from = span.firstQuery(); from < span.rows; from += a.attentionRows)
+    {
+        const RowRange rows{from, min(a.attentionRows, span.rows - from)};
+        const int last = span.first + rows.first + rows.count;
+        const int keyTiles = (min(last, G::window) + (a.ratio ? min(last / a.ratio, G::topK) : 0) + static_cast<int>(kWarps) - 1) / static_cast<int>(kWarps);
+        forRowTiles(rows, keyTiles * kHeadGroups, [&](int row, int tile) {
+            logitsTile<G, true>(a, Keys(a, span, row), row, row - from, tile / kHeadGroups * static_cast<int>(kWarps), tile % kHeadGroups * 16);
+        });
+        grid.sync();
+        forRowTiles(rows, G::heads, [&](int row, int head) { softmaxTile<G>(a, row - from, Keys(a, span, row).count, head, scratch.sums); });
+        grid.sync();
+        forRowTiles(rows, kChannelGroups * G::heads / 4, [&](int row, int tile) {
+            valuesTile<G, true>(a, Keys(a, span, row), row, row - from, tile % kChannelGroups, tile / kChannelGroups * 4, scratch.values);
+        });
+        grid.sync();
+    }
+}
+
+/** @brief Tiles that one row has for itself in the widest wave of a pre grid. */
+template <class G, bool Head> inline constexpr int kPreRowTiles = Head ? kElementTiles<G::hidden> : G::headDim / 32 * G::heads / 4;
+
+template <class G, PreGridKind Kind, bool Engram, bool Chunk>
 __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_constant__ PreGridImage image)
 {
     constexpr bool kHead = Kind == PreGridKind::Head, kOwns = Kind == PreGridKind::Source, kSelects = kOwns || Kind == PreGridKind::Select;
     const PreGridArguments &a = image.a;
     __shared__ PreScratch<G> scratch;
     auto grid = cooperative_groups::this_grid();
-    const int position = decodePosition(a.extents);
-    const unsigned warp = threadIdx.x >> 5;
+    const LiveSpan span = liveSpan<Chunk>(a.extents);
+    const RowRange inputs{span.firstInput(), span.inputs}, queries{span.firstQuery(), span.queries};
     const auto runs = [](PreWave wave) {
         if (wave == PreWave::EngramProject || wave == PreWave::EngramWrite) return Engram;
-        if (wave == PreWave::Score || wave == PreWave::Select) return kSelects;
+        if (wave == PreWave::Score) return kSelects;
+        if (wave == PreWave::Select) return kSelects && !Chunk;
+        if (wave == PreWave::Softmax || wave == PreWave::Values) return !kHead && !Chunk;
         return !kHead || wave <= PreWave::Read;
     };
 #pragma unroll 1
@@ -262,155 +404,150 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
     {
         const auto wave = static_cast<PreWave>(index);
         if (!runs(wave)) continue;
-        if constexpr (!kHead) denseWave(image.dense[index], scratch.dense);
+        if constexpr (!kHead)
+            denseWave<Chunk>(image.dense[index], scratch.dense, [&](RowSet set) { return set == RowSet::Inputs ? inputs : set == RowSet::Queries ? queries : RowRange{0, GroupSpan(a, span).count}; });
         switch (wave)
         {
         case PreWave::Prologue:
-            streamPrologueWave<G>(a.prologue, a.trunk, a.mixer.pre);
-            if constexpr (Engram) decodeEngramRowsWave<G>(a);
-            if constexpr (kSelects)
+            streamPrologueWave<G>(inputs, a.prologue, a.trunk, a.mixer.pre);
+            if constexpr (Engram) decodeEngramRowsWave<G>(inputs, a);
+            if constexpr (kSelects && !Chunk)
                 if (blockIdx.x == 0) clearSelection(a.selection);
             break;
         case PreWave::EngramWrite:
-            if constexpr (Engram)
-                forBlockTiles(kStreams, [&](unsigned stream) { engramWriteTile<G>(a, stream, scratch.engram); });
+            if constexpr (Engram) forRowTiles(inputs, kStreams, [&](int row, int stream) { engramWriteTile<G>(a, row, stream, scratch.engram); });
             break;
         case PreWave::Read:
-            forBlockTiles(kHead ? 1 : 1 + kMixTiles, [&](unsigned tile) {
-                if (tile == 0) readStreamsTile<G::hidden>(a.trunk, a.mixer.pre, a.normGain, a.normEps, a.normalized, scratch.sums);
-                else mixProductTile<G::hidden>(a.mixer, a.trunk, a.normEps, tile - 1, scratch.mix.partial, scratch.mix.sums);
+            forRowTiles(inputs, 1, [&](int row, int) {
+                readStreamsTile<G::hidden>(atRow(a.trunk, row, kStreams * G::hidden), atRow(a.mixer.pre, row, kStreams), a.normGain, a.normEps, atRow(a.normalized, row, G::hidden),
+                                           scratch.sums);
             });
+            if constexpr (!kHead)
+                forRowTiles(queries, kMixTiles, [&](int row, int tile) {
+                    mixProductTile<G::hidden>(mixerRow(a.mixer, row), atRow(a.trunk, row, kStreams * G::hidden), a.normEps, tile, scratch.mix.partial, scratch.mix.sums);
+                });
             break;
         case PreWave::ProjectRead:
-            if constexpr (!kHead)
-                if (blockIdx.x == 0 && warp == 0) mixPublishWarp(a.mixer, a.hcEps, a.sinkhornIters);
+            if constexpr (!kHead) forRowWarps(queries, 1, [&](int row, int) { mixPublishWarp(mixerRow(a.mixer, row), a.hcEps, a.sinkhornIters); });
             break;
         case PreWave::Normalize:
             if constexpr (!kHead)
-                if (blockIdx.x == 0)
+            {
+                forRowWarps(queries, 1, [&](int row, int) { queryRankWarp<G>(a, atRow(a.queryLow, row, G::queryRank)); });
+                forRowWarps(inputs, 1, [&](int row, int) { windowWarp<G, Chunk>(a, span.first + row, atRow(a.kv, row, G::headDim)); });
+                if constexpr (kOwns)
                 {
-                    if (warp == 0)
-                    {
-                        // The row is too long for the registers of one warp, so it is read twice.
-                        double sum = 0;
-                        for (int c = static_cast<int>(threadIdx.x); c < G::queryRank; c += 32) sum += square(a.queryLow[c]);
-                        const float inverse = inverseRms(foldWarpToAll(sum), G::queryRank, a.normEps);
-                        for (int c = static_cast<int>(threadIdx.x); c < G::queryRank; c += 32)
-                            a.queryLow[c] = __fmul_rn(__fmul_rn(a.queryLow[c], inverse), a.queryGain[c]);
-                    }
-                    if (warp == 1)
-                    {
-                        // The slot of this row held the row that just left the window.
-                        HeadVector<G::headDim> kv;
-                        kv.load(a.kv);
-                        kv.normalize(a.normEps, a.kvGain);
-                        kv.template rotate<G::ropeDim>(a.frequencies, position, false);
-                        // As on the CPU the record is made from the rounded values. When a block's largest value was rounded down to a
-                        // power-of-two step, its scale halves; the values are the same, the bytes only this way.
-                        kv.roundWindow(nullptr);
-                        kv.roundWindow(a.ring + static_cast<std::size_t>(position % G::window) * WindowKVFormat{G::headDim}.bytes());
-                        kv.store(a.kv);
-                    }
-                    if constexpr (kOwns)
-                        if (warp == 2) compressWarp<G>(a, position);
+                    const GroupSpan groups(a, span);
+                    forRowWarps(RowRange{0, groups.count}, 1, [&](int g, int) { compressWarp<G>(a, span, groups, g); });
                 }
+            }
             break;
         case PreWave::Rotate:
             if constexpr (!kHead)
             {
-                constexpr int kIndexHeads = kSelects ? G::indexHeads : 0, kIndexKeys = kOwns ? 1 : 0, kWork = G::heads + kIndexHeads + kIndexKeys;
-                for (int item = static_cast<int>(blockIdx.x * kWarps + warp); item < kWork; item += static_cast<int>(gridDim.x * kWarps))
-                    if (item < G::heads)
-                    {
-                        // Only the rotary tail changes.
-                        HeadVector<G::headDim> q;
-                        q.load(a.query + item * G::headDim);
-                        q.template rotate<G::ropeDim>(a.frequencies, position, false);
-                        q.store(a.query + item * G::headDim);
-                    }
-                    else if constexpr (kSelects)
-                    {
-                        HeadVector<G::indexDim> x;
-                        if (item < G::heads + kIndexHeads)
-                        {
-                            float *row = a.indexQueryRow + (item - G::heads) * G::indexDim;
-                            x.load(row);
-                            x.template rotate<G::ropeDim>(a.frequencies, position, false);
-                            x.roundIndex(nullptr);
-                            x.store(row);
-                        }
-                        else if constexpr (kOwns)
-                            if ((position + 1) % a.ratio == 0)
-                            {
-                                const int begin = position + 1 - a.ratio;
-                                x.load(a.indexKeyRow);
-                                x.normalize(a.normEps, a.indexKeyGain);
-                                x.template rotate<G::ropeDim>(a.frequencies, begin, false);
-                                x.roundIndex(a.indexPool + static_cast<std::size_t>(begin / a.ratio) * IndexKeyFormat{G::indexDim}.bytes());
-                            }
-                    }
+                // Only the rotary tail of a query changes.
+                forRowWarps(queries, G::heads, [&](int row, int head) {
+                    float *const values = atRow(a.query, row, G::heads * G::headDim) + head * G::headDim;
+                    HeadVector<G::headDim> q;
+                    q.load(values);
+                    q.template rotate<G::ropeDim>(a.frequencies, span.first + row, false);
+                    q.store(values);
+                });
+                if constexpr (kSelects)
+                    forRowWarps(queries, G::indexHeads, [&](int row, int head) {
+                        float *const values = atRow(a.indexQueryRow, row, G::indexHeads * G::indexDim) + head * G::indexDim;
+                        HeadVector<G::indexDim> q;
+                        q.load(values);
+                        q.template rotate<G::ropeDim>(a.frequencies, span.first + row, false);
+                        q.roundIndex(nullptr);
+                        q.store(values);
+                    });
+                if constexpr (kOwns)
+                {
+                    const GroupSpan groups(a, span);
+                    forRowWarps(RowRange{0, groups.count}, 1, [&](int g, int) { indexKeyWarp<G>(a, groups, g); });
+                    if (blockIdx.x == 0 && threadIdx.x < 32) carryWarp<G>(a, span);
+                }
             }
             break;
         case PreWave::Score:
-            if constexpr (kSelects) scoreWave<G>(a, scoredEntries<G>(a, position), scratch.scores);
-            break;
-        case PreWave::Select:
             if constexpr (kSelects)
             {
-                const auto entries = scoredEntries<G>(a, position);
-                const int jobs = a.candidateUse == CandidateUse::Publish ? 2 : 1;
+                if constexpr (Chunk) selectChunkWave<G>(a, span, scratch, grid);
+                else scoreWave<G>(a, scoredEntries<G>(a, span.first, 0), scratch.scores);
+            }
+            break;
+        case PreWave::Select:
+            if constexpr (kSelects && !Chunk)
+            {
+                const auto entries = scoredEntries<G>(a, span.first, 0);
+                const int blocks = (entries.count + G::candidateBlockSize - 1) / G::candidateBlockSize, jobs = a.candidateUse == CandidateUse::Publish ? 2 : 1;
                 if (jobs == 2)
                 {
-                    blockScoresWave<G::candidateBlockSize>(a.scores, entries.count, a.blockScores);
+                    for (int b = static_cast<int>(blockIdx.x * kThreads + threadIdx.x); b < blocks; b += static_cast<int>(gridDim.x * kThreads))
+                        a.blockScores[b] = blockScore<G::candidateBlockSize>(a.scores, entries.count, b);
                     grid.sync();
                 }
 #pragma unroll 1
                 for (int j = 0; j < jobs; ++j)
                 {
                     const SelectionJob job = j == 0 ? SelectionJob{a.scores, entries.count, G::topK, a.selection, a.shortlist}
-                                                    : SelectionJob{a.blockScores, (entries.count + G::candidateBlockSize - 1) / G::candidateBlockSize, G::candidateBlocks,
-                                                                   a.selection + SelectionScratch::kWordsPerJob, a.candidates};
+                                                    : SelectionJob{a.blockScores, blocks, G::candidateBlocks, a.selection + SelectionScratch::kWordsPerJob, a.candidates};
                     selectBest(job, scratch.selection, grid, [&](int i) { return j == 0 ? entries.entry(i) : i; });
                 }
             }
             break;
         case PreWave::Logits:
-            if constexpr (!kHead)
+            if constexpr (!kHead && Chunk) attendChunkWave<G>(a, span, scratch, grid);
+            else if constexpr (!kHead)
             {
-                const RowKeys<G> keys(a, position);
+                const RowKeys<G, false> keys(a, span, 0);
                 constexpr int kHeadGroups = (G::heads + 15) / 16;
-                const unsigned groups = static_cast<unsigned>(keys.count + static_cast<int>(kWarps) - 1) / kWarps;
-                forBlockTiles(groups * kHeadGroups, [&](unsigned tile) { logitsTile<G>(a, keys, static_cast<int>(tile / kHeadGroups * kWarps), static_cast<int>(tile % kHeadGroups * 16)); });
+                const unsigned tiles = static_cast<unsigned>(keys.count + static_cast<int>(kWarps) - 1) / kWarps;
+                forBlockTiles(tiles * kHeadGroups, [&](unsigned tile) {
+                    logitsTile<G, false>(a, keys, 0, 0, static_cast<int>(tile / kHeadGroups * kWarps), static_cast<int>(tile % kHeadGroups * 16));
+                });
             }
             break;
         case PreWave::Softmax:
-            if constexpr (!kHead)
+            if constexpr (!kHead && !Chunk)
             {
-                const RowKeys<G> keys(a, position);
-                forBlockTiles(G::heads, [&](unsigned head) { softmaxTile<G>(a, keys.count, static_cast<int>(head), scratch.sums); });
+                const RowKeys<G, false> keys(a, span, 0);
+                forBlockTiles(G::heads, [&](unsigned head) { softmaxTile<G>(a, 0, keys.count, static_cast<int>(head), scratch.sums); });
             }
             break;
         case PreWave::Values:
-            if constexpr (!kHead)
+            if constexpr (!kHead && !Chunk)
             {
-                const RowKeys<G> keys(a, position);
+                const RowKeys<G, false> keys(a, span, 0);
                 constexpr unsigned kChannelGroups = G::headDim / 32;
                 static_assert(G::heads % 4 == 0);
                 forBlockTiles(kChannelGroups * G::heads / 4, [&](unsigned tile) {
-                    valuesTile<G>(a, keys, static_cast<int>(tile % kChannelGroups), static_cast<int>(tile / kChannelGroups * 4), scratch.values);
+                    valuesTile<G, false>(a, keys, 0, 0, static_cast<int>(tile % kChannelGroups), static_cast<int>(tile / kChannelGroups * 4), scratch.values);
                 });
             }
             break;
         case PreWave::FinishHeads:
             if constexpr (!kHead)
-                for (int head = static_cast<int>(blockIdx.x * kWarps + warp); head < G::heads; head += static_cast<int>(gridDim.x * kWarps))
-                {
+            {
+                forRowWarps(queries, G::heads, [&](int row, int head) {
+                    float *const values = atRow(a.attended, row, G::heads * G::headDim) + head * G::headDim;
                     HeadVector<G::headDim> x;
-                    x.load(a.attended + head * G::headDim);
-                    x.template rotate<G::ropeDim>(a.frequencies, position, true);
+                    x.load(values);
+                    x.template rotate<G::ropeDim>(a.frequencies, span.first + row, true);
                     x.roundWindow(nullptr);
-                    x.store(a.attended + head * G::headDim);
+                    x.store(values);
+                });
+                if constexpr (Chunk)
+                {
+                    const int stored = min(G::window, span.inputs);
+                    forRowWarps(RowRange{span.rows - stored, stored}, 1, [&](int row, int) {
+                        HeadVector<G::headDim> kv;
+                        kv.load(atRow(a.kv, row, G::headDim));
+                        kv.roundWindow(a.ring + static_cast<std::size_t>((span.first + row) % G::window) * WindowKVFormat{G::headDim}.bytes());
+                    });
                 }
+            }
             break;
         default: break;
         }

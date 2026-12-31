@@ -486,7 +486,7 @@ namespace llaminar2
                 std::max(1, request.plan.runtime.mtp.max_request_batch);
             cfg.max_seq_len = request.plan.runtime.max_seq_len;
             cfg.activation_seq_len = resolveActivationBufferSeqLen(cfg.max_seq_len, device,
-                modelCapabilitiesOf(profile.architecture).cpu_prefill_in_chunks);
+                modelCapabilitiesOf(profile.architecture).prefill_in_chunks);
             /* Memory planning describes resident capacity, not whether this
              * request executes MTP. An MTP-off request may deliberately retain
              * the same sidecar/checkpoint envelope as a later enabled request. */

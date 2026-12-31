@@ -47,7 +47,10 @@ void requireNone(bool condition, const char *role, const char *kind)
 void requireExtents(const LiveExtents &extents)
 {
     require({{"positions", extents.position}}, 4);
-    if (extents.capacity != 1) refuse("the decode grids compute one row, not " + std::to_string(extents.capacity));
+    if (extents.capacity <= 0) refuse("a grid needs a capacity of at least one row");
+    if (!extents.chunk && (extents.capacity != 1 || extents.rows || extents.rowsAfter)) refuse("a decode step has exactly one row");
+    for (const auto *words : {extents.rows, extents.rowsAfter})
+        if (reinterpret_cast<std::uintptr_t>(words) % 4) refuse("a row count is not aligned to 4 bytes");
     if (extents.inputLimit < 0 || extents.queryLimit < 0 || (extents.inputLimit > 0 && (extents.queryLimit == 0 || extents.queryLimit > extents.inputLimit)))
         refuse("the queries of a layer must be among its inputs");
 }
@@ -121,6 +124,7 @@ void admitPreGrid(const PreGridArguments &a)
         requireMatrices({{"engram_kv", &a.engram}});
         require({{"n-gram rows", a.engramRows}, {"n-gram projection", a.engramProjected}}, 16);
         require({{"n-gram table rows", a.engramNative}}, 4);
+        if (a.engramNativeStride == 0 || a.engramNativeStride % 4) refuse("the n-gram table rows of one token need whole aligned words");
         if (a.engramTable != MatrixFormat::FP32 && a.engramTable != MatrixFormat::BF16 && a.engramTable != MatrixFormat::Q8Blocks)
             refuse("n-gram table rows need FP32, BF16 or Q8_0");
         require({{"engram_gate", a.engramWeight}}, 4);
@@ -132,6 +136,7 @@ void admitPreGrid(const PreGridArguments &a)
     require({{"window KV", a.kv}, {"window ring", a.ring}, {"query rank row", a.queryLow}, {"query", a.query}, {"attention output", a.attended},
              {"output rank row", a.outputLow}, {"attention partial", a.output}, {"attention weights", a.attentionWeights}}, 16);
     require({{"attn_kv_a_norm", a.kvGain}, {"attn_q_a_norm", a.queryGain}, {"attn_sinks", a.sinks}}, 4);
+    if (a.attentionRows <= 0) refuse("attention needs scratch for at least one row");
 
     const bool owns = a.kind == PreGridKind::Source, selects = owns || a.kind == PreGridKind::Select;
     if (a.kind == PreGridKind::Window)
@@ -159,12 +164,15 @@ void admitPreGrid(const PreGridArguments &a)
     {
         requireMatrices({{"indexer.attn_q_b", &a.indexQuery}, {"indexer.proj", &a.indexWeights}});
         require({{"index query", a.indexQueryRow}}, 16);
-        require({{"index keys", a.indexPool}, {"index weights", a.indexWeightRow}, {"scores", a.scores}, {"selection counts", a.selection}}, 4);
+        require({{"index keys", a.indexPool}, {"index weights", a.indexWeightRow}, {"scores", a.scores}}, 4);
+        if (!a.extents.chunk) require({{"selection counts", a.selection}}, 4);
+        else if (a.scoreRows <= 0 || a.scoreStride < a.poolRows) refuse("a chunk needs score scratch for whole rows");
         if (a.candidateUse != CandidateUse::None) require({{"candidates", a.candidates}}, 4);
         if (a.candidateUse == CandidateUse::Publish)
         {
             if (!owns) refuse("only a KV source publishes candidate blocks");
             require({{"block scores", a.blockScores}}, 4);
+            if (a.extents.chunk && a.blockStride <= 0) refuse("a chunk needs block score scratch for whole rows");
         }
     }
     else requireNone(!a.indexQuery && !a.indexWeights && a.candidateUse == CandidateUse::None, "an index query", "reusing");
@@ -180,13 +188,20 @@ void admitPostGrid(const PostGridArguments &a)
              {"ffn_norm", a.normGain}, {"exp_probs_b", a.routerBias}, {"router logits", a.routerLogits}, {"route ids", a.routeIds},
              {"route weights", a.routeWeights}, {"expert input scales", a.inputScales}, {"expert activation scales", a.activationScales},
              {"route outputs", a.slots}, {"shared expert output", a.shared}}, 4);
-    require({{"expert placement", a.runtime}, {"selected experts", a.experts}}, 8);
+    require({{"expert placement", a.runtime}}, 8);
+    if (!a.extents.chunk) require({{"selected experts", a.experts}}, 8);
+    else
+    {
+        require({{"expert row sets", a.expertRows}, {"expert offsets", a.expertFirst}, {"route order", a.routeOrder}}, 4);
+        if (a.publishHistogram) refuse("a chunk does not count its routes for a placement change");
+    }
     requireMatrices({{"ffn_gate_inp", &a.router}, {"ffn_gate_shexp", &a.sharedGate}, {"ffn_up_shexp", &a.sharedUp}, {"ffn_down_shexp", &a.sharedDown}});
     if (!(a.routeScale > 0) || !(a.routedLimit >= 0) || !(a.sharedLimit >= 0)) refuse("route scale and operand limits are invalid");
     if (a.extents.inputLimit != a.extents.queryLimit) refuse("a post grid reads and writes the same rows");
 }
 
 #if defined(HAVE_CUDA)
+std::shared_ptr<IChunkSizing> prepareCUDAChunkSizing(DeviceId device, const ChunkExtentWords &words);
 std::unique_ptr<const IGridProgram> prepareCUDAPreGrid(DeviceId device, GridGeometry geometry, const PreGridArguments &arguments);
 std::unique_ptr<const IGridProgram> prepareCUDAPostGrid(DeviceId device, GridGeometry geometry, const PostGridArguments &arguments);
 #endif
@@ -207,5 +222,17 @@ std::unique_ptr<const IGridProgram> preparePostGrid(DeviceId device, [[maybe_unu
     if (device.is_cuda()) return prepareCUDAPostGrid(device, geometry, arguments);
 #endif
     refuse("no grid exists for " + device.to_string());
+}
+
+std::shared_ptr<IChunkSizing> prepareChunkSizing(DeviceId device, const ChunkExtentWords &words)
+{
+    require({{"positions", words.position}}, 4);
+    if (words.capacity <= 0 || words.nextCapacity < 0) refuse("a chunk needs a capacity of at least one row");
+    if (!words.requestRows != !words.requestPosition) refuse("the submitted prompt needs its first position and its length");
+    if (words.requestRows && !words.rowsAfter) refuse("the rows behind the chunk have no place");
+#if defined(HAVE_CUDA)
+    if (device.is_cuda()) return prepareCUDAChunkSizing(device, words);
+#endif
+    refuse("no backend sizes the launches of a chunk on " + device.to_string());
 }
 } // namespace llaminar2::deepseek41

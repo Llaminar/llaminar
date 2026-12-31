@@ -21,6 +21,17 @@ namespace llaminar2::deepseek41::cuda_grid
 inline constexpr unsigned kThreads = 256, kWarps = kThreads / 32, kFullWarp = 0xffffffffu;
 inline constexpr int kStreams = 4;
 
+/**
+ * @brief Index of this thread, read again at every call.
+ * @details The compiler moves address arithmetic of every wave in front of the wave loop, where it stays in registers through all
+ * waves. It cannot move what depends on this value.
+ */
+__device__ __forceinline__ unsigned freshThread()
+{
+    unsigned thread;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(thread));
+    return thread;
+}
 /** @brief Run `function(tile)` for this block's share of @p count block tiles. */
 template <class F> __device__ __forceinline__ void forBlockTiles(unsigned count, F function)
 {
@@ -110,39 +121,46 @@ template <MatrixFormat Format> __device__ __forceinline__ Eight loadEight(const 
     }
 }
 /**
- * @brief One output of a floating matrix, computed by a whole warp; the result is in lane 0.
+ * @brief One output of a floating matrix for @p Rows inputs, computed by a whole warp; the results are in lane 0.
  * @details 256 interleaved FMA chains in ascending order, folded in halves: the tree of MoEProjectionNumericalContract. A lane holds
- * eight adjacent chains, so it reads sixteen bytes at a time.
+ * eight adjacent chains, so it reads sixteen bytes at a time. The rows share only the weights that are read, so a row has the same bytes
+ * beside other rows and alone.
+ * @param stride Elements from one input to the next. @param live Inputs that exist; the others repeat the last one.
  */
-template <MatrixFormat Format> __device__ __forceinline__ float floatingOutput(const float *input, const void *row, int inputs)
+template <MatrixFormat Format, int Rows>
+__device__ __forceinline__ void floatingOutput(const float *input, std::size_t stride, int live, const void *row, int inputs, float (&result)[Rows])
 {
     constexpr int kChains = MoEProjectionNumericalContract::floating_ordered_k_partitions;
     static_assert(kChains == 256);
-    float sum[8] = {};
-    const int first = 8 * static_cast<int>(threadIdx.x & 31u);
+    float sum[Rows][8] = {};
+    const int first = 8 * static_cast<int>(freshThread() & 31u);
     const auto add = [&](int k) {
         const Eight weight = loadEight<Format>(row, k);
-        const Eight x = loadEight<MatrixFormat::FP32>(input, k);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) sum[i] = __fmaf_rn(x.v[i], weight.v[i], sum[i]);
+        for (int r = 0; r < Rows; ++r)
+        {
+            const Eight value = loadEight<MatrixFormat::FP32>(Rows == 1 ? input : input + static_cast<std::size_t>(min(r, live - 1)) * stride, k);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sum[r][i] = __fmaf_rn(value.v[i], weight.v[i], sum[r][i]);
+        }
     };
-    int base = 0;
-    for (; base + 2 * kChains <= inputs; base += 2 * kChains)
-    {
-        add(base + first);
-        add(base + kChains + first);
-    }
-    for (; base < inputs; base += kChains)
+    // One step per iteration: more of them in flight do not fit the registers of the grids.
+#pragma unroll 1
+    for (int base = 0; base < inputs; base += kChains)
         if (base + first < inputs) add(base + first);
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
+    for (int r = 0; r < Rows; ++r)
+    {
 #pragma unroll
-        for (int stride = 16; stride > 0; stride >>= 1) sum[i] = __fadd_rn(sum[i], __shfl_down_sync(kFullWarp, sum[i], stride));
+        for (int i = 0; i < 8; ++i)
 #pragma unroll
-    for (int stride = 4; stride > 0; stride >>= 1)
+            for (int lanes = 16; lanes > 0; lanes >>= 1) sum[r][i] = __fadd_rn(sum[r][i], __shfl_down_sync(kFullWarp, sum[r][i], lanes));
 #pragma unroll
-        for (int i = 0; i < stride; ++i) sum[i] = __fadd_rn(sum[i], sum[i + stride]);
-    return sum[0];
+        for (int half = 4; half > 0; half >>= 1)
+#pragma unroll
+            for (int i = 0; i < half; ++i) sum[r][i] = __fadd_rn(sum[r][i], sum[r][i + half]);
+        result[r] = sum[r][0];
+    }
 }
 /** @brief One output of published Q8_0 blocks with FP32 activations, as in the grouped CPU projection. */
 __device__ __forceinline__ float publishedQ8Output(const float *input, const void *row, int inputs)
@@ -175,6 +193,20 @@ __device__ __forceinline__ void packDenseActivation(float value, std::int8_t *co
     if (lane == 0) *scale = empty ? 0.0f : canonicalPreparedHalfValue(step);
 }
 
+/** @brief The rows that a product computes. */
+enum class RowSet : std::uint8_t
+{
+    Inputs, Queries, ///< Trailing rows of the chunk.
+    Groups,          ///< Compressed groups that end in the chunk, from the first.
+};
+/** @brief Rows [first, first + count) of a chunk operand. */
+struct RowRange
+{
+    int first = 0, count = 1;
+};
+/** @brief Rows that one dense tile computes from one read of its weights. */
+template <bool Chunk> inline constexpr int kDenseRows = Chunk ? 4 : 1;
+
 /** @brief One dense matrix product of a wave. */
 struct DenseTask
 {
@@ -183,12 +215,20 @@ struct DenseTask
     GridMatrix matrix;
     int inputs = 0, outputs = 0;
     int groupOutputs = 0; ///< Outputs that share one slice of the input; 0 for all of them.
+    int inputStride = 0;  ///< Elements from one row of the input to the next.
+    RowSet rows = RowSet::Queries;
 
-    __device__ __forceinline__ unsigned tiles() const
+    __host__ __device__ __forceinline__ unsigned columnTiles() const
     {
         if (matrix.format == MatrixFormat::None) return 0;
         const int width = matrix.format == MatrixFormat::Q8Planes ? static_cast<int>(kThreads) : static_cast<int>(kWarps);
         return static_cast<unsigned>((outputs + width - 1) / width);
+    }
+    /** @brief Rows of one tile: a quantized tile owns the activations of a single row. */
+    template <bool Chunk> __host__ __device__ __forceinline__ int tileRows() const { return matrix.format == MatrixFormat::Q8Planes ? 1 : kDenseRows<Chunk>; }
+    template <bool Chunk> __device__ __forceinline__ unsigned tiles(int liveRows) const
+    {
+        return columnTiles() * static_cast<unsigned>((liveRows + tileRows<Chunk>() - 1) / tileRows<Chunk>());
     }
 };
 /** @brief Q8 activations of one block's tile. */
@@ -198,55 +238,93 @@ template <int MaxInputs> struct DenseScratch
     float scales[MaxInputs / 32];
 };
 
-/** @brief Compute one tile: eight outputs of a floating matrix, or 256 of a quantized one. */
-template <int MaxInputs> __device__ __forceinline__ void denseTile(const DenseTask &task, unsigned tile, DenseScratch<MaxInputs> &scratch)
+/** @brief Compute one tile: eight outputs of a floating matrix for a few rows, or 256 outputs of a quantized one for one row. */
+template <bool Chunk, int MaxInputs>
+__device__ __forceinline__ void denseTile(const DenseTask &task, const RowRange &rows, unsigned tile, DenseScratch<MaxInputs> &scratch)
 {
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned thread = freshThread(), lane = thread & 31u, warp = thread >> 5;
+    int row = 0, live = 1;
+    unsigned columns = tile;
+    if constexpr (Chunk)
+    {
+        const int own = static_cast<int>(tile / task.columnTiles()) * task.tileRows<Chunk>();
+        columns = tile % task.columnTiles();
+        row = rows.first + own;
+        live = min(task.tileRows<Chunk>(), rows.count - own);
+    }
+    const float *const source = task.input + static_cast<std::size_t>(row) * static_cast<std::size_t>(task.inputStride);
+    float *const target = task.output + static_cast<std::size_t>(row) * static_cast<std::size_t>(task.outputs);
     if (task.matrix.format == MatrixFormat::Q8Planes)
     {
         if (task.inputs > MaxInputs) __trap();
         for (int block = static_cast<int>(warp); block < task.inputs / 32; block += static_cast<int>(kWarps))
-            packDenseActivation(task.input[block * 32 + lane], scratch.codes + block * 32, scratch.scales + block, static_cast<int>(lane));
+            packDenseActivation(source[block * 32 + lane], scratch.codes + block * 32, scratch.scales + block, static_cast<int>(lane));
         __syncthreads();
-        const int column = static_cast<int>(tile * kThreads + threadIdx.x);
+        const int column = static_cast<int>(columns * kThreads + thread);
         if (column < task.outputs)
         {
             const DeviceNativeQuantisedMatrixDesc weights{.payload = static_cast<const std::uint8_t *>(task.matrix.values), .scales = task.matrix.scales,
                                                           .n = task.outputs, .k = task.inputs, .blocks_per_row = static_cast<std::uint32_t>(task.inputs / 32),
                                                           .codebook_id = native_formats::Q8_0.codebook_id};
-            task.output[column] = native_quantised_dot_admitted_range<native_formats::Q8_0.codebook_id, NativeMoEDotOrder::PartitionPartial>(
+            target[column] = native_quantised_dot_admitted_range<native_formats::Q8_0.codebook_id, NativeMoEDotOrder::PartitionPartial>(
                 weights, column, scratch.codes, scratch.scales, task.outputs, 0, task.inputs / 32);
         }
         __syncthreads();
         return;
     }
-    const int output = static_cast<int>(tile * kWarps + warp);
+    const int output = static_cast<int>(columns * kWarps + warp);
     if (output >= task.outputs) return;
-    const float *input = task.input + (task.groupOutputs ? output / task.groupOutputs * task.inputs : 0);
-    const auto row = [&](std::size_t bytes) { return static_cast<const std::uint8_t *>(task.matrix.values) + static_cast<std::size_t>(output) * bytes; };
-    float value = 0;
+    const float *input = source + (task.groupOutputs ? output / task.groupOutputs * task.inputs : 0);
+    const auto weights = [&](std::size_t bytes) { return static_cast<const std::uint8_t *>(task.matrix.values) + static_cast<std::size_t>(output) * bytes; };
+    constexpr int kRows = kDenseRows<Chunk>;
+    const auto stride = static_cast<std::size_t>(task.inputStride);
+    float value[kRows];
     switch (task.matrix.format)
     {
-    case MatrixFormat::FP32: value = floatingOutput<MatrixFormat::FP32>(input, row(4u * task.inputs), task.inputs); break;
-    case MatrixFormat::BF16: value = floatingOutput<MatrixFormat::BF16>(input, row(2u * task.inputs), task.inputs); break;
-    case MatrixFormat::Q8Blocks: value = publishedQ8Output(input, row(34u * (task.inputs / 32)), task.inputs); break;
+    case MatrixFormat::FP32: floatingOutput<MatrixFormat::FP32>(input, stride, live, weights(4u * task.inputs), task.inputs, value); break;
+    case MatrixFormat::BF16: floatingOutput<MatrixFormat::BF16>(input, stride, live, weights(2u * task.inputs), task.inputs, value); break;
+    case MatrixFormat::Q8Blocks:
+#pragma unroll 1
+        for (int r = 0; r < live; ++r)
+        {
+            const float one = publishedQ8Output(input + r * stride, weights(34u * (task.inputs / 32)), task.inputs);
+            if (lane == 0) target[static_cast<std::size_t>(r) * static_cast<std::size_t>(task.outputs) + output] = one;
+        }
+        return;
     default: __trap();
     }
-    if (lane == 0) task.output[output] = value;
+    if (lane == 0)
+#pragma unroll
+        for (int r = 0; r < kRows; ++r)
+            if (r < live) target[static_cast<std::size_t>(r) * static_cast<std::size_t>(task.outputs) + output] = value[r];
 }
-/** @brief This block's share of all tiles of a wave. */
-template <int Tasks, int MaxInputs> __device__ __forceinline__ void denseWave(const DenseTask (&tasks)[Tasks], DenseScratch<MaxInputs> &scratch)
+/** @brief This block's share of all tiles of a wave. @p rowsOf maps a RowSet to the live rows. */
+template <bool Chunk, int Tasks, int MaxInputs, class Rows>
+__device__ __forceinline__ void denseWave(const DenseTask (&tasks)[Tasks], DenseScratch<MaxInputs> &scratch, Rows rowsOf)
 {
+    const auto tiles = [&](int t) { return tasks[t].template tiles<Chunk>(Chunk ? rowsOf(tasks[t].rows).count : 1); };
     unsigned total = 0;
 #pragma unroll 1
-    for (int t = 0; t < Tasks; ++t) total += tasks[t].tiles();
+    for (int t = 0; t < Tasks; ++t) total += tiles(t);
     for (unsigned tile = blockIdx.x; tile < total; tile += gridDim.x)
     {
         unsigned local = tile;
         int t = 0;
-        while (local >= tasks[t].tiles()) local -= tasks[t++].tiles();
-        denseTile(tasks[t], local, scratch);
+        while (local >= tiles(t)) local -= tiles(t++);
+        denseTile<Chunk>(tasks[t], Chunk ? rowsOf(tasks[t].rows) : RowRange{}, local, scratch);
     }
+}
+/** @brief Tiles of the widest dense wave for one group of rows. */
+template <int Waves, int Tasks> __host__ int widestDenseWave(const DenseTask (&waves)[Waves][Tasks])
+{
+    unsigned widest = 0;
+    for (const auto &wave : waves)
+    {
+        unsigned tiles = 0;
+        for (const auto &task : wave) tiles += task.columnTiles();
+        widest = tiles > widest ? tiles : widest;
+    }
+    return static_cast<int>(widest);
 }
 /** @} */
 
@@ -261,28 +339,31 @@ template <int Dim> struct HeadVector
 
     __device__ __forceinline__ void load(const float *values)
     {
+        const unsigned lane = freshThread() & 31u;
 #pragma unroll
-        for (int b = 0; b < kBlocks; ++b) v[b] = values[32 * b + (threadIdx.x & 31u)];
+        for (int b = 0; b < kBlocks; ++b) v[b] = values[32 * b + lane];
     }
     __device__ __forceinline__ void store(float *values) const
     {
+        const unsigned lane = freshThread() & 31u;
 #pragma unroll
-        for (int b = 0; b < kBlocks; ++b) values[32 * b + (threadIdx.x & 31u)] = v[b];
+        for (int b = 0; b < kBlocks; ++b) values[32 * b + lane] = v[b];
     }
     /** @brief RMS norm with gain. */
     __device__ __forceinline__ void normalize(float eps, const float *gain)
     {
+        const unsigned lane = freshThread() & 31u;
         double sum = 0;
 #pragma unroll
         for (int b = 0; b < kBlocks; ++b) sum += square(v[b]);
         const float inverse = inverseRms(foldWarpToAll(sum), Dim, eps);
 #pragma unroll
-        for (int b = 0; b < kBlocks; ++b) v[b] = __fmul_rn(__fmul_rn(v[b], inverse), gain[32 * b + (threadIdx.x & 31u)]);
+        for (int b = 0; b < kBlocks; ++b) v[b] = __fmul_rn(__fmul_rn(v[b], inverse), gain[32 * b + lane]);
     }
     /** @brief Rotate the trailing channels with the host's frequencies. */
     template <int RopeDim> __device__ __forceinline__ void rotate(const float *frequencies, int position, bool inverse)
     {
-        const int lane = static_cast<int>(threadIdx.x & 31u);
+        const int lane = static_cast<int>(freshThread() & 31u);
 #pragma unroll
         for (int b = (Dim - RopeDim) / 32; b < kBlocks; ++b)
         {
@@ -305,7 +386,7 @@ template <int Dim> struct HeadVector
     /** @brief Store the window record, if any, and keep what a reader of it sees. */
     __device__ __forceinline__ void roundWindow(std::uint8_t *record)
     {
-        const int lane = static_cast<int>(threadIdx.x & 31u);
+        const int lane = static_cast<int>(freshThread() & 31u);
 #pragma unroll
         for (int b = 0; b < kBlocks; ++b)
         {
@@ -319,7 +400,7 @@ template <int Dim> struct HeadVector
     }
     __device__ __forceinline__ void packCompressed(std::uint8_t *record) const
     {
-        const int lane = static_cast<int>(threadIdx.x & 31u);
+        const int lane = static_cast<int>(freshThread() & 31u);
 #pragma unroll
         for (int b = 0; b < kBlocks; ++b)
         {
@@ -331,7 +412,7 @@ template <int Dim> struct HeadVector
     /** @brief Store the index record, if any, and keep what a reader of it sees. */
     __device__ __forceinline__ void roundIndex(std::uint8_t *record)
     {
-        const int lane = static_cast<int>(threadIdx.x & 31u);
+        const int lane = static_cast<int>(freshThread() & 31u);
 #pragma unroll
         for (int b = 0; b < kBlocks; ++b)
         {
@@ -370,16 +451,40 @@ __device__ __forceinline__ void writeStreams(float *trunk, int channel, float ad
         trunk[k * Hidden + channel] = sum;
     }
 }
-/** @brief Write one block output into all four streams; the whole grid takes part. @p added maps a channel to its value. */
-template <int Hidden, class Added> __device__ __forceinline__ void writeStreamsWave(float *trunk, const float *post, const float *comb, Added added)
+/** @brief Block tiles that cover @p Elements values of a row. */
+template <int Elements> inline constexpr int kElementTiles = (Elements + static_cast<int>(kThreads) - 1) / static_cast<int>(kThreads);
+/** @brief Run `function(row, tile)` for this block's share of @p tiles tiles of every row. */
+template <class F> __device__ __forceinline__ void forRowTiles(const RowRange &rows, int tiles, F function)
 {
-    float gates[kStreams], mixing[kStreams * kStreams];
+    forBlockTiles(static_cast<unsigned>(rows.count) * static_cast<unsigned>(tiles), [&](unsigned tile) {
+        function(rows.first + static_cast<int>(tile / static_cast<unsigned>(tiles)), static_cast<int>(tile % static_cast<unsigned>(tiles)));
+    });
+}
+/** @brief Run `function(row, item)` for this warp's share of @p items items of every row. */
+template <class F> __device__ __forceinline__ void forRowWarps(const RowRange &rows, int items, F function)
+{
+    const unsigned total = static_cast<unsigned>(rows.count) * static_cast<unsigned>(items);
+    for (unsigned item = blockIdx.x * kWarps + (freshThread() >> 5); item < total; item += gridDim.x * kWarps)
+        function(rows.first + static_cast<int>(item / static_cast<unsigned>(items)), static_cast<int>(item % static_cast<unsigned>(items)));
+}
+/** @brief Address of row @p row of an operand with @p width elements per row. */
+template <class T> __device__ __forceinline__ T *atRow(T *values, int row, int width) { return values + static_cast<std::size_t>(row) * static_cast<std::size_t>(width); }
+
+/** @brief Write one block output into all four streams of every row. @p added maps a row and a channel to its value. */
+template <int Hidden, class Added>
+__device__ __forceinline__ void writeStreamsWave(const RowRange &rows, float *trunk, const float *post, const float *comb, Added added)
+{
+    forRowTiles(rows, kElementTiles<Hidden>, [&](int row, int tile) {
+        const int c = tile * static_cast<int>(kThreads) + static_cast<int>(freshThread());
+        if (c >= Hidden) return;
+        const float *const own = atRow(post, row, kStreams), *const mix = atRow(comb, row, kStreams * kStreams);
+        float gates[kStreams], mixing[kStreams * kStreams];
 #pragma unroll
-    for (int k = 0; k < kStreams; ++k) gates[k] = post[k];
+        for (int k = 0; k < kStreams; ++k) gates[k] = own[k];
 #pragma unroll
-    for (int i = 0; i < kStreams * kStreams; ++i) mixing[i] = comb[i];
-    for (unsigned c = blockIdx.x * kThreads + threadIdx.x; c < Hidden; c += gridDim.x * kThreads)
-        writeStreams<Hidden>(trunk, static_cast<int>(c), added(static_cast<int>(c)), gates, mixing);
+        for (int i = 0; i < kStreams * kStreams; ++i) mixing[i] = mix[i];
+        writeStreams<Hidden>(atRow(trunk, row, kStreams * Hidden), c, added(row, c), gates, mixing);
+    });
 }
 
 /** @brief `out = rms(sum pre[j] * trunk[j]) * gain`, one block. */
@@ -471,11 +576,28 @@ __device__ __forceinline__ void mixPublishWarp(const GridMixer &m, float eps, in
 }
 /** @} */
 
-/** @brief Trap when the forward has another shape than the one row of a decode grid. */
-__device__ __forceinline__ int decodePosition(const LiveExtents &extents)
+/** @brief Mixer operands of one row; the weights are shared. */
+__device__ __forceinline__ GridMixer mixerRow(const GridMixer &m, int row)
 {
-    const int rows = extents.rows ? *extents.rows : extents.capacity, after = extents.rowsAfter ? *extents.rowsAfter : 0;
-    if (rows != 1 || trailingRows(extents.inputLimit, rows, after) != 1 || trailingRows(extents.queryLimit, rows, after) != 1) __trap();
-    return *extents.position;
+    return {m.weight, m.scale, m.base, atRow(m.products, row, kMixStride), atRow(m.pre, row, kStreams), atRow(m.post, row, kStreams), atRow(m.comb, row, kStreams * kStreams)};
+}
+
+/** @brief The live rows of this launch. A decode grid has one row; its launch is not submitted without it. */
+template <bool Chunk> __device__ __forceinline__ LiveSpan liveSpan(const LiveExtents &extents)
+{
+    LiveSpan s;
+    s.first = *extents.position;
+    if constexpr (Chunk)
+    {
+        const int after = extents.rowsAfter ? *extents.rowsAfter : 0;
+        s.rows = extents.rows ? *extents.rows : extents.capacity;
+        s.inputs = trailingRows(extents.inputLimit, s.rows, after);
+        s.queries = trailingRows(extents.queryLimit, s.rows, after);
+        // The control launch switches a grid without inputs off.
+        if (s.rows <= 0 || s.rows > extents.capacity || after < 0 || s.inputs <= 0 || s.queries > s.inputs) __trap();
+        if (extents.blocks && blockIdx.x == 0 && threadIdx.x == 0) *extents.blocks = static_cast<std::int32_t>(gridDim.x);
+    }
+    if (s.first < 0) __trap();
+    return s;
 }
 } // namespace llaminar2::deepseek41::cuda_grid

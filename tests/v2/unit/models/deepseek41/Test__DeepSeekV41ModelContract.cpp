@@ -144,10 +144,10 @@ TEST(DeepSeekV41ModelContract, EngramTableStaysInRAMUnlessAMappingIsRequested)
     EXPECT_EQ(storage({"--ngram-storage", "mmap"}), ImmutableRowStoragePreference::MemoryMapped);
 }
 
-TEST(DeepSeekV41ModelContract, AdmitsOneCPUParticipantAndNamesEveryOtherRequest)
+TEST(DeepSeekV41ModelContract, AdmitsOneParticipantAndNamesEveryOtherRequest)
 {
     constexpr auto caps = modelCapabilitiesOf(kDeepSeekV41Architecture);
-    static_assert(caps.compute.cpu && !caps.compute.cuda && !caps.compute.rocm);
+    static_assert(caps.compute.cpu && caps.compute.cuda && !caps.compute.rocm && caps.prefill_in_chunks);
     static_assert(caps.single_participant_only && !caps.pipeline_parallel && !caps.learned_mtp);
     static_assert(!caps.dspark.any() && !caps.nextn.any() && !caps.prompt_images.any());
     static_assert(!caps.packed_cpu_kv && !caps.paged_gpu_kv && !caps.paged_gpu_group && !caps.paged_gpu_predictor);
@@ -170,10 +170,13 @@ TEST(DeepSeekV41ModelContract, AdmitsOneCPUParticipantAndNamesEveryOtherRequest)
     EXPECT_EQ(verdict({"--device", "cpu:0", "--moe-expert-storage", "ssd"}), caps.routed_expert_storage_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--ngram-storage", "vram"}), caps.row_table_storage_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--ngram-storage", "host-adaptive-ram-ssd", "--ngram-cache-max-rows", "1024", "--ngram-cache-bytes", "1048576"}), caps.row_table_storage_message);
-    EXPECT_EQ(verdict({"--device", "cuda:0"}), caps.unsupported_backend_message);
+    EXPECT_EQ(verdict({"--device", "cuda:0"}), "");
+    EXPECT_EQ(verdict({"--device", "cuda:0", "--prefix-cache-storage", "ram"}), caps.prefix_archive_message);
+    EXPECT_EQ(verdict({"--device", "cuda:0", "--ngram-storage", "vram"}), caps.row_table_storage_message);
+    EXPECT_EQ(verdict({"--device", "cuda:0", "--parallel", "2", "--serve"}), caps.single_request_message);
     EXPECT_EQ(verdict({"--device", "rocm:0"}), caps.unsupported_backend_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--mmproj", "/nonexistent.gguf"}), caps.prompt_images_message);
-    EXPECT_EQ(verdict({"--expert-tier", "continuation=cpu:0;priority=0", "--expert-tier", "gpu=cuda:0;priority=10"}), caps.unsupported_backend_message);
+    EXPECT_EQ(verdict({"--expert-tier", "continuation=cpu:0;priority=0", "--expert-tier", "gpu=cuda:0;priority=10"}), caps.single_participant_message);
     EXPECT_EQ(verdict({"--expert-tier", "continuation=cpu:0;priority=0", "--expert-tier", "cold=cpu:1;priority=10"}, false), caps.single_participant_message);
     EXPECT_EQ(verdict({"--tp-devices", "cpu:0,cpu:1"}, false), caps.single_participant_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--parallel", "2", "--serve"}), caps.single_request_message);

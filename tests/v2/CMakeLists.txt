@@ -11571,6 +11571,7 @@ if(HAVE_CUDA)
     # The grids of one layer, replayed stage by stage against the CPU primitives and FP64.
     add_executable(v2_integration_cuda_deepseek41_grids
         integration/kernels/deepseek41/Test__CUDADeepSeekV41Grids.cpp
+        integration/kernels/deepseek41/Test__CUDADeepSeekV41Chunks.cpp
         integration/kernels/deepseek41/CUDADeepSeekV41RecordReplay.cu)
     set_target_properties(v2_integration_cuda_deepseek41_grids PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
@@ -11578,12 +11579,23 @@ if(HAVE_CUDA)
     target_include_directories(v2_integration_cuda_deepseek41_grids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(v2_integration_cuda_deepseek41_grids PRIVATE llaminar2_core v2_test_utils CUDA::cudart GTest::gtest_main)
     add_v2_test(V2_Integration_CUDA_DeepSeekV41Grids
-        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids>
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids> --gtest_filter=-*Chunks*
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV41;ByteExact;Replay;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Grids)
-    # The same tiny model as above through the engine on one card, fed row by row.
+    # Chunks of rows against the same rows one by one.
+    foreach(case "Tiny;CUDADeepSeekV41Chunks.*" "R63;*/R1:*/R2:*/R63" "R512;*/R512" "R513;*/R513" "R2048Pre;*PreGrids/R2048" "R2048Post;*PostGrids/R2048")
+        list(GET case 0 name)
+        list(GET case 1 filter)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV41Chunks_${name}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids> --gtest_filter=${filter}
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV41;ByteExact;Replay;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Chunks_${name})
+    endforeach()
+    # The same tiny model as above through the engine on one card.
     add_executable(v2_integration_cuda_deepseek41_engine
         integration/models/deepseek41/Test__CUDADeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp
         "${DSV41_TINY_MODEL}.gguf" "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
@@ -11598,13 +11610,16 @@ if(HAVE_CUDA)
         ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
     target_link_libraries(v2_integration_cuda_deepseek41_slice llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
     foreach(case
-            "Refusal;CUDADeepSeekV41Engine.UsersAreRefused"
+            "Refusal;CUDADeepSeekV41Engine.UnsupportedParticipantsAreRefused"
             "Formats;CUDADeepSeekV41Engine.UnsupportedFilesAreRefused"
             "Census;CUDADeepSeekV41Engine.CapturedGraphsHoldTwoGridsPerLayer"
-            "StagesBF16;Models/CUDADeepSeekV41Encodings.EveryStageOfEveryRowMatchesTheCPUEngine/BF16_MXFP4"
-            "StagesQ8;Models/CUDADeepSeekV41Encodings.EveryStageOfEveryRowMatchesTheCPUEngine/Q8_0_MXFP4"
-            "ReplayBF16;Models/CUDADeepSeekV41Encodings.ReplayAndDecodeGiveTheSameBytes/BF16_MXFP4"
-            "ReplayQ8;Models/CUDADeepSeekV41Encodings.ReplayAndDecodeGiveTheSameBytes/Q8_0_MXFP4")
+            "StagesBF16C1;Models/*EveryRowMatchesTheCPUEngine/BF16_C1" "StagesBF16C8;Models/*EveryRowMatchesTheCPUEngine/BF16_C8"
+            "StagesBF16C64;Models/*EveryRowMatchesTheCPUEngine/BF16_C64" "StagesQ8C1;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C1"
+            "StagesQ8C8;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C8" "StagesQ8C64;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C64"
+            "BytesBF16C1;Models/*FullRecompute/BF16_C1" "BytesBF16C2;Models/*FullRecompute/BF16_C2" "BytesBF16C3;Models/*FullRecompute/BF16_C3"
+            "BytesBF16C7;Models/*FullRecompute/BF16_C7" "BytesBF16C32;Models/*FullRecompute/BF16_C32" "BytesBF16C64;Models/*FullRecompute/BF16_C64"
+            "BytesQ8C1;Models/*FullRecompute/Q8_0_C1" "BytesQ8C2;Models/*FullRecompute/Q8_0_C2" "BytesQ8C3;Models/*FullRecompute/Q8_0_C3"
+            "BytesQ8C7;Models/*FullRecompute/Q8_0_C7" "BytesQ8C32;Models/*FullRecompute/Q8_0_C32" "BytesQ8C64;Models/*FullRecompute/Q8_0_C64")
         list(GET case 0 name)
         list(GET case 1 filter)
         add_v2_test(V2_Integration_CUDA_DeepSeekV41Engine_${name}

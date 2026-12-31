@@ -45,7 +45,20 @@ const DeepSeekV41GridStage::Params &checked(const DeepSeekV41GridStage::Params &
     require(p.model && p.arena && p.contextTokens > 0, "model, arena and context are required");
     return p;
 }
+int capacityOf(const DeepSeekV41GridStage::Params &p) { return p.chunk ? p.chunk->binding().capacity : 1; }
 } // namespace
+
+deepseek41::IChunkSizing &DeepSeekV41ChunkGraph::sizing(DeviceId device, std::int32_t *words)
+{
+    if (!sizing_)
+    {
+        const auto &b = binding_;
+        sizing_ = deepseek41::prepareChunkSizing(device, {.position = b.positions, .rows = b.rows, .requestPosition = b.requestPosition, .requestRows = b.requestRows,
+                                                          .rowsAfter = words + DeepSeekV41ChunkWords::kRowsAfter, .blocks = words + DeepSeekV41ChunkWords::kBlocks, .capacity = b.capacity, .nextCapacity = b.nextCapacity});
+        for (int launch = 0; launch < launches_; ++launch) (void)sizing_->reserve();
+    }
+    return *sizing_;
+}
 
 bool DeepSeekV41DeviceStage::supportsBackend(ComputeBackendType backend) const
 {
@@ -109,6 +122,16 @@ void DeepSeekV41DeviceStage::bindMixerMatrix(const float *&slot, const DeepSeekV
     });
 }
 
+int DeepSeekV41DeviceStage::join(DeepSeekV41ChunkGraph &chunk)
+{
+    const auto &b = chunk.binding();
+    for (const auto *address : {b.tokens, b.positions, b.rows, b.requestTokens, b.requestPosition, b.requestRows})
+        identify(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address)));
+    for (const int value : {b.capacity, b.nextCapacity, static_cast<int>(b.everyRow)}) identify(static_cast<std::uint64_t>(value));
+    sized_ = true;
+    return chunk.reserve();
+}
+
 void DeepSeekV41DeviceStage::borrow(const void *address, const char *name)
 {
     require(address != nullptr, std::string(name) + " has no device address");
@@ -161,12 +184,18 @@ void DeepSeekV41DeviceStage::invalidateKernelDynamicState()
 
 DeepSeekV41GridStage::DeepSeekV41GridStage(Params params)
     : DeepSeekV41DeviceStage(params.device, *checked(params).arena, params.store), params_(std::move(params)),
-      layout_(DeepSeekV41MemoryGeometry::fromConfig(*params_.model), params_.contextTokens), scratch_(DeepSeekV41GridScratch::resolve(layout_)),
-      ffn_(DeepSeekV41FFNOutput::resolve(layout_.geometry())), geometry_(deepseek41::admitGridGeometry(shapeOf(*params_.model)))
+      layout_(DeepSeekV41MemoryGeometry::fromConfig(*params_.model), params_.contextTokens), scratch_(DeepSeekV41GridScratch::resolve(layout_, capacityOf(params_))),
+      ffn_(DeepSeekV41FFNOutput::resolve(layout_.geometry(), capacityOf(params_))), rows_(count(capacityOf(params_))), geometry_(deepseek41::admitGridGeometry(shapeOf(*params_.model)))
 {
     const auto &m = *params_.model;
     borrow(params_.positions, "positions");
     identify(static_cast<std::uint64_t>(params_.operation.index()));
+    if (params_.chunk)
+    {
+        role_ = join(*params_.chunk);
+        // The control launch belongs to the first sized launch of the graph; every launch leaves its size there.
+        bind(chunk_words_, BufferId::DSV41_CHUNK_WORDS, kINT32, 1, DeepSeekV41ChunkWords::kWords, Access::ReadWrite, "chunk_words");
+    }
     for (const int value : {m.sinkhornIters, params_.contextTokens}) identify(static_cast<std::uint64_t>(value));
     for (const float value : {m.normEps, m.hcEps, m.routeScale}) identify(value);
     std::visit(Overload{
@@ -175,16 +204,29 @@ DeepSeekV41GridStage::DeepSeekV41GridStage(Params params)
         [&](const ReadHead &a) {
             pre_.kind = PreGridKind::Head;
             pre_.normEps = m.normEps;
-            pre_.extents = {.position = params_.positions, .capacity = 1};
+            bindExtents(pre_.extents, 1, 1);
             bindPrologue(m.layers - 1);
-            bind(pre_.trunk, BufferId::HIDDEN_STATE, kFP32, 1, count(kStreams, m.hidden), Access::ReadWrite, "streams");
-            bind(pre_.mixer.pre, BufferId::DSV41_PRE, kFP32, 1, kStreams, Access::Read, "read_weights");
-            bind(pre_.normalized, BufferId::NORMALIZED, kFP32, 1, count(m.hidden), Access::Write, "head_input");
+            bind(pre_.trunk, BufferId::HIDDEN_STATE, kFP32, rows_, count(kStreams, m.hidden), Access::ReadWrite, "streams");
+            bind(pre_.mixer.pre, BufferId::DSV41_PRE, kFP32, rows_, kStreams, Access::Read, "read_weights");
+            bind(pre_.normalized, BufferId::NORMALIZED, kFP32, rows_, count(m.hidden), Access::Write, "head_input");
             bindGain(pre_.normGain, a.norm, count(m.hidden), "output_norm.weight");
         }}, params_.operation);
 }
 
 DeepSeekV41GridStage::~DeepSeekV41GridStage() = default;
+
+void DeepSeekV41GridStage::bindExtents(deepseek41::LiveExtents &extents, int inputs, int queries)
+{
+    extents.position = params_.positions;
+    extents.capacity = static_cast<int>(rows_);
+    if (!params_.chunk) return;
+    const auto &b = params_.chunk->binding();
+    extents.chunk = true;
+    extents.rows = b.rows;
+    if (b.everyRow) return;
+    extents.inputLimit = inputs;
+    extents.queryLimit = queries;
+}
 
 void DeepSeekV41GridStage::bindPrologue(int previousLayer)
 {
@@ -192,14 +234,14 @@ void DeepSeekV41GridStage::bindPrologue(int previousLayer)
     auto &p = pre_.prologue;
     if (previousLayer < 0)
     {
-        bind(p.embedding, BufferId::NORMALIZED, kFP32, 1, count(m.hidden), Access::Read, "embedding");
+        bind(p.embedding, BufferId::NORMALIZED, kFP32, rows_, count(m.hidden), Access::Read, "embedding");
         return;
     }
-    bind(p.slots, BufferId::DSV41_FFN_OUTPUT, kFP32, count(m.expertsUsed), count(m.hidden), Access::Read, "route_outputs", ffn_.slots);
-    bind(p.shared, BufferId::DSV41_FFN_OUTPUT, kFP32, 1, count(m.hidden), Access::Read, "shared_output", ffn_.shared);
-    bind(p.routeWeights, BufferId::DSV41_FFN_OUTPUT, kFP32, 1, count(m.expertsUsed), Access::Read, "route_weights", ffn_.routeWeights);
-    bind(p.post, BufferId::DSV41_POST, kFP32, 1, kStreams, Access::Read, "ffn_write_weights");
-    bind(p.comb, BufferId::DSV41_COMB, kFP32, 1, kStreams * kStreams, Access::Read, "ffn_stream_mixing");
+    bind(p.slots, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed, m.hidden), Access::Read, "route_outputs", ffn_.slots);
+    bind(p.shared, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.hidden), Access::Read, "shared_output", ffn_.shared);
+    bind(p.routeWeights, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed), Access::Read, "route_weights", ffn_.routeWeights);
+    bind(p.post, BufferId::DSV41_POST, kFP32, rows_, kStreams, Access::Read, "ffn_write_weights");
+    bind(p.comb, BufferId::DSV41_COMB, kFP32, rows_, kStreams * kStreams, Access::Read, "ffn_stream_mixing");
 }
 
 void DeepSeekV41GridStage::bindMixer(deepseek41::GridMixer &slot, const DeepSeekV41MixerWeights<DeepSeekV41PreparedMatrix> &weights, const std::string &name,
@@ -209,10 +251,10 @@ void DeepSeekV41GridStage::bindMixer(deepseek41::GridMixer &slot, const DeepSeek
     bindMixerMatrix(slot.weight, weights.fn, kStreams * m.hidden, name + "_fn.weight");
     bindGain(slot.scale, weights.scale.weight, 3, name + "_scale.weight");
     bindGain(slot.base, weights.base.weight, deepseek41::kMixOutputs, name + "_base.weight");
-    bind(slot.products, BufferId::DSV41_SCRATCH, kFP32, 1, deepseek41::kMixOutputs + 1, Access::Write, "mixes", scratch_.mixes);
-    bind(slot.pre, BufferId::DSV41_PRE, kFP32, 1, kStreams, carried, "read_weights");
-    bind(slot.post, BufferId::DSV41_POST, kFP32, 1, kStreams, carried, "write_weights");
-    bind(slot.comb, BufferId::DSV41_COMB, kFP32, 1, kStreams * kStreams, carried, "stream_mixing");
+    bind(slot.products, BufferId::DSV41_SCRATCH, kFP32, rows_, deepseek41::kMixStride, Access::Write, "mixes", scratch_.mixes);
+    bind(slot.pre, BufferId::DSV41_PRE, kFP32, rows_, kStreams, carried, "read_weights");
+    bind(slot.post, BufferId::DSV41_POST, kFP32, rows_, kStreams, carried, "write_weights");
+    bind(slot.comb, BufferId::DSV41_COMB, kFP32, rows_, kStreams * kStreams, carried, "stream_mixing");
 }
 
 void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
@@ -223,7 +265,7 @@ void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
     const auto &policy = m.layer(layer);
     const auto named = [&](const char *role) { return tensorName(layer, role); };
     const auto scratch = [&]<class T>(T *&slot, std::size_t columns, const char *name, std::size_t offset, Access access = Access::Write) {
-        bind(slot, BufferId::DSV41_SCRATCH, kFP32, 1, columns, access, name, offset);
+        bind(slot, BufferId::DSV41_SCRATCH, kFP32, rows_, columns, access, name, offset);
     };
     const int width = m.heads * m.headDim, low = m.outputGroups * m.outputLoraRank;
     identify(static_cast<std::uint64_t>(layer));
@@ -236,7 +278,7 @@ void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
     case DeepSeekV41AttentionKind::Reuse: a.kind = PreGridKind::Reuse; break;
     }
     const auto limit = [&](int l) { return l <= m.lastKVSource() ? 0 : m.suffixInputs(l, m.contextLength); };
-    a.extents = {.position = params_.positions, .capacity = 1, .inputLimit = limit(layer), .queryLimit = limit(layer + 1)};
+    bindExtents(a.extents, limit(layer), limit(layer + 1));
     a.normEps = m.normEps;
     a.hcEps = m.hcEps;
     a.sinkhornIters = m.sinkhornIters;
@@ -246,8 +288,8 @@ void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
     bindPrologue(layer - 1);
     // The first layer makes the streams and their weights from the embedding alone.
     const auto carried = layer == 0 ? Access::Write : Access::ReadWrite;
-    bind(a.trunk, BufferId::HIDDEN_STATE, kFP32, 1, count(kStreams, m.hidden), carried, "streams");
-    bind(a.normalized, BufferId::NORMALIZED, kFP32, 1, count(m.hidden), Access::ReadWrite, "stream_read");
+    bind(a.trunk, BufferId::HIDDEN_STATE, kFP32, rows_, count(kStreams, m.hidden), carried, "streams");
+    bind(a.normalized, BufferId::NORMALIZED, kFP32, rows_, count(m.hidden), Access::ReadWrite, "stream_read");
     bindGain(a.normGain, operation.norm, count(m.hidden), named("attn_norm.weight"));
     bindMixer(a.mixer, w.hc_attn, named("hc_attn"), carried);
 
@@ -255,7 +297,10 @@ void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
     {
         const auto rowWords = count(m.engram.rowsPerLayer(), static_cast<int>(m.engram.rowBytes)) / 4;
         a.engramTable = deepseek41::admitTableFormat("per_layer_token_embd.weight", ggufToTensorType(static_cast<GGUFTensorType>(m.engram.tableType)));
-        bind(a.engramNative, BufferId::DSV41_ENGRAM_NATIVE, kINT32, 1, rowWords, Access::Read, "engram_native", static_cast<std::size_t>(policy.engramIndex) * rowWords);
+        // The table rows of one token lie together, layer by layer.
+        const auto tokenWords = m.engram.layers.size() * rowWords, layerWords = static_cast<std::size_t>(policy.engramIndex) * rowWords;
+        a.engramNativeStride = 4 * tokenWords;
+        bind(a.engramNative, BufferId::DSV41_ENGRAM_NATIVE, kINT32, 1, rows_ * tokenWords - layerWords, Access::Read, "engram_native", layerWords);
         scratch(a.engramRows, count(m.engram.rowsPerLayer(), m.engram.rowElements), "engram_rows", scratch_.engramRows, Access::Private);
         scratch(a.engramProjected, count(kStreams + 1, m.hidden), "engram_projected", scratch_.engramProjected, Access::Private);
         bindMatrix(a.engram, w.engram_kv, (kStreams + 1) * m.hidden, m.engram.rowsPerLayer() * m.engram.rowElements, named("engram_kv.weight"));
@@ -274,12 +319,14 @@ void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
     bindMatrix(a.queryUp, w.q_b, width, m.qLoraRank, named("attn_q_b.weight"));
     scratch(a.query, count(width), "query", scratch_.query);
     bindGain(a.sinks, w.sinks.weight, count(m.heads), named("attn_sinks.weight"));
-    scratch(a.attentionWeights, deepseek41::attentionWeightElements(m.heads, m.window, m.indexerTopK), "attention_weights", scratch_.attentionWeights, Access::Private);
+    a.attentionRows = scratch_.attentionRows;
+    bind(a.attentionWeights, BufferId::DSV41_SCRATCH, kFP32, count(scratch_.attentionRows), deepseek41::attentionWeightElements(m.heads, m.window, m.indexerTopK), Access::Private,
+         "attention_weights", scratch_.attentionWeights);
     scratch(a.attended, count(width), "attended", scratch_.attended);
     bindMatrix(a.outputDown, w.output_a, low, width / m.outputGroups, named("attn_output_a.weight"), MatrixSource::Tensor);
     scratch(a.outputLow, count(low), "output_low", scratch_.outputLow);
     bindMatrix(a.outputUp, w.output_b, m.hidden, low, named("attn_output_b.weight"));
-    bind(a.output, BufferId::ATTN_PROJ, kFP32, 1, count(m.hidden), Access::Write, "attention_output");
+    bind(a.output, BufferId::ATTN_PROJ, kFP32, rows_, count(m.hidden), Access::Write, "attention_output");
 }
 
 void DeepSeekV41GridStage::bindCompressedKV(const PreAttention &operation)
@@ -289,7 +336,7 @@ void DeepSeekV41GridStage::bindCompressedKV(const PreAttention &operation)
     const auto &policy = m.layer(operation.layer);
     const auto named = [&](const char *role) { return tensorName(operation.layer, role); };
     const auto scratch = [&]<class T>(T *&slot, std::size_t columns, const char *name, std::size_t offset, Access access = Access::Write) {
-        bind(slot, BufferId::DSV41_SCRATCH, kFP32, 1, columns, access, name, offset);
+        bind(slot, BufferId::DSV41_SCRATCH, kFP32, rows_, columns, access, name, offset);
     };
     const int ordinal = layout_.sourceOrdinal(policy.kvSource);
     require(ordinal >= 0, "a layer reads compressed KV without a source");
@@ -300,7 +347,7 @@ void DeepSeekV41GridStage::bindCompressedKV(const PreAttention &operation)
     a.ratio = policy.ratio;
     a.poolRows = layout_.poolRows(source);
     bind(a.kvPool, BufferId::DSV41_KV_POOL, kINT32, 1, layout_.kvPoolOffset(source + 1) - layout_.kvPoolOffset(source), access, "compressed_kv", layout_.kvPoolOffset(source));
-    bind(a.shortlist, BufferId::DSV41_SHORTLIST, kINT32, 1, count(m.indexerTopK), selects ? Access::Write : Access::Read, "shortlist");
+    bind(a.shortlist, BufferId::DSV41_SHORTLIST, kINT32, rows_, count(m.indexerTopK), selects ? Access::Write : Access::Read, "shortlist");
     if (selects)
     {
         bind(a.indexPool, BufferId::DSV41_INDEX_POOL, kINT32, 1, layout_.indexPoolOffset(source + 1) - layout_.indexPoolOffset(source), access, "index_keys",
@@ -309,14 +356,20 @@ void DeepSeekV41GridStage::bindCompressedKV(const PreAttention &operation)
         scratch(a.indexQueryRow, count(m.indexerHeads, m.indexerHeadDim), "index_query", scratch_.indexQuery);
         bindMatrix(a.indexWeights, w.index_proj, m.indexerHeads, m.hidden, named("indexer.proj.weight"));
         scratch(a.indexWeightRow, count(m.indexerHeads), "index_weights", scratch_.indexWeights);
-        scratch(a.scores, static_cast<std::size_t>(a.poolRows), "scores", scratch_.scores, Access::Private);
-        scratch(a.selection, deepseek41::SelectionScratch::kWords, "selection", scratch_.selection, Access::Private);
+        const auto pass = [&](float *&slot, std::size_t columns, const char *name, std::size_t offset) {
+            bind(slot, BufferId::DSV41_SCRATCH, kFP32, count(scratch_.scoreRows), columns, Access::Private, name, offset);
+        };
+        a.scoreRows = scratch_.scoreRows;
+        a.scoreStride = static_cast<int>(scratch_.scoreStride);
+        a.blockStride = static_cast<int>(scratch_.blockStride);
+        pass(a.scores, scratch_.scoreStride, "scores", scratch_.scores);
+        bind(a.selection, BufferId::DSV41_SCRATCH, kFP32, 1, deepseek41::SelectionScratch::kWords, Access::Private, "selection", scratch_.selection);
         a.candidateUse = policy.publishesCandidates ? CandidateUse::Publish : policy.usesCandidates ? CandidateUse::Restrict : CandidateUse::None;
         identify(static_cast<std::uint64_t>(a.candidateUse));
         if (a.candidateUse == CandidateUse::Publish)
-            scratch(a.blockScores, static_cast<std::size_t>(a.poolRows / m.candidateBlockSize + 1), "block_scores", scratch_.blockScores, Access::Private);
+            pass(a.blockScores, scratch_.blockStride, "block_scores", scratch_.blockScores);
         if (a.candidateUse != CandidateUse::None)
-            bind(a.candidates, BufferId::DSV41_CANDIDATES, kINT32, 1, count(m.candidateBlocks), policy.publishesCandidates ? Access::Write : Access::Read, "candidates");
+            bind(a.candidates, BufferId::DSV41_CANDIDATES, kINT32, rows_, count(m.candidateBlocks), policy.publishesCandidates ? Access::Write : Access::Read, "candidates");
     }
     if (!owns) return;
     bindMatrix(a.compressorKV, w.compressor_kv, m.headDim, m.hidden, named("attn_compressor_kv.weight"));
@@ -345,35 +398,41 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     identify(static_cast<std::uint64_t>(layer));
     identify(static_cast<std::uint64_t>(operation.publishHistogram));
     const int limit = layer < m.lastKVSource() ? 0 : m.suffixInputs(layer + 1, m.contextLength);
-    a.extents = {.position = params_.positions, .capacity = 1, .inputLimit = limit, .queryLimit = limit};
+    bindExtents(a.extents, limit, limit);
     a.normEps = m.normEps;
     a.hcEps = m.hcEps;
     a.sinkhornIters = m.sinkhornIters;
-    bind(a.trunk, BufferId::HIDDEN_STATE, kFP32, 1, count(kStreams, m.hidden), Access::ReadWrite, "streams");
-    bind(a.attention, BufferId::ATTN_PROJ, kFP32, 1, count(m.hidden), Access::Read, "block");
-    bind(a.attentionPost, BufferId::DSV41_POST, kFP32, 1, kStreams, Access::Read, "attention_write_weights");
-    bind(a.attentionComb, BufferId::DSV41_COMB, kFP32, 1, kStreams * kStreams, Access::Read, "attention_stream_mixing");
-    bind(a.normalized, BufferId::NORMALIZED, kFP32, 1, count(m.hidden), Access::Write, "stream_read");
+    bind(a.trunk, BufferId::HIDDEN_STATE, kFP32, rows_, count(kStreams, m.hidden), Access::ReadWrite, "streams");
+    bind(a.attention, BufferId::ATTN_PROJ, kFP32, rows_, count(m.hidden), Access::Read, "block");
+    bind(a.attentionPost, BufferId::DSV41_POST, kFP32, rows_, kStreams, Access::Read, "attention_write_weights");
+    bind(a.attentionComb, BufferId::DSV41_COMB, kFP32, rows_, kStreams * kStreams, Access::Read, "attention_stream_mixing");
+    bind(a.normalized, BufferId::NORMALIZED, kFP32, rows_, count(m.hidden), Access::Write, "stream_read");
     bindGain(a.normGain, operation.norm, count(m.hidden), named("ffn_norm.weight"));
     bindMixer(a.mixer, operation.mixer, named("hc_ffn"), Access::ReadWrite);
 
     bindMatrix(a.router, operation.router, m.experts, m.hidden, named("ffn_gate_inp.weight"), MatrixSource::Tensor);
     bindGain(a.routerBias, operation.routerBias, count(m.experts), named("exp_probs_b.bias"));
     a.routeScale = m.routeScale;
-    bind(a.routerLogits, BufferId::DSV41_SCRATCH, kFP32, 1, count(m.experts), Access::Write, "router_logits", scratch_.routerLogits);
-    bind(a.routeIds, BufferId::DSV41_FFN_OUTPUT, kFP32, 1, count(m.expertsUsed), Access::Write, "route_ids", ffn_.routeIds);
-    bind(a.routeWeights, BufferId::DSV41_FFN_OUTPUT, kFP32, 1, count(m.expertsUsed), Access::Write, "route_weights", ffn_.routeWeights);
+    bind(a.routerLogits, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.experts), Access::Write, "router_logits", scratch_.routerLogits);
+    bind(a.routeIds, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed), Access::Write, "route_ids", ffn_.routeIds);
+    bind(a.routeWeights, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed), Access::Write, "route_weights", ffn_.routeWeights);
     borrow(operation.runtime, "expert placement");
     a.runtime = operation.runtime;
     a.publishHistogram = operation.publishHistogram;
-    bind(a.experts, BufferId::DSV41_SCRATCH, kFP32, 1, 2 * count(m.expertsUsed), Access::Private, "selected_experts", scratch_.experts);
-    bind(a.inputCodes, BufferId::DSV41_SCRATCH, kFP32, 1, count(m.hidden) / 4, Access::Private, "expert_input_codes", scratch_.inputCodes);
-    bind(a.inputScales, BufferId::DSV41_SCRATCH, kFP32, 1, count(m.hidden) / 32, Access::Private, "expert_input_scales", scratch_.inputScales);
-    bind(a.activationCodes, BufferId::DSV41_SCRATCH, kFP32, 1, count(m.expertsUsed, m.expertIntermediate) / 4, Access::Private, "expert_activation_codes",
+    if (params_.chunk)
+    {
+        bind(a.expertRows, BufferId::DSV41_SCRATCH, kFP32, count(m.experts), count(deepseek41::expertRowWords(static_cast<int>(rows_))), Access::Private, "expert_rows", scratch_.expertRows);
+        bind(a.expertFirst, BufferId::DSV41_SCRATCH, kFP32, 2, count(m.experts + 1), Access::Private, "expert_first", scratch_.expertFirst);
+        bind(a.routeOrder, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertsUsed), Access::Private, "route_order", scratch_.routeOrder);
+    }
+    else bind(a.experts, BufferId::DSV41_SCRATCH, kFP32, 1, 2 * count(m.expertsUsed), Access::Private, "selected_experts", scratch_.experts);
+    bind(a.inputCodes, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.hidden) / 4, Access::Private, "expert_input_codes", scratch_.inputCodes);
+    bind(a.inputScales, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.hidden) / 32, Access::Private, "expert_input_scales", scratch_.inputScales);
+    bind(a.activationCodes, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertsUsed, m.expertIntermediate) / 4, Access::Private, "expert_activation_codes",
          scratch_.activationCodes);
-    bind(a.activationScales, BufferId::DSV41_SCRATCH, kFP32, 1, count(m.expertsUsed, m.expertIntermediate) / 32, Access::Private, "expert_activation_scales",
+    bind(a.activationScales, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertsUsed, m.expertIntermediate) / 32, Access::Private, "expert_activation_scales",
          scratch_.activationScales);
-    bind(a.slots, BufferId::DSV41_FFN_OUTPUT, kFP32, count(m.expertsUsed), count(m.hidden), Access::Write, "route_outputs", ffn_.slots);
+    bind(a.slots, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed, m.hidden), Access::Write, "route_outputs", ffn_.slots);
     a.routedLimit = policy.routedSwiGLU.operandLimit();
     a.sharedLimit = policy.sharedSwiGLU.operandLimit();
     identify(a.routedLimit);
@@ -381,17 +440,28 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     bindMatrix(a.sharedGate, operation.sharedGate, m.expertIntermediate, m.hidden, named("ffn_gate_shexp.weight"));
     bindMatrix(a.sharedUp, operation.sharedUp, m.expertIntermediate, m.hidden, named("ffn_up_shexp.weight"));
     bindMatrix(a.sharedDown, operation.sharedDown, m.hidden, m.expertIntermediate, named("ffn_down_shexp.weight"));
-    bind(a.sharedGateRow, BufferId::DSV41_SCRATCH, kFP32, 1, count(m.expertIntermediate), Access::Private, "shared_activation", scratch_.sharedGate);
-    bind(a.sharedUpRow, BufferId::DSV41_SCRATCH, kFP32, 1, count(m.expertIntermediate), Access::Private, "shared_up", scratch_.sharedUp);
-    bind(a.shared, BufferId::DSV41_FFN_OUTPUT, kFP32, 1, count(m.hidden), Access::Write, "shared_output", ffn_.shared);
+    bind(a.sharedGateRow, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertIntermediate), Access::Private, "shared_activation", scratch_.sharedGate);
+    bind(a.sharedUpRow, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertIntermediate), Access::Private, "shared_up", scratch_.sharedUp);
+    bind(a.shared, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.hidden), Access::Write, "shared_output", ffn_.shared);
 }
 
 void DeepSeekV41GridStage::prepareLaunch()
 {
-    program_ = std::holds_alternative<PostAttention>(params_.operation) ? deepseek41::preparePostGrid(device(), geometry_, post_)
-                                                                        : deepseek41::preparePreGrid(device(), geometry_, pre_);
+    const bool post = std::holds_alternative<PostAttention>(params_.operation);
+    auto &extents = post ? post_.extents : pre_.extents;
+    if (params_.chunk)
+    {
+        extents.rowsAfter = params_.chunk->binding().requestRows ? chunk_words_ + DeepSeekV41ChunkWords::kRowsAfter : nullptr;
+        extents.blocks = chunk_words_ + DeepSeekV41ChunkWords::kBlocks + role_;
+    }
+    program_ = post ? deepseek41::preparePostGrid(device(), geometry_, post_) : deepseek41::preparePreGrid(device(), geometry_, pre_);
+    if (params_.chunk) params_.chunk->sizing(device(), chunk_words_).seal(role_, deepseek41::SizedRows::Layer, extents.inputLimit, program_->work());
 }
-void DeepSeekV41GridStage::record(void *stream) { program_->record(stream); }
+void DeepSeekV41GridStage::record(void *stream)
+{
+    if (params_.chunk) program_->record(stream, params_.chunk->sizing(device(), chunk_words_), role_);
+    else program_->record(stream);
+}
 
 deepseek41::GridResources DeepSeekV41GridStage::resources() const
 {

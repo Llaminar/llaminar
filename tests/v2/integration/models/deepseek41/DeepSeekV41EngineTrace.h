@@ -1,7 +1,7 @@
 /**
  * @file DeepSeekV41EngineTrace.h
- * @brief Test access to a DeepSeek-V4.1 runner: open the decode-only admission, feed single rows, move request state from one
- * participant to another, and record what every stage computed.
+ * @brief Test access to a DeepSeek-V4.1 runner: feed prompt rows, move request state from one participant to another, and record what
+ * every stage computed.
  *
  * None of this is reachable from a configuration, the command line or the environment.
  */
@@ -12,7 +12,7 @@
 #include "execution/runner/OrchestrationRunner.h"
 #include "kernels/IKVCache.h"
 #include "memory/BufferArena.h"
-#include "models/deepseek41/DeepSeekV41DecodeOnlyAdmission.h"
+#include "models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "tensors/Tensors.h"
 
 #include <cuda_runtime.h>
@@ -30,10 +30,10 @@ class OrchestrationRunnerResolvedAdmissionTestAccess
 {
 public:
     static IInferenceRunner &inference(IOrchestrationRunner &runner) { return *dynamic_cast<OrchestrationRunner &>(runner).runner_; }
-    /** @brief Compute one more row of the running request, as a prompt row. */
-    static void row(IOrchestrationRunner &runner, std::int32_t token)
+    /** @brief Compute more prompt rows of the running request; the logits of the last one are read next. */
+    static void rows(IOrchestrationRunner &runner, const std::int32_t *tokens, int count)
     {
-        if (!dynamic_cast<OrchestrationRunner &>(runner).forwardPrefillTokens(&token, 1, "one test row")) throw std::runtime_error(runner.lastError());
+        if (!dynamic_cast<OrchestrationRunner &>(runner).forwardPrefillTokens(tokens, count, "test rows")) throw std::runtime_error(runner.lastError());
     }
 };
 
@@ -69,6 +69,15 @@ struct DeviceGraphOrchestratorModelStateTestAccess
         }
         return state;
     }
+    /** @brief Blocks that every sized launch of the last chunk graph had, in graph order; 0 for one that did not run. Waits for the card. */
+    static std::vector<std::int32_t> chunkWords(IOrchestrationRunner &runner)
+    {
+        auto &tensor = dynamic_cast<TensorBase &>(*of(runner).arena_->getTensor(BufferId::DSV41_CHUNK_WORDS));
+        std::vector<std::int32_t> words(tensor.numel());
+        check(cudaMemcpy(words.data(), tensor.gpu_data_ptr(), words.size() * 4, cudaMemcpyDeviceToHost));
+        words.erase(words.begin(), words.begin() + DeepSeekV41ChunkWords::kBlocks);
+        return words;
+    }
     /** @brief Put a state into the running request of a GPU runner; the next row continues behind it. */
     static void put(IOrchestrationRunner &runner, const DeepSeekV41RequestState &state)
     {
@@ -91,13 +100,10 @@ struct DeviceGraphOrchestratorModelStateTestAccess
 
 namespace llaminar2::test
 {
-class DeepSeekV41DecodeOnlyScope
-{
-public:
-    DeepSeekV41DecodeOnlyScope() { DeepSeekV41DecodeOnlyAdmission::open_ = true; }
-    ~DeepSeekV41DecodeOnlyScope() { DeepSeekV41DecodeOnlyAdmission::open_ = false; }
-};
-/** @brief The last value of every operand of every V4.1 stage, by "stage/operand". GPU values are copied inside the captured graph. */
+/**
+ * @brief The last value of every operand of every V4.1 stage, by "stage/operand". GPU values are copied inside the captured graphs.
+ * @details The decode graph and the chunk graphs name their stages alike, so a card has a value for each extent that a graph gave an operand.
+ */
 class DeepSeekV41LaunchTrace
 {
 public:
@@ -110,27 +116,32 @@ public:
             const bool stream_stage = !o.stream && o.stage.find("_FFN") != std::string::npos;
             if (stream_stage && std::string(o.operand) == "streams") ++passes[o.stage];
             const auto key = (stream_stage ? o.stage + "_L" + std::to_string((passes[o.stage] - 1) % layers) : o.stage) + "/" + o.operand;
-            const auto bytes = o.rows * o.columns * 4;
+            const auto count = o.rows * o.columns;
             if (!values.contains(key)) order.push_back(key);
-            auto &v = values[key];
-            if (v.host.size() * 4 != bytes)
+            auto &sizes = values[key];
+            if (!o.stream) sizes.clear(); // The CPU runs one graph at a time; an old extent is an old value.
+            auto &v = sizes[count];
+            if (v.host.size() != count)
             {
-                v = {o.rows, o.columns, o.written, std::vector<float>(bytes / 4), v.device};
-                if (o.stream && cudaMalloc(&v.device, bytes) != cudaSuccess) throw std::runtime_error("trace memory");
+                v = {o.rows, o.columns, o.written, std::vector<float>(count), nullptr};
+                if (o.stream && cudaMalloc(&v.device, count * 4) != cudaSuccess) throw std::runtime_error("trace memory");
             }
-            if (!o.stream) std::memcpy(v.host.data(), o.address, bytes);
-            else if (cudaMemcpyAsync(v.device, o.address, bytes, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(o.stream)) != cudaSuccess) throw std::runtime_error("trace copy");
+            if (!o.stream) std::memcpy(v.host.data(), o.address, count * 4);
+            else if (cudaMemcpyAsync(v.device, o.address, count * 4, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(o.stream)) != cudaSuccess) throw std::runtime_error("trace copy");
         };
     }
     ~DeepSeekV41LaunchTrace() { DeepSeekV41LaunchObserver::observer_ = {}; }
     void download()
     {
-        for (auto &[key, v] : values)
-            if (v.device && cudaMemcpy(v.host.data(), v.device, v.host.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) throw std::runtime_error("trace download");
+        for (auto &[key, sizes] : values)
+            for (auto &[count, v] : sizes)
+                if (v.device && cudaMemcpy(v.host.data(), v.device, v.host.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) throw std::runtime_error("trace download");
     }
+    /** @brief Value of the chunk graphs, which have the largest extents, or of the decode graph. */
+    const Value &of(const std::string &key, bool chunk) const { return chunk ? values.at(key).rbegin()->second : values.at(key).begin()->second; }
     const int layers;
     std::vector<std::string> order;
-    std::map<std::string, Value> values;
+    std::map<std::string, std::map<std::size_t, Value>> values;
     std::map<std::string, int> passes;
 };
 } // namespace llaminar2::test

@@ -11,6 +11,7 @@
 #include "../../execution/local_execution/graph/GraphSchema.h"
 #include "../../memory/BufferId.h"
 #include "DeepSeekV41MemoryGeometry.h"
+#include "../../kernels/deepseek41/DeepSeekV41Grids.h"
 
 #include <cstddef>
 #include <span>
@@ -34,27 +35,48 @@ struct DeepSeekV41PreAttentionScratch
     static DeepSeekV41PreAttentionScratch resolve(const DeepSeekV41StateLayout &layout, int rows);
 };
 
-/** @brief Word offsets of the regions that a GPU grid needs for one decode row. No region outlives its grid. */
+/** @brief Scores of one shortlist pass of a GPU grid may take this much. A pass ends with a join of the whole grid, so it should hold many rows. */
+inline constexpr std::size_t kDeepSeekV41GridScoreBudgetBytes = std::size_t{256} << 20;
+/** @brief Word offsets of the regions that the GPU grids need for a chunk of rows. No region outlives its grid. */
 struct DeepSeekV41GridScratch
 {
+    int rows = 0;                         ///< Capacity of the chunk.
+    int scoreRows = 0, attentionRows = 0; ///< Rows of one shortlist pass and of one attention pass.
+    std::size_t scoreStride = 0, blockStride = 0;
     std::size_t mixes = 0;
     // Pre grid. The n-gram regions are dead before the regions behind them are written.
     std::size_t selection = 0, engramRows = 0, engramProjected = 0;
     std::size_t windowKV = 0, compressorKV = 0, compressorScore = 0, latent = 0, indexKey = 0, queryRank = 0, query = 0, indexQuery = 0, indexWeights = 0,
                 scores = 0, blockScores = 0, attentionWeights = 0, attended = 0, outputLow = 0;
     // Post grid.
-    std::size_t routerLogits = 0, experts = 0, inputCodes = 0, inputScales = 0, activationCodes = 0, activationScales = 0, sharedGate = 0, sharedUp = 0;
+    std::size_t routerLogits = 0, experts = 0, expertRows = 0, expertFirst = 0, routeOrder = 0, inputCodes = 0, inputScales = 0, activationCodes = 0, activationScales = 0,
+                sharedGate = 0, sharedUp = 0;
     std::size_t words = 0; ///< Extent of the whole root.
-    static DeepSeekV41GridScratch resolve(const DeepSeekV41StateLayout &layout);
+    /** @throws std::invalid_argument for non-positive rows; std::overflow_error for unrepresentable extents. */
+    static DeepSeekV41GridScratch resolve(const DeepSeekV41StateLayout &layout, int rows);
 };
-/** @brief Element offsets inside BufferId::DSV41_FFN_OUTPUT. */
+/** @brief Element offsets inside BufferId::DSV41_FFN_OUTPUT for a chunk of rows. */
 struct DeepSeekV41FFNOutput
 {
     std::size_t slots = 0, shared = 0, routeWeights = 0, routeIds = 0, elements = 0;
-    static DeepSeekV41FFNOutput resolve(const DeepSeekV41MemoryGeometry &geometry);
+    static DeepSeekV41FFNOutput resolve(const DeepSeekV41MemoryGeometry &geometry, int rows);
+};
+/**
+ * @brief Launches of a captured prompt chunk that the card sizes before every replay.
+ * @details Two grids per layer, the request and the arrival of the n-gram rows, and either the head read or the request for the next chunk.
+ */
+constexpr std::size_t deepSeekV41ChunkLaunches(std::size_t layers) noexcept { return 2 * layers + 3; }
+/** @brief Graphs of one prefill bucket: with the vocabulary head for the end of a prompt, and without it. */
+inline constexpr std::size_t kDeepSeekV41GraphsPerBucket = 2;
+/** @brief Words of BufferId::DSV41_CHUNK_WORDS. */
+struct DeepSeekV41ChunkWords
+{
+    static constexpr std::size_t kRowsAfter = 0, kAskedPosition = 1, kAskedRows = 2;
+    static constexpr std::size_t kBlocks = 4; ///< Blocks of every sized launch of the last chunk graph, in graph order; 0 for one that did not run.
+    static constexpr std::size_t kWords = kBlocks + deepseek41::IChunkSizing::kMaxLaunches;
 };
 
-/** @brief Which program computes the layers: the CPU stages for a chunk of rows, or the GPU grids for one row. */
+/** @brief Which program computes the layers: the CPU stages or the GPU grids. */
 enum class DeepSeekV41ArenaProgram : std::uint8_t { CPUStages, GPUGrids };
 
 /** @brief One registered buffer and its schema allocation contract. */

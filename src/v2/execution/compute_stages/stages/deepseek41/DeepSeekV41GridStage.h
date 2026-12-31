@@ -4,11 +4,13 @@
  *
  * The stage declares the arena regions and weights of its grid once. Device addresses are read when the executor prepares the
  * launch, outside graph capture; execute() then submits exactly one cooperative grid. A pre grid writes the streams of the previous
- * layer's FFN first, so no other launch lies between two grids of a card.
+ * layer's FFN first, so no other launch lies between two grids of a card. The grids of a prompt chunk get their sizes from one control
+ * launch in front of the first of them.
  */
 #pragma once
 
 #include "DeepSeekV41StageOperands.h"
+#include "../../../moe/ICUDANativeArrivalCaptureStage.h"
 #include "../../../../kernels/deepseek41/DeepSeekV41Grids.h"
 #include "../../../../models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "../../../../models/deepseek41/DeepSeekV41Config.h"
@@ -22,8 +24,35 @@ namespace llaminar2
 {
 class CapturedDeviceStorageLease;
 
+/** @brief What the stages of one prompt chunk graph share: the device words that describe the chunk, and the sizes of their launches. */
+class DeepSeekV41ChunkGraph
+{
+public:
+    /** @brief Device addresses that are stable for the life of the graph. */
+    struct Binding
+    {
+        int capacity = 0;                              ///< Rows of the graph.
+        const std::int32_t *tokens = nullptr, *positions = nullptr; ///< Of the chunk.
+        const std::int32_t *rows = nullptr;            ///< Its live rows; null when always @c capacity.
+        const std::int32_t *requestTokens = nullptr, *requestPosition = nullptr, *requestRows = nullptr; ///< Submitted prompt; null when the chunk is the whole of it.
+        int nextCapacity = 0;                          ///< Most rows of the chunk behind this one.
+        bool everyRow = false;                         ///< Every layer computes every row, for the logits of every position.
+    };
+    explicit DeepSeekV41ChunkGraph(const Binding &binding) : binding_(binding) {}
+    const Binding &binding() const noexcept { return binding_; }
+    /** @brief Take the next place among the sized launches; stages are made in the order in which they run. */
+    int reserve() noexcept { return launches_++; }
+    /** @brief The sizes of the launches, made at the first use outside capture. @param words Device address of BufferId::DSV41_CHUNK_WORDS. */
+    deepseek41::IChunkSizing &sizing(DeviceId device, std::int32_t *words);
+
+private:
+    Binding binding_;
+    int launches_ = 0;
+    std::shared_ptr<deepseek41::IChunkSizing> sizing_;
+};
+
 /** @brief Common sealing of the GPU stages: regions and weights become device addresses once, outside capture. */
-class DeepSeekV41DeviceStage : public DeepSeekV41Stage
+class DeepSeekV41DeviceStage : public DeepSeekV41Stage, public ICUDANativeArrivalCaptureStage
 {
 public:
     bool supportsBackend(ComputeBackendType backend) const override;
@@ -35,6 +64,8 @@ public:
     bool prepareGraphLaunch(IDeviceContext *context, void *stream) override;
     bool execute(IDeviceContext *context) override;
     void invalidateKernelDynamicState() override;
+    /** @return One launch whose size the card sets, in a chunk graph; none in decode. */
+    std::size_t cudaLiveArrivalSites() const noexcept override { return sized_ && device().is_cuda() ? 1u : 0u; }
     void resetSessionStatePreservingCapturedReplay() override {}
     void resetSessionStatePreservingLazyInitialization() override {}
     /** @brief State banks may stay zero before their first completed group. */
@@ -58,6 +89,8 @@ protected:
                     MatrixSource source = MatrixSource::Engine);
     /** @brief Bind the prepared FP32 rows of a mixer. */
     void bindMixerMatrix(const float *&slot, const DeepSeekV41PreparedMatrix &matrix, int inputs, const std::string &name);
+    /** @brief Join @p chunk: its words enter the capture identity and the card sizes this launch. @return the launch's role. */
+    int join(DeepSeekV41ChunkGraph &chunk);
     /** @brief Address of a value that another owner keeps for the life of the graph. */
     void borrow(const void *address, const char *name);
     /** @brief Build the launch from the sealed addresses. */
@@ -72,10 +105,10 @@ private:
     std::vector<std::function<void()>> seal_;
     std::vector<std::pair<const TensorBase *, std::shared_ptr<const CapturedDeviceStorageLease>>> leases_;
     std::deque<std::string> names_;
-    bool sealed_ = false;
+    bool sealed_ = false, sized_ = false;
 };
 
-/** @brief One cooperative grid. */
+/** @brief One cooperative grid for a decode step, or for a chunk of prompt rows. */
 class DeepSeekV41GridStage final : public DeepSeekV41DeviceStage
 {
 public:
@@ -111,6 +144,7 @@ public:
         std::shared_ptr<const DeepSeekV41Config> model;
         int contextTokens = 0;
         const std::int32_t *positions = nullptr; ///< Device address of the first live position, stable for the life of the graph.
+        std::shared_ptr<DeepSeekV41ChunkGraph> chunk; ///< The chunk graph of this stage; null in decode.
         Operation operation;
     };
     /** @throws std::invalid_argument for a geometry, a format, a role or an extent that no grid has. */
@@ -133,6 +167,8 @@ private:
     void bindCompressedKV(const PreAttention &operation);
     void bindPrologue(int previousLayer);
     void bindPostAttention(const PostAttention &operation);
+    /** @brief Rows of the grid. @param inputs @param queries Trailing positions that the last logits need, 0 for all. */
+    void bindExtents(deepseek41::LiveExtents &extents, int inputs, int queries);
     void bindMixer(deepseek41::GridMixer &slot, const DeepSeekV41MixerWeights<DeepSeekV41PreparedMatrix> &weights, const std::string &name, Access carried);
     std::string tensorName(int layer, const char *role) const { return "blk." + std::to_string(layer) + "." + role; }
 
@@ -140,6 +176,9 @@ private:
     DeepSeekV41StateLayout layout_;
     DeepSeekV41GridScratch scratch_;
     DeepSeekV41FFNOutput ffn_;
+    std::size_t rows_ = 1; ///< Capacity of the chunk.
+    int role_ = 0;         ///< Place among the sized launches of the chunk.
+    std::int32_t *chunk_words_ = nullptr;
     deepseek41::GridGeometry geometry_;
     deepseek41::PreGridArguments pre_;
     deepseek41::PostGridArguments post_;

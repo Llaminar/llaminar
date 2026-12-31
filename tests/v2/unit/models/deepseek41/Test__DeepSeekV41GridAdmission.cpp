@@ -126,7 +126,7 @@ TEST(DeepSeekV41GridAdmission, PreGridNamesWhatItsKindMissesOrCannotUse)
         change(a);
         EXPECT_REFUSED(text, admitPreGrid(a));
     };
-    refused(reuse(), [](auto &a) { a.extents.capacity = 4; }, "the decode grids compute one row, not 4");
+    refused(reuse(), [](auto &a) { a.extents.capacity = 4; }, "a decode step has exactly one row");
     refused(reuse(), [](auto &a) { a.extents.position = nullptr; }, "positions is not bound");
     refused(reuse(), [](auto &a) { a.extents.inputLimit = 5; a.extents.queryLimit = 6; }, "queries of a layer must be among its inputs");
     refused(reuse(), [](auto &a) { a.trunk += 1; }, "streams is not aligned to 16 bytes");
@@ -151,6 +151,7 @@ TEST(DeepSeekV41GridAdmission, PreGridNamesWhatItsKindMissesOrCannotUse)
         a.engram = matrix();
         a.engramRows = a.engramProjected = somewhere<float>();
         a.engramNative = somewhere<std::byte>();
+        a.engramNativeStride = 64;
         a.engramTable = MatrixFormat::Q8Blocks;
         a.engramWeight = somewhere<float>();
         a.extents.inputLimit = a.extents.queryLimit = 3;
@@ -171,6 +172,56 @@ TEST(DeepSeekV41GridAdmission, PostGridNamesWhatItMisses)
     refused([](auto &a) { a.routeScale = 0; }, "route scale and operand limits are invalid");
     refused([](auto &a) { a.extents.inputLimit = 4; a.extents.queryLimit = 3; }, "reads and writes the same rows");
     refused([](auto &a) { a.attention = nullptr; }, "attention output is not bound");
+}
+
+/** @brief A chunk needs scratch for whole passes and the sets of an expert's rows instead of the counters and descriptors of a decode step. */
+TEST(DeepSeekV41GridAdmission, ChunksNameWhatTheyMiss)
+{
+    const auto chunk = [](auto a) {
+        a.extents.capacity = 2048;
+        a.extents.chunk = true;
+        a.extents.rows = a.extents.rowsAfter = somewhere<std::int32_t>();
+        return a;
+    };
+    auto pre = chunk(select());
+    pre.selection = nullptr;
+    pre.scoreRows = 64;
+    pre.scoreStride = pre.poolRows;
+    pre.blockStride = 4;
+    EXPECT_EQ(refusal([&] { admitPreGrid(pre); }), "");
+    auto broken = pre;
+    broken.scoreStride = pre.poolRows - 1;
+    EXPECT_REFUSED("a chunk needs score scratch for whole rows", admitPreGrid(broken));
+    broken = pre;
+    broken.attentionRows = 0;
+    EXPECT_REFUSED("attention needs scratch for at least one row", admitPreGrid(broken));
+    auto ffn = chunk(post());
+    EXPECT_REFUSED("expert row sets is not bound", admitPostGrid(ffn));
+    ffn.experts = nullptr;
+    ffn.expertRows = somewhere<std::uint32_t>();
+    ffn.expertFirst = ffn.routeOrder = somewhere<std::int32_t>();
+    EXPECT_EQ(refusal([&] { admitPostGrid(ffn); }), "");
+    ffn.publishHistogram = true;
+    EXPECT_REFUSED("does not count its routes", admitPostGrid(ffn));
+}
+
+/** @brief A launch grows with its rows up to what the card keeps resident, and has no block without rows. */
+TEST(DeepSeekV41GridAdmission, LaunchesFollowTheLiveRows)
+{
+    constexpr LaunchWork work{.denseTiles = 10, .denseRows = 4, .rowTiles = 3, .resident = 264};
+    EXPECT_EQ(work.blocks(0), 0);
+    EXPECT_EQ(work.blocks(1), 10);
+    EXPECT_EQ(work.blocks(4), 12);
+    EXPECT_EQ(work.blocks(5), 20);
+    EXPECT_EQ(work.blocks(80), 240);
+    EXPECT_EQ(work.blocks(2048), 264);
+    static_assert(LaunchWork{.denseTiles = 1 << 20, .rowTiles = 1 << 20, .resident = 7}.blocks(1 << 20) == 7);
+    ChunkExtentWords words{.position = somewhere<std::int32_t>(), .rows = somewhere<std::int32_t>(), .capacity = 8, .nextCapacity = 8};
+    EXPECT_REFUSED("no backend sizes the launches of a chunk", (void)prepareChunkSizing(DeviceId::rocm(0), words));
+    words.requestRows = somewhere<std::int32_t>();
+    EXPECT_REFUSED("needs its first position and its length", (void)prepareChunkSizing(DeviceId::rocm(0), words));
+    words.requestPosition = somewhere<std::int32_t>();
+    EXPECT_REFUSED("the rows behind the chunk have no place", (void)prepareChunkSizing(DeviceId::rocm(0), words));
 }
 
 TEST(DeepSeekV41GridAdmission, BackendsWithoutGridsAreRefused)

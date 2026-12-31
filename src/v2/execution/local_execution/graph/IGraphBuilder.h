@@ -695,7 +695,8 @@ namespace llaminar2
          *
          * The caller promises that exactly these rows follow before anyone reads logits. 0 is always correct: the chunk then
          * computes everything that a continuation at its end needs. The value is graph identity, so the orchestrator
-         * passes it through IGraphBuilder::relevantPromptRowsAfter() first.
+         * passes it through IGraphBuilder::relevantPromptRowsAfter() first. On a GPU the exact number is a device word; here the
+         * graph only learns that rows follow.
          */
         int prompt_rows_after = 0;
         /**

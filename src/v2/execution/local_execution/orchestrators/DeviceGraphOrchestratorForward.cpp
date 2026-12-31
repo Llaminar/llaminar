@@ -2215,10 +2215,14 @@ namespace llaminar2
 
         std::vector<ForwardInput> chunk_inputs;
         chunk_inputs.reserve(chunk_bindings.size());
-        for (const auto &binding : chunk_bindings)
+        int rows_after = seq_len;
+        for (std::size_t index = 0; index < chunk_bindings.size(); ++index)
         {
+            const auto &binding = chunk_bindings[index];
             ForwardInput chunk_input = input;
             chunk_input.device_prefill_chunk = binding;
+            rows_after -= planned_chunks.chunks[index].real_count;
+            chunk_input.prompt_rows_after = graph_builder_ ? graph_builder_->relevantPromptRowsAfter(rows_after) : 0;
             // Shifted-MTP identity embeds the materializer's physical width.
             // Seal it through its existing authority too; copying the largest
             // bucket's predictor identity would miss the retained smaller graph.

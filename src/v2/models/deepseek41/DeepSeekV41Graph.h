@@ -21,14 +21,15 @@
 namespace llaminar2
 {
 class DeepSeekV41EngramLookup;
+class DeepSeekV41ChunkGraph;
 class PhysicalMemoryAuthority;
 namespace qwen4exp { class ImmutableLookupExecutionBoundary; }
 
-/** @brief Standalone graph builder of the deepseek41 GGUF architecture for one CPU participant. */
+/** @brief Standalone graph builder of the deepseek41 GGUF architecture for one participant, a CPU or a CUDA card. */
 class DeepSeekV41Graph final : public IGraphBuilder
 {
 public:
-    /** @throws std::invalid_argument without an authenticated directory or for any participant but one CPU. */
+    /** @throws std::invalid_argument without an authenticated directory or for any participant but one CPU or one CUDA card. */
     explicit DeepSeekV41Graph(const GraphConfig &config, std::shared_ptr<IMPIContext> mpi = nullptr);
     ~DeepSeekV41Graph() override;
 
@@ -110,12 +111,15 @@ private:
     int inputRows(int layer, int chunk) const;
     std::shared_ptr<const DeepSeekV41EngramLookup> engramLookup();
     DeepSeekV41ArenaProgram arenaProgram() const;
+    /** @brief Device words of the prompt chunk that @p input describes; null for a decode step. */
+    std::shared_ptr<DeepSeekV41ChunkGraph> chunkGraph(const ForwardInput &input) const;
     /** @brief Add the request of the n-gram rows before the first layer and their arrival before the first layer that reads them. */
     std::string addEngramExchange(ComputeGraph &graph, const ForwardInput &input, int layer, DeviceId device, const std::string &dependency);
 
     ParticipantGraphCore core_;
     MoERoutedFFNService moe_;
     std::shared_ptr<const DeepSeekV41EngramLookup> engram_; ///< Made for the first Engram layer, after the table is materialized.
+    std::shared_ptr<DeepSeekV41ChunkGraph> chunk_; ///< GPU prompt chunk whose graph is being built; its stages keep it.
     std::shared_ptr<PhysicalMemoryAuthority> memory_;
     std::shared_ptr<qwen4exp::ImmutableLookupExecutionBoundary> lookup_; ///< Made once, before the first graph of the card.
 };

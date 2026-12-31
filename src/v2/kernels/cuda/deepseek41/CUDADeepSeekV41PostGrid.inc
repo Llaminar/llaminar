@@ -17,7 +17,9 @@ template <class G> std::unique_ptr<const IGridProgram> postGridProgram(DeviceId 
     route[1] = denseTask(a.sharedGate, a.normalized, G::hidden, a.sharedGateRow, G::expertWidth);
     route[2] = denseTask(a.sharedUp, a.normalized, G::hidden, a.sharedUpRow, G::expertWidth);
     image.dense[static_cast<int>(PostWave::GateUp)][0] = denseTask(a.sharedDown, a.sharedGateRow, G::expertWidth, a.shared, G::hidden);
-    return std::make_unique<const CooperativeGrid<PostGridImage>>(device, &deepSeekV41PostGrid<G>, image);
+    const bool chunk = a.extents.chunk;
+    return std::make_unique<const CooperativeGrid<PostGridImage>>(device, chunk ? &deepSeekV41PostGrid<G, true> : &deepSeekV41PostGrid<G, false>, image,
+                                                                  LaunchWork{.denseTiles = widestDenseWave(image.dense), .denseRows = chunk ? kDenseRows<true> : 1, .rowTiles = kPostRowTiles<G>});
 }
 } // namespace
 } // namespace llaminar2::deepseek41::cuda_grid

@@ -9,27 +9,27 @@
 namespace llaminar2::deepseek41::cuda_grid
 {
 /** @brief The whole grid takes part. Routes are weighted once and added in route order, as in every expert fold of the engine. */
-template <class G> __device__ __forceinline__ void streamPrologueWave(const StreamPrologue &p, float *trunk, float *pre)
+template <class G> __device__ __forceinline__ void streamPrologueWave(const RowRange &rows, const StreamPrologue &p, float *trunk, float *pre)
 {
     if (p.embedding)
     {
-        for (unsigned c = blockIdx.x * kThreads + threadIdx.x; c < G::hidden; c += gridDim.x * kThreads)
-        {
-            const float value = p.embedding[c];
+        forRowTiles(rows, kElementTiles<G::hidden>, [&](int row, int tile) {
+            const int c = tile * static_cast<int>(kThreads) + static_cast<int>(freshThread());
+            if (c >= G::hidden) return;
+            const float value = atRow(p.embedding, row, G::hidden)[c];
+            float *const streams = atRow(trunk, row, kStreams * G::hidden);
 #pragma unroll
-            for (int j = 0; j < kStreams; ++j) trunk[j * G::hidden + c] = value;
-        }
-        if (blockIdx.x == 0 && threadIdx.x < kStreams) pre[threadIdx.x] = threadIdx.x == 0 ? 1.0f : 0.0f;
+            for (int j = 0; j < kStreams; ++j) streams[j * G::hidden + c] = value;
+            if (c < kStreams) atRow(pre, row, kStreams)[c] = c == 0 ? 1.0f : 0.0f;
+        });
         return;
     }
-    float weights[G::routes];
-#pragma unroll
-    for (int r = 0; r < G::routes; ++r) weights[r] = p.routeWeights[r];
-    writeStreamsWave<G::hidden>(trunk, p.post, p.comb, [&](int c) {
+    writeStreamsWave<G::hidden>(rows, trunk, p.post, p.comb, [&](int row, int c) {
+        const float *const weights = atRow(p.routeWeights, row, G::routes), *const slots = atRow(p.slots, row, G::routes * G::hidden);
         float routed = 0;
 #pragma unroll
-        for (int r = 0; r < G::routes; ++r) routed = moe_accumulate_rn(routed, moe_weight_route_rn(weights[r], p.slots[r * G::hidden + c]));
-        return __fadd_rn(routed, p.shared[c]);
+        for (int r = 0; r < G::routes; ++r) routed = moe_accumulate_rn(routed, moe_weight_route_rn(weights[r], slots[r * G::hidden + c]));
+        return __fadd_rn(routed, atRow(p.shared, row, G::hidden)[c]);
     });
 }
 } // namespace llaminar2::deepseek41::cuda_grid

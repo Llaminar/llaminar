@@ -7,6 +7,7 @@
 #pragma once
 
 #include "backends/BackendManager.h"
+#include "execution/moe/MoERuntimeTable.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
 #include "kernels/deepseek41/DeepSeekV41Grids.h"
@@ -137,6 +138,18 @@ public:
         for (auto &v : out) v = draw(random);
         return out;
     }
+    /** @brief Many random values, faster than normal(). */
+    std::vector<float> uniform(std::size_t count, float scale = 1)
+    {
+        std::uint64_t state = random();
+        std::vector<float> out(count);
+        for (auto &v : out)
+        {
+            state = state * 6364136223846793005ull + 1442695040888963407ull;
+            v = static_cast<float>(static_cast<std::int32_t>(state >> 32)) * 0x1p-31f * 1.7f * scale;
+        }
+        return out;
+    }
     template <class T> T *buffer(const std::string &name, std::size_t count)
     {
         auto &memory = buffers[name];
@@ -150,9 +163,9 @@ public:
         return out;
     }
     template <class T = float> std::vector<T> read(const std::string &name) const { return buffers.at(name)->read<T>(); }
-    void run(const IGridProgram &program)
+    void run(const IGridProgram &program, int rows = 1)
     {
-        program.record(stream);
+        program.record(stream, rows);
         cudaOk(cudaStreamSynchronize(stream));
     }
     /** @brief Bytes of every buffer, by name. */
@@ -234,6 +247,51 @@ public:
     std::mt19937 random;
     cudaStream_t stream = nullptr;
     std::map<std::string, std::shared_ptr<DeviceMemory>> buffers;
+};
+
+/** @brief Random MXFP4 matrix whose sums depend on their order. */
+inline std::shared_ptr<MXFP4Tensor> expertMatrix(std::mt19937 &random, int outputs, int inputs)
+{
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(outputs) * static_cast<std::size_t>(inputs) / MXFP4Block::BLOCK_SIZE * sizeof(MXFP4Block));
+    auto *const words = reinterpret_cast<std::uint32_t *>(raw.data());
+    for (std::size_t i = 0; i < raw.size() / 4; ++i) words[i] = random();
+    for (auto *block = reinterpret_cast<MXFP4Block *>(raw.data()), *end = block + raw.size() / sizeof(MXFP4Block); block != end; ++block)
+        block->e = static_cast<std::uint8_t>(118 + random() % 4);
+    return std::make_shared<MXFP4Tensor>(std::vector{static_cast<std::size_t>(outputs), static_cast<std::size_t>(inputs)}, raw);
+}
+
+/** @brief A placement table that holds every expert on this card. The experts share a few triples of matrices. */
+template <class G> struct ExpertBank
+{
+    static constexpr int kTriples = 6;
+    std::vector<std::shared_ptr<MXFP4Tensor>> sources; ///< Gate, Up and Down of every triple.
+    std::vector<GpuPreparedGemm> prepared;
+    DeviceMoELayerRuntime *runtime = nullptr;
+
+    explicit ExpertBank(GridFixture &f)
+    {
+        std::vector<TensorBase *> views;
+        for (int i = 0; i < kTriples; ++i)
+            for (const auto &[outputs, inputs] : {std::pair{G::expertWidth, G::hidden}, {G::expertWidth, G::hidden}, {G::hidden, G::expertWidth}})
+                views.push_back(sources.emplace_back(expertMatrix(f.random, outputs, inputs)).get());
+        prepared = makeGpuPreparedGemmBatch(views, DeviceId::cuda(0), "dsv41.grid.experts");
+        std::vector<DeviceNativeQuantisedMatrixDesc> descriptors(prepared.size());
+        for (std::size_t i = 0; i < prepared.size(); ++i)
+            if (!prepared[i].kernel->inspectPreparedNativeQuantisedMatrixDesc(descriptors[i])) throw std::runtime_error("no MXFP4 planes");
+        std::vector<DeviceMoELayerRuntime> host(1);
+        auto &table = host.front();
+        table.active_epoch = table.banks[0].epoch = 1;
+        table.expert_count = table.banks[0].expert_count = G::experts;
+        table.top_k = table.prefill_route_capacity = G::routes;
+        table.route_participant_ids = f.buffer<std::int32_t>("owners", G::routes);
+        for (int e = 0; e < G::experts; ++e)
+        {
+            const auto *triple = descriptors.data() + 3 * (e % kTriples);
+            table.banks[0].local_compute_mask[e] = table.banks[0].resident_participant_mask[e] = 1;
+            table.banks[0].experts[e] = {.gate = triple[0], .up = triple[1], .down = triple[2], .logical_expert_id = e, .owner_participant = 0, .local_slot = e};
+        }
+        runtime = f.upload("runtime", host);
+    }
 };
 
 /** @brief `|a - b| / |b|` over a whole vector. */

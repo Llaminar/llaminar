@@ -17,7 +17,7 @@ namespace llaminar2
      * as one graph shape. CPU keeps the historical full-context arena because
      * there is no GPU graph bucket pressure there.
      *
-     * @param chunks_on_cpu ModelCapabilities::cpu_prefill_in_chunks: a CPU participant then runs the same chunks.
+     * @param chunks_on_cpu ModelCapabilities::prefill_in_chunks: a CPU participant then runs the same chunks.
      */
     inline int resolveActivationBufferSeqLen(int max_seq_len, DeviceId device, bool chunks_on_cpu = false)
     {

@@ -45,6 +45,7 @@ const std::vector<DeepSeekV41BufferDeclaration> kGPUDeclarations = [] {
     // The card hashes, so it holds the token map and the received rows.
     all.push_back({BufferId::DSV41_TOKEN_MAP, {"dsv41_token_map", {"dsv41_vocab"}, "int32", BufferSemantic::InOut}});
     all.push_back({BufferId::DSV41_ENGRAM_NATIVE, {"dsv41_engram_native", {"dsv41_engram_native_words"}, "int32", BufferSemantic::Scratch}});
+    all.push_back({BufferId::DSV41_CHUNK_WORDS, {"dsv41_chunk_words", {"dsv41_chunk_word_count"}, "int32", BufferSemantic::InOut}});
     all.push_back({BufferId::DSV41_ENGRAM_LOOKUP_STATE, {"dsv41_engram_lookup_state", {"dsv41_engram_lookup_words"}, "int32", BufferSemantic::InOut}});
     return all;
 }();
@@ -65,13 +66,14 @@ std::vector<std::pair<std::string, std::size_t>> formulas(const DeepSeekV41Memor
         {"dsv41_carry_elements", layout.carryBankElements()},
         // The n-grams that end at the next token need the order - 1 tokens before it.
         {"dsv41_token_history", std::max<std::size_t>(1, g.engram_order - 1u)},
-        {"dsv41_scratch_words", grids ? DeepSeekV41GridScratch::resolve(layout).words : DeepSeekV41PreAttentionScratch::resolve(layout, rows).words},
+        {"dsv41_scratch_words", grids ? DeepSeekV41GridScratch::resolve(layout, rows).words : DeepSeekV41PreAttentionScratch::resolve(layout, rows).words},
     };
     if (grids)
     {
-        all.emplace_back("dsv41_ffn_output_elements", DeepSeekV41FFNOutput::resolve(g).elements);
+        all.emplace_back("dsv41_ffn_output_elements", DeepSeekV41FFNOutput::resolve(g, rows).elements);
         all.emplace_back("dsv41_vocab", g.vocab);
-        all.emplace_back("dsv41_engram_native_words", product(product(g.engram_layers.size(), g.engram_rows_per_layer), g.engram_row_bytes) / 4);
+        all.emplace_back("dsv41_engram_native_words", product(static_cast<std::size_t>(rows), product(product(g.engram_layers.size(), g.engram_rows_per_layer), g.engram_row_bytes) / 4));
+        all.emplace_back("dsv41_chunk_word_count", DeepSeekV41ChunkWords::kWords);
         all.emplace_back("dsv41_engram_lookup_words", sizeof(qwen4exp::ImmutableLookupDeviceState) / 4);
     }
     return all;
@@ -117,9 +119,11 @@ DeepSeekV41PreAttentionScratch DeepSeekV41PreAttentionScratch::resolve(const Dee
     return s;
 }
 
-DeepSeekV41GridScratch DeepSeekV41GridScratch::resolve(const DeepSeekV41StateLayout &layout)
+DeepSeekV41GridScratch DeepSeekV41GridScratch::resolve(const DeepSeekV41StateLayout &layout, int rows)
 {
+    if (rows <= 0) throw std::invalid_argument("DeepSeek-V4.1 grid scratch requires positive rows");
     const auto &g = layout.geometry();
+    const auto r = static_cast<std::size_t>(rows);
     constexpr std::size_t kLine = 16; // Vector loads need sixteen bytes; whole cache lines keep the regions apart.
     std::size_t end = 0, most = 0;
     const auto place = [&](std::size_t &offset, std::size_t extent) {
@@ -127,50 +131,57 @@ DeepSeekV41GridScratch DeepSeekV41GridScratch::resolve(const DeepSeekV41StateLay
         end = sum(end, product((extent + kLine - 1) / kLine, kLine));
         most = std::max(most, end);
     };
-    DeepSeekV41GridScratch s;
-    place(s.mixes, deepseek41::kMixOutputs + 1);
+    DeepSeekV41GridScratch s{.rows = rows};
+    for (std::size_t source = 0; source < layout.sources(); ++source) s.scoreStride = std::max(s.scoreStride, static_cast<std::size_t>(layout.poolRows(source)));
+    s.blockStride = s.scoreStride / g.candidate_block_size + 1;
+    constexpr std::size_t kMostPassRows = 512;
+    s.attentionRows = static_cast<int>(std::min(r, kMostPassRows));
+    s.scoreRows = static_cast<int>(std::clamp<std::size_t>(kDeepSeekV41GridScoreBudgetBytes / sizeof(float) / s.scoreStride, 1, std::min(r, kMostPassRows)));
+    place(s.mixes, product(r, deepseek41::kMixStride));
     const auto shared = end;
     place(s.selection, deepseek41::SelectionScratch::kWords);
     const auto afterStreams = end;
-    place(s.engramRows, product(g.engram_rows_per_layer, g.engram_row_elements));
-    place(s.engramProjected, product(kStreams + 1, g.hidden));
+    place(s.engramRows, product(r, product(g.engram_rows_per_layer, g.engram_row_elements)));
+    place(s.engramProjected, product(r, product(kStreams + 1, g.hidden)));
     end = afterStreams;
-    std::size_t entries = 0;
-    for (std::size_t source = 0; source < layout.sources(); ++source) entries = std::max(entries, static_cast<std::size_t>(layout.poolRows(source)));
-    place(s.windowKV, g.head_dim);
-    place(s.compressorKV, g.head_dim);
-    place(s.compressorScore, g.head_dim);
-    place(s.latent, g.head_dim);
-    place(s.indexKey, g.index_dim);
-    place(s.queryRank, g.q_rank);
-    place(s.query, product(g.heads, g.head_dim));
-    place(s.indexQuery, product(g.index_heads, g.index_dim));
-    place(s.indexWeights, g.index_heads);
-    place(s.scores, entries);
-    place(s.blockScores, entries / g.candidate_block_size + 1);
-    place(s.attentionWeights, product(g.heads, sum(g.window, g.index_topk)));
-    place(s.attended, product(g.heads, g.head_dim));
-    place(s.outputLow, product(g.output_groups, g.output_rank));
+    place(s.windowKV, product(r, g.head_dim));
+    place(s.compressorKV, product(r, g.head_dim));
+    place(s.compressorScore, product(r, g.head_dim));
+    place(s.latent, product(r, g.head_dim));
+    place(s.indexKey, product(r, g.index_dim));
+    place(s.queryRank, product(r, g.q_rank));
+    place(s.query, product(r, product(g.heads, g.head_dim)));
+    place(s.indexQuery, product(r, product(g.index_heads, g.index_dim)));
+    place(s.indexWeights, product(r, g.index_heads));
+    place(s.scores, product(static_cast<std::size_t>(s.scoreRows), s.scoreStride));
+    place(s.blockScores, product(static_cast<std::size_t>(s.scoreRows), s.blockStride));
+    place(s.attentionWeights, product(static_cast<std::size_t>(s.attentionRows), deepseek41::attentionWeightElements(static_cast<int>(g.heads), static_cast<int>(g.window), static_cast<int>(g.index_topk))));
+    place(s.attended, product(r, product(g.heads, g.head_dim)));
+    place(s.outputLow, product(r, product(g.output_groups, g.output_rank)));
     end = shared;
-    place(s.routerLogits, g.experts);
+    place(s.routerLogits, product(r, g.experts));
     place(s.experts, product(2, g.routes)); // Pointers.
-    place(s.inputCodes, g.hidden / 4);
-    place(s.inputScales, g.hidden / 32);
-    place(s.activationCodes, product(g.routes, g.expert_width) / 4);
-    place(s.activationScales, product(g.routes, g.expert_width) / 32);
-    place(s.sharedGate, g.expert_width);
-    place(s.sharedUp, g.expert_width);
+    place(s.expertRows, product(g.experts, static_cast<std::size_t>(deepseek41::expertRowWords(rows))));
+    place(s.expertFirst, product(2, g.experts + 1u));
+    place(s.routeOrder, product(r, g.routes));
+    place(s.inputCodes, product(r, g.hidden / 4));
+    place(s.inputScales, product(r, g.hidden / 32));
+    place(s.activationCodes, product(r, product(g.routes, g.expert_width) / 4));
+    place(s.activationScales, product(r, product(g.routes, g.expert_width) / 32));
+    place(s.sharedGate, product(r, g.expert_width));
+    place(s.sharedUp, product(r, g.expert_width));
     s.words = most;
     return s;
 }
 
-DeepSeekV41FFNOutput DeepSeekV41FFNOutput::resolve(const DeepSeekV41MemoryGeometry &g)
+DeepSeekV41FFNOutput DeepSeekV41FFNOutput::resolve(const DeepSeekV41MemoryGeometry &g, int rows)
 {
+    const auto r = static_cast<std::size_t>(rows);
     DeepSeekV41FFNOutput f;
-    f.shared = product(g.routes, g.hidden);
-    f.routeWeights = sum(f.shared, g.hidden);
-    f.routeIds = sum(f.routeWeights, g.routes);
-    f.elements = sum(f.routeIds, g.routes);
+    f.shared = product(r, product(g.routes, g.hidden));
+    f.routeWeights = sum(f.shared, product(r, g.hidden));
+    f.routeIds = sum(f.routeWeights, product(r, g.routes));
+    f.elements = sum(f.routeIds, product(r, g.routes));
     return f;
 }
 

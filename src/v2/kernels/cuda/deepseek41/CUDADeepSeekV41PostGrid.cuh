@@ -4,11 +4,11 @@
  *
  * It follows the wave scheme of the pre grid. Expert outputs leave the grid by route, unweighted; the next pre grid weights and folds
  * them, so that routes computed elsewhere can join there. Which matrices a route uses comes from the layer's placement table alone.
+ * A decode grid computes its few routes one by one, a chunk grid computes expert by expert.
  */
 #pragma once
 
-#include "CUDADeepSeekV41Tiles.cuh"
-#include "kernels/cuda/moe/CUDAResidentDecodePlanBody.cuh"
+#include "CUDADeepSeekV41ExpertRows.cuh"
 
 namespace llaminar2::deepseek41::cuda_grid
 {
@@ -19,7 +19,8 @@ enum class PostWave : int
     WriteAttention,
     Read,       ///< FFN input; mixer products beside it.
     Route,      ///< Router scores and shared Gate/Up; the mixer publishes; expert input codes.
-    Dispatch,   ///< Selection, weights, placement; shared SwiGLU.
+    Dispatch,   ///< Selection, weights, placement or row sets; shared SwiGLU.
+    Order,      ///< Chunk only: entries and tiles of every expert, then the rows in order.
     GateUp,     ///< Routed Gate/Up; shared Down.
     Down,
     Count
@@ -51,19 +52,35 @@ template <class G> struct PostScratch
             plan::DescriptorTile descriptors;
         } route;
         float partial[2][kWarps][32];
+        ExpertCounts<G> counts;
+        struct
+        {
+            plan::AcquiredBank held;
+            ExpertTileScratch tile;
+        } experts;
     };
 };
 
+/** @brief The placement query of this layer. Its route bank is the row of a decode step; a chunk takes only the acquired bank from it. */
+template <class G> __device__ __forceinline__ llaminar2::cuda::moe::ResidentDecodeRoutes placementRoutes(const PostGridArguments &a)
+{
+    return {.runtime = a.runtime, .ids = a.routeIds, .weights = a.routeWeights, .experts = G::experts, .topK = G::routes,
+            .ownership = RoutedExpertRowExecutionPolicy::FullyReplicatedLocal, .peer = llaminar2::cuda::moe::ResidentDecodePeer::DeviceOnly,
+            .publishHistogram = a.publishHistogram, .expectedFormat = DeviceMoEWeightFormat::NativeQuantised};
+}
 /**
- * @brief Select the routes of one row, publish their weights and look up who holds them; one block.
+ * @brief Select the routes of one row, publish their weights and look up who holds them, or enter the row into the sets; one block.
  * @details Score s = sqrt(softplus(logit)); the bias only takes part in the choice. Higher s + bias first, then the lower expert.
  */
-template <class G> __device__ __forceinline__ void dispatchTile(const PostGridArguments &a, PostScratch<G> &scratch)
+template <class G, bool Chunk> __device__ __forceinline__ void dispatchTile(const PostGridArguments &a, int row, PostScratch<G> &scratch)
 {
     auto &s = scratch.route;
+    const float *const logits = atRow(a.routerLogits, row, G::experts);
+    float *const ids = atRow(a.routeIds, row, G::routes), *const weights = atRow(a.routeWeights, row, G::routes);
+    __syncthreads(); // The previous tile of this block has left the shared memory.
     for (int e = static_cast<int>(threadIdx.x); e < G::experts; e += static_cast<int>(kThreads))
     {
-        const double logit = a.routerLogits[e];
+        const double logit = logits[e];
         s.score[e] = static_cast<float>(sqrt(logit > 20.0 ? logit : log1p(exp(logit))));
         s.key[e] = __fadd_rn(s.score[e], a.routerBias[e]);
     }
@@ -100,16 +117,15 @@ template <class G> __device__ __forceinline__ void dispatchTile(const PostGridAr
 #pragma unroll
             for (int r = 0; r < G::routes; ++r)
             {
-                a.routeIds[r] = static_cast<float>(s.chosen[r]);
-                a.routeWeights[r] = __fmul_rn(divide(s.score[s.chosen[r]], sum), a.routeScale);
+                ids[r] = static_cast<float>(s.chosen[r]);
+                weights[r] = __fmul_rn(divide(s.score[s.chosen[r]], sum), a.routeScale);
+                if constexpr (Chunk) atomicOr(atRow(a.expertRows, s.chosen[r], expertRowWords(a.extents.capacity)) + row / 32, 1u << row % 32);
             }
         }
     }
-    const llaminar2::cuda::moe::ResidentDecodeRoutes routes{
-        .runtime = a.runtime, .ids = a.routeIds, .weights = a.routeWeights, .experts = G::experts, .topK = G::routes,
-        .ownership = RoutedExpertRowExecutionPolicy::FullyReplicatedLocal, .peer = llaminar2::cuda::moe::ResidentDecodePeer::DeviceOnly,
-        .publishHistogram = a.publishHistogram, .expectedFormat = DeviceMoEWeightFormat::NativeQuantised};
     __syncthreads();
+    if constexpr (Chunk) return;
+    const auto routes = placementRoutes<G>(a);
     if (threadIdx.x == 0) s.held = plan::acquire(routes);
     __syncthreads();
     plan::publishWarps(routes, s.held, s.descriptors, [&](int route, const DeviceMoEExpertDescriptorView *expert, const auto &) { a.experts[route] = expert; });
@@ -119,12 +135,6 @@ template <class G> __device__ __forceinline__ void dispatchTile(const PostGridAr
 __device__ __forceinline__ const DeviceMoEExpertDescriptorView &routeExpert(const PostGridArguments &a, int route)
 {
     return *static_cast<const DeviceMoEExpertDescriptorView *>(a.experts[route]);
-}
-__device__ __forceinline__ void requireExpertMatrix(const DeviceNativeQuantisedMatrixDesc &m, int outputs, int inputs)
-{
-    if (m.codebook_id != kNativeQuantisedMXFP4Codebook || m.metadata_layout || m.n != outputs || m.k != inputs ||
-        ((reinterpret_cast<std::uintptr_t>(m.payload) | reinterpret_cast<std::uintptr_t>(m.scales)) & 15u))
-        __trap();
 }
 /** @brief Blocks of 32 inputs of one ordered partition: MoEProjectionNumericalContract. */
 struct PartitionRange
@@ -198,42 +208,82 @@ template <class G> __device__ __forceinline__ void downTile(const PostGridArgume
     __syncthreads();
 }
 
-template <class G> __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PostGrid(const __grid_constant__ PostGridImage image)
+/** @brief Tiles that one row has for itself in the widest wave of a post grid. */
+template <class G> inline constexpr int kPostRowTiles = G::routes * G::expertWidth / 32 > G::routes * G::hidden / 32 ? G::routes * G::expertWidth / 32 : G::routes * G::hidden / 32;
+template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PostGrid(const __grid_constant__ PostGridImage image)
 {
     const PostGridArguments &a = image.a;
     __shared__ PostScratch<G> scratch;
     auto grid = cooperative_groups::this_grid();
-    (void)decodePosition(a.extents);
+    const LiveSpan span = liveSpan<Chunk>(a.extents);
+    const RowRange rows{span.firstInput(), span.inputs};
+    const auto expertTiles = [&](int columnTiles, auto compute) {
+        __syncthreads(); // The dense tiles of this block have left the shared memory.
+        if (threadIdx.x == 0) scratch.experts.held = plan::acquire(placementRoutes<G>(a));
+        __syncthreads();
+        const int tiles = a.expertFirst[2 * G::experts + 1];
+        forBlockTiles(static_cast<unsigned>(tiles * columnTiles), [&](unsigned tile) {
+            compute(expertTile<G>(a, static_cast<int>(tile) / columnTiles), static_cast<int>(tile) % columnTiles);
+        });
+    };
 #pragma unroll 1
     for (int index = 0; index < kPostWaves; ++index)
     {
-        denseWave(image.dense[index], scratch.dense);
+        if (!Chunk && index == static_cast<int>(PostWave::Order)) continue;
+        denseWave<Chunk>(image.dense[index], scratch.dense, [&](RowSet) { return rows; });
         switch (static_cast<PostWave>(index))
         {
         case PostWave::WriteAttention:
-            writeStreamsWave<G::hidden>(a.trunk, a.attentionPost, a.attentionComb, [&](int c) { return a.attention[c]; });
+            writeStreamsWave<G::hidden>(rows, a.trunk, a.attentionPost, a.attentionComb, [&](int row, int c) { return atRow(a.attention, row, G::hidden)[c]; });
+            if constexpr (Chunk) clearExpertRowsWave<G>(a, span.rows);
             break;
         case PostWave::Read:
-            forBlockTiles(1 + kMixTiles, [&](unsigned tile) {
-                if (tile == 0) readStreamsTile<G::hidden>(a.trunk, a.mixer.pre, a.normGain, a.normEps, a.normalized, scratch.sums);
-                else mixProductTile<G::hidden>(a.mixer, a.trunk, a.normEps, tile - 1, scratch.mix.partial, scratch.mix.sums);
+            forRowTiles(rows, 1 + kMixTiles, [&](int row, int tile) {
+                const float *const trunk = atRow(a.trunk, row, kStreams * G::hidden);
+                if (tile == 0) readStreamsTile<G::hidden>(trunk, atRow(a.mixer.pre, row, kStreams), a.normGain, a.normEps, atRow(a.normalized, row, G::hidden), scratch.sums);
+                else mixProductTile<G::hidden>(mixerRow(a.mixer, row), trunk, a.normEps, tile - 1, scratch.mix.partial, scratch.mix.sums);
             });
             break;
         case PostWave::Route:
-            if (blockIdx.x == 0 && threadIdx.x < 32) mixPublishWarp(a.mixer, a.hcEps, a.sinkhornIters);
-            for (int b = static_cast<int>(blockIdx.x * kWarps + (threadIdx.x >> 5)); b < G::hidden / 32; b += static_cast<int>(gridDim.x * kWarps))
-                llaminar2::cuda::moe::publishExpertK32(a.normalized[32 * b + (threadIdx.x & 31u)], a.inputCodes + 32 * b, a.inputScales + b, static_cast<int>(threadIdx.x & 31u));
+            forRowWarps(rows, 1, [&](int row, int) { mixPublishWarp(mixerRow(a.mixer, row), a.hcEps, a.sinkhornIters); });
+            forRowWarps(rows, G::hidden / 32, [&](int row, int b) {
+                llaminar2::cuda::moe::publishExpertK32(atRow(a.normalized, row, G::hidden)[32 * b + (threadIdx.x & 31u)], atRow(a.inputCodes, row, G::hidden) + 32 * b,
+                                                      atRow(a.inputScales, row, G::hidden / 32) + b, static_cast<int>(threadIdx.x & 31u));
+            });
             break;
         case PostWave::Dispatch:
-            if (blockIdx.x == 0) dispatchTile<G>(a, scratch);
-            for (int c = static_cast<int>(blockIdx.x * kThreads + threadIdx.x); c < G::expertWidth; c += static_cast<int>(gridDim.x * kThreads))
-                a.sharedGateRow[c] = llaminar2::device_swiglu_contract::swigluValue(a.sharedGateRow[c], a.sharedUpRow[c], a.sharedLimit);
+            forRowTiles(rows, 1, [&](int row, int) { dispatchTile<G, Chunk>(a, row, scratch); });
+            forRowTiles(rows, kElementTiles<G::expertWidth>, [&](int row, int tile) {
+                const int c = tile * static_cast<int>(kThreads) + static_cast<int>(freshThread());
+                if (c >= G::expertWidth) return;
+                float &gate = atRow(a.sharedGateRow, row, G::expertWidth)[c];
+                gate = llaminar2::device_swiglu_contract::swigluValue(gate, atRow(a.sharedUpRow, row, G::expertWidth)[c], a.sharedLimit);
+            });
+            break;
+        case PostWave::Order:
+            if constexpr (Chunk)
+            {
+                __syncthreads();
+                if (blockIdx.x == 0) orderExpertsTile<G>(a, span.rows, scratch.counts);
+                grid.sync();
+                for (int e = static_cast<int>(blockIdx.x * kWarps + (threadIdx.x >> 5)); e < G::experts; e += static_cast<int>(gridDim.x * kWarps)) listExpertRowsWarp<G>(a, span.rows, e);
+            }
             break;
         case PostWave::GateUp:
-            __syncthreads(); // The dense tiles of this block have left the shared memory.
-            forBlockTiles(G::routes * G::expertWidth / 32, [&](unsigned tile) { gateUpTile<G>(a, tile, scratch.partial); });
+            if constexpr (Chunk)
+                expertTiles(G::expertWidth / 32, [&](const ExpertTile &tile, int column) { expertGateUpTile<G>(a, scratch.experts.held, tile, column * 32, scratch.experts.tile); });
+            else
+            {
+                __syncthreads(); // The dense tiles of this block have left the shared memory.
+                forBlockTiles(G::routes * G::expertWidth / 32, [&](unsigned tile) { gateUpTile<G>(a, tile, scratch.partial); });
+            }
             break;
-        case PostWave::Down: forBlockTiles(G::routes * G::hidden / 32, [&](unsigned tile) { downTile<G>(a, tile, scratch.partial); }); break;
+        case PostWave::Down:
+            if constexpr (Chunk)
+                expertTiles(G::hidden / kExpertTileColumns,
+                            [&](const ExpertTile &tile, int column) { expertDownTile<G>(a, scratch.experts.held, tile, column * kExpertTileColumns, scratch.experts.tile); });
+            else forBlockTiles(G::routes * G::hidden / 32, [&](unsigned tile) { downTile<G>(a, tile, scratch.partial); });
+            break;
         default: break;
         }
         grid.sync();
