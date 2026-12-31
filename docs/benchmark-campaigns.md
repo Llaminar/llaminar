@@ -100,7 +100,10 @@ Each cell atomically publishes `<cell-id>.json` using the existing
 - the typed `training_scope`, including verifier-width policy, actual TP/PP,
   retained capacity, model geometry and hardware architecture pair;
 - `runtime_configuration` and `runtime_configuration_sha256`, preserving the
-  resolved immutable startup policy separately from effective request fields.
+  resolved immutable startup policy separately from effective request fields;
+- `launch_configuration`, the input of the campaign process. `--config` accepts
+  it, but it names this campaign, whose output directory must not exist yet.
+  Pass `--benchmark-campaign` with a new document to run the cells again.
 
 `config.sampling` retains the complete cohort. Its MTP execution fields reflect
 the current request, while `mtp_graph_capacity_draft_tokens` retains the

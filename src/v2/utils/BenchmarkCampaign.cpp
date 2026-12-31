@@ -258,7 +258,7 @@ PreparedBenchmarkCampaign prepareBenchmarkCampaign(const OrchestrationConfig &co
 }
 
 BenchmarkCampaignOutcome runBenchmarkCampaign(const PreparedBenchmarkCampaign &campaign,
-    IOrchestrationRunner &runner, BenchmarkRunner &benchmark)
+    IOrchestrationRunner &runner, BenchmarkRunner &benchmark, const OrchestrationConfig *launch_config)
 {
     BenchmarkCampaignOutcome outcome;
     const auto &config = campaign.configuration();
@@ -324,7 +324,7 @@ BenchmarkCampaignOutcome runBenchmarkCampaign(const PreparedBenchmarkCampaign &c
             result.prompt_bytes = prompt.input.prompt().text.size();
             result.prompt_sha256 = prompt.input.prompt().sha256;
             result.prompt_token_ids = prompt.input.tokenIds();
-            auto document = Json::parse(benchmarkResultToJsonString(result, &request));
+            auto document = Json::parse(benchmarkResultToJsonString(result, &request, launch_config));
             document["campaign"] = {{"schema", "llaminar.benchmark-campaign.v1"},
                 {"document_sha256", campaign.documentDigest()}, {"prompt_id", prompt.id},
                 {"partition", prompt.partition}, {"cell_id", cell.id}, {"cell_index", index}};

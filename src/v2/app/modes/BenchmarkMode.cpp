@@ -9,6 +9,8 @@
  * The orchestration runner owns model preparation and topology-resolved runtime
  * defaults. This mode drives the requested workload and exports that resolved
  * configuration without adding benchmark-only calibration or device policy.
+ * Reports also carry the launch configuration, which `--config` accepts to
+ * repeat the run.
  */
 
 #include "app/modes/BenchmarkMode.h"
@@ -186,7 +188,7 @@ namespace llaminar2
             resolved.benchmark_campaign_path = ctx.config.benchmark_campaign_path;
             resolved.benchmark_mode = true;
             const auto campaign = prepareBenchmarkCampaign(resolved, benchmark);
-            const auto outcome = runBenchmarkCampaign(campaign, *runner, benchmark);
+            const auto outcome = runBenchmarkCampaign(campaign, *runner, benchmark, &ctx.launch_config);
             if (!outcome.success) LOG_ERROR("Benchmark campaign failed: " << outcome.failure_reason);
             return shutdownAndReturn(outcome.success, outcome.failure_reason);
         }
@@ -207,14 +209,14 @@ namespace llaminar2
             // raw CLI intent cannot attest which hardware defaults ran.
             if (isObservedFixedNativePipeline(runner->config()))
             {
-                auto document=nlohmann::json::parse(benchmarkResultToJsonString(result,&runner->config()));
+                auto document=nlohmann::json::parse(benchmarkResultToJsonString(result,&runner->config(),&ctx.launch_config));
                 document["observed_pipeline_binding"]=observeFixedNativePipelineBinding(*runner,*ctx.mpi_ctx);
                 if (PerfStatsCollector::isDomainEnabled("immutable_lookup"))
                     document["fixed_native_pipeline_terminal"]=observeFixedNativePipelineTerminal(*runner);
                 json_out << document.dump() << '\n';
             }
             else
-                json_out << benchmarkResultToJsonString(result, &runner->config()) << '\n';
+                json_out << benchmarkResultToJsonString(result, &runner->config(), &ctx.launch_config) << '\n';
             if (!json_out)
             {
                 LOG_ERROR("Failed to write benchmark JSON output path: "

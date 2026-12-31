@@ -1026,7 +1026,8 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
 
     std::string benchmarkResultToJsonString(
         const BenchmarkResult &result,
-        const OrchestrationConfig *config)
+        const OrchestrationConfig *config,
+        const OrchestrationConfig *launch_config)
     {
         const auto &state = result.prefix_state;
 
@@ -1170,6 +1171,9 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             doc["prompt"]["token_ids"] = result.prompt_token_ids;
         if (!result.prompt_file_path.empty())
             doc["prompt"]["file_path"] = result.prompt_file_path;
+
+        if (launch_config)
+            doc["launch_configuration"] = nlohmann::json::parse(serializeOrchestrationConfig(*launch_config));
 
         if (config)
         {
