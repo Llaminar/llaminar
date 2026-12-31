@@ -159,6 +159,14 @@ struct ModelCapabilities
      * room for it fails; the memory-mapped table is used only when it is asked for.
      */
     bool automatic_row_table_in_ram = false;
+    /** @brief The graph reads the n-gram table from RAM or a mapped file only: no cached tier, no VRAM copy. */
+    bool row_table_whole_on_host = false;
+    /** @brief Admission diagnostic for another n-gram storage mode. */
+    std::string_view row_table_storage_message{};
+    /** @brief Whether routed experts may stay on an SSD behind a RAM cache (`--moe-expert-storage ssd`). */
+    bool routed_expert_ssd_storage = true;
+    /** @brief Admission diagnostic for SSD-backed routed experts. */
+    std::string_view routed_expert_storage_message{};
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -293,6 +301,10 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.prefix_archive_message = "DeepSeek V4.1: the prefix cache is not implemented; add --no-prefix-cache";
         caps.learned_mtp = false;
         caps.automatic_row_table_in_ram = true;
+        caps.row_table_whole_on_host = true;
+        caps.row_table_storage_message = "DeepSeek V4.1: only --ngram-storage ram and mmap are implemented for the Engram table";
+        caps.routed_expert_ssd_storage = false;
+        caps.routed_expert_storage_message = "DeepSeek V4.1: SSD-backed routed experts are not implemented; remove --moe-expert-storage ssd";
         caps.cpu_prefill_in_chunks = true;
         caps.learned_mtp_message = "DeepSeek V4.1: speculative decoding is not implemented; remove --mtp";
         caps.predictor_pairing = ModelPredictorPairing::None;

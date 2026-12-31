@@ -151,6 +151,7 @@ TEST(DeepSeekV41ModelContract, AdmitsOneCPUParticipantAndNamesEveryOtherRequest)
     static_assert(caps.single_participant_only && !caps.pipeline_parallel && !caps.learned_mtp);
     static_assert(!caps.dspark.any() && !caps.nextn.any() && !caps.prompt_images.any());
     static_assert(!caps.packed_cpu_kv && !caps.paged_gpu_kv && !caps.paged_gpu_group && !caps.paged_gpu_predictor);
+    static_assert(modelCapabilitiesOf("qwen4exp").routed_expert_ssd_storage && !modelCapabilitiesOf("qwen4exp").row_table_whole_on_host);
     static_assert(!modelCapabilitiesOf("qwen35moe").single_participant_only && !modelCapabilitiesOf(kDeepSeekV4Architecture).single_participant_only);
     const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture()), 10);
     ExecutionPlanBuilder builder;
@@ -165,6 +166,10 @@ TEST(DeepSeekV41ModelContract, AdmitsOneCPUParticipantAndNamesEveryOtherRequest)
     };
     EXPECT_EQ(verdict({"--device", "cpu:0"}), "");
     EXPECT_EQ(verdict({"--device", "cpu:0", "--prefix-cache-storage", "ram"}), caps.prefix_archive_message);
+    EXPECT_EQ(verdict({"--device", "cpu:0", "--moe-expert-storage", "resident"}), "");
+    EXPECT_EQ(verdict({"--device", "cpu:0", "--moe-expert-storage", "ssd"}), caps.routed_expert_storage_message);
+    EXPECT_EQ(verdict({"--device", "cpu:0", "--ngram-storage", "vram"}), caps.row_table_storage_message);
+    EXPECT_EQ(verdict({"--device", "cpu:0", "--ngram-storage", "host-adaptive-ram-ssd", "--ngram-cache-max-rows", "1024", "--ngram-cache-bytes", "1048576"}), caps.row_table_storage_message);
     EXPECT_EQ(verdict({"--device", "cuda:0"}), caps.unsupported_backend_message);
     EXPECT_EQ(verdict({"--device", "rocm:0"}), caps.unsupported_backend_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--mmproj", "/nonexistent.gguf"}), caps.prompt_images_message);

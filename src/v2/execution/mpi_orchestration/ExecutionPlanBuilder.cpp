@@ -548,6 +548,14 @@ namespace llaminar2
             for (auto &plan : plans)
                 if (auto &storage = plan.runtime.ngram_table_policy.storage; storage == ImmutableRowStoragePreference::Automatic)
                     storage = ImmutableRowStoragePreference::RAM;
+        for (const auto &plan : plans)
+        {
+            const auto storage = plan.runtime.ngram_table_policy.storage;
+            if (caps.row_table_whole_on_host && storage != ImmutableRowStoragePreference::RAM && storage != ImmutableRowStoragePreference::MemoryMapped)
+                throw std::invalid_argument(std::string(caps.row_table_storage_message));
+            if (!caps.routed_expert_ssd_storage && plan.runtime.moe_expert_storage_policy.enabled())
+                throw std::invalid_argument(std::string(caps.routed_expert_storage_message));
+        }
         if (!caps.prefix_archive && config.prefix_cache.enabled) throw std::invalid_argument(std::string(caps.prefix_archive_message));
         if (caps.single_participant_only)
         {
