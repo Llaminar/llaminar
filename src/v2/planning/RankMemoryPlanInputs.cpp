@@ -24,6 +24,7 @@
 #include "planning/PlanningObservedResource.h"
 #include "planning/RankMemoryPlanInputs.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
 #include "backends/NativeContextPreparation.h"
@@ -744,22 +745,42 @@ namespace llaminar2
                 device,
                 request.plan.weight_shard.shard_index,
                 request.plan.weight_shard.total_shards);
-            if (request.plan.usesGlobalTP() && cfg.total_shards > 1 &&
-                !profile.deepseek_v4 &&
-                profile.n_heads > 0 && profile.n_kv_heads > 0 &&
-                profile.d_ff > 0 && profile.vocab_size > 0)
+            if (request.plan.usesGlobalTP() && cfg.total_shards > 1)
             {
-                std::vector<DeviceId> devices(
-                    static_cast<size_t>(cfg.total_shards), device);
-                const auto assignment = TensorParallelConfig::equalSplit(
-                    cfg.total_shards,
-                    profile.n_heads,
-                    profile.n_kv_heads,
-                    profile.d_ff,
-                    profile.vocab_size,
-                    devices);
-                cfg.bindTensorParallelAssignment(
-                    assignment.forRank(cfg.shard_index));
+                if (profile.deepseek_v4)
+                {
+                    if (const auto &retained = request.plan.runtime.retained_local_tp_assignment;
+                        retained && retained->worldSize() == cfg.total_shards)
+                    {
+                        cfg.bindTensorParallelAssignment(retained->forRank(cfg.shard_index));
+                    }
+                    else
+                    {
+                        std::vector<DeviceId> devices(
+                            static_cast<size_t>(cfg.total_shards), device);
+                        auto assignment = DeepSeekV4TensorParallelGeometry::partition(
+                                *profile.deepseek_v4, cfg.total_shards)
+                            .bindParticipants(devices, profile.d_ff, profile.vocab_size);
+                        if (originalSharedExpertTPGeometry(profile, request.plan.runtime.mtp).has_value())
+                            assignment = bindOriginalSharedExpertTP(profile, request.plan.runtime.mtp, assignment);
+                        cfg.bindTensorParallelAssignment(assignment.forRank(cfg.shard_index));
+                    }
+                }
+                else if (profile.n_heads > 0 && profile.n_kv_heads > 0 &&
+                         profile.d_ff > 0 && profile.vocab_size > 0)
+                {
+                    std::vector<DeviceId> devices(
+                        static_cast<size_t>(cfg.total_shards), device);
+                    const auto assignment = TensorParallelConfig::equalSplit(
+                        cfg.total_shards,
+                        profile.n_heads,
+                        profile.n_kv_heads,
+                        profile.d_ff,
+                        profile.vocab_size,
+                        devices);
+                    cfg.bindTensorParallelAssignment(
+                        assignment.forRank(cfg.shard_index));
+                }
             }
             if (device.is_cuda() && profile.flash_next.has_value() &&
                 cfg.total_shards == 1 && !request.plan.usesLocalTP() &&

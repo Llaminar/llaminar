@@ -1015,7 +1015,8 @@ TEST(AutomaticOrchestrationCandidates, RemoteCPUOverlaysRebaseEveryOwnerAndPrese
             config.max_seq_len = 8192;
             config.prefill_max_bucket_size = 512;
             const auto proposals = candidates(config, inventory, true);
-            int witnesses = 0;
+            int gpu_witnesses = 0;
+            int cpu_witnesses = 0;
             for (const auto &proposal : proposals)
             {
                 const auto &overlay = *proposal.config.moe_routed_expert_plan;
@@ -1024,7 +1025,10 @@ TEST(AutomaticOrchestrationCandidates, RemoteCPUOverlaysRebaseEveryOwnerAndPrese
                     std::any_of(cpu.participants.begin(), cpu.participants.end(), [&](const auto &device) {
                         return device.hostname == inventory.ranks[remote_count].hostname;
                     })) continue;
-                ++witnesses;
+                if (overlay.domains[0].participants.front().device_type == backend)
+                    ++gpu_witnesses;
+                else if (overlay.domains[0].participants.front().isCPU())
+                    ++cpu_witnesses;
                 EXPECT_EQ(proposal.membership.discoveryRanks().front(), remote_count);
                 for (int index = 0; index < remote_count; ++index)
                 {
@@ -1047,7 +1051,8 @@ TEST(AutomaticOrchestrationCandidates, RemoteCPUOverlaysRebaseEveryOwnerAndPrese
                 EXPECT_EQ(proposal.config.prefill_max_bucket_size, 512);
                 compile(proposal, true);
             }
-            EXPECT_EQ(witnesses, 1);
+            EXPECT_EQ(gpu_witnesses, 1);
+            EXPECT_EQ(cpu_witnesses, 1);
             EXPECT_FALSE(config.moe_routed_expert_plan);
             EXPECT_TRUE(config.domain_definitions.empty());
         }

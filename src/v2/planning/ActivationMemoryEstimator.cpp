@@ -420,8 +420,10 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
     {
         if (geometry.context_tokens <= 0)
             throw std::invalid_argument("DeepSeek-V4 activation admission requires explicit runtime context capacity");
+        const int last_layer = geometry.last_layer >= 0 ? geometry.last_layer : profile.mainLayerCount() - 1;
+        const auto dsv4_slice = profile.deepseek_v4->slice(geometry.first_layer, last_layer);
         applyDeepSeekV4BufferLayout(schema,
-            deepSeekV4PromptImageLayout(profile.deepseek_v4->image_bank_rows != 0, geometry.total_shards,
+            deepSeekV4PromptImageLayout(dsv4_slice.image_bank_rows != 0, geometry.total_shards,
                 promptEmbeddingPublication(geometry)),
             coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, device));
         bindDeepSeekV4ResidentRoots(schema, geometry.routed_projection_workspace);
@@ -431,15 +433,15 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
             if (!assignment || assignment->device != device || assignment->local_rank != geometry.shard_index ||
                 assignment->head_count != geometry.local_n_heads || assignment->kv_head_count != geometry.local_n_kv_heads)
                 throw std::invalid_argument("DeepSeek-V4 arena admission requires its original TP participant");
-            const auto layout = profile.deepseek_v4->withIndexerStorage(geometry.indexer_storage);
+            const auto layout = dsv4_slice.withIndexerStorage(geometry.indexer_storage);
             const auto partition = DeepSeekV4TensorParallelGeometry::partition(layout, geometry.total_shards);
             applyDeepSeekV4BufferGeometry(resolver, layout, resolver.seq_len, deepSeekV4BankContext(geometry.paged_serving_state, geometry.context_tokens),
                                          partition.shardForAssignment(*assignment));
         }
         else
-            applyDeepSeekV4BufferGeometry(resolver, *profile.deepseek_v4, resolver.seq_len,
+            applyDeepSeekV4BufferGeometry(resolver, dsv4_slice, resolver.seq_len,
                 deepSeekV4BankContext(geometry.paged_serving_state, geometry.context_tokens));
-        applyDeepSeekV4RequestContext(resolver, *profile.deepseek_v4, resolver.seq_len, geometry.context_tokens);
+        applyDeepSeekV4RequestContext(resolver, dsv4_slice, resolver.seq_len, geometry.context_tokens);
     }
     const bool retained_mtp = geometry.retained_mtp_candidate_rows > 0;
     auto layout = GraphArenaStorageLayout::resolve(schema, resolver, {
@@ -825,9 +827,11 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
         static_cast<size_t>(geometry.resident_graph_rows), "DeepSeek-V4 flattened graph rows"));
     // The declared roots must be exactly the inventory admission prices
     // elsewhere (deepSeekV4ArenaExtensionBytes minus the widened trunk).
+    const int last_layer = geometry.last_layer >= 0 ? geometry.last_layer : profile.mainLayerCount() - 1;
+    const auto dsv4_slice = profile.deepseek_v4->slice(geometry.first_layer, last_layer);
     const std::size_t trunk = checkedMultiply(2u * static_cast<size_t>(rows),
-        checkedMultiply(profile.deepseek_v4->hc - 1u, profile.deepseek_v4->hidden, "trunk"), "trunk") * sizeof(float);
-    const auto banks = profile.deepseek_v4->withIndexerStorage(geometry.indexer_storage);
+        checkedMultiply(dsv4_slice.hc - 1u, dsv4_slice.hidden, "trunk"), "trunk") * sizeof(float);
+    const auto banks = dsv4_slice.withIndexerStorage(geometry.indexer_storage);
     const auto partition = DeepSeekV4TensorParallelGeometry::partition(banks, geometry.total_shards);
     // A serving session keeps its pools in pages, so those of the arena have their smallest size.
     const std::size_t in_pages = deepSeekV4PersistentPoolBytes(banks, geometry.context_tokens) -

@@ -548,8 +548,8 @@ TEST(MoEOverlayPlacementTargets, GlobalCrossHostCohortAllowsSameLocalNUMANodeWhi
     // Global cross-host scope permits distinct ranks on different hosts both using numa_node=0.
     const auto global = MoEExpertShardCohort::checked(source, 8, cross_host, intervals, /*allow_cross_host_numa=*/true);
     EXPECT_EQ(global.participants().size(), 2u);
-    EXPECT_EQ(global.participants()[0].device.hostname, "host-a");
-    EXPECT_EQ(global.participants()[1].device.hostname, "host-b");
+    EXPECT_EQ(global.participants()[0].address.hostname, "host-a");
+    EXPECT_EQ(global.participants()[1].address.hostname, "host-b");
 
     // Duplicate (hostname, numa_node) on the same host must still be rejected even when allow_cross_host_numa=true.
     std::vector<MoEExpertShardCohort::Participant> same_host_dup{

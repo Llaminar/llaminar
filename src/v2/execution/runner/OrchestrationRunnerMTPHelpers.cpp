@@ -42,7 +42,7 @@ namespace llaminar2
     std::string OrchestrationRunner::mtpDecodeHardFailureReason() const
     {
         const MTPRuntimeConfig mtp = activeMTPRequestConfig();
-        if (!mtp.enabled || !runner_)
+        if (!mtp.enabled || !runner_ || !runner_->mtpDecodeUnsupportedReason().empty())
             return {};
 
         if (!active_sampling_params_.is_greedy() &&

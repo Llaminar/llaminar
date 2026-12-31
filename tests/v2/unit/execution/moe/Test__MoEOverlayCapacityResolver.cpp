@@ -4775,4 +4775,53 @@ TEST(Test__MoEOverlayCapacityResolver, OriginalPhysicalPeerChoiceAdmissionContra
     EXPECT_THROW(requireOriginalMoEOverlayGpuDemand(&admitted,actual,2,query),std::runtime_error);
     EXPECT_FALSE(originalMoEOverlayDirectedPeerAccess(inventory,b,a).has_value());
 }
+
+/** @test Greedy preferred-tier CPU auto-fill reserves OS headroom (>= 512 MiB / 10%) so swapless hosts do not OOM during rebalancing. */
+TEST(Test__MoEOverlayCapacityResolver, CPUPreferredTierAutoFillReservesOSHeadroom)
+{
+    // Use realistic projection sizes so each expert costs ~100 MiB and a 10 GiB Tier-0 host
+    // must spill into Tier-1 with >= 1 GiB (10%) OS headroom left free on Tier-0.
+    MoEOverlayLayerWeightManifest big_layer;
+    big_layer.layer_idx = 0;
+    big_layer.projections = {{
+        projection(ExpertTierWeightProjection::Gate, 4096, 8192, native_quantised_formats::Q8_0),
+        projection(ExpertTierWeightProjection::Up,   4096, 8192, native_quantised_formats::Q8_0),
+        projection(ExpertTierWeightProjection::Down, 8192, 4096, native_quantised_formats::Q8_0),
+    }};
+    const std::vector<MoEOverlayLayerWeightManifest> model_manifest{big_layer};
+    const auto footprints = MoEOverlayCapacityResolver::preparedFootprints(model_manifest);
+    ASSERT_EQ(footprints.size(), 1u);
+    const std::size_t expert_bytes = footprints.front().cpu_live_bytes;
+    ASSERT_GT(expert_bytes, 64ULL << 20);
+
+    constexpr std::size_t kTier0Budget = 10ULL << 30; // 10 GiB -> 10% = 1 GiB OS headroom
+    constexpr std::size_t kTier1Budget = 64ULL << 30; // 64 GiB fallback
+    constexpr std::size_t kExpectedHeadroom = 1ULL << 30;
+    const int total_experts = static_cast<int>(kTier0Budget / expert_bytes) + 16;
+
+    MoEOverlayCapacityResolverInput input;
+    input.num_experts = total_experts;
+    input.layer_weight_manifest = model_manifest;
+    input.physical_budgets = {
+        physicalBudget("cpu-tier0", DeviceId(DeviceType::CPU, 0), kTier0Budget, 0u, 0u),
+        physicalBudget("cpu-tier1", DeviceId(DeviceType::CPU, 1), kTier1Budget, 0u, 0u),
+    };
+    input.tiers = {
+        tier(0, "tier0", 0, /*fallback=*/false, MoEOverlayLiveQuotaMode::Automatic,
+             {participant(0, "cpu-tier0")}),
+        tier(1, "tier1", 1, /*fallback=*/true, MoEOverlayLiveQuotaMode::Automatic,
+             {participant(1, "cpu-tier1")}),
+    };
+
+    const auto resolved = MoEOverlayCapacityResolver::resolve(input);
+    const auto *res0 = resolved.resource("cpu-tier0");
+    ASSERT_NE(res0, nullptr);
+    EXPECT_GE(res0->remainingBytes(), kExpectedHeadroom)
+        << "Tier-0 CPU preferred-tier auto-fill must preserve >= 10% OS headroom";
+    EXPECT_GT(resolved.tier(0)->live_experts_per_layer[0], 0);
+    EXPECT_EQ(resolved.tier(0)->live_experts_per_layer[0] +
+                  resolved.tier(1)->live_experts_per_layer[0],
+              total_experts);
 }
+}
+

@@ -1956,13 +1956,13 @@ namespace
                         multi_scale::dispatch<16>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
                             std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
-                            chunk, 0, k_blocks, false, cols);
+                            chunk, 0, k_blocks, false, kChunkCols);
                     if (r + 3 <= strip_rows)
                     {
                         multi_scale::dispatch<16>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
                             std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
-                            chunk, 0, k_blocks, false, cols);
+                            chunk, 0, k_blocks, false, kChunkCols);
                         r += 3;
                     }
                     if (r + 2 <= strip_rows)
@@ -1970,13 +1970,13 @@ namespace
                         multi_scale::dispatch<16>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1]},
                             std::array{out_buf[r], out_buf[r + 1]},
-                            chunk, 0, k_blocks, false, cols);
+                            chunk, 0, k_blocks, false, kChunkCols);
                         r += 2;
                     }
                     for (; r < strip_rows; ++r)
                         multi_scale::dispatch<16>(packed,
                             std::array{row_ptrs[r]}, std::array{out_buf[r]},
-                            chunk, 0, k_blocks, false, cols);
+                            chunk, 0, k_blocks, false, kChunkCols);
                 }
                 else
                 {
@@ -1984,13 +1984,13 @@ namespace
                         multi_scale::dispatchOrdered<16, 4>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
                             std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
-                            chunk, k_blocks, k_tiles, bpt, cols);
+                            chunk, k_blocks, k_tiles, bpt, kChunkCols);
                     if (r + 3 <= strip_rows)
                     {
                         multi_scale::dispatchOrdered<16, 3>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
                             std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
-                            chunk, k_blocks, k_tiles, bpt, cols);
+                            chunk, k_blocks, k_tiles, bpt, kChunkCols);
                         r += 3;
                     }
                     if (r + 2 <= strip_rows)
@@ -1998,13 +1998,13 @@ namespace
                         multi_scale::dispatchOrdered<16, 2>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1]},
                             std::array{out_buf[r], out_buf[r + 1]},
-                            chunk, k_blocks, k_tiles, bpt, cols);
+                            chunk, k_blocks, k_tiles, bpt, kChunkCols);
                         r += 2;
                     }
                     for (; r < strip_rows; ++r)
                         multi_scale::dispatchOrdered<16, 1>(packed,
                             std::array{row_ptrs[r]}, std::array{out_buf[r]},
-                            chunk, k_blocks, k_tiles, bpt, cols);
+                            chunk, k_blocks, k_tiles, bpt, kChunkCols);
                 }
                 return;
             }
@@ -2311,11 +2311,11 @@ namespace
                         multi_scale::avx2_compact::dispatchAVX2(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1]},
                             std::array{out_buf[r], out_buf[r + 1]},
-                            chunk, 0, k_blocks, false, cols);
+                            chunk, 0, k_blocks, false, kChunkCols);
                     for (; r < strip_rows; ++r)
                         multi_scale::avx2_compact::dispatchAVX2(packed,
                             std::array{row_ptrs[r]}, std::array{out_buf[r]},
-                            chunk, 0, k_blocks, false, cols);
+                            chunk, 0, k_blocks, false, kChunkCols);
                 }
                 else
                 {
@@ -2323,11 +2323,11 @@ namespace
                         multi_scale::avx2_compact::dispatchOrderedAVX2<2>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1]},
                             std::array{out_buf[r], out_buf[r + 1]},
-                            chunk, k_blocks, k_tiles, bpt, cols);
+                            chunk, k_blocks, k_tiles, bpt, kChunkCols);
                     for (; r < strip_rows; ++r)
                         multi_scale::avx2_compact::dispatchOrderedAVX2<1>(packed,
                             std::array{row_ptrs[r]}, std::array{out_buf[r]},
-                            chunk, k_blocks, k_tiles, bpt, cols);
+                            chunk, k_blocks, k_tiles, bpt, kChunkCols);
                 }
                 return;
             }
@@ -6598,16 +6598,16 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
                 multi_scale::dispatch<16>(packed,
                     std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
                     std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
-                    chunk, kb_start, kb_end, false, cols);
+                    chunk, kb_start, kb_end, false, 64);
             for (; r + 2 <= live_rows; r += 2)
                 multi_scale::dispatch<16>(packed,
                     std::array{row_ptrs[r], row_ptrs[r + 1]},
                     std::array{out_buf[r], out_buf[r + 1]},
-                    chunk, kb_start, kb_end, false, cols);
+                    chunk, kb_start, kb_end, false, 64);
             for (; r < live_rows; ++r)
                 multi_scale::dispatch<16>(packed,
                     std::array{row_ptrs[r]}, std::array{out_buf[r]},
-                    chunk, kb_start, kb_end, false, cols);
+                    chunk, kb_start, kb_end, false, 64);
             return;
         }
         int r = 0;
@@ -6703,11 +6703,11 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
                 multi_scale::avx2_compact::dispatchAVX2(packed,
                     std::array{row_ptrs[r], row_ptrs[r + 1]},
                     std::array{out_buf[r], out_buf[r + 1]},
-                    chunk, kb_start, kb_end, false, cols);
+                    chunk, kb_start, kb_end, false, 64);
             for (; r < live_rows; ++r)
                 multi_scale::avx2_compact::dispatchAVX2(packed,
                     std::array{row_ptrs[r]}, std::array{out_buf[r]},
-                    chunk, kb_start, kb_end, false, cols);
+                    chunk, kb_start, kb_end, false, 64);
             return;
         }
         int r = 0;

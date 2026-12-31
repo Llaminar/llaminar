@@ -854,14 +854,18 @@ namespace llaminar2
             original_pipeline && original_pipeline->originalRankPipelineReady();
         if (coordinates_original_pipeline_prefix && !mpi_ctx_)
             return setError("Original pipeline prefix admission has no original MPI context");
+        const bool runner_supports_mtp_decode =
+            runner_ && runner_->mtpDecodeUnsupportedReason().empty();
         const bool owns_mtp_continuation_authority =
             active_mtp.enabled &&
+            runner_supports_mtp_decode &&
             mtp_participation != MTPRankParticipation::ExpertTransactionFollower &&
             mtp_participation != MTPRankParticipation::OriginalPipelineFollower;
         const bool prefix_cache_enabled =
             plan_prefix.enabled || config_prefix.enabled;
         const bool mtp_full_hit_requires_terminal_hidden =
             active_mtp.enabled &&
+            runner_supports_mtp_decode &&
             active_mtp.require_terminal_hidden_for_full_hit;
         prefix_request_summary_ = {};
         prefix_request_summary_.enabled = prefix_cache_enabled;
@@ -1040,6 +1044,7 @@ namespace llaminar2
                 prefix_request_summary_.admission_placement_epochs =
                     coordinated_hit.placement_epochs;
                 if (active_mtp.enabled &&
+                    runner_supports_mtp_decode &&
                     coordinated_hit.requires_terminal_hidden &&
                     matched_tokens > 0 &&
                     matched_tokens < static_cast<int>(prompt_tokens.size()) &&

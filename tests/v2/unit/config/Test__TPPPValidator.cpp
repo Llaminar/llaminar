@@ -579,9 +579,7 @@ TEST_F(Test__TPPPValidator, DeepSeekV4RejectsUnimplementedRuntimeFeatures)
     config_.tp_degree = 1;
 
     config_.pp_degree = 2;
-    rejected = TPPPValidator::validate(config_, model_);
-    EXPECT_FALSE(rejected.valid);
-    EXPECT_EQ(rejected.errors.front(), deepseek4::kPipelineParallelUnimplemented);
+    EXPECT_TRUE(TPPPValidator::validate(config_, model_).valid);
     config_.pp_degree = 1;
 
     // Other architectures keep their prefix-cache default.

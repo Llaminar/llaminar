@@ -67,7 +67,13 @@ namespace
         std::optional<AutomaticOrchestrationCandidate> selected;
         visitAutomaticOrchestrationCandidates(request, source.metadata(), inventory(backend, remote_hosts),
             [&](auto value) {
-                if (value.membership.discoveryRanks().size() == static_cast<size_t>(remote_hosts + 1))
+                const bool continuation_matches = !remote_hosts ||
+                    (value.config.moe_routed_expert_plan &&
+                     !value.config.moe_routed_expert_plan->domains.empty() &&
+                     !value.config.moe_routed_expert_plan->domains.front().participants.empty() &&
+                     value.config.moe_routed_expert_plan->domains.front().participants.front().device_type == backend);
+                if (continuation_matches &&
+                    value.membership.discoveryRanks().size() == static_cast<size_t>(remote_hosts + 1))
                     selected = std::move(value);
             });
         if (!selected) throw std::logic_error("Fixture expander emitted no complete membership");

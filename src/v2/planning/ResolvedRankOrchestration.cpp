@@ -143,18 +143,27 @@ namespace llaminar2
     {
         const auto &profile = model.memoryProfile();
         const auto &original = profile.deepseek_v4.value();
-        const auto bound = DenseCUDADomain::bind(plan, original);
+        const auto bound = DenseDomain::bind(plan, original);
         if (bound.mappedService() && !hasIdenticalNativeMixedTierCuts(plan, profile))
             throw std::invalid_argument("DeepSeek-V4 mapped CPU and CUDA experts must retain identical source-aligned Down cuts");
         if (batchSize != 1 || retainsMTPGraphCapacity(mtp) || config.tp_allreduce_precision_override != "fp32")
             throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary request, FP32 collectives, and no predictor");
         const bool images = !config.mmproj_path.empty();
-        if (images && original.image_bank_rows == 0)
-            throw std::invalid_argument("DeepSeek-V4 dense TP --mmproj requires a vision-capable checkpoint");
-        if (!debugEnv().execution.gpu_graphs || !debugEnv().execution.prefill_graph_buckets)
-            throw std::invalid_argument("DeepSeek-V4 dense TP requires captured decode and device-counted prefill buckets");
+        if (bound.isCPU())
+        {
+            if (images)
+                throw std::invalid_argument("DeepSeek-V4 CPU dense TP does not support --mmproj image prompts");
+        }
+        else
+        {
+            if (images && original.image_bank_rows == 0)
+                throw std::invalid_argument("DeepSeek-V4 dense TP --mmproj requires a vision-capable checkpoint");
+            if (!debugEnv().execution.gpu_graphs || !debugEnv().execution.prefill_graph_buckets)
+                throw std::invalid_argument("DeepSeek-V4 dense TP requires captured decode and device-counted prefill buckets");
+        }
         const auto degree = static_cast<int>(bound.domain().participants.size());
-        if (!supportsOriginalRoutedIntermediateShardDegree(model, degree, true))
+        if (bound.domain().routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+            !supportsOriginalRoutedIntermediateShardDegree(model, degree, bound.isCUDA()))
             throw std::invalid_argument("DeepSeek-V4 dense TP expert partition cuts original routed Down source blocks");
         std::vector<DeviceId> devices;
         for (const auto &member : bound.domain().participants) devices.push_back(member.toLocalDeviceId());
@@ -167,10 +176,19 @@ namespace llaminar2
         std::vector<WeightShardGeometryResolver> members;
         for (const auto &part : assignment.assignments())
             members.emplace_back(profile, part.device, part.local_rank, degree, part);
+        bool found_attention_shard = false;
         for (const auto &tensor : profile.tensors)
             if (isDeepSeekV4AttentionShardDimension(schema.getDimensionType(tensor.name)))
+            {
+                found_attention_shard = true;
                 for (const auto &member : members) (void)member.resolve(tensor);
-        return {bound, bindOriginalSharedExpertTP(profile, mtp, assignment).withPromptEmbeddingPublication(
+            }
+        if (!found_attention_shard)
+            throw std::invalid_argument("DeepSeek-V4 dense TP requires original attention source metadata");
+        auto bound_assignment = bound.isCUDA() || originalSharedExpertTPGeometry(profile, mtp).has_value()
+            ? bindOriginalSharedExpertTP(profile, mtp, assignment)
+            : assignment;
+        return {bound, bound_assignment.withPromptEmbeddingPublication(
             images ? PromptEmbeddingPeerPublication::RootedBroadcast : PromptEmbeddingPeerPublication::None)};
     }
 
@@ -917,7 +935,7 @@ namespace llaminar2
             // topology admission rejects them instead of reinterpreting them.
             auto [bound, assignment] = deepseek4::DenseTPAdmission::bind(*overlay, model, config,
                 rank_plan.runtime.batch_size, rank_plan.runtime.mtp);
-            if (rank_plan.local_tp_backend != CollectiveBackendType::NCCL || rank_plan.usesGlobalTP() ||
+            if (!bound.isCUDA() || rank_plan.local_tp_backend != CollectiveBackendType::NCCL || rank_plan.usesGlobalTP() ||
                 rank_plan.usesLocalPP() || rank_plan.usesPipelineParallel() || rank_plan.first_layer != 0 ||
                 (rank_plan.last_layer >= 0 && rank_plan.last_layer != profile.mainLayerCount() - 1) ||
                 bound.domain().owner_rank != rank || bound.domain().participants != rank_plan.local_tp_devices)
@@ -925,6 +943,21 @@ namespace llaminar2
             // The tower is charged on, and loaded by, the first original member.
             if (!config.mmproj_path.empty() && rank_plan.primary_device != rank_plan.local_tp_devices.front())
                 throw std::invalid_argument("DeepSeek-V4 dense TP image tower must own the first original continuation member");
+            rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(std::move(assignment));
+        }
+        else if (profile.deepseek_v4 && rank_plan.usesGlobalTP() && overlay &&
+                 overlay->continuation_domain_spec.effectiveDensePolicy() == DenseParallelPolicy::TensorParallel)
+        {
+            auto [bound, assignment] = deepseek4::DenseTPAdmission::bind(*overlay, model, config,
+                rank_plan.runtime.batch_size, rank_plan.runtime.mtp);
+            if (!bound.isCPU() || rank_plan.usesLocalTP() || rank_plan.usesLocalPP() || rank_plan.usesPipelineParallel() ||
+                rank_plan.first_layer != 0 ||
+                (rank_plan.last_layer >= 0 && rank_plan.last_layer != profile.mainLayerCount() - 1) ||
+                static_cast<int>(bound.domain().participants.size()) != rank_plan.global_tp_domain_size ||
+                rank_plan.global_tp_rank_in_domain < 0 ||
+                rank_plan.global_tp_rank_in_domain >= static_cast<int>(bound.domain().world_ranks.size()) ||
+                bound.domain().world_ranks[static_cast<std::size_t>(rank_plan.global_tp_rank_in_domain)] != rank)
+                throw std::invalid_argument("DeepSeek-V4 CPU dense TP requires the complete original multi-rank CPU continuation roster");
             rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(std::move(assignment));
         }
         if (speculation) rank_plan.speculative_target_rows = speculation->comparisons() + 1;

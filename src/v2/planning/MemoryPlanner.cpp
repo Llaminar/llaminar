@@ -2622,8 +2622,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     if (cfg.dspark_cuda)
                         prefix_capacity_layout.drafter_endpoint.emplace(cfg.dspark_cuda->weights().manifest().contextLayout(), max_seq);
                     prefix_capacity_layout = deepSeekV4PrefixCapacityLayout(prefix_capacity_layout,
-                        deepSeekV4ArchiveGeometry(profile.deepseek_v4->withIndexerStorage(
-                            deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)), max_seq));
+                        deepSeekV4ArchiveGeometry(
+                            profile.deepseek_v4->slice(cfg.first_layer, last_layer).withIndexerStorage(
+                                deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)),
+                            max_seq));
                 }
                 const size_t prefix_block_bytes = prefix_capacity_layout.totalBytes();
 

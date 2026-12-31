@@ -21,6 +21,7 @@
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/compute_stages/stages/AllreduceStage.h"
 #include "execution/compute_stages/stages/AllGatherStage.h"
+#include "collective/ITPContext.h"
 #include "collective/test/CollectiveTestMocks.h"
 #include "tensors/TensorClasses.h"
 #include "backends/DeviceId.h"
@@ -1201,4 +1202,73 @@ TEST(Test__GraphExecutorHostCompletion, DisabledDomainNeverPublishes)
     EXPECT_EQ(raw->executionCount(),1);
     EXPECT_EQ(executor.stats().total_stages_executed,0u);
     EXPECT_TRUE(completedHostGraphs().empty());
+}
+
+/** @test MPI/non-shmem Global CPU TP AllGatherStage uses MasterSingle inside a retained OpenMP team. */
+TEST(Test__GraphExecutorHostCompletion, AllGatherStage_RetainedTeamUsesMasterSingleForNonShmemTP)
+{
+    class MockRetainedAllgatherTPContext final : public ITPContext
+    {
+    public:
+        explicit MockRetainedAllgatherTPContext(bool fast_shmem) : fast_shmem_(fast_shmem) {}
+        int degree() const override { return 4; }
+        int myIndex() const override { return 0; }
+        TPScope scope() const override { return TPScope::GLOBAL; }
+        CollectiveBackendType backend() const override { return CollectiveBackendType::UPI; }
+        bool hasFastInTeamShmemAllgather() const noexcept override { return fast_shmem_; }
+        bool allreduce(TensorBase *) override { return true; }
+        bool allreduce(TensorBase *, const std::string &, size_t) override { return true; }
+        bool broadcast(TensorBase *, int) override { return true; }
+        bool allgather(const TensorBase *, TensorBase *) override { return true; }
+        bool allgatherFloats(const float *, float *, size_t) override
+        {
+            calls.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        bool fast_shmem_ = false;
+        std::atomic<int> calls{0};
+    };
+
+    class DummyCollectiveTeamStage final : public llaminar2::testing::MockComputeStage
+    {
+    public:
+        DummyCollectiveTeamStage()
+            : llaminar2::testing::MockComputeStage(
+                  ComputeStageType::GEMM, "dummy_collective_team", DeviceId::cpu()) {}
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return CPURetainedTeamMode::CollectiveTeam;
+        }
+    };
+
+    auto local_logits = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, 16u});
+    auto full_logits = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, 64u});
+
+    MockRetainedAllgatherTPContext shmem_tp(/*fast_shmem=*/true);
+    AllGatherStage::Params shmem_params;
+    shmem_params.device_id = DeviceId::cpu();
+    shmem_params.tp_ctx = &shmem_tp;
+    shmem_params.local_input = local_logits.get();
+    shmem_params.full_output = full_logits.get();
+    shmem_params.actual_seq_len = 1;
+    AllGatherStage shmem_stage(shmem_params);
+    EXPECT_EQ(shmem_stage.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::CollectiveTeam);
+
+    MockRetainedAllgatherTPContext mpi_tp(/*fast_shmem=*/false);
+    AllGatherStage::Params mpi_params = shmem_params;
+    mpi_params.tp_ctx = &mpi_tp;
+    auto mpi_stage = std::make_unique<AllGatherStage>(mpi_params);
+    EXPECT_EQ(mpi_stage->cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::MasterSingle);
+
+    GraphExecutorConfig config;
+    config.enable_profiling = false;
+    DeviceGraphExecutor executor(config);
+    CPUDeviceContext context(DeviceId::cpu(), 4);
+    ComputeGraph graph;
+    graph.addNode("team_head", std::make_unique<DummyCollectiveTeamStage>(), DeviceId::cpu());
+    graph.addNode("mpi_allgather", std::move(mpi_stage), DeviceId::cpu());
+    graph.addDependency("mpi_allgather", "team_head");
+
+    ASSERT_TRUE(executor.execute(graph, &context));
+    EXPECT_EQ(mpi_tp.calls.load(std::memory_order_relaxed), 1);
 }

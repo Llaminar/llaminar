@@ -3709,8 +3709,7 @@ namespace llaminar2
             return runner->forwardPrefillChunkSchedule(tokens, seq_len, *prefill, pad_token_id, allow_padding);
         if (phase == ForwardExecutionPhase::Prefill)
             return runner->forwardPrefill(tokens, seq_len);
-        return runner->forward(action.has_embedding || runner->primaryDeviceId().is_gpu() ? tokens : nullptr,
-                               seq_len);
+        return runner->forward(tokens, seq_len);
     }
 
     bool GlobalOrchestrator::executeGroupedMTPVerifierStage(

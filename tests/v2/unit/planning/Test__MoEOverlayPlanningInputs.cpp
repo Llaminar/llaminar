@@ -286,6 +286,28 @@ namespace llaminar2
         auto gpu_tp = gpu_only;
         gpu_tp.domains.front().participants.resize(2);
         EXPECT_FALSE(admitted_family->hostedTopology(gpu_tp, 0, 1, MoEExpertTransferMode::SparseTokenRows).has_value());
+
+        // Control: pure-CPU continuation + remote multi-rank CPU expert tier has no CUDA
+        // ticket publisher and must return nullopt cleanly instead of throwing a CUDA composite error.
+        auto cpu_overlay = topology(DeviceType::CPU);
+        cpu_overlay.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        cpu_overlay.domains.front().scope = ExecutionDomainScope::SINGLE;
+        cpu_overlay.domains.front().participants = {GlobalDeviceAddress::cpu(0, "host-0")};
+        cpu_overlay.domains.front().world_ranks = {0};
+        auto remote_cpu = cpu_overlay.domains.front();
+        remote_cpu.name = "remote-cpu";
+        remote_cpu.scope = ExecutionDomainScope::GLOBAL;
+        remote_cpu.backend = CollectiveBackendType::MPI;
+        remote_cpu.participants = {
+            GlobalDeviceAddress::cpu(0, "host-1"),
+            GlobalDeviceAddress::cpu(0, "host-2"),
+            GlobalDeviceAddress::cpu(0, "host-3")};
+        remote_cpu.world_ranks = {1, 2, 3};
+        cpu_overlay.domains.push_back(remote_cpu);
+        cpu_overlay.routed_tiers.front().fallback = false;
+        cpu_overlay.routed_tiers.push_back({.name = "remote", .domain = remote_cpu.name, .priority = 10, .fallback = true});
+        cpu_overlay.authority_execution = resolveMoEOverlayAuthorityExecutionKind(cpu_overlay);
+        EXPECT_FALSE(admitted_family->hostedTopology(cpu_overlay, 0, 4, MoEExpertTransferMode::SparseTokenRows).has_value());
     }
 
     /**

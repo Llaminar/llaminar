@@ -1035,7 +1035,8 @@ namespace llaminar2
                 domain.routed_compute_policy = request.routed_expert_compute_policy;
                 if (whole_groups)
                 {
-                    domain.backend = CollectiveBackendType::NCCL;
+                    if (!pools[index].front().address.isCPU())
+                        domain.backend = CollectiveBackendType::NCCL;
                     if (domain.routed_compute_policy == RoutedExpertComputePolicy::Automatic)
                         domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
                 }
@@ -1412,20 +1413,35 @@ namespace llaminar2
             const auto &placement = *default_config.moe_routed_expert_plan;
             if (model.memoryProfile().deepseek_v4 && domains.size() == 1)
             {
-                if (!supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, false)) return;
+                const bool is_cpu_pool = domains.front().front().address.isCPU();
+                if (!is_cpu_pool && !supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, false)) return;
                 resolveModelCollectiveStartupPolicy(default_config, model.memoryProfile());
                 // Filter only unsupported optional geometries. Never catch a visitor,
                 // PMA or cost-model failure as an ordinary topology rejection.
-                try
+                const auto tryPublishDSv4TP = [&](OrchestrationConfig candidate_config, ExecutionRankMembership candidate_membership)
                 {
-                    // A server has one request outside its session, see ResolvedRankOrchestration::resolve().
-                    // A DeepSeek-V4 drafter replaces the recurrent MTP projection; resolveSpeculation() clears config.mtp.
-                    (void)deepseek4::DenseTPAdmission::bind(placement, model, default_config,
-                        default_config.servesRequests() ? 1 : default_config.batch_size,
-                        model.drafterPair() ? MTPRuntimeConfig{} : default_config.mtp);
+                    try
+                    {
+                        // A server has one request outside its session, see ResolvedRankOrchestration::resolve().
+                        // A DeepSeek-V4 drafter replaces the recurrent MTP projection; resolveSpeculation() clears config.mtp.
+                        (void)deepseek4::DenseTPAdmission::bind(*candidate_config.moe_routed_expert_plan, model, candidate_config,
+                            candidate_config.servesRequests() ? 1 : candidate_config.batch_size,
+                            model.drafterPair() ? MTPRuntimeConfig{} : candidate_config.mtp);
+                    }
+                    catch (const std::invalid_argument &) { return; }
+                    publish({strategy, std::move(candidate_membership), std::move(candidate_config)});
+                };
+                if (is_cpu_pool && request.routed_expert_compute_policy == RoutedExpertComputePolicy::Automatic)
+                {
+                    auto apportioned_request = request;
+                    apportioned_request.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
+                    auto apportioned_config = overlayConfig(apportioned_request, domains, membership, model.memoryProfile());
+                    resolveModelCollectiveStartupPolicy(apportioned_config, model.memoryProfile());
+                    tryPublishDSv4TP(std::move(default_config), membership);
+                    tryPublishDSv4TP(std::move(apportioned_config), std::move(membership));
+                    return;
                 }
-                catch (const std::invalid_argument &) { return; }
-                publish({strategy, std::move(membership), std::move(default_config)});
+                tryPublishDSv4TP(std::move(default_config), std::move(membership));
                 return;
             }
             for (const auto &domain : placement.domains)
@@ -1892,9 +1908,20 @@ namespace llaminar2
         for (const auto &first : pools)
             for (const auto &second : pools)
             {
+                if (first.front().address.device_type == DeviceType::CPU)
+                {
+                    if (!second.front().address.isCPU() || first.size() != 1u) continue;
+                    const int continuation_node = first.front().node;
+                    Pool remote_second;
+                    for (const auto &ep : second)
+                        if (ep.node != continuation_node)
+                            remote_second.push_back(ep);
+                    if (remote_second.empty()) continue;
+                    emitOverlay({first, std::move(remote_second)});
+                    continue;
+                }
                 if (overlaps(first, second)) continue;
                 const std::vector<Pool> domains{first, second};
-                if (first.front().address.device_type == DeviceType::CPU) continue;
                 if (!preservesModelShardOwnership(model.memoryProfile(), first, request.mtp,
                         DenseParallelPolicy::TensorParallel, false)) continue;
                 emitOverlay(domains);

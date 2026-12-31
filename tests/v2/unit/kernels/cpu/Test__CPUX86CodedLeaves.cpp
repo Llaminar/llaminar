@@ -58,6 +58,7 @@
  */
 #include <gtest/gtest.h>
 
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedAVX512CachePlan.h"
 
@@ -1914,6 +1915,52 @@ namespace llaminar2::test
             EXPECT_TRUE(sameRows(actual512, expected512)) << "Q8_0 AVX-512 subchunk mismatch";
             EXPECT_TRUE(sameRows(expected512, expected)) << "Q8_0 AVX-512 vs AVX2 mismatch";
 #endif
+        }
+    }
+
+    /** @test Grouped MoE compact multi-scale entries pass full 64-col padded buffers even on partial tail chunks (cols < 64). */
+    TEST(CPUX86CodedLeaves, GroupedMoECompactMultiScaleHandlesNon64ColumnTail)
+    {
+        constexpr int kBlocks = 8;
+        constexpr int kPartialCols = 32;
+        const auto act = makeActivations(2, kBlocks, 0x7357u);
+        const Q8_1Block *row_ptrs[2] = {act.data(), act.data() + kBlocks};
+        for (const Layout &layout : {kQ5K, kIQ3S})
+        {
+            SCOPED_TRACE(layout.name);
+            CPUNativeQuantisedPackedWeights packed;
+            makeWeights(packed, layout, /*n=*/128, kBlocks, Policy::GPUAlignedExpert, Scales::Finite, 0x515u,
+                        /*live_columns=*/96);
+            for (const ISALevel isa : {ISALevel::AVX2
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                                       , ISALevel::AVX512
+#endif
+                 })
+            {
+                alignas(64) float full_ordered[2][64]{};
+                alignas(64) float tail_ordered[2][64]{};
+                CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
+                    packed, row_ptrs, 2, full_ordered, /*chunk=*/1, /*cols=*/64,
+                    /*k_tiles=*/1, /*bpt=*/kBlocks, isa);
+                CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
+                    packed, row_ptrs, 2, tail_ordered, /*chunk=*/1, /*cols=*/kPartialCols,
+                    /*k_tiles=*/1, /*bpt=*/kBlocks, isa);
+                for (int r = 0; r < 2; ++r)
+                    for (int c = 0; c < kPartialCols; ++c)
+                        EXPECT_EQ(std::bit_cast<std::uint32_t>(tail_ordered[r][c]),
+                                  std::bit_cast<std::uint32_t>(full_ordered[r][c]));
+
+                alignas(64) float full_krange[2][64]{};
+                alignas(64) float tail_krange[2][64]{};
+                CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
+                    packed, row_ptrs, 2, full_krange, /*chunk=*/1, /*cols=*/64, 0, kBlocks, isa);
+                CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
+                    packed, row_ptrs, 2, tail_krange, /*chunk=*/1, /*cols=*/kPartialCols, 0, kBlocks, isa);
+                for (int r = 0; r < 2; ++r)
+                    for (int c = 0; c < kPartialCols; ++c)
+                        EXPECT_EQ(std::bit_cast<std::uint32_t>(tail_krange[r][c]),
+                                  std::bit_cast<std::uint32_t>(full_krange[r][c]));
+            }
         }
     }
 } // namespace llaminar2::test

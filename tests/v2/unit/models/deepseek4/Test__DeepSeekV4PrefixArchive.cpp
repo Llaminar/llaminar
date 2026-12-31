@@ -19,6 +19,9 @@
  * The geometry tests pin the extents and the admission maxima.
  */
 #include "models/deepseek4/DeepSeekV4AuxiliaryState.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4Config.h"
+#include "DeepSeekV4MetadataFixture.h"
 #include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
@@ -387,4 +390,51 @@ TEST(DeepSeekV4PrefixArchive, MultimodalPrefixKeysBindImageRowContent)
     EXPECT_NE(a[2], other[2]);
     EXPECT_NE(a[3], other[3]);
 }
+
+/** @test PP stage slicing yields exact sub-range bank extents, layer offsets, and archive geometry. */
+TEST(DeepSeekV4PrefixArchive, PipelineStageSlicingMatchesSubRangeOffsetsAndArchiveGeometry)
+{
+    const auto dir = test::deepSeekV4MetadataFixture();
+    const DeepSeekV4Config model(dir);
+    ASSERT_GE(model.layers(), 3);
+    const auto full = DeepSeekV4MemoryGeometry::fromConfig(model);
+    ASSERT_EQ(full.compress_ratios.size(), full.layers);
+
+    // Slice middle+tail stage [1, layers - 1].
+    const int first = 1;
+    const int last = model.layers() - 1;
+    const int count = last - first + 1;
+    const auto stage = full.slice(first, last);
+    EXPECT_EQ(stage.layers, static_cast<uint32_t>(count));
+    EXPECT_EQ(stage.image_bank_rows, 0u);
+    EXPECT_EQ(stage.compress_ratios.size(), static_cast<std::size_t>(count));
+
+    uint32_t expected_csa = 0, expected_hca = 0;
+    for (int il = first; il <= last; ++il)
+    {
+        const uint32_t r = static_cast<uint32_t>(model.layer(il).ratio);
+        EXPECT_EQ(stage.compress_ratios[static_cast<std::size_t>(il - first)], r);
+        expected_csa += (r == 4u);
+        expected_hca += (r == 128u);
+    }
+    EXPECT_EQ(stage.csa_layers, expected_csa);
+    EXPECT_EQ(stage.hca_layers, expected_hca);
+
+    const auto layout = deepSeekV4StateLayout(model, 1, 512, deepseek4::IndexerStorage::MXFP4, first);
+    EXPECT_EQ(layout.firstLayer, first);
+    EXPECT_EQ(layout.rawRingWordOffset(first), 0u);
+    EXPECT_GT(layout.rawRingWordOffset(last), 0u);
+    EXPECT_THROW((void)layout.rawRingWordOffset(first - 1), std::out_of_range);
+    EXPECT_THROW((void)layout.compStateElementOffset(model, first - 1), std::out_of_range);
+    EXPECT_THROW((void)layout.compPoolWordOffset(model, first - 1), std::out_of_range);
+    EXPECT_THROW((void)layout.indexerStateElementOffset(model, first - 1), std::out_of_range);
+    EXPECT_THROW((void)layout.indexerPoolWordOffset(model, first - 1), std::out_of_range);
+
+    const auto from_config = deepSeekV4ArchiveGeometry(model, 512, deepseek4::IndexerStorage::MXFP4, first, count);
+    const auto from_plan = deepSeekV4ArchiveGeometry(stage, 512);
+    EXPECT_EQ(from_config.layers.size(), static_cast<std::size_t>(count));
+    EXPECT_EQ(from_config.maximumBlockBytes(16), from_plan.maximumBlockBytes(16));
+    EXPECT_EQ(from_config.maximumEndpointBytes(), from_plan.maximumEndpointBytes());
+}
 } // namespace llaminar2
+

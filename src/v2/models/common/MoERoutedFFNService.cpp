@@ -3062,11 +3062,11 @@ namespace llaminar2
             predictor ? predictor->weights().fa_block : core_.layerWeightBindingsForGraph(layer_idx);
 
         ComputeGraph graph;
-        if (!core_.config().flash_next)
+        if (!core_.config().usesResidualTrunk())
             graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<ResidualBlockReadHandle> residual_read;
         std::string norm_node;
-        if (core_.config().flash_next)
+        if (core_.config().usesResidualTrunk())
         {
             if (predictor)
             {
@@ -3132,6 +3132,8 @@ namespace llaminar2
         route_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
         route_params.output_indices_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_INDICES);
         route_params.output_weights_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS);
+        if (policy_.configure_router)
+            policy_.configure_router(route_params, layer_idx, layer);
         const std::string router_node = prefix + "moe_routing";
         graph.addNode(router_node, ComputeStageFactory::createMoERouting(route_params), device);
         graph.addDependency(router_node, norm_node);
@@ -3171,6 +3173,8 @@ namespace llaminar2
             cpu_shared_params.output_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
             cpu_shared_params.gate_scratch_buffer_id = buffers.idFor(BufferId::MOE_GATE_SCRATCH);
             cpu_shared_params.up_scratch_buffer_id = buffers.idFor(BufferId::MOE_UP_SCRATCH);
+            if (policy_.shared_swiglu_activation)
+                cpu_shared_params.swiglu_activation = policy_.shared_swiglu_activation(layer_idx);
             shared_node = prefix + "shared_expert_ffn";
             graph.addNode(shared_node, ComputeStageFactory::createSharedExpertFFN(cpu_shared_params), device);
             graph.addDependency(shared_node, norm_node);
@@ -3214,6 +3218,8 @@ namespace llaminar2
         expert_params.output_buffer_id = buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
         expert_params.prepared_store = core_.preparedWeightStore();
         expert_params.service_phase = phase;
+        if (policy_.routed_swiglu_activation)
+            expert_params.swiglu_activation = policy_.routed_swiglu_activation(layer_idx);
         const std::string routed_node = prefix + "moe_expert_ffn";
         graph.addNode(routed_node, ComputeStageFactory::createMoEExpertCompute(expert_params), device);
         graph.addDependency(routed_node, router_node);
@@ -3224,32 +3230,48 @@ namespace llaminar2
             predictor ? std::optional{ForwardExecutionPhase::Decode} : std::nullopt;
         std::string terminal;
 
-        if (has_shared_expert && shared_requires_allreduce &&
-            layer.shared_expert_gate_inp && buffers.attn_proj)
+        if (has_shared_expert && shared_requires_allreduce && buffers.attn_proj)
         {
-            // Both routed and shared outputs are rank-local F/P partials while the
-            // sigmoid gate vector and normalized hidden input are replicated across
-            // every participant. Gate + combine locally first so one single [M, d_model]
-            // AllReduce publishes the complete FFN delta (and M=1 decode lowers the
-            // entire HC + router + shared + routed + gate region into RetainedCPUFFNStage).
-            SharedExpertGateStage::Params gate_params;
-            gate_params.device_id = device;
-            gate_params.input = buffers.normalized;
-            gate_params.gate_inp = layer.shared_expert_gate_inp;
-            gate_params.shared_output = shared_output;
-            gate_params.routed_residual = moe_output;
-            gate_params.combined_output = buffers.attn_proj;
-            gate_params.seq_len = rows;
-            gate_params.d_model = core_.config().d_model;
-            gate_params.execution_role = SharedExpertGateStage::ExecutionRole::ReplicatedOwner;
-            gate_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
-            gate_params.output_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
-            gate_params.residual_buffer_id = buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
-            gate_params.combined_output_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
-            const std::string gate_node = prefix + "shared_expert_gate";
-            graph.addNode(gate_node, ComputeStageFactory::createSharedExpertGate(gate_params), device);
-            graph.addDependency(gate_node, shared_node);
-            graph.addDependency(gate_node, routed_node);
+            // Both routed and shared outputs are rank-local F/P partials.
+            // Combine locally first (with sigmoid gate if gated, or direct add
+            // if ungated as in DeepSeek-V4) so one single [M, d_model] AllReduce
+            // publishes the complete FFN delta.
+            std::string pre_ar_node;
+            if (layer.shared_expert_gate_inp)
+            {
+                SharedExpertGateStage::Params gate_params;
+                gate_params.device_id = device;
+                gate_params.input = buffers.normalized;
+                gate_params.gate_inp = layer.shared_expert_gate_inp;
+                gate_params.shared_output = shared_output;
+                gate_params.routed_residual = moe_output;
+                gate_params.combined_output = buffers.attn_proj;
+                gate_params.seq_len = rows;
+                gate_params.d_model = core_.config().d_model;
+                gate_params.execution_role = SharedExpertGateStage::ExecutionRole::ReplicatedOwner;
+                gate_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
+                gate_params.output_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
+                gate_params.residual_buffer_id = buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
+                gate_params.combined_output_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
+                pre_ar_node = prefix + "shared_expert_gate";
+                graph.addNode(pre_ar_node, ComputeStageFactory::createSharedExpertGate(gate_params), device);
+            }
+            else
+            {
+                ResidualAddStage::Params add_params;
+                add_params.device_id = device;
+                add_params.input = shared_output;
+                add_params.residual = moe_output;
+                add_params.output = buffers.attn_proj;
+                add_params.num_elements = allreduce_count;
+                add_params.input_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
+                add_params.residual_buffer_id = buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
+                add_params.output_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
+                pre_ar_node = prefix + "moe_combine";
+                graph.addNode(pre_ar_node, ComputeStageFactory::createResidualAdd(add_params), device);
+            }
+            graph.addDependency(pre_ar_node, shared_node);
+            graph.addDependency(pre_ar_node, routed_node);
 
             const std::string ar_node = prefix + "ffn_allreduce";
             auto ar_stage = core_.createTPAllreduceStage(
@@ -3262,7 +3284,7 @@ namespace llaminar2
                     "CPU F-shard model FFN requires a non-null global TP AllReduce stage");
             }
             graph.addNode(ar_node, std::move(ar_stage), device);
-            graph.addDependency(ar_node, gate_node);
+            graph.addDependency(ar_node, pre_ar_node);
             terminal = ar_node;
         }
         else
@@ -3358,6 +3380,9 @@ namespace llaminar2
                 terminal = combine_node;
             }
         }
+
+        if (policy_.on_ffn_sum_node)
+            policy_.on_ffn_sum_node(layer_idx, terminal);
 
         if (residual_read)
         {
@@ -3647,30 +3672,47 @@ namespace llaminar2
             predictor ? std::optional{ForwardExecutionPhase::Decode} : std::nullopt;
         std::string terminal;
 
-        // Fuse shared_expert_gate + apportioned routed partial locally on each rank
-        // so one single [M, d_model] 1-hop AllReduce publishes the complete FFN delta
-        // (eliminating MoERankBatch dispatch/return/broadcast and the second AllReduce).
-        if (has_shared_expert && shared_requires_allreduce &&
-            layer.shared_expert_gate_inp && buffers.attn_proj)
+        // Fuse shared_expert_gate (or direct add when ungated, as in DeepSeek-V4)
+        // + apportioned routed partial locally on each rank so one single
+        // [M, d_model] 1-hop AllReduce publishes the complete FFN delta.
+        if (has_shared_expert && shared_requires_allreduce && buffers.attn_proj)
         {
-            SharedExpertGateStage::Params gate_params;
-            gate_params.device_id = device;
-            gate_params.input = buffers.normalized;
-            gate_params.gate_inp = layer.shared_expert_gate_inp;
-            gate_params.shared_output = shared_output;
-            gate_params.routed_residual = moe_output;
-            gate_params.combined_output = buffers.attn_proj;
-            gate_params.seq_len = rows;
-            gate_params.d_model = core_.config().d_model;
-            gate_params.execution_role = SharedExpertGateStage::ExecutionRole::ReplicatedOwner;
-            gate_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
-            gate_params.output_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
-            gate_params.residual_buffer_id = buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
-            gate_params.combined_output_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
-            const std::string gate_node = prefix + "shared_expert_gate";
-            graph.addNode(gate_node, ComputeStageFactory::createSharedExpertGate(gate_params), device);
-            graph.addDependency(gate_node, shared_node);
-            graph.addDependency(gate_node, routed_node);
+            std::string pre_ar_node;
+            if (layer.shared_expert_gate_inp)
+            {
+                SharedExpertGateStage::Params gate_params;
+                gate_params.device_id = device;
+                gate_params.input = buffers.normalized;
+                gate_params.gate_inp = layer.shared_expert_gate_inp;
+                gate_params.shared_output = shared_output;
+                gate_params.routed_residual = moe_output;
+                gate_params.combined_output = buffers.attn_proj;
+                gate_params.seq_len = rows;
+                gate_params.d_model = core_.config().d_model;
+                gate_params.execution_role = SharedExpertGateStage::ExecutionRole::ReplicatedOwner;
+                gate_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
+                gate_params.output_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
+                gate_params.residual_buffer_id = buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
+                gate_params.combined_output_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
+                pre_ar_node = prefix + "shared_expert_gate";
+                graph.addNode(pre_ar_node, ComputeStageFactory::createSharedExpertGate(gate_params), device);
+            }
+            else
+            {
+                ResidualAddStage::Params add_params;
+                add_params.device_id = device;
+                add_params.input = shared_output;
+                add_params.residual = moe_output;
+                add_params.output = buffers.attn_proj;
+                add_params.num_elements = allreduce_count;
+                add_params.input_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
+                add_params.residual_buffer_id = buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
+                add_params.output_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
+                pre_ar_node = prefix + "moe_combine";
+                graph.addNode(pre_ar_node, ComputeStageFactory::createResidualAdd(add_params), device);
+            }
+            graph.addDependency(pre_ar_node, shared_node);
+            graph.addDependency(pre_ar_node, routed_node);
 
             const std::string ar_node = prefix + "ffn_allreduce";
             auto ar_stage = core_.createTPAllreduceStage(
@@ -3683,7 +3725,7 @@ namespace llaminar2
                     "CPU apportioned Global TP FFN requires a non-null global TP AllReduce stage");
             }
             graph.addNode(ar_node, std::move(ar_stage), device);
-            graph.addDependency(ar_node, gate_node);
+            graph.addDependency(ar_node, pre_ar_node);
             terminal = ar_node;
         }
         else

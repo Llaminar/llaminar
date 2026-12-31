@@ -25,15 +25,34 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDAFiltersBeforeEvaluation)
     observed.ranks.front().gpus.back().numa_node = 4;
     auto request = parse({"--no-mtp", "--moe-residency-maintenance", "off"});
     request.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::TensorParallel};
-    std::array<int, 5> widths{};
+    std::array<int, 5> cuda_widths{};
+    int cpu_ts = 0, cpu_app = 0;
     visitAutomaticOrchestrationCandidates(request, model, observed, [&](auto candidate) {
         ASSERT_TRUE(candidate.config.moe_routed_expert_plan);
         const auto &plan = *candidate.config.moe_routed_expert_plan;
-        const auto bound = deepseek4::DenseCUDADomain::bind(plan, *model.memoryProfile().deepseek_v4);
-        ASSERT_EQ(candidate.membership.discoveryRanks(), std::vector<int>{0});
+        const auto bound = deepseek4::DenseDomain::bind(plan, *model.memoryProfile().deepseek_v4);
         const auto &domain = bound.domain();
-        ASSERT_LT(domain.participants.size(), widths.size());
-        ++widths[domain.participants.size()];
+        if (bound.isCPU())
+        {
+            ASSERT_EQ(candidate.membership.discoveryRanks(), (std::vector<int>{0, 1}));
+            ASSERT_EQ(domain.participants.size(), 2u);
+            if (domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded) ++cpu_ts;
+            else if (domain.routed_compute_policy == RoutedExpertComputePolicy::Apportioned) ++cpu_app;
+            ExecutionPlanBuilder builder;
+            for (int r = 0; r < 2; ++r)
+            {
+                const auto resolved = ResolvedRankOrchestration::resolve(candidate.config, model,
+                    candidate.membership.inventory(), builder, r);
+                const auto &assignment = resolved.rankPlan().runtime.retained_local_tp_assignment;
+                ASSERT_TRUE(assignment);
+                EXPECT_EQ(assignment->worldSize(), 2);
+                EXPECT_EQ(assignment->forRank(r).head_count, 4);
+            }
+            return;
+        }
+        ASSERT_EQ(candidate.membership.discoveryRanks(), std::vector<int>{0});
+        ASSERT_LT(domain.participants.size(), cuda_widths.size());
+        ++cuda_widths[domain.participants.size()];
         for (const auto &member : domain.participants) EXPECT_LT(member.device_ordinal, 5);
         ExecutionPlanBuilder builder;
         const auto resolved = ResolvedRankOrchestration::resolve(candidate.config, model,
@@ -47,7 +66,9 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDAFiltersBeforeEvaluation)
             EXPECT_EQ(assignment->forRank(2).head_count, 2);
         }
     });
-    EXPECT_EQ(widths, (std::array<int, 5>{0, 0, 10, 10, 5}));
+    EXPECT_EQ(cuda_widths, (std::array<int, 5>{0, 0, 10, 10, 5}));
+    EXPECT_EQ(cpu_ts, 1);
+    EXPECT_EQ(cpu_app, 1);
     // A native Q8_0 output-B has 32-element blocks. Two 16-wide groups
     // per participant fit, but the 2/1/1 and 1/1/1/1 group cuts do not.
     auto blocked = test::deepSeekV4MetadataFixture(512,
@@ -57,18 +78,30 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDAFiltersBeforeEvaluation)
     output->type = GGUFTensorType::Q8_0;
     output->size_bytes = output->dimensions[0] * output->dimensions[1] / output->getBlockSize() * output->getTypeSize();
     const PlanningModelMetadata encoded(ModelMemoryProfile::fromGGUF(blocked), 3);
-    int pairs = 0;
+    int cuda_pairs = 0, cpu_pairs = 0;
     visitAutomaticOrchestrationCandidates(request, encoded, observed, [&](auto candidate) {
         EXPECT_EQ(continuationParticipants(candidate.config), 2u);
-        ++pairs;
+        const auto bound = deepseek4::DenseDomain::bind(
+            *candidate.config.moe_routed_expert_plan, *encoded.memoryProfile().deepseek_v4);
+        if (bound.isCPU()) ++cpu_pairs;
+        else ++cuda_pairs;
     });
-    EXPECT_EQ(pairs, 10);
+    EXPECT_EQ(cuda_pairs, 10);
+    EXPECT_EQ(cpu_pairs, 2);
     const auto none = [](auto) { FAIL() << "an inadmissible pool reached evaluation"; };
     request.batch_size = 2;
     visitAutomaticOrchestrationCandidates(request, model, observed, none);
     request.batch_size = 1;
+    // Apportioned is rejected on CUDA dense TP, but admitted on CPU dense TP.
     request.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
-    visitAutomaticOrchestrationCandidates(request, model, observed, none);
+    int apportioned_cpu = 0;
+    visitAutomaticOrchestrationCandidates(request, model, observed, [&](auto candidate) {
+        const auto bound = deepseek4::DenseDomain::bind(
+            *candidate.config.moe_routed_expert_plan, *model.memoryProfile().deepseek_v4);
+        EXPECT_TRUE(bound.isCPU()) << "CUDA dense TP must still reject Apportioned";
+        ++apportioned_cpu;
+    });
+    EXPECT_EQ(apportioned_cpu, 1);
 }
 
 /** @test The discovery process cannot substitute its local card for the observed member. */

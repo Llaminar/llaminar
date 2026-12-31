@@ -220,7 +220,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         // without them must not serve capability 9.0 with the original chain.
         caps.cuda_build_requirement = ModelCUDABuildRequirement::DeepSeekV4HopperSplit;
         caps.cuda_build_message = deepseek4::kDeepSeekV4HopperSplitMissing;
-        caps.pipeline_parallel = false;
+        caps.pipeline_parallel = true;
         caps.pipeline_parallel_message = deepseek4::kPipelineParallelUnimplemented;
         caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
         caps.learned_mtp = false;
