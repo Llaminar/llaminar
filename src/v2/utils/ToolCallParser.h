@@ -169,6 +169,27 @@ namespace llaminar2
     std::string generateToolCallId();
 
     /**
+     * @brief Generate a 16-hex-digit per-response step marker for step-scoped tool-call IDs.
+     *
+     * Every server-synthesized tool call emitted in one assistant response shares
+     * this marker (`call_<16-hex>_<ordinal>`), allowing request normalization to
+     * faithfully restore multi-step `(assistant, tool...)` order when a client
+     * merges all tool calls of a user turn into one assistant message.
+     */
+    std::string generateToolCallStepMarker();
+
+    /**
+     * @brief Format one step-scoped server-synthesized tool-call ID (`call_<step>_<ordinal>`).
+     */
+    std::string makeStepScopedToolCallId(std::string_view step_marker, size_t ordinal);
+
+    /**
+     * @brief Extract the 16-hex step marker from a step-scoped tool-call ID, if valid.
+     * @return 16-character lowercase hex step marker, or std::nullopt for foreign/other IDs.
+     */
+    std::optional<std::string_view> extractToolCallStepMarker(std::string_view call_id);
+
+    /**
      * @brief Serialize a ToolCall to OpenAI-format JSON
      */
     nlohmann::json toolCallToJson(const ToolCall &tc);

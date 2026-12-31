@@ -88,6 +88,7 @@ namespace llaminar2
         std::string id;                   ///< Unique tool call ID (e.g., "call_abc123")
         std::string name;                 ///< Function name
         std::string arguments = "{}";     ///< JSON string of function arguments
+        bool id_from_model = false;       ///< True when the model itself emitted the call ID (e.g., Mistral V15 [CALL_ID]).
     };
 
     /**
