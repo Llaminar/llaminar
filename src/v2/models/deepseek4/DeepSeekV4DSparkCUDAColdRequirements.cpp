@@ -83,7 +83,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
         deepSeekV4ArchiveGeometry(model, contextLimit),
         DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, heads, model.headDim(),
             model.indexerTopK(), rows == DeepSeekV4VerifierRows::DecodeRows});
-    const int maxDraftRequests = (!nextn && splitLayer) ? 8 : 1;
+    const int maxDraftRequests = (!nextn && (splitLayer || members == 1)) ? 8 : 1;
     const int maxDraftProposals = std::clamp(targetRows - 1, 1, manifest.blockSize());
     // In paged GPU serving, DeepSeekV4ServingRows owns the decode verifier workspace & local logits,
     // GPUServingRegionBank owns per-seat drafter rings, and the serving window owns anchor/proposals.
@@ -96,7 +96,8 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     {
         // Only the HC tape and transient draft-graph activations live on this arena.
         append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
-        append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport, maxDraftRequests, splitLayer ? members : 1, maxDraftProposals));
+        append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport, maxDraftRequests, splitLayer ? members : 1,
+            splitLayer ? maxDraftProposals : manifest.blockSize()));
     }
 
     std::size_t activationBytes = 0;
@@ -111,10 +112,10 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
             participants.push_back(DSparkCUDADraftLayer::quoteWorkspace(manifest, layer, maxDraftRequests));
             continue;
         }
-        participants.push_back(DSparkCUDAQKVWave::quoteWorkspace(manifest, layer));
-        participants.push_back(DSparkCUDADraftPost::quoteWorkspace(manifest, layer, half.has_value()));
+        participants.push_back(DSparkCUDAQKVWave::quoteWorkspace(manifest, layer, maxDraftRequests));
+        participants.push_back(DSparkCUDADraftPost::quoteWorkspace(manifest, layer, half.has_value(), maxDraftRequests));
     }
-    participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(manifest.blockSize(), manifest.block().vocab));
+    participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(manifest.blockSize() * maxDraftRequests, manifest.block().vocab));
     if (nextn)
     {
         participants.push_back(NextNCUDAGraph::quoteJointWorkspace(manifest, participant.device));
@@ -127,7 +128,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
         participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest, splitLayer ? members : 1, maxDraftRequests));
         participants.push_back(DSparkCUDACommittedContext::quoteWorkspace(manifest, participant.device, contextLimit));
     }
-    participants.push_back(embedding_workspace::requirements({.graph_rows = manifest.blockSize()}));
+    participants.push_back(embedding_workspace::requirements({.graph_rows = manifest.blockSize() * maxDraftRequests}));
     const auto workspace = DeviceWorkspaceManager::planSerialFamily(participants);
     if (!workspace.valid())
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA workspace family: " + workspace.error);

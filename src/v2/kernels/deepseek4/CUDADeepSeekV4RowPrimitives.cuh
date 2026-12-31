@@ -624,10 +624,11 @@ __device__ __forceinline__ void publishCompletedCompressorInterval(const PoolArg
 }
 
 /** @brief Fixed prefill writers still use one CTA's exclusive compact-pool scratch. */
+template <bool Piece = false>
 __device__ __forceinline__ void publishCompletedCompressorInterval(const CompressorPoolArgs &a, int start, int block)
 {
     __shared__ CompressorIntervalScratch bank;
-    publishCompletedCompressorInterval(a, start, block, bank);
+    publishCompletedCompressorInterval<Piece>(a, start, block, bank);
 }
 
 } // namespace llaminar2::deepseek4::cuda_detail

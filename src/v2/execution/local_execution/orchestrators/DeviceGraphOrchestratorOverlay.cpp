@@ -3680,10 +3680,10 @@ namespace llaminar2
         // A serving session declares exactly the bodies that its window captures. Their recorders are never used, but the
         // graphs below name them, so they go last.
         std::vector<std::unique_ptr<IPagedBodyRecorder>> declared_bodies;
-        const auto declared_body = [&](int rows, bool piece, int width = 1) {
+        const auto declared_body = [&](int rows, bool piece, int width = 1, bool mixed = false) {
             auto layers = gpu_serving_->pages.layers;
             if (gpu_serving_->most_drafts && !layers.empty()) layers.pop_back(); // The predictor has the last one.
-            declared_bodies.push_back(layers.empty() ? declarePagedBody(gpu_serving_->declaredModelState(), rows, piece, piece ? 1 : width)
+            declared_bodies.push_back(layers.empty() ? declarePagedBody(gpu_serving_->declaredModelState(), rows, piece, piece ? 1 : width, true, false, mixed)
                                                      : declarePagedBody(std::move(layers), rows, piece, piece ? 1 : width));
             std::string error;
             ModelBuffers buffers = state_.toModelBuffers();
@@ -3830,13 +3830,23 @@ namespace llaminar2
         }
         if (gpu_serving_)
         {
-            for (int rows = 2; rows <= static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), 1u)); ++rows)
-                if (!append_forward_participant(declared_body(rows, false), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_requests"))
-                    return false;
-            for (int width = 2; width <= static_cast<int>(gpu_serving_->most_drafts) + 1; ++width)
-                for (int requests = 1; requests <= static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); ++requests)
-                    if (!append_forward_participant(declared_body(requests * width, false, width), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_drafts"))
+            if (gpu_serving_->mixed_block_verify)
+            {
+                const int max_mixed = static_cast<int>(serving_step::mostMixedRows(gpu_serving_->bodyLimits(), gpu_serving_->most_drafts));
+                for (int rows = 2; rows <= max_mixed; ++rows)
+                    if (!append_forward_participant(declared_body(rows, false, 1, true), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_mixed"))
                         return false;
+            }
+            else
+            {
+                for (int rows = 2; rows <= static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), 1u)); ++rows)
+                    if (!append_forward_participant(declared_body(rows, false), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_requests"))
+                        return false;
+                for (int width = 2; width <= static_cast<int>(gpu_serving_->most_drafts) + 1; ++width)
+                    for (int requests = 1; requests <= static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); ++requests)
+                        if (!append_forward_participant(declared_body(requests * width, false, width), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_drafts"))
+                            return false;
+            }
             for (int rows = static_cast<int>(gpu_serving_->bodyLimits().leastPiece()); rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
                 if (!append_forward_participant(declared_body(rows, true), WorkspaceGraphParticipantRole::Prefill, "forward_workspace_family_serving_piece"))
                     return false;

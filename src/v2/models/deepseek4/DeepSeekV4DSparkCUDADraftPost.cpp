@@ -25,6 +25,7 @@
 #include "kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.h"
 #include "kernels/cuda/moe/CUDAMoEBatchInvariantPolicy.h"
 #include "memory/BufferArena.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include "tensors/TensorKernels.h"
 #include "transfer/TransferEngine.h"
 #endif
@@ -87,9 +88,9 @@ struct Scratch
 };
 
 /** @return Serial numerical scratch plus the ordinary IMMA directory geometry. */
-Scratch scratchFor(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool splitExperts = false)
+Scratch scratchFor(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool splitExperts = false, int requests = 1)
 {
-    require(layer < m.stages(), "foreign draft layer");
+    require(layer < m.stages() && requests > 0 && requests <= 8, "foreign draft layer or request count");
     const auto &g = m.block();
     const std::array reductions{g.outputWidth, m.hidden(), m.hidden(), g.sharedWidth};
     int dense = 0;
@@ -103,7 +104,8 @@ Scratch scratchFor(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool s
         }
         else require(format == TensorType::FP32 || format == TensorType::BF16, "unsupported original dense format");
     }
-    const auto rows = static_cast<std::size_t>(m.blockSize()), experts = static_cast<std::size_t>(g.experts);
+    const auto rows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests);
+    const auto experts = static_cast<std::size_t>(g.experts);
     const auto slots = rows * g.selectedExperts;
     const auto ffn = static_cast<std::size_t>(splitExperts ? g.expertWidth / int(DrafterHalfLayout::kParticipants) : g.expertWidth);
     return {rows, static_cast<std::size_t>(m.hidden()), experts, slots, ffn,
@@ -138,10 +140,10 @@ public:
     /** @brief Pin the prepared sidecar and exact materialized graph roots. */
     DraftPost(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer,
         std::array<Root, kActivations.size()> a, std::array<TensorBase *, kRawRoles.size()> w,
-        std::optional<InlineSum> routedSum)
-        : IComputeStage(owner->device()), owner_(std::move(owner)), layer_(layer), a_(std::move(a)), w_(w),
+        std::optional<InlineSum> routedSum, int requests)
+        : IComputeStage(owner->device()), owner_(std::move(owner)), layer_(layer), requests_(requests), a_(std::move(a)), w_(w),
           splitExperts_(owner_->halves() && !owner_->halves()->hasDensePlanes()), routedSum_(std::move(routedSum)),
-          scratch_(scratchFor(owner_->manifest(), layer, splitExperts_)), storage_(device(), roots())
+          scratch_(scratchFor(owner_->manifest(), layer, splitExperts_, requests)), storage_(device(), roots())
     {
         require(!splitExperts_ || routedSum_.has_value(), "split MXFP4 experts require a peer sum endpoint");
     }
@@ -203,7 +205,7 @@ public:
         if (program_) validate(stream_);
         auto hash = 1469598103934665603ULL;
         const auto fold = [&](std::uint64_t x) { hash = (hash ^ x) * 1099511628211ULL; };
-        fold(reinterpret_cast<std::uintptr_t>(owner_.get())); fold(layer_); fold(generation_);
+        fold(reinterpret_cast<std::uintptr_t>(owner_.get())); fold(layer_); fold(static_cast<std::uint64_t>(requests_)); fold(generation_);
         for (auto *t : roots()) { fold(reinterpret_cast<std::uintptr_t>(t)); fold(reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr())); }
         for (const auto &l : leases_) fold(reinterpret_cast<std::uintptr_t>(l->data()));
         if (program_) fold(program_->captureIdentity());
@@ -237,6 +239,7 @@ private:
     }
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::size_t layer_;
+    const int requests_;
     const std::array<Root, kActivations.size()> a_;
     const std::array<TensorBase *, kRawRoles.size()> w_;
     const bool splitExperts_;
@@ -260,7 +263,7 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
     const auto &g = m.block();
     const auto &policy = m.stagePolicy(layer_);
     const auto &s = scratch_;
-    const int rows = m.blockSize(), h = m.hidden();
+    const int rows = m.blockSize() * requests_, h = m.hidden();
     const auto f = [&](unsigned i) { return static_cast<float *>(a_[i]->gpu_data_ptr()); };
     const auto r = [&](unsigned i) { return static_cast<const float *>(w_[i]->gpu_data_ptr()); };
     const auto ints = bank<int>("dspark_post_expert_ints", 2u*s.experts + 2u*s.slots);
@@ -268,6 +271,7 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
     const auto desc = bank<DeviceNativeQuantisedMatrixDesc>(metadata, 3u*s.experts);
     const PersistentWorkspacePublicationKey key{.word0 = workspace_->id(),
         .word1 = reinterpret_cast<std::uintptr_t>(owner_.get()), .word2 = layer_, .word3 = s.experts};
+    struct PublishedDraftExperts { const void *ptr; bool uniformMXFP4; };
     const auto published = workspace_->getOrCreatePersistentPublication(metadata, key, 1, [&](std::size_t slot) -> std::shared_ptr<void> {
         require(slot == 0, "immutable expert descriptor slot changed");
         std::vector<DeviceNativeQuantisedMatrixDesc> entries;
@@ -281,10 +285,21 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
             const auto tables = owner_->inspectCUDAExpertDirectory(layer_);
             for (const auto &table : tables) entries.insert(entries.end(), table.begin(), table.end());
         }
+        bool allMXFP4 = !entries.empty();
+        constexpr auto kMXFP4 = ::llaminar2::native_quantised_formats::MXFP4.codebook_id;
+        for (const auto &entry : entries)
+        {
+            if (!entry.valid() || entry.codebook_id != kMXFP4 || entry.arithmeticPolicyCodebookId() != kMXFP4)
+            {
+                allMXFP4 = false;
+                break;
+            }
+        }
         TransferEngine::instance().initializeWorkspaceMetadata(*leases_.back(), std::as_bytes(std::span{entries}), stream);
-        return std::make_shared<const void *>(desc.data());
+        return std::make_shared<PublishedDraftExperts>(PublishedDraftExperts{desc.data(), allMXFP4});
     });
-    require(static_cast<bool>(published) && *std::static_pointer_cast<const void *>(published.publication) == desc.data(),
+    const auto pubDir = published ? std::static_pointer_cast<const PublishedDraftExperts>(published.publication) : nullptr;
+    require(pubDir && pubDir->ptr == desc.data(),
         "workspace already publishes a foreign expert directory");
     const auto codes = s.dense ? bank<std::int8_t>(kDenseCodes, s.dense) : std::span<std::int8_t>{};
     const auto scales = s.dense ? bank<float>(kDenseScales, s.dense / 32u) : std::span<float>{};
@@ -322,7 +337,8 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
         .expertHiddenCodes = bank<std::int8_t>("dspark_post_hidden_codes", hiddenCells),
         .expertHiddenScales = bank<float>("dspark_post_hidden_scales", hiddenCells/32u),
         .combined = act(12, hiddenCells), .terminal = {shape, g.hc, h, f(12), f(3), f(4), f(0), f(0)},
-        .routedSum = splitExperts_ ? routedSum_->bind(device()) : PeerPushBinding{}};
+        .routedSum = splitExperts_ ? routedSum_->bind(device()) : PeerPushBinding{},
+        .uniformRoutedMXFP4 = pubDir->uniformMXFP4};
     generation_ = workspace_->id();
     program_.emplace(cuda::PackedDraftPostAttentionProgram::prepare(device(), b, generation_));
     stream_ = stream;
@@ -349,28 +365,29 @@ std::array<GraphArenaStorageEntry, 9> DSparkCUDADraftPost::declareActivations(co
         root(B::DSPARK_SHARED_GATE, sharedCols, sharedRows), root(B::DSPARK_SHARED_UP, sharedCols, sharedRows)};
 }
 
-WorkspaceRequirements DSparkCUDADraftPost::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool splitExperts)
+WorkspaceRequirements DSparkCUDADraftPost::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool splitExperts, int maxRequests)
 {
 #ifdef HAVE_CUDA
-    return scratchFor(m, layer, splitExperts).quote(layer);
+    return scratchFor(m, layer, splitExperts, maxRequests).quote(layer);
 #else
-    (void)m; (void)layer; (void)splitExperts;
+    (void)m; (void)layer; (void)splitExperts; (void)maxRequests;
     throw std::invalid_argument("DeepSeek-V4 draft post requires native CUDA");
 #endif
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDADraftPost::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    BufferArena &arena, std::size_t layer, std::optional<InlineSum> routedSum)
+    BufferArena &arena, std::size_t layer, std::optional<InlineSum> routedSum, int requests)
 {
 #ifdef HAVE_CUDA
-    require(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages(),
-        "requires original prepared layer and allocated arena");
+    require(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 && requests <= 8,
+        "requires original prepared layer, request count and allocated arena");
     const auto native = owner->target_->nativeContextPreparation();
     require(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "foreign PMA");
     const auto &m = owner->manifest();
     const auto &g = m.block();
     const std::array widths{g.hcWidth, g.queryWidth, g.hcMix, g.hc, g.hc*g.hc, m.hidden(), g.outputWidth,
         m.hidden(), g.selectedExperts, g.selectedExperts, m.hidden(), m.hidden(), m.hidden(), g.sharedWidth, g.sharedWidth};
+    const auto expectedRows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests);
     std::array<Root, kActivations.size()> a;
     std::array<TensorBase *, kRawRoles.size()> w;
     std::vector<const void *> addresses;
@@ -378,7 +395,7 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftPost::makeStage(std::shared_ptr<co
     {
         auto t = arena.getSharedTensor(kActivations[i]);
         require(t && !t->is_view() && t->transferStorageOwner() == t.get() && t->native_type() == TensorType::FP32 &&
-            t->shape() == std::vector<std::size_t>{static_cast<std::size_t>(m.blockSize()), static_cast<std::size_t>(widths[i])},
+            t->shape().size() == 2u && t->shape()[0] >= expectedRows && t->shape()[1] == static_cast<std::size_t>(widths[i]),
             "missing exact FP32 activation root");
         TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), owner->device());
         require(std::find(addresses.begin(), addresses.end(), t->gpu_data_ptr()) == addresses.end(), "activation roots alias");
@@ -397,9 +414,9 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftPost::makeStage(std::shared_ptr<co
     require(router == TensorType::FP32 || router == TensorType::BF16, "unsupported original router format");
     for (auto i : {1u, 2u, 3u, 4u, 6u})
         require(w[i]->native_type() == TensorType::FP32, "original mixer, bias and gain must be FP32");
-    return std::make_unique<DraftPost>(std::move(owner), layer, std::move(a), w, std::move(routedSum));
+    return std::make_unique<DraftPost>(std::move(owner), layer, std::move(a), w, std::move(routedSum), requests);
 #else
-    (void)owner; (void)arena; (void)layer; (void)routedSum;
+    (void)owner; (void)arena; (void)layer; (void)routedSum; (void)requests;
     throw std::invalid_argument("DeepSeek-V4 draft post requires native CUDA");
 #endif
 }

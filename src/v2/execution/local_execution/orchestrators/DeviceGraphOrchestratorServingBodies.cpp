@@ -139,7 +139,8 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
                 input.serving_block_drafter.kept, gpu_serving_->seats, std::move(rings));
         }
         const auto commit_name = commit->name();
-        if (width > 1)
+        const bool needs_undo = width > 1 || (gpu_serving_->mixed_block_verify && rows > 1);
+        if (needs_undo)
         {
             auto *dsv4 = dynamic_cast<DeepSeekV4Graph *>(graph_builder_.get());
             const auto &serving_rows = graph_builder_->config().deepseek_v4_serving_rows;
@@ -147,7 +148,7 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
                 return GraphBuildResult("DeepSeek-V4 serving verifier undo has no declared registry or workspace");
             auto undo = deepseek4::makeDeepSeekV4ServingVerifierUndoStage(
                 *arena_, *serving_rows->workspace(), dsv4->servingVerifierUndo(), state_.device_id,
-                static_cast<unsigned>(width), input.serving_block_drafter.window);
+                gpu_serving_->mixed_block_verify ? 1u : static_cast<unsigned>(width), input.serving_block_drafter.window);
             const auto undo_name = undo->name();
             graph.addNode(undo_name, std::move(undo), state_.device_id);
             graph.addNode(commit_name, std::move(commit), state_.device_id);
@@ -226,8 +227,8 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(
         static std::int32_t dummy_i32 = 0;
         static std::uint32_t dummy_u32 = 0;
         const serving_drafts::KeptRows dummy_kept{.count = &dummy_i32, .positions = &dummy_i32, .seats = &dummy_u32};
-        const auto declare = [&](Kind kind, int rows, int width, bool piece) {
-            auto body = declarePagedBody(gpu_serving_->declaredModelState(), rows, piece, piece ? 1 : width, kind == Kind::Predictor, true);
+        const auto declare = [&](Kind kind, int rows, int width, bool piece, bool mixed = false) {
+            auto body = declarePagedBody(gpu_serving_->declaredModelState(), rows, piece, piece ? 1 : width, kind == Kind::Predictor, true, mixed);
             auto result = buildForwardGraph(servingBodyInput({.kind = kind, .rows = rows, .width = piece ? rows : width, .seats = seats,
                 .most_rows = static_cast<int>(gpu_serving_->mostRows()), .piece = piece,
                 .tokens = static_cast<const std::int32_t *>(request_token_ids_dev_), .positions = static_cast<const std::int32_t *>(request_position_ids_dev_),
@@ -246,10 +247,19 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(
         const int most_draft = static_cast<int>(serving_step::mostDrafting(gpu_serving_->bodyLimits()));
         for (int requests = 1; requests <= most_draft; ++requests)
             if (!declare(Kind::Predictor, requests, 1, false)) return false;
-        const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); };
-        for (int width = 1; width <= widest; ++width)
-            for (int requests = 1; requests <= most(width); ++requests)
-                if (!declare(Kind::PredictorKV, requests * width, width, false)) return false;
+        if (gpu_serving_->mixed_block_verify)
+        {
+            const int max_mixed = static_cast<int>(serving_step::mostMixedRows(gpu_serving_->bodyLimits(), gpu_serving_->most_drafts));
+            for (int rows = 1; rows <= max_mixed; ++rows)
+                if (!declare(Kind::PredictorKV, rows, 1, false, rows > 1)) return false;
+        }
+        else
+        {
+            const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); };
+            for (int width = 1; width <= widest; ++width)
+                for (int requests = 1; requests <= most(width); ++requests)
+                    if (!declare(Kind::PredictorKV, requests * width, width, false)) return false;
+        }
         for (int rows = static_cast<int>(gpu_serving_->bodyLimits().leastPiece()); rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
             if (!declare(Kind::PredictorKV, rows, rows, true)) return false;
         return true;
@@ -360,10 +370,16 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
     std::string detail;
     const auto body = forward_engine_->deviceLoopGraphTemplate(*signature, &detail);
     if (!body) return fail("the forward graph is not one complete capture: " + detail);
-    if (request.kind == ServingBodyRequest::Kind::PredictorKV ||
-        (request.kind == ServingBodyRequest::Kind::Predictor && gpu_serving_->block_drafts))
-        return ServingBody{body->capture};
     const auto at = [](const ITensor *tensor) { return static_cast<const float *>(dynamic_cast<const TensorBase &>(*tensor).gpu_data_ptr()); };
+    if (request.kind == ServingBodyRequest::Kind::PredictorKV)
+        return ServingBody{body->capture};
+    if (request.kind == ServingBodyRequest::Kind::Predictor && gpu_serving_->block_drafts)
+    {
+        const float *conf = nullptr;
+        if (dspark_cuda_sidecar_ && dspark_cuda_sidecar_->manifest().method() != DrafterMethod::LearnedNextN)
+            if (const auto *tensor = arena_->getTensor(BufferId::DSPARK_CONFIDENCE)) conf = at(tensor);
+        return ServingBody{body->capture, nullptr, nullptr, false, conf};
+    }
     if (!output.logits || !at(output.logits)) return fail("the logits of the body have no device memory");
     const bool compact_argmax =
         request.kind == ServingBodyRequest::Kind::Predictor && !gpu_serving_->block_drafts &&
@@ -427,6 +443,8 @@ std::unique_ptr<IServingWindowDevice> DeviceGraphOrchestrator::openGPUServingGro
     }
     auto group = std::make_unique<CUDAServingWindowGroup>(*runners.front()->gpu_serving_, std::move(cards), runners.front()->servingCodecParameters(),
         CUDAServingWindowGroup::Limits{.abort = [&exchange] { return exchange.signalNativeCompletionAbort(); }, .poll = std::move(host_poll)});
+    if (runners.front()->gpu_serving_->most_drafts && !runners.front()->gpu_serving_->cost_target_base_us)
+        (void)group->calibrateStepCostLedger();
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     for (std::size_t i = 0; i < runners.size(); ++i) runners[i]->reportGPUServingWindow(group->card(i), seconds);
     return group;
@@ -452,9 +470,14 @@ bool DeviceGraphOrchestrator::openGPUServingWindow()
             storage.healthy = device_generation_storage_.control_device + sampling_math::kDeviceGenerationControlOk;
             storage.error = device_generation_storage_.control_device + sampling_math::kDeviceGenerationControlErrorCode;
         }
+        GPUServingSeatStates *const seat_states = gpu_serving_region_bank_
+            ? static_cast<GPUServingSeatStates *>(gpu_serving_region_bank_.get())
+            : static_cast<GPUServingSeatStates *>(gpu_serving_recurrent_bank_.get());
         auto window = std::make_unique<CUDAServingWindowDevice>(*gpu_serving_, GPUDeviceContextPool::instance().getNvidiaContext(state_.device_id.cuda_ordinal()),
             physical_memory_authority_, servingCodecParameters(),
-            *this, gpu_serving_recurrent_bank_.get(), PeerPushBinding{}, std::move(storage));
+            *this, seat_states, PeerPushBinding{}, std::move(storage));
+        if (gpu_serving_->most_drafts && !gpu_serving_->cost_target_base_us)
+            (void)window->calibrateStepCostLedger();
         reportGPUServingWindow(*window, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         gpu_serving_window_ = std::move(window);
         return true;

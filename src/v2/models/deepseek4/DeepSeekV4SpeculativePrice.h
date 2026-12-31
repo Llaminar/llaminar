@@ -1,11 +1,11 @@
 /**
  * @file DeepSeekV4SpeculativePrice.h
- * @brief Measured relative transaction costs behind the adaptive verification depth.
+ * @brief Cost-curve provenance behind adaptive speculative verification depth.
  *
- * Entry K is the cost of one transaction that verifies K proposals: its draft
- * work, K + 1 target rows and the accepted-state publication. Only ratios
- * matter. The tables are compiled in, never measured at startup, so a seeded
- * request selects the same depths, and therefore the same tokens, on every run.
+ * CPU keeps a compiled-in static baseline (used when --deterministic disables live CPU
+ * calibration). CUDA serving placements never hardcode per-GPU tables: they advertise
+ * SpeculativeCostCurve::RuntimeCalibrated and measure their exact affine step cost ledger
+ * once at runtime startup on whatever GPU(s), model weights, and quantization are live.
  */
 #pragma once
 
@@ -18,24 +18,27 @@
 
 namespace llaminar2::deepseek4
 {
-/** @brief Largest K any price table covers. */
+/** @brief Largest K any static CPU price table covers. */
 inline constexpr int kMaxPricedProposals = 15;
 
-/** @brief The machine and drafter layout behind a cost curve. Rank resolution names it once, and the plan carries it. */
+/** @brief Cost-curve source for adaptive verification depth. Rank resolution names it once, and the plan carries it. */
 enum class SpeculativeCostCurve : std::uint8_t
 {
-    None,             ///< Nobody measured this placement. Only a fixed depth is available.
-    CPU,              ///< Target and drafter on one CPU device.
-    SplitOnCUDAPair,  ///< Two CUDA cards that share target and drafter. A whole drafter costs several times more and has no curve.
+    None,               ///< No cost source for this placement. Only a fixed depth is available.
+    CPU,                ///< Target and drafter on one CPU device (static deterministic baseline + optional live CPU calibration).
+    RuntimeCalibrated,  ///< Homogeneous CUDA serving placement; measured once at startup on the live GPU(s).
 };
 
-/** @return Whether adaptive depth has a measured cost curve for @p method on @p curve. */
+/** @return Whether adaptive depth has a cost source (static CPU table or startup GPU calibration) for @p method on @p curve. */
 [[nodiscard]] constexpr bool hasSpeculativeTransactionPrice(DrafterMethod, SpeculativeCostCurve curve) noexcept
-{ return curve == SpeculativeCostCurve::CPU || curve == SpeculativeCostCurve::SplitOnCUDAPair; }
+{
+    return curve == SpeculativeCostCurve::CPU || curve == SpeculativeCostCurve::RuntimeCalibrated;
+}
 
 /**
- * @brief Return the static cost curve of one method.
- * @throws std::invalid_argument If no curve was measured for the combination.
+ * @brief Return the compiled-in static cost curve for CPU deterministic execution.
+ * @throws std::invalid_argument If @p curve has no static table (including RuntimeCalibrated GPU placements,
+ *         which calibrate their cost curve once at startup in the serving window).
  */
 [[nodiscard]] inline DSparkVerificationPrice speculativeTransactionPrice(DrafterMethod method, SpeculativeCostCurve curve)
 {
@@ -48,21 +51,10 @@ enum class SpeculativeCostCurve : std::uint8_t
     static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cpuNextN{
         1000, 1129, 1449, 1651, 1987, 2200, 2451, 2702,
         2953, 3204, 3455, 3706, 3957, 4208, 4459, 4710};
-    // Two H100 NVL, UD-Q8_K_XL targets with BF16 drafters, microseconds: stage times of the captured graphs at every fixed depth (60e728664, Integration
-    // build with stage clock, one prompt per model). Verifier passes of one to six rows take 5.39, 6.00, 6.93, 8.04, 9.38 and 10.34 ms with DSpark, and up to
-    // four rows 5.39, 5.97, 6.92 and 8.01 ms with NextN; the one-row pass was seen once, with NextN. Every entry adds the whole draft up to the automatic cap,
-    // publication and gaps: 0.96 ms for a DSpark block of five, 0.74 ms for two NextN steps. NextN takes the passes of five and six rows from DSpark.
-    // Entries above five continue with the mean step of the measured passes.
-    static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaPairBlock{
-        6350, 6960, 7890, 9000, 10340, 11300, 12290, 13280,
-        14270, 15260, 16250, 17240, 18230, 19220, 20210, 21200};
-    static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaPairNextN{
-        6130, 6710, 7660, 8750, 10120, 11080, 12070, 13060,
-        14050, 15040, 16030, 17020, 18010, 19000, 19990, 20980};
-    if (!hasSpeculativeTransactionPrice(method, curve))
-        throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth has no measured price on this placement; use --mtp-depth-policy fixed");
-    const bool block = method == DrafterMethod::DSparkBlock;
-    const auto &table = curve == SpeculativeCostCurve::CPU ? (block ? cpuBlock : cpuNextN) : (block ? cudaPairBlock : cudaPairNextN);
+    if (curve != SpeculativeCostCurve::CPU)
+        throw std::invalid_argument("DeepSeek-V4 speculation: no static transaction price table for this placement "
+            "(CUDA serving placements calibrate their cost curve at runtime startup)");
+    const auto &table = method == DrafterMethod::DSparkBlock ? cpuBlock : cpuNextN;
     return {table.data(), static_cast<int>(table.size())};
 }
 } // namespace llaminar2::deepseek4

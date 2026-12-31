@@ -3231,7 +3231,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 std::optional<PagedKVTierLimits> lower_tier;
                 no_paged_pool_reason_ = gpuServingRefusal({.serving = config_.servesRequests(), .cuda_cards = whole ? 1 : 0,
                     .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp), .drafter = static_cast<bool>(plan_.speculation),
-                    .block_drafter = plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock, .architecture = profile.architecture});
+                    .block_drafter = plan_.speculation && (plan_.speculation->method() == DrafterMethod::DSparkBlock || plan_.speculation->method() == DrafterMethod::LearnedNextN),
+                    .architecture = profile.architecture});
                 if (no_paged_pool_reason_.empty())
                 {
                     if (serving_geometry.page_tokens < 16 || (serving_geometry.page_tokens & (serving_geometry.page_tokens - 1)) != 0)
@@ -3239,9 +3240,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                                         std::to_string(serving_geometry.page_tokens));
                     if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
                         return setError("Serving on the GPU is refused: " + geometry_error);
-                    if (std::string refusal; !resolveGPULowerTier(prefix, attention_layers, serving_geometry.page_tokens, participant.mtp_enabled, 1, lower_tier, refusal)) return setError(refusal);
+                    const int tier_layers = profile.deepseek_v4 ? profile.mainLayerCount() : attention_layers;
+                    if (std::string refusal; !resolveGPULowerTier(prefix, tier_layers, serving_geometry.page_tokens, participant.mtp_enabled, 1, lower_tier, refusal)) return setError(refusal);
+                    const int drafts = plan_.speculation ? gpuServingDrafts(plan_.speculation->comparisons())
+                        : gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp));
                     participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps,
-                        gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp)), std::move(lower_tier), records_serving_logits_};
+                        drafts, std::move(lower_tier), records_serving_logits_};
                     participant.batch_size = 1;
                     // As on the CPU: every measured prompt is computed.
                     if (config_.benchmark_mode) plan_.runtime.prefix_cache.enabled = participant.prefix_cache.enabled = false;

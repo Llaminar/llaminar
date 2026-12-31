@@ -18,29 +18,6 @@ namespace
 {
 constexpr int kCopyLanes = 256, kRepeatLanes = 256;
 
-/** @brief Price candidate drafts across live requests via DSpark confidence logits (or Beta prior fallback). */
-[[maybe_unused]] __device__ bool scheduleDraftVerification(const serving_step::State &state, const float *confidence,
-    std::uint32_t requests, const std::uint32_t *capacities, const std::uint32_t *seats,
-    serving_draft::CrossRequestDraftSchedule &out)
-{
-    serving_draft::CrossRequestDraftInput in{};
-    in.requests = requests;
-    in.max_total_rows = state.most_body_rows;
-    const std::uint32_t stride = state.most_drafts ? state.most_drafts : 1u;
-    for (std::uint32_t i = 0; i < requests && i < serving_step::kMaxSeats; ++i)
-    {
-        const std::uint32_t cap = capacities[i] < serving_step::kMaxDrafts ? capacities[i] : serving_step::kMaxDrafts;
-        in.capacity[i] = cap;
-        const std::uint32_t seat = seats[i];
-        const float *row_conf = confidence ? confidence + static_cast<std::size_t>(i) * stride : nullptr;
-        if (!row_conf || !serving_draft::dsparkConfidenceSurvival(row_conf, cap, in.survival[i]))
-            serving_draft::nextnSurvivalEstimate(state.seats[seat].accepted, state.seats[seat].drafted, cap, in.survival[i], 4.0, 2.0);
-    }
-    const serving_draft::AffineRowCost cost{6000000u, 970000u}; // Matches post-grouped-flow 2x H100 NVL curve (ns).
-    out = serving_draft::scheduleCrossRequestDrafts(in, cost);
-    return out.valid;
-}
-
 __global__ void openWindowKernel(WindowBinding b)
 {
     WindowOrder &order = *b.order;
@@ -240,7 +217,21 @@ __device__ void afterBody(cudaGraphDeviceNode_t repeats, const cudaGraphDeviceNo
         return;
     }
     const bool ran = b.window->in_step;
-    serving_step::after(*b.state, *b.window, b.sampled);
+    if (ran && !b.window->following && b.window->drafting && b.state->block_drafts && b.state->confidence_scheduled && b.draft_confidence)
+    {
+        const std::uint32_t stride = b.state->most_drafts;
+        for (std::uint32_t req = 0u; req < b.window->requests; ++req)
+        {
+            const std::uint32_t member = b.window->member[req];
+            const std::uint32_t count = b.window->step.drafts[member] < serving_step::kMaxDrafts ? b.window->step.drafts[member] : serving_step::kMaxDrafts;
+            for (std::uint32_t j = 0u; j < count; ++j)
+                b.window->draft_confidence[static_cast<std::size_t>(member) * serving_step::kMaxDrafts + j] =
+                    b.draft_confidence[static_cast<std::size_t>(req) * stride + j];
+        }
+    }
+    serving_step::after(*b.state, *b.window, b.sampled, [](serving_step::State &st, serving_step::Window &win) {
+        if (st.block_drafts && st.confidence_scheduled) serving_draft::scheduleStepDrafts(st, win);
+    });
     cudaError_t status = sizeLaunch(repeats, dim3(b.window->repeats), b.window->repeats != 0u);
     if (status == cudaSuccess && save) status = sizeLaunch(*save, dim3(stateBlocks(b)), ran && !b.window->in_step && b.window->step.save);
     if (status == cudaSuccess && settle) status = sizeLaunch(*settle, dim3(settleBlocks(*b.window, *drafts), b.window->settled), b.window->settled != 0u);

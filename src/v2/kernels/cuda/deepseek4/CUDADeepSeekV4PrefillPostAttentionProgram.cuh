@@ -226,6 +226,17 @@ namespace llaminar2::deepseek4::cuda::post_attention
             (a.compute.scatter.canonical ? a.compute.scatter.topK : 1);
         const auto scatter = columns / cuda_detail::kThreads + (columns % cuda_detail::kThreads != 0u);
         auto useful = prefix > scatter ? prefix : scatter;
+        if constexpr (ExactVerifier)
+        {
+            if (a.compute.ownership.format == DeviceMoEWeightFormat::NativeQuantised)
+            {
+                const auto liveRoutes = static_cast<std::size_t>(rows) * static_cast<unsigned>(a.compute.ownership.topK);
+                const auto gStripes = static_cast<unsigned>(a.compute.routed.packed.gateUp.columns) / expert::kResidentExpertDecodeColumns;
+                const auto dStripes = static_cast<unsigned>(a.compute.routed.packed.down.columns) / expert::kResidentExpertDecodeColumns;
+                const auto routed = liveRoutes * (gStripes > dStripes ? gStripes : dStripes);
+                if (routed > useful) useful = routed;
+            }
+        }
         if (a.compute.verifierShared.output)
         {
             const auto &shared = a.compute.verifierShared;
@@ -276,6 +287,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         std::uint16_t *roundedPlane; ///< Counted Hopper operand.
         GroupedBF16PostViews grouped; ///< Present only in the grouped work ABI.
         std::optional<shared_fp8::Wave> fp8 = {}; ///< Present exactly for the grouped Hopper TP post.
+        bool servingExactFast = false; ///< True when bound to the dedicated slim-SMEM serving exact post entry.
 
         /** @brief Expose the exact active work ABI to both capture owners. */
         template<class Consumer> auto withWorkArguments(Consumer &&consume) const
@@ -310,7 +322,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
     [[nodiscard]] SealedNativePrefillPost sealNativePrefillPost(DeviceId device, NativePrefillPostArguments args,
         NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve,
         bool exact, std::span<std::uint16_t> rounded, const std::optional<GroupedBF16PostBinding> &grouped,
-        CountedRoutedArithmetic arithmetic, std::optional<shared_fp8::Wave> fp8);
+        CountedRoutedArithmetic arithmetic, std::optional<shared_fp8::Wave> fp8,
+        std::optional<std::pair<std::uint8_t, std::uint8_t>> uniformRoutedCodebooks = std::nullopt,
+        std::uint32_t routedCodebookMask = 0u);
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     [[nodiscard]] const void *groupedBF16SharedFP8PostEntry(PrefillHCTrunk trunk);

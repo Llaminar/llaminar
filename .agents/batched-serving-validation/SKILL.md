@@ -1,0 +1,118 @@
+---
+name: batched-serving-validation
+description: Run and evaluate canonical continuous-batched serving performance, >=384-token MTP/no-MTP exact token-ID parity, batch scaling, late mid-batch admission, and early client dropout validation across any Llaminar V2 model and serving backend (CUDA, ROCm, CPU, TP/PP, or hybrid GPU+CPU). Use whenever validating serving changes, benchmarking batched throughput/TTFT/ITL/TPOT, verifying MTP parity over long generations, or onboarding a model/backend to paged serving.
+---
+
+# Llaminar Batched Serving Benchmark & Validation
+
+## Purpose
+
+Use this skill to validate and benchmark **any** Llaminar V2 model and serving backend (CUDA, ROCm, CPU; single-device, TP, PP, or hybrid GPU+CPU; embedded MTP or external DSpark/NextN drafter) through the live `llaminar2 serve` HTTP/SSE server using the canonical harness:
+
+- [scripts/benchmarks/batched_serving_benchmark.py](../../scripts/benchmarks/batched_serving_benchmark.py)
+
+Always run canonical performance and parity certification against a **`Release`** build (`build_v2_release/llaminar2`), never a `Debug` binary.
+
+## Mandatory Validation Gates
+
+A batched serving change or model/backend onboarding passes only when all four suites pass with zero failures:
+
+1. **Full `>= 384`-Token Exact Token-ID Parity (`parity`)**
+   - Uses `return_token_ids: true` and `return_runtime_summary: true` on `/v1/chat/completions` so raw runner token IDs are compared directly (never relying on lossy text re-tokenization).
+   - Verifies **100% exact token-ID equality** across `>= 384` generated tokens (default `--parity-tokens 384`; refuses `< 384` unless `--allow-short-parity` is explicitly passed for quick smoke tests):
+     - Solo (`B = 1`) no-MTP vs batched (`B = 2, 4, 8, ...`) no-MTP (**batch invariance**).
+     - Solo (`B = 1`) MTP vs solo no-MTP (**M=1 speculative equivalence**).
+     - Batched (`B = 2, 4, 8, ...`) MTP vs solo no-MTP (**continuous-batched speculative equivalence**).
+   - Covers **both** greedy (`temperature = 0`) and seeded stochastic (`temperature = 0.7, top_p = 0.95, seed = fixed`) sampling, and asserts every parity prompt actually generated `>= 384` tokens (preventing early-EOS false passes).
+
+2. **Batch Scaling & Standard Serving Metrics (`scaling`)**
+   - Sweeps concurrent cold SSE requests across `--batch-sizes` (e.g., `1,2,4,8` or `1,2,4,8,16`) for both `--no-mtp` and MTP/speculative lanes sequentially (no VRAM or compute contention).
+   - Reports vLLM-standard serving metrics:
+     - Aggregate decode throughput (`tok/s`) & scaling factor vs `B = 1`
+     - Aggregate output throughput (`tok/s`) & prefill throughput (`tok/s`)
+     - Per-client decode throughput (`tok/s/req`)
+     - **TTFT** (`mean`, `p50`, `p95`, `p99`, `max` in ms)
+     - **ITL** (inter-token latency `mean`, `p50`, `p95`, `p99`, `max` in ms)
+     - **TPOT** (time per output token `mean`, `p50`, `p95`, `p99` in ms)
+     - **E2E** latency (`mean`, `p50`, `p95`, `p99` in s) & SLO goodput (`--slo-ttft-ms`, `--slo-tpot-ms`)
+     - **MTP speedup vs no-MTP** at every batch size `B`, `/stats` deltas, runtime startup cost-curve calibration log, and auto-detected GPU telemetry (`nvidia-smi` / `rocm-smi`).
+   - Add `--include-prefix-cache` to also measure a warm shared-prefix wave.
+
+3. **Dynamic Late Admission (`late_admission`)**
+   - Injects new streaming clients mid-flight while an active base batch is decoding.
+   - Verifies **non-blocking admission** (`late.first_tok_t < max(base.finish_t)`), measures late TTFT and base-batch prefill-induced ITL transition jitter (`steady` vs `transition` ITL), and proves **100% exact output parity** against solo runs for both base and late clients.
+
+4. **Early Client Dropout & Seat/KV Reclamation (`early_dropout`)**
+   - Abruptly terminates half the active batch mid-stream with hard TCP `SO_LINGER` `RST` sockets at staggered chunk offsets, then immediately admits replacement clients into the freed seats.
+   - Verifies zero errors/hangs on survivors, **100% exact output parity** on both survivors and replacements vs solo runs, reclamation-to-first-token latency, and healthy post-test `/health`.
+
+## Canonical Commands
+
+### 1. Single-GPU or Auto-Planned Model with Embedded MTP (e.g., Qwen4Exp on CUDA / ROCm / CPU)
+
+```bash
+python3 scripts/benchmarks/batched_serving_benchmark.py \
+  --binary ./build_v2_release/llaminar2 \
+  --model /path/to/model.gguf \
+  --parallel 8 \
+  --batch-sizes 1,2,4,8 \
+  --parity-batch-sizes 1,2,4,8 \
+  --parity-tokens 384 \
+  --include-prefix-cache \
+  --output-json /tmp/batched_serving_report.json
+```
+
+Omit `--device` to test production `--auto` planning, or pass `--device cuda:0`, `--device rocm:0`, or `--device cpu:0` to pin a specific backend.
+
+### 2. Model with External Drafter (e.g., DeepSeek-V4 + DSpark / NextN)
+
+```bash
+python3 scripts/benchmarks/batched_serving_benchmark.py \
+  --binary ./build_v2_release/llaminar2 \
+  --model /path/to/DeepSeek-V4-00001-of-00004.gguf \
+  --mtp-model /path/to/dspark-BF16.gguf \
+  --mtp-depth-policy dynamic \
+  --mtp-draft-tokens 5 \
+  --device cuda:0 \
+  --parallel 8 \
+  --context-length 4096 \
+  --batch-sizes 1,2,4,8 \
+  --parity-batch-sizes 1,2,4,8 \
+  --parity-tokens 384 \
+  --output-json /tmp/dsv4_batched_serving_report.json
+```
+
+### 3. Explicit Multi-GPU TP / PP / Hybrid GPU+CPU Topologies
+
+Pass topology flags cleanly via `--server-extra-args` (or `--config /path/to/plan.json`):
+
+```bash
+python3 scripts/benchmarks/batched_serving_benchmark.py \
+  --binary ./build_v2_release/llaminar2 \
+  --model /path/to/model.gguf \
+  --server-extra-args "--expert-tier accelerator=cuda:0,cuda:1;priority=0 --expert-tier capacity=cpu:0,cpu:1;priority=10" \
+  --parallel 8 \
+  --batch-sizes 1,2,4,8 \
+  --parity-tokens 384 \
+  --output-json /tmp/hybrid_serving_report.json
+```
+
+### 4. External Server Mode (Any Already-Running Server / MPI Cluster)
+
+```bash
+python3 scripts/benchmarks/batched_serving_benchmark.py \
+  --base-url http://127.0.0.1:8080 \
+  --baseline-url http://127.0.0.1:8081 \
+  --parallel 8 \
+  --batch-sizes 1,2,4,8 \
+  --parity-tokens 384 \
+  --output-json /tmp/external_serving_report.json
+```
+
+## Interpreting Results & Failure Triage
+
+- **Runtime startup calibration check**: Confirm managed server logs contain `[Serving] Calibrated runtime step cost ledger ...` with realistic positive microsecond values for the hardware on hand (no hardcoded GPU curves).
+- **Parity mismatch**: The report prints the exact `index`, `expected_token`, and `actual_token`. If `batchN_nomtp` fails against `solo_nomtp`, investigate batch-invariance (cross-seat page/ring aliasing or non-deterministic reductions). If only `mtp` fails against `no_mtp`, investigate verifier undo, accepted-state commit, or RNG position-keying (see `.agents/mtp-tuning/SKILL.md`).
+- **Late-admission overlap failure**: Indicates static batching or prefill starvation preventing admission until active decoders finish. Check chunked prefill scheduling in `ServingStepRules.h`.
+- **Early-dropout survivor mismatch or hung replacement**: Indicates seat/page cancellation leaked frames or corrupted a neighboring seat's KV/recurrent/drafter state.
+- **MTP slower than no-MTP at high `B`**: Inspect the calibrated startup cost ledger (`target_base_us`, `target_row_us`, `draft_start_us`, `draft_per_us`) and dynamic draft gate decisions in `ServingStepRules.h` / `ServingDraftScheduler.h`.

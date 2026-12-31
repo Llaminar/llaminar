@@ -321,7 +321,13 @@ TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
     auto qwen4_mtp = qwen4;
     qwen4_mtp.mtp = true;
     EXPECT_EQ(gpuServingRefusal(qwen4_mtp), "") << "qwen4exp predictor has serving bodies";
-    refused([](auto &f) { f.architecture = "deepseek4"; }, "a single GPU");
+    const GPUServingFacts dsv4_one{.serving = true, .cuda_cards = 1, .architecture = "deepseek4"};
+    EXPECT_EQ(gpuServingRefusal(dsv4_one), "") << "single-GPU DeepSeek-V4 has exact serving bodies";
+    auto dsv4_one_drafter = dsv4_one;
+    dsv4_one_drafter.drafter = true;
+    EXPECT_NE(gpuServingRefusal(dsv4_one_drafter).find("--no-mtp"), std::string::npos);
+    dsv4_one_drafter.block_drafter = true;
+    EXPECT_EQ(gpuServingRefusal(dsv4_one_drafter), "") << "single-GPU DeepSeek-V4 block drafter has serving bodies";
     const GPUServingFacts cards{.serving = true, .cuda_cards = 2, .architecture = "deepseek4"};
     EXPECT_EQ(gpuServingRefusal(cards), "");
     auto drafter = cards;
