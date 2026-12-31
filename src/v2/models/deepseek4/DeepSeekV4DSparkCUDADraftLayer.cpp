@@ -650,8 +650,15 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
         require(w.tensor && w.immutable && w.tensor->gpu_data_ptr() && w.tensor->current_device() == device &&
             w.tensor->native_type() == rawFormat(role), "missing original immutable weight");
     }
-    const std::size_t count = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests) * static_cast<std::size_t>(m.hidden());
+    const std::size_t totalRows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests);
+    const std::size_t count = totalRows * static_cast<std::size_t>(m.hidden());
     std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
+    if (totalRows <= PeerPushLayout::inline_channels && split.communicator->hasRankOrderedPeerPush())
+    {
+        out.emplace_back(prefix, std::make_unique<DraftLayer>(owner, layer, std::move(a), Root{},
+            InlineSum::between(*split.communicator, split.participant), seats, LayerPhase::Both, requests));
+        return out;
+    }
     out.emplace_back(prefix + ".pre", std::make_unique<DraftLayer>(owner, layer, a, Root{}, std::nullopt, seats, LayerPhase::Pre, requests));
     {
         TPAllreduceStage::Params sum;

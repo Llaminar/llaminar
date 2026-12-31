@@ -92,7 +92,8 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
     using S = decode_flow::PostAttentionRowsSchedule;
     using Boundary = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
     const auto count = static_cast<unsigned>(rows.size());
-    if (!count || count > decode_flow::kMaxServingBodyRows) throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows or too many rows");
+    const unsigned maxRows = (!rows.empty() && rows[0].staticExperts) ? decode_flow::kMaxDraftBodyRows : decode_flow::kMaxServingBodyRows;
+    if (!count || count > maxRows) throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows or too many rows");
     std::vector<PackedDecodePostAttentionProgram> sealed;
     sealed.reserve(count);
     for (unsigned r = 0; r < count; ++r)

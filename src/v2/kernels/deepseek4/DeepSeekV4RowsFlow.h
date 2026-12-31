@@ -28,6 +28,7 @@ namespace llaminar2::deepseek4::decode_flow
      *        their block scales and the gate and up rows of the shared expert.
      */
     inline constexpr unsigned kMaxServingBodyRows = 32u;
+    inline constexpr unsigned kMaxDraftBodyRows = 40u;
     inline constexpr std::size_t kPostRowHidden = 4096, kPostRowMiddle = 6u * 1024u, kPostRowShared = 1024;
     inline constexpr std::size_t kPostRowScratchBytes = kPostRowHidden + kPostRowMiddle +
         (kPostRowHidden / 32u + kPostRowMiddle / 32u + 2u * kPostRowShared) * sizeof(float);

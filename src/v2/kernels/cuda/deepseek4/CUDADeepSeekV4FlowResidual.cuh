@@ -121,7 +121,7 @@ namespace llaminar2::deepseek4::cuda::residual
      * @param arrived Called by one thread when its first requests have come back from memory.
      */
     template <class Arrived = NoHint>
-    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Arriving &block, const Arrived &arrived = {})
+    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Arriving &block, const Arrived &arrived = {}, bool doPreload = true)
     {
         const unsigned t = threadIdx.x, q = t >> 3, j = t & 7u, column = 256u * q + kChains * worker + j;
         float x[4], coefficient = 0.f;
@@ -135,7 +135,7 @@ namespace llaminar2::deepseek4::cuda::residual
             for (unsigned k = 0; k < 4; ++k) x[k] = a.trunk[k * 4096u + column];
             request = block.request(column);
         }
-        else preloadByUpperHalf(weights, worker, s);
+        else if (doPreload) preloadByUpperHalf(weights, worker, s);
         const float *const post = s.fold[0], *const comb = s.fold[0] + 4;
         if (t < 20u) s.fold[0][t] = coefficient;
         if (t < 128u)

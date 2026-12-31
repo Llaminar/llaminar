@@ -21,6 +21,8 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DecodeOutput.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4DraftHead.h"
+#include "kernels/common/FloatingPointVerifierLaunch.h"
 
 TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
 {
@@ -1687,6 +1689,318 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
     {
         ASSERT_NO_FATAL_FAILURE(replay(groups, guard, IndexerStorage::HopperE4M3));
         ASSERT_NO_FATAL_FAILURE(replay(groups, guard, IndexerStorage::MXFP4));
+    }
+}
+
+TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
+{
+    namespace backend = llaminar2::deepseek4::cuda;
+    namespace projection = llaminar2::cuda;
+    using Bank = decode_flow::PreAttentionBank;
+    using Half = projection::FloatingDecodeProjection;
+    constexpr unsigned kCap = decode_flow::kMaxDraftBodyRows; // 40
+    constexpr int groups = int(decode_flow::PreAttentionSchedule::kGroups), rank = 1024, hidden = 4096, hc = 4, mixWidth = (2 + hc) * hc, dim = 512,
+        heads = groups * 8, reduction = groups * rank, idxHeads = 64, idxDim = 128, wide = 2 * dim, window = 128, topK = 512, context = 65536;
+    constexpr std::uint64_t generation = 99;
+    static constexpr RowExtent one{1, nullptr};
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    cudaDeviceProp hardware{};
+    CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
+    if (hardware.major != 9 || hardware.minor != 0) GTEST_SKIP() << "Requires Hopper";
+    llaminar2::initializeCUDAHardwareMetadata();
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
+    ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
+
+    // 1. BF16 LMHead (N=64640, K=4096, TP2 shard) & DSpark DraftHead
+    {
+        constexpr int N = 64640, K = 4096;
+        DeviceBuffer<std::uint16_t> W(std::size_t(N) * K);
+        DeviceBuffer<float> A(std::size_t(kCap) * K), C(std::size_t(kCap) * N), Cref(std::size_t(kCap) * N);
+        {
+            std::vector<std::uint16_t> hW(W.count);
+            for (std::size_t i = 0; i < hW.size(); ++i) hW[i] = static_cast<std::uint16_t>(0x3b80u + ((i * 2654435761u) >> 24));
+            upload(W, hW);
+            upload(A, randomVector(A.count, 7711, 0.25f));
+        }
+        const float *hA[1] = {A.data};
+        const float *hB[1] = {reinterpret_cast<const float *>(W.data)};
+        float *hC[1] = {C.data};
+        // 0-ULP parity check vs M=1 serial for M=8, 12, 16, 24, 32
+        for (int r = 0; r < 32; ++r)
+        {
+            const float *hA1[1] = {A.data + std::size_t(r) * K};
+            float *hC1[1] = {Cref.data + std::size_t(r) * N};
+            ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(hA1, hB, hC1, 1, N, K, 1, 1, ordinal, stream_));
+        }
+        CUDA_OK(cudaStreamSynchronize(stream_));
+        const auto refAll = download(Cref);
+        for (int M : {1, 4, 8, 12, 16, 24, 32})
+        {
+            CUDA_OK(cudaMemsetAsync(C.data, 0, std::size_t(M) * N * sizeof(float), stream_));
+            llaminar2::CUDAGraphCapture cap(stream_, ordinal);
+            ASSERT_TRUE(cap.beginCapture());
+            ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(hA, hB, hC, M, N, K, 1, 1, ordinal, stream_));
+            ASSERT_TRUE(cap.endCapture());
+            ASSERT_TRUE(cap.instantiate());
+            ASSERT_TRUE(cap.launch());
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto got = download(C);
+            ASSERT_EQ(std::memcmp(got.data(), refAll.data(), std::size_t(M) * N * sizeof(float)), 0) << "LMHead_BF16 0-ULP mismatch at M=" << M;
+            const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return cap.launch(); });
+            std::printf("BREAKDOWN LMHead_BF16 M=%2d N=%d K=%d warm=%.1f us cold=%.1f us (0-ULP PASS)\n", M, N, K, warm, cold);
+        }
+        DeviceBuffer<std::byte> planeBuf(llaminar2::deepseek4::CUDADraftHeadPlane::bytes(N, K));
+        const auto plane = llaminar2::deepseek4::CUDADraftHeadPlane::encode(
+            W.data, 0, N, K, std::span<std::byte>(planeBuf.data, planeBuf.count), stream_);
+        CUDA_OK(cudaStreamSynchronize(stream_));
+        for (auto [reqs, props] : std::array<std::pair<int, int>, 5>{{{1, 5}, {4, 5}, {6, 5}, {8, 3}, {8, 5}}})
+        {
+            llaminar2::CUDAGraphCapture cap(stream_, ordinal);
+            ASSERT_TRUE(cap.beginCapture());
+            plane.recordBatch(A.data, reqs, props, props, C.data, hardware.multiProcessorCount, stream_);
+            ASSERT_TRUE(cap.endCapture());
+            ASSERT_TRUE(cap.instantiate());
+            const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return cap.launch(); });
+            std::printf("BREAKDOWN DraftHead_INT8 reqs=%d props=%d rows=%2d warm=%.1f us cold=%.1f us\n", reqs, props, reqs * props, warm, cold);
+        }
+    }
+
+    // 2. Pre-Attention Seats & DraftSeats across ratio = 0, 128, 4 and rows = 1, 8, 16, 24, 32, 40
+    struct Exact
+    {
+        DeviceBuffer<std::uint16_t> wide;
+        DeviceBuffer<std::uint8_t> plane;
+        std::size_t cells;
+        Exact(unsigned rows, unsigned width, unsigned seed) : wide(std::size_t(rows) * width), plane(SharedFP8Geometry::weightPlane(rows, width).bytes()), cells(wide.count)
+        {
+            (void)seed;
+            std::vector<std::uint8_t> packed(plane.count, 120u);
+            if (cudaMemcpy(plane.data, packed.data(), packed.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemset(wide.data, 0x3c, wide.count * sizeof(std::uint16_t)) != cudaSuccess)
+                throw std::runtime_error("Exact init failed");
+        }
+        decode_flow::ExactMatrix operand() const { return {plane.data, plane.data + cells}; }
+    };
+    Exact queryA{1024u, 4096u, 1}, rawKV{512u, 4096u, 2}, queryB{16384u, 1024u, 3}, indexQuery{8192u, 1024u, 4}, outputA{4096u, 4096u, 5}, outputB{4096u, 4096u, 6};
+    DeviceBuffer<float> matrix(mixWidth * hc * hidden), scale(3), base(mixWidth), gain(hidden), queryGain(rank), rawGain(dim), sinks(heads);
+    DeviceBuffer<std::uint16_t> halfMatrix(std::size_t(wide) * hidden);
+    CUDA_OK(cudaMemset(matrix.data, 0, matrix.count * sizeof(float)));
+    CUDA_OK(cudaMemset(halfMatrix.data, 0x3c, halfMatrix.count * sizeof(std::uint16_t)));
+    upload(scale, std::vector<float>{0.25f, 0.50f, 0.375f});
+    upload(base, std::vector<float>(mixWidth, 0.05f));
+    upload(gain, std::vector<float>(hidden, 1.0f));
+    upload(queryGain, std::vector<float>(rank, 1.0f));
+    upload(rawGain, std::vector<float>(dim, 1.0f));
+    upload(sinks, std::vector<float>(heads, 0.1f));
+    const auto positiveRope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const RopePolicy bottleneckRope{.ropeDim = 0};
+    const PackedKVEntryFormat fmt{dim, 64};
+    const PackedIndexerKeyFormat keyFmt{idxDim, IndexerStorage::HopperE4M3};
+
+    enum Region { Mixes, Normalized, Post, Comb, QueryA, QueryB, RawKV, CompKV, CompScore, IndexKV, IndexScore, IndexWeights, IndexQuery, RegionCount };
+    const std::array<int, RegionCount> widths{mixWidth, hidden, hc, hc * hc, rank, heads * dim, dim, wide, wide, 2 * idxDim, 2 * idxDim, idxHeads, idxHeads * idxDim};
+    struct RowBuffers
+    {
+        std::array<std::unique_ptr<DeviceBuffer<float>>, RegionCount> regions;
+        DeviceBuffer<float> trunk, prior, attention, partial, low, sum, scores;
+        DeviceBuffer<std::int32_t> ids;
+        RowBuffers(const std::array<int, RegionCount> &w, int pitch)
+            : trunk(hc * hidden), prior(hidden), attention(heads * dim), partial(deepSeekV4SparseAttentionPartialElements(heads, dim)), low(reduction), sum(hidden), scores(pitch), ids(topK)
+        {
+            for (unsigned i = 0; i < RegionCount; ++i)
+            {
+                regions[i] = std::make_unique<DeviceBuffer<float>>(w[i]);
+                if (cudaMemset(regions[i]->data, 0, regions[i]->count * sizeof(float)) != cudaSuccess)
+                    throw std::runtime_error("RowBuffers init failed");
+            }
+            if (cudaMemset(trunk.data, 0, trunk.count * sizeof(float)) != cudaSuccess ||
+                cudaMemset(prior.data, 0, prior.count * sizeof(float)) != cudaSuccess)
+                throw std::runtime_error("RowBuffers init failed");
+        }
+    };
+    DeviceBuffer<std::int32_t> positions(kCap);
+    DeviceBuffer<std::uint8_t> banks(kCap * sizeof(Bank));
+    DeviceBuffer<std::uint8_t> arrivalsBuf(kCap * sizeof(decode_flow::PreAttentionRowArrivals));
+    DeviceBuffer<std::uint8_t> scratchBuf(kCap * sizeof(decode_flow::PreAttentionRowScratch));
+    DeviceBuffer<std::uint8_t> wideTableBuf(kCap * backend::NativeAttentionRowsGrid::kWideTableRowBytes);
+    auto *const rowScratch = reinterpret_cast<decode_flow::PreAttentionRowScratch *>(scratchBuf.data);
+    DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes());
+    CUDA_OK(cudaMemset(ring.data, 0, ring.count));
+
+    double layerUs[3][6][2] = {}; // [ratioIdx][cfgIdx][posIdx]
+    const std::array<std::pair<unsigned, unsigned>, 6> cfgs{{{1, 1}, {8, 1}, {16, 2}, {24, 3}, {32, 4}, {40, 5}}};
+
+    for (int ri = 0; ri < 3; ++ri)
+    {
+        const int ratio = ri == 0 ? 0 : (ri == 1 ? 128 : 4);
+        const int pitch = ratio ? context / ratio : 1;
+        std::vector<std::unique_ptr<RowBuffers>> rows;
+        for (unsigned r = 0; r < kCap; ++r) rows.push_back(std::make_unique<RowBuffers>(widths, pitch));
+        struct Carry
+        {
+            CompressorGeometry geometry;
+            DeviceBuffer<float> kv, score, bias;
+            DeviceBuffer<std::uint8_t> pool;
+            explicit Carry(CompressorGeometry g) : geometry(g), kv(g.stateRows() * g.projectionWidth()), score(kv.count), bias(g.ratio * g.projectionWidth()), pool(g.poolRows * g.entryBytes())
+            {
+                if (cudaMemset(kv.data, 0, kv.count * sizeof(float)) != cudaSuccess ||
+                    cudaMemset(score.data, 0, score.count * sizeof(float)) != cudaSuccess ||
+                    cudaMemset(bias.data, 0, bias.count * sizeof(float)) != cudaSuccess ||
+                    cudaMemset(pool.data, 0, pool.count) != cudaSuccess)
+                    throw std::runtime_error("Carry init failed");
+            }
+            backend::IngressCompactStateBinding bind(const std::int32_t *position, const backend::DecodeCompressorInputs &input, const float *g, RopePolicy rope) const
+            {
+                return {{one, geometry, position, input.kv.output, input.score.output, bias.data, kv.data, score.data, g, 1e-6f, rope, pool.data}, kv.data, score.data};
+            }
+        };
+        std::optional<Carry> attentionCarry, indexerCarry;
+        if (ratio) attentionCarry.emplace(CompressorGeometry{ratio, dim, context / ratio, CompressedStream::Attention, 64});
+        if (ratio == 4) indexerCarry.emplace(CompressorGeometry{4, idxDim, context / ratio, CompressedStream::Indexer, 0, IndexerStorage::HopperE4M3});
+
+        std::vector<backend::NativeAttentionProgram> programs;
+        for (unsigned r = 0; r < kCap; ++r)
+        {
+            auto &row = *rows[r];
+            const std::int32_t *const position = positions.data + r;
+            const auto ptr = [&](Region region) { return row.regions[region]->data; };
+            const auto bf16 = [&](Region region, const std::uint16_t *w, int width) {
+                return backend::DecodeProjectionOutput{Half{Half::Encoding::BF16, w, widths[region], width}, ptr(region), widths[region]};
+            };
+            backend::DecodeIngressBinding inv{
+                .mixes = {Half{Half::Encoding::FP32, matrix.data, mixWidth, hc * hidden}, ptr(Mixes), mixWidth},
+                .read = {.extent = one, .hc = hc, .hidden = hidden, .trunk = row.trunk.data, .mixes = ptr(Mixes), .scale = scale.data, .base = base.data,
+                         .gain = gain.data, .output = ptr(Normalized), .post = ptr(Post), .comb = ptr(Comb)},
+                .queryA = bf16(QueryA, queryA.wide.data, hidden),
+                .queryBottleneck = {one, 1, rank, true, 1e-6f, queryGain.data, bottleneckRope, false, ActivationQuant::None, position, ptr(QueryA)},
+                .queryB = bf16(QueryB, queryB.wide.data, rank),
+                .queryFinish = {one, heads, dim, true, 1e-6f, nullptr, positiveRope, false, ActivationQuant::None, position, ptr(QueryB)},
+                .rawKV = bf16(RawKV, rawKV.wide.data, hidden),
+                .rawFinish = {one, 1, dim, true, 1e-6f, rawGain.data, positiveRope, false, ActivationQuant::FP8NopeBF16Rope, position, ptr(RawKV)},
+                .codes = {}, .scales = {}};
+            if (ratio)
+            {
+                auto a = bf16(CompKV, halfMatrix.data, hidden), b = bf16(CompScore, halfMatrix.data, hidden);
+                if (ratio == 128) { a.columns = b.columns = dim; std::get<Half>(a.weights).columns = dim; std::get<Half>(b.weights).columns = dim; }
+                inv.compressor = backend::DecodeCompressorInputs{a, b};
+                inv.compressor->state = attentionCarry->bind(position, *inv.compressor, rawGain.data, positiveRope);
+                inv.priorFFN = backend::IngressFFN{{one, hc, hidden, row.prior.data, ptr(Post), ptr(Comb), row.trunk.data, row.trunk.data}, nullptr};
+            }
+            if (ratio == 4)
+            {
+                inv.indexer = backend::DecodeIndexerInputs{{bf16(IndexKV, halfMatrix.data, hidden), bf16(IndexScore, halfMatrix.data, hidden)},
+                    bf16(IndexWeights, halfMatrix.data, hidden), bf16(IndexQuery, indexQuery.wide.data, rank),
+                    {one, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false, ActivationQuant::HadamardE4M3, position, ptr(IndexQuery)}};
+                inv.indexer->compressor.state = indexerCarry->bind(position, inv.indexer->compressor, rawGain.data, positiveRope);
+            }
+            const auto access = ratio == 4 ? CompressedAccess::Selected : ratio ? CompressedAccess::All : CompressedAccess::None;
+            backend::NativeAttentionBinding sparse{llaminar2::DeviceRowRange::fullyActive(1),
+                {one, heads, fmt, window, ratio, topK, access, 1.f / std::sqrt(float(dim)), positiveRope, position, ptr(QueryB), ptr(RawKV), ring.data,
+                 ratio ? attentionCarry->pool.data : nullptr, ratio == 4 ? row.ids.data : nullptr, sinks.data, row.attention.data, row.partial.data,
+                 kDeepSeekV4SparseAttentionChunks},
+                {one, fmt, window, position, ptr(RawKV), ring.data},
+                std::nullopt, backend::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw};
+            if (ratio == 4)
+            {
+                sparse.indexer = IndexerTopKArgs{one, idxHeads, keyFmt, ratio, topK, pitch, 1, position, ptr(IndexQuery), ptr(IndexWeights), 1.f / 64.f,
+                                                 indexerCarry->pool.data, row.scores.data, row.ids.data};
+                sparse.admittedContext = context;
+            }
+            sparse.flow = reinterpret_cast<Bank *>(banks.data) + r;
+            sparse.exact = {queryA.operand(), rawKV.operand(), queryB.operand(), indexQuery.operand(), outputA.operand(), outputB.operand()};
+            const backend::AttentionOutputPartialBinding output{
+                {one, groups, rank, hidden, WeightFormat::BF16, outputA.wide.data, row.attention.data, row.low.data},
+                Half{Half::Encoding::BF16, outputB.wide.data, hidden, reduction}, {row.sum.data, hidden}, hidden, {}, {}, sparse.raw};
+            programs.push_back(backend::NativeAttentionProgram::preparePreSum(device, inv, sparse, output, generation,
+                llaminar2::NativeCoResidencyReservation::none(), DecodeAttentionLayout::HopperFlow));
+        }
+
+        constexpr unsigned seats = 8, pageTokens = 256, pagesPerRequest = 24; // 6144 tokens
+        const std::array<std::size_t, 2> entryBytes{std::size_t(fmt.entryBytes()), std::size_t(keyFmt.entryBytes())};
+        const unsigned perPage = ratio ? pageTokens / unsigned(ratio) : 0u;
+        const std::array<std::size_t, 2> sectionAt{0u, (perPage * entryBytes[0] + 255u) / 256u * 256u};
+        const std::size_t frameBytes = sectionAt[1] + (ratio == 4 ? (perPage * entryBytes[1] + 255u) / 256u * 256u : 0u) + 256u;
+        using llaminar2::serving_pages::PageEntry;
+        using llaminar2::serving_pages::PagePlace;
+        const std::size_t frameCount = std::size_t(seats) * pagesPerRequest;
+        DeviceBuffer<std::uint8_t> seatRings(seats * ring.count), frames(frameCount * frameBytes);
+        DeviceBuffer<PageEntry> pageTable(frameCount);
+        DeviceBuffer<std::uint32_t> seatOfRow(seats);
+        CUDA_OK(cudaMemset(seatRings.data, 0, seatRings.count));
+        CUDA_OK(cudaMemset(frames.data, 0, frames.count));
+        std::vector<PageEntry> tableImage(frameCount);
+        for (std::size_t i = 0; i < frameCount; ++i) tableImage[i] = PageEntry::make(PagePlace::Resident, static_cast<std::uint32_t>(i));
+        upload(pageTable, tableImage);
+        upload(seatOfRow, std::vector<std::uint32_t>{0, 1, 2, 3, 4, 5, 6, 7});
+        backend::PreAttentionSeats state{.seat = seatOfRow.data, .ring = seatRings.data};
+        std::array<std::unique_ptr<DeviceBuffer<float>>, 2> seatKV, seatScore;
+        if (attentionCarry)
+        {
+            seatKV[0] = std::make_unique<DeviceBuffer<float>>(seats * attentionCarry->kv.count);
+            seatScore[0] = std::make_unique<DeviceBuffer<float>>(seats * attentionCarry->kv.count);
+            CUDA_OK(cudaMemset(seatKV[0]->data, 0, seatKV[0]->count * sizeof(float)));
+            CUDA_OK(cudaMemset(seatScore[0]->data, 0, seatScore[0]->count * sizeof(float)));
+            state.attention = backend::PreAttentionSeats::Compressor{seatKV[0]->data, seatScore[0]->data,
+                PagedEntries::of(frames.data, sectionAt[0], frameBytes, pageTable.data, pagesPerRequest, std::uint32_t(entryBytes[0]), pageTokens, unsigned(ratio))};
+        }
+        if (indexerCarry)
+        {
+            seatKV[1] = std::make_unique<DeviceBuffer<float>>(seats * indexerCarry->kv.count);
+            seatScore[1] = std::make_unique<DeviceBuffer<float>>(seats * indexerCarry->kv.count);
+            CUDA_OK(cudaMemset(seatKV[1]->data, 0, seatKV[1]->count * sizeof(float)));
+            CUDA_OK(cudaMemset(seatScore[1]->data, 0, seatScore[1]->count * sizeof(float)));
+            state.indexer = backend::PreAttentionSeats::Compressor{seatKV[1]->data, seatScore[1]->data,
+                PagedEntries::of(frames.data, sectionAt[1], frameBytes, pageTable.data, pagesPerRequest, std::uint32_t(entryBytes[1]), pageTokens, unsigned(ratio))};
+        }
+
+        for (int ci = 0; ci < int(cfgs.size()); ++ci)
+        {
+            const auto [count, width] = cfgs[ci];
+            if (ratio != 0 && count > 32) continue;
+            CUDA_OK(cudaMemset(banks.data, 0, banks.count));
+            CUDA_OK(cudaMemset(arrivalsBuf.data, 0, arrivalsBuf.count));
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const bool isDraft = (ratio == 0 && count == 40);
+            const auto kind = isDraft ? backend::PreAttentionRowsKind::DraftSeats : backend::PreAttentionRowsKind::Seats;
+            const backend::PreAttentionSeats draftState{.seat = seatOfRow.data, .ring = seatRings.data};
+            const llaminar2::deepseek4::decode_flow::PreAttentionRowMemory rowMem{
+                reinterpret_cast<llaminar2::deepseek4::decode_flow::PreAttentionRowArrivals *>(arrivalsBuf.data), rowScratch};
+            const auto body = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMem, generation,
+                llaminar2::NativeCoResidencyReservation::none(), kind, isDraft ? &draftState : &state, width,
+                count > 8 || isDraft ? wideTableBuf.data : nullptr,
+                count > 8 || isDraft ? wideTableBuf.count : 0u, stream_);
+            llaminar2::CUDAGraphCapture cap(stream_, ordinal);
+            ASSERT_TRUE(cap.beginCapture());
+            body.record(stream_, generation);
+            ASSERT_TRUE(cap.endCapture());
+            ASSERT_TRUE(cap.instantiate());
+
+            for (int pi = 0; pi < 2; ++pi)
+            {
+                const int basePos = pi == 0 ? 100 : 2500;
+                std::vector<std::int32_t> pos(kCap, basePos);
+                for (unsigned r = 0; r < count; ++r) pos[r] = basePos + int(r % width);
+                upload(positions, pos);
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return cap.launch(); });
+                layerUs[ri][ci][pi] = warm;
+                std::printf("BREAKDOWN PreAttn ratio=%3d kind=%s rows=%2u width=%u pos=%4d warm=%.1f us cold=%.1f us\n",
+                            ratio, isDraft ? "Draft" : "Seats", count, width, basePos, warm, cold);
+            }
+        }
+    }
+    for (int pi = 0; pi < 2; ++pi)
+    {
+        const int basePos = pi == 0 ? 100 : 2500;
+        for (int ci = 0; ci < 5; ++ci)
+        {
+            const auto [count, width] = cfgs[ci];
+            const double totalMs = (2.0 * layerUs[0][ci][pi] + 20.0 * layerUs[1][ci][pi] + 21.0 * layerUs[2][ci][pi]) / 1000.0;
+            std::printf("BREAKDOWN PreAttn_43L pos=%4d rows=%2u width=%u total=%.2f ms (Win=%.1f HCA=%.1f CSA=%.1f us)\n",
+                        basePos, count, width, totalMs, layerUs[0][ci][pi], layerUs[1][ci][pi], layerUs[2][ci][pi]);
+        }
     }
 }
 #endif

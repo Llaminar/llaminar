@@ -554,6 +554,139 @@ namespace
         return true;
     }
 
+    /**
+     * @brief Tiled Hopper held-row streaming schedule for wider decode/serving LM-head batches (`M >= 7`, 0-ULP).
+     *
+     * Holds `TileRows` (`6` -> 96 KB SMEM, `kColumns=3, kSteps=4` matching `HeldRowsSchedule<6>`; or `8` -> 128 KB SMEM,
+     * `kColumns=3, kSteps=2`) FP32 activation rows in Hopper dynamic SMEM so `A` is read once per SM per tile while streaming
+     * `3` BF16/FP16 output columns per warp (`24` cols/round) in exact 0-ULP stride-256 8-chain FP32 reduction order.
+     */
+    template <int WeightDtype, bool HalfActivation, int TileRows>
+    __global__ __launch_bounds__(TINY_FP32_BLOCK, 1)
+    void floating_tiny_block_held_rows_tiled_projection_kernel(
+        const __grid_constant__ Fp32BatchedProjectionPointers operands, int M, int N, int K,
+        const __grid_constant__ llaminar2::FloatingProjectionPrefixRows row_range)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        static_assert(TileRows == 6 || TileRows == 8);
+        constexpr int kColumns = 3;
+        constexpr int kSteps = (TileRows == 6) ? 4 : 2;
+        constexpr int kPairs = 4 * kSteps;
+        constexpr int kRoundColumns = kColumns * TINY_PROJECTION_WARPS;
+        extern __shared__ __align__(16) float held[]; // [TileRows][K]
+        const int batch = static_cast<int>(blockIdx.z);
+        const float *a = operands.A[batch];
+        const auto *b = reinterpret_cast<const uint16_t *>(operands.B[batch]);
+        float *c = operands.C[batch];
+        if (!a || !b || !c) return;
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const bool aligned = (reinterpret_cast<uintptr_t>(b) & 3u) == 0u;
+
+#pragma unroll 1
+        for (int row_base = 0; row_base < M; row_base += TileRows)
+        {
+            const int rem = M - row_base;
+            const int tile_m = rem < TileRows ? rem : TileRows;
+            uint32_t tile_mask = 0u;
+            {
+                const auto sub = row_range.template nativeTile<TileRows>(row_base, row_base + tile_m);
+                if (!sub.empty())
+                {
+#pragma unroll
+                    for (int r = 0; r < TileRows; ++r)
+                        if (r < tile_m && sub.contains(r)) tile_mask |= (1u << r);
+                }
+            }
+            if (tile_mask == 0u) continue;
+            if (row_base > 0) __syncthreads();
+#pragma unroll 1
+            for (int r = 0; r < TileRows; ++r)
+                if ((tile_mask >> r) & 1u)
+#pragma unroll 8
+                    for (int k = threadIdx.x; k < K; k += TINY_FP32_BLOCK)
+                        held[r * K + k] = projection_activation<HalfActivation>(a, static_cast<size_t>(row_base + r) * K + k);
+            __syncthreads();
+
+            const auto stream = [&]<bool Aligned>() {
+                for (int col = (static_cast<int>(blockIdx.x) * TINY_PROJECTION_WARPS + warp) * kColumns; col < N;
+                     col += static_cast<int>(gridDim.x) * kRoundColumns)
+                {
+                    float chain[kColumns][TileRows][4][2] = {};
+#pragma unroll 1
+                    for (int base = 0; base < K; base += kSteps * TINY_FP32_BLOCK)
+                    {
+                        unsigned pair[kColumns][kPairs];
+#pragma unroll
+                        for (int j = 0; j < kPairs; ++j)
+#pragma unroll
+                            for (int n = 0; n < kColumns; ++n)
+                                pair[n][j] = load_weight_pair<Aligned>(b + static_cast<size_t>(col + n < N ? col + n : N - 1) * K + 2 * lane + base + 64 * j);
+#pragma unroll
+                        for (int j = 0; j < kPairs; ++j)
+#pragma unroll
+                            for (int r = 0; r < TileRows; ++r)
+                            {
+                                const float2 x = *reinterpret_cast<const float2 *>(held + r * K + base + 64 * j + 2 * lane);
+#pragma unroll
+                                for (int n = 0; n < kColumns; ++n)
+                                {
+                                    chain[n][r][j & 3][0] += x.x * widen_weight_half<WeightDtype, false>(pair[n][j]);
+                                    chain[n][r][j & 3][1] += x.y * widen_weight_half<WeightDtype, true>(pair[n][j]);
+                                }
+                            }
+                    }
+#pragma unroll
+                    for (int n = 0; n < kColumns; ++n)
+#pragma unroll
+                        for (int r = 0; r < TileRows; ++r)
+                        {
+                            float low = (chain[n][r][0][0] + chain[n][r][2][0]) + (chain[n][r][1][0] + chain[n][r][3][0]);
+                            float high = (chain[n][r][0][1] + chain[n][r][2][1]) + (chain[n][r][1][1] + chain[n][r][3][1]);
+#pragma unroll
+                            for (int stride = 16; stride > 0; stride >>= 1)
+                            {
+                                low += __shfl_down_sync(0xffffffffu, low, stride);
+                                high += __shfl_down_sync(0xffffffffu, high, stride);
+                            }
+                            if (lane == 0 && col + n < N && ((tile_mask >> r) & 1u))
+                                c[static_cast<size_t>(row_base + r) * N + col + n] = low + high;
+                        }
+                }
+            };
+            if (aligned)
+                stream.template operator()<true>();
+            else
+                stream.template operator()<false>();
+        }
+#else
+        __trap();
+#endif
+    }
+
+    template <int WeightDtype, bool HalfActivation, int TileRows>
+    bool launch_held_rows_tiled(const Fp32BatchedProjectionPointers &operands, int m, int n, int k, int batches, cudaStream_t stream,
+                                llaminar2::FloatingProjectionPrefixRows row_range)
+    {
+        constexpr int kColumns = 3;
+        constexpr int kSteps = (TileRows == 6) ? 4 : 2;
+        constexpr int kRoundColumns = kColumns * TINY_PROJECTION_WARPS;
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) return true;
+        const auto &hardware = ::llaminar2::cudaHardwareMetadata().at(device);
+        const int processors = hardware.sm_count;
+        if (hardware.sm_major != 9 || hardware.sm_minor != 0) return false;
+        if (k <= 0 || k > TINY_PROJECTION_HELD_ROW || k % (kSteps * TINY_FP32_BLOCK) != 0) return false;
+        if (n / (4 * kRoundColumns) < processors) return false;
+        const int smem = TileRows * k * static_cast<int>(sizeof(float));
+        const int max_smem = TileRows * TINY_PROJECTION_HELD_ROW * static_cast<int>(sizeof(float));
+        const auto kernel = floating_tiny_block_held_rows_tiled_projection_kernel<WeightDtype, HalfActivation, TileRows>;
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_smem) != cudaSuccess) return true;
+        const int rounds = (n + kRoundColumns - 1) / kRoundColumns;
+        const int blocks = rounds < processors ? rounds : processors;
+        kernel<<<dim3(blocks, 1, batches), TINY_FP32_BLOCK, smem, stream>>>(operands, m, n, k, row_range);
+        return true;
+    }
+
     /** @brief Exact 256-lane warp-32 reduction tree matching `floating_tiny_block_projection_kernel` (0-ULP). */
     __device__ __forceinline__ float reduce_tiny_block_256_warp(const float *p, int lane)
     {
@@ -1194,6 +1327,8 @@ namespace
                 if (m == 4 && launch_held_rows<WeightDtype, HalfActivation, 4, true>(operands, n, k, batches, stream, row_range)) return;
                 if (held.template operator()<2>() || held.template operator()<3>() || held.template operator()<4>() ||
                     held.template operator()<5>() || held.template operator()<6>()) return;
+                if (m >= 7 && launch_held_rows_tiled<WeightDtype, HalfActivation, 6>(operands, m, n, k, batches, stream, row_range))
+                    return;
             }
             if (m > 1 && n >= 64)
             {
