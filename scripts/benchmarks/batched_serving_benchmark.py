@@ -21,6 +21,12 @@ Suites (selectable via ``--suites``):
                     the seats, followed by immediate replacement admission into reclaimed
                     seats: verifies zero survivor corruption, exact replacement parity,
                     reclamation latency, and clean post-test /health + /stats idle state.
+  5. opencode_stress Live multi-session coding-agent stress using the qualified OpenCode
+                    CLI (via ``tests/v2/e2e/server/opencode_tool_stress.py``) with
+                    concurrent multi-phase sessions against the continuous-batched server:
+                    verifies end-to-end tool-calling protocol integrity, <5% model tool
+                    errors, exact cross-session overlap, VRAM/health stability, and zero
+                    leaked active seats.
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ import math
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import socket
 import statistics
@@ -1205,6 +1212,309 @@ async def run_early_dropout_test(
 
 
 # ---------------------------------------------------------------------------
+# Suite 5: Multi-Session OpenCode Coding-Agent Stress
+# ---------------------------------------------------------------------------
+def resolve_opencode_binary(explicit: Optional[Path]) -> Path:
+    candidates: List[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    else:
+        found = shutil.which("opencode")
+        if found:
+            candidates.append(Path(found))
+        candidates.append(Path("/usr/local/bin/opencode"))
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise FileNotFoundError(
+        "Qualified OpenCode binary not found. Install it with "
+        "`python3 scripts/ci/install_opencode_client.py --destination /usr/local/bin/opencode` "
+        "or pass `--opencode /path/to/opencode`."
+    )
+
+
+def compute_opencode_exchange_overlap(output_dir: Path) -> Dict[str, Any]:
+    """Compute exact simultaneous in-flight request overlap across distinct OpenCode sessions."""
+    events: List[Tuple[float, int, str]] = []
+    total_exchanges = 0
+    sessions_seen = set()
+    for sess_dir in sorted(output_dir.glob("session-*")):
+        if not sess_dir.is_dir():
+            continue
+        sess_name = sess_dir.name
+        for ex_path in sorted(sess_dir.glob("exchange-*.json")):
+            try:
+                ex = json.loads(ex_path.read_text(encoding="utf-8"))
+                start = float(ex.get("started") or 0.0)
+                dur = float(ex.get("elapsed_seconds") or 0.0)
+                if start > 0.0 and dur > 0.0:
+                    total_exchanges += 1
+                    sessions_seen.add(sess_name)
+                    events.append((start, 1, sess_name))
+                    events.append((start + dur, -1, sess_name))
+            except Exception:
+                continue
+    # Process ends before starts at identical timestamps to avoid spurious zero-width overlap.
+    events.sort(key=lambda e: (e[0], e[1]))
+    active_by_session: Dict[str, int] = {}
+    peak_inflight = 0
+    peak_distinct_sessions = 0
+    overlap_seconds = 0.0
+    prev_t: Optional[float] = None
+    for t, delta, sess in events:
+        if prev_t is not None and len(active_by_session) >= 2 and t > prev_t:
+            overlap_seconds += (t - prev_t)
+        cnt = active_by_session.get(sess, 0) + delta
+        if cnt <= 0:
+            active_by_session.pop(sess, None)
+        else:
+            active_by_session[sess] = cnt
+        cur_inflight = sum(active_by_session.values())
+        cur_distinct = len(active_by_session)
+        if cur_inflight > peak_inflight:
+            peak_inflight = cur_inflight
+        if cur_distinct > peak_distinct_sessions:
+            peak_distinct_sessions = cur_distinct
+        prev_t = t
+    return {
+        "total_exchanges": total_exchanges,
+        "sessions_with_exchanges": len(sessions_seen),
+        "peak_concurrent_exchanges": peak_inflight,
+        "peak_concurrent_sessions": peak_distinct_sessions,
+        "multi_session_overlap_seconds": round(overlap_seconds, 2),
+    }
+
+
+def _extract_stats_counts(stats: Dict[str, Any]) -> Dict[str, Any]:
+    reqs = stats.get("requests") if isinstance(stats.get("requests"), dict) else {}
+    toks = stats.get("tokens") if isinstance(stats.get("tokens"), dict) else {}
+    return {
+        "active": int(reqs.get("active", 0) or 0),
+        "total_requests": int(reqs.get("total", reqs.get("completed", 0)) or 0),
+        "prompt_tokens": int(toks.get("prompt", toks.get("prompt_tokens", 0)) or 0),
+        "completion_tokens": int(toks.get("completion", toks.get("completion_tokens", 0)) or 0),
+        "cached_tokens": int(toks.get("cached", toks.get("cached_tokens", 0)) or 0),
+    }
+
+
+def run_opencode_stress_test(
+    host: str,
+    port: int,
+    model_id: str,
+    parallel: int,
+    context_length: int,
+    args: argparse.Namespace,
+    telemetry: HardwareTelemetrySampler,
+    *,
+    drain_timeout_s: float = 5.0,
+) -> Dict[str, Any]:
+    telemetry.set_phase("opencode_stress")
+    repo_root = Path(__file__).resolve().parents[2]
+    stress_script = repo_root / "tests" / "v2" / "e2e" / "server" / "opencode_tool_stress.py"
+    if not stress_script.is_file():
+        raise FileNotFoundError(f"Canonical OpenCode stress harness not found at {stress_script}")
+
+    opencode_bin = resolve_opencode_binary(args.opencode)
+    sessions = args.opencode_sessions if args.opencode_sessions > 0 else (max(2, min(parallel, 4)) if parallel >= 2 else 1)
+    concurrency = args.opencode_concurrency if args.opencode_concurrency > 0 else min(parallel, sessions)
+    concurrency = max(1, min(concurrency, sessions))
+    max_tokens = args.opencode_max_tokens if args.opencode_max_tokens > 0 else min(32768, max(4096, context_length // 2))
+
+    if args.opencode_output_dir is not None:
+        out_dir = args.opencode_output_dir
+    else:
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+        out_dir = args.log_dir / f"opencode_stress_{stamp}"
+    if out_dir.exists():
+        out_dir = out_dir.with_name(f"{out_dir.name}_{int(time.time())}")
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    stats_before = fetch_server_stats(host, port)
+    counts_before = _extract_stats_counts(stats_before)
+
+    peak_stats_active = 0
+    poll_stop = threading.Event()
+
+    def _poll_stats() -> None:
+        nonlocal peak_stats_active
+        while not poll_stop.is_set():
+            st = fetch_server_stats(host, port)
+            act = _extract_stats_counts(st)["active"]
+            if act > peak_stats_active:
+                peak_stats_active = act
+            poll_stop.wait(1.0)
+
+    poll_thread = threading.Thread(target=_poll_stats, daemon=True)
+    poll_thread.start()
+
+    cmd = [
+        sys.executable,
+        str(stress_script),
+        "--base-url",
+        f"http://{host}:{port}",
+        "--model",
+        model_id,
+        "--opencode",
+        str(opencode_bin),
+        "--output",
+        str(out_dir),
+        "--iterations",
+        str(sessions),
+        "--concurrency",
+        str(concurrency),
+        "--context-length",
+        str(context_length),
+        "--max-tokens",
+        str(max_tokens),
+        "--webapp-phases",
+        str(args.opencode_phases),
+        "--gate",
+        args.opencode_gate,
+    ]
+    if args.opencode_reply_reserve_tokens is not None:
+        cmd += ["--reply-reserve-tokens", str(args.opencode_reply_reserve_tokens)]
+    if args.opencode_session_timeout is not None:
+        cmd += ["--session-timeout", str(args.opencode_session_timeout)]
+
+    print(
+        f"\n[opencode_stress] Launching {sessions} sessions (concurrency={concurrency}, "
+        f"phases={args.opencode_phases}, gate={args.opencode_gate}, ctx={context_length}, "
+        f"max_tokens={max_tokens}) -> {out_dir}",
+        flush=True,
+    )
+    t0 = time.monotonic()
+    rc = 1
+    try:
+        proc = subprocess.run(cmd)
+        rc = proc.returncode
+    finally:
+        poll_stop.set()
+        poll_thread.join(timeout=3.0)
+    elapsed_s = time.monotonic() - t0
+
+    # Wait briefly for any active request destructor to publish idle state
+    post_active = -1
+    stats_after: Dict[str, Any] = {}
+    drain_deadline = time.monotonic() + max(0.0, drain_timeout_s)
+    while True:
+        stats_after = fetch_server_stats(host, port)
+        if stats_after:
+            post_active = _extract_stats_counts(stats_after)["active"]
+            if post_active == 0:
+                break
+        if time.monotonic() >= drain_deadline:
+            break
+        time.sleep(0.2)
+
+    health_ok = False
+    try:
+        h = http_json(host, port, "/health", timeout=5.0)
+        health_ok = bool(h)
+    except Exception:
+        health_ok = False
+
+    stress_path = out_dir / "stress.json"
+    stress_doc: Dict[str, Any] = {}
+    if stress_path.is_file():
+        try:
+            stress_doc = json.loads(stress_path.read_text(encoding="utf-8"))
+        except Exception:
+            stress_doc = {}
+
+    overlap = compute_opencode_exchange_overlap(out_dir)
+    counts_after = _extract_stats_counts(stats_after)
+    stress_eval = stress_doc.get("stress_policy") if isinstance(stress_doc.get("stress_policy"), dict) else {}
+
+    session_rows: List[Dict[str, Any]] = []
+    for row in sorted(stress_doc.get("results") or [], key=lambda r: int(r.get("ordinal", 0))):
+        pp = row.get("phase_progress") or {}
+        wa = row.get("webapp_acceptance") or {}
+        session_rows.append(
+            {
+                "ordinal": int(row.get("ordinal", 0)),
+                "elapsed_s": round(float(row.get("elapsed_seconds", 0.0)), 1),
+                "completed_phases": int(pp.get("completed", 0)),
+                "expected_phases": int(pp.get("expected", args.opencode_phases)),
+                "exchanges": sum(int(p.get("exchanges", 0)) for p in (pp.get("phases") or [])),
+                "tool_attempts": int(row.get("tool_attempts", 0)),
+                "tool_errors": int(row.get("tool_errors", 0)),
+                "protocol_passed": bool(row.get("protocol_passed")),
+                "task_passed": bool(row.get("task_passed")),
+                "webapp_passed": bool(wa.get("passed")) if wa else False,
+                "webapp_errors": list(wa.get("errors") or [])[:5],
+                "protocol_errors": list(row.get("protocol_errors") or [])[:5],
+                "timed_out": bool(row.get("timed_out")),
+            }
+        )
+
+    total_tool_attempts = (
+        int(stress_eval["tool_attempts"])
+        if "tool_attempts" in stress_eval
+        else sum(s["tool_attempts"] for s in session_rows)
+    )
+    total_tool_errors = (
+        int(stress_eval["tool_errors"])
+        if "tool_errors" in stress_eval
+        else sum(s["tool_errors"] for s in session_rows)
+    )
+    tool_error_rate = (
+        stress_eval["tool_error_rate"]
+        if "tool_error_rate" in stress_eval
+        else (total_tool_errors / total_tool_attempts if total_tool_attempts > 0 else None)
+    )
+    phases_complete = (
+        bool(stress_eval["phases_complete"])
+        if "phases_complete" in stress_eval
+        else (bool(session_rows) and all(s["completed_phases"] == s["expected_phases"] for s in session_rows))
+    )
+    tool_error_rate_passed = (
+        bool(stress_eval["tool_error_rate_passed"])
+        if "tool_error_rate_passed" in stress_eval
+        else (total_tool_attempts > 0 and total_tool_errors * 20 < total_tool_attempts)
+    )
+
+    gate_passed = bool(stress_doc.get("gate_passed"))
+    complete = bool(stress_doc.get("complete"))
+    passed = (rc == 0) and complete and gate_passed and health_ok and (post_active == 0)
+    return {
+        "passed": passed,
+        "returncode": rc,
+        "complete": complete,
+        "gate": args.opencode_gate,
+        "gate_passed": gate_passed,
+        "protocol_passed": bool(stress_doc.get("protocol_passed")),
+        "task_passed": bool(stress_doc.get("task_passed")),
+        "coverage_passed": bool(stress_doc.get("coverage_passed")),
+        "phases_complete": phases_complete,
+        "opencode_version": str(stress_doc.get("opencode_version") or ""),
+        "opencode_binary": str(opencode_bin),
+        "sessions_requested": sessions,
+        "concurrency": concurrency,
+        "webapp_phases": args.opencode_phases,
+        "context_length": context_length,
+        "max_tokens": max_tokens,
+        "elapsed_s": round(elapsed_s, 1),
+        "tool_attempts": total_tool_attempts,
+        "tool_errors": total_tool_errors,
+        "tool_error_rate": tool_error_rate,
+        "tool_error_rate_passed": tool_error_rate_passed,
+        "overlap": overlap,
+        "peak_stats_active_requests": peak_stats_active,
+        "post_active_requests": post_active,
+        "post_health_ok": health_ok,
+        "server_stats_delta": {
+            "requests": max(0, counts_after["total_requests"] - counts_before["total_requests"]),
+            "prompt_tokens": max(0, counts_after["prompt_tokens"] - counts_before["prompt_tokens"]),
+            "completion_tokens": max(0, counts_after["completion_tokens"] - counts_before["completion_tokens"]),
+            "cached_tokens": max(0, counts_after["cached_tokens"] - counts_before["cached_tokens"]),
+        },
+        "telemetry": telemetry.summarize("opencode_stress"),
+        "sessions": session_rows,
+        "artifacts_dir": str(out_dir),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Summary Printer
 # ---------------------------------------------------------------------------
 def print_summary(report: Dict[str, Any]) -> None:
@@ -1276,6 +1586,33 @@ def print_summary(report: Dict[str, Any]) -> None:
               f"reclaim_ttft_p50={ed['reclamation_to_first_token_ms']['p50']:.1f}ms, "
               f"parity_exact={ed['parity_exact']}, health_ok={ed['post_health_ok']})")
 
+    if "opencode_stress" in report:
+        oc = report["opencode_stress"]
+        ov = oc.get("overlap") or {}
+        err_rate = oc.get("tool_error_rate")
+        err_pct = f"{err_rate * 100:.2f}%" if isinstance(err_rate, (int, float)) else "n/a"
+        print(
+            f"\n[5] MULTI-SESSION OPENCODE STRESS ({oc['opencode_version'] or 'opencode'}): "
+            f"{'PASS' if oc['passed'] else 'FAIL'} "
+            f"(sessions={oc['sessions_requested']}, conc={oc['concurrency']}, phases={oc['webapp_phases']}, "
+            f"gate={oc['gate']}, proto={oc['protocol_passed']}, task={oc['task_passed']}, "
+            f"tools={oc['tool_attempts']} err={oc['tool_errors']} [{err_pct}], "
+            f"peak_conc_sess={ov.get('peak_concurrent_sessions', 0)}, "
+            f"overlap={ov.get('multi_session_overlap_seconds', 0.0):.1f}s, "
+            f"elapsed={oc['elapsed_s']:.1f}s, post_active={oc['post_active_requests']}, health={oc['post_health_ok']})"
+        )
+        for s in oc.get("sessions") or []:
+            mark = "OK" if (s["protocol_passed"] and s["completed_phases"] == s["expected_phases"]) else "FAIL"
+            print(
+                f"  [{mark:4s}] session-{s['ordinal']:04d}: phases={s['completed_phases']}/{s['expected_phases']} "
+                f"exchanges={s['exchanges']:3d} tools={s['tool_attempts']:3d} (err={s['tool_errors']}) "
+                f"proto={str(s['protocol_passed']):5s} task={str(s['task_passed']):5s} "
+                f"webapp={str(s['webapp_passed']):5s} elapsed={s['elapsed_s']:.1f}s"
+            )
+            if s.get("protocol_errors"):
+                print(f"         protocol_errors={s['protocol_errors']}")
+        print(f"  Artifacts: {oc['artifacts_dir']}")
+
     print(f"\nOVERALL VERDICT: {'PASS' if report['overall_passed'] else 'FAIL'}")
     print("=" * 96)
 
@@ -1316,7 +1653,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     # Suite configuration
     p.add_argument("--suites", default="all",
-                   help="Comma-separated suites: all,parity,scaling,late_admission,early_dropout (default: all).")
+                   help="Comma-separated suites: all,full,parity,scaling,late_admission,early_dropout,opencode_stress "
+                        "(default: all = parity,scaling,late_admission,early_dropout; full adds opencode_stress).")
+    p.add_argument("--include-opencode", action="store_true",
+                   help="Append the multi-session opencode_stress suite to the selected --suites.")
     p.add_argument("--batch-sizes", default="1,2,4,8", help="Batch sizes for scaling sweep (default: 1,2,4,8).")
     p.add_argument("--parity-batch-sizes", default="1,2,4,8", help="Batch sizes for >=384-token parity (default: 1,2,4,8).")
     p.add_argument("--parity-tokens", type=int, default=384, help="Tokens per request for parity checks (default: 384, must be >=384).")
@@ -1332,6 +1672,28 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=4201, help="Base seed for stochastic parity requests.")
     p.add_argument("--output-json", type=Path, help="Optional path to write full JSON report.")
 
+    # Multi-session OpenCode stress configuration
+    p.add_argument("--opencode", type=Path, default=None,
+                   help="Path to qualified OpenCode CLI binary (default: auto-resolve opencode / /usr/local/bin/opencode).")
+    p.add_argument("--opencode-sessions", type=int, default=0,
+                   help="Number of OpenCode coding sessions (default: max(2, min(parallel, 4)) when parallel>=2).")
+    p.add_argument("--opencode-concurrency", type=int, default=0,
+                   help="Concurrent OpenCode sessions (default: min(parallel, opencode-sessions)).")
+    p.add_argument("--opencode-phases", type=int, choices=[5, 10], default=5,
+                   help="OpenCode webapp turns per session: 5 (release gate) or 10 (extended) (default: 5).")
+    p.add_argument("--opencode-gate", choices=["stress", "protocol", "strict"], default="stress",
+                   help="OpenCode grading gate (default: stress = phases + protocol + <5%% tool errors).")
+    p.add_argument("--opencode-context-length", type=int, default=0,
+                   help="Optional dedicated server/client context length for opencode_stress (0 = reuse --context-length).")
+    p.add_argument("--opencode-max-tokens", type=int, default=0,
+                   help="Output token budget per OpenCode turn (0 = min(32768, max(4096, ctx//2))).")
+    p.add_argument("--opencode-reply-reserve-tokens", type=int, default=None,
+                   help="Optional client compaction reply-space reserve override.")
+    p.add_argument("--opencode-session-timeout", type=float, default=None,
+                   help="Optional operator elapsed-seconds limit per OpenCode turn (unset = no deadline).")
+    p.add_argument("--opencode-output-dir", type=Path, default=None,
+                   help="Output directory for raw OpenCode artifacts (default: <log-dir>/opencode_stress_<ts>).")
+
     args = p.parse_args(argv)
     if not args.base_url and not (args.binary and args.model):
         p.error("Provide either --base-url or both --binary and --model.")
@@ -1340,17 +1702,34 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return args
 
 
+def resolve_suites(raw: str, include_opencode: bool) -> List[str]:
+    base_all = ["parity", "scaling", "late_admission", "early_dropout"]
+    valid = set(base_all) | {"opencode_stress"}
+    selected: List[str] = []
+    for tok in [s.strip() for s in raw.split(",") if s.strip()]:
+        if tok == "all":
+            items = base_all
+        elif tok == "full":
+            items = base_all + ["opencode_stress"]
+        elif tok in valid:
+            items = [tok]
+        else:
+            raise ValueError(f"Unknown suite '{tok}'. Expected one of: all, full, {', '.join(sorted(valid))}")
+        for it in items:
+            if it not in selected:
+                selected.append(it)
+    if include_opencode and "opencode_stress" not in selected:
+        selected.append("opencode_stress")
+    return selected
+
+
 async def execute_against_endpoints(
     args: argparse.Namespace,
     primary_hp: Tuple[str, int],
     baseline_hp: Optional[Tuple[str, int]],
     calibration_logs: Dict[str, List[str]],
 ) -> Dict[str, Any]:
-    suites = (
-        ["parity", "scaling", "late_admission", "early_dropout"]
-        if args.suites.strip() == "all"
-        else [s.strip() for s in args.suites.split(",") if s.strip()]
-    )
+    suites = resolve_suites(args.suites, args.include_opencode)
     batch_sizes = [b for b in parse_int_list(args.batch_sizes) if b <= args.parallel]
     parity_batch_sizes = [b for b in parse_int_list(args.parity_batch_sizes) if b <= args.parallel]
     parity_modes = [m.strip() for m in args.parity_modes.split(",") if m.strip()]
@@ -1428,6 +1807,16 @@ async def execute_against_endpoints(
             )
             report["early_dropout"] = ed
             report["overall_passed"] = report["overall_passed"] and ed["passed"]
+
+        if "opencode_stress" in suites:
+            oc_ctx = args.opencode_context_length if args.opencode_context_length > 0 else args.context_length
+            oc = await asyncio.to_thread(
+                run_opencode_stress_test,
+                primary_hp[0], primary_hp[1], primary_model,
+                args.parallel, oc_ctx, args, telemetry,
+            )
+            report["opencode_stress"] = oc
+            report["overall_passed"] = report["overall_passed"] and oc["passed"]
     finally:
         telemetry.stop()
         report["hardware_telemetry"] = telemetry.summarize()
@@ -1451,20 +1840,42 @@ def run_managed(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Run servers sequentially on the same GPU/host so they never contend for VRAM or compute!
     calibration_logs: Dict[str, List[str]] = {}
-    suites = (
-        ["parity", "scaling", "late_admission", "early_dropout"]
-        if args.suites.strip() == "all"
-        else [s.strip() for s in args.suites.split(",") if s.strip()]
-    )
+    suites = resolve_suites(args.suites, args.include_opencode)
     batch_sizes = [b for b in parse_int_list(args.batch_sizes) if b <= args.parallel]
     parity_batch_sizes = [b for b in parse_int_list(args.parity_batch_sizes) if b <= args.parallel]
     parity_modes = [m.strip() for m in args.parity_modes.split(",") if m.strip()]
     prompts = DEFAULT_PARITY_PROMPTS[: max(1, min(len(DEFAULT_PARITY_PROMPTS), args.parity_prompts))]
 
+    core_primary_suites = [s for s in suites if s in ("parity", "scaling", "late_admission", "early_dropout")]
+    want_opencode = "opencode_stress" in suites
+    oc_ctx = args.opencode_context_length if args.opencode_context_length > 0 else args.context_length
+    separate_oc_server = want_opencode and bool(core_primary_suites) and (oc_ctx != args.context_length)
+    primary_ctx = args.context_length if core_primary_suites else oc_ctx
+
     base_parity = None
     sc_base = None
     telemetry = HardwareTelemetrySampler()
     telemetry.start()
+    report: Dict[str, Any] = {
+        "schema": 1,
+        "meta": {
+            "binary": str(args.binary),
+            "model": str(args.model),
+            "device": args.device or "auto",
+            "mtp_model": str(args.mtp_model) if args.mtp_model else "embedded",
+            "mtp_depth_policy": args.mtp_depth_policy,
+            "parallel": args.parallel,
+            "context_length": primary_ctx,
+            "suites": suites,
+            "batch_sizes": batch_sizes,
+            "parity_batch_sizes": parity_batch_sizes,
+            "parity_tokens": args.parity_tokens,
+            "parity_modes": parity_modes,
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+        "calibration_logs": calibration_logs,
+        "overall_passed": True,
+    }
     try:
         if not args.skip_no_mtp and ("parity" in suites or "scaling" in suites):
             with ManagedServer(
@@ -1490,33 +1901,14 @@ def run_managed(args: argparse.Namespace) -> Dict[str, Any]:
                     )
 
         with ManagedServer(
-            args.binary, args.model, args.host, args.port, args.parallel, args.context_length,
+            args.binary, args.model, args.host, args.port, args.parallel, primary_ctx,
             mtp_extra, args.log_dir / "server_mtp.log", args.startup_timeout,
         ) as srv_mtp:
             calibration_logs["mtp"] = srv_mtp.calibration_lines
             p_model = discover_model_id(args.host, args.port)
-            report: Dict[str, Any] = {
-                "schema": 1,
-                "meta": {
-                    "binary": str(args.binary),
-                    "model": str(args.model),
-                    "model_id": p_model,
-                    "device": args.device or "auto",
-                    "mtp_model": str(args.mtp_model) if args.mtp_model else "embedded",
-                    "mtp_depth_policy": args.mtp_depth_policy,
-                    "parallel": args.parallel,
-                    "context_length": args.context_length,
-                    "suites": suites,
-                    "batch_sizes": batch_sizes,
-                    "parity_batch_sizes": parity_batch_sizes,
-                    "parity_tokens": args.parity_tokens,
-                    "parity_modes": parity_modes,
-                    "mtp_startup_s": round(srv_mtp.startup_s, 2),
-                    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                },
-                "calibration_logs": calibration_logs,
-                "overall_passed": True,
-            }
+            report["meta"]["model_id"] = p_model
+            report["meta"]["mtp_startup_s"] = round(srv_mtp.startup_s, 2)
+
             if "parity" in suites:
                 cand_parity = asyncio.run(
                     collect_parity_lane(
@@ -1562,6 +1954,28 @@ def run_managed(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 report["early_dropout"] = ed
                 report["overall_passed"] = report["overall_passed"] and ed["passed"]
+
+            if want_opencode and not separate_oc_server:
+                oc = run_opencode_stress_test(
+                    args.host, args.port, p_model,
+                    args.parallel, oc_ctx, args, telemetry,
+                )
+                report["opencode_stress"] = oc
+                report["overall_passed"] = report["overall_passed"] and oc["passed"]
+
+        if want_opencode and separate_oc_server:
+            with ManagedServer(
+                args.binary, args.model, args.host, args.port, args.parallel, oc_ctx,
+                mtp_extra, args.log_dir / "server_opencode.log", args.startup_timeout,
+            ) as srv_oc:
+                calibration_logs["opencode_mtp"] = srv_oc.calibration_lines
+                oc_model = discover_model_id(args.host, args.port)
+                oc = run_opencode_stress_test(
+                    args.host, args.port, oc_model,
+                    args.parallel, oc_ctx, args, telemetry,
+                )
+                report["opencode_stress"] = oc
+                report["overall_passed"] = report["overall_passed"] and oc["passed"]
     finally:
         telemetry.stop()
         report["hardware_telemetry"] = telemetry.summarize()

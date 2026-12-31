@@ -5773,6 +5773,10 @@ add_test(NAME V2_Unit_OpenCodeContextAdmission
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_opencode_context_admission.py)
 set_tests_properties(V2_Unit_OpenCodeContextAdmission PROPERTIES
     LABELS "V2;Unit;E2E;OpenCode;Planning;DeviceFree" TIMEOUT 30)
+add_test(NAME V2_Unit_BatchedServingBenchmark
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_batched_serving_benchmark.py)
+set_tests_properties(V2_Unit_BatchedServingBenchmark PROPERTIES
+    LABELS "V2;Unit;HTTP;OpenCode;Benchmark;DeviceFree" TIMEOUT 30)
 add_test(NAME V2_Integration_OpenCodeContextAdmission
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_opencode_context_admission.py)
 set_tests_properties(V2_Integration_OpenCodeContextAdmission PROPERTIES

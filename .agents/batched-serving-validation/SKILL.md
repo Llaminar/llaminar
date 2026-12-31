@@ -1,6 +1,6 @@
 ---
 name: batched-serving-validation
-description: Run and evaluate canonical continuous-batched serving performance, >=384-token MTP/no-MTP exact token-ID parity, batch scaling, late mid-batch admission, and early client dropout validation across any Llaminar V2 model and serving backend (CUDA, ROCm, CPU, TP/PP, or hybrid GPU+CPU). Use whenever validating serving changes, benchmarking batched throughput/TTFT/ITL/TPOT, verifying MTP parity over long generations, or onboarding a model/backend to paged serving.
+description: Run and evaluate canonical continuous-batched serving performance, >=384-token MTP/no-MTP exact token-ID parity, batch scaling, late mid-batch admission, early client dropout, and live multi-session OpenCode coding-agent stress validation across any Llaminar V2 model and serving backend (CUDA, ROCm, CPU, TP/PP, or hybrid GPU+CPU). Use whenever validating serving changes, benchmarking batched throughput/TTFT/ITL/TPOT, verifying MTP parity over long generations, running multi-session OpenCode serving stress, or onboarding a model/backend to paged serving.
 ---
 
 # Llaminar Batched Serving Benchmark & Validation
@@ -15,7 +15,7 @@ Always run canonical performance and parity certification against a **`Release`*
 
 ## Mandatory Validation Gates
 
-A batched serving change or model/backend onboarding passes only when all four suites pass with zero failures:
+A batched serving change or model/backend onboarding passes only when all four core suites (`--suites all`) pass with zero failures; for full real-agent stability certification (recommended before release or major serving changes), run `--suites full` (or add `--include-opencode` / `--suites opencode_stress`) to include Suite 5:
 
 1. **Full `>= 384`-Token Exact Token-ID Parity (`parity`)**
    - Uses `return_token_ids: true` and `return_runtime_summary: true` on `/v1/chat/completions` so raw runner token IDs are compared directly (never relying on lossy text re-tokenization).
@@ -45,6 +45,12 @@ A batched serving change or model/backend onboarding passes only when all four s
 4. **Early Client Dropout & Seat/KV Reclamation (`early_dropout`)**
    - Abruptly terminates half the active batch mid-stream with hard TCP `SO_LINGER` `RST` sockets at staggered chunk offsets, then immediately admits replacement clients into the freed seats.
    - Verifies zero errors/hangs on survivors, **100% exact output parity** on both survivors and replacements vs solo runs, reclamation-to-first-token latency, and healthy post-test `/health`.
+
+5. **Multi-Session OpenCode Coding-Agent Stress (`opencode_stress`)**
+   - Delegates directly to Llaminar's canonical OpenCode harness (`tests/v2/e2e/server/opencode_tool_stress.py`) using the qualified OpenCode CLI (`1.18.34-llaminar.1`, built via `scripts/ci/install_opencode_client.py --destination /usr/local/bin/opencode`).
+   - Launches multiple simultaneous isolated multi-turn coding-agent sessions (`--opencode-sessions`, `--opencode-concurrency`, `--opencode-phases 5|10`) against the live continuous-batched `llaminar2 serve` server with realistic tool calling (`write`, `read`, `edit`, `bash`, `glob`, `grep`, `todowrite`), streaming usage accounting, and prefix-cache reuse.
+   - Enforces the canonical `--opencode-gate stress` policy (complete phases, intact wire/tool-continuation protocol, required tool coverage, and `< 5%` unique emitted model tool errors), measures exact cross-session in-flight overlap from raw `exchange-*.json` timestamps, samples GPU telemetry + `/stats` deltas, and verifies healthy post-stress `/health` with zero leaked active seats (`post_active_requests == 0`).
+   - Use `--opencode-context-length` (e.g. `65536` or `131072`, matching what `PhysicalMemoryAuthority` admits for the model/topology) when running alongside a smaller `--context-length` for `parity`/`scaling`; in managed mode, the harness cleanly restarts the server at the admitted OpenCode context length for Suite 5.
 
 ## Canonical Commands
 
@@ -97,7 +103,52 @@ python3 scripts/benchmarks/batched_serving_benchmark.py \
   --output-json /tmp/hybrid_serving_report.json
 ```
 
-### 4. External Server Mode (Any Already-Running Server / MPI Cluster)
+### 4. Multi-Session OpenCode Batched Serving Stress (`opencode_stress` / `--suites full`)
+
+First ensure the qualified OpenCode CLI (`1.18.34-llaminar.1`) is installed once per host:
+
+```bash
+python3 scripts/ci/install_opencode_client.py --destination /usr/local/bin/opencode
+```
+
+Then run either standalone multi-session OpenCode stress against the batched server:
+
+```bash
+python3 scripts/benchmarks/batched_serving_benchmark.py \
+  --binary ./build_v2_release/llaminar2 \
+  --model /path/to/DeepSeek-V4-00001-of-00004.gguf \
+  --mtp-model /path/to/dspark-BF16.gguf \
+  --mtp-depth-policy dynamic \
+  --mtp-draft-tokens 5 \
+  --device cuda:0 \
+  --parallel 8 \
+  --context-length 65536 \
+  --suites opencode_stress \
+  --opencode /usr/local/bin/opencode \
+  --opencode-sessions 4 \
+  --opencode-concurrency 4 \
+  --opencode-phases 5 \
+  --opencode-gate stress \
+  --output-json /tmp/dsv4_opencode_stress_report.json
+```
+
+Or run all 5 suites end-to-end (`--suites full`) with a dedicated large context for OpenCode:
+
+```bash
+python3 scripts/benchmarks/batched_serving_benchmark.py \
+  --binary ./build_v2_release/llaminar2 \
+  --model /path/to/model.gguf \
+  --parallel 8 \
+  --context-length 4096 \
+  --suites full \
+  --opencode /usr/local/bin/opencode \
+  --opencode-context-length 65536 \
+  --opencode-sessions 4 \
+  --opencode-concurrency 4 \
+  --output-json /tmp/full_batched_serving_report.json
+```
+
+### 5. External Server Mode (Any Already-Running Server / MPI Cluster)
 
 ```bash
 python3 scripts/benchmarks/batched_serving_benchmark.py \
@@ -116,3 +167,4 @@ python3 scripts/benchmarks/batched_serving_benchmark.py \
 - **Late-admission overlap failure**: Indicates static batching or prefill starvation preventing admission until active decoders finish. Check chunked prefill scheduling in `ServingStepRules.h`.
 - **Early-dropout survivor mismatch or hung replacement**: Indicates seat/page cancellation leaked frames or corrupted a neighboring seat's KV/recurrent/drafter state.
 - **MTP slower than no-MTP at high `B`**: Inspect the calibrated startup cost ledger (`target_base_us`, `target_row_us`, `draft_start_us`, `draft_per_us`) and dynamic draft gate decisions in `ServingStepRules.h` / `ServingDraftScheduler.h`.
+- **OpenCode stress failure**: Inspect the raw artifact directory printed under `Artifacts:` (`stress.json`, `session-XXXX-webapp/result.json`, `exchange-NNNN.json`, `exchange-NNNN.sse`, `exchange-NNNN.progress.json`). Separate `protocol_passed` (engine/wire/tool-parser/streaming-usage/continuation bugs — always fatal) from `task_passed` / `tool_error_rate` (model coding quality under quantization). Also check `overlap.peak_concurrent_sessions` and `post_active_requests == 0` to verify true simultaneous batched serving and clean seat drainage.
