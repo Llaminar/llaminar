@@ -12,7 +12,8 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 |---|---|
 | Our reading of the architecture is right at short context | The oracle runs all 40 layers of the original weights on a 25-token chat prompt: "The capital of France is" -> " Paris", then end of turn; mean NLL of the 7 answer tokens 0.096 |
 | The shortlist works on real weights | 2,900 tokens: each of the 8 selecting layers takes 512 of 1,450 or 2,900 visible entries; mean NLL 0.89-1.55 in every 500-token span. The candidate filter needs more than 16,384 entries to exclude anything and is covered by the tiny model only |
-| Prefill may stop early in layers 20-39: **open** | Tiny model: equal to full recompute; one row fewer is not. Real weights, 2,900 tokens: same top five, but KL 1.2e-3 and logits differ by up to 0.40. Whether this is rounding or a missing dependency is under test |
+| Prefill may stop early in layers 20-39 | Real weights, 2,900 tokens, rounding of stored state off: bounded against full recompute KL 4.6e-12, largest logit difference 1.1e-5. A suffix 127 rows too short: 1.4 |
+| With rounding on, equivalent runs of the reference differ | Bounded, bounded plus 37 or 300 spare rows, and full: KL 2.0e-4 to 1.2e-3, logits up to 0.40, same top token. Batch-shape noise of 1e-7 flips E4M3/E2M1 steps. A KLD panel cannot resolve less than this against a reference with free summation order |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
@@ -105,8 +106,8 @@ row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and th
 
 ### Arithmetic rules
 
-- Results must not depend on rows per chunk. In the oracle, 1e-6 of batch-dependent noise crossed an E4M3
-  boundary and became 3e-2. Every sum feeding a stored record has one fixed order.
+- Results must not depend on rows per chunk. Every sum feeding a stored record has one fixed order. The engine can
+  then require bounded and full prefill to be **byte identical**, which the reference itself cannot reach.
 - Exact score ties occur (all heads rectified to zero). Order: higher score, then lower position.
 - FP32 activations, with official rounding at stored KV, index keys and queries, and the attention output, as in the oracle. The official
   per-linear FP8 activation rounding is a separate, later comparison.
