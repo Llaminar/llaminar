@@ -967,7 +967,7 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
 }
 
 
-/** @brief Observe exact DeepSeek-V4, NemoChonk, or Qwen4Exp histories on admitted local or coordinated MPI ranks. */
+/** @brief Observe exact DeepSeek-V4, DeepSeek-V4.1, NemoChonk, or Qwen4Exp histories on admitted local or coordinated MPI ranks. */
 int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &output,
                              std::string_view expected_arch, std::string_view observation_schema,
                              int &engineArgc, char **&engineArgv, int argc, char **argv)
@@ -1611,6 +1611,13 @@ int main(int argc, char **argv)
             failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
             return runFrozenHistoryObserver(workload, output, kDeepSeekV4Architecture,
                                             "llaminar.deepseek4-frozen-observation.v1",
+                                            engine_argc, engine_argv_pointer, argc, argv);
+        }
+        if (workload.value("schema", std::string{}) == "llaminar.deepseek41-frozen-history.v1")
+        {
+            failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
+            return runFrozenHistoryObserver(workload, output, kDeepSeekV41Architecture,
+                                            "llaminar.deepseek41-frozen-observation.v1",
                                             engine_argc, engine_argv_pointer, argc, argv);
         }
         if (workload.value("schema", std::string{}) == "llaminar.nemochonk-frozen-history.v1")

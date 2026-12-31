@@ -291,6 +291,17 @@ def quant_e2m1(x: torch.Tensor, block: int, e4m3_scale: bool) -> torch.Tensor:
     return (torch.copysign(torch.round(a / step) * step, v) * scale).flatten(-2)
 
 
+def quant_expert_q8(x: torch.Tensor) -> torch.Tensor:
+    """Not official: the activation rounding of llaminar's quantized experts (MoEProjectionNumericalContract).
+
+    Codes come from the reciprocal of the FP16 scale. Only comparisons that isolate this difference use it.
+    """
+    y = x.unflatten(-1, (-1, 32))
+    amax = y.abs().amax(-1, keepdim=True)
+    scale = torch.where(amax > 0, amax * float.fromhex("0x1.020408p-7"), 1.0).clamp(2.0**-24, 65504.0).half().float()
+    return (torch.round((y * (1 / scale)).clamp(-127, 127)) * scale).flatten(-2)
+
+
 def rope_frequencies(c: DeepSeekV41Config, compressed: bool) -> torch.Tensor:
     base = c.compress_base if compressed else c.rope_base
     dim = c.rope_dim
@@ -333,11 +344,14 @@ def split_sinkhorn(mix: torch.Tensor, scale: torch.Tensor, base: torch.Tensor, h
 
 
 class DeepSeekV41Reference:
-    """Full-sequence forward. ``qat`` applies the official stored-KV and index rounding."""
+    """Full-sequence forward. ``qat`` applies the official stored-KV and index rounding.
+
+    ``expert_activation`` rounds the input of every routed expert projection; the official code does not."""
 
     def __init__(self, config: DeepSeekV41Config, weights, *, qat: bool = True,
+                 expert_activation: Callable[[torch.Tensor], torch.Tensor] = lambda x: x,
                  capture: Optional[Callable[[str, torch.Tensor], None]] = None):
-        self.c, self.w, self.qat = config, weights, qat
+        self.c, self.w, self.qat, self.expert_activation = config, weights, qat, expert_activation
         self.capture = capture or (lambda name, value: None)
         self.layer_rows: List[int] = []  # sublayer rows evaluated per layer, for work accounting
 
@@ -465,11 +479,12 @@ class DeepSeekV41Reference:
     # ---- experts
 
     @staticmethod
-    def _swiglu(x, gate, up, down, limit):
+    def _swiglu(x, gate, up, down, limit, activation=lambda x: x):
+        x = activation(x)
         g, u = F.linear(x, gate), F.linear(x, up)
         if limit > 0:
             g, u = g.clamp(max=limit), u.clamp(-limit, limit)
-        return F.linear(F.silu(g) * u, down)
+        return F.linear(activation(F.silu(g) * u), down)
 
     def _moe(self, x: torch.Tensor, layer: int) -> torch.Tensor:
         c, p = self.c, f"blk.{layer}."
@@ -484,7 +499,7 @@ class DeepSeekV41Reference:
             row, slot = torch.where(picks == expert)
             y[row] += weight[row, slot, None] * self._swiglu(
                 x[row], *(self.w.rows(p + f"ffn_{r}_exps.weight", expert=expert) for r in ("gate", "up", "down")),
-                c.swiglu[layer])
+                c.swiglu[layer], self.expert_activation)
         return y
 
     # ---- layers
