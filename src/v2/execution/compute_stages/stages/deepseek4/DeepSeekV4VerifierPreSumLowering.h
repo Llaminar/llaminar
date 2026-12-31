@@ -39,8 +39,11 @@ namespace llaminar2::deepseek4
         std::optional<InlineSum> attentionSum{};        ///< Present when the rows push their attention partials to the peers.
         /** The rows belong to different requests, and this is their state. With seatWidth == 1 no row is rejected (registry null); with seatWidth > 1 each seat saves its replaced slots (savedRoots empty). */
         std::optional<PreAttentionSeats> seats{};
-        unsigned seatWidth = 1u;  ///< Rows per request when seats is set.
+        unsigned seatWidth = 1u;  ///< Rows per request when seats is set and reqFirst/reqWidth are null.
         unsigned seatCount = 0u;  ///< Number of seats in the session banks when seats is set and registry is non-null.
+        bool exactPreSum = false; ///< True for single-device exact VerifierPreSumProgram::prepareServing (all codebooks, no TP2 decode flow).
+        const std::uint8_t *reqFirst = nullptr; ///< Optional per-row first index of its request (mixed-width verification).
+        const std::uint8_t *reqWidth = nullptr; ///< Optional per-row width of its request (mixed-width verification).
     };
 
     /** @brief The cold stages between the previous layer's FFN and this layer's attention sum, by role. */

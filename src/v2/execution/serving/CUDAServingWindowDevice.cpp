@@ -203,6 +203,12 @@ struct CUDAServingWindowDevice::Impl
         state.most_drafts = g.most_drafts;
         state.block_drafts = g.block_drafts;
         state.batched_block_drafts = g.batched_block_drafts;
+        state.mixed_block_verify = g.mixed_block_verify;
+        state.confidence_scheduled = g.confidence_scheduled;
+        state.cost_target_base_us = g.cost_target_base_us;
+        state.cost_target_row_us = g.cost_target_row_us;
+        state.cost_draft_start_us = g.cost_draft_start_us;
+        state.cost_draft_per_us = g.cost_draft_per_us;
         if (g.most_drafts) state.depth_policies = at<std::int32_t>("depth_policies");
         if (g.buckets())
         {
@@ -246,7 +252,7 @@ struct CUDAServingWindowDevice::Impl
         window = {state_at, at<serving_step::Window>("window"), at<WindowOrder>("order"), at<std::int32_t>("sampled"), pool_at, g.pages.frame_bytes,
             at<CopiedSection>("sections"), static_cast<std::uint32_t>(g.pages.sections.size()),
             {at<serving_penalty::DrySettings>("dry"), at<std::uint32_t>("matches"), at<std::uint32_t>("penalties")}, {}, {},
-            storage.healthy, storage.error};
+            storage.healthy, storage.error, nullptr};
         if (g.state_spans)
             window.states = {at<StateSpan>("state_spans"), static_cast<std::uint32_t>(spans.size()), images ? static_cast<std::uint8_t *>(images->getBuffer("images")) : nullptr, g.state_bytes};
         if (g.cards > 1u) window.group = {at<serving_group::Words>("group"), at<float>("group_seen"), cards.abort, g.cards};
@@ -368,8 +374,13 @@ struct CUDAServingWindowDevice::Impl
             if (!of.empty() || model_state)
             {
                 const bool attends = kind != Kind::PredictorKV;
+                const bool mixed_decode = g.mixed_block_verify && kind != Kind::Predictor && !shape.piece && shape.rows > 1;
                 recorders.push_back(createCUDAPagedBodyRecorder({.layers = of, .decode = shape.piece ? nullptr : input.decode, .piece = shape.piece ? input.piece : nullptr,
-                    .summaries = shape.piece || !attends ? paged_attention::SummaryBank{} : summaries, .seats = owners, .rows = shape.rows, .width = shape.piece ? 1 : shape.width, .attends = attends, .predictor = kind != Kind::Model, .model = model_state}));
+                    .summaries = shape.piece || !attends ? paged_attention::SummaryBank{} : summaries,
+                    .seats = mixed_decode ? seat_of_row : owners,
+                    .row_req_first = mixed_decode ? window.window->row_req_first : nullptr,
+                    .row_req_width = mixed_decode ? window.window->row_req_width : nullptr,
+                    .rows = shape.rows, .width = shape.piece ? 1 : shape.width, .attends = attends, .predictor = kind != Kind::Model, .model = model_state}));
                 recorder = recorders.back().get();
             }
             std::string error;
@@ -395,15 +406,25 @@ struct CUDAServingWindowDevice::Impl
             place = hidden;
         };
         std::vector<Shape> shapes;
-        for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), 1u); ++requests) shapes.push_back({static_cast<int>(requests), 1, false});
+        const std::uint32_t plain_decode = serving_step::mostRequests(g.bodyLimits(), 1u);
+        for (std::uint32_t requests = 1; requests <= plain_decode; ++requests) shapes.push_back({static_cast<int>(requests), 1, false});
         for (std::uint32_t rows = g.bodyLimits().leastPiece(); rows <= g.most_chunk_rows; rows *= 2) shapes.push_back({static_cast<int>(rows), static_cast<int>(rows), true});
-        for (std::uint32_t width = 2; width <= g.most_drafts + 1u; ++width)
-            for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), width); ++requests) shapes.push_back({static_cast<int>(requests * width), static_cast<int>(width), false});
+        if (g.mixed_block_verify)
+        {
+            const std::uint32_t max_mixed = serving_step::mostMixedRows(g.bodyLimits(), g.most_drafts);
+            for (std::uint32_t rows = plain_decode + 1u; rows <= max_mixed; ++rows) shapes.push_back({static_cast<int>(rows), 1, false});
+        }
+        else
+        {
+            for (std::uint32_t width = 2; width <= g.most_drafts + 1u; ++width)
+                for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), width); ++requests) shapes.push_back({static_cast<int>(requests * width), static_cast<int>(width), false});
+        }
         if (shapes.size() != of_model) throw std::logic_error("the shapes of a serving window differ from the bodies that its rules name");
         for (std::uint32_t body = 0; body < of_model; ++body)
         {
             const Shape shape = shapes[body];
-            names.push_back((shape.piece ? "serving piece of " : "serving requests: ") + std::to_string(shape.piece ? shape.rows : shape.rows / shape.width) +
+            names.push_back((shape.piece ? "serving piece of " : g.mixed_block_verify ? "serving mixed rows: " : "serving requests: ") +
+                std::to_string(shape.piece ? shape.rows : shape.rows / shape.width) +
                 (!shape.piece && shape.width > 1 ? " with " + std::to_string(shape.width - 1) + " drafts" : ""));
             const auto model = captured(Kind::Model, shape);
             const auto *begin = record("body input", [&](cudaStream_t s) { return recordBodyInput(window, input, shape.rows, shape.piece, model.logits, s); });
@@ -424,6 +445,12 @@ struct CUDAServingWindowDevice::Impl
                 const auto model = captured(Kind::Predictor, shape);
                 if (g.block_drafts)
                 {
+                    if (g.confidence_scheduled)
+                    {
+                        if (!model.confidence || (window.draft_confidence && window.draft_confidence != model.confidence))
+                            throw std::runtime_error(names.back() + ": the block drafter confidence buffer has no fixed device address");
+                        window.draft_confidence = model.confidence;
+                    }
                     const auto *begin = record("draft input", [&](cudaStream_t s) {
                         return recordBodyInput(window, input, shape.rows, false, nullptr, s);
                     });

@@ -237,4 +237,152 @@ struct MixedVerificationBatch
     return true;
 }
 
+/**
+ * @brief Globally optimal cross-request verified depth schedule for a completed DSpark drafting phase (Track 112 + Track 106 / Issue #135).
+ *
+ * Uses @c w.draft_confidence[i * kMaxDrafts + j] quantized to Q20 survival probabilities in @c s.sched_surv_q20
+ * (zero local/stack arrays, bit-exact across cards) and scans ALL total live row counts R in [R_mandatory .. R_max]
+ * by greedily advancing the maximum-survival frontier proposal (exact polymatroid optimum E*(R) for every R because
+ * cumulative survival is non-increasing along each request). Picks the smallest global maximizer of E*(R) / T(R) via
+ * exact 64-bit integer cross-product comparison (Track 112 select_spec / integer_scan_exact), including exact lookahead
+ * across target wave boundaries (B, 2B, ...). Fixed/Observe seats stay locked at their configured depth.
+ *
+ * Sampling exactness: every DSpark confidence logit c_j depends only on anchor and deterministic greedy proposals
+ * 0..j-1, never on any target sample, so the target's output sequence is pathwise bit-exact for both greedy and
+ * stochastic sampling (TransactionalHeterogeneousMTP.lean position_keyed_rng_noninterference).
+ */
+LLAMINAR_SERVING_DRAFT_SCHED_HD void scheduleStepDrafts(serving_step::State &s, serving_step::Window &w) noexcept
+{
+    if (!s.block_drafts || !s.confidence_scheduled || !s.depth_policies || !s.most_body_rows) return;
+    const std::uint32_t n = w.step.decode_rows;
+    if (!n || n > serving_step::kMaxSeats) return;
+
+    const std::uint32_t B = s.most_body_rows;
+    const std::uint32_t w_draft = !s.batched_block_drafts ? 1u : (B < 8u ? B : 8u);
+    const std::uint64_t base_us = s.cost_target_base_us ? s.cost_target_base_us : 6000u;
+    const std::uint64_t row_us = s.cost_target_row_us ? s.cost_target_row_us : 970u;
+    const std::uint64_t start_us = s.cost_draft_start_us ? s.cost_draft_start_us : 1200u;
+    const std::uint64_t per_us = s.cost_draft_per_us ? s.cost_draft_per_us : 300u;
+
+    std::uint32_t drafted_requests = 0u;
+    std::uint32_t mandatory_rows = 0u;
+    std::uint64_t mandatory_reward_q20 = 0u;
+    std::uint32_t movable_count = 0u;
+    std::uint32_t total_extra_cap = 0u;
+
+    for (std::uint32_t i = 0u; i < n; ++i)
+    {
+        s.sched_cap[i] = s.sched_admitted[i] = s.sched_best[i] = 0u;
+        const std::uint32_t seat = w.step.decode_seat[i];
+        const std::uint32_t d = w.step.drafts[i] < serving_step::kMaxDrafts ? w.step.drafts[i] : serving_step::kMaxDrafts;
+        if (d) ++drafted_requests;
+        const float *logits = w.draft_confidence + static_cast<std::size_t>(i) * serving_step::kMaxDrafts;
+        if (d && serving_step::moving(s, seat))
+        {
+            ++movable_count;
+            ++mandatory_rows;
+            mandatory_reward_q20 += serving_step::kUnit;
+            double surv = 1.0;
+            bool finite = true;
+            for (std::uint32_t j = 0u; j < d; ++j)
+            {
+                const double c = logits[j];
+                if (!(c >= -FLT_MAX && c <= FLT_MAX)) { finite = false; break; }
+                surv *= stableSigmoid(c);
+                const std::uint32_t q = static_cast<std::uint32_t>(surv * static_cast<double>(serving_step::kUnit) + 0.5);
+                s.sched_surv_q20[i * serving_step::kMaxDrafts + j] = q <= serving_step::kUnit ? q : serving_step::kUnit;
+            }
+            if (finite)
+            {
+                s.sched_cap[i] = d;
+                total_extra_cap += d;
+            }
+        }
+        else
+        {
+            mandatory_rows += 1u + d;
+            mandatory_reward_q20 += serving_step::kUnit;
+            if (d)
+            {
+                double surv = 1.0;
+                bool finite = true;
+                std::uint64_t locked_add = 0u;
+                for (std::uint32_t j = 0u; j < d; ++j)
+                {
+                    const double c = logits[j];
+                    if (!(c >= -FLT_MAX && c <= FLT_MAX)) { finite = false; break; }
+                    surv *= stableSigmoid(c);
+                    locked_add += static_cast<std::uint64_t>(surv * static_cast<double>(serving_step::kUnit) + 0.5);
+                }
+                if (!finite)
+                {
+                    s.growth[seat] = serving_step::kUnit;
+                    locked_add = 0u;
+                    for (std::uint32_t j = 0u; j < d; ++j) locked_add += serving_step::advanceSurvival(s, seat, j);
+                }
+                mandatory_reward_q20 += locked_add;
+            }
+        }
+    }
+    if (!movable_count) return;
+
+    const std::uint64_t sunk_draft_us = drafted_requests
+        ? (start_us * serving_step::turns(drafted_requests, w_draft) + per_us * drafted_requests) : 0ull;
+    const auto step_cost_us = [&](std::uint32_t total_rows) -> std::uint64_t {
+        return sunk_draft_us + base_us * serving_step::turns(total_rows, B) + row_us * total_rows;
+    };
+
+    std::uint32_t cur_rows = mandatory_rows;
+    std::uint64_t cur_reward = mandatory_reward_q20;
+    std::uint64_t best_reward = cur_reward;
+    std::uint64_t best_cost = step_cost_us(cur_rows);
+
+    // Exact global scan over R = mandatory_rows .. mandatory_rows + total_extra_cap.
+    // Because cumulative survival is non-increasing along every seat's chain, the greedy frontier
+    // prefix at step (R - mandatory_rows) attains the exact global maximum E*(R) over all vectors
+    // summing to R. Updating only on strict cross-product increase gives the exact Track 112 smallest
+    // global maximizer across all wave boundaries (B, 2B, ...).
+    for (std::uint32_t added = 0u; added < total_extra_cap; ++added)
+    {
+        std::uint32_t best_req = serving_step::kMaxSeats;
+        std::uint32_t best_q = 0u;
+        for (std::uint32_t i = 0u; i < n; ++i)
+        {
+            const std::uint32_t k = s.sched_admitted[i];
+            if (k >= s.sched_cap[i]) continue;
+            const std::uint32_t q = s.sched_surv_q20[i * serving_step::kMaxDrafts + k];
+            if (q > best_q)
+            {
+                best_q = q;
+                best_req = i;
+            }
+        }
+        if (best_req == serving_step::kMaxSeats || !best_q) break;
+
+        ++s.sched_admitted[best_req];
+        ++cur_rows;
+        cur_reward += best_q;
+        const std::uint64_t cur_cost = step_cost_us(cur_rows);
+        if (cur_reward * best_cost > best_reward * cur_cost)
+        {
+            best_reward = cur_reward;
+            best_cost = cur_cost;
+            for (std::uint32_t i = 0u; i < n; ++i) s.sched_best[i] = s.sched_admitted[i];
+        }
+    }
+
+    for (std::uint32_t i = 0u; i < n; ++i)
+    {
+        const std::uint32_t seat = w.step.decode_seat[i];
+        if (!w.step.drafts[i] || !serving_step::moving(s, seat)) continue;
+        w.step.drafts[i] = s.sched_best[i];
+        const auto *p = serving_step::policyOf(s, seat);
+        const std::uint32_t min_d = p[sampling_math::kDeviceGenerationControlMinimumDraftDepth] > 0
+            ? static_cast<std::uint32_t>(p[sampling_math::kDeviceGenerationControlMinimumDraftDepth]) : 1u;
+        const std::uint32_t reported = s.sched_best[i] > min_d ? s.sched_best[i] : min_d;
+        serving_step::Seat &to = s.seats[seat];
+        if (to.rounds && reported != to.drafts) { to.drafts = reported; ++to.depth_changes; }
+    }
+}
+
 } // namespace llaminar2::serving_draft

@@ -44,9 +44,10 @@ public:
     /** @brief Pin the prepared sidecar and the admitted roots before any CUDA recording. */
     DraftBlockAttention(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer,
         std::shared_ptr<TensorBase> query, std::shared_ptr<TensorBase> kv, std::shared_ptr<TensorBase> output,
-        std::shared_ptr<TensorBase> positions, std::shared_ptr<TensorBase> ring, std::optional<PreAttentionSeats> seats)
+        std::shared_ptr<TensorBase> positions, std::shared_ptr<TensorBase> ring, std::optional<PreAttentionSeats> seats, int requests)
         : IComputeStage(owner->device()), owner_(std::move(owner)), query_(std::move(query)), kv_(std::move(kv)),
           output_(std::move(output)), positions_(std::move(positions)), ring_(std::move(ring)), seats_(seats),
+          requests_(requests),
           sink_(*owner_->stage(layer, DrafterStageWeight::AttentionSinks).tensor),
           ringOffset_(layer * owner_->manifest().contextLayout().stageBytes()),
           scale_(1.f / std::sqrt(static_cast<float>(owner_->manifest().kvFormat().headDim))),
@@ -85,7 +86,7 @@ public:
             .query = static_cast<const float *>(query_->gpu_data_ptr()), .blockKV = static_cast<const float *>(kv_->gpu_data_ptr()),
             .ring = seats_ ? seats_->ring : static_cast<const std::uint8_t *>(ring_->gpu_data_ptr()) + ringOffset_,
             .sinks = static_cast<const float *>(sink_.gpu_data_ptr()), .output = static_cast<float *>(output_->gpu_data_ptr()),
-            .seat = seats_ ? seats_->seat : nullptr}, stream_);
+            .seat = seats_ ? seats_->seat : nullptr, .requests = requests_}, stream_);
         return true;
     }
     /** @return This leaf never executes on a different backend. */
@@ -116,6 +117,7 @@ public:
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
         mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
         mix(ringOffset_);
+        mix(static_cast<std::uint64_t>(requests_));
         if (seats_) seats_->identify(mix);
         mix(std::bit_cast<std::uint32_t>(scale_));
         for (const auto *t : roots())
@@ -142,6 +144,7 @@ private:
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::shared_ptr<TensorBase> query_, kv_, output_, positions_, ring_; ///< The ring is absent with seats.
     const std::optional<PreAttentionSeats> seats_;
+    const int requests_;
     TensorBase &sink_;
     const std::size_t ringOffset_;
     const float scale_;
@@ -165,11 +168,11 @@ std::array<GraphArenaStorageEntry, 3> DSparkCUDABlockAttention::declareActivatio
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    BufferArena &arena, std::size_t layer, const PreAttentionSeats *seats)
+    BufferArena &arena, std::size_t layer, const PreAttentionSeats *seats, int requests)
 {
 #ifdef HAVE_CUDA
-    verify(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages(),
-        "expected the admitted sidecar, arena and manifested stage ordinal");
+    verify(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 && requests <= 8,
+        "expected the admitted sidecar, arena, request count and manifested stage ordinal");
     verify(!seats || (seats->seat && seats->ring), "a serving seat needs its seat word and ring");
     const auto device = owner->device();
     const auto &m = owner->manifest();
@@ -182,24 +185,26 @@ std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_p
     const auto root = [&](const GraphArenaStorageEntry &entry) {
         auto t = arena.getSharedTensor(entry.id);
         const auto &d = entry.descriptor;
-        verify(t && !t->is_view() && t->transferStorageOwner() == t.get() && t->shape() == d.shape && t->size_bytes() == d.sizeBytes() &&
-            t->native_type() == (d.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32),
-            "lost an exact canonical activation or ring root");
+        const bool shapeOk = t && !t->is_view() && t->transferStorageOwner() == t.get() &&
+            t->shape().size() == d.shape.size() && t->shape()[0] >= d.shape[0] && t->shape()[1] == d.shape[1] &&
+            t->size_bytes() >= d.sizeBytes() &&
+            t->native_type() == (d.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32);
+        verify(shapeOk, "lost an exact canonical activation or ring root");
         TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), device);
         verify(std::find(addresses.begin(), addresses.end(), t->gpu_data_ptr()) == addresses.end(), "attention operands alias");
         addresses.push_back(t->gpu_data_ptr());
         return t;
     };
-    const auto operands = declareActivations(m, device);
-    const auto positions = DSparkCUDADraftIngress::declareOutputs(m, device).front();
+    const auto operands = declareActivations(m, device, requests);
+    const auto positions = DSparkCUDADraftIngress::declareOutputs(m, device, requests).front();
     auto q = root(operands[0]), kv = root(operands[1]), out = root(operands[2]);
     auto pos = root(positions);
     std::shared_ptr<TensorBase> ring;
     verify(seats != nullptr, "DeepSeek-V4 draft block attention requires paged per-seat rings");
     return std::make_unique<DraftBlockAttention>(std::move(owner), layer, std::move(q), std::move(kv), std::move(out),
-        std::move(pos), std::move(ring), std::optional(*seats));
+        std::move(pos), std::move(ring), std::optional(*seats), requests);
 #else
-    (void)owner; (void)arena; (void)layer; (void)seats;
+    (void)owner; (void)arena; (void)layer; (void)seats; (void)requests;
     throw std::invalid_argument("DeepSeek-V4 draft block attention requires the native CUDA backend");
 #endif
 }

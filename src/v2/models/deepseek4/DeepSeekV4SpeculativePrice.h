@@ -26,12 +26,13 @@ enum class SpeculativeCostCurve : std::uint8_t
 {
     None,             ///< Nobody measured this placement. Only a fixed depth is available.
     CPU,              ///< Target and drafter on one CPU device.
+    SingleCUDA,       ///< Whole target and drafter on one CUDA card (ExactQ8 serving).
     SplitOnCUDAPair,  ///< Two CUDA cards that share target and drafter. A whole drafter costs several times more and has no curve.
 };
 
 /** @return Whether adaptive depth has a measured cost curve for @p method on @p curve. */
 [[nodiscard]] constexpr bool hasSpeculativeTransactionPrice(DrafterMethod, SpeculativeCostCurve curve) noexcept
-{ return curve == SpeculativeCostCurve::CPU || curve == SpeculativeCostCurve::SplitOnCUDAPair; }
+{ return curve == SpeculativeCostCurve::CPU || curve == SpeculativeCostCurve::SingleCUDA || curve == SpeculativeCostCurve::SplitOnCUDAPair; }
 
 /**
  * @brief Return the static cost curve of one method.
@@ -48,6 +49,15 @@ enum class SpeculativeCostCurve : std::uint8_t
     static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cpuNextN{
         1000, 1129, 1449, 1651, 1987, 2200, 2451, 2702,
         2953, 3204, 3455, 3706, 3957, 4208, 4459, 4710};
+    // Single H100 80GB (ExactQ8 IQ1_S 43-layer target + BF16 DSpark drafter), microseconds.
+    // Measured Release p=1 step times across K=1..5 (27.56, 30.45, 32.48, 34.83, 37.18 ms; K=0 adds 4.73 ms
+    // draft+commit to the 20.08 ms M=1 target step; K>=6 continues the linear fit +2.405 ms/row).
+    static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaSingleBlock{
+        24805, 27559, 30455, 32482, 34832, 37181, 39586, 41992,
+        44397, 46802, 49208, 51613, 54019, 56424, 58830, 61235};
+    static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaSingleNextN{
+        24000, 26750, 29650, 31680, 34030, 36380, 38785, 41190,
+        43595, 46000, 48405, 50810, 53215, 55620, 58025, 60430};
     // Two H100 NVL, UD-Q8_K_XL targets with BF16 drafters, microseconds: stage times of the captured graphs at every fixed depth (60e728664, Integration
     // build with stage clock, one prompt per model). Verifier passes of one to six rows take 5.39, 6.00, 6.93, 8.04, 9.38 and 10.34 ms with DSpark, and up to
     // four rows 5.39, 5.97, 6.92 and 8.01 ms with NextN; the one-row pass was seen once, with NextN. Every entry adds the whole draft up to the automatic cap,
@@ -62,7 +72,9 @@ enum class SpeculativeCostCurve : std::uint8_t
     if (!hasSpeculativeTransactionPrice(method, curve))
         throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth has no measured price on this placement; use --mtp-depth-policy fixed");
     const bool block = method == DrafterMethod::DSparkBlock;
-    const auto &table = curve == SpeculativeCostCurve::CPU ? (block ? cpuBlock : cpuNextN) : (block ? cudaPairBlock : cudaPairNextN);
+    const auto &table = curve == SpeculativeCostCurve::CPU ? (block ? cpuBlock : cpuNextN)
+        : curve == SpeculativeCostCurve::SingleCUDA ? (block ? cudaSingleBlock : cudaSingleNextN)
+        : (block ? cudaPairBlock : cudaPairNextN);
     return {table.data(), static_cast<int>(table.size())};
 }
 } // namespace llaminar2::deepseek4

@@ -153,14 +153,16 @@ namespace llaminar2::deepseek4::cuda
     NativeAttentionRowsGrid NativeAttentionRowsGrid::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
         decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind,
         const PreAttentionSeats *seats, unsigned width, void *wideTableDevice, std::size_t wideTableBytes, void *stream,
-        decode_flow::PreAttentionRowScratch *scratch)
+        decode_flow::PreAttentionRowScratch *scratch, const std::uint8_t *reqFirst, const std::uint8_t *reqWidth)
     {
         const auto require = [](bool ok, const char *what) {
             if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention rows: ") + what);
         };
         const auto count = static_cast<unsigned>(rows.size());
         const bool draftSeats = kind == PreAttentionRowsKind::DraftSeats;
-        const bool wide = count > decode_flow::PreAttentionRowsSchedule::kMaxRows || draftSeats;
+        const bool heterog = reqFirst != nullptr || reqWidth != nullptr;
+        require((reqFirst != nullptr) == (reqWidth != nullptr), "heterogeneous pre-attention rows need both reqFirst and reqWidth");
+        const bool wide = count > decode_flow::PreAttentionRowsSchedule::kMaxRows || draftSeats || heterog;
         require(count && count <= (wide ? kPreAttentionWideMaxRows : decode_flow::PreAttentionRowsSchedule::kMaxRows),
             "no rows or more rows than the schedule has");
         require(!wide || (kind == PreAttentionRowsKind::Seats || draftSeats),
@@ -243,7 +245,7 @@ namespace llaminar2::deepseek4::cuda
                 const auto &compressor = base.ingress.compressedAttention.pool, &keys = base.ingress.compressedIndexer.pool;
                 require((!compressor.pool || whole(seats->attention, compressor.geometry)) && (!first.indexed || whole(seats->indexer, keys.geometry)),
                     "a serving body needs the raw window, the carry and the pages of its seats");
-                require(width && count % width == 0u, "every request of a serving body needs the same number of rows");
+                require(heterog || (width && count % width == 0u), "every request of a serving body needs the same number of rows");
             }
             else
             {
@@ -256,6 +258,8 @@ namespace llaminar2::deepseek4::cuda
             table.width = width;
             wideTable.seats = *seats;
             wideTable.width = width;
+            wideTable.reqFirst = reqFirst;
+            wideTable.reqWidth = reqWidth;
         }
         if (wide)
         {

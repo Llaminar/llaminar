@@ -95,6 +95,7 @@ struct Step
     std::uint32_t decode_seat[kMaxSeats];
     std::uint32_t decode_position[kMaxSeats];
     std::uint32_t drafts[kMaxSeats];        ///< Tokens that each of them drafts in this step.
+    std::uint32_t reserved_drafts[kMaxSeats]; ///< Drafts granted pages in plan(), so commit() balances pages even if confidence scheduling trims drafts.
     Chunk prompt;                           ///< Runs as pieces, see pieceRows(). No rows: no prompt to compute.
     std::uint32_t prompt_ends;              ///< The chunk holds the last prompt token, so its last row gives an output.
     std::uint32_t held;                     ///< Requests that had work but no free pages.
@@ -120,13 +121,21 @@ struct State
     std::uint32_t most_drafts;              ///< Zero without a predictor.
     std::int32_t *depth_policies;           ///< seats x sampling_math::kDeviceGenerationControlCount: how each request chooses its depth. Null without a predictor.
     std::uint32_t lost_policies;            ///< Policies whose state was wrong. The window ends as failed.
-    /** Room for completes(), of each seat. Arrays of a function would be private memory of a GPU kernel. */
+    /** Room for completes() and batch depth scheduling, of each seat. Arrays of a function would be private memory of a GPU kernel. */
     std::uint32_t growth[kMaxSeats], release[kMaxSeats];
+    std::uint32_t sched_cap[kMaxSeats], sched_admitted[kMaxSeats], sched_best[kMaxSeats];
+    std::uint32_t sched_surv_q20[kMaxSeats * kMaxDrafts];
     /** Seats x context, or null without image prompts: what identifies a prompt token, see promptKey(). */
     std::int32_t *prompt_keys;
     std::uint32_t counted_pieces;           ///< As in BodyLimits.
     std::uint32_t block_drafts;             ///< As in BodyLimits.
     std::uint32_t batched_block_drafts;     ///< Non-zero when a block drafter (DSpark) batches up to mostRequests(l, 1) requests in one graph.
+    std::uint32_t mixed_block_verify;       ///< As in BodyLimits: heterogeneous verification widths packed into total-row bodies 1..most_body_rows.
+    std::uint32_t confidence_scheduled;     ///< Non-zero when DSpark confidence logits schedule per-request verified depths after drafting (Issue #135).
+    std::uint32_t cost_target_base_us;      ///< Measured target-forward fixed overhead (us); 0 uses placement default.
+    std::uint32_t cost_target_row_us;       ///< Measured target-forward marginal cost per live row (us); 0 uses placement default.
+    std::uint32_t cost_draft_start_us;      ///< Measured drafter wave launch overhead (us); 0 uses placement default.
+    std::uint32_t cost_draft_per_us;        ///< Measured drafter marginal cost per drafted request (us); 0 uses placement default.
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -476,11 +485,68 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
     const bool due = probeDue(max_clock + 1u);
     const auto B = s.most_body_rows;
     const auto w = !s.block_drafts ? B : !s.batched_block_drafts ? 1u : B < 8u ? B : 8u;
-    // Monotone pure-decode affine ledgers (us): DSpark 2xH100 (6000, 970, 1200, 300), inline Qwen4Exp (14000, 2900, 1200, 400).
-    const auto base = s.block_drafts ? 6000u : 14000u, row = s.block_drafts ? 970u : 2900u;
-    const auto start = 1200u, per = s.block_drafts ? 300u : 400u;
+    // Monotone pure-decode affine ledgers (us): configured placement costs, or defaults (DSpark 2xH100 / inline Qwen4Exp).
+    const auto base = s.cost_target_base_us ? s.cost_target_base_us : (s.block_drafts ? 6000u : 14000u);
+    const auto row = s.cost_target_row_us ? s.cost_target_row_us : (s.block_drafts ? 970u : 2900u);
+    const auto start = s.cost_draft_start_us ? s.cost_draft_start_us : 1200u;
+    const auto per = s.cost_draft_per_us ? s.cost_draft_per_us : (s.block_drafts ? 300u : 400u);
     std::uint32_t cost = row * rows, reward = live * kUnit;
     // Price all locked groups once, excluding the movable seats' predictor work.
+    if (s.mixed_block_verify)
+    {
+        std::uint32_t locked_draft_active = 0u;
+        for (std::uint32_t j = 1u; j <= s.most_drafts; ++j)
+        {
+            std::uint32_t active = 0u;
+            for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+            {
+                const auto depth = s.release[i];
+                if (depth <= s.most_drafts && depth >= j)
+                {
+                    ++active;
+                    reward += advanceSurvival(s, i, j - 1u);
+                }
+            }
+            if (j == 1u) locked_draft_active = active;
+            if (!s.block_drafts || j == 1u) cost += start * turns(active, w) + per * active;
+        }
+        const std::uint32_t baseReward = reward;
+        std::uint32_t best = 0u, bestReward = 0u, bestCost = 1u, probeCap = 0u;
+        for (std::uint32_t k = 0u; k <= cap; ++k)
+        {
+            if (k)
+            {
+                for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+                    if (s.release[i] == kClosed) reward += advanceSurvival(s, i, k - 1u);
+                cost += row * dyn;
+                if (!s.block_drafts || k == 1u)
+                {
+                    std::uint32_t active = locked_draft_active;
+                    if (!s.block_drafts)
+                    {
+                        active = 0u;
+                        for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+                            if (s.release[i] <= s.most_drafts && s.release[i] >= k) ++active;
+                    }
+                    cost += start * (turns(active + dyn, w) - turns(active, w)) + per * dyn;
+                }
+            }
+            const auto us = cost + base * turns(rows + k * dyn, B);
+            if (std::uint64_t(reward) * bestCost > std::uint64_t(bestReward) * us)
+            {
+                best = k;
+                bestCost = us;
+                bestReward = reward;
+                probeCap = k;
+            }
+            else if (std::uint64_t(baseReward + k * dyn * kUnit) * bestCost > std::uint64_t(bestReward) * us)
+            {
+                probeCap = k;
+            }
+        }
+        if (equilibrium && !boundary) *equilibrium = best;
+        return due ? probeCap : best;
+    }
     for (std::uint32_t j = 0u; j <= s.most_drafts; ++j)
     {
         std::uint32_t equal = 0u, active = 0u;
@@ -533,6 +599,197 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
     }
     if (equilibrium && !boundary) *equilibrium = best;
     return due ? probeCap : best;
+}
+
+/**
+ * @brief Proven-optimal pre-draft load gate for confidence-scheduled block drafters (Track 112 + Track 106 / Issue #135).
+ *
+ * Uses per-seat Empirical-Bayes Kaplan-Meier Q20 survival (Track 112) and exact 64-bit integer Dinkelbach iteration
+ * across heterogeneous seats and wave boundaries (with zero local/stack arrays) to decide which movable Dynamic seats
+ * should pay the block drafter launch cost. Populates @c s.sched_best[seat] with each movable seat's draft cap (full
+ * feasible block if drafting improves expected tok/s, or 0 for zero drafter tax). On quadratic probe steps
+ * (4, 16, 36, ...), applies dominated-probe elimination (p = 1 upper bound) so paused seats recover on regime shifts
+ * without paying probe tax under saturation.
+ */
+SERVING_PAGE_RULE std::uint32_t planConfidenceDraftGate(State &s, std::uint32_t live)
+{
+    using namespace sampling_math;
+    for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+        s.sched_cap[i] = s.sched_admitted[i] = s.sched_best[i] = 0u;
+    if (!live || !s.most_drafts || !s.depth_policies || !s.most_body_rows) return kClosed;
+    std::uint32_t dyn = 0u, max_cap = 0u, locked_rows = 0u, locked_draft_active = 0u, max_clock = 0u;
+    std::uint64_t base_reward = std::uint64_t(live) * kUnit;
+    for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+    {
+        const Seat &r = s.seats[i];
+        s.growth[i] = kUnit;
+        if (r.phase != Phase::Decode || !r.mayProduce()) continue;
+        const auto *p = policyOf(s, i);
+        const auto max_cfg = p[kDeviceGenerationControlMaximumDraftDepth] > 0
+            ? static_cast<std::uint32_t>(p[kDeviceGenerationControlMaximumDraftDepth]) : r.drafts;
+        const auto capped_cfg = max_cfg < s.most_drafts ? max_cfg : s.most_drafts;
+        if (moving(s, i))
+        {
+            const auto limit = logicalDepth(s, i, capped_cfg);
+            s.sched_cap[i] = limit;
+            if (limit)
+            {
+                ++dyn;
+                if (limit > max_cap) max_cap = limit;
+                const auto clk = static_cast<std::uint32_t>(p[kDeviceGenerationControlTransactionCount]);
+                if (clk > max_clock) max_clock = clk;
+                for (std::uint32_t j = 0u; j < limit; ++j)
+                    s.sched_surv_q20[i * kMaxDrafts + j] = advanceSurvival(s, i, j);
+            }
+            ++locked_rows; // Mandatory anchor row.
+        }
+        else
+        {
+            const auto d = logicalDepth(s, i, r.drafts);
+            locked_rows += 1u + d;
+            if (d)
+            {
+                ++locked_draft_active;
+                for (std::uint32_t j = 0u; j < d; ++j) base_reward += advanceSurvival(s, i, j);
+            }
+        }
+    }
+    if (!dyn) return kClosed;
+    const auto B = s.most_body_rows;
+    const auto w = !s.block_drafts ? B : !s.batched_block_drafts ? 1u : B < 8u ? B : 8u;
+    const std::uint64_t base = s.cost_target_base_us ? s.cost_target_base_us : 6000u;
+    const std::uint64_t row = s.cost_target_row_us ? s.cost_target_row_us : 970u;
+    const std::uint64_t start = s.cost_draft_start_us ? s.cost_draft_start_us : 1200u;
+    const std::uint64_t per = s.cost_draft_per_us ? s.cost_draft_per_us : 300u;
+    const auto step_cost = [&](std::uint32_t total_rows, std::uint32_t drafters) -> std::uint64_t {
+        const std::uint64_t target = base * turns(total_rows, B) + row * total_rows;
+        const std::uint64_t draft = drafters ? (start * turns(drafters, w) + per * drafters) : 0ull;
+        return target + draft;
+    };
+
+    std::uint64_t best_reward = base_reward;
+    std::uint64_t best_cost = step_cost(locked_rows, locked_draft_active);
+
+    const auto try_candidate = [&]() -> bool {
+        std::uint32_t cand_rows = locked_rows, cand_drafters = locked_draft_active;
+        std::uint64_t cand_reward = base_reward;
+        for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+        {
+            const std::uint32_t d = s.sched_admitted[i];
+            if (!d) continue;
+            cand_rows += d;
+            ++cand_drafters;
+            for (std::uint32_t j = 0u; j < d; ++j) cand_reward += s.sched_surv_q20[i * kMaxDrafts + j];
+        }
+        const std::uint64_t cand_cost = step_cost(cand_rows, cand_drafters);
+        if (cand_reward * best_cost > best_reward * cand_cost)
+        {
+            best_reward = cand_reward;
+            best_cost = cand_cost;
+            for (std::uint32_t i = 0u; i < s.seat_count; ++i) s.sched_best[i] = s.sched_admitted[i];
+            return true;
+        }
+        return false;
+    };
+
+    // 1) Scan all homogeneous depths k = 1..max_cap across movable seats (Track 112 select_spec exact baseline,
+    //    covering all wave cliffs including overflow_can_win).
+    for (std::uint32_t k = 1u; k <= max_cap; ++k)
+    {
+        for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+            s.sched_admitted[i] = s.sched_cap[i] < k ? s.sched_cap[i] : k;
+        (void)try_candidate();
+    }
+
+    // 2) Exact Dinkelbach fixed-point iteration over heterogeneous seats (Track 112 dinkelbach + Track 106).
+    //    At rate lam = best_reward / best_cost, each seat i chooses k in {0..cap_i} maximizing
+    //      best_cost * sum_{j<k} S_{i,j} - best_reward * (per + k * row).
+    //    Also tests the single-wave-capped projection so wave cliffs never hide a strict within-wave optimum.
+    const std::uint32_t wave_floor = turns(locked_rows, B) * B;
+    for (std::uint32_t iter = 0u; iter < 6u; ++iter)
+    {
+        const std::uint64_t lam_num = best_reward, lam_den = best_cost;
+        std::uint32_t raw_rows = locked_rows;
+        for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+        {
+            s.sched_admitted[i] = 0u;
+            const std::uint32_t cap = s.sched_cap[i];
+            if (!cap) continue;
+            std::int64_t best_u = 0;
+            std::uint32_t best_k = 0u;
+            std::uint64_t acc_s = 0u;
+            for (std::uint32_t k = 1u; k <= cap; ++k)
+            {
+                acc_s += s.sched_surv_q20[i * kMaxDrafts + (k - 1u)];
+                const std::int64_t gain = static_cast<std::int64_t>(acc_s * lam_den);
+                const std::int64_t charge = static_cast<std::int64_t>(lam_num * (per + row * k));
+                const std::int64_t u = gain - charge;
+                if (u > best_u) { best_u = u; best_k = k; }
+            }
+            s.sched_admitted[i] = best_k;
+            raw_rows += best_k;
+        }
+        bool improved = try_candidate();
+        // If unconstrained Dinkelbach crossed a wave boundary, also test trimming lowest-survival hops to fit wave_floor.
+        if (raw_rows > wave_floor)
+        {
+            std::uint32_t excess = raw_rows - wave_floor;
+            while (excess)
+            {
+                std::uint32_t worst_seat = kMaxSeats, worst_s = kClosed;
+                for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+                {
+                    const std::uint32_t d = s.sched_admitted[i];
+                    if (!d) continue;
+                    const std::uint32_t tail_s = s.sched_surv_q20[i * kMaxDrafts + (d - 1u)];
+                    if (tail_s < worst_s) { worst_s = tail_s; worst_seat = i; }
+                }
+                if (worst_seat == kMaxSeats) break;
+                --s.sched_admitted[worst_seat];
+                --excess;
+            }
+            improved = try_candidate() || improved;
+        }
+        if (!improved) break;
+    }
+
+    // 3) Convert admitted seats to full feasible block cap (constant DSpark block cost), and apply
+    //    Track 112 quadratic probe clock (4, 16, 36, ...) with dominated-probe elimination (p = 1 upper bound).
+    const bool due = probeDue(max_clock + 1u);
+    std::uint32_t any_draft = 0u;
+    std::uint32_t probe_rows = locked_rows, probe_drafters = locked_draft_active;
+    for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+    {
+        if (s.sched_best[i])
+        {
+            probe_rows += s.sched_best[i];
+            ++probe_drafters;
+            if (s.sched_best[i] > any_draft) any_draft = s.sched_best[i];
+            s.sched_best[i] = s.sched_cap[i];
+        }
+    }
+    if (due)
+    {
+        for (std::uint32_t i = 0u; i < s.seat_count; ++i)
+        {
+            if (!s.sched_cap[i] || s.sched_best[i]) continue;
+            bool beats = false;
+            for (std::uint32_t k = 1u; k <= s.sched_cap[i]; ++k)
+            {
+                const std::uint64_t cand_r = best_reward + std::uint64_t(k) * kUnit;
+                const std::uint64_t cand_c = step_cost(probe_rows + k, probe_drafters + 1u);
+                if (cand_r * best_cost > best_reward * cand_c) { beats = true; break; }
+            }
+            if (beats)
+            {
+                s.sched_best[i] = s.sched_cap[i];
+                ++probe_rows;
+                ++probe_drafters;
+                if (!any_draft) any_draft = 1u;
+            }
+        }
+    }
+    return any_draft;
 }
 
 /**
@@ -714,14 +971,17 @@ SERVING_PAGE_RULE void plan(State &s, Step &step)
             if (s.seats[i].phase == Phase::Decode && s.seats[i].mayProduce()) ++live_decoders;
     }
     std::uint32_t equilibrium = kClosed;
-    const auto common = commonDepth(s, live_decoders, &equilibrium);
+    const bool use_conf_gate = s.confidence_scheduled && s.block_drafts && s.depth_policies && live_decoders;
+    const auto common = use_conf_gate ? planConfidenceDraftGate(s, live_decoders)
+                                      : commonDepth(s, live_decoders, &equilibrium);
     InOrder running;
     for (std::uint32_t seat; (seat = running.next(s, Phase::Decode)) != s.seat_count;)
     {
         if (!s.seats[seat].mayProduce()) continue;
-        const std::uint32_t drafts = draftsOf(s, seat, live_decoders ? live_decoders : 1u, common);
+        const std::uint32_t seat_common = (use_conf_gate && moving(s, seat)) ? s.sched_best[seat] : common;
+        const std::uint32_t drafts = draftsOf(s, seat, live_decoders ? live_decoders : 1u, seat_common);
         if (!takePages(s, step, seat, drafts + 1u)) continue;
-        if (equilibrium != kClosed && s.depth_policies && moving(s, seat))
+        if (!use_conf_gate && equilibrium != kClosed && s.depth_policies && moving(s, seat))
         {
             const auto *p = policyOf(s, seat);
             const std::uint32_t min_d = p[sampling_math::kDeviceGenerationControlMinimumDraftDepth] > 0
@@ -732,6 +992,7 @@ SERVING_PAGE_RULE void plan(State &s, Step &step)
         }
         step.decode_seat[step.decode_rows] = seat;
         step.drafts[step.decode_rows] = drafts;
+        step.reserved_drafts[step.decode_rows] = drafts;
         step.decode_position[step.decode_rows++] = s.pages.rows[seat];
     }
     // The oldest suspended request returns before a newer one starts.
@@ -908,6 +1169,7 @@ SERVING_PAGE_RULE void commit(State &s, Step &step, const Decoded &decoded, std:
     {
         const std::uint32_t seat = step.decode_seat[i], rows = s.pages.rows[seat];
         const auto d = step.drafts[i], a = decoded.accepted[i];
+        const auto granted = step.reserved_drafts[i] > d ? step.reserved_drafts[i] : d;
         Seat &to = s.seats[seat];
         std::uint32_t first = a + 1u;
         if (s.depth_policies)
@@ -923,10 +1185,10 @@ SERVING_PAGE_RULE void commit(State &s, Step &step, const Decoded &decoded, std:
         }
         // Publish the prefix of the verified rows matching the individual controller's
         // current depth before recording its counterfactual observation, then finish
-        // appending and release unused draft pages once.
+        // appending the full granted count and release unused draft pages once.
         serving_pages::commitAppend(s.pages, seat, first);
         if (d) learnDepth(s, seat, d, a, s.pages.rows[seat] - rows);
-        serving_pages::commitAppend(s.pages, seat, d + 1u - first);
+        serving_pages::commitAppend(s.pages, seat, granted + 1u - first);
         serving_pages::truncate(s.pages, seat, rows + a + 1u); // Rows of drafts that do not count.
         to.rounds += d != 0u;
         to.drafted += d;
@@ -1003,11 +1265,21 @@ struct BodyLimits
     /** Zero: a body of the predictor gives one draft for each of its requests. Else it gives all drafts of one request together (or all requests when batched_block_drafts != 0). */
     std::uint32_t block_drafts;
     std::uint32_t batched_block_drafts = 0u;
+    std::uint32_t mixed_block_verify = 0u;
     SERVING_PAGE_RULE std::uint32_t leastPiece() const { return counted_pieces ? counted_pieces : 2u; }
 };
-SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s) { return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts, s.batched_block_drafts}; }
+SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s)
+{
+    return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts, s.batched_block_drafts, s.mixed_block_verify};
+}
 /** @return Requests of the largest body with @p width rows for each. */
 SERVING_PAGE_RULE std::uint32_t mostRequests(const BodyLimits &l, std::uint32_t width) { return l.seats < l.most_rows / width ? l.seats : l.most_rows / width; }
+/** @return Maximum total live rows of a zero-padding mixed-width verification body. */
+SERVING_PAGE_RULE std::uint32_t mostMixedRows(const BodyLimits &l, std::uint32_t drafts)
+{
+    const std::uint32_t cap = l.seats * (drafts + 1u);
+    return cap < l.most_rows ? cap : l.most_rows;
+}
 /**
  * @brief A window of steps as one captured loop runs it.
  *
@@ -1034,15 +1306,21 @@ struct Window
     // What the body reads. Row i belongs to seat[i]; a piece has consecutive positions of one seat.
     std::uint32_t rows;
     std::uint32_t seat[kMaxBodyRows], position[kMaxBodyRows];
+    std::uint8_t row_req_first[kMaxBodyRows]; ///< First row of this row's request within a mixed-width body (32 B, 4 B aligned).
+    std::uint8_t row_req_width[kMaxBodyRows]; ///< Width (1 + drafts) of this row's request within a mixed-width body (32 B, 4 B aligned).
     Step step;
     const float *logits;              ///< Of the last body, by row. Only passed on.
     Decoded decoded;                  ///< Until the step ends.
     std::int32_t first_output;        ///< The same, for a prompt that is complete.
     // What a request keeps of the body that has just run: its hidden row, and of a body with drafts its recurrent state, are those behind settle_row.
     std::uint32_t settled, settle_width, settle_seat[kMaxSeats], settle_row[kMaxSeats];
+    std::uint32_t settle_max_width;           ///< Largest width among settled requests in this body (<= 1 means zero rejected slots).
+    std::uint32_t settle_first[kMaxSeats];    ///< First row of settled request i in this body.
+    std::uint32_t settle_end[kMaxSeats];      ///< Exclusive end row (first + width) of settled request i in this body.
     std::uint32_t settles_drafts;     ///< The rows are those of the predictor; they only serve the next draft.
     std::uint32_t settles_states;     ///< The body had drafts, so the recurrent state waits.
     std::uint32_t repeats, repeat_seat[kMaxSeats]; ///< Requests that got an output in this turn and look for repetitions.
+    float draft_confidence[kMaxSeats * kMaxDrafts]; ///< Raw DSpark confidence logits copied from drafter before cross-request scheduling.
 };
 /** @return Bodies of a session without a predictor: one row of 1 to mostRequests() requests, then pieces of leastPiece() rows, twice as many and so on. */
 SERVING_PAGE_RULE std::uint32_t plainBodyCount(const BodyLimits &l)
@@ -1051,10 +1329,15 @@ SERVING_PAGE_RULE std::uint32_t plainBodyCount(const BodyLimits &l)
     for (std::uint32_t rows = l.leastPiece(); rows <= l.most_chunk_rows; rows *= 2) ++count;
     return count;
 }
-/** @return Bodies of the model: the plain ones, and those for 1 to mostRequests() requests with one to @p drafts drafts each. */
+/** @return Bodies of the model: the plain ones, and either mixed total-row bodies or uniform width-cloned bodies. */
 SERVING_PAGE_RULE std::uint32_t modelBodyCount(const BodyLimits &l, std::uint32_t drafts)
 {
     std::uint32_t count = plainBodyCount(l);
+    if (l.mixed_block_verify)
+    {
+        const std::uint32_t plain_decode = mostRequests(l, 1u), max_mixed = mostMixedRows(l, drafts);
+        return count + (max_mixed > plain_decode ? max_mixed - plain_decode : 0u);
+    }
     for (std::uint32_t width = 2u; width <= drafts + 1u; ++width) count += mostRequests(l, width);
     return count;
 }
@@ -1074,10 +1357,18 @@ SERVING_PAGE_RULE std::uint32_t bodyCount(const BodyLimits &l, std::uint32_t dra
 }
 /** @return Cases of the captured loop: the bodies, and behind them the copy of staged rows if there is a lower tier. */
 SERVING_PAGE_RULE std::uint32_t caseCount(const State &s) { return bodyCount(bodyLimits(s), s.most_drafts) + (s.staging_rows ? 1u : 0u); }
-/** @return The body for one token of @p requests requests and @p drafts drafts of each. */
+/** @return The body for one token of @p requests requests and @p drafts drafts of each (uniform-width mode). */
 SERVING_PAGE_RULE std::uint32_t decodeBody(const State &s, std::uint32_t requests, std::uint32_t drafts)
 {
     return requests - 1u + (drafts ? modelBodyCount(bodyLimits(s), drafts - 1u) : 0u);
+}
+/** @return The model body for @p total_rows live rows packed across heterogeneous requests (mixed_block_verify mode). */
+SERVING_PAGE_RULE std::uint32_t mixedDecodeBody(const State &s, std::uint32_t total_rows)
+{
+    const auto l = bodyLimits(s);
+    const std::uint32_t plain_decode = mostRequests(l, 1u);
+    if (total_rows <= plain_decode) return total_rows - 1u;
+    return plainBodyCount(l) + (total_rows - plain_decode - 1u);
 }
 /** @return The predictor for one draft of @p requests requests, or for all drafts of one. */
 SERVING_PAGE_RULE std::uint32_t draftBody(const State &s, std::uint32_t requests)
@@ -1107,9 +1398,52 @@ SERVING_PAGE_RULE void openWindow(Window &w, std::uint32_t steps)
     w.steps_left = steps;
     w.in_step = w.following = 0u;
 }
+/** @return Whether any drafting turn remains behind @c w.passed in this step. */
+SERVING_PAGE_RULE bool hasMoreDrafting(const State &s, const Window &w)
+{
+    if (!w.drafting) return false;
+    for (std::uint32_t t = w.turn; t < s.most_drafts; ++t)
+    {
+        if (s.block_drafts && t) continue;
+        const std::uint32_t skip = t == w.turn ? w.passed : 0u;
+        std::uint32_t seen = 0u;
+        for (std::uint32_t i = 0u; i < w.step.decode_rows; ++i)
+            if (w.step.drafts[i] > t && seen++ >= skip) return true;
+    }
+    return false;
+}
 /** @brief Go on to the next body for several requests, beginning with those of the present turn that had none yet. @return False when none is left. */
 SERVING_PAGE_RULE bool findTurn(const State &s, Window &w)
 {
+    if (s.mixed_block_verify)
+    {
+        for (; w.turn <= s.most_drafts; ++w.turn, w.passed = 0u)
+        {
+            w.drafting = w.turn < s.most_drafts;
+            w.requests = 0u;
+            if (w.drafting)
+            {
+                if (s.block_drafts && w.turn) continue;
+                const std::uint32_t most = mostDrafting(bodyLimits(s));
+                for (std::uint32_t i = 0u, seen = 0u; i < w.step.decode_rows && w.requests < most; ++i)
+                    if (w.step.drafts[i] > w.turn && seen++ >= w.passed) w.member[w.requests++] = i;
+                if (w.requests) return true;
+                continue;
+            }
+            std::uint32_t total_rows = 0u;
+            for (std::uint32_t i = w.passed; i < w.step.decode_rows; ++i)
+            {
+                const std::uint32_t rw = 1u + w.step.drafts[i];
+                if (rw > s.most_body_rows) break;
+                if (w.requests && total_rows + rw > s.most_body_rows) break;
+                w.member[w.requests++] = i;
+                total_rows += rw;
+            }
+            if (w.requests) return true;
+        }
+        w.drafting = 0u;
+        return false;
+    }
     for (; w.turn <= 2u * s.most_drafts; ++w.turn, w.passed = 0u)
     {
         w.drafting = w.turn < s.most_drafts;
@@ -1139,6 +1473,32 @@ SERVING_PAGE_RULE void next(State &s, Window &w)
         w.turn = w.passed = 0u;
         w.decoding = findTurn(s, w) && !w.drafting;
     }
+    if (w.decoding && s.mixed_block_verify)
+    {
+        std::uint32_t cursor = 0u, max_w = 1u;
+        for (std::uint32_t request = 0u; request < w.requests; ++request)
+        {
+            const std::uint32_t i = w.member[request];
+            const std::uint32_t rw = 1u + w.step.drafts[i];
+            const std::uint32_t seat = w.step.decode_seat[i];
+            const std::uint32_t pos0 = w.step.decode_position[i];
+            w.owner[request] = seat;
+            if (rw > max_w) max_w = rw;
+            for (std::uint32_t off = 0u; off < rw; ++off)
+            {
+                const std::uint32_t row = cursor + off;
+                w.seat[row] = seat;
+                w.position[row] = pos0 + off;
+                w.row_req_first[row] = static_cast<std::uint8_t>(cursor);
+                w.row_req_width[row] = static_cast<std::uint8_t>(rw);
+            }
+            cursor += rw;
+        }
+        w.width = max_w;
+        w.rows = cursor;
+        w.body = mixedDecodeBody(s, cursor);
+        return;
+    }
     if (w.drafting || w.decoding)
     {
         const std::uint32_t drafts = w.drafting ? 0u : w.turn - s.most_drafts, ahead = w.drafting ? w.turn : 0u;
@@ -1150,6 +1510,8 @@ SERVING_PAGE_RULE void next(State &s, Window &w)
             const std::uint32_t i = w.member[row / w.width];
             w.seat[row] = w.step.decode_seat[i];
             w.position[row] = w.step.decode_position[i] + ahead + row % w.width;
+            w.row_req_first[row] = static_cast<std::uint8_t>((row / w.width) * w.width);
+            w.row_req_width[row] = static_cast<std::uint8_t>(w.width);
         }
         for (std::uint32_t request = 0; request < w.requests; ++request) w.owner[request] = w.seat[request * w.width];
         return;
@@ -1165,9 +1527,35 @@ SERVING_PAGE_RULE void next(State &s, Window &w)
 SERVING_PAGE_RULE void takeResults(State &s, Window &w, const std::int32_t *sampled)
 {
     w.settle_width = w.width;
+    w.settle_max_width = w.decoding ? w.width : 1u;
     w.settles_drafts = w.drafting;
     w.settles_states = w.decoding && w.width > 1u;
-    const auto settle = [&](std::uint32_t seat, std::uint32_t row) { w.settle_seat[w.settled] = seat; w.settle_row[w.settled++] = row; };
+    const auto settle = [&](std::uint32_t seat, std::uint32_t first_row, std::uint32_t end_row, std::uint32_t row) {
+        w.settle_seat[w.settled] = seat;
+        w.settle_first[w.settled] = first_row;
+        w.settle_end[w.settled] = end_row;
+        w.settle_row[w.settled++] = row;
+    };
+    if (w.decoding && s.mixed_block_verify)
+    {
+        std::uint32_t cursor = 0u, max_w = 1u;
+        for (std::uint32_t request = 0u; request < w.requests; ++request)
+        {
+            const std::uint32_t i = w.member[request];
+            const std::uint32_t rw = 1u + w.step.drafts[i];
+            const std::uint32_t first = cursor, end = cursor + rw, seat = w.seat[first];
+            if (rw > max_w) max_w = rw;
+            std::uint32_t accepted = 0u;
+            while (accepted + 1u < rw && sampled[first + accepted] == tokenAt(s, seat, w.position[first] + accepted + 1u)) ++accepted;
+            w.decoded.accepted[i] = accepted;
+            w.decoded.token[i] = sampled[first + accepted];
+            settle(seat, first, end, first + accepted);
+            cursor = end;
+        }
+        w.settle_max_width = max_w;
+        w.settles_states = max_w > 1u;
+        return;
+    }
     if (w.drafting || w.decoding)
     {
         for (std::uint32_t request = 0; request < w.requests; ++request)
@@ -1182,23 +1570,27 @@ SERVING_PAGE_RULE void takeResults(State &s, Window &w, const std::int32_t *samp
                     continue; // No draft follows, so there is no hidden row to keep.
                 }
                 tokenAt(s, seat, w.position[first] + 1u) = sampled[first];
-                settle(seat, first);
+                settle(seat, first, first + 1u, first);
                 continue;
             }
             std::uint32_t accepted = 0u;
             while (accepted + 1u < w.width && sampled[first + accepted] == tokenAt(s, seat, w.position[first] + accepted + 1u)) ++accepted;
             w.decoded.accepted[i] = accepted;
             w.decoded.token[i] = sampled[first + accepted];
-            settle(seat, first + accepted);
+            settle(seat, first, first + w.width, first + accepted);
         }
         return;
     }
     w.piece_done += w.rows;
     w.first_output = sampled[0];
-    if (!w.step.loads) settle(w.seat[0], w.rows - 1u);
+    if (!w.step.loads) settle(w.seat[0], 0u, w.rows, w.rows - 1u);
 }
-/** @param sampled The token after each row of the body; after a piece of a prompt only the one after its last row. A following turn draws none. */
-SERVING_PAGE_RULE void after(State &s, Window &w, const std::int32_t *sampled)
+/**
+ * @brief Advance the step after a body finishes, optionally invoking @p on_drafts_ready once all drafting waves complete.
+ * @param sampled The token after each row of the body; after a piece of a prompt only the one after its last row. A following turn draws none.
+ */
+template <class OnDraftsReady>
+SERVING_PAGE_RULE void after(State &s, Window &w, const std::int32_t *sampled, OnDraftsReady &&on_drafts_ready)
 {
     w.repeats = w.settled = 0u;
     if (!w.in_step) return;
@@ -1211,7 +1603,9 @@ SERVING_PAGE_RULE void after(State &s, Window &w, const std::int32_t *sampled)
     }
     if (w.drafting || w.decoding)
     {
+        const bool was_drafting = w.drafting != 0u;
         w.passed += w.requests;
+        if (was_drafting && !hasMoreDrafting(s, w)) on_drafts_ready(s, w);
         w.decoding = findTurn(s, w) && !w.drafting;
         if (w.drafting || w.decoding) return;
     }
@@ -1225,5 +1619,10 @@ SERVING_PAGE_RULE void after(State &s, Window &w, const std::int32_t *sampled)
     w.in_step = 0u;
     // A complete prompt ends the window: its client waits for the first output, and what is behind the prompt can be stored.
     w.complete = --w.steps_left == 0u || w.step.prompt_ends;
+}
+/** @param sampled The token after each row of the body; after a piece of a prompt only the one after its last row. A following turn draws none. */
+SERVING_PAGE_RULE void after(State &s, Window &w, const std::int32_t *sampled)
+{
+    after(s, w, sampled, [](State &, Window &) {});
 }
 } // namespace llaminar2::serving_step

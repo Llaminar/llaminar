@@ -210,6 +210,8 @@ namespace llaminar2::deepseek4::cuda
         bool bf16AttentionBlock = false; ///< the reduced attention block is compact BF16.
         bool bf16Trunk = false, terminalTrunk = false; ///< forward-wide BF16 trunk; the terminal layer restores FP32.
         GridVisit visit{}; ///< Diagnostic device cursor for the admitted TP layer.
+        std::optional<std::pair<std::uint8_t, std::uint8_t>> uniformRoutedCodebooks = std::nullopt; ///< Cold uniform (gate/up, down) routed codebook pair when proven on host.
+        std::uint32_t routedCodebookMask = 0u; ///< Cold bitmask of all local routed NativeQuantised codebooks (gate/up/down).
     };
 
     /** @brief Immutable loaded device-residency and graph capture identity for the packed post phase. */
@@ -278,6 +280,7 @@ namespace llaminar2::deepseek4::cuda
         std::span<float> combined;
         HCWriteArgs terminal;
         PeerPushBinding routedSum{}; ///< Optional peer sum of routed output when experts are split across two cards.
+        bool uniformRoutedMXFP4 = false; ///< Cold-proven uniform MXFP4 across all routed Gate/Up/Down expert matrices.
     };
 
     /** @brief Sealed native whole-draft post phase, never sharing mutable runtime expert authority. */

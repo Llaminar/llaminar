@@ -519,7 +519,11 @@ namespace llaminar2
     {
         using Curve = deepseek4::SpeculativeCostCurve;
         if (placement == deepseek4::SpeculativePlacement::WholeDevice)
-            return config.device_for_this_rank->device_type == DeviceType::CPU ? Curve::CPU : Curve::None;
+        {
+            if (config.device_for_this_rank->device_type == DeviceType::CPU) return Curve::CPU;
+            if (config.device_for_this_rank->device_type == DeviceType::CUDA) return Curve::SingleCUDA;
+            return Curve::None;
+        }
         if (placement != deepseek4::SpeculativePlacement::LocalCUDATensorParallel || !pair.cudaHalves) return Curve::None;
         const auto &cards = config.moe_routed_expert_plan->domains.front().participants;
         const auto measured = [&](const auto &card) {
@@ -544,12 +548,12 @@ namespace llaminar2
         const auto placement = deepseek4::speculativePlacement(config, worldSize);
         const bool mixed = placement == deepseek4::SpeculativePlacement::CUDATensorParallelWithCPUExperts;
         const bool sharded = mixed || placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel;
-        const std::string supported = "it runs on one CPU NUMA node, or on two CUDA cards of one rank that share every layer, with or without one CPU expert shard per card; ";
+        const std::string supported = "it runs on one CPU NUMA node, one CUDA card, or two CUDA cards of one rank that share every layer, with or without one CPU expert shard per card; ";
         if (placement == deepseek4::SpeculativePlacement::Unsupported) return supported + "this placement is none of these";
         const auto backend = sharded ? DeviceType::CUDA : config.device_for_this_rank->device_type;
         const auto &admitted = pair.method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
         if (!admitted.admits(backend)) return std::string(capabilities.drafter_message);
-        std::size_t cards = 0;
+        std::size_t cards = sharded ? 0 : (backend == DeviceType::CUDA ? 1 : 0);
         if (sharded)
         {
             const auto &plan = *config.moe_routed_expert_plan;
@@ -563,13 +567,14 @@ namespace llaminar2
         if (backend == DeviceType::CUDA && !pair.cudaContext)
             return "its dense matrices must be Q8_0 or BF16 on CUDA; export the drafter with --dense q8_0 or without --dense";
         if (backend == DeviceType::CUDA && !config.use_mmap) return "CUDA loads it from the mapped model file; remove --no-mmap";
-        // Paged GPU serving opens one multi-seat session over the whole CUDA group while keeping each graph's batch size at one.
+        // Paged GPU serving opens one multi-seat session over 1 CUDA card or a CUDA TP group while keeping each graph's batch size at one.
         const bool paged_gpu_serving = config.servesRequests() &&
-            placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel &&
+            (placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel ||
+             (placement == deepseek4::SpeculativePlacement::WholeDevice && backend == DeviceType::CUDA)) &&
             gpuServingRefusal({.serving = true, .cuda_cards = static_cast<int>(cards), .drafter = true,
                 .block_drafter = pair.method == DrafterMethod::DSparkBlock || pair.method == DrafterMethod::LearnedNextN,
                 .architecture = model.memoryProfile().architecture}).empty();
-        if ((!paged_gpu_serving && config.batch_size != 1) || config.mtp.max_request_batch != 1)
+        if (!paged_gpu_serving && (config.batch_size != 1 || config.mtp.max_request_batch != 1))
             return "it serves one request at a time";
         // Cards that each hold a shard of every expert have no other place for one, so the default of dynamic maintenance has nothing to do there.
         const bool stationary = config.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic &&

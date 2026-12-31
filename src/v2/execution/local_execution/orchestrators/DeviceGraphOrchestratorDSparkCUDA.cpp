@@ -56,10 +56,11 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA preparation requires the original paged GPU serving session");
     const auto admitted = pma->admission();
     const auto *plan = admitted ? admitted->plan().find(cold->participant()) : nullptr;
-    // A tensor-parallel member also keeps whole vocabulary tables under the same owner.
+    // A tensor-parallel member also keeps whole vocabulary tables under the same owner,
+    // and single-card serving may also bill LMHead shadow weights under AdditionalModelWeights.
     const auto additional = plan ? plan->bytes(PhysicalMemoryOwner::AdditionalModelWeights) : 0;
     if (!plan || (cold->members() > 1 ? additional <= cold->weights().retainedBytes()
-                                      : additional != cold->weights().retainedBytes()) ||
+                                      : additional < cold->weights().retainedBytes()) ||
         plan->bytes(PhysicalMemoryOwner::ExecutionWorkspace) == 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory has no original paired PMA certificate");
     setBuffers(state_.toModelBuffers());

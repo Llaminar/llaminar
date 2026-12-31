@@ -207,6 +207,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.attention_state = AttentionStateOwner::ModelBanks;
         caps.chat_template = ModelChatTemplateSource::DeepSeekV4Native;
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV4;
+        caps.paged_gpu_kv = true; // Single-GPU exact paged serving over per-seat banks.
         caps.paged_gpu_group = true; // Its shards are the unit of the decode dataflow.
         caps.paged_gpu_predictor = true; // Its DSpark block drafter has serving bodies over seat rings.
         // The resident ROCm layer programs own complete, undivided layers.
@@ -232,7 +233,8 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         // and accepted-state publication qualified on that backend.
         caps.dspark = {.cpu = true, .cuda = true, .rocm = false};
         caps.nextn = {.cpu = true, .cuda = true, .rocm = false};
-        // Published weights passed on two cards, and on two cards with one CPU expert shard each. One card passed with tiny models only.
+        // Qualified on one CUDA card (exact paged serving + batched DSpark) and on two CUDA cards (with or without CPU expert shards).
+        caps.drafter_cuda_single_device = true;
         caps.drafter_cuda_tensor_parallel_members = 2;
         caps.drafter_cuda_cpu_experts = true;
         caps.drafter_message = "DeepSeek V4: this drafter method is not admitted on the continuation backend";

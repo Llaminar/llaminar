@@ -89,6 +89,58 @@ namespace
         return *format;
     }
 
+    /** @return Bitmask of all physical NativeQuantised codebooks present in local routed experts (0 if non-quantised/invalid). */
+    std::uint32_t postRoutedCodebookMask(const MoEExpertComputeStage::Params &p)
+    {
+        const auto count = static_cast<std::size_t>(p.num_experts);
+        if (p.num_experts <= 0 || p.prepared_gate_gemm.size() != count ||
+            p.prepared_up_gemm.size() != count || p.prepared_down_gemm.size() != count)
+            return 0u;
+        std::uint32_t mask = 0u;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            auto *const gate = p.prepared_gate_gemm[i];
+            auto *const up = p.prepared_up_gemm[i];
+            auto *const down = p.prepared_down_gemm[i];
+            if (!gate && !up && !down) continue;
+            DeviceMoEExpertDescriptor desc;
+            if (!exportDeviceMoEExpertWeightDescriptors(gate, up, down, p.d_model, p.expert_intermediate, desc) ||
+                desc.weight_format != DeviceMoEWeightFormat::NativeQuantised ||
+                desc.gate.codebook_id >= 32u || desc.up.codebook_id >= 32u || desc.down.codebook_id >= 32u)
+                return 0u;
+            mask |= (std::uint32_t{1} << desc.gate.codebook_id) |
+                    (std::uint32_t{1} << desc.up.codebook_id) |
+                    (std::uint32_t{1} << desc.down.codebook_id);
+        }
+        return mask;
+    }
+
+    /** @return Cold uniform (gate/up, down) NativeQuantised codebook pair when every local expert shares it, else nullopt. */
+    std::optional<std::pair<std::uint8_t, std::uint8_t>> uniformPostRoutedCodebooks(const MoEExpertComputeStage::Params &p)
+    {
+        const auto count = static_cast<std::size_t>(p.num_experts);
+        if (p.num_experts <= 0 || p.prepared_gate_gemm.size() != count ||
+            p.prepared_up_gemm.size() != count || p.prepared_down_gemm.size() != count)
+            return std::nullopt;
+        std::optional<std::pair<std::uint8_t, std::uint8_t>> pair;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            auto *const gate = p.prepared_gate_gemm[i];
+            auto *const up = p.prepared_up_gemm[i];
+            auto *const down = p.prepared_down_gemm[i];
+            if (!gate && !up && !down) continue;
+            DeviceMoEExpertDescriptor desc;
+            if (!exportDeviceMoEExpertWeightDescriptors(gate, up, down, p.d_model, p.expert_intermediate, desc) ||
+                desc.weight_format != DeviceMoEWeightFormat::NativeQuantised ||
+                desc.gate.codebook_id != desc.up.codebook_id)
+                return std::nullopt;
+            const auto current = std::pair<std::uint8_t, std::uint8_t>{desc.gate.codebook_id, desc.down.codebook_id};
+            if (!pair) pair = current;
+            else if (*pair != current) return std::nullopt;
+        }
+        return pair;
+    }
+
     /** @return True only for the exact originally prepared floating encodings. */
     bool isPostFloating(TensorType t)
     {
@@ -1544,7 +1596,9 @@ namespace
                 .routedArithmetic = p ? p->routedArithmetic : CountedRoutedArithmetic::ExactQ8,
                 .bf16AttentionBlock = p && p->bf16AttentionBlock,
                 .bf16Trunk = p && p->bf16Trunk, .terminalTrunk = p && p->terminalTrunk,
-                .visit = visit_ ? visit_->native(device(), GridPhase::Prefill) : GridVisit{}};
+                .visit = visit_ ? visit_->native(device(), GridPhase::Prefill) : GridVisit{},
+                .uniformRoutedCodebooks = (!shard_ && !hosted_) ? uniformPostRoutedCodebooks(expert_) : std::nullopt,
+                .routedCodebookMask = (!shard_ && !hosted_) ? postRoutedCodebookMask(expert_) : 0u};
             if (verifier())
                 program_ = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_);
             else if (postRoundedBytes_)

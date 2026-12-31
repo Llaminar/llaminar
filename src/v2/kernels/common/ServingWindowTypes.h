@@ -76,6 +76,7 @@ struct WindowBinding
     serving_group::Binding group;     ///< Of a card that computes with others.
     std::int32_t *storage_ok;         ///< Optional retained-storage healthy flag (1 on open; 0 fails window).
     std::int32_t *storage_error;      ///< Optional retained-storage error code (0 on open).
+    const float *draft_confidence;    ///< Optional device raw confidence logits from block drafter (requests x most_drafts).
 };
 
 /** @brief What a captured body of the model reads. One set is enough: only one body runs at a time. */

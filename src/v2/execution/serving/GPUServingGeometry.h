@@ -35,6 +35,12 @@ struct GPUServingGeometry
     std::uint32_t most_drafts = 0;      ///< Drafts of a request in one step; zero without a predictor. Then the last layer of the pages is the one of the predictor.
     std::uint32_t block_drafts = 0;     ///< Non-zero for a block drafter (DSpark): its fixed draft block rows; all drafts of one request run together.
     std::uint32_t batched_block_drafts = 0; ///< Non-zero when the block drafter batches up to seats requests in one graph.
+    std::uint32_t mixed_block_verify = 0;   ///< Non-zero when heterogeneous request widths pack into total-row bodies 1..most_body_rows.
+    std::uint32_t confidence_scheduled = 0; ///< Non-zero when DSpark confidence logits schedule per-request verified depths after drafting (Issue #135).
+    std::uint32_t cost_target_base_us = 0;  ///< Placement-calibrated target fixed cost (us); 0 uses default.
+    std::uint32_t cost_target_row_us = 0;   ///< Placement-calibrated target per-row cost (us); 0 uses default.
+    std::uint32_t cost_draft_start_us = 0;  ///< Placement-calibrated drafter wave overhead (us); 0 uses default.
+    std::uint32_t cost_draft_per_us = 0;    ///< Placement-calibrated drafter marginal cost per request (us); 0 uses default.
     std::uint32_t hidden_width = 0;     ///< Of the rows that the predictor reads.
     std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
 
@@ -42,7 +48,10 @@ struct GPUServingGeometry
     std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
     std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
 
-    [[nodiscard]] serving_step::BodyLimits bodyLimits() const { return {seats, most_body_rows, most_chunk_rows, counted_pieces, block_drafts, batched_block_drafts}; }
+    [[nodiscard]] serving_step::BodyLimits bodyLimits() const
+    {
+        return {seats, most_body_rows, most_chunk_rows, counted_pieces, block_drafts, batched_block_drafts, mixed_block_verify};
+    }
     /** @return Rows of the largest body for several requests. */
     [[nodiscard]] std::uint32_t mostRows() const;
     /** @return Outputs of a request that one report can hold: those of a window, and a first one that waited for a permission. */

@@ -11,6 +11,7 @@
 #include "CUDADeepSeekV4DraftHead.cuh"
 #include "CUDADeepSeekV4DSparkMarkovMath.cuh"
 #include "CUDADeepSeekV4SplitVocabulary.cuh"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/common/NativeEmbeddingDecode.h"
 #include "kernels/cuda/gemm/CUDADenseK32Activation.cuh"
@@ -585,6 +586,232 @@ namespace
         }
     }
 
+    /** @brief Slim static scratch for L2-resident 8-bit W2 Markov recurrence (1..8 requests, 3 CTAs/SM on H100). */
+    struct L2BiasMarkovScratch
+    {
+        union
+        {
+            struct
+            {
+                uint2 embedding[8][32];     ///< Up to 8 requests in exact m16n8k32 B-operand layout.
+                float embeddingScale[8][8]; ///< [block][req].
+                float warpValues[8][warps];
+                int warpIds[8][warps];
+                CudaArgmaxPair blockBest[8];
+                float peerAll[64];
+            } work;
+            struct
+            {
+                float confidenceInput[kHeldConfidence];
+                float confidenceWeight[kHeldConfidence];
+            } conf;
+        };
+    };
+    static_assert(sizeof(L2BiasMarkovScratch) <= 40u * 1024u);
+
+    struct L2BiasHalfChunk
+    {
+        uint4 codes[4];
+        uint4 scales;
+    };
+
+    __device__ __forceinline__ void requestL2BiasHalf(const CUDADraftHeadPlane &plane, unsigned group, int block0, L2BiasHalfChunk &to)
+    {
+        const unsigned lane = threadIdx.x & 31u;
+        const std::size_t blocks = static_cast<std::size_t>(group) * (plane.width / CUDADraftHeadPlane::kBlock) + static_cast<unsigned>(block0);
+        const auto *const codes = plane.codes + blocks * 512u + 16u * lane;
+        const auto *const scales = reinterpret_cast<const std::uint8_t *>(plane.scales) + blocks * 32u + 16u * (lane >> 2);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) to.codes[b] = draft_head::issue(codes + 512 * b);
+        to.scales = draft_head::issue(scales);
+    }
+
+    /**
+     * @brief Unified L2-resident 8-bit W2 Markov recurrence for 1..8 concurrent requests (35.16 MB < 50 MB H100 L2).
+     * @details Software-pipelines 4-block HalfChunks (20 regs each -> ~64 total regs, 3 CTAs/SM = 396 CTAs, 0 spills)
+     *          and computes up to 8 concurrent requests in ONE mma.sync.m16n8k32.s8 instruction per K32 block.
+     */
+    __global__ __launch_bounds__(threads, kResidents) void residentDSparkL2BiasMarkovKernel(const __grid_constant__ NativeArgs a)
+    {
+        __shared__ L2BiasMarkovScratch scratch;
+        const auto grid = cooperative_groups::this_grid();
+        const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+        const unsigned g = lane >> 2, t4 = lane & 3u;
+        const unsigned r0 = 2u * t4, r1 = r0 + 1u;
+        const unsigned columns = static_cast<unsigned>(a.endColumn - a.firstColumn);
+        const unsigned groups = (columns + 15u) / 16u;
+        const unsigned warpStride = gridDim.x * warps;
+        const int logitRowStride = a.peer.endpoints ? a.rows : a.blockStride;
+
+        for (int row = 0; row < a.rows; ++row)
+        {
+            scratch.work.embedding[warp][lane] = make_uint2(0u, 0u);
+            if (t < 64u) scratch.work.embeddingScale[t >> 3][t & 7u] = 0.f;
+            __syncthreads();
+#pragma unroll 1
+            for (int req = 0; req < a.requests; ++req)
+            {
+                const int token = row == 0 ? a.anchor[req] : a.proposal[req * a.rows + row - 1];
+                if (token < 0 || token >= a.base.vocab) __trap();
+                const float value = inputColumn(a, token, static_cast<int>(t));
+                if (!blockIdx.x && a.requests == 1) a.base.embedding[t] = value;
+                float scale;
+                const int code = draft_head::roundBlock(value, scale);
+                reinterpret_cast<std::int8_t *>(&scratch.work.embedding[warp][4u * unsigned(req) + ((lane & 15u) >> 2)])[(lane & 3u) + ((lane >> 4) << 2)] =
+                    static_cast<std::int8_t>(code);
+                if (!lane) scratch.work.embeddingScale[warp][req] = scale * draft_head::kPerScaleUnit;
+            }
+            __syncthreads();
+
+            CudaArgmaxPair best[2] = {{-FLT_MAX, INT_MAX}, {-FLT_MAX, INT_MAX}};
+            unsigned group = blockIdx.x * warps + warp;
+            L2BiasHalfChunk nextHalf{};
+            if (group < groups) requestL2BiasHalf(a.bias, group, 0, nextHalf);
+
+            auto accumHalf = [&](const L2BiasHalfChunk &cur, int block0, float (&sum)[4]) __attribute__((always_inline)) {
+#pragma unroll
+                for (int b = 0; b < 4; ++b)
+                {
+                    const uint4 w = cur.codes[b];
+                    const uint2 x = scratch.work.embedding[block0 + b][lane];
+                    int dot[4];
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
+                                 : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3])
+                                 : "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w), "r"(x.x), "r"(x.y), "r"(0));
+                    const unsigned pair = b == 0 ? cur.scales.x : b == 1 ? cur.scales.y : b == 2 ? cur.scales.z : cur.scales.w;
+                    const float w0 = draft_head::halfOf(pair & 0xffffu), w1 = draft_head::halfOf(pair >> 16);
+                    const float s0 = scratch.work.embeddingScale[block0 + b][r0];
+                    const float s1 = scratch.work.embeddingScale[block0 + b][r1];
+                    sum[0] = fmaf(static_cast<float>(dot[0]), s0 * w0, sum[0]);
+                    sum[1] = fmaf(static_cast<float>(dot[1]), s1 * w0, sum[1]);
+                    sum[2] = fmaf(static_cast<float>(dot[2]), s0 * w1, sum[2]);
+                    sum[3] = fmaf(static_cast<float>(dot[3]), s1 * w1, sum[3]);
+                }
+            };
+
+#pragma unroll 1
+            for (; group < groups; group += warpStride)
+            {
+                float sum[4] = {};
+                const L2BiasHalfChunk h0 = nextHalf;
+                requestL2BiasHalf(a.bias, group, 4, nextHalf);
+                accumHalf(h0, 0, sum);
+
+                const L2BiasHalfChunk h1 = nextHalf;
+                const unsigned nextGroup = group + warpStride;
+                if (nextGroup < groups) requestL2BiasHalf(a.bias, nextGroup, 0, nextHalf);
+                accumHalf(h1, 4, sum);
+
+                const unsigned c0 = static_cast<unsigned>(a.firstColumn) + group * 16u + g;
+                const unsigned c1 = c0 + 8u;
+                if (r0 < static_cast<unsigned>(a.requests))
+                {
+                    float *const logits0 = a.base.logits + std::size_t(int(r0) * logitRowStride + row) * columns - a.firstColumn;
+                    if (c0 < static_cast<unsigned>(a.endColumn))
+                    {
+                        if (a.requests == 1) a.w2.output[c0] = sum[0];
+                        const float v = __fadd_rn(logits0[c0], sum[0]);
+                        logits0[c0] = v;
+                        if (argmax_better(v, static_cast<int>(c0), best[0].value, best[0].index)) best[0] = {v, static_cast<int>(c0)};
+                    }
+                    if (c1 < static_cast<unsigned>(a.endColumn))
+                    {
+                        if (a.requests == 1) a.w2.output[c1] = sum[2];
+                        const float v = __fadd_rn(logits0[c1], sum[2]);
+                        logits0[c1] = v;
+                        if (argmax_better(v, static_cast<int>(c1), best[0].value, best[0].index)) best[0] = {v, static_cast<int>(c1)};
+                    }
+                }
+                if (r1 < static_cast<unsigned>(a.requests))
+                {
+                    float *const logits1 = a.base.logits + std::size_t(int(r1) * logitRowStride + row) * columns - a.firstColumn;
+                    if (c0 < static_cast<unsigned>(a.endColumn))
+                    {
+                        const float v = __fadd_rn(logits1[c0], sum[1]);
+                        logits1[c0] = v;
+                        if (argmax_better(v, static_cast<int>(c0), best[1].value, best[1].index)) best[1] = {v, static_cast<int>(c0)};
+                    }
+                    if (c1 < static_cast<unsigned>(a.endColumn))
+                    {
+                        const float v = __fadd_rn(logits1[c1], sum[3]);
+                        logits1[c1] = v;
+                        if (argmax_better(v, static_cast<int>(c1), best[1].value, best[1].index)) best[1] = {v, static_cast<int>(c1)};
+                    }
+                }
+            }
+
+#pragma unroll
+            for (unsigned k = 0; k < 2u; ++k)
+            {
+#pragma unroll
+                for (int stride = 16; stride >= 4; stride >>= 1)
+                {
+                    const float ov = __shfl_xor_sync(0xffffffffu, best[k].value, stride);
+                    const int oi = __shfl_xor_sync(0xffffffffu, best[k].index, stride);
+                    if (argmax_better(ov, oi, best[k].value, best[k].index)) best[k] = {ov, oi};
+                }
+            }
+            if (lane < 4u)
+            {
+                scratch.work.warpValues[2u * lane][warp] = best[0].value;
+                scratch.work.warpIds[2u * lane][warp] = best[0].index;
+                scratch.work.warpValues[2u * lane + 1u][warp] = best[1].value;
+                scratch.work.warpIds[2u * lane + 1u][warp] = best[1].index;
+            }
+            __syncthreads();
+            if (t < static_cast<unsigned>(a.requests))
+            {
+                CudaArgmaxPair reqBest{-FLT_MAX, INT_MAX};
+#pragma unroll
+                for (unsigned w = 0; w < warps; ++w)
+                    if (argmax_better(scratch.work.warpValues[t][w], scratch.work.warpIds[t][w], reqBest.value, reqBest.index))
+                        reqBest = {scratch.work.warpValues[t][w], scratch.work.warpIds[t][w]};
+                a.partialIds[std::size_t(t) * gridDim.x + blockIdx.x] = reqBest.index;
+                a.partialValues[std::size_t(t) * gridDim.x + blockIdx.x] = reqBest.value;
+            }
+            grid.sync();
+            if (!blockIdx.x)
+            {
+#pragma unroll 1
+                for (int req = 0; req < a.requests; ++req)
+                {
+                    CudaArgmaxPair final{-FLT_MAX, INT_MAX};
+                    const std::size_t off = std::size_t(req) * gridDim.x;
+                    for (auto b = t; b < gridDim.x; b += blockDim.x)
+                        if (argmax_better(a.partialValues[off + b], a.partialIds[off + b], final.value, final.index))
+                            final = {a.partialValues[off + b], a.partialIds[off + b]};
+                    final = cuda_argmax_block_reduce(final, scratch.work.warpValues[0], scratch.work.warpIds[0]);
+                    if (!t) scratch.work.blockBest[req] = final;
+                    __syncthreads();
+                }
+                if (a.peer.endpoints) bestOfParticipantsBatch(a.peer, a.requests, scratch.work.blockBest, scratch.work.blockBest, scratch.work.peerAll);
+                if (t < static_cast<unsigned>(a.requests))
+                {
+                    const int win = scratch.work.blockBest[t].index;
+                    if (win < 0 || win >= a.base.vocab) __trap();
+                    const std::size_t idx = std::size_t(t) * a.rows + row;
+                    const std::size_t slot = idx * a.supportStride;
+                    a.support[slot] = win;
+                    a.probability[slot] = 1.f;
+                    a.proposal[idx] = win;
+                }
+            }
+            grid.sync();
+        }
+
+        const int totalConf = a.requests * a.rows;
+        for (int idx = static_cast<int>(blockIdx.x); idx < totalConf; idx += static_cast<int>(gridDim.x))
+        {
+            const int req = idx / a.rows, row = idx % a.rows;
+            const int token = row ? a.proposal[req * a.rows + row - 1] : a.anchor[req];
+            auto operands = a.base;
+            operands.preNorm += std::size_t(req * a.blockStride + row) * a.base.hidden;
+            operands.confidence += idx;
+            publishHeldConfidence(operands, scratch.conf, [&](int k) { return inputColumn(a, token, k); },
+                a.requests == 1 && row == a.rows - 1);
+        }
+    }
+
     /** @brief Retain the inherently sequential predecessor edge, not any serial target or repeated GPU launch. */
     template<projection::DecodeKind Kind>
     __global__ __launch_bounds__(threads, kResidents) void residentDSparkGreedyMarkovKernel(const __grid_constant__ NativeArgs a)
@@ -623,6 +850,208 @@ namespace
                 publishWinner(a, row, scratch);
             }
             grid.sync(); // The next W1 reads exactly the winning row, ordered before scratch reuse.
+        }
+    }
+
+    /** @brief Shared memory for unheld batched Markov recurrence (1..8 requests, streaming W2 once per row). */
+    struct BatchMarkovScratch
+    {
+        union
+        {
+            struct
+            {
+                float kpart[projection::kPartitionChunk][32];
+                float embedding[8][kHeldRank]; ///< Predecessor W1 rows for up to 8 requests.
+                float warpBestVal[warps][8];
+                int warpBestIdx[warps][8];
+                float warpValues[warps];
+                int warpIds[warps];
+                CudaArgmaxPair blockBest[8];
+            } work;
+            struct
+            {
+                float confidenceInput[kHeldConfidence], confidenceWeight[kHeldConfidence];
+            } conf;
+        };
+    };
+
+    /**
+     * @brief Batched greedy Markov recurrence for 2..8 concurrent serving requests without held bias (full single-card vocabulary).
+     * @details Reads markov_w2 ONCE per proposal row across all concurrent requests (8x HBM3 savings at R=8),
+     *          then computes all R * blockRows calibrated confidence logits in parallel across blocks.
+     */
+    template<projection::DecodeKind Kind>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    __global__ __launch_bounds__(threads, kResidents) void residentDSparkGreedyMarkovBatchKernel(const __grid_constant__ NativeArgs a)
+#else
+    __global__ __launch_bounds__(threads, 2) void residentDSparkGreedyMarkovBatchKernel(const __grid_constant__ NativeArgs a)
+#endif
+    {
+        __shared__ BatchMarkovScratch scratch;
+        const auto grid = cooperative_groups::this_grid();
+        const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+        const unsigned columns = static_cast<unsigned>(a.endColumn - a.firstColumn);
+        for (int row = 0; row < a.rows; ++row)
+        {
+            if constexpr (Kind != projection::DecodeKind::Q8)
+            {
+                if (a.base.rank == kHeldRank)
+                {
+                    constexpr auto fmt = Kind == projection::DecodeKind::F32 ? fp::NativeWeight::FP32 : fp::NativeWeight::BF16;
+#pragma unroll 1
+                    for (int req = 0; req < a.requests; ++req)
+                    {
+                        const int token = row == 0 ? a.anchor[req] : a.proposal[req * a.rows + row - 1];
+                        if (token < 0 || token >= a.base.vocab) __trap();
+                        scratch.work.embedding[req][t] = inputColumn(a, token, static_cast<int>(t));
+                    }
+                    if (lane < static_cast<unsigned>(a.requests))
+                    {
+                        scratch.work.warpBestVal[warp][lane] = -FLT_MAX;
+                        scratch.work.warpBestIdx[warp][lane] = INT_MAX;
+                    }
+                    __syncthreads();
+                    const unsigned end = static_cast<unsigned>(a.endColumn), stride = gridDim.x * warps;
+                    for (unsigned col = static_cast<unsigned>(a.firstColumn) + blockIdx.x * warps + warp; col < end; col += stride)
+                    {
+                        float weight[kHeldSections];
+#pragma unroll
+                        for (unsigned s = 0; s < kHeldSections; ++s)
+                            weight[s] = fp::readWeight<fmt>(a.w2.floatingWeights, std::size_t(col) * kHeldRank + s * 32u + lane);
+#pragma unroll 1
+                        for (int req = 0; req < a.requests; ++req)
+                        {
+                            float emb[kHeldSections];
+#pragma unroll
+                            for (unsigned s = 0; s < kHeldSections; ++s)
+                                emb[s] = scratch.work.embedding[req][s * 32u + lane];
+                            const float bias = heldColumnDot(emb, weight);
+                            if (!lane)
+                            {
+                                float *const reqLogits = a.base.logits + std::size_t(req * a.blockStride + row) * columns - a.firstColumn;
+                                const float val = __fadd_rn(reqLogits[col], bias);
+                                reqLogits[col] = val;
+                                if (argmax_better(val, static_cast<int>(col), scratch.work.warpBestVal[warp][req], scratch.work.warpBestIdx[warp][req]))
+                                {
+                                    scratch.work.warpBestVal[warp][req] = val;
+                                    scratch.work.warpBestIdx[warp][req] = static_cast<int>(col);
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    if (t < static_cast<unsigned>(a.requests))
+                    {
+                        CudaArgmaxPair reqBest{-FLT_MAX, INT_MAX};
+#pragma unroll
+                        for (unsigned w = 0; w < warps; ++w)
+                            if (argmax_better(scratch.work.warpBestVal[w][t], scratch.work.warpBestIdx[w][t], reqBest.value, reqBest.index))
+                                reqBest = {scratch.work.warpBestVal[w][t], scratch.work.warpBestIdx[w][t]};
+                        a.partialIds[std::size_t(t) * gridDim.x + blockIdx.x] = reqBest.index;
+                        a.partialValues[std::size_t(t) * gridDim.x + blockIdx.x] = reqBest.value;
+                    }
+                    grid.sync();
+                }
+                else
+                {
+                    constexpr auto fmt = Kind == projection::DecodeKind::F32 ? fp::NativeWeight::FP32 : fp::NativeWeight::BF16;
+                    for (int req = 0; req < a.requests; ++req)
+                    {
+                        const int token = row == 0 ? a.anchor[req] : a.proposal[req * a.rows + row - 1];
+                        if (token < 0 || token >= a.base.vocab) __trap();
+                        for (auto c = blockIdx.x * blockDim.x + t; c < unsigned(a.base.rank); c += gridDim.x * blockDim.x)
+                            a.base.embedding[c] = inputColumn(a, token, static_cast<int>(c));
+                        grid.sync();
+                        CudaArgmaxPair best{-FLT_MAX, INT_MAX};
+                        float *const reqLogits = a.base.logits + std::size_t(req * a.blockStride + row) * columns - a.firstColumn;
+                        for (auto col = unsigned(a.firstColumn) + blockIdx.x * warps + warp; col < unsigned(a.endColumn); col += gridDim.x * warps)
+                        {
+                            const float bias = biasColumn<fmt>(a, col);
+                            if (!lane) applyBias(a, reqLogits, col, reqLogits[col], bias, best);
+                        }
+                        best = cuda_argmax_block_reduce(best, scratch.work.warpValues, scratch.work.warpIds);
+                        if (!t)
+                        {
+                            a.partialIds[std::size_t(req) * gridDim.x + blockIdx.x] = best.index;
+                            a.partialValues[std::size_t(req) * gridDim.x + blockIdx.x] = best.value;
+                        }
+                        grid.sync();
+                    }
+                }
+            }
+            else
+            {
+                for (int req = 0; req < a.requests; ++req)
+                {
+                    const int token = row == 0 ? a.anchor[req] : a.proposal[req * a.rows + row - 1];
+                    if (token < 0 || token >= a.base.vocab) __trap();
+                    for (auto c = blockIdx.x * blockDim.x + t; c < unsigned(a.base.rank); c += gridDim.x * blockDim.x)
+                        a.base.embedding[c] = inputColumn(a, token, static_cast<int>(c));
+                    grid.sync();
+                    for (auto k = blockIdx.x * warps + warp; k < unsigned(a.base.rank) / 32u; k += gridDim.x * warps)
+                        projection::quantizeDenseK32Warp(a.base.embedding[k * 32u + lane], a.codes + k * 32u, a.scales + k, lane);
+                    grid.sync();
+                    CudaArgmaxPair best{-FLT_MAX, INT_MAX};
+                    float *const reqLogits = a.base.logits + std::size_t(req * a.blockStride + row) * columns - a.firstColumn;
+                    for (auto tile = blockIdx.x; tile < a.w2.tiles; tile += gridDim.x)
+                    {
+                        const unsigned column = tile * 32u + lane;
+                        const auto bias = projection::foldTile32<false>(a.w2.native, a.w2.partitions, a.w2.blocksPerPartition,
+                            tile * 32u, a.codes, a.scales, scratch.work.kpart);
+                        if (warp == 0u && column < unsigned(a.base.vocab)) applyBias(a, reqLogits, column, reqLogits[column], bias, best);
+                    }
+                    best = cuda_argmax_block_reduce(best, scratch.work.warpValues, scratch.work.warpIds);
+                    if (!t)
+                    {
+                        a.partialIds[std::size_t(req) * gridDim.x + blockIdx.x] = best.index;
+                        a.partialValues[std::size_t(req) * gridDim.x + blockIdx.x] = best.value;
+                    }
+                    grid.sync();
+                }
+            }
+            if (!blockIdx.x)
+            {
+#pragma unroll 1
+                for (int req = 0; req < a.requests; ++req)
+                {
+                    CudaArgmaxPair final{-FLT_MAX, INT_MAX};
+                    const std::size_t off = std::size_t(req) * gridDim.x;
+                    for (auto b = t; b < gridDim.x; b += blockDim.x)
+                        if (argmax_better(a.partialValues[off + b], a.partialIds[off + b], final.value, final.index))
+                            final = {a.partialValues[off + b], a.partialIds[off + b]};
+                    final = cuda_argmax_block_reduce(final, scratch.work.warpValues, scratch.work.warpIds);
+                    if (!t) scratch.work.blockBest[req] = final;
+                    __syncthreads();
+                }
+                if (t < static_cast<unsigned>(a.requests))
+                {
+                    const int win = scratch.work.blockBest[t].index;
+                    if (win < 0 || win >= a.base.vocab) __trap();
+                    const std::size_t idx = std::size_t(t) * a.rows + row;
+                    const std::size_t slot = idx * a.supportStride;
+                    a.support[slot] = win;
+                    a.probability[slot] = 1.f;
+                    a.proposal[idx] = win;
+                }
+            }
+            grid.sync();
+        }
+        const int totalConf = a.requests * a.rows;
+        for (int idx = static_cast<int>(blockIdx.x); idx < totalConf; idx += static_cast<int>(gridDim.x))
+        {
+            const int req = idx / a.rows, row = idx % a.rows;
+            const int token = row ? a.proposal[req * a.rows + row - 1] : a.anchor[req];
+            auto operands = a.base;
+            operands.preNorm += std::size_t(req * a.blockStride + row) * a.base.hidden;
+            operands.confidence += idx;
+            if (operands.hidden + operands.rank <= kHeldConfidence)
+                publishHeldConfidence(operands, scratch.conf, [&](int k) { return inputColumn(a, token, k); }, false);
+            else if (t < 32u)
+            {
+                for (int c = static_cast<int>(t); c < operands.rank; c += 32) operands.embedding[c] = inputColumn(a, token, c);
+                __syncwarp();
+                cuda_markov::publishConfidence(operands);
+            }
         }
     }
 }
@@ -678,21 +1107,38 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
         break;
     default: throw std::invalid_argument("DeepSeek-V4 resident Markov W2 is outside the manifest format contract");
     }
-    const bool held = b.bias.codes != nullptr;
+    const bool hasBias = b.bias.codes != nullptr;
     const int requests = b.requests > 0 ? b.requests : 1;
     const int blockStride = b.blockStride > 0 ? b.blockStride : b.blockRows;
-    if (requests > 8 || blockStride < b.blockRows || (requests > 1 && !held))
-        throw std::invalid_argument("DeepSeek-V4 resident Markov batched requests require 1..8 requests with held bias");
-    if (held && (!b.bias.scales || b.bias.first != b.firstColumn || b.bias.columns != own || b.bias.width != a.rank ||
+    if (requests > 8 || blockStride < b.blockRows || (requests > 1 && shared && !hasBias))
+        throw std::invalid_argument("DeepSeek-V4 resident Markov batched requests require 1..8 requests (single-card or bias plane)");
+    if (hasBias && (!b.bias.scales || b.bias.first != b.firstColumn || b.bias.columns != own || b.bias.width != a.rank ||
         a.rank != CUDADSparkGreedyMarkovProgram::kHeldBiasRank || a.hidden + a.rank > kHeldConfidence))
         throw std::invalid_argument("DeepSeek-V4 resident Markov has a bias copy of other columns");
+    const auto smEstBlocks = static_cast<unsigned>(std::min<std::size_t>({
+        dsparkMarkovPartials(own),
+        static_cast<std::size_t>(cudaHardwareMetadata().at(device.ordinal).sm_count) * kResidents,
+        b.partialIds.size() / static_cast<std::size_t>(requests),
+        b.partialValues.size() / static_cast<std::size_t>(requests)}));
+    const bool useHeld = hasBias && admitsHeldBias(own, a.rank, smEstBlocks);
     std::size_t dynamicShared = 0u;
-    if (held && requests > 1)
+    if (useHeld && requests > 1)
     {
         function = reinterpret_cast<const void *>(residentDSparkHeldBiasMarkovBatchKernel);
         dynamicShared = sizeof(HeldBiasBatchScratch);
     }
-    else if (held) function = reinterpret_cast<const void *>(residentDSparkHeldBiasMarkovKernel);
+    else if (useHeld) function = reinterpret_cast<const void *>(residentDSparkHeldBiasMarkovKernel);
+    else if (hasBias) function = reinterpret_cast<const void *>(residentDSparkL2BiasMarkovKernel);
+    else if (requests > 1)
+    {
+        switch (w2.kind)
+        {
+        case projection::DecodeKind::F32: function = reinterpret_cast<const void *>(residentDSparkGreedyMarkovBatchKernel<projection::DecodeKind::F32>); break;
+        case projection::DecodeKind::BF16: function = reinterpret_cast<const void *>(residentDSparkGreedyMarkovBatchKernel<projection::DecodeKind::BF16>); break;
+        case projection::DecodeKind::Q8: function = reinterpret_cast<const void *>(residentDSparkGreedyMarkovBatchKernel<projection::DecodeKind::Q8>); break;
+        default: throw std::invalid_argument("DeepSeek-V4 resident Markov W2 is outside the manifest format contract");
+        }
+    }
     const NativeArgs args{a, w2, b.inputWeights, b.inputFormat, stride, b.blockRows, requests, blockStride, b.anchor,
         b.codes.data(), b.scales.data(), b.partialIds.data(), b.partialValues.data(), b.supportStride, b.support, b.probability, b.proposal,
         b.firstColumn, b.firstColumn + own, b.peer, b.bias};
@@ -703,7 +1149,7 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
         perReqPartials, b.partialValues.size() / static_cast<std::size_t>(requests)}));
     if (!blocks)
         throw std::invalid_argument("DeepSeek-V4 resident Markov lost its original vocabulary partials");
-    if (held && (!admitsHeldBias(own, a.rank, blocks) || static_cast<unsigned>(b.blockRows * requests) > blocks))
+    if (useHeld && (!admitsHeldBias(own, a.rank, blocks) || static_cast<unsigned>(b.blockRows * requests) > blocks))
         throw std::invalid_argument("DeepSeek-V4 resident Markov cannot hold its bias columns on this device");
     return CUDADSparkGreedyMarkovProgram(std::make_shared<const Impl>(Impl{args, native, blocks}));
 }

@@ -11,6 +11,8 @@
 #include "CUDADeepSeekV4PrefillIngress.h"
 #include "CUDADeepSeekV4PrefillIngressDevice.cuh"
 #include "CUDADeepSeekV4PrefillIngressImage.h"
+#include "CUDADeepSeekV4VerifierRowTile.cuh"
+#include "CUDADeepSeekV4PrefillQ8Mma32.cuh"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -53,6 +55,198 @@ namespace
         return peak < resident ? peak : resident;
     }
 
+    /** @brief Slim 4.6 KB CTA scratch for high-occupancy (2 CTAs/SM, 0 spills) Q8_0 DSpark draft ingress. */
+    union DraftIngressQ8Scratch
+    {
+        cuda_detail::HCReadScratch hcRead;
+        cuda_detail::HeadNormRopeTileScratch head;
+        verifier_rows::Q8PartialScratch q8;
+    };
+    static_assert(alignof(DraftIngressQ8Scratch) <= 16);
+
+    /** @brief Exact 0-ULP 4-row weight-reusing warp mixer (identical 32-lane k=lane+32*i fmaf chain as publishMixerWarps). */
+    __device__ __forceinline__ void publishDraftMixerWarps4(const GroupedProjectionArgs &a, unsigned rows)
+    {
+        const unsigned rank = static_cast<unsigned>(a.rank);
+        const unsigned width = static_cast<unsigned>(a.groupWidth);
+        const unsigned lane = threadIdx.x & 31u;
+        const unsigned passes = (rows + 3u) / 4u;
+        const unsigned total = rank * passes;
+        const unsigned mine = blockIdx.x * cuda_detail::kWarps + (threadIdx.x >> 5u);
+        const unsigned stride = gridDim.x * cuda_detail::kWarps;
+        if (a.format != WeightFormat::FP32)
+        {
+            cuda_detail::publishMixerWarps(a, rows);
+            return;
+        }
+#pragma unroll 1
+        for (unsigned task = mine; task < total; task += stride)
+        {
+            const unsigned output = task / passes;
+            const unsigned firstRow = (task % passes) * 4u;
+            const unsigned live = min(rows - firstRow, 4u);
+            const float *wRow = static_cast<const float *>(a.weight) + static_cast<std::size_t>(output) * width;
+            const float *x0 = a.input + static_cast<std::size_t>(firstRow) * width;
+            const float *x1 = x0 + width;
+            const float *x2 = x1 + width;
+            const float *x3 = x2 + width;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            constexpr unsigned kAhead = 8u;
+            unsigned k0 = 0u;
+#pragma unroll 1
+            for (; k0 + kAhead * 32u <= width; k0 += kAhead * 32u)
+            {
+                float w[kAhead];
+#pragma unroll
+                for (unsigned i = 0u; i < kAhead; ++i)
+                    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(w[i]) : "l"(wRow + k0 + i * 32u + lane));
+#pragma unroll
+                for (unsigned i = 0u; i < kAhead; ++i)
+                {
+                    const unsigned c = k0 + i * 32u + lane;
+                    s0 = fmaf(w[i], __ldg(x0 + c), s0);
+                    if (live > 1u) s1 = fmaf(w[i], __ldg(x1 + c), s1);
+                    if (live > 2u) s2 = fmaf(w[i], __ldg(x2 + c), s2);
+                    if (live > 3u) s3 = fmaf(w[i], __ldg(x3 + c), s3);
+                }
+            }
+            for (; k0 < width; k0 += 32u)
+            {
+                const unsigned c = k0 + lane;
+                if (c < width)
+                {
+                    const float w = wRow[c];
+                    s0 = fmaf(w, x0[c], s0);
+                    if (live > 1u) s1 = fmaf(w, x1[c], s1);
+                    if (live > 2u) s2 = fmaf(w, x2[c], s2);
+                    if (live > 3u) s3 = fmaf(w, x3[c], s3);
+                }
+            }
+            const float o0 = cuda_detail::warpSum(s0);
+            const float o1 = live > 1u ? cuda_detail::warpSum(s1) : 0.0f;
+            const float o2 = live > 2u ? cuda_detail::warpSum(s2) : 0.0f;
+            const float o3 = live > 3u ? cuda_detail::warpSum(s3) : 0.0f;
+            if (!lane)
+            {
+                a.output[static_cast<std::size_t>(firstRow) * rank + output] = o0;
+                if (live > 1u) a.output[static_cast<std::size_t>(firstRow + 1u) * rank + output] = o1;
+                if (live > 2u) a.output[static_cast<std::size_t>(firstRow + 2u) * rank + output] = o2;
+                if (live > 3u) a.output[static_cast<std::size_t>(firstRow + 3u) * rank + output] = o3;
+            }
+        }
+    }
+
+    /** @brief Compact Tensor-Core Q8_0 wave (no narrow/scalar bloat -> L1I-fit, 0 spills, 100% 0-ULP for rows >= 1). */
+    template<class Wave>
+    __device__ __forceinline__ void publishDraftIngressQ8Mma(const Wave &w, wave::ResidentDenseK32Bank bank,
+        unsigned rows, verifier_rows::Q8PartialScratch &scratch, cooperative_groups::grid_group grid)
+    {
+        if (w.packs) wave::publishResidentDenseK32(w.input, w.reduction, rows, bank, grid);
+        const unsigned q8Passes = (rows + verifier_rows::kQ8MmaRows - 1u) / verifier_rows::kQ8MmaRows;
+        unsigned ctaBase = 0u;
+#pragma unroll 1
+        for (unsigned i = 0u; i < w.count; ++i)
+        {
+            const auto &p = w.projections[i];
+            if (!p.packed.orderedReducer || p.packed.serial.count <= 1) continue;
+            const unsigned colTiles = (p.columns + 7u) / 8u;
+            const unsigned tasks = colTiles * q8Passes;
+            const unsigned lead = ctaBase % gridDim.x;
+            const unsigned first = blockIdx.x >= lead ? blockIdx.x - lead : blockIdx.x + gridDim.x - lead;
+#pragma unroll 1
+            for (unsigned task = first; task < tasks; task += gridDim.x)
+            {
+                const unsigned col0 = (task / q8Passes) * 8u;
+                const unsigned firstRow = (task % q8Passes) * verifier_rows::kQ8MmaRows;
+                const unsigned left = rows - firstRow;
+                verifier_rows::publishQ8OrderedMma16x8(p.packed, bank.codes, bank.scales, firstRow,
+                    left < verifier_rows::kQ8MmaRows ? left : verifier_rows::kQ8MmaRows, col0, scratch);
+            }
+            ctaBase += tasks;
+        }
+        const unsigned warpContig = blockIdx.x * verifier_rows::kWarps + (threadIdx.x >> 5u);
+        const unsigned warpStride = gridDim.x * verifier_rows::kWarps;
+        unsigned warpBase = 0u;
+#pragma unroll 1
+        for (unsigned i = 0u; i < w.count; ++i)
+        {
+            const auto &p = w.projections[i];
+            if (p.packed.orderedReducer && p.packed.serial.count > 1) continue;
+            const unsigned colTiles = (p.columns + 7u) / 8u;
+            const unsigned tasks = colTiles * q8Passes;
+            const unsigned lead = warpBase % warpStride;
+            const unsigned first = warpContig >= lead ? warpContig - lead : warpContig + warpStride - lead;
+#pragma unroll 1
+            for (unsigned task = first; task < tasks; task += warpStride)
+            {
+                const unsigned col0 = (task / q8Passes) * 8u;
+                const unsigned firstRow = (task % q8Passes) * verifier_rows::kQ8MmaRows;
+                const unsigned left = rows - firstRow;
+                verifier_rows::publishQ8SinglePartitionMma16x8(p.packed, bank.codes, bank.scales, firstRow,
+                    left < verifier_rows::kQ8MmaRows ? left : verifier_rows::kQ8MmaRows, col0);
+            }
+            warpBase += tasks;
+        }
+        grid.sync();
+    }
+
+    /** @return Peak CTA work for slim-SMEM Tensor-Core Q8_0 draft ingress, bounded by compiled residency. */
+    __device__ __host__ unsigned draftIngressQ8Grid(const PrefillIngressArgs &a, const GroupedProjectionArgs &mix, unsigned resident)
+    {
+        const auto rows = static_cast<unsigned>(mix.extent.rows);
+        const auto queries = static_cast<unsigned>(a.queryFinish.heads) * rows;
+        const auto indexHeads = static_cast<unsigned>(a.indexFinish.heads) * rows;
+        const auto headCTAs = queries + indexHeads;
+        auto peak = headCTAs > 2u * rows ? headCTAs : 2u * rows;
+        const auto tiles = cuda_detail::mixerWarpBlocks(mix, rows);
+        if (tiles > peak) peak = tiles;
+        const auto norm = verifier_rows::q8OrFloatWork(a.normalized, rows);
+        const auto query = verifier_rows::q8OrFloatWork(a.query, rows);
+        if (norm > peak) peak = norm;
+        if (query > peak) peak = query;
+        return peak < resident ? peak : resident;
+    }
+
+    /** @brief Slim-SMEM (4.6 KB, 2 CTAs/SM) Tensor-Core Q8_0 fixed draft ingress (100% 0-ULP bit-exact). */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    __global__ __launch_bounds__(cuda_detail::kThreads, 2) void draftAttentionIngressQ8Kernel(
+#else
+    __global__ __launch_bounds__(cuda_detail::kThreads) void draftAttentionIngressQ8Kernel(
+#endif
+        const __grid_constant__ PrefillIngressArgs a, const __grid_constant__ GroupedProjectionArgs mix, unsigned resident)
+    {
+        const auto rows = static_cast<unsigned>(mix.extent.rows);
+        if (gridDim.x != draftIngressQ8Grid(a, mix, resident)) cuda_detail::invalidDeviceState();
+        __shared__ DraftIngressQ8Scratch scratch;
+        const auto grid = cooperative_groups::this_grid();
+        publishDraftMixerWarps4(mix, rows);
+        grid.sync();
+        for (unsigned row = blockIdx.x; row < rows; row += gridDim.x)
+        {
+            cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell,
+                cuda_detail::HCReadSchedule::DecodeIngress>(a.read, static_cast<int>(row), scratch.hcRead);
+            __syncthreads();
+        }
+        grid.sync();
+        publishDraftIngressQ8Mma(a.normalized, a.bank, rows, scratch.q8, grid);
+        if (!finishBottleneckAndRawRows(a.bottleneck, a.rawFinish, rows))
+            finishIngressBottleneckAndRaw(a, rows, scratch.head);
+        grid.sync();
+        publishDraftIngressQ8Mma(a.query, a.bank, rows, scratch.q8, grid);
+        if (a.queryFinish.headDim == 512 && a.queryFinish.rope.ropeDim == 64 && a.queryFinish.normalize &&
+            a.queryFinish.quant == ActivationQuant::None && !a.queryFinish.gain && a.indexFinish.heads == 0)
+        {
+            const unsigned primary = rows * static_cast<unsigned>(a.queryFinish.heads);
+            const unsigned first = blockIdx.x * counted_query::kWarpsPerCTA + (threadIdx.x >> 5u);
+            for (unsigned task = first; task < primary; task += gridDim.x * counted_query::kWarpsPerCTA)
+                counted_query::publishHead512Rotary64(a.queryFinish, task);
+        }
+        else
+        {
+            finishIngressQueryHeads(a, rows, scratch.head);
+        }
+    }
+
     /** @brief Compute the exact original fixed mixer and Q/KV projections in one cooperative grid. */
     __global__ __launch_bounds__(cuda_detail::kThreads) void draftAttentionIngressKernel(
         const __grid_constant__ PrefillIngressArgs a, const __grid_constant__ GroupedProjectionArgs mix, unsigned resident)
@@ -65,6 +259,251 @@ namespace
         grid.sync(); // Mix columns can be produced by CTAs other than the HC reader.
         publishIngressAfterMix(a, rows, scratch, grid);
     }
+
+    /** @brief Slim 12.8 KB SMEM CTA scratch for high-occupancy (2 CTAs/SM, 0 spills) CTA-staged Tensor-Core Q8_0 prefill ingress. */
+    union PrefillIngressQ8Scratch
+    {
+        cuda_detail::HCReadScratch hcRead;
+        cuda_detail::HeadNormRopeTileScratch head;
+        prefill_q8::Q8MmaCtaScratch<16u, 32u> q8;
+        cuda_detail::CompressorIntervalScratch interval;
+    };
+    static_assert(alignof(PrefillIngressQ8Scratch) <= 16);
+
+    /** @brief Zero-bank-conflict CTA-staged Tensor-Core Q8_0 wave (small-M 16x8 for rows<=32, 16x256 for N>=4096, 16x128 otherwise; 0 spills, 100% 0-ULP). */
+    template<class Wave>
+    __device__ __forceinline__ void publishPrefillIngressQ8Mma32(const Wave &w, wave::ResidentDenseK32Bank bank,
+        unsigned rows, prefill_q8::Q8MmaCtaScratch<16u, 32u> &scratch, cooperative_groups::grid_group grid)
+    {
+        if (w.packs) wave::publishResidentDenseK32(w.input, w.reduction, rows, bank, grid);
+        const unsigned passes16 = (rows + 15u) / 16u;
+        if (rows <= 32u)
+        {
+            unsigned ctaBase = 0u;
+#pragma unroll 1
+            for (unsigned i = 0u; i < w.count; ++i)
+            {
+                const auto &p = w.projections[i];
+                if (!p.packed.orderedReducer || p.packed.serial.count <= 1) continue;
+                const unsigned colTiles = (p.columns + 7u) / 8u;
+                const unsigned tasks = colTiles * passes16;
+                const unsigned lead = ctaBase % gridDim.x;
+                const unsigned first = blockIdx.x >= lead ? blockIdx.x - lead : blockIdx.x + gridDim.x - lead;
+#pragma unroll 1
+                for (unsigned task = first; task < tasks; task += gridDim.x)
+                {
+                    const unsigned col0 = (task / passes16) * 8u;
+                    const unsigned firstRow = (task % passes16) * 16u;
+                    const unsigned left = rows - firstRow;
+                    verifier_rows::publishQ8OrderedMma16x8(p.packed, bank.codes, bank.scales, firstRow,
+                        left < 16u ? left : 16u, col0, scratch.q8Small);
+                }
+                ctaBase += tasks;
+            }
+            const unsigned warpContig = blockIdx.x * verifier_rows::kWarps + (threadIdx.x >> 5u);
+            const unsigned warpStride = gridDim.x * verifier_rows::kWarps;
+            unsigned warpBase = 0u;
+#pragma unroll 1
+            for (unsigned i = 0u; i < w.count; ++i)
+            {
+                const auto &p = w.projections[i];
+                if (p.packed.orderedReducer && p.packed.serial.count > 1) continue;
+                const unsigned colTiles = (p.columns + 7u) / 8u;
+                const unsigned tasks = colTiles * passes16;
+                const unsigned lead = warpBase % warpStride;
+                const unsigned first = warpContig >= lead ? warpContig - lead : warpContig + warpStride - lead;
+#pragma unroll 1
+                for (unsigned task = first; task < tasks; task += warpStride)
+                {
+                    const unsigned col0 = (task / passes16) * 8u;
+                    const unsigned firstRow = (task % passes16) * 16u;
+                    const unsigned left = rows - firstRow;
+                    verifier_rows::publishQ8SinglePartitionMma16x8(p.packed, bank.codes, bank.scales, firstRow,
+                        left < 16u ? left : 16u, col0);
+                }
+                warpBase += tasks;
+            }
+            grid.sync();
+            return;
+        }
+        unsigned ctaBase = 0u;
+#pragma unroll 1
+        for (unsigned i = 0u; i < w.count; ++i)
+        {
+            const auto &p = w.projections[i];
+            if (p.columns >= 4096u && (!p.packed.orderedReducer || p.packed.serial.count <= 1))
+            {
+                const unsigned colBlocks = (p.columns + 255u) / 256u;
+                const unsigned tasks = colBlocks * passes16;
+                const unsigned lead = ctaBase % gridDim.x;
+                const unsigned first = blockIdx.x >= lead ? blockIdx.x - lead : blockIdx.x + gridDim.x - lead;
+#pragma unroll 1
+                for (unsigned task = first; task < tasks; task += gridDim.x)
+                {
+                    const unsigned ctaCol0 = (task / passes16) * 256u;
+                    const unsigned firstRow = (task % passes16) * 16u;
+                    const unsigned left = rows - firstRow;
+                    prefill_q8::publishQ8CtaMma<16u, 32u, false>(p.packed, bank.codes, bank.scales, firstRow,
+                        left < 16u ? left : 16u, ctaCol0, scratch.mmaMax);
+                }
+                ctaBase += tasks;
+            }
+            else
+            {
+                const unsigned colBlocks = (p.columns + 127u) / 128u;
+                const unsigned tasks = colBlocks * passes16;
+                const unsigned lead = ctaBase % gridDim.x;
+                const unsigned first = blockIdx.x >= lead ? blockIdx.x - lead : blockIdx.x + gridDim.x - lead;
+#pragma unroll 1
+                for (unsigned task = first; task < tasks; task += gridDim.x)
+                {
+                    const unsigned ctaCol0 = (task / passes16) * 128u;
+                    const unsigned firstRow = (task % passes16) * 16u;
+                    const unsigned left = rows - firstRow;
+                    prefill_q8::publishQ8CtaMma<16u, 16u>(p.packed, bank.codes, bank.scales, firstRow,
+                        left < 16u ? left : 16u, ctaCol0, scratch.mma16x128);
+                }
+                ctaBase += tasks;
+            }
+        }
+        grid.sync();
+    }
+
+    /** @return Peak CTA work for slim-SMEM CTA-staged Tensor-Core Q8_0 counted prefill ingress, bounded by compiled residency. */
+    __device__ __host__ unsigned prefillIngressQ8Grid(const PrefillIngressArgs &a, unsigned rows, unsigned resident)
+    {
+        const auto queries = static_cast<unsigned>(a.queryFinish.heads) * rows;
+        const auto indexHeads = static_cast<unsigned>(a.indexFinish.heads) * rows;
+        const auto queryCTAs = (queries + counted_query::kWarpsPerCTA - 1u) / counted_query::kWarpsPerCTA;
+        const auto indexCTAs = counted_index_query::tiles(indexHeads);
+        const auto headCTAs = a.queryOwner == QueryFinishOwner::CountedWarp
+            ? (queryCTAs > indexCTAs ? queryCTAs : indexCTAs)
+            : queries + indexHeads;
+        auto peak = headCTAs > 2u * rows ? headCTAs : 2u * rows;
+        const auto mix = prefill_q8::q8CtaWork<true>(a.mix, rows);
+        const auto norm = prefill_q8::q8CtaWork<true>(a.normalized, rows);
+        const auto query = prefill_q8::q8CtaWork<true>(a.query, rows);
+        if (mix > peak) peak = mix;
+        if (norm > peak) peak = norm;
+        if (query > peak) peak = query;
+        return peak < resident ? peak : resident;
+    }
+
+    /** @brief Slim-SMEM (2 CTAs/SM = 264 CTAs on H100) 32-row Tensor-Core Q8_0 counted prefill ingress (100% 0-ULP bit-exact). */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    __global__ __launch_bounds__(cuda_detail::kThreads, 2) void prefillAttentionIngressQ8Kernel(
+#else
+    __global__ __launch_bounds__(cuda_detail::kThreads) void prefillAttentionIngressQ8Kernel(
+#endif
+        const __grid_constant__ PrefillIngressArgs a, unsigned resident)
+    {
+        const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        if (!rows || gridDim.x != prefillIngressQ8Grid(a, rows, resident)) cuda_detail::invalidDeviceState();
+        __shared__ PrefillIngressQ8Scratch scratch;
+        const auto grid = cooperative_groups::this_grid();
+        publishPriorFFN(a, rows, grid);
+        {
+            const auto &p = a.mix.projections[0];
+            const unsigned passes = (rows + prefill_q8::kNarrow8Rows - 1u) / prefill_q8::kNarrow8Rows;
+            if (p.kind == wave::ResidentProjectionEncoding::Packed)
+            {
+                if (a.mix.packs) wave::publishResidentDenseK32(a.mix.input, a.mix.reduction, rows, a.bank, grid);
+                if (verifier_rows::isQ8NarrowHighK(p))
+                {
+                    const unsigned tasks = p.columns * passes;
+#pragma unroll 1
+                    for (unsigned task = blockIdx.x; task < tasks; task += gridDim.x)
+                    {
+                        const unsigned col = task / passes;
+                        const unsigned firstRow = (task % passes) * prefill_q8::kNarrow8Rows;
+                        const unsigned left = rows - firstRow;
+                        prefill_q8::publishQ8NarrowHighK8(p.packed, a.bank.codes, a.bank.scales, firstRow,
+                            left < prefill_q8::kNarrow8Rows ? left : prefill_q8::kNarrow8Rows, col, scratch.q8);
+                    }
+                    grid.sync();
+                }
+                else
+                {
+                    publishPrefillIngressQ8Mma32(a.mix, a.bank, rows, scratch.q8, grid);
+                }
+            }
+            else if (p.columns >= 4u && (p.columns & 3u) == 0u)
+            {
+                const unsigned passes4 = (rows + 3u) / 4u;
+                const unsigned colGroups = p.columns >> 2u;
+                const unsigned tasks = colGroups * passes4;
+#pragma unroll 1
+                for (unsigned task = blockIdx.x; task < tasks; task += gridDim.x)
+                {
+                    const unsigned c0 = (task % colGroups) * 4u;
+                    const unsigned firstRow = (task / colGroups) * 4u;
+                    const unsigned left = rows - firstRow;
+                    const unsigned live = left < 4u ? left : 4u;
+                    const float *const x = a.mix.input + static_cast<std::size_t>(firstRow) * a.mix.reduction;
+                    float *const out = p.output + static_cast<std::size_t>(firstRow) * p.columns + c0;
+                    if (p.kind == wave::ResidentProjectionEncoding::BF16)
+                        prefill_q8::publishFloatNarrowHighK4x4<wave::ResidentProjectionEncoding::BF16>(x,
+                            static_cast<const std::uint16_t *>(p.floating) + static_cast<std::size_t>(c0) * a.mix.reduction,
+                            a.mix.reduction, live, out, p.columns, scratch.q8);
+                    else
+                        prefill_q8::publishFloatNarrowHighK4x4<wave::ResidentProjectionEncoding::F32>(x,
+                            static_cast<const float *>(p.floating) + static_cast<std::size_t>(c0) * a.mix.reduction,
+                            a.mix.reduction, live, out, p.columns, scratch.q8);
+                }
+                grid.sync();
+            }
+            else
+            {
+                const unsigned tasks = p.columns * passes;
+#pragma unroll 1
+                for (unsigned task = blockIdx.x; task < tasks; task += gridDim.x)
+                {
+                    const unsigned col = task / passes;
+                    const unsigned firstRow = (task % passes) * prefill_q8::kNarrow8Rows;
+                    const unsigned left = rows - firstRow;
+                    const unsigned live = left < prefill_q8::kNarrow8Rows ? left : prefill_q8::kNarrow8Rows;
+                    const float *const x = a.mix.input + static_cast<std::size_t>(firstRow) * a.mix.reduction;
+                    float *const out = p.output + static_cast<std::size_t>(firstRow) * p.columns + col;
+                    if (p.kind == wave::ResidentProjectionEncoding::BF16)
+                        prefill_q8::publishFloatNarrowHighK8<wave::ResidentProjectionEncoding::BF16>(x,
+                            static_cast<const std::uint16_t *>(p.floating) + static_cast<std::size_t>(col) * a.mix.reduction,
+                            a.mix.reduction, live, out, p.columns, scratch.q8);
+                    else
+                        prefill_q8::publishFloatNarrowHighK8<wave::ResidentProjectionEncoding::F32>(x,
+                            static_cast<const float *>(p.floating) + static_cast<std::size_t>(col) * a.mix.reduction,
+                            a.mix.reduction, live, out, p.columns, scratch.q8);
+                }
+                grid.sync();
+            }
+        }
+        for (unsigned row = blockIdx.x; row < rows; row += gridDim.x)
+        {
+            cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell,
+                cuda_detail::HCReadSchedule::DecodeIngress>(a.read, static_cast<int>(row), scratch.hcRead);
+            __syncthreads();
+        }
+        grid.sync();
+        publishPrefillIngressQ8Mma32(a.normalized, a.bank, rows, scratch.q8, grid);
+        if (!finishBottleneckAndRawRows(a.bottleneck, a.rawFinish, rows))
+            finishIngressBottleneckAndRaw(a, rows, scratch.head);
+        grid.sync();
+        publishPrefillIngressQ8Mma32(a.query, a.bank, rows, scratch.q8, grid);
+        finishIngressQueryHeads(a, rows, scratch.head);
+        commitPrefillCompactState<true>(a.compressedAttention, rows, grid, &scratch.interval);
+        commitPrefillCompactState<true>(a.compressedIndexer, rows, grid, &scratch.interval);
+    }
+
+#if CUDART_VERSION >= 13000
+    /** @brief Bind the active extent to the slim-SMEM Tensor-Core Q8_0 prefill ingress handle without a host count. */
+    __global__ void selectPrefillIngressQ8Grid(cudaGraphDeviceNode_t handle, const __grid_constant__ PrefillIngressArgs a,
+        unsigned resident)
+    {
+        const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        const auto grid = rows ? prefillIngressQ8Grid(a, rows, resident) : 0u;
+        if (grid && cudaGraphKernelNodeSetGridDim(handle, dim3(grid)) != cudaSuccess) __trap();
+        if (cudaGraphKernelNodeSetEnabled(handle, grid != 0u) != cudaSuccess) __trap();
+    }
+#endif
 
     /** @brief Original local attention ingress math and exact compact bank publication in one native program. */
     __global__ __launch_bounds__(cuda_detail::kThreads) void prefillAttentionIngressKernel(
@@ -310,9 +749,30 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     Impl::SplitOperands maps;
     std::optional<NativeCooperativeKernelAdmission> admission;
     if (a.member == IngressMember::Original)
-        admission.emplace(Native::prepare(device, draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
-            reinterpret_cast<const void *>(prefillAttentionIngressKernel), cuda_detail::kThreads, 0u, workspaceGeneration,
+    {
+        const bool draftQ8Fast = draftMixer && verifier_rows::admitsQ8Only(a.normalized) &&
+            verifier_rows::admitsQ8Only(a.query);
+        const auto admitsQ8PackedIgnoringFixedK = [](const auto &w) {
+            if (!w.count || !w.input) return false;
+            for (unsigned i = 0u; i < w.count; ++i)
+                if (!verifier_rows::fitsQ8(w.projections[i], w.reduction)) return false;
+            return true;
+        };
+        const bool mixQ8OrF32BF16 = a.mix.count == 1u && verifier_rows::admitsQ8OrFloat(a.mix) &&
+            (a.mix.projections[0].kind == wave::ResidentProjectionEncoding::Packed ||
+             ((a.mix.projections[0].kind == wave::ResidentProjectionEncoding::F32 ||
+               a.mix.projections[0].kind == wave::ResidentProjectionEncoding::BF16) &&
+              verifier_rows::isFloatNarrowHighK(a.mix.projections[0], a.mix.reduction)));
+        const bool prefillQ8Fast = !draftMixer && mixQ8OrF32BF16 &&
+            admitsQ8PackedIgnoringFixedK(a.normalized) && admitsQ8PackedIgnoringFixedK(a.query);
+        const void *const entry = draftQ8Fast
+            ? reinterpret_cast<const void *>(draftAttentionIngressQ8Kernel)
+            : draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel)
+            : prefillQ8Fast ? reinterpret_cast<const void *>(prefillAttentionIngressQ8Kernel)
+                            : reinterpret_cast<const void *>(prefillAttentionIngressKernel);
+        admission.emplace(Native::prepare(device, entry, cuda_detail::kThreads, 0u, workspaceGeneration,
             NativeResidentLaunchPolicy::Cooperative, reserve));
+    }
     else
     {
         // A Hopper member only binds operands: the pre-sum grid of its layer admits and launches the kernel.
@@ -356,22 +816,29 @@ void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGenerati
     {
         auto mixer = *impl_->draftMixer;
         void *args[]{&arguments, &mixer, &resident};
-        Native::launch(admission, args, draftIngressGrid(arguments, mixer, resident), stream, workspaceGeneration);
+        const bool draftQ8Fast = admission.function() == reinterpret_cast<const void *>(draftAttentionIngressQ8Kernel);
+        const unsigned blocks = draftQ8Fast ? draftIngressQ8Grid(arguments, mixer, resident)
+                                            : draftIngressGrid(arguments, mixer, resident);
+        Native::launch(admission, args, blocks, stream, workspaceGeneration);
         return;
     }
+    const bool prefillQ8Fast = admission.function() == reinterpret_cast<const void *>(prefillAttentionIngressQ8Kernel);
     if (!arguments.rows.countOwner())
     {
         // The enclosing verifier switch owns the width. There is no mutable
         // count to read or grid-selection node to record inside this child.
         void *args[]{&arguments, &resident};
-        Native::launch(admission, args, prefillIngressGrid(arguments, arguments.rows.physicalRows(), resident),
-            stream, workspaceGeneration);
+        const unsigned blocks = prefillQ8Fast
+            ? prefillIngressQ8Grid(arguments, arguments.rows.physicalRows(), resident)
+            : prefillIngressGrid(arguments, arguments.rows.physicalRows(), resident);
+        Native::launch(admission, args, blocks, stream, workspaceGeneration);
         return;
     }
     cudaGraphDeviceNode_t handle{};
     void *controlArgs[]{&handle, &arguments, &resident};
     cudaKernelNodeParams control{};
-    control.func = reinterpret_cast<void *>(selectPrefillIngressGrid);
+    control.func = prefillQ8Fast ? reinterpret_cast<void *>(selectPrefillIngressQ8Grid)
+                                 : reinterpret_cast<void *>(selectPrefillIngressGrid);
     control.gridDim = control.blockDim = dim3(1u);
     control.kernelParams = controlArgs;
     void *workArgs[]{&arguments, &resident};
