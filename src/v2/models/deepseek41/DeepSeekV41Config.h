@@ -103,8 +103,6 @@ public:
      * @return Trailing rows of the chunk; 0 when the layer has nothing to do yet.
      */
     int chunkInputs(int layer, int chunk, int rowsAfter) const noexcept;
-    /** @brief Context-proportional bytes of compressed KV and index keys for @p positions tokens. */
-    std::uint64_t compressedStateBytes(std::uint64_t positions) const noexcept;
 
 private:
     int last_kv_source_ = -1;

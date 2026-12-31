@@ -46,6 +46,4 @@ std::span<const DeepSeekV41BufferDeclaration> deepSeekV41BufferDeclarations();
 void applyDeepSeekV41BufferLayout(GraphSchema &schema);
 /** @brief Publish the dimension formulas and buffer identities for one admitted row and context envelope. */
 void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens);
-/** @return Bytes of every declared root plus the three additional streams of the trunk. */
-std::size_t deepSeekV41ArenaExtensionBytes(const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens);
 } // namespace llaminar2

@@ -148,7 +148,6 @@ void cpuEngramWrite(const EngramWriteArgs &a)
     require(a.rows >= 0 && a.hidden > 0 && a.projected && a.weight && a.trunk, "the Engram write needs every operand");
     const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(a.hidden)));
     forTasks(a.rows, [&](int r) {
-        if (a.enabled && !a.enabled[r]) return;
         const float *projected = a.projected + at(r, 5 * a.hidden), *value = projected + 4 * a.hidden;
         for (int s = 0; s < kStreams; ++s)
         {

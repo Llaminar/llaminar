@@ -117,22 +117,4 @@ void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSee
     for (const auto &[name, value] : formulas(geometry, rows, contextTokens)) resolver.custom_formulas[name] = value;
     for (const auto &entry : kDeclarations) resolver.buffer_name_to_id[entry.spec.name] = entry.id;
 }
-
-std::size_t deepSeekV41ArenaExtensionBytes(const DeepSeekV41MemoryGeometry &g, int rows, int contextTokens)
-{
-    const auto table = formulas(g, rows, contextTokens);
-    std::size_t bytes = product(static_cast<std::size_t>(rows), product((kStreams - 1) * sizeof(float), g.hidden));
-    for (const auto &entry : kDeclarations)
-    {
-        std::size_t elements = 1;
-        for (const auto &axis : entry.spec.shape)
-        {
-            const auto found = std::ranges::find(table, axis, &std::pair<std::string, std::size_t>::first);
-            if (axis != "seq_len" && found == table.end()) throw std::logic_error("DeepSeek-V4.1 declaration uses an unpublished dimension: " + axis);
-            elements = product(elements, axis == "seq_len" ? static_cast<std::size_t>(rows) : found->second);
-        }
-        bytes = sum(bytes, product(elements, 4)); // Every root holds FP32 or INT32.
-    }
-    return bytes;
-}
 } // namespace llaminar2

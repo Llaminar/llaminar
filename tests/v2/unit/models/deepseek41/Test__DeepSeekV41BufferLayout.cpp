@@ -31,6 +31,16 @@ DeepSeekV41MemoryGeometry release()
             .engram_table_rows = 768022850, .engram_layers = {1, 14},
             .source_layers = {2, 8, 14, 20}, .source_ratios = {2, 2, 2, 1}};
 }
+
+/** @return Bytes of every model-owned root plus the three additional streams of the trunk, written out from the design. */
+std::size_t arenaExtensionBytes(const DeepSeekV41MemoryGeometry &g, int rows, int context)
+{
+    const DeepSeekV41StateLayout layout(g, context);
+    const std::size_t mixer = 4 + 4 + 4 * 4, selection = g.index_topk + g.candidate_blocks;
+    return 4 * (static_cast<std::size_t>(rows) * (3 * g.hidden + mixer + selection) + layout.ringBankWords() + layout.kvPoolBankWords() +
+                layout.indexPoolBankWords() + 2 * layout.carryBankElements() + (g.engram_order - 1) +
+                DeepSeekV41PreAttentionScratch::resolve(layout, rows).words);
+}
 } // namespace
 
 TEST(DeepSeekV41BufferLayout, BanksFollowTheKVSources)
@@ -124,7 +134,7 @@ TEST(DeepSeekV41BufferLayout, AdmissionPricesTheDeclaredArena)
     const auto trunk = std::ranges::find(layout.entries(), BufferId::HIDDEN_STATE, &GraphArenaStorageEntry::id);
     ASSERT_NE(trunk, layout.entries().end());
     EXPECT_EQ(trunk->descriptor.sizeBytes(), std::size_t{rows} * 4 * 64 * sizeof(float));
-    EXPECT_EQ(bytes + trunk->descriptor.sizeBytes() * 3 / 4, deepSeekV41ArenaExtensionBytes(tiny(), rows, context));
+    EXPECT_EQ(bytes + trunk->descriptor.sizeBytes() * 3 / 4, arenaExtensionBytes(tiny(), rows, context));
     // Planning metadata crosses ranks.
     const auto wire = profile.serialize();
     EXPECT_EQ(ModelMemoryProfile::deserialize(wire.data(), wire.size()).deepseek_v41, profile.deepseek_v41);

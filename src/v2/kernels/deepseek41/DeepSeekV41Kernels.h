@@ -96,7 +96,6 @@ struct EngramWriteArgs
     float eps = 0;
     const float *projected = nullptr; ///< [rows, 5, hidden]: one key per stream, then the shared value.
     const float *weight = nullptr;    ///< [4, hidden] product of the learned query and key weights.
-    const std::uint8_t *enabled = nullptr; ///< Optional [rows]; zero leaves the row unchanged (image spans).
     float *trunk = nullptr;           ///< [rows, 4, hidden].
 };
 

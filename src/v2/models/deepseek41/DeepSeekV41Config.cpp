@@ -357,14 +357,4 @@ int DeepSeekV41Config::chunkInputs(int layer, int chunk, int rowsAfter) const no
     if (layer <= last_kv_source_) return chunk;
     return std::clamp(suffixInputs(layer, chunk + rowsAfter) - rowsAfter, 0, chunk);
 }
-
-std::uint64_t DeepSeekV41Config::compressedStateBytes(std::uint64_t positions) const noexcept
-{
-    const auto entry = static_cast<std::uint64_t>(deepseek41::CompressedKVFormat{headDim}.bytes() +
-                                                  deepseek41::IndexKeyFormat{indexerHeadDim}.bytes());
-    std::uint64_t total = 0;
-    for (const auto &policy : policy_)
-        if (policy.kind == DeepSeekV41AttentionKind::Source) total += positions / static_cast<std::uint64_t>(policy.ratio) * entry;
-    return total;
-}
 } // namespace llaminar2

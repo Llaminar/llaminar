@@ -94,14 +94,13 @@ TEST(DeepSeekV41Config, NamesTheOwnerOfEveryCrossLayerRead)
     EXPECT_THROW((void)c.layer(10), std::out_of_range);
 }
 
-TEST(DeepSeekV41Config, SuffixAndStateBytes)
+TEST(DeepSeekV41Config, SuffixOfThePrompt)
 {
     const DeepSeekV41Config c(deepSeekV41MetadataFixture());
     EXPECT_EQ(c.suffixInputs(4, 1000), 1000); // The last source compresses every row.
     EXPECT_EQ(c.suffixInputs(5, 1000), 16);   // 1 + 3 * 5
     EXPECT_EQ(c.suffixInputs(9, 1000), 4);
     EXPECT_EQ(c.suffixInputs(5, 7), 7);
-    EXPECT_EQ(c.compressedStateBytes(1000), (500 + 500 + 1000) * (72u + 36u));
 }
 
 /** @brief However a prompt is split, a layer reads exactly the trailing rows that the last logits depend on. */
