@@ -58,6 +58,15 @@ namespace llaminar2::deepseek4::cuda::held_panel
             awaitAllBut<InFlight - 1u>();
         }
     }
+    /** @brief Non-blocking panel preload for K=1024: issues all cp.async rows in 1 group with zero in-loop stalls. */
+    __device__ __forceinline__ void holdAsync(const std::uint8_t *codes, unsigned rows, Panel &s)
+    {
+        const unsigned piece = thread() & 63u;
+#pragma unroll 1
+        for (unsigned row = thread() >> 6; row < rows; row += 4u)
+            copy16(s.code[0] + place(row, piece), codes + std::size_t(row) * kRowBytes + piece * 16u);
+        closeGroup();
+    }
     /**
      * @return Biased exponent of the weight block that multiplies inputs 16t .. 16t + 15 of this thread. Request it before the row exists.
      * @param column First column of the panel. @tparam Width Inputs of a column.

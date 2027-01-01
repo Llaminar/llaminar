@@ -351,60 +351,70 @@ namespace
             held_columns::closeGroup();
         }
 
-        /** @brief 2-row batched exact router scoring: reads held BF16 weights & gain ONCE per 2 rows using precomputed warp-parallel inverseRMS (0 spills, 0-ULP). */
-        __device__ __forceinline__ void scoreRowsGrouped2(unsigned first, Bank *banks,
+        /** @brief 4-row batched exact router scoring: reads held BF16 weights & gain ONCE per 4 rows (0 spills, 0-ULP). */
+        __device__ __forceinline__ void scoreRowsGrouped4(unsigned first, Bank *banks,
             unsigned r0, unsigned stride, unsigned totalRows, unsigned tag, GroupedScratch &gs)
         {
             const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-            const unsigned r1 = r0 + stride;
-            const bool has1 = r1 < totalRows;
+            const unsigned r1 = r0 + stride, r2 = r0 + 2u * stride, r3 = r0 + 3u * stride;
+            const bool h1 = r1 < totalRows, h2 = r2 < totalRows, h3 = r3 < totalRows;
             const float inv0 = gs.router.row[r0];
-            const float inv1 = has1 ? gs.router.row[r1] : 0.f;
-            float s0[kRowsPerRouter] = {}, s1[kRowsPerRouter] = {};
+            const float inv1 = h1 ? gs.router.row[r1] : 0.f;
+            const float inv2 = h2 ? gs.router.row[r2] : 0.f;
+            const float inv3 = h3 ? gs.router.row[r3] : 0.f;
+            float s0[kRowsPerRouter] = {}, s1[kRowsPerRouter] = {}, s2[kRowsPerRouter] = {}, s3[kRowsPerRouter] = {};
 #pragma unroll 2
             for (unsigned j = 0; j < 16; ++j)
             {
                 const unsigned idx = t + 256u * j;
                 const float g = gs.router.gain[idx];
                 const float x0 = __ldg(banks[r0].residual.collapsed + idx) * inv0 * g;
-                const float x1 = has1 ? (__ldg(banks[r1].residual.collapsed + idx) * inv1 * g) : 0.f;
+                const float x1 = h1 ? (__ldg(banks[r1].residual.collapsed + idx) * inv1 * g) : 0.f;
+                const float x2 = h2 ? (__ldg(banks[r2].residual.collapsed + idx) * inv2 * g) : 0.f;
+                const float x3 = h3 ? (__ldg(banks[r3].residual.collapsed + idx) * inv3 * g) : 0.f;
 #pragma unroll
                 for (unsigned r = 0; r < kRowsPerRouter; ++r)
                 {
                     const float w = __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(gs.router.weights[r])[idx]);
                     s0[r] += x0 * w;
                     s1[r] += x1 * w;
+                    s2[r] += x2 * w;
+                    s3[r] += x3 * w;
                 }
             }
 #pragma unroll
             for (unsigned r = 0; r < kRowsPerRouter; ++r)
             {
-                float v0 = s0[r], v1 = s1[r];
+                float v0 = s0[r], v1 = s1[r], v2 = s2[r], v3 = s3[r];
 #pragma unroll
                 for (int d = 16; d; d >>= 1)
                 {
                     v0 += __shfl_down_sync(0xffffffffu, v0, d);
                     v1 += __shfl_down_sync(0xffffffffu, v1, d);
+                    v2 += __shfl_down_sync(0xffffffffu, v2, d);
+                    v3 += __shfl_down_sync(0xffffffffu, v3, d);
                 }
                 if (!lane)
                 {
                     gs.router.chains[r * 8u + warp] = v0;
                     gs.router.chains[(kRowsPerRouter + r) * 8u + warp] = v1;
+                    gs.router.chains[(2u * kRowsPerRouter + r) * 8u + warp] = v2;
+                    gs.router.chains[(3u * kRowsPerRouter + r) * 8u + warp] = v3;
                 }
             }
             __syncthreads();
-            if (t < 64u)
+            if (t < 128u)
             {
                 const unsigned slot = t >> 3, sub = t & 7u;
-                const bool valid = slot < 2u * kRowsPerRouter;
-                const bool second = slot >= kRowsPerRouter;
-                const unsigned r = second ? (slot - kRowsPerRouter) : slot;
+                const bool valid = slot < 4u * kRowsPerRouter;
+                const unsigned q = slot / kRowsPerRouter, r = slot - q * kRowsPerRouter;
                 float v = valid ? gs.router.chains[slot * 8u + sub] : 0.f;
                 v += __shfl_down_sync(0xffffffffu, v, 4, 8);
                 v += __shfl_down_sync(0xffffffffu, v, 2, 8);
                 v += __shfl_down_sync(0xffffffffu, v, 1, 8);
-                if (!sub && valid && (!second || has1) && first + r < kExperts)
-                    flow::send(banks[second ? r1 : r0].logit + first + r, tag, v);
+                const unsigned rowTarget = r0 + q * stride;
+                if (!sub && valid && rowTarget < totalRows && first + r < kExperts)
+                    flow::send(banks[rowTarget].logit + first + r, tag, v);
             }
             __syncthreads();
         }
@@ -509,7 +519,7 @@ namespace
                     const unsigned count = min(8u, parkedU32(gs.ticket[3]) - rBase);
                     const auto *const tbl = parkedTable(gs);
                     auto &s = gs.shared.panel;
-                    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[group].bytes)), Layout{});
+                    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[K == 1024u ? 0u : group].bytes)), Layout{});
                     const unsigned pCol = lane >> 4, off = (lane & 15u) * 8u;
                     const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
                     const auto w0 = post_attention_rows::waveOf(tbl[0], banks[0]);
@@ -518,7 +528,7 @@ namespace
                         : (w0.downExponents + (stripeNow * 16u / 128u) * 8u);
                     const float expScale = lane < 8u ? __uint_as_float(unsigned(exponents[p + lane]) << 23u) : 0.f;
 #pragma unroll 1
-                    for (unsigned r = 0; r < count; ++r)
+                    for (unsigned r = (K == 1024u ? group : 0u); r < count; r += (K == 1024u ? 2u : 1u))
                     {
                         const auto wave = post_attention_rows::waveOf(tbl[rBase + r], banks[rBase + r]);
                         const unsigned char *codes;
@@ -535,10 +545,20 @@ namespace
                             scales = live.scales;
                         }
                         *reinterpret_cast<uint2 *>(&b(r * 8u + pCol, off)) = *reinterpret_cast<const uint2 *>(codes + p * 128u + lane * 8u);
-                        if (lane < 8u) s.factor[r][group * 8u + lane] = scales[p + lane] * expScale;
+                        if (lane < 8u)
+                        {
+                            if constexpr (K == 1024u)
+                            {
+                                const float sc = scales[lane] * expScale;
+                                s.factor[r][lane] = sc;
+                                s.factor[r][8u + lane] = sc;
+                            }
+                            else s.factor[r][group * 8u + lane] = scales[p + lane] * expScale;
+                        }
                     }
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                    asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
+                    if constexpr (K == 1024u) __syncthreads();
+                    else asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
                 }
                 {
                     const unsigned tid = flow::again(threadIdx.x), lane = tid & 127u, group = tid >> 7;
@@ -547,7 +567,7 @@ namespace
                     if constexpr (K == 4096u) rows = gs.shared.gateUp;
                     else rows = gs.shared.sharedDown + group * 8u;
                     auto &s = gs.shared.panel;
-                    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[group].bytes)), Layout{});
+                    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[K == 1024u ? 0u : group].bytes)), Layout{});
                     auto thr = make_tiled_mma(Op{}).get_slice(lane);
                     auto ac = thr.partition_A(make_identity_tensor(Shape<_64, _32>{}));
                     float part[32] = {};
@@ -1144,8 +1164,10 @@ namespace
                 {
                     const unsigned rIdx = router0 ? (b - Rows::kFirstRouter) : (b - kRouter2Start);
                     holdRouterRowsGrouped(tbl0[0].routerGate, rIdx * kRowsPerRouter, gs);
+                    const float4 *const gSrc = reinterpret_cast<const float4 *>(tbl0[0].read.gain);
+                    float4 *const gDst = reinterpret_cast<float4 *>(gs.router.gain);
 #pragma unroll
-                    for (unsigned j = 0; j < 16; ++j) gs.router.gain[t + 256u * j] = tbl0[0].read.gain[t + 256u * j];
+                    for (unsigned j = 0; j < 4; ++j) gDst[t + 256u * j] = __ldg(gSrc + t + 256u * j);
                 }
 
                 // ---- Adaptive Single-Wave Batched Residual (1..3 rows/group across up to 256 blocks, 0-ULP!)
@@ -1200,8 +1222,8 @@ namespace
                     __syncthreads();
                 }
 #pragma unroll 1
-                for (unsigned r = team; r < totalRows; r += stride * 2u)
-                    scoreRowsGrouped2(firstExp, banks, r, stride, totalRows, curTag, gs);
+                for (unsigned r = team; r < totalRows; r += stride * 4u)
+                    scoreRowsGrouped4(firstExp, banks, r, stride, totalRows, curTag, gs);
             }
 
             // ---- Rankers (24 parallel blocks on H100: 8 base + 16 extra -> 1 block per row at rows=24!)
@@ -1449,6 +1471,7 @@ namespace
                             *reinterpret_cast<int4 *>(gs.gu.input[tid >> 1][tid & 1u][r]) = h.half;
                             if (tid < 128u) gs.gu.scale[tid][r] = h.scale;
                         }
+                        __syncthreads();
                         if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
@@ -1523,6 +1546,7 @@ namespace
                                 if (lt < 32u) gs.dn.scale[lt][rIdx] = ro.scales[slot * 32u + lt];
                             }
                         }
+                        __syncthreads();
                         if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }

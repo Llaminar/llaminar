@@ -1197,7 +1197,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             const auto block = [&] { return (raw() ? RowInputs::kRawKV : RowInputs::kQueryA) + number() / RowsSchedule::kHolders; };
             {
                 const auto &matrix = raw() ? exact.rawKV : exact.queryA;
-                rows_panel::holdWide<2>(matrix.codes + std::size_t(number()) * held_panel::kBytes, held_panel::kRows, panel);
+                if constexpr (Wide) rows_panel::holdWideAsync(matrix.codes + std::size_t(number()) * held_panel::kBytes, held_panel::kRows, panel);
+                else rows_panel::holdWide<2>(matrix.codes + std::size_t(number()) * held_panel::kBytes, held_panel::kRows, panel);
                 if constexpr (Wide)
                 {
                     if (const unsigned r0 = number() % RowsSchedule::kHolders; r0 < rows)
@@ -1309,8 +1310,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             const unsigned number = front ? (index ? n : n - Schedule::kIndexPanels) : (index ? n - Schedule::kQueryPanels : n);
             const auto &matrix = index ? exact.indexQuery : exact.queryB;
             const auto *const codes = matrix.codes + std::size_t(number) * held_panel::kBytes;
-            if (resident()) held_panel::hold<2>(codes, held_panel::kRows, panel);
-            else held_panel::hold<8>(codes, held_panel::kRows, panel);
+            if constexpr (Wide)
+            {
+                if (!resident()) __syncthreads();
+                held_panel::holdAsync(codes, held_panel::kRows, panel);
+            }
+            else
+            {
+                if (resident()) held_panel::hold<2>(codes, held_panel::kRows, panel);
+                else held_panel::hold<8>(codes, held_panel::kRows, panel);
+            }
             if (resident())
             {
                 all.common().await(QueryA, Schedule::kQueryAPanels);
@@ -1924,8 +1933,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                                             {
                                                 const AttentionPlan pr = planAt(r);
                                                 const unsigned gs = unsigned(pr.strip.groups);
+                                                const unsigned pvArr = (pr.chunks == 1) ? pr.strip.pv : (pr.strip.pv / gs);
                                                 if (!wave()) all.phase(r).await(Heads, heads);
-                                                else all.phase(r).await(Values, unsigned(wave()) * (pr.strip.pv / gs));
+                                                else all.phase(r).await(Values, unsigned(wave()) * pvArr);
                                             }
                                             if (!threadIdx.x) aux[6] = 0u;
                                             __syncthreads();
@@ -1988,16 +1998,19 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                                     const bool shared = parked(aux[0]) != 0u;
                                     const unsigned rRef = shared ? (now() + rowWidth(now()) - 1u) : (now() + parked(aux[1]));
                                     const AttentionPlan pRef = planAt(rRef);
-                                    const unsigned gs = unsigned(pRef.strip.groups), pvSlices = pRef.strip.pv / gs;
+                                    const unsigned gs = unsigned(pRef.strip.groups);
+                                    const bool splitG = (pRef.chunks == 1) && (gs > 1u);
+                                    const unsigned pvJobs = splitG ? pRef.strip.pv : (pRef.strip.pv / gs);
                                     const unsigned stask = turn(parked(frame.values));
                                     __syncthreads();
                                     if (!threadIdx.x)
                                     {
-                                        frame.values = (parked(frame.values) + pvSlices) % blocks();
-                                        aux[2] = stask;
+                                        frame.values = (parked(frame.values) + pvJobs) % blocks();
+                                        aux[2] = splitG ? (stask & 7u) : stask;
+                                        aux[7] = splitG ? (1u + (stask >> 3)) : 0u; // 0 = all groups, 1+g = single group g
                                     }
                                     __syncthreads();
-                                    if (stask >= pvSlices || wave() >= pRef.waves())
+                                    if (stask >= pvJobs || wave() >= pRef.waves())
                                     {
                                         if (!threadIdx.x) aux[1] = parked(aux[1]) + 1u;
                                         __syncthreads();
@@ -2156,11 +2169,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                                             const AttentionPlan pr = planAt(r);
                                             all.phase(r).await(Logits, shared ? scoredAt(pr) : (scoredAt(pr) / gs));
                                         }
-                                        if (!threadIdx.x) aux[6] = 0u;
+                                        if (!threadIdx.x) aux[6] = parked(aux[7]) ? (parked(aux[7]) - 1u) : 0u;
                                         __syncthreads();
                                     }
 #pragma unroll 1
-                                    for (; parked(aux[6]) < unsigned(sparseArgs.groups); )
+                                    for (; parked(aux[6]) < (parked(aux[7]) ? parked(aux[7]) : unsigned(sparseArgs.groups)); )
                                     {
                                         float m = 0.f, l = 0.f, o[4] = {};
                                         if constexpr (!Selected)
@@ -2294,7 +2307,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         AttentionPlan p(sparseArgs.attention, int(at(r)), sparseArgs.groups);
                         if constexpr (Block) planBlock(p, Seats ? at(first(r)) : start(), Seats ? rowWidth(r) : rows);
                         const float2 rotation = outputRotation(op, p.position, 1u);
-                        const unsigned pvArrivals = (!Block) ? (p.strip.pv / unsigned(p.strip.groups)) : p.strip.pv;
+                        const unsigned pvArrivals = (!Block && p.chunks > 1) ? (p.strip.pv / unsigned(p.strip.groups)) : p.strip.pv;
                         all.phase(r).await(Values, unsigned(p.waves()) * pvArrivals);
                         mergeFullHead(op, p.chunks, h, rotation);
                         all.phase(r).arrive(Merged);
