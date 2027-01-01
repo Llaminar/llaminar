@@ -9,7 +9,7 @@
  */
 #include "integration/parity/ModelParityDefinition.h"
 #include "integration/parity/qwen4exp/Qwen4ExpProductionParityCases.h"
-#include "integration/parity/qwen38/Qwen38ModelParityDefinitions.h"
+#include "integration/parity/qwen4exp/Qwen4ExpReleaseCases.h"
 #include "config/OrchestrationConfigParser.h"
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -231,16 +231,15 @@ TEST(ModelParityPairedWorkload, ForeignMainPredictorAndUnknownRoleCannotBecomeAS
 TEST(ModelParityPairedWorkload, AbsentObligationPreservesExistingCertifiedAutomaticProjection)
 {
     int tagged = 0;
-    for (const auto &source : qwen38::qwen38DenseMultiDeviceDefinitions())
-        for (const auto &cell : expandModelParityDefinition(source))
-        {
-            ASSERT_FALSE(cell.paired_workload);
-            EXPECT_FALSE(exported(cell).contains("paired_workload"));
-            if (!cell.e2e_certification) continue;
-            ++tagged;
-            EXPECT_EQ(modelParityBenchmarkArguments(cell), modelParityBenchmarkSemanticArguments(cell,
-                model_parity_runtime_detail::BenchmarkPlacement::AutomaticProduction));
-        }
+    for (const auto &cell : qwen4exp::qwen4ExpReleaseCases())
+    {
+        ASSERT_FALSE(cell.paired_workload);
+        EXPECT_FALSE(exported(cell).contains("paired_workload"));
+        if (!cell.e2e_certification) continue;
+        ++tagged;
+        EXPECT_EQ(modelParityBenchmarkArguments(cell), modelParityBenchmarkSemanticArguments(cell,
+            model_parity_runtime_detail::BenchmarkPlacement::AutomaticProduction));
+    }
     EXPECT_GT(tagged, 0);
     for (const auto &cell : qwen4exp::qwen4ExpProductionCases())
         EXPECT_FALSE(cell.paired_workload);

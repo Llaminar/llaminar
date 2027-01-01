@@ -12,6 +12,7 @@
  */
 
 #include "backends/BackendManager.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
@@ -37,7 +38,7 @@ namespace
 ModelMemoryProfile profile()
 {
     ModelMemoryProfile value;
-    value.architecture = "qwen35moe";
+    value.architecture = llaminar2::test::syntheticMoEArch();
     value.n_layers = 2;
     value.d_model = 2048;
     value.d_ff = 512;

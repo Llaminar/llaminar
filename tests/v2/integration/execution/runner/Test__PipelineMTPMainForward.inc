@@ -23,7 +23,7 @@ TEST_P(PipelineMTPStateOwnership, RankMTPConditionAdvancesEveryCapturedParticipa
     ASSERT_EQ(replay.devices.size(), 2u);
     constexpr int participants = 2;
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     // Each stage owns a distinct main layer. Only the final stage owns
     // the trailing predictor, matching the physical model's global scope.
     profile.n_layers = participants + 1;
@@ -229,7 +229,7 @@ void PipelineMTPStateOwnership::runPublicMTPStreamingProof(MTPDepthPolicyMode mo
     mtp.depth_policy.cooldown_steps = 0;
     mtp.depth_policy.promote_consecutive_windows = 1;
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 3;
     profile.mtp_layer_count = 1;
     profile.d_model = profile.head_dim = profile.vocab_size = 32;

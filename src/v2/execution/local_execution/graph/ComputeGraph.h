@@ -82,18 +82,13 @@ namespace llaminar2
     /**
      * @brief Typed Layer-2 compute-node budget policy for a recorded model graph.
      *
-     * Every CUDA/HIP graph unconditionally obeys the Layer-1 hard ceiling
-     * (`kGPUGraphComputeNodeHardLimit = 1024`). Models migrated to persistent
-     * per-layer megakernels (default) additionally enforce the Layer-2 per-layer
-     * formula `min(1024, 32 + 8 * L)`. Legacy un-migrated models (such as
-     * non-`flash_next` Qwen35MoE) opt into `LegacyFragmentedModelCeiling1024`,
-     * which still enforces Layer-1 `<= 1024` without applying the megakernel
-     * per-layer formula.
+     * Every recorded CUDA/HIP model graph unconditionally obeys both the Layer-1
+     * hard ceiling (`kGPUGraphComputeNodeHardLimit = 1024`) and the Layer-2
+     * persistent per-layer megakernel formula `min(1024, 32 + 8 * L)`.
      */
     enum class GraphComputeNodeBudgetMode : uint8_t
     {
-        PersistentMegakernelPerLayer = 0,  ///< Default: enforce Layer-1 (<= 1024) and Layer-2 (min(1024, 32 + 8*L)).
-        LegacyFragmentedModelCeiling1024,  ///< Legacy non-megakernel model: enforce Layer-1 (<= 1024) only.
+        PersistentMegakernelPerLayer = 0,  ///< Enforce Layer-1 (<= 1024) and Layer-2 (min(1024, 32 + 8*L)).
     };
 
     /**

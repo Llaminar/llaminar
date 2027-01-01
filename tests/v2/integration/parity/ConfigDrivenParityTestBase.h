@@ -25,9 +25,8 @@
 #pragma once
 #include "planning/ExecutionRankMembership.h"
 
-#include "../ParityTestBase.h"
+#include "ParityTestBase.h"
 #include "models/qwen/Qwen2Schema.h"
-#include "models/qwen/QwenStandardGraph.h"
 #include "execution/local_execution/orchestrators/RankOrchestrator.h"
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "execution/runner/OrchestrationRunner.h"
@@ -58,7 +57,7 @@
 #include "backends/ComputeBackend.h"
 #include "execution/factory/InferenceRunnerFactory.h"
 #include "collective/BackendRouter.h"
-#include "../../../mocks/MockLocalPPContext.h"
+#include "../../mocks/MockLocalPPContext.h"
 
 namespace llaminar2::test::parity::qwen2
 {

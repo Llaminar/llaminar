@@ -904,19 +904,19 @@ TEST(Test__Qwen35Schema, SchemaDispatchesCorrectly)
 
 TEST(Test__Qwen35Schema, RegistrationInGraphBuilderRegistry)
 {
-    EXPECT_TRUE(GraphBuilderRegistry::isSupported("qwen35"))
-        << "qwen35 should be registered in GraphBuilderRegistry";
-
-    auto builder = GraphBuilderRegistry::create("qwen35", GraphConfig{}, nullptr);
-    ASSERT_NE(builder, nullptr);
-    EXPECT_EQ(builder->architectureName(), "qwen35");
+    EXPECT_FALSE(GraphBuilderRegistry::isSupported("qwen35"))
+        << "retired non-megakernel qwen35 must not be registered in GraphBuilderRegistry";
+    EXPECT_TRUE(GraphBuilderRegistry::isSupported("qwen4exp"))
+        << "qwen4exp megakernel builder should be registered in GraphBuilderRegistry";
 }
 
 TEST(Test__Qwen35Schema, RegistrationInSchemaFactoryRegistry)
 {
-    auto factory = SchemaFactoryRegistry::getFactory("qwen35");
-    ASSERT_NE(factory, nullptr) << "qwen35 should be registered in SchemaFactoryRegistry";
-    EXPECT_EQ(factory->architectureName(), "qwen35");
+    EXPECT_FALSE(SchemaFactoryRegistry::isSupported("qwen35"))
+        << "retired non-megakernel qwen35 must not be registered in SchemaFactoryRegistry";
+    auto factory = SchemaFactoryRegistry::getFactory("qwen4exp");
+    ASSERT_NE(factory, nullptr) << "qwen4exp should be registered in SchemaFactoryRegistry";
+    EXPECT_EQ(factory->architectureName(), "qwen4exp");
 }
 
 // ============================================================================

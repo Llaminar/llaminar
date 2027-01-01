@@ -9,6 +9,7 @@
  */
 
 #include "utils/ParitySnapshotMemoryCapacity.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/MemoryPlanner.h"
 
 #include <cnpy.h>
@@ -408,7 +409,7 @@ TEST(ParitySnapshotMemoryCapacity, RetainedServingPhasesPlannerBOMUsesResidentLa
     const auto evidence = deriveParitySnapshotMemoryCapacity(snapshots.path(), 9, 512, {}, {},
         ParitySnapshotPayloadProjection::RetainedMainServingPhases);
     llaminar2::ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 3;
     profile.d_model = profile.head_dim = 64;
     profile.d_ff = 128;

@@ -65,6 +65,7 @@ int main(int argc, char **argv)
         // Root's fixture outlives RuntimeInitPhase, including MPI_Finalize's
         // join with the selected process. Only one bounded matrix is sampled;
         // the rest of this metadata-only model is never loaded for inference.
+        llaminar2::test::ensureSyntheticPlanningFixtureArchitecturesRegistered();
         std::optional<llaminar2::test::PlanningGGUFFixture> fixture;
         if (launch.detected_rank == 0) fixture.emplace();
         std::vector<std::string> args{argv[0], "-m",

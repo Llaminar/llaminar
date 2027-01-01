@@ -30,11 +30,11 @@ def metadata_fixture(path):
                   for byte in range(256)] + ['<|endoftext|>']
     entries = []
     for name, value in (
-            ('general.architecture', 'qwen35moe'),
+            ('general.architecture', 'qwen4exp'),
             ('general.name', 'Qwen3.6-35B-A3B'),
             ('tokenizer.ggml.model', 'gpt2'), ('tokenizer.ggml.pre', 'qwen2')):
         entries.append(string(name) + struct.pack('<I', 8) + string(value))
-    for name, value in (('qwen35moe.context_length', 262144),
+    for name, value in (('qwen4exp.context_length', 262144),
                         ('tokenizer.ggml.bos_token_id', 256),
                         ('tokenizer.ggml.eos_token_id', 256)):
         entries.append(string(name) + struct.pack('<II', 4, value))
@@ -65,7 +65,7 @@ class NativeToolDecoderTests(unittest.TestCase):
         result = self.invoke(['--describe-model', self.model])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {
-            'schema': 1, 'architecture': 'qwen35moe', 'context_tokens': 262144,
+            'schema': 1, 'architecture': 'qwen4exp', 'context_tokens': 262144,
             'context_alignment_tokens': 64, 'default_thinking': True,
             'tool_format': 'qwen_3_xml'})
 

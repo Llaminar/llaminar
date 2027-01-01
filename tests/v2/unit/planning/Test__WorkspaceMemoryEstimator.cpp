@@ -21,6 +21,7 @@
  */
 
 #include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
 #include "../../utils/ScopedGDNProjectionArithmetic.h"
 #include "../../utils/PlanningGGUFFixture.h"
@@ -311,7 +312,7 @@ TEST(Test__WorkspaceMemoryEstimator, CPUProjectionPanelQuoteCoversNarrowerTeams)
 TEST(Test__WorkspaceMemoryEstimator, CPUDownTransformUsesCanonicalShapeAndSerialNameMerge)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 2;
     profile.d_model = 128;
     profile.d_ff = 4096;
@@ -367,7 +368,7 @@ TEST(Test__WorkspaceMemoryEstimator, CPUDownTransformUsesCanonicalShapeAndSerial
 TEST(Test__WorkspaceMemoryEstimator, CPUSparseFollowerAdmitsInvocationScratch)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.n_layers = 1;
     profile.expert_count = 8;
     profile.expert_used_count = 3;
@@ -427,7 +428,7 @@ TEST(Test__WorkspaceMemoryEstimator, CPUQ8InputBankCoversTailsAndTiedOutput)
     EXPECT_THROW(cpuProjectionQ8WorkspaceRequirements(1, -1), std::invalid_argument);
 
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.d_model = 256;
     profile.vocab_size = 4096;
     WorkspaceMemoryGeometry geometry{.device = DeviceId::cpu(), .resident_graph_rows = 8192,
@@ -457,7 +458,7 @@ TEST(Test__WorkspaceMemoryEstimator, CPUOutputStageStateIsPriced)
 {
     const auto priced = [](int vocab, const char *name, const char *type) {
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35";
+        profile.architecture = llaminar2::test::syntheticDenseArch();
         profile.d_model = 256;
         profile.vocab_size = vocab;
         profile.tensors = {{.name = name, .quant_type = type, .elements = size_t(vocab) * 256u, .K = 256, .layer_index = -1}};
@@ -485,7 +486,7 @@ TEST(Test__WorkspaceMemoryEstimator, CPUWideOutputHeadAdmitsItsCompactResult)
 {
     const auto quote = [](const char *name, const char *format, std::size_t vocabulary) {
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35";
+        profile.architecture = llaminar2::test::syntheticDenseArch();
         profile.d_model = 256;
         profile.vocab_size = static_cast<int>(vocabulary);
         profile.tensors = {{.name = name, .quant_type = format, .elements = vocabulary * 256u, .K = 256, .layer_index = -1}};
@@ -556,7 +557,7 @@ size_t rocmAttentionDescriptorBytes(
 ModelMemoryProfile qwen35MoEProfile(bool hybrid)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.n_layers = 41;
     profile.d_model = 2048;
     profile.d_ff = 512;
@@ -693,7 +694,7 @@ TEST(Test__WorkspaceMemoryEstimator,
      Qwen2CPUStageUsesCanonicalParallelAttentionContract)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 24;
     profile.d_model = 896;
     profile.d_ff = 4864;
@@ -944,7 +945,7 @@ TEST(Test__WorkspaceMemoryEstimator,
      Qwen2ROCmPipelineStageCoversCanonicalAttentionAndRoPEABI)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 24;
     profile.d_model = 896;
     profile.d_ff = 4864;
@@ -1035,7 +1036,7 @@ TEST(Test__WorkspaceMemoryEstimator,
      ROCmRetainedMTPSidecarIgnoresMainPrefillBucket)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.n_layers = 49;
     profile.mtp_layer_count = 1;
     profile.d_model = 3072;
@@ -1086,7 +1087,7 @@ TEST(Test__WorkspaceMemoryEstimator,
 TEST(Test__WorkspaceMemoryEstimator, RecurrentPrefillScratchMatchesItsStage)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 1;
     profile.d_model = 2560;
     profile.d_ff = 9216;
@@ -1159,7 +1160,7 @@ TEST(Test__WorkspaceMemoryEstimator,
      ROCmQuantizedWorkspaceIsCodebookIndependent)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.n_layers = 1;
     profile.d_model = 3072;
     profile.d_ff = 1024;
@@ -1623,7 +1624,7 @@ TEST(Test__WorkspaceMemoryEstimator, ContinuationIncludesCompactFloatingProjecti
 TEST(Test__WorkspaceMemoryEstimator, PrefillFamilyCoversIntermediateAttentionBuckets)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 1;
     profile.d_model = 24 * 256;
     profile.d_ff = 1;
@@ -1666,7 +1667,7 @@ TEST(Test__WorkspaceMemoryEstimator, PrefillFamilyCoversIntermediateAttentionBuc
 TEST(Test__WorkspaceMemoryEstimator, RetainedMTPAttentionUsesReplicatedHeadGeometry)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.d_model = 5120;
     profile.d_ff = 17408;
     profile.n_heads = 24;
@@ -1726,7 +1727,7 @@ TEST(Test__WorkspaceMemoryEstimator,
      Qwen122TP2_CoversExactAttentionAndFloatingProjectionArenas)
 {
     auto profile = qwen35MoEProfile(true);
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.d_model = 3072;
     profile.d_ff = 1024;
     profile.n_heads = 32;
@@ -1777,7 +1778,7 @@ TEST(Test__WorkspaceMemoryEstimator,
      Qwen122TP2Depth15CoversRetainedMTPSerialFamily)
 {
     auto profile = qwen35MoEProfile(true);
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.d_model = 3072;
     profile.d_ff = 1024;
     profile.n_heads = 32;
@@ -1825,7 +1826,7 @@ TEST(Test__WorkspaceMemoryEstimator,
 {
     const test::ScopedGDNProjectionArithmetic arithmetic(GDNProjectionArithmetic::Native);
     auto profile = qwen35MoEProfile(false);
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.d_model = 3072;
     profile.d_ff = 1024;
     profile.n_heads = 32;
@@ -2351,7 +2352,7 @@ TEST(Test__WorkspaceMemoryEstimator, FP16PrefillAdmissionCoversEnumeratedCapture
         SCOPED_TRACE(::testing::Message() << device.toString() << " MoE=" << moe
             << " replicated=" << replicated << " M=" << rows << " KV=" << capacity);
         auto profile = qwen35MoEProfile(false);
-        profile.architecture = moe ? "qwen35moe" : "qwen35";
+        profile.architecture = moe ? llaminar2::test::syntheticMoEArch() : llaminar2::test::syntheticDenseArch();
         profile.n_heads = moe ? 16 : 24;
         profile.n_kv_heads = moe ? 2 : 4;
         profile.head_dim = 256;
@@ -2389,6 +2390,7 @@ TEST(Test__WorkspaceMemoryEstimator, FP16PrefillAdmissionCoversEnumeratedCapture
 TEST(Test__WorkspaceMemoryEstimator, HalfAlphaBetaAdmitsOnlyScopedOperandWorkspace)
 {
     auto profile = qwen35MoEProfile(false);
+    profile.architecture = "qwen4exp";
     profile.tensors = {
         {"blk.0.ssm_alpha.weight", 0, "F32", size_t(32 * 2048), 2048, 0},
         {"blk.0.ssm_beta.weight", 0, "F32", size_t(32 * 2048), 2048, 0},
@@ -2476,7 +2478,7 @@ TEST(Test__WorkspaceMemoryEstimator, GPULegacyVerifierWorkUsesGenerationRequestC
     // estimator-only helper's zero-sized marker is not a valid source directory.
     // Author the same F32 matrix metadata pattern as the graph-arena tests:
     // GDN layer0 and FA layer1, with actual input/output widths and native bytes.
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 2;
     profile.full_attention_interval = 2;
     profile.expert_count = profile.expert_used_count = 0;
@@ -2787,7 +2789,7 @@ TEST(Test__WorkspaceMemoryEstimator, PipelineVerifierWorkspaceIgnoresForeignPred
 TEST(Test__WorkspaceMemoryEstimator, PipelineMemoryPlannerPreservesGlobalOwnerAtWorkspaceBoundary)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 3; profile.mtp_layer_count = 1;
     profile.d_model = 128; profile.d_ff = 256; profile.n_heads = 2;
     profile.n_kv_heads = 1; profile.head_dim = 64; profile.vocab_size = 8192; profile.max_seq_len = 128;
@@ -2994,7 +2996,7 @@ TEST(Test__WorkspaceMemoryEstimator, QFNDensePredictorAttentionAdmission)
         // A conventional dense predictor has the same complete physical ABI.
         // Ordinary GGUF block_count includes its predictor; QFN keeps it separate.
         auto conventional = profile;
-        conventional.architecture = "qwen35";
+        conventional.architecture = llaminar2::test::syntheticDenseArch();
         conventional.n_layers = 49;
         conventional.flash_next.reset();
         conventional.flash_next_predictor.reset();
@@ -3057,7 +3059,7 @@ TEST(Test__WorkspaceMemoryEstimator, QFNWorkspaceAdmissionPreservesConventionalD
 {
     const test::ScopedGDNProjectionArithmetic arithmetic(GDNProjectionArithmetic::Native);
     auto profile = qfnSelectedMainWorkspaceProfile();
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.flash_next.reset();
     profile.flash_next_predictor.reset();
     for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
@@ -3082,6 +3084,7 @@ TEST(Test__WorkspaceMemoryEstimator, FrozenPlanningPolicyDoesNotFollowLaterGloba
         ~Restore(){mutableDebugEnv().gemm.gdn_projection_arithmetic=previous;}
     } restore;
     auto profile=qwen35MoEProfile(false);
+    profile.architecture="qwen4exp";
     profile.tensors={
         {"blk.0.ssm_alpha.weight",0,"F32",size_t(32*2048),2048,0},
         {"blk.0.ssm_beta.weight",0,"F32",size_t(32*2048),2048,0}};
@@ -3205,7 +3208,7 @@ TEST(Test__WorkspaceMemoryEstimator, RoPEWorkspacePricesCPUAngleRowsAndGPUPublic
 TEST(Test__WorkspaceMemoryEstimator, ROCmNativeFP16KVOmissionMatchesSingleSourcePredicate)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen3";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 4;
     profile.d_model = 2048;
     profile.d_ff = 4096;

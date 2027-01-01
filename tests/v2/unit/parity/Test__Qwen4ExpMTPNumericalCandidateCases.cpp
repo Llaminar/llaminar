@@ -8,7 +8,6 @@
  */
 #include "integration/parity/qwen4exp/Qwen4ExpMTPNumericalCandidateCases.h"
 #include "integration/parity/ModelParityRuntimeExport.h"
-#include "integration/parity/qwen36/Qwen36ModelParityDefinitions.h"
 #include "config/OrchestrationConfigParser.h"
 #include <gtest/gtest.h>
 #include <map>
@@ -179,14 +178,7 @@ TEST(Qwen4ExpMTPNumericalCandidates, InventoryRoleSeparatesNumericalAndRuntimeCo
     unsigned overlaps = 0;
     for (const auto &id : diagnostics) overlaps += canonical.count(id);
     EXPECT_EQ(overlaps, 4u); // Distinct paired-source Off records must not be first-wins deduplicated.
-    const auto other_definition = qwen36::qwen36DenseParityDefinition(
-        qwen36::qwen36SingleDeviceTopology("CUDA0", GlobalDeviceAddress::cuda(0)), "fixture/reference");
-    for (const auto &cell : expandModelParityDefinition(other_definition))
-    {
-        EXPECT_EQ(cell.inventory_role, ModelParityInventoryRole::Canonical);
-        EXPECT_TRUE(canonical.insert(cell.testName()).second);
-    }
-    EXPECT_EQ(canonical.size(), 26u);
+    EXPECT_EQ(canonical.size(), 20u);
     EXPECT_EQ(diagnostics.size(), 24u);
     auto invalid = qwen4ExpMTPNumericalCandidateDefinition(Qwen4ExpParityTopology::CPU);
     invalid.inventory_role = static_cast<ModelParityInventoryRole>(255);

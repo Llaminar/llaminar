@@ -10,6 +10,7 @@
  * mathematical model certification.
  */
 #include "PipelineGenerationTestSupport.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "../../../utils/CPUOrchestratorTestAdmission.h"
 #include "kernels/HybridKVCacheConfig.h"
 #include "kernels/KernelFactory.h"

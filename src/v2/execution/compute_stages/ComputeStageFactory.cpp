@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include <utility>
 #include "stages/AllGatherStage.h"
-#include "stages/AllGatherVStage.h"
 #include "stages/AllreduceStage.h"
 #include "stages/TPAllreduceStage.h"
 #include "stages/AttentionComputeStage.h"
@@ -133,12 +132,6 @@ namespace llaminar2
         const FusedResidualNormStage::Params &params)
     {
         return std::make_unique<FusedResidualNormStage>(params);
-    }
-
-    std::unique_ptr<IComputeStage> ComputeStageFactory::createFusedAddAllreduce(
-        const FusedAddAllreduceStage::Params &params)
-    {
-        return std::make_unique<FusedAddAllreduceStage>(params);
     }
 
     std::unique_ptr<IComputeStage> ComputeStageFactory::createMoEExpertCompute(
@@ -361,13 +354,6 @@ namespace llaminar2
     {
         // AllGather is backend-agnostic (uses MPI directly)
         return std::make_unique<AllGatherStage>(params);
-    }
-
-    std::unique_ptr<IComputeStage> ComputeStageFactory::createAllGatherV(
-        const AllGatherVStage::Params &params)
-    {
-        // AllGatherV is backend-agnostic (uses MPI_Allgatherv or CollectiveContext)
-        return std::make_unique<AllGatherVStage>(params);
     }
 
     std::unique_ptr<IComputeStage> ComputeStageFactory::createSendActivations(

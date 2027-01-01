@@ -36,7 +36,7 @@
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
 #include "execution/qwen4exp/ImmutableLookupExecutionBoundary.h"
 #include "execution/qwen4exp/FixedHeadPipelineTerminalEvidence.h"
-#include "../qwen2/Qwen2ParityTestBase.h"
+#include "../ConfigDrivenParityTestBase.h"
 #include "models/qwen4exp/Qwen4ExpSchema.h"
 #include "loaders/ImmutableRowTable.h"
 #include "loaders/ResidentImmutableRowTable.h"

@@ -38,7 +38,6 @@
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/stages/AllGatherStage.h"
-#include "execution/compute_stages/stages/AllGatherVStage.h"
 #include "execution/compute_stages/stages/AllreduceStage.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "tensors/Tensors.h"
@@ -263,18 +262,6 @@ TEST_F(Test__StreamCoherence, AllGatherStage_CoherencePolicy_IsOutput)
     params.actual_seq_len = 4;
 
     AllGatherStage stage(params);
-    EXPECT_EQ(stage.coherencePolicy(), CoherencePolicy::OUTPUT);
-}
-
-TEST_F(Test__StreamCoherence, AllGatherVStage_CoherencePolicy_IsOutput)
-{
-    // AllGatherVStage MUST return OUTPUT
-    AllGatherVStage::Params params;
-    params.mpi_ctx = mpi_ctx_.get();
-    params.recv_counts = {32, 32};
-    params.displacements = {0, 32};
-
-    AllGatherVStage stage(params);
     EXPECT_EQ(stage.coherencePolicy(), CoherencePolicy::OUTPUT);
 }
 

@@ -18,7 +18,7 @@
 #include "execution/local_execution/graph/IRetainedGraphParticipants.h"
 #include "execution/local_execution/graph/IRetainedGraphStorageBoundary.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "fixtures/backends/NativeContextPreparationReplayAccess.h"
 #include "mocks/MockWorkerGPUContext.h"
 #include "mocks/MockBackend.h"
