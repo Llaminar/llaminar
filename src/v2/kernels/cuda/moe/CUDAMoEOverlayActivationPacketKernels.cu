@@ -12,6 +12,7 @@
  */
 
 #include "CUDAMoEOverlayActivationPacketKernels.h"
+#include "CUDAPrefillCpuHandover.h"
 #include "CUDAHostedDispatchTicketLaunch.inc"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
@@ -453,6 +454,136 @@ namespace llaminar2::cuda_moe_packet
         }
         return cudaStreamUpdateCaptureDependencies(native, completions.data(), nullptr, completions.size(),
             cudaStreamSetCaptureDependencies) == cudaSuccess;
+    }
+
+    namespace
+    {
+        /** @brief Copy one FP32 row into mapped memory without changing a bit; all block threads take part. */
+        __device__ __forceinline__ void copyRowToMapped(const float *__restrict__ source,
+            float *__restrict__ destination, std::size_t width)
+        {
+            std::size_t copied = 0;
+            if (((reinterpret_cast<std::uintptr_t>(source) | reinterpret_cast<std::uintptr_t>(destination)) &
+                 (sizeof(float4) - 1u)) == 0u)
+            {
+                const std::size_t vectors = width / 4u;
+                for (std::size_t v = threadIdx.x; v < vectors; v += blockDim.x)
+                    reinterpret_cast<float4 *>(destination)[v] = reinterpret_cast<const float4 *>(source)[v];
+                copied = vectors * 4u;
+            }
+            for (std::size_t c = copied + threadIdx.x; c < width; c += blockDim.x) destination[c] = source[c];
+        }
+
+        /**
+         * @brief Publish the remote packets and the colocated ticket of one prefill layer.
+         *
+         * Phase 1 writes the packet metadata, the ticket header and the live routes. The grid barrier then makes
+         * each lane's validated grant visible, which decides whether the lane may send rows. Phase 2 stripes the
+         * live rows. Every block fences its mapped writes before the second grid barrier, so the releases behind
+         * it cover the whole payload for any CPU, whichever block wrote it.
+         *
+         * The colocated CPU gets only rows with a CPU route. It reads the ticket's hidden plane in two places,
+         * MoESparseDispatchStage::execute() and MoERankBatchDispatchStage::packParticipant(). Both copy exactly
+         * the rows that own at least one entry of their CPU tier, and MoEExpertDispatchStage builds those entries
+         * from the placement snapshot of the epoch in this ticket. The participant ledger comes from the same
+         * request-pinned epoch and is negative for precisely the experts outside the GPU cohort. Routes are sent
+         * for every live row, because the CPU derives the entries from them.
+         *
+         * A lane whose metadata is refused sends no rows, but all consumers are released in every case: the
+         * remote CPU reads the failure from its lane status, and the next layer must not wait forever.
+         */
+        __global__ __launch_bounds__(kDispatchMetadataBlockThreads) void publishPrefillCpuHandover(
+            const __grid_constant__ PrefillCpuHandoverArguments a)
+        {
+            union Scratch
+            {
+                DispatchMetadataBlockShared metadata;
+                SharedDispatchRowShared row;
+            };
+            __shared__ Scratch scratch;
+            const auto grid = cooperative_groups::this_grid();
+            const int published = *a.liveRows;
+            if (published < 0 || published > a.capacity ||
+                gridDim.x != prefillCpuHandoverBlocks(static_cast<unsigned>(published), a.resident))
+                __trap();
+            const auto rows = static_cast<unsigned>(published);
+
+#pragma unroll 1
+            for (unsigned lane = blockIdx.x; lane < a.laneCount; lane += gridDim.x)
+            {
+                packDispatchMetadataBlock(a.lanes[lane].pack, scratch.metadata);
+                __syncthreads();
+            }
+            if (!blockIdx.x && !threadIdx.x)
+            {
+                *a.ticket.liveRows = published;
+                *a.ticket.placementEpoch = *a.ticket.requestEpoch;
+            }
+            const std::size_t routes = static_cast<std::size_t>(rows) * a.topK;
+            const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+            for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < routes; i += stride)
+            {
+                a.ticket.experts[i] = a.experts[i];
+                a.ticket.weights[i] = a.weights[i];
+            }
+            grid.sync();
+
+#pragma unroll 1
+            for (unsigned row = blockIdx.x; row < rows; row += gridDim.x)
+            {
+#pragma unroll 1
+                for (unsigned lane = 0; lane < a.laneCount; ++lane)
+                {
+                    const auto &pack = a.lanes[lane].pack;
+                    if (!pack.shared_row_writer) continue;
+                    packSharedDispatchRow(pack, static_cast<std::int32_t>(row), scratch.row);
+                    __syncthreads();
+                }
+                const std::size_t slot = static_cast<std::size_t>(row) * a.topK + threadIdx.x;
+                if (!__syncthreads_or(threadIdx.x < static_cast<unsigned>(a.topK) && a.participants[slot] < 0)) continue;
+                const std::size_t base = static_cast<std::size_t>(row) * a.width;
+                copyRowToMapped(a.hidden + base, a.ticket.hidden + base, static_cast<std::size_t>(a.width));
+            }
+            __syncthreads();
+            if (!threadIdx.x) __threadfence_system();
+            grid.sync();
+
+            if (blockIdx.x) return;
+            for (unsigned i = threadIdx.x; i <= a.laneCount; i += blockDim.x)
+                storeSystemRelease64(i < a.laneCount ? a.lanes[i].publication : a.ticket.publication);
+        }
+    }
+
+    /** @copydoc preparePrefillCpuHandover */
+    PrefillCpuHandoverProgram preparePrefillCpuHandover(int device_ordinal,
+        PrefillCpuHandoverArguments arguments, std::span<const PrefillCpuHandoverLane> lanes)
+    {
+        const auto &a = arguments;
+        const auto &t = a.ticket;
+        if (!a.lanes || !a.laneCount || a.laneCount != lanes.size() || a.resident || !a.hidden || !a.experts ||
+            !a.weights || !a.participants || !a.liveRows || a.capacity <= 1 || a.width <= 0 || a.topK <= 0 ||
+            static_cast<unsigned>(a.topK) > kDispatchMetadataBlockThreads || !t.liveRows || !t.placementEpoch ||
+            !t.requestEpoch || !t.experts || !t.weights || !t.hidden || !t.publication.valid())
+            throw std::invalid_argument("Prefill CPU hand-over requires a complete multi-row ticket and its device sources");
+        for (const auto &lane : lanes)
+        {
+            const auto &p = lane.pack;
+            if (!p.valid() || !lane.publication.valid() || p.physical_rows != a.capacity ||
+                p.active_row_count_device != a.liveRows || p.packet.top_k != a.topK || p.packet.d_model != a.width ||
+                p.hidden_rows_fp32 != a.hidden || p.route_expert_ids_fp32 != a.experts || p.route_weights != a.weights ||
+                p.hidden_payload_layout != MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows)
+                throw std::invalid_argument("Prefill CPU hand-over lane disagrees with the layer's rows, routes or hidden bank");
+        }
+        int per_processor = 0;
+        const int processors = cudaHardwareMetadata().at(device_ordinal).sm_count;
+        if (processors <= 0 || cudaSetDevice(device_ordinal) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, publishPrefillCpuHandover,
+                static_cast<int>(kDispatchMetadataBlockThreads), 0u) != cudaSuccess || per_processor <= 0)
+            throw std::invalid_argument("Prefill CPU hand-over has no resident cooperative grid on this device");
+        // Two processors stay free for controller and collective streams, as for every persistent cooperative kernel.
+        arguments.resident = static_cast<unsigned>(processors > 4 ? processors - 2 : processors) *
+            static_cast<unsigned>(per_processor);
+        return {arguments, reinterpret_cast<const void *>(publishPrefillCpuHandover), kDispatchMetadataBlockThreads};
     }
 }
 

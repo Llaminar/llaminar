@@ -70,6 +70,7 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "kernels/cuda/moe/CUDAPrefillCpuHandover.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DraftExit.h"
 #include "kernels/cuda/deepseek4/CUDANextNSplitProposal.h"
 #include "kernels/cuda/deepseek4/CUDANextNStepEntry.h"

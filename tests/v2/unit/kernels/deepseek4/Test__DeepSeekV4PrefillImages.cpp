@@ -18,6 +18,7 @@
 #include "collective/PeerPushPrefix.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "kernels/cuda/moe/CUDAPrefillCpuHandover.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/HiddenStateRowSelectStage.h"
@@ -557,6 +558,57 @@ TEST(DeepSeekV4PrefillImages, GroupedSumFrontiers)
     EXPECT_FALSE(Grid::allReadStripedIDs(80, 10, 3)); // 32, 24, 24
     EXPECT_FALSE(Grid::allReadStripedIDs(64, 8, 3));  // 24, 24, 16
     EXPECT_FALSE(Grid::allReadStripedIDs(64, 8, 0));
+}
+
+/** @test A CPU hand-over joins the cold roster once, changes every role's capture identity and keeps foreign
+ * programs out. Without it the two-role signatures stay as they were. */
+TEST(DeepSeekV4PrefillImages, CpuHandoverJoinsColdGridRosterOnce)
+{
+    using Grid = cuda::DenseTPPrefillGridControl;
+    using Cut = Grid::WoCut;
+    using Role = Grid::Role;
+    const auto device = DeviceId::cuda(0);
+    int count = 0, other = 0;
+    std::array<int, 64> positions{};
+    std::array<int, 2> kept{};
+    const auto rows = DeviceRowRange::deviceCounted(64, &count);
+    constexpr auto grouped = CountedRoutedArithmetic::GroupedBF16;
+    const Grid plain(device, rows, positions.data(), false, Cut::JoinedWindow, grouped);
+    Grid handing(device, rows, positions.data(), false, Cut::JoinedWindow, grouped);
+    EXPECT_EQ(plain.captureSignature(Role::Attention), handing.captureSignature(Role::Attention));
+    int function = 0, stream = 0;
+    llaminar2::cuda_moe_packet::PrefillCpuHandoverProgram program{};
+    program.arguments.liveRows = &count;
+    program.arguments.capacity = 64;
+    program.arguments.resident = 8;
+    program.function = &function;
+    program.threads = 256;
+    EXPECT_THROW(handing.bind(program, &stream), std::invalid_argument); // Nobody declared the role.
+    handing.declareCpuHandover();
+    EXPECT_THROW(handing.declareCpuHandover(), std::logic_error);
+    for (auto role : {Role::Ingress, Role::Attention, Role::Post, Role::CpuHandover})
+        EXPECT_NE(plain.captureSignature(role), handing.captureSignature(role));
+    EXPECT_THROW(handing.recordCpuHandover(&stream), std::exception);
+    EXPECT_THROW(handing.record(Role::CpuHandover, &stream, 1), std::exception);
+    auto foreign = program;
+    foreign.arguments.liveRows = &other;
+    EXPECT_THROW(handing.bind(foreign, &stream), std::invalid_argument);
+    foreign = program;
+    foreign.arguments.capacity = 32;
+    EXPECT_THROW(handing.bind(foreign, &stream), std::invalid_argument);
+    EXPECT_THROW(handing.bind(program, nullptr), std::invalid_argument);
+    handing.bind(program, &stream);
+    EXPECT_THROW(handing.bind(program, &stream), std::invalid_argument);
+    handing.retire(Role::CpuHandover);
+    EXPECT_NO_THROW(handing.bind(program, &stream));
+    // The layer that keeps one terminal row never serves CPU experts.
+    Grid terminal(device, rows, positions.data(), false, Cut::JoinedTerminalWindow, grouped, IndexQueryImage::FloatHeads,
+        {kept.data(), positions.data()});
+    EXPECT_THROW(terminal.declareCpuHandover(), std::logic_error);
+    // Live rows up to the resident grid, and one block for the releases of an empty chunk.
+    using llaminar2::cuda_moe_packet::prefillCpuHandoverBlocks;
+    static_assert(prefillCpuHandoverBlocks(0, 8) == 1 && prefillCpuHandoverBlocks(1, 8) == 1);
+    static_assert(prefillCpuHandoverBlocks(7, 8) == 7 && prefillCpuHandoverBlocks(4096, 8) == 8);
 }
 
 /** @test Channel availability changes ownership, never the number of compute grids.

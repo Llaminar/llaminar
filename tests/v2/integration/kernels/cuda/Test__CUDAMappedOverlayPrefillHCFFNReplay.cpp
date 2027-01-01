@@ -34,6 +34,7 @@
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/cuda/moe/CUDAMoEOverlayActivationPacketKernels.h"
+#include "kernels/cuda/moe/CUDAPrefillCpuHandover.h"
 #include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
 #include "kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
@@ -3350,6 +3351,213 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortPeerEpochReplay)
         EXPECT_EQ(dTags.download(s.stream), tags);
         const auto actual = dMapped.download(s.stream);
         ASSERT_EQ(std::memcmp(wire.data(), actual.data(), wire.size() * sizeof(float)), 0);
+    }
+}
+
+/**
+ * @test One outbound launch hands the CPUs exactly the bytes of the separate publishers.
+ *
+ * Two remote lanes share one activation matrix; a third CPU participant is colocated. The reference is the
+ * production metadata and union kernel pair, run on a second set of packets, grants and controls. The ticket
+ * is checked against the router tables: routes of all live rows, hidden rows only where a route leaves the
+ * GPUs. Bytes outside that set keep a poison value, so neither capacity nor unneeded rows cross the bus.
+ * A malformed route aborts the lanes but still releases every consumer.
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparatePublishers)
+{
+    namespace handover = llaminar2::cuda_moe_packet;
+    const int ordinal = selectVisibleCUDA0();
+    ScopedCUDAStream s;
+    constexpr int kTopK = 6, kExperts = 16, kLanes = 2, kLocalCpu = 1;
+    constexpr std::uint32_t kStage = 1; // Behind admission: the grant below is already active.
+    constexpr float kPoison = -142.f;
+    enum class Routes { Mixed, GpuOnly, LocalOnly, LastRemote, Malformed };
+    struct Step { const char *label; int live; Routes routes; };
+
+    for (const auto [M, kH] : {std::pair{2, 4096}, std::pair{65, 67}, std::pair{513, 512}})
+    {
+        SCOPED_TRACE("rows=" + std::to_string(M) + " width=" + std::to_string(kH));
+        const std::size_t slots = std::size_t(M) * kTopK, width = kH, cells = std::size_t(M) * width;
+        std::vector<float> hidden(cells);
+        for (std::size_t i = 0; i < cells; ++i) hidden[i] = 0.03125f * static_cast<float>(1u + i % 251u);
+        DeviceArray<float> dHidden(cells), dExperts(slots), dWeights(slots);
+        DeviceArray<std::int32_t> dLive(1), dOwners(slots), dPlacement(kExperts);
+        DeviceArray<std::uint32_t> dBankEpoch(1);
+        DeviceArray<DeviceMoEOverlayEpochTicket> dTicket(1);
+        DeviceArray<DeviceMoEOverlayEpochStatus> dStatus(1);
+        // Experts 0..3 live on the GPUs, 4..7 on the colocated CPU, the rest on the two remote participants.
+        std::vector<std::int32_t> placement(kExperts, 0);
+        for (int e = 4; e < kExperts; ++e) placement[e] = e < 8 ? kLocalCpu : 2 + (e & 1);
+        dHidden.upload(hidden, s.stream);
+        dPlacement.upload(placement, s.stream);
+        dBankEpoch.uploadOne(41u, s.stream);
+        const DeviceMoEOverlayEpochTicket ticket{.epoch = 41u, .selector = deviceMoEOverlayEpochSelector(3u, 1u)};
+        dTicket.uploadOne(ticket, s.stream);
+        dStatus.zero(s.stream);
+        const MoEOverlayRoutePlacementDeviceBinding binding{.banks = {{dPlacement.ptr, dBankEpoch.ptr}, {dPlacement.ptr, dBankEpoch.ptr}},
+            .ticket = dTicket.ptr, .status = dStatus.ptr, .expert_count = kExperts};
+
+        struct Packets
+        {
+            DeviceArray<MoEOverlayActivationEpochControl> controls{kLanes};
+            DeviceArray<MoEOverlayActivationDeviceEpochGrant> grants{kLanes};
+            DeviceArray<std::int32_t> rowIds, offsets, experts, original, compact;
+            DeviceArray<float> weights, hidden;
+            DeviceArray<std::uint64_t> signals{kLanes};
+            Packets(std::size_t rows, std::size_t slots, std::size_t cells)
+                : rowIds(kLanes * rows), offsets(kLanes * (rows + 1)), experts(kLanes * slots), original(kLanes * slots),
+                  compact(kLanes * slots), weights(kLanes * slots), hidden(cells) {}
+        };
+        Packets reference(M, slots, cells), fused(M, slots, cells);
+        const auto lanesOf = [&](Packets &p) {
+            std::vector<handover::PrefillCpuHandoverLane> lanes(kLanes);
+            for (int lane = 0; lane < kLanes; ++lane)
+            {
+                lanes[lane].pack = {.hidden_rows_fp32 = dHidden.ptr, .route_expert_ids_fp32 = dExperts.ptr,
+                    .route_weights = dWeights.ptr, .placement = binding, .active_row_count_device = dLive.ptr,
+                    .packet = {.row_ids = p.rowIds.ptr + lane * M, .entry_offsets = p.offsets.ptr + lane * (M + 1),
+                        .expert_ids = p.experts.ptr + lane * slots, .route_weights = p.weights.ptr + lane * slots,
+                        .original_route_slots = p.original.ptr + lane * slots, .compact_route_slots = p.compact.ptr + lane * slots,
+                        .hidden_rows_fp32 = p.hidden.ptr, .row_capacity = std::size_t(M), .entry_capacity = slots,
+                        .d_model = kH, .top_k = kTopK},
+                    .hidden_payload_layout = MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows,
+                    .control = p.controls.ptr + lane, .grant = p.grants.ptr + lane, .target_participant_id = 2 + lane,
+                    .physical_rows = M, .stage_ordinal = kStage, .model_layer_index = 7};
+                if (!lane)
+                {
+                    lanes[lane].pack.shared_row_controls = p.controls.ptr;
+                    lanes[lane].pack.shared_row_target_count = kLanes;
+                    lanes[lane].pack.shared_row_writer = true;
+                }
+                lanes[lane].publication = {.signal = p.signals.ptr + lane, .value = 9u + lane};
+            }
+            return lanes;
+        };
+        const auto referenceLanes = lanesOf(reference), fusedLanes = lanesOf(fused);
+        DeviceArray<handover::PrefillCpuHandoverLane> dLanes(kLanes);
+        dLanes.upload(fusedLanes, s.stream);
+        DeviceArray<std::int32_t> ticketRows(1);
+        DeviceArray<std::uint64_t> ticketEpoch(1), ticketSignal(1);
+        DeviceArray<float> ticketExperts(slots), ticketWeights(slots), ticketHidden(cells);
+        const handover::PrefillCpuHandoverArguments arguments{.lanes = dLanes.ptr, .laneCount = kLanes,
+            .ticket = {.liveRows = ticketRows.ptr, .placementEpoch = ticketEpoch.ptr, .requestEpoch = &dTicket.ptr->epoch,
+                .experts = ticketExperts.ptr, .weights = ticketWeights.ptr, .hidden = ticketHidden.ptr,
+                .publication = {.signal = ticketSignal.ptr, .value = 1u}},
+            .hidden = dHidden.ptr, .experts = dExperts.ptr, .weights = dWeights.ptr, .participants = dOwners.ptr,
+            .liveRows = dLive.ptr, .capacity = M, .topK = kTopK, .width = kH};
+        auto refused = fusedLanes;
+        refused[1].pack.active_row_count_device = nullptr;
+        EXPECT_THROW((void)handover::preparePrefillCpuHandover(ordinal, arguments, refused), std::invalid_argument);
+        const auto program = handover::preparePrefillCpuHandover(ordinal, arguments, fusedLanes);
+        ASSERT_GT(program.arguments.resident, 0u);
+
+        for (const auto &step : {Step{"full", M, Routes::Mixed}, Step{"one row", 1, Routes::Mixed}, Step{"empty", 0, Routes::Mixed},
+                Step{"partial", std::min(M, 17), Routes::Mixed}, Step{"no CPU route", M, Routes::GpuOnly},
+                Step{"local only", M, Routes::LocalOnly}, Step{"skewed", M, Routes::LastRemote},
+                Step{"malformed", M, Routes::Malformed}, Step{"after abort", M, Routes::Mixed}})
+        {
+            SCOPED_TRACE(step.label);
+            const int active = step.live * kTopK;
+            std::vector<float> experts(slots, 9.f), weights(slots, 0.5f); // Stale routes behind the live prefix.
+            std::vector<std::int32_t> owners(slots, -1);
+            for (int slot = 0; slot < active; ++slot)
+            {
+                const int row = slot / kTopK;
+                int expert = 0;
+                switch (step.routes)
+                {
+                case Routes::Malformed:
+                case Routes::Mixed: expert = row % 4 == 3 ? slot % 4 : (slot * 7 + row) % kExperts; break; // Every fourth row stays on the GPUs.
+                case Routes::GpuOnly: expert = slot % 4; break;
+                case Routes::LocalOnly: expert = 4 + slot % 4; break;
+                case Routes::LastRemote: expert = slot + 1 == active ? 8 : slot % 4; break;
+                }
+                experts[slot] = static_cast<float>(expert);
+                weights[slot] = 0.0625f * static_cast<float>(1 + slot % 9);
+                owners[slot] = expert < 4 ? slot & 1 : -1;
+            }
+            if (step.routes == Routes::Malformed) experts[active - 1] = static_cast<float>(kExperts); // No such expert.
+            dExperts.upload(experts, s.stream);
+            dWeights.upload(weights, s.stream);
+            dOwners.upload(owners, s.stream);
+            dLive.uploadOne(step.live, s.stream);
+
+            std::vector<MoEOverlayActivationEpochControl> controls(kLanes);
+            std::vector<MoEOverlayActivationDeviceEpochGrant> grants(kLanes);
+            for (int lane = 0; lane < kLanes; ++lane)
+            {
+                controls[lane].channel.return_role = static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary);
+                controls[lane].channel.cohort_target = -1;
+                controls[lane].channel.target_participant_id = 2 + lane;
+                auto &g = grants[lane];
+                g.digest = {11u + lane, 13u + lane};
+                g.generation = 1u;
+                g.placement_epoch = 41u;
+                g.stage_count = 3u;
+                g.physical_rows = M;
+                g.last_published_stage = static_cast<std::int32_t>(kStage) - 1;
+                g.last_consumed_stage = -1;
+                g.endpoint = static_cast<std::uint32_t>(MoEOverlayActivationEndpoint::Continuation);
+                g.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active);
+                g.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+                g.graph_role = MoEOverlayInferenceGraphRole::MainPrefill;
+                g.channel_cohort_target = -1;
+                g.channel_return_role = static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary);
+            }
+            for (auto *p : {&reference, &fused})
+            {
+                p->controls.upload(controls, s.stream);
+                p->grants.upload(grants, s.stream);
+                for (auto *ids : {&p->rowIds, &p->offsets, &p->experts, &p->original, &p->compact})
+                    ids->upload(std::vector<std::int32_t>(ids->count, -7), s.stream);
+                p->weights.upload(std::vector<float>(p->weights.count, kPoison), s.stream);
+                p->hidden.upload(std::vector<float>(cells, kPoison), s.stream);
+                p->signals.zero(s.stream);
+            }
+            for (auto *values : {&ticketExperts, &ticketWeights, &ticketHidden})
+                values->upload(std::vector<float>(values->count, kPoison), s.stream);
+            ticketRows.uploadOne(-7, s.stream);
+            ticketEpoch.zero(s.stream);
+            ticketSignal.zero(s.stream);
+
+            for (const auto &lane : referenceLanes)
+                ASSERT_TRUE(cudaMoEOverlayActivationPackDispatch(&lane.pack, ordinal, s.stream));
+            auto sealed = program.arguments;
+            void *kernelArguments[]{&sealed};
+            requireCUDA(cudaLaunchCooperativeKernel(program.function,
+                dim3(handover::prefillCpuHandoverBlocks(static_cast<unsigned>(step.live), sealed.resident)), dim3(program.threads),
+                kernelArguments, 0, s.stream), "prefill CPU hand-over");
+            requireCUDA(cudaStreamSynchronize(s.stream), "prefill CPU hand-over completion");
+
+            EXPECT_EQ(fused.rowIds.download(s.stream), reference.rowIds.download(s.stream));
+            EXPECT_EQ(fused.offsets.download(s.stream), reference.offsets.download(s.stream));
+            EXPECT_EQ(fused.experts.download(s.stream), reference.experts.download(s.stream));
+            EXPECT_EQ(fused.original.download(s.stream), reference.original.download(s.stream));
+            EXPECT_EQ(fused.compact.download(s.stream), reference.compact.download(s.stream));
+            EXPECT_EQ(fused.weights.download(s.stream), reference.weights.download(s.stream));
+            EXPECT_EQ(fused.hidden.download(s.stream), reference.hidden.download(s.stream));
+            const auto sameBytes = [](const auto &x, const auto &y) { return std::memcmp(x.data(), y.data(), x.size() * sizeof(x[0])) == 0; };
+            const auto state = fused.grants.download(s.stream);
+            EXPECT_TRUE(sameBytes(state, reference.grants.download(s.stream))) << "grant";
+            EXPECT_TRUE(sameBytes(fused.controls.download(s.stream), reference.controls.download(s.stream))) << "descriptor or status";
+            EXPECT_EQ(state[0].state, static_cast<std::uint32_t>(step.routes == Routes::Malformed
+                ? MoEOverlayActivationEndpointState::Aborted : MoEOverlayActivationEndpointState::Active));
+            EXPECT_EQ(fused.signals.download(s.stream), (std::vector<std::uint64_t>{9u, 10u})) << "every lane must be released";
+
+            auto wantExperts = std::vector<float>(slots, kPoison), wantWeights = wantExperts;
+            std::vector<float> wantHidden(cells, kPoison);
+            std::copy_n(experts.begin(), active, wantExperts.begin());
+            std::copy_n(weights.begin(), active, wantWeights.begin());
+            for (int row = 0; row < step.live; ++row)
+                if (std::any_of(owners.begin() + row * kTopK, owners.begin() + (row + 1) * kTopK, [](int owner) { return owner < 0; }))
+                    std::copy_n(hidden.begin() + row * width, width, wantHidden.begin() + row * width);
+            EXPECT_EQ(ticketRows.downloadOne(s.stream), step.live);
+            EXPECT_EQ(ticketEpoch.downloadOne(s.stream), 41u);
+            EXPECT_EQ(ticketSignal.downloadOne(s.stream), 1u);
+            EXPECT_EQ(ticketExperts.download(s.stream), wantExperts);
+            EXPECT_EQ(ticketWeights.download(s.stream), wantWeights);
+            EXPECT_EQ(ticketHidden.download(s.stream), wantHidden);
+        }
     }
 }
 #endif

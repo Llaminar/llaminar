@@ -998,14 +998,38 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             first += count;
         }
     }
-    // A second capture isolates the selector. Preserve both cooperative node
+    // A second capture isolates the selector. Preserve all cooperative node
     // handles, replacing only this witness graph's work kernels after capture.
+    // The root of a mapped cohort lets the same selector size its hand-over to the CPU experts. That role is a
+    // probe from the start: its first argument, the lane array, is where the probe writes the submitted shape.
     ll::CUDAGraphCapture witness(stream_, ordinal);
+    DeviceBuffer<unsigned> submitted(18);
+    constexpr unsigned handoverResident = 5;
+    Grid handing(device, rows, positions.data, csa, woCut, family, binding.queryImage);
+    handing.declareCpuHandover();
+    handing.bind(post, stream_, generation);
+    handing.bind(ingress, stream_, generation);
+    handing.bind(native, stream_, generation);
+    EXPECT_THROW(handing.record(Role::Attention, stream_, generation), std::invalid_argument) << "the third role is missing";
+    ll::cuda_moe_packet::PrefillCpuHandoverProgram handover{};
+    handover.arguments.lanes = reinterpret_cast<const ll::cuda_moe_packet::PrefillCpuHandoverLane *>(submitted.data + 12);
+    handover.arguments.liveRows = live.data;
+    handover.arguments.capacity = capacity;
+    handover.arguments.resident = handoverResident;
+    handover.function = backend::test_detail::submittedGridProbeEntry();
+    handover.threads = 256;
+    handing.bind(handover, stream_);
     ASSERT_TRUE(witness.beginCapture());
-    grid.record(Role::Attention, stream_, generation);
-    grid.record(Role::Post, stream_, generation);
+    handing.record(Role::Attention, stream_, generation);
+    handing.record(Role::Post, stream_, generation);
+    handing.recordCpuHandover(stream_);
     ASSERT_TRUE(witness.endCapture());
-    DeviceBuffer<unsigned> submitted(12);
+    // One selector and three work nodes. With two collectives, and two inbound kernels behind the CPU, a
+    // layer of the first GPU then has eight, which is the engine's budget per layer.
+    std::vector<ll::GPUGraphKernelNodeInfo> layerKernels;
+    std::string inventoryError;
+    ASSERT_TRUE(witness.inspectKernelNodes(layerKernels, &inventoryError)) << inventoryError;
+    EXPECT_EQ(layerKernels.size(), 4u);
     ASSERT_NO_FATAL_FAILURE(backend::test_detail::installPreSumWitness(witness.graph(), submitted.data,
         general || variable || nativeWo ? "selectJoinedGeneralPrefillLayer" : exact ? "selectJoinedExactPrefillLayer" : "selectJoinedPrefillLayer",
         nativeWo ? "countedNativeWoPreAttention" : general || variable ? "countedGeneralPreAttention" :
@@ -1037,6 +1061,9 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         const auto mappedBlocks = std::min(resident / 2, unsigned(count) * 6u * hidden / 256u);
         EXPECT_EQ(actual[6], exact ? mappedBlocks : groupedPostLiveBlocks(count, resident / 2));
         EXPECT_EQ(actual[9], count ? (exact ? 256u : kGroupedBF16PostThreads) : 0u);
+        // An empty chunk still owes the CPU services their releases.
+        EXPECT_EQ(actual[12], std::clamp(unsigned(count), 1u, handoverResident));
+        EXPECT_EQ(actual[15], 256u);
     }
     grid.retire(Role::Ingress);
     EXPECT_THROW(grid.record(Role::Attention, stream_, generation), std::invalid_argument);

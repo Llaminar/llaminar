@@ -2261,19 +2261,31 @@ namespace llaminar2::moe_activation_packet_device
         }
     }
 
-    /**
-     * @brief Write each needed original row once into the original shared matrix.
-     * Metadata on this same stream has already validated the complete route
-     * prefix and immutable group. Each CTA owns one original row; inactive and
-     * unrequested rows remain untouched. No capacity DMA or union scratch exists.
-     */
-    static __global__ void packSharedDispatchUnionKernel(
-        LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
+    /** @brief One block's scratch while it publishes a shared original row. */
+    struct SharedDispatchRowShared
     {
-        __shared__ std::uint32_t needed;
-        __shared__ std::uint32_t use_q8_wire;
-        __shared__ Q8DispatchWireScratch q8_scratch;
-        const auto row=static_cast<std::int32_t>(blockIdx.x);
+        std::uint32_t needed;
+        std::uint32_t use_q8_wire;
+        Q8DispatchWireScratch q8_scratch;
+    };
+
+    /**
+     * @brief Write one original row into the shared matrix if any consumer needs it.
+     * @param launch The group's single writer, whose metadata has already been published.
+     * @param row Original row. An inactive or unrequested row remains untouched.
+     * @param smem Block scratch. Join the block before reusing it for another row.
+     *
+     * All threads of one block must call this. Metadata has already validated the
+     * complete route prefix and immutable group. No capacity DMA or union scratch exists.
+     */
+    static __device__ __forceinline__ void packSharedDispatchRow(
+        const MoEOverlayActivationDispatchPackLaunch &launch,
+        std::int32_t row,
+        SharedDispatchRowShared &smem)
+    {
+        auto &needed = smem.needed;
+        auto &use_q8_wire = smem.use_q8_wire;
+        auto &q8_scratch = smem.q8_scratch;
         if(threadIdx.x==0u) {
             needed=0u;
             use_q8_wire=0u;
@@ -2336,6 +2348,14 @@ namespace llaminar2::moe_activation_packet_device
         if(threadIdx.x==0u)
             atomicAdd(reinterpret_cast<unsigned long long*>(&launch.grant->published_shared_hidden_bytes),
                 static_cast<unsigned long long>(wire_bytes));
+    }
+
+    /** @brief Write each needed original row once; every CTA owns one original row. */
+    static __global__ void packSharedDispatchUnionKernel(
+        LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
+    {
+        __shared__ SharedDispatchRowShared smem;
+        packSharedDispatchRow(launch, static_cast<std::int32_t>(blockIdx.x), smem);
     }
 
     /** @brief Validate the exact dispatch descriptor before follower reads. */

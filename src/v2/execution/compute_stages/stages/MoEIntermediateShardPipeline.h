@@ -26,6 +26,8 @@
 #include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include <string>
 
+namespace llaminar2::deepseek4::cuda { class DenseTPPrefillGridControl; }
+
 namespace llaminar2
 {
     class ComputeGraph;
@@ -418,6 +420,20 @@ namespace llaminar2
      * @return True when the closed Region-2 return+fold+gate region was lowered.
      */
     bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
+
+    /**
+     * @brief Contract the remote activation packets and the colocated CPU ticket of one prefill layer into one launch.
+     * @param graph Authority graph, after its post-attention region was lowered.
+     * @param layer_prefix Layer stage-name prefix.
+     * @param rows The chunk's device-counted rows. A one-row bucket keeps its two fused publishers.
+     * @param grid The layer's shared prefill selector, which gains the hand-over as its third role.
+     * @throws std::logic_error If the layer lacks one of its original publishers or its route ledger.
+     *
+     * Call this before lowerCUDATicketCohortReturn(), which retires the stage that owns the ledger.
+     * Decode and verifier graphs keep the separate stages.
+     */
+    void lowerCUDAPrefillCpuHandover(ComputeGraph &graph, const std::string &layer_prefix, const DeviceRowRange &rows,
+        std::shared_ptr<deepseek4::cuda::DenseTPPrefillGridControl> grid);
 
     /** @brief Reduce raw GPU fragments in the original slots after the CPU ticket.
      * @param rows Device-counted for prefill, which absorbs the local CPU ticket stages into the
