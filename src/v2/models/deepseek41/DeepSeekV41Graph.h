@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DeepSeekV41BufferLayout.h"
+#include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41GridStage.h"
 #include "../common/MoERoutedFFNService.h"
 #include "../common/ParticipantGraphCore.h"
 #include "../../execution/local_execution/graph/IGraphBuilder.h"
@@ -93,6 +94,10 @@ public:
     /** @name Shared routed-expert service
      * @{ */
     ComputeGraph buildDeviceMoERebalanceMaintenanceGraph(DeviceId device) override { return moe_.buildDeviceMoERebalanceMaintenanceGraph(device); }
+    DeviceMoEOverlayEpochExecutionBinding deviceMoEOverlayEpochExecutionBinding(DeviceId device) override { return moe_.deviceMoEOverlayEpochExecutionBinding(device); }
+    MoEOverlayDeviceControllerRuntimeBinding deviceMoEOverlayControllerRuntimeBinding(DeviceId device) const override { return moe_.deviceMoEOverlayControllerRuntimeBinding(device); }
+    bool finalizeMoEOverlayDeviceControllerRuntime(DeviceId device, void *publication_stream) override { return moe_.finalizeMoEOverlayDeviceControllerRuntime(device, publication_stream); }
+    void retireBorrowedExecutionStreams(DeviceId device) override { moe_.retireBorrowedExecutionStreams(device); }
     void resetState(void *execution_stream = nullptr) override { moe_.resetState(execution_stream); }
     void resetPrefixCacheRuntimeStateWithoutSnapshot(void *execution_stream = nullptr) override { moe_.resetPrefixCacheRuntimeStateWithoutSnapshot(execution_stream); }
     std::vector<MirroredLayerCheckpoint> mirroredLayerCheckpoints() const override { return moe_.mirroredLayerCheckpoints(); }
@@ -111,6 +116,12 @@ private:
     int inputRows(int layer, int chunk) const;
     std::shared_ptr<const DeepSeekV41EngramLookup> engramLookup();
     DeepSeekV41ArenaProgram arenaProgram() const;
+    /** @return Whether the graph under construction only declares memory; its tickets are not bound and it never runs. */
+    bool declaresWorkspaceOnly() const;
+    /** @return The CPUs of this rank that compute experts for @p device, or nothing. */
+    std::optional<MoEOverlayHostedDispatchTopology> hostedExperts(DeviceId device) const;
+    /** @brief Put the post grid in place of every GPU stage of a declared FFN and let the CPU serve its tickets beside the grid. */
+    ComputeGraph contractHostedLayer(ComputeGraph declared, DeepSeekV41GridStage::PostAttention post, DeviceId device);
     /** @brief Device words of the prompt chunk that @p input describes; null for a decode step. */
     std::shared_ptr<DeepSeekV41ChunkGraph> chunkGraph(const ForwardInput &input) const;
     /** @brief Add the request of the n-gram rows before the first layer and their arrival before the first layer that reads them. */
@@ -120,6 +131,7 @@ private:
     MoERoutedFFNService moe_;
     std::shared_ptr<const DeepSeekV41EngramLookup> engram_; ///< Made for the first Engram layer, after the table is materialized.
     std::shared_ptr<DeepSeekV41ChunkGraph> chunk_; ///< GPU prompt chunk whose graph is being built; its stages keep it.
+    std::unique_ptr<IComputeStage> frontier_; ///< Advances the request behind the last layer; held from its attention to its FFN.
     std::shared_ptr<PhysicalMemoryAuthority> memory_;
     std::shared_ptr<qwen4exp::ImmutableLookupExecutionBoundary> lookup_; ///< Made once, before the first graph of the card.
 };

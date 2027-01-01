@@ -36,6 +36,11 @@ namespace llaminar2
      */
     void resolveModelCollectiveStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model);
     /**
+     * @brief Resolve automatic placement choices that a model's graph narrows: experts whole and in place, and the n-gram table in RAM.
+     * @throws std::invalid_argument when an explicit choice contradicts it.
+     */
+    void resolveModelPlacementStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model);
+    /**
      * @brief Publish explicit prefill and deterministic startup settings once.
      * @param config Fully parsed configuration, before any model admission.
      * @throws std::invalid_argument for invalid explicit prefill capacity.

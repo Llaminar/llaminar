@@ -11630,6 +11630,33 @@ if(HAVE_CUDA)
             MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Engine_${name})
     endforeach()
+    # Its experts on cards and CPUs. The first placement of a number of cards writes the logits that the others must
+    # repeat. The preflight set admits no test that needs another one, so these belong to the ordinary CUDA set.
+    add_executable(v2_integration_cuda_deepseek41_placements
+        integration/models/deepseek41/Test__CUDADeepSeekV41Placements.cpp integration/mpi_gtest_main.cpp
+        "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
+    target_include_directories(v2_integration_cuda_deepseek41_placements PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(v2_integration_cuda_deepseek41_placements PRIVATE DEEPSEEK41_PLACEMENT_LOGITS="${CMAKE_CURRENT_BINARY_DIR}/deepseek41-placement-logits"
+        DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf" DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf")
+    target_link_libraries(v2_integration_cuda_deepseek41_placements llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    foreach(encoding BF16 Q8_0)
+        foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1")
+            list(GET case 0 name)
+            list(GET case 1 cards)
+            list(GET case 2 ranks)
+            set(test V2_Integration_CUDA_DeepSeekV41Placement_${name}_${encoding})
+            add_v2_test(${test}
+                COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Tiny/*KeepsEveryByte/${name}${encoding}
+                LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;ByteExact;Regression"
+                ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+                MPI_PROCS ${ranks} NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 180)
+            if(name MATCHES "^(OneCard|TwoCards)$")
+                set_tests_properties(${test} PROPERTIES FIXTURES_SETUP DeepSeekV41Logits${cards}${encoding})
+            else()
+                set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED DeepSeekV41Logits${cards}${encoding})
+            endif()
+        endforeach()
+    endforeach()
 endif()
 
 add_v2_test(V2_Unit_DeepSeekV4ImagePreprocess

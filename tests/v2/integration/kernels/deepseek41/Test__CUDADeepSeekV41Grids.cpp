@@ -128,7 +128,7 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
     for (int i = 0; i < G::ropeDim / 2; ++i) a.frequencies[i] = ropeFrequency(rope, i);
 
     // Streams and what the previous FFN left.
-    const auto trunk = f.normal(4u * G::hidden, 3), slots = f.normal(static_cast<std::size_t>(G::routes) * G::hidden), shared = f.normal(G::hidden), routeWeights = f.gain(G::routes),
+    const auto trunk = f.normal(4u * G::hidden, 3), slots = f.normal(static_cast<std::size_t>(G::routes) * G::hidden), shared = f.normal(G::hidden),
                embedding = f.normal(G::hidden), pre = f.gain(4), post = f.gain(4), comb = f.gain(16), normGain = f.gain(G::hidden);
     a.trunk = f.upload("trunk", trunk);
     a.mixer.pre = f.upload("pre", pre);
@@ -140,7 +140,6 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
     else
     {
         a.prologue.slots = f.upload("slots", slots);
-        a.prologue.routeWeights = f.upload("route_weights", routeWeights);
         a.prologue.shared = f.upload("shared", shared);
     }
     a.normalized = f.buffer<float>("normalized", G::hidden);
@@ -306,7 +305,7 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
         for (int d = 0; d < G::hidden; ++d)
         {
             volatile float sum = 0;
-            for (int r = 0; r < G::routes; ++r) { volatile float term = routeWeights[r] * slots[r * G::hidden + d]; sum = sum + term; }
+            for (int r = 0; r < G::routes; ++r) sum = sum + slots[r * G::hidden + d];
             block[d] = sum + shared[d];
         }
         written = writtenStreams(trunk, block, post, comb);
@@ -520,6 +519,7 @@ template <class G> void replayPostGrid(TensorType dense, unsigned seed)
     a.routeIds = f.buffer<float>("ids", G::routes);
     a.routeWeights = f.buffer<float>("weights", G::routes);
     a.experts = f.buffer<const void *>("selected", G::routes);
+    a.localRoutes = f.buffer<std::int32_t>("local_routes", 1 + G::routes);
     a.inputCodes = f.buffer<std::int8_t>("input_codes", G::hidden);
     a.inputScales = f.buffer<float>("input_scales", G::hidden / 32);
     a.activationCodes = f.buffer<std::int8_t>("activation_codes", static_cast<std::size_t>(G::routes) * G::expertWidth);
@@ -606,7 +606,11 @@ template <class G> void replayPostGrid(TensorType dense, unsigned seed)
     MoEExpertComputeStage stage(params);
     const CPUStageTestWorkspace workspace(stage, G::routes);
     ASSERT_TRUE(stage.execute(&context));
-    expectSame("routed experts (CPU bytes)", f.read("slots"), std::vector<float>(output->data(), output->data() + routes * hidden));
+    // The grid hands the outputs on with the weights of their routes, as the CPU service does.
+    std::vector<float> weighted(output->data(), output->data() + routes * hidden);
+    const auto ofRoute = f.read("weights");
+    for (std::size_t i = 0; i < weighted.size(); ++i) weighted[i] *= ofRoute[i / static_cast<std::size_t>(G::hidden)];
+    expectSame("routed experts (CPU bytes)", f.read("slots"), weighted);
     expectReplay(f, *program, before);
 }
 

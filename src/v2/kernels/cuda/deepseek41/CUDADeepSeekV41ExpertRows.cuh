@@ -335,7 +335,7 @@ __device__ __forceinline__ void expertGateUpTile(const PostGridArguments &a, con
     }
     __syncthreads();
 }
-/** @brief 128 adjacent outputs for the rows of one tile, not weighted; one block. */
+/** @brief 128 adjacent outputs for the rows of one tile, each multiplied by the weight of its route; one block. */
 template <class G>
 __device__ __forceinline__ void expertDownTile(const PostGridArguments &a, const ::llaminar2::cuda::moe::plan_body::AcquiredBank &held, const ExpertTile &tile, int column,
                                                ExpertTileScratch &scratch)
@@ -355,12 +355,14 @@ __device__ __forceinline__ void expertDownTile(const PostGridArguments &a, const
         {
             const int r = g * 16 + lane / 4 + half * 8;
             if (r >= tile.rows) continue;
-            float *const output = atRow(a.slots, a.routeOrder[tile.first + r], G::hidden) + column;
+            const int route = a.routeOrder[tile.first + r];
+            float *const output = atRow(a.slots, route, G::hidden) + column;
+            const float weight = a.routeWeights[route];
 #pragma unroll
             for (int j = 0; j < kExpertColumnGroups; ++j)
             {
                 const int c = (warp * kExpertColumnGroups + j) * 8 + 2 * (lane % 4);
-                if (c < columns) *reinterpret_cast<float2 *>(output + c) = {sum[g][j][2 * half], sum[g][j][2 * half + 1]};
+                if (c < columns) *reinterpret_cast<float2 *>(output + c) = {moe_weight_route_rn(weight, sum[g][j][2 * half]), moe_weight_route_rn(weight, sum[g][j][2 * half + 1])};
             }
         }
     __syncthreads();

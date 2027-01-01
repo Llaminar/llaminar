@@ -694,6 +694,7 @@ namespace llaminar2
         else
             resolveMTPStartupPolicy(config, model.memoryProfile());
         resolveModelCollectiveStartupPolicy(config, model.memoryProfile());
+        resolveModelPlacementStartupPolicy(config, model.memoryProfile());
         const auto geometry = model.executionModelConfig();
         bindOverlay(config, inventory, MoEExpertOverlayPlanInstallOrigin::UserDeclaredDomains,
             model.memoryProfile(), true);

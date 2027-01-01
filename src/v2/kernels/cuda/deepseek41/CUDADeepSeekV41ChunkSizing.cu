@@ -25,7 +25,7 @@ static_assert(sizeof(ChunkSizingImage) + IChunkSizing::kMaxLaunches * sizeof(cud
 __device__ __forceinline__ void sizeLaunch(cudaGraphDeviceNode_t node, const SizedLaunchImage &launch, int rows, int rowsAfter, bool first, int next)
 {
     const int live = launch.rows == SizedRows::Layer ? trailingRows(launch.inputLimit, rows, rowsAfter) : launch.rows == SizedRows::FirstWindow ? (first ? rows : 0) : next;
-    const int blocks = live > 0 ? launch.work.blocks(live) : 0;
+    const int blocks = live > 0 ? launch.work.blocks(live) : launch.work.least;
     auto status = cudaGraphKernelNodeSetEnabled(node, blocks > 0);
     if (status == cudaSuccess && blocks > 0) status = cudaGraphKernelNodeSetGridDim(node, dim3(static_cast<unsigned>(blocks)));
     // A launch with the size of an earlier chunk would compute other rows than this one has.

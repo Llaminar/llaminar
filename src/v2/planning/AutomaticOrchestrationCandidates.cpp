@@ -1335,7 +1335,7 @@ namespace llaminar2
         };
         for (const auto &pool : pools)
         {
-            if (pool.size() > 1u && (caps.single_participant_only || (caps.rocm_whole_model_only && usesROCm(pool)))) continue;
+            if (pool.size() > 1u && (caps.participants != ModelParticipants::Any || (caps.rocm_whole_model_only && usesROCm(pool)))) continue;
             const auto strategy = pool.size() == 1 ? OrchestrationStrategy::SingleDevice : OrchestrationStrategy::TensorParallel;
             if (!permitsPools(*policy, strategy, {pool})) continue;
             if (strategy == OrchestrationStrategy::TensorParallel &&
@@ -1392,7 +1392,7 @@ namespace llaminar2
         const bool pipelines = policy->allows(OrchestrationStrategy::PipelineParallel) &&
             caps.pipeline_parallel;
         const bool overlays =
-            routed_model && !caps.single_participant_only &&
+            routed_model && caps.participants == ModelParticipants::Any &&
             policy->allows(OrchestrationStrategy::ExpertOverlay);
         if (!pipelines && !overlays)
         {

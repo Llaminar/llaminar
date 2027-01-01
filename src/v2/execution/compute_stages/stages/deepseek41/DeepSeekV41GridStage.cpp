@@ -5,6 +5,7 @@
 #include "DeepSeekV41GridStage.h"
 
 #include "../../../../loaders/ModelLoader.h"
+#include "../../../../memory/BufferArena.h"
 #include "../../../../tensors/TensorKernels.h"
 #include "../../../../tensors/Tensors.h"
 #include "../../../../transfer/TransferEngine.h"
@@ -239,7 +240,6 @@ void DeepSeekV41GridStage::bindPrologue(int previousLayer)
     }
     bind(p.slots, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed, m.hidden), Access::Read, "route_outputs", ffn_.slots);
     bind(p.shared, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.hidden), Access::Read, "shared_output", ffn_.shared);
-    bind(p.routeWeights, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed), Access::Read, "route_weights", ffn_.routeWeights);
     bind(p.post, BufferId::DSV41_POST, kFP32, rows_, kStreams, Access::Read, "ffn_write_weights");
     bind(p.comb, BufferId::DSV41_COMB, kFP32, rows_, kStreams * kStreams, Access::Read, "ffn_stream_mixing");
 }
@@ -396,7 +396,6 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     const auto named = [&](const char *role) { return tensorName(layer, role); };
     auto &a = post_;
     identify(static_cast<std::uint64_t>(layer));
-    identify(static_cast<std::uint64_t>(operation.publishHistogram));
     const int limit = layer < m.lastKVSource() ? 0 : m.suffixInputs(layer + 1, m.contextLength);
     bindExtents(a.extents, limit, limit);
     a.normEps = m.normEps;
@@ -418,14 +417,18 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     bind(a.routeWeights, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed), Access::Write, "route_weights", ffn_.routeWeights);
     borrow(operation.runtime, "expert placement");
     a.runtime = operation.runtime;
-    a.publishHistogram = operation.publishHistogram;
     if (params_.chunk)
     {
         bind(a.expertRows, BufferId::DSV41_SCRATCH, kFP32, count(m.experts), count(deepseek41::expertRowWords(static_cast<int>(rows_))), Access::Private, "expert_rows", scratch_.expertRows);
         bind(a.expertFirst, BufferId::DSV41_SCRATCH, kFP32, 2, count(m.experts + 1), Access::Private, "expert_first", scratch_.expertFirst);
         bind(a.routeOrder, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertsUsed), Access::Private, "route_order", scratch_.routeOrder);
     }
-    else bind(a.experts, BufferId::DSV41_SCRATCH, kFP32, 1, 2 * count(m.expertsUsed), Access::Private, "selected_experts", scratch_.experts);
+    else
+    {
+        bind(a.experts, BufferId::DSV41_SCRATCH, kFP32, 1, 2 * count(m.expertsUsed), Access::Private, "selected_experts", scratch_.experts);
+        bind(a.localRoutes, BufferId::DSV41_SCRATCH, kFP32, 1, 1 + count(m.expertsUsed), Access::Private, "routes_of_this_card", scratch_.localRoutes);
+    }
+    if (operation.hosted) bindHostedExperts(*operation.hosted);
     bind(a.inputCodes, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.hidden) / 4, Access::Private, "expert_input_codes", scratch_.inputCodes);
     bind(a.inputScales, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.hidden) / 32, Access::Private, "expert_input_scales", scratch_.inputScales);
     bind(a.activationCodes, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertsUsed, m.expertIntermediate) / 4, Access::Private, "expert_activation_codes",
@@ -445,6 +448,28 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     bind(a.shared, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.hidden), Access::Write, "shared_output", ffn_.shared);
 }
 
+void DeepSeekV41GridStage::bindHostedExperts(const HostedTickets &tickets)
+{
+    bind(post_.hostedEntries, BufferId::DSV41_SCRATCH, kFP32, 1, 1, Access::Private, "returned_outputs", scratch_.hostedEntries);
+    auto dispatch = tickets.dispatch;
+    auto returned = tickets.returned;
+    require(dispatch.retained_hosted_dispatch && dispatch.ticket_storage && returned.canonical_route_ticket_storage && dispatch.device_id == device() && returned.device_id == device(),
+            "experts on the CPU need both tickets of this card");
+    // The grid reads and writes its own operands. The endpoints only look whether theirs are large enough and resident.
+    auto *const root = dynamic_cast<TensorBase *>(params_.arena->getTensor(BufferId::DSV41_FFN_OUTPUT));
+    dispatch.hidden = dynamic_cast<TensorBase *>(params_.arena->getTensor(BufferId::NORMALIZED));
+    dispatch.routing_indices = dispatch.routing_weights = returned.output = root;
+    for (const void *owner : {static_cast<const void *>(dispatch.ticket_storage.get()), static_cast<const void *>(returned.canonical_route_ticket_storage.get())})
+        identify(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(owner)));
+    outbound_ = std::make_unique<MoEOverlayTicketPublishStage>(std::move(dispatch));
+    inbound_ = std::make_unique<MoEOverlayTicketConsumeStage>(std::move(returned));
+}
+
+bool DeepSeekV41GridStage::prepareGraphLaunch(IDeviceContext *context, void *stream)
+{
+    return (!outbound_ || outbound_->prepareGraphLaunch(context, stream)) && DeepSeekV41DeviceStage::prepareGraphLaunch(context, stream);
+}
+
 void DeepSeekV41GridStage::prepareLaunch()
 {
     const bool post = std::holds_alternative<PostAttention>(params_.operation);
@@ -454,6 +479,7 @@ void DeepSeekV41GridStage::prepareLaunch()
         extents.rowsAfter = params_.chunk->binding().requestRows ? chunk_words_ + DeepSeekV41ChunkWords::kRowsAfter : nullptr;
         extents.blocks = chunk_words_ + DeepSeekV41ChunkWords::kBlocks + role_;
     }
+    if (outbound_) post_.hosted = {outbound_->boundNativeHostedDispatch(), inbound_->boundCanonicalRouteTicket()};
     program_ = post ? deepseek41::preparePostGrid(device(), geometry_, post_) : deepseek41::preparePreGrid(device(), geometry_, pre_);
     if (params_.chunk) params_.chunk->sizing(device(), chunk_words_).seal(role_, deepseek41::SizedRows::Layer, extents.inputLimit, program_->work());
 }

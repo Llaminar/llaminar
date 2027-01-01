@@ -11,6 +11,7 @@
 #include "DeepSeekV41Schema.h"
 #include "../ModelCapabilities.h"
 #include "../../execution/compute_stages/stages/MoEExpertComputeStage.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4HostedPostSchedule.h"
 #include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41EngramExchangeStage.h"
 #include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41GridStage.h"
 #include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41PreAttentionStage.h"
@@ -35,6 +36,7 @@ namespace llaminar2
 {
 namespace
 {
+constexpr const char *kFrontierNode = "sequence_frontier";
 std::string prefixOf(int layer) { return "layer" + std::to_string(layer) + "_"; }
 [[noreturn]] void refusePartialLayers()
 {
@@ -79,8 +81,8 @@ DeepSeekV41Graph::DeepSeekV41Graph(const GraphConfig &config, std::shared_ptr<IM
     if (!c.deepseek_v41) throw std::invalid_argument("DeepSeek-V4.1 graph requires an authenticated deepseek41 GGUF configuration");
     if (!c.default_device.is_cpu() && !c.default_device.is_cuda())
         throw std::invalid_argument(std::string(caps.unsupported_backend_message));
-    if ((c.tp_config && c.tp_config->worldSize() > 1) || c.pp_layer_offset != 0 || c.n_layers != c.deepseek_v41->layers || c.moe.routed_expert_plan)
-        throw std::invalid_argument(std::string(caps.single_participant_message));
+    if ((c.tp_config && c.tp_config->worldSize() > 1) || c.pp_layer_offset != 0 || c.n_layers != c.deepseek_v41->layers)
+        throw std::invalid_argument(std::string(caps.participants_message));
 }
 
 DeepSeekV41Graph::~DeepSeekV41Graph() = default;
@@ -127,6 +129,10 @@ MoERoutedModelPolicy DeepSeekV41Graph::makeMoEPolicy()
 {
     MoERoutedModelPolicy policy;
     policy.architecture_name = "deepseek41";
+    // Returned outputs join the slots of the card's experts, so they travel in the numbers in which the card computes.
+    policy.prefill_return_wire = MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+    policy.hosted_dispatch_family_topology = [this](DeviceId device) { return hostedExperts(device); };
+    policy.hosted_dispatch_topology_for_forward = [this](DeviceId device) { return declaresWorkspaceOnly() ? std::nullopt : hostedExperts(device); };
     policy.allow_ungated_shared_expert = true;
     policy.configure_router = [this](MoERoutingStage::Params &route, int, const LayerWeights &layer) {
         route.scoring_function = MoERouterScoringPolicy::Function::SqrtSoftplus;
@@ -216,6 +222,21 @@ ParticipantForwardHooks DeepSeekV41Graph::makeForwardHooks()
         hooks.add_model_layer_input = [this](ComputeGraph &graph, const ForwardInput &input, int layer, DeviceId device, const std::string &dependency,
                                              ParticipantModelInvocationPrefix &) { return addEngramExchange(graph, input, layer, device, dependency); };
     return hooks;
+}
+
+bool DeepSeekV41Graph::declaresWorkspaceOnly() const
+{
+    const auto *const input = core_.activeForwardInputConstruction();
+    return !input || !executableForwardSubmissionIntent(input->graph_submission_intent);
+}
+
+std::optional<MoEOverlayHostedDispatchTopology> DeepSeekV41Graph::hostedExperts(DeviceId device) const
+{
+    const auto &moe = core_.config().moe;
+    if (!device.is_cuda() || !moe.routed_expert_plan || !moe.overlay_mpi_ctx) return std::nullopt;
+    auto topology = MoEOverlayHostedDispatchTopology::forRank(*moe.routed_expert_plan, moe.overlay_mpi_ctx->rank());
+    if (topology && topology->source != device) return std::nullopt;
+    return topology;
 }
 
 DeepSeekV41ArenaProgram DeepSeekV41Graph::arenaProgram() const
@@ -332,7 +353,12 @@ ComputeGraph DeepSeekV41Graph::buildForwardGraph(const ForwardInput &input, Forw
 ComputeGraph DeepSeekV41Graph::buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output)
 {
     // A chunk with prompt rows behind it has no row for the head.
-    if (input.prompt_rows_after > 0) return core_.buildPartialForwardGraph(input, output, 0, core_.numLayers(), true, false, makeForwardHooks());
+    if (input.prompt_rows_after > 0)
+    {
+        auto graph = core_.buildPartialForwardGraph(input, output, 0, core_.numLayers(), true, false, makeForwardHooks());
+        if (graph.getNode(kFrontierNode)) core_.sealInferenceTransactionGraph(graph, kFrontierNode);
+        return graph;
+    }
     return core_.buildFullForwardGraph(input, output, makeForwardHooks());
 }
 
@@ -352,13 +378,10 @@ ComputeGraph DeepSeekV41Graph::buildAttentionGraph(const LayerWeights &layer, Ac
         const std::string grid = prefixOf(layer_idx) + "pre_attention";
         graph.addNode(grid, gridStage(core_, chunk_, device, DeepSeekV41GridStage::PreAttention{
             .layer = layer_idx, .norm = layer.attn_norm, .weights = preparedWeights(core_, layer_idx, device)}), device);
+        // No grid behind the last attention reads or stores state by position.
         if (kv_cache && layer_idx + 1 == core_.numLayers())
-        {
-            // No later grid reads or stores state by position.
-            graph.addNode("sequence_frontier", std::make_unique<DeepSeekV41SequenceFrontierStage>(DeepSeekV41SequenceFrontierStage::Params{
-                .device = device, .cache = kv_cache, .layer = layer_idx, .rows = sequence_lengths_device, .capacity = seq_len}), device);
-            graph.addDependency("sequence_frontier", grid);
-        }
+            frontier_ = std::make_unique<DeepSeekV41SequenceFrontierStage>(DeepSeekV41SequenceFrontierStage::Params{
+                .device = device, .cache = kv_cache, .layer = layer_idx, .rows = sequence_lengths_device, .capacity = seq_len});
         return graph;
     }
     const auto rows = rowsOf(layer_idx, seq_len);
@@ -377,25 +400,68 @@ ComputeGraph DeepSeekV41Graph::buildFFNGraph(const LayerWeights &layer, Activati
 {
     if (device.is_gpu())
     {
-        // The shared service publishes the layer's placement table; its own stages are not used.
-        const auto declared = moe_.buildFFNGraph(layer, buffers, layer_idx, seq_len, batch_size, device, stream, sequence_lengths_device, positions_device);
+        // The shared service publishes the layer's placement table and its tickets with other participants; the grid replaces its GPU stages.
+        auto declared = moe_.buildFFNGraph(layer, buffers, layer_idx, seq_len, batch_size, device, stream, sequence_lengths_device, positions_device);
         DeviceMoELayerRuntime *placement = nullptr;
         for (const auto &node : declared.getExecutionOrder())
             if (const auto *experts = dynamic_cast<const MoEExpertComputeStage *>(declared.getNode(node)->stage.get()); experts && experts->declaration().moe_runtime_table)
                 placement = experts->declaration().moe_runtime_table->deviceLayerState(layer_idx);
         if (!placement) throw std::invalid_argument("DeepSeek-V4.1 layer " + std::to_string(layer_idx) + " has no expert placement table on its card");
         const auto bindings = core_.layerWeightBindingsForGraph(layer_idx);
-        ComputeGraph graph;
-        graph.addNode(prefixOf(layer_idx) + "post_attention", gridStage(core_, chunk_, device, DeepSeekV41GridStage::PostAttention{
+        DeepSeekV41GridStage::PostAttention post{
             .layer = layer_idx, .norm = layer.ffn_norm, .mixer = preparedWeights(core_, layer_idx, device).hc_ffn,
             .router = preparedMatrix(core_, bindings.moe_gate, device), .sharedGate = preparedMatrix(core_, bindings.shared_expert_gate, device),
             .sharedUp = preparedMatrix(core_, bindings.shared_expert_up, device), .sharedDown = preparedMatrix(core_, bindings.shared_expert_down, device),
-            .routerBias = layer.deepseek_v41.router_bias, .runtime = placement}), device);
+            .routerBias = layer.deepseek_v41.router_bias, .runtime = placement};
+        ComputeGraph graph;
+        if (!declaresWorkspaceOnly() && hostedExperts(device)) graph = contractHostedLayer(std::move(declared), std::move(post), device);
+        else
+        {
+            const auto grid = prefixOf(layer_idx) + "post_attention";
+            graph.addNode(grid, gridStage(core_, chunk_, device, std::move(post)), device);
+            graph.setTerminalNode(grid);
+        }
+        if (frontier_)
+        {
+            // A graph with a CPU beside it must end on the card, also when it has no vocabulary head.
+            const auto last = graph.terminalNode();
+            graph.addNode(kFrontierNode, std::move(frontier_), device);
+            graph.addDependency(kFrontierNode, last);
+            graph.setTerminalNode(kFrontierNode);
+        }
         return graph;
     }
     const int rows = rowsOf(layer_idx, seq_len).queries;
     if (rows == 0) return {};
     return moe_.buildFFNGraph(layer, buffers, layer_idx, rows, batch_size, device, stream, sequence_lengths_device, positions_device);
+}
+
+ComputeGraph DeepSeekV41Graph::contractHostedLayer(ComputeGraph declared, DeepSeekV41GridStage::PostAttention post, DeviceId device)
+{
+    const GraphComposer nodes(declared);
+    std::vector<GraphNodeRef> members;
+    std::optional<GraphNodeRef> dispatch, returned, cut;
+    for (const auto &name : declared.getExecutionOrder())
+    {
+        const auto *const node = declared.getNode(name);
+        if (node->device != device) continue;
+        const auto reference = members.emplace_back(nodes.ref(name));
+        const auto *const outgoing = dynamic_cast<const MoEOverlayTicketPublishStage *>(node->stage.get());
+        const auto *const incoming = dynamic_cast<const MoEOverlayTicketConsumeStage *>(node->stage.get());
+        if ((outgoing && dispatch) || (incoming && returned)) throw std::invalid_argument("DeepSeek-V4.1: one CPU of a rank holds the experts that the rank keeps in memory");
+        if (outgoing) dispatch = reference;
+        if (incoming) returned = reference;
+        if (node->heterogeneous_ticket_unit_contract) cut = reference;
+    }
+    if (!dispatch || !returned || !cut) throw std::logic_error("DeepSeek-V4.1: a layer with experts on the CPU has no complete pair of tickets");
+    post.hosted = DeepSeekV41GridStage::HostedTickets{
+        .dispatch = dynamic_cast<const MoEOverlayTicketPublishStage &>(*declared.getNode(dispatch->name())->stage).params(),
+        .returned = dynamic_cast<const MoEOverlayTicketConsumeStage &>(*declared.getNode(returned->name())->stage).params()};
+    auto service = deepseek4::bindOriginalHostedPostSchedule(declared, *dispatch, *returned, *cut);
+    const auto terminal = nodes.ref(declared.terminalNode());
+    (void)lowerHostedMegakernelRegion(declared, {.members = std::move(members), .terminal = terminal, .replacement = gridStage(core_, chunk_, device, std::move(post))},
+                                      std::move(service));
+    return declared;
 }
 
 void DeepSeekV41Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)

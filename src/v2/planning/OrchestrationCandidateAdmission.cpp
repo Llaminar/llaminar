@@ -207,6 +207,7 @@ namespace llaminar2
                 preparation->requireMTP();
         }
         resolveModelCollectiveStartupPolicy(candidate.config, profile);
+        resolveModelPlacementStartupPolicy(candidate.config, profile);
         const auto &inventory = candidate.membership.inventory();
         const auto &weight_load = preparation->weightLoadGeometry();
 

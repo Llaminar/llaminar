@@ -40,7 +40,7 @@ PreGridArguments reuse()
     PreGridArguments a;
     a.extents = {.position = somewhere<std::int32_t>(), .capacity = 1};
     a.kind = PreGridKind::Reuse;
-    a.prologue = {.slots = f, .routeWeights = f, .shared = f, .post = f, .comb = f};
+    a.prologue = {.slots = f, .shared = f, .post = f, .comb = f};
     a.trunk = a.normalized = a.kv = a.queryLow = a.query = a.attentionWeights = a.attended = a.outputLow = a.output = f;
     a.normGain = a.kvGain = a.queryGain = a.sinks = f;
     a.mixer = mixer();
@@ -86,6 +86,7 @@ PostGridArguments post()
     a.router = a.sharedGate = a.sharedUp = a.sharedDown = matrix();
     a.runtime = somewhere<DeviceMoELayerRuntime>();
     a.experts = somewhere<const void *>();
+    a.localRoutes = somewhere<std::int32_t>();
     a.inputCodes = a.activationCodes = somewhere<std::int8_t>();
     return a;
 }
@@ -172,6 +173,8 @@ TEST(DeepSeekV41GridAdmission, PostGridNamesWhatItMisses)
     refused([](auto &a) { a.routeScale = 0; }, "route scale and operand limits are invalid");
     refused([](auto &a) { a.extents.inputLimit = 4; a.extents.queryLimit = 3; }, "reads and writes the same rows");
     refused([](auto &a) { a.attention = nullptr; }, "attention output is not bound");
+    refused([](auto &a) { a.localRoutes = nullptr; }, "routes of this card is not bound");
+    refused([](auto &a) { a.hosted.dispatch.consumer_count = 1; }, "the tickets of the experts on the CPU are incomplete");
 }
 
 /** @brief A chunk needs scratch for whole passes and the sets of an expert's rows instead of the counters and descriptors of a decode step. */
@@ -201,8 +204,6 @@ TEST(DeepSeekV41GridAdmission, ChunksNameWhatTheyMiss)
     ffn.expertRows = somewhere<std::uint32_t>();
     ffn.expertFirst = ffn.routeOrder = somewhere<std::int32_t>();
     EXPECT_EQ(refusal([&] { admitPostGrid(ffn); }), "");
-    ffn.publishHistogram = true;
-    EXPECT_REFUSED("does not count its routes", admitPostGrid(ffn));
 }
 
 /** @brief A launch grows with its rows up to what the card keeps resident, and has no block without rows. */

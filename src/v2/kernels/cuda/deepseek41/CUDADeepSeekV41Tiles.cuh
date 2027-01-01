@@ -532,7 +532,7 @@ __device__ __forceinline__ GridMixer mixerRow(const GridMixer &m, int row)
 }
 
 /** @brief The live rows of this launch. A decode grid has one row; its launch is not submitted without it. */
-template <bool Chunk> __device__ __forceinline__ LiveSpan liveSpan(const LiveExtents &extents)
+template <bool Chunk> __device__ __forceinline__ LiveSpan liveSpan(const LiveExtents &extents, bool mayBeEmpty = false)
 {
     LiveSpan s;
     s.first = *extents.position;
@@ -543,7 +543,7 @@ template <bool Chunk> __device__ __forceinline__ LiveSpan liveSpan(const LiveExt
         s.inputs = trailingRows(extents.inputLimit, s.rows, after);
         s.queries = trailingRows(extents.queryLimit, s.rows, after);
         // The control launch switches a grid without inputs off.
-        if (s.rows <= 0 || s.rows > extents.capacity || after < 0 || s.inputs <= 0 || s.queries > s.inputs) __trap();
+        if (s.rows <= 0 || s.rows > extents.capacity || after < 0 || s.inputs < (mayBeEmpty ? 0 : 1) || s.queries > s.inputs) __trap();
         if (extents.blocks && blockIdx.x == 0 && threadIdx.x == 0) *extents.blocks = static_cast<std::int32_t>(gridDim.x);
     }
     if (s.first < 0) __trap();

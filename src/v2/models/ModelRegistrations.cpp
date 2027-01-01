@@ -65,7 +65,8 @@ namespace llaminar2
         // DeepSeek-V4.1 (single-pass hyper-connections, compressed KV and shortlists shared between layers, Engram)
         GraphBuilderRegistry::registerFactory(std::string(kDeepSeekV41Architecture),
                                               [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
-                                              { return std::make_shared<DeepSeekV41Graph>(cfg, std::move(mpi)); });
+                                              { return std::make_shared<DeepSeekV41Graph>(cfg, std::move(mpi)); },
+                                              &DeviceMoEArrivalForwardDeclaration::declare);
         SchemaFactoryRegistry::registerFactory(std::string(kDeepSeekV41Architecture),
                                                [] { return std::make_unique<DeepSeekV41SchemaFactory>(); });
         GraphConfigBuilderRegistry::registerFactory(std::string(kDeepSeekV41Architecture),

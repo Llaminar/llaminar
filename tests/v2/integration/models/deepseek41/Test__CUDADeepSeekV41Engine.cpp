@@ -306,10 +306,10 @@ TEST_P(CUDADeepSeekV41Stages, EveryRowMatchesTheCPUEngine)
                     if (ffn)
                     {
                         const auto prefix = "deepseek41_post_grid_L" + std::to_string(l) + "/";
-                        const float *const shared = at(prefix + "shared_output"), *const weights = at(prefix + "route_weights"), *const slots = at(prefix + "route_outputs");
+                        const float *const shared = at(prefix + "shared_output"), *const slots = at(prefix + "route_outputs");
                         block.assign(shared, shared + expected.columns);
                         for (std::size_t r = 0; r < card.at(prefix + "route_weights").columns; ++r)
-                            for (std::size_t d = 0; d < block.size(); ++d) block[d] += weights[r] * slots[r * block.size() + d];
+                            for (std::size_t d = 0; d < block.size(); ++d) block[d] += slots[r * block.size() + d];
                     }
                     else ASSERT_GE(card.at(stage.gpu).columns, expected.columns) << stage.gpu;
                     if (compare(expected.trailing(1), ffn ? block.data() : at(stage.gpu), expected.columns, "row " + std::to_string(first + row))) continue;

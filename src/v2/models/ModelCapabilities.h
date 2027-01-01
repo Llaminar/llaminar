@@ -103,6 +103,13 @@ enum class ModelCUDABuildRequirement : std::uint8_t
     DeepSeekV4HopperSplit, ///< Capability 9.0 requires the sm_90a members (LLAMINAR_CUDA_DSV4_HOPPER_SPLIT).
 };
 
+/** @brief Sets of participants that one model graph can run on. */
+enum class ModelParticipants : std::uint8_t
+{
+    Any,               ///< Every topology that the shared placement services resolve.
+    CardWithCPUExperts, ///< One participant computes the dense layers. Beside a CUDA card, CPUs of its host may hold whole routed experts.
+};
+
 /** @brief Capabilities of one model architecture. */
 struct ModelCapabilities
 {
@@ -134,13 +141,12 @@ struct ModelCapabilities
     bool rocm_whole_model_only = false;
     /** @brief Admission diagnostic for a ROCm participant beside any other one. */
     std::string_view rocm_whole_model_message{};
-    /**
-     * @brief One participant computes the whole model, experts included, for one request at a time.
-     * Tensor and pipeline splits, expert tiers and several requests are rejected at admission.
-     */
-    bool single_participant_only = false;
-    /** @brief Admission diagnostic for a second participant of any kind. */
-    std::string_view single_participant_message{};
+    /** @brief Participants among which the graph can divide the model. */
+    ModelParticipants participants = ModelParticipants::Any;
+    /** @brief Admission diagnostic for any other set of participants. */
+    std::string_view participants_message{};
+    /** @brief Whether one server or session may hold several requests. */
+    bool several_requests = true;
     /** @brief Admission diagnostic for a second concurrent request. */
     std::string_view single_request_message{};
     /** @brief Whether attention state can be archived for the prefix cache. */
@@ -168,6 +174,10 @@ struct ModelCapabilities
     bool routed_expert_ssd_storage = true;
     /** @brief Admission diagnostic for SSD-backed routed experts. */
     std::string_view routed_expert_storage_message{};
+    /** @brief Whether a routed expert may be cut into shards, and whether experts may move between participants while the model serves. */
+    bool sharded_routed_experts = true, moving_routed_experts = true;
+    /** @brief Admission diagnostics for the two. */
+    std::string_view sharded_routed_experts_message{}, moving_routed_experts_message{};
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -291,12 +301,17 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.attention_state = AttentionStateOwner::ModelBanks;
         caps.compute = {.cpu = true, .cuda = true, .rocm = false};
         caps.unsupported_backend_message = "DeepSeek V4.1: the CPU and CUDA backends are implemented; ROCm is not";
-        caps.single_participant_only = true;
-        caps.single_participant_message = "DeepSeek V4.1: one CPU or one CUDA card runs the whole model; tensor parallelism, "
-                                          "pipeline parallelism and expert tiers are not implemented";
+        caps.participants = ModelParticipants::CardWithCPUExperts;
+        caps.participants_message = "DeepSeek V4.1: one CPU or one CUDA card computes the dense layers, and CPUs of the same host may hold whole "
+                                    "routed experts beside the card (--expert-tier); other splits are not implemented";
+        caps.sharded_routed_experts = false;
+        caps.sharded_routed_experts_message = "DeepSeek V4.1: every routed expert stays whole; remove tensor-sharded expert computation";
+        caps.moving_routed_experts = false;
+        caps.moving_routed_experts_message = "DeepSeek V4.1: routed experts stay where they were loaded; add --moe-residency-maintenance off";
+        caps.several_requests = false;
         caps.single_request_message = "DeepSeek V4.1: one request at a time; --parallel above 1 is not implemented";
         caps.pipeline_parallel = false;
-        caps.pipeline_parallel_message = caps.single_participant_message;
+        caps.pipeline_parallel_message = "DeepSeek V4.1: pipeline parallelism is not implemented";
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV41;
         caps.prefix_archive = false;
         caps.prefix_archive_message = "DeepSeek V4.1: the prefix cache is not implemented; add --no-prefix-cache";

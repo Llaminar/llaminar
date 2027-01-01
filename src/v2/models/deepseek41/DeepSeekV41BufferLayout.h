@@ -49,7 +49,7 @@ struct DeepSeekV41GridScratch
     std::size_t windowKV = 0, compressorKV = 0, compressorScore = 0, latent = 0, indexKey = 0, queryRank = 0, query = 0, indexQuery = 0, indexWeights = 0,
                 scores = 0, blockScores = 0, attentionWeights = 0, attended = 0, outputLow = 0;
     // Post grid.
-    std::size_t routerLogits = 0, experts = 0, expertRows = 0, expertFirst = 0, routeOrder = 0, inputCodes = 0, inputScales = 0, activationCodes = 0, activationScales = 0,
+    std::size_t routerLogits = 0, experts = 0, localRoutes = 0, hostedEntries = 0, expertRows = 0, expertFirst = 0, routeOrder = 0, inputCodes = 0, inputScales = 0, activationCodes = 0, activationScales = 0,
                 sharedGate = 0, sharedUp = 0;
     std::size_t words = 0; ///< Extent of the whole root.
     /** @throws std::invalid_argument for non-positive rows; std::overflow_error for unrepresentable extents. */

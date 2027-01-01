@@ -16,6 +16,7 @@
 
 #include "DeepSeekV41Kernels.h"
 #include "backends/DeviceId.h"
+#include "execution/moe/MoEOverlayHostedDispatchRows.h"
 #include "tensors/TensorType.h"
 
 #include <cstddef>
@@ -136,12 +137,13 @@ struct LaunchWork
     int denseTiles = 0; ///< Tiles that share the weights among @c denseRows rows.
     int denseRows = 1;
     int rowTiles = 0;   ///< Tiles that every row has for itself.
+    int least = 0;      ///< Blocks that run without any live row, because a CPU waits for the packet of every layer.
     int resident = 0;   ///< Blocks that fit the card at once.
     DSV4_HD constexpr int blocks(int liveRows) const noexcept
     {
         const std::int64_t dense = static_cast<std::int64_t>((liveRows + denseRows - 1) / denseRows) * denseTiles, own = static_cast<std::int64_t>(liveRows) * rowTiles,
                            work = dense > own ? dense : own;
-        return static_cast<int>(work < resident ? work : resident);
+        return static_cast<int>(work < least ? least : work < resident ? work : resident);
     }
 };
 
@@ -149,8 +151,7 @@ struct LaunchWork
 struct StreamPrologue
 {
     const float *embedding = nullptr;    ///< [rows, hidden] First layer: the row goes into every stream and the first read takes the first stream.
-    const float *slots = nullptr;        ///< [rows, routes, hidden] Other layers: expert outputs in route order, not yet weighted.
-    const float *routeWeights = nullptr; ///< [rows, routes].
+    const float *slots = nullptr;        ///< [rows, routes, hidden] Other layers: weighted expert outputs in route order.
     const float *shared = nullptr;       ///< [rows, hidden].
     const float *post = nullptr, *comb = nullptr; ///< [rows, 4], [rows, 4, 4] write weights of the previous FFN.
 };
@@ -236,6 +237,17 @@ struct PreGridArguments
     float *outputLow = nullptr, *output = nullptr; ///< [rows, groups * outputRank], [rows, hidden]; the latter is this participant's partial attention output.
 };
 
+/**
+ * @brief Tickets of the routed experts that a CPU of this rank computes, as the ExpertOverlay service bound them.
+ * @details The grid writes the packet from its own operands, so the sources that the tickets name are not read.
+ */
+struct HostedExperts
+{
+    MoEOverlayHostedDispatchPackLaunch dispatch;
+    MoEOverlayCanonicalRouteTicketConsumeLaunch returned;
+    DSV4_HD explicit constexpr operator bool() const noexcept { return dispatch.consumer_count != 0; }
+};
+
 /** @brief Every operand of one post grid. All pointers are device addresses. */
 struct PostGridArguments
 {
@@ -255,16 +267,18 @@ struct PostGridArguments
     float *routerLogits = nullptr;               ///< [rows, experts].
     float *routeIds = nullptr, *routeWeights = nullptr; ///< [rows, routes]; ids are FP32 as in every router of the engine.
     DeviceMoELayerRuntime *runtime = nullptr;    ///< Placement table that names the matrices of every expert on this card.
-    bool publishHistogram = false;
-    // Which rows an expert computes. A decode grid keeps the descriptor of each route instead.
-    const void **experts = nullptr;              ///< [routes] descriptor of each selected expert; decode only.
+    HostedExperts hosted;                        ///< Without it, this card holds every expert.
+    std::int32_t *hostedEntries = nullptr;       ///< [1] outputs that the CPU returned.
+    // Which rows an expert computes. A decode grid lists the routes of its row that this card computes instead.
+    const void **experts = nullptr;              ///< [routes] descriptor by place in the list; decode only.
+    std::int32_t *localRoutes = nullptr;         ///< [1 + routes] their number, then the route of each place; decode only.
     std::uint32_t *expertRows = nullptr;         ///< [experts, expertRowWords(rows)] bit r is set when row r takes the expert.
     std::int32_t *expertFirst = nullptr;         ///< [2, experts + 1] first entry and first tile of every expert in the order below.
     std::int32_t *routeOrder = nullptr;          ///< [rows * routes] row * routes + route, by expert, then row.
     // Experts. Activations lie in the order above; in decode this is the route.
     std::int8_t *inputCodes = nullptr, *activationCodes = nullptr; ///< [rows, hidden], [rows * routes, expertWidth].
     float *inputScales = nullptr, *activationScales = nullptr;     ///< One per 32 codes.
-    float *slots = nullptr;                      ///< [rows, routes, hidden] unweighted outputs.
+    float *slots = nullptr;                      ///< [rows, routes, hidden] outputs, multiplied by the weights of their routes.
     float routedLimit = 0, sharedLimit = 0;      ///< SwiGLU operand limits, 0 for none.
     GridMatrix sharedGate, sharedUp, sharedDown;
     float *sharedGateRow = nullptr, *sharedUpRow = nullptr, *shared = nullptr; ///< [rows, expertWidth] twice, [rows, hidden].

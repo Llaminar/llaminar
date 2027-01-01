@@ -27,6 +27,7 @@
 
 #include "planning/PlanningObservedResource.h"
 #include "MoEOverlayLocalCapacityPlanner.h"
+#include "planning/ImmutableRowTableDescription.h"
 #include "MoEIntermediateShardStaticGraphAdmission.h"
 #include "MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4GroupedRoutedSource.h"
@@ -1175,12 +1176,11 @@ namespace llaminar2
                     config.ngram_fixed_head_pipeline = fixed_ple_pipeline;
                 }
             }
-            if(profile.flash_next)
+            if(const auto table=immutableRowTableDescription(profile))
             {
-                const auto layer=static_cast<int>(profile.flash_next->ple_decoder_layer);
                 for(auto &config:configs)
                     if(config.execution_role==DeviceExecutionMemoryRole::ContinuationGraph&&
-                        config.first_layer<=layer&&(config.last_layer<0||config.last_layer>=layer))
+                        table->readersIn(config.first_layer,config.last_layer<0?std::numeric_limits<int>::max():config.last_layer))
                     {
                         config.ngram_tp_topology=ngram_topology;
                         config.ngram_execution_policy=rank_plan.runtime.ngram_table_policy;

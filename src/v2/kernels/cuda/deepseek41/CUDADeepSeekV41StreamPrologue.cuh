@@ -1,6 +1,6 @@
 /**
  * @file CUDADeepSeekV41StreamPrologue.cuh
- * @brief First wave of every pre grid: spread the embedding, or weight, fold and write the previous FFN.
+ * @brief First wave of every pre grid: spread the embedding, or fold and write the previous FFN.
  */
 #pragma once
 
@@ -8,7 +8,7 @@
 
 namespace llaminar2::deepseek41::cuda_grid
 {
-/** @brief The whole grid takes part. Routes are weighted once and added in route order, as in every expert fold of the engine. */
+/** @brief The whole grid takes part. Weighted routes are added in route order, as in every expert fold of the engine. */
 template <class G> __device__ __forceinline__ void streamPrologueWave(const RowRange &rows, const StreamPrologue &p, float *trunk, float *pre)
 {
     if (p.embedding)
@@ -25,10 +25,10 @@ template <class G> __device__ __forceinline__ void streamPrologueWave(const RowR
         return;
     }
     writeStreamsWave<G::hidden>(rows, trunk, p.post, p.comb, [&](int row, int c) {
-        const float *const weights = atRow(p.routeWeights, row, G::routes), *const slots = atRow(p.slots, row, G::routes * G::hidden);
+        const float *const slots = atRow(p.slots, row, G::routes * G::hidden);
         float routed = 0;
 #pragma unroll
-        for (int r = 0; r < G::routes; ++r) routed = moe_accumulate_rn(routed, moe_weight_route_rn(weights[r], slots[r * G::hidden + c]));
+        for (int r = 0; r < G::routes; ++r) routed = moe_accumulate_rn(routed, slots[r * G::hidden + c]);
         return __fadd_rn(routed, atRow(p.shared, row, G::hidden)[c]);
     });
 }

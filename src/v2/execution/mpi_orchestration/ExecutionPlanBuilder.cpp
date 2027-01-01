@@ -232,6 +232,24 @@ namespace llaminar2
          * Other architectures, unauthenticated/absent sources, distributed cliques
          * and explicit choices retain their own policies. No model path or filename participates.
          */
+        /** @return Whether one participant computes the dense layers and, beside a CUDA card, only CPUs hold routed experts. */
+        bool isCardWithCPUExperts(const std::vector<RankExecutionPlan> &plans, const MoERoutedExpertPlacementPlan *experts)
+        {
+            if (!experts || !experts->enabled)
+                return plans.size() == 1u && plans.front().local_tp_devices.size() <= 1u && plans.front().local_pp_devices.empty() && plans.front().my_domains.empty();
+            const auto domain = std::ranges::find(experts->domains, experts->continuation_domain, &RoutedExpertDomain::name);
+            if (domain == experts->domains.end() || domain->participants.size() != 1u ||
+                (!experts->shared_expert_domain.empty() && experts->shared_expert_domain != domain->name) ||
+                (!experts->base_model_domain.empty() && experts->base_model_domain != domain->name))
+                return false;
+            return experts->domains.size() == 1u ||
+                   (domain->participants.front().device_type == DeviceType::CUDA && std::ranges::all_of(experts->domains, [&](const RoutedExpertDomain &other) {
+                       return &other == &*domain || std::ranges::all_of(other.participants, [&](const GlobalDeviceAddress &member) {
+                                  return member.isCPU() && member.sameHost(domain->participants.front());
+                              });
+                   }));
+        }
+
         /** @brief Return true when a domain owns >=2 distinct homogeneous local GPUs on one rank. */
         bool isDistinctLocalGPUDomain(
             const std::vector<GlobalDeviceAddress> &devices,
@@ -544,10 +562,6 @@ namespace llaminar2
                 return !caps.compute.admits(device.device_type);
             }))
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
-        if (caps.automatic_row_table_in_ram)
-            for (auto &plan : plans)
-                if (auto &storage = plan.runtime.ngram_table_policy.storage; storage == ImmutableRowStoragePreference::Automatic)
-                    storage = ImmutableRowStoragePreference::RAM;
         for (const auto &plan : plans)
         {
             const auto storage = plan.runtime.ngram_table_policy.storage;
@@ -557,17 +571,9 @@ namespace llaminar2
                 throw std::invalid_argument(std::string(caps.routed_expert_storage_message));
         }
         if (!caps.prefix_archive && config.prefix_cache.enabled) throw std::invalid_argument(std::string(caps.prefix_archive_message));
-        if (caps.single_participant_only)
-        {
-            std::optional<GlobalDeviceAddress> first;
-            const bool second = any_device([&](const GlobalDeviceAddress &device) {
-                if (!first) first = device;
-                return device.device_type != first->device_type || device.device_ordinal != first->device_ordinal ||
-                    (device.hasValidNuma() && first->hasValidNuma() && device.numa_node != first->numa_node);
-            });
-            if (plans.size() != 1u || second) throw std::invalid_argument(std::string(caps.single_participant_message));
-            if (config.batch_size != 1 || config.parallel > 1) throw std::invalid_argument(std::string(caps.single_request_message));
-        }
+        if (caps.participants == ModelParticipants::CardWithCPUExperts && !isCardWithCPUExperts(plans, config.moe_routed_expert_plan.get()))
+            throw std::invalid_argument(std::string(caps.participants_message));
+        if (!caps.several_requests && (config.batch_size != 1 || config.parallel > 1)) throw std::invalid_argument(std::string(caps.single_request_message));
         if (caps.rocm_whole_model_only)
         {
             std::optional<GlobalDeviceAddress> rocm;

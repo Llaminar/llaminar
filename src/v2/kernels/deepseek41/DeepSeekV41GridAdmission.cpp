@@ -111,10 +111,10 @@ void admitPreGrid(const PreGridArguments &a)
     if (p.embedding)
     {
         require({{"embedding", p.embedding}}, 4);
-        if (p.slots || p.shared || p.routeWeights) refuse("the first layer has no previous FFN");
+        if (p.slots || p.shared) refuse("the first layer has no previous FFN");
     }
     else
-        require({{"route outputs", p.slots}, {"route weights", p.routeWeights}, {"shared expert output", p.shared}, {"FFN write weights", p.post},
+        require({{"route outputs", p.slots}, {"shared expert output", p.shared}, {"FFN write weights", p.post},
                  {"FFN stream mixing", p.comb}}, 4);
     if (a.kind == PreGridKind::Head) return;
 
@@ -178,6 +178,20 @@ void admitPreGrid(const PreGridArguments &a)
     else requireNone(!a.indexQuery && !a.indexWeights && a.candidateUse == CandidateUse::None, "an index query", "reusing");
 }
 
+namespace
+{
+void admitHostedExperts(const PostGridArguments &a)
+{
+    const auto &d = a.hosted.dispatch;
+    const auto &r = a.hosted.returned;
+    if (!d.valid() || !r.valid() || r.metadataOnly()) refuse("the tickets of the experts on the CPU are incomplete");
+    if (d.hidden.capacity != a.extents.capacity || r.d_model != d.hidden.width || r.route_capacity != static_cast<std::size_t>(d.hidden.capacity) * static_cast<std::size_t>(d.routes.top_k))
+        refuse("the tickets of the experts on the CPU have another shape than the grid");
+    require({{"rows for the CPU", d.hidden.destination}, {"outputs of the CPU", r.compact_preweighted_contributions_fp32}, {"route outputs", a.slots}}, 16);
+    require({{"returned outputs", a.hostedEntries}}, 4);
+}
+} // namespace
+
 void admitPostGrid(const PostGridArguments &a)
 {
     requireExtents(a.extents);
@@ -189,12 +203,13 @@ void admitPostGrid(const PostGridArguments &a)
              {"route weights", a.routeWeights}, {"expert input scales", a.inputScales}, {"expert activation scales", a.activationScales},
              {"route outputs", a.slots}, {"shared expert output", a.shared}}, 4);
     require({{"expert placement", a.runtime}}, 8);
-    if (!a.extents.chunk) require({{"selected experts", a.experts}}, 8);
-    else
+    if (!a.extents.chunk)
     {
-        require({{"expert row sets", a.expertRows}, {"expert offsets", a.expertFirst}, {"route order", a.routeOrder}}, 4);
-        if (a.publishHistogram) refuse("a chunk does not count its routes for a placement change");
+        require({{"selected experts", a.experts}}, 8);
+        require({{"routes of this card", a.localRoutes}}, 4);
     }
+    else require({{"expert row sets", a.expertRows}, {"expert offsets", a.expertFirst}, {"route order", a.routeOrder}}, 4);
+    if (a.hosted) admitHostedExperts(a);
     requireMatrices({{"ffn_gate_inp", &a.router}, {"ffn_gate_shexp", &a.sharedGate}, {"ffn_up_shexp", &a.sharedUp}, {"ffn_down_shexp", &a.sharedDown}});
     if (!(a.routeScale > 0) || !(a.routedLimit >= 0) || !(a.sharedLimit >= 0)) refuse("route scale and operand limits are invalid");
     if (a.extents.inputLimit != a.extents.queryLimit) refuse("a post grid reads and writes the same rows");

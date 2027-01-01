@@ -9,12 +9,14 @@
  */
 #include "OrchestrationStartupPolicy.h"
 #include "OrchestrationConfig.h"
+#include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "execution/mtp/MTPWeightManifest.h"
 #include "planning/ModelMemoryProfile.h"
 #include "models/GraphTypes.h"
 #include "models/ModelCapabilities.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
+#include <algorithm>
 #include <cstdlib>
 #include <sstream>
 #include <stdexcept>
@@ -64,6 +66,29 @@ namespace llaminar2
             throw std::invalid_argument("DeepSeek V4: dense TP collectives are FP32; --tp-allreduce-precision " +
                 config.tp_allreduce_precision_override + " is not admitted");
         config.tp_allreduce_precision_override = "fp32";
+    }
+
+    void resolveModelPlacementStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model)
+    {
+        const auto caps = modelCapabilitiesOf(model.architecture);
+        if (auto &storage = config.ngram_table_policy.storage; caps.automatic_row_table_in_ram && storage == ImmutableRowStoragePreference::Automatic)
+            storage = ImmutableRowStoragePreference::RAM;
+        if (!caps.sharded_routed_experts)
+        {
+            const auto whole = [](RoutedExpertComputePolicy policy) {
+                return policy == RoutedExpertComputePolicy::Unspecified || policy == RoutedExpertComputePolicy::Automatic || policy == RoutedExpertComputePolicy::Apportioned;
+            };
+            if (!whole(config.routed_expert_compute_policy) ||
+                (config.moe_routed_expert_plan && !std::ranges::all_of(config.moe_routed_expert_plan->domains, whole, &RoutedExpertDomain::routed_compute_policy)))
+                throw std::invalid_argument(std::string(caps.sharded_routed_experts_message));
+            config.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        }
+        // Without a tier there is no other place for an expert, and the default of dynamic maintenance has nothing to do.
+        if (!caps.moving_routed_experts && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
+        {
+            if (config.moe_routed_expert_plan && config.moe_routed_expert_plan->enabled) throw std::invalid_argument(std::string(caps.moving_routed_experts_message));
+            config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+        }
     }
 
     void publishOrchestrationStartupPolicy(const OrchestrationConfig &config)

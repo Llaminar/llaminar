@@ -973,7 +973,7 @@ int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &
                              int &engineArgc, char **&engineArgv, int argc, char **argv)
 {
     auto config = OrchestrationConfigParser{}.parseArgs(engineArgc, engineArgv);
-    const bool allow_multi_rank = (expected_arch == "qwen4exp");
+    const bool allow_multi_rank = expected_arch == "qwen4exp" || expected_arch == kDeepSeekV41Architecture;
     const auto model = std::filesystem::path(workload.at("model").get<std::string>());
     // A saved one-process plan explicitly selects its entire discovery world.
     // Keep that selection intact for RuntimeInit; never admit a singleton slice

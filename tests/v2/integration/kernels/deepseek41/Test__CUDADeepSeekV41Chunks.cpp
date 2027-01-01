@@ -78,7 +78,7 @@ template <class G> PreGridArguments rowOf(PreGridArguments a, int r, const std::
 {
     constexpr std::size_t kHidden = G::hidden, kWidth = G::heads * G::headDim, kLow = G::outputGroups * G::outputRank;
     a.extents = rowExtents(a.extents, r, one);
-    advance(a.prologue.embedding, r, kHidden); advance(a.prologue.slots, r, G::routes * kHidden); advance(a.prologue.routeWeights, r, G::routes);
+    advance(a.prologue.embedding, r, kHidden); advance(a.prologue.slots, r, G::routes * kHidden);
     advance(a.prologue.shared, r, kHidden); advance(a.prologue.post, r, 4); advance(a.prologue.comb, r, 16);
     advance(a.trunk, r, 4 * kHidden); advance(a.normalized, r, kHidden);
     advance(a.mixer.products, r, kMixStride); advance(a.mixer.pre, r, 4); advance(a.mixer.post, r, 4); advance(a.mixer.comb, r, 16);
@@ -147,7 +147,6 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
     else
     {
         a.prologue.slots = f.upload("slots", f.uniform(R * G::routes * kHidden));
-        a.prologue.routeWeights = f.upload("route_weights", f.gain(R * G::routes));
         a.prologue.shared = f.upload("shared", f.uniform(R * kHidden));
     }
     a.normalized = f.buffer<float>("normalized", R * kHidden);
@@ -345,7 +344,8 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
 }
 
 enum class Routes { Mixed, Skewed };
-template <class G> void replayPostChunk(int rows, Routes routes, TensorType dense, int limit = 0, int rowsAfter = 0, bool timed = false)
+/** @param router Encoding of the router, FP32 in the released file whatever the other dense matrices have. */
+template <class G> void replayPostChunk(int rows, Routes routes, TensorType dense, int limit = 0, int rowsAfter = 0, bool timed = false, TensorType router = TensorType::FP32)
 {
     SCOPED_TRACE("post, rows " + std::to_string(rows) + ", " + tensorTypeName(dense));
     GridFixture f(static_cast<unsigned>(rows));
@@ -372,7 +372,7 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
     a.normGain = f.upload("norm_gain", f.gain(kHidden));
     std::vector<TestMatrix> matrices;
     const auto matrix = [&](const char *name, int outputs, int in, TensorType type) { return matrices.emplace_back(f.matrix(name, outputs, in, type)).grid; };
-    a.router = matrix("ffn_gate_inp", G::experts, G::hidden, dense == TensorType::Q8_0 ? TensorType::FP32 : dense);
+    a.router = matrix("ffn_gate_inp", G::experts, G::hidden, router);
     a.sharedGate = matrix("ffn_gate_shexp", G::expertWidth, G::hidden, dense);
     a.sharedUp = matrix("ffn_up_shexp", G::expertWidth, G::hidden, dense);
     a.sharedDown = matrix("ffn_down_shexp", G::hidden, G::expertWidth, dense);
@@ -385,6 +385,7 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
     a.routeIds = f.buffer<float>("ids", R * kRoutes);
     a.routeWeights = f.buffer<float>("weights", R * kRoutes);
     a.experts = f.buffer<const void *>("selected", kRoutes);
+    a.localRoutes = f.buffer<std::int32_t>("local_routes", 1 + kRoutes);
     a.expertRows = f.buffer<std::uint32_t>("expert_rows", static_cast<std::size_t>(G::experts) * expertRowWords(a.extents.capacity));
     a.expertFirst = f.buffer<std::int32_t>("expert_first", 2 * (G::experts + 1));
     a.routeOrder = f.buffer<std::int32_t>("route_order", R * kRoutes);
@@ -454,9 +455,28 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
     if (dense == TensorType::BF16)
     {
         const auto step = rowByRow(nullptr);
-        // The experts read the same stream, so their bytes stay.
-        for (const auto &[name, width] : std::initializer_list<std::pair<const char *, std::size_t>>{{"normalized", kHidden}, {"ids", kRoutes}, {"slots", kRoutes * kHidden}})
+        // The experts read the same stream, so their bytes stay. Their outputs carry the weights of the routes, and an FP32 router gives the same ones.
+        for (const auto &[name, width] : std::initializer_list<std::pair<const char *, std::size_t>>{{"normalized", kHidden}, {"ids", kRoutes}})
             expectRows(step, expected, name, 4 * width, 0, rows);
+        if (router == TensorType::FP32)
+            for (const auto &[name, width] : std::initializer_list<std::pair<const char *, std::size_t>>{{"logits", G::experts}, {"weights", kRoutes}, {"slots", kRoutes * kHidden}})
+                expectRows(step, expected, name, 4 * width, 0, rows);
+        else
+        {
+            // A BF16 router may give a weight another last bit. Where it gives the same weight, the output has the same bytes.
+            const auto same = [&](const char *name, std::size_t index, std::size_t bytes) {
+                return std::memcmp(step.at(name).data() + index * bytes, expected.at(name).data() + index * bytes, bytes) == 0;
+            };
+            int compared = 0;
+            for (std::size_t slot = static_cast<std::size_t>(firstRow) * kRoutes; slot < R * kRoutes; ++slot)
+                if (same("weights", slot, 4))
+                {
+                    ++compared;
+                    EXPECT_TRUE(same("slots", slot, 4 * kHidden)) << "route slot " << slot;
+                }
+            EXPECT_GT(compared, 0);
+            std::cout << "    BF16 router: " << compared << " of " << static_cast<std::size_t>(inputs) * kRoutes << " routes have the same weight\n";
+        }
         const double logits = distance(step, expected, "logits", G::experts, firstRow, rows), shared = distance(step, expected, "shared", kHidden, firstRow, rows);
         std::cout << "    decode against prefill: logits " << logits << ", shared " << shared << "\n";
         EXPECT_LT(logits, kDenseTolerance);
@@ -499,6 +519,7 @@ TEST(CUDADeepSeekV41Chunks, TinyPostGrids)
         for (const int rows : {1, 2, 33, 64, 130})
             for (const auto routes : {Routes::Mixed, Routes::Skewed}) replayPostChunk<TinyGeometry>(rows, routes, dense);
     replayPostChunk<TinyGeometry>(20, Routes::Mixed, TensorType::BF16, 9, 3);
+    for (const auto routes : {Routes::Mixed, Routes::Skewed}) replayPostChunk<TinyGeometry>(130, routes, TensorType::BF16, 0, 0, false, TensorType::BF16);
 }
 class CUDADeepSeekV41ReleaseChunks : public ::testing::TestWithParam<int>
 {
@@ -515,6 +536,7 @@ TEST_P(CUDADeepSeekV41ReleaseChunks, PreGrids)
 TEST_P(CUDADeepSeekV41ReleaseChunks, PostGrids)
 {
     for (const auto routes : {Routes::Mixed, Routes::Skewed}) replayPostChunk<ReleaseGeometry>(GetParam(), routes, TensorType::BF16);
+    if (GetParam() == 63) replayPostChunk<ReleaseGeometry>(GetParam(), Routes::Mixed, TensorType::BF16, 0, 0, false, TensorType::BF16);
 }
 INSTANTIATE_TEST_SUITE_P(Rows, CUDADeepSeekV41ReleaseChunks, ::testing::Values(1, 2, 63, 512, 513, 2048), [](const auto &info) { return "R" + std::to_string(info.param); });
 

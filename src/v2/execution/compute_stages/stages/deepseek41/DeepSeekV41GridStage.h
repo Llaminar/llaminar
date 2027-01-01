@@ -11,6 +11,8 @@
 
 #include "DeepSeekV41StageOperands.h"
 #include "../../../moe/ICUDANativeArrivalCaptureStage.h"
+#include "../MoEOverlayTicketConsumeStage.h"
+#include "../MoEOverlayTicketPublishStage.h"
 #include "../../../../kernels/deepseek41/DeepSeekV41Grids.h"
 #include "../../../../models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "../../../../models/deepseek41/DeepSeekV41Config.h"
@@ -119,6 +121,12 @@ public:
         const TensorBase *norm = nullptr;
         DeepSeekV41LayerWeights<DeepSeekV41PreparedMatrix> weights;
     };
+    /** @brief Declarations of the ExpertOverlay tickets between this card and the CPU of its rank; the grid carries both ends. */
+    struct HostedTickets
+    {
+        MoEOverlayTicketPublishStage::Params dispatch;
+        MoEOverlayTicketConsumeStage::Params returned;
+    };
     /** @brief The FFN half of a layer. */
     struct PostAttention
     {
@@ -128,7 +136,7 @@ public:
         DeepSeekV41PreparedMatrix router, sharedGate, sharedUp, sharedDown;
         const TensorBase *routerBias = nullptr;
         DeviceMoELayerRuntime *runtime = nullptr; ///< Placement table of the layer; it names the matrices on this card.
-        bool publishHistogram = false;
+        std::optional<HostedTickets> hosted;      ///< Set when a CPU of this rank holds experts of the layer.
     };
     /** @brief Write the last FFN and read the vocabulary head's input into NORMALIZED. */
     struct ReadHead
@@ -156,6 +164,12 @@ public:
     std::size_t estimatedFlops() const override;
     /** @return Compiled resources of the prepared grid. */
     deepseek41::GridResources resources() const;
+    /** @brief Arm the outgoing ticket before every replay. */
+    bool prepareGraphLaunch(IDeviceContext *context, void *stream) override;
+    GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
+    {
+        return outbound_ ? GraphLaunchPreparationPolicy::CaptureAndReplay : GraphLaunchPreparationPolicy::CaptureOnly;
+    }
 
 protected:
     void prepareLaunch() override;
@@ -167,6 +181,7 @@ private:
     void bindCompressedKV(const PreAttention &operation);
     void bindPrologue(int previousLayer);
     void bindPostAttention(const PostAttention &operation);
+    void bindHostedExperts(const HostedTickets &tickets);
     /** @brief Rows of the grid. @param inputs @param queries Trailing positions that the last logits need, 0 for all. */
     void bindExtents(deepseek41::LiveExtents &extents, int inputs, int queries);
     void bindMixer(deepseek41::GridMixer &slot, const DeepSeekV41MixerWeights<DeepSeekV41PreparedMatrix> &weights, const std::string &name, Access carried);
@@ -182,6 +197,8 @@ private:
     deepseek41::GridGeometry geometry_;
     deepseek41::PreGridArguments pre_;
     deepseek41::PostGridArguments post_;
+    std::unique_ptr<MoEOverlayTicketPublishStage> outbound_; ///< Endpoints of the tickets; neither is launched.
+    std::unique_ptr<MoEOverlayTicketConsumeStage> inbound_;
     std::unique_ptr<const deepseek41::IGridProgram> program_;
 };
 } // namespace llaminar2
