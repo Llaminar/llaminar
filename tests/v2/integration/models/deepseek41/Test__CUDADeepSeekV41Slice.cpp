@@ -23,6 +23,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -31,6 +32,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <thread>
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -353,12 +355,21 @@ std::size_t anonymousBytesOn(int node)
     }
     return sum;
 }
-/** @brief Every rank holds the host memory that the plan has for it, after the largest chunk and a decode step. */
+/** @brief Largest heldBytes() during its life: loading holds copies that are gone when the model is ready. */
+struct PeakOfHeldBytes
+{
+    std::atomic<std::size_t> most{0};
+    std::jthread sampler{[this](std::stop_token stop) {
+        for (; !stop.stop_requested(); std::this_thread::sleep_for(std::chrono::milliseconds(50))) most = std::max(most.load(), heldBytes());
+    }};
+};
+/** @brief Every rank holds at most the host memory that the plan has for it, while it loads and after the largest chunk and a decode step. */
 TEST(CUDADeepSeekV41Slice, HoldsThePlannedHostMemory)
 {
     const Workload work;
     if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
     const auto before = heldBytes();
+    PeakOfHeldBytes peak;
     const auto runner = makeRunner(work.model, 8704, prefillGraphBucketSizes(work.chunk));
     const auto memory = Access::memory(*runner);
     ASSERT_TRUE(memory);
@@ -371,14 +382,23 @@ TEST(CUDADeepSeekV41Slice, HoldsThePlannedHostMemory)
     }
     // The reader of the n-gram table maps also the parts that other ranks pay for.
     const auto borrowed = Access::borrowedTableBytes(*runner, memory->worldRank());
-    const auto held = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(heldBytes() - before) - std::max<std::ptrdiff_t>(borrowed, 0));
+    const auto own = [&](std::size_t bytes) { return static_cast<std::size_t>(static_cast<std::ptrdiff_t>(bytes - before) - std::max<std::ptrdiff_t>(borrowed, 0)); };
+    const auto held = own(heldBytes()), most = own(peak.most);
     const auto *const plan = memory->admission()->plan().find({memory->worldRank(), DeviceId::cpu()});
     ASSERT_NE(plan, nullptr);
     const auto lent = static_cast<std::size_t>(std::max<std::ptrdiff_t>(-borrowed, 0)), planned = plan->totalBytes() - lent;
     std::cout << "rank " << memory->worldRank() << " borrows " << borrowed / 1048576 << " MiB of the table, has " << anonymousBytesOn(0) / 1048576 << " and " << anonymousBytesOn(1) / 1048576
-              << " MiB on nodes 0 and 1, planned " << planned / 1048576 << " MiB of host memory and holds " << held / 1048576 << " MiB" << std::endl;
+              << " MiB on nodes 0 and 1, planned " << planned / 1048576 << " MiB of host memory and holds " << held / 1048576 << " MiB, at most "
+              << most / 1048576 << std::endl;
+    std::cout << memory->rankAttestationSummary(false) << std::endl;
     // Code, allocator slack and the runtimes of the driver and of MPI are no part of the plan.
-    EXPECT_LE(held, planned + (std::size_t{3} << 29));
+    std::size_t unplanned = std::size_t{3} << 29;
+#ifdef ENABLE_PIPELINE_SNAPSHOTS
+    // Such a build also keeps three snapshot buffers per card in host memory. A Release build has none.
+    using G = deepseek41::ReleaseGeometry;
+    if (root) unplanned += static_cast<std::size_t>(work.chunk) * (G::heads * G::headDim + 2 * 2 * G::hidden) * sizeof(float);
+#endif
+    EXPECT_LE(most, planned + unplanned);
     if (borrowed > 0) EXPECT_GE(anonymousBytesOn(1), static_cast<std::size_t>(borrowed)) << "the borrowed part is not on the other node";
     if (root) runner->shutdownMPIWorkers();
 }

@@ -4,9 +4,11 @@
  */
 #include "DeepSeekV41DenseTPAdmission.h"
 
+#include "ModelMemoryProfile.h"
 #include "PlanningModelMetadata.h"
 #include "TensorParallelSourceDeclaration.h"
 #include "WeightShardGeometry.h"
+#include "loaders/WeightIdentity.h"
 #include "models/deepseek41/DeepSeekV41TensorParallel.h"
 #include "utils/DebugEnv.h"
 
@@ -44,5 +46,27 @@ TensorParallelConfig admitDeepSeekV41DenseCards(const MoERoutedExpertPlacementPl
         }
     }
     return assignment;
+}
+
+std::size_t deepSeekV41HostWeightCopyBytes(const ModelMemoryProfile &profile, DeviceId card, int shard, int shards, const std::optional<DeviceShardingAssignment> &part)
+{
+    const auto schema = SchemaFactoryRegistry::getWeightShardingConfig(profile.architecture);
+    const WeightShardGeometryResolver resolver(profile, card, shard, shards, part);
+    std::size_t bytes = 0;
+    for (const auto &tensor : profile.tensors)
+    {
+        const auto role = inferWeightRole(tensor.name);
+        if (isRoutedExpertRole(role) || role == WeightRole::ImmutableRowTable) continue;
+        if (tensorTypeFromName(tensor.quant_type) == TensorType::FP32)
+        {
+            const bool cloned = shards > 1 && (isImmutableFP32WeightRole(role) || schema.isNonGemmWeight(tensor.name));
+            bytes += tensor.native_bytes * ((shard == 0 ? 1 : 0) + (cloned ? 1 : 0));
+        }
+        // The loader reads a cut of the attention straight from the file into the staging of the upload.
+        else if (isDeepSeekV4AttentionShardDimension(schema.getDimensionType(tensor.name))) continue;
+        else if (const auto mine = resolver.resolve(tensor).matrix(); mine && mine->columns < tensor.K)
+            bytes += tensor.native_bytes / tensor.K * mine->columns;
+    }
+    return bytes;
 }
 } // namespace llaminar2

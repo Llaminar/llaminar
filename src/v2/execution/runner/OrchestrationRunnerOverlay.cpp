@@ -738,6 +738,8 @@ namespace llaminar2
                                 throw PhysicalMemoryCapacityExhausted("The ranks of this host plan "+std::to_string(planned)+
                                     " bytes of host memory, and the memory control group still allows "+std::to_string(*available));
                         }
+                        else if(profile.deepseek_v41)
+                            LOG_WARN("[MoEOverlayCapacity] The limit of the memory control group cannot be read; the plan was checked against the memory of the nodes only");
                         return true;
                     });
                     if(!table_result.succeeded())

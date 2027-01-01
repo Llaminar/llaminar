@@ -165,6 +165,11 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
         return;
     }
     const auto values = logits(*runner);
+    // A workspace that is planned for each card, while one card serves the CPUs for both, would cost 5 GiB of the release model's RAM.
+    // On a single rank the graphs of the second card may take such roots, so there the plan may hold more than the cards use.
+    for (const auto &line : OrchestrationRunnerResolvedAdmissionTestAccess::memory(*runner)->rankAttestation())
+        if (placement.ranks > 1 && line.identity.device.is_cpu() && (line.owner == PhysicalMemoryOwner::ExecutionWorkspace || line.owner == PhysicalMemoryOwner::ActivationArena))
+            EXPECT_LE(line.planned_new_bytes, line.totalCommittedNewBytes() + 4096) << "host memory that is planned and not held, owner " << static_cast<int>(line.owner);
     if (placement.ranks > 1) runner->shutdownMPIWorkers();
     ASSERT_EQ(values.size(), 5u * 10u * kVocab);
 

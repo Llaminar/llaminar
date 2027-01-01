@@ -92,6 +92,7 @@
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "models/deepseek41/DeepSeekV41BufferLayout.h"
+#include "DeepSeekV41DenseTPAdmission.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
 #include "memory/CPUStorageRoot.h"
 #include "utils/Logger.h"
@@ -3527,8 +3528,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         deepseek4::SharedArithmetic::HopperFP8K128V2
                         ? CPUStoragePlacement::local().physicalBytes<std::uint16_t>(
                             deepseek4::SharedFP8Geometry::packSourceAndScratchBytes() / sizeof(std::uint16_t))
-                        : 0u,
-                    "shared FP8 cold host scratch"));
+                        : profile.deepseek_v41
+                            ? deepSeekV41HostWeightCopyBytes(profile, cfg.device, cfg.shard_index, cfg.total_shards, cfg.tensor_parallel_assignment)
+                            : 0u,
+                    "cold host copies of dense weights"));
             host_builder.add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_host_bytes);
             if (cfg.rank_ordered_resources)
                 host_builder.add(PhysicalMemoryOwner::LocalCollective, cfg.rank_ordered_resources->hostBytes());

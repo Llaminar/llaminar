@@ -886,10 +886,9 @@ namespace llaminar2
                 {
                     // Every local GPU continuation runner materializes an
                     // independent CPU graph workspace. The physical CPU resource
-                    // is shared, but those blocks may be live concurrently. In V4.1
-                    // one card sends and receives the rows of the CPUs for all.
+                    // is shared, but those blocks may be live concurrently.
                     config.concurrent_workspace_owners =
-                        profile.deepseek_v41 ? 1u : std::max<std::size_t>(1u, local_gpu_graph_owners);
+                        std::max<std::size_t>(1u, local_gpu_graph_owners);
                 }
                 const int overlay_segment_rows = std::min(
                     std::max(1, config.activation_seq_len),
@@ -921,8 +920,12 @@ namespace llaminar2
                         if(endpoint.world_rank==rank_plan.rank && endpoint.device==device)
                             admission->participant_ids.push_back(endpoint.participant_id);
                     std::sort(admission->participant_ids.begin(),admission->participant_ids.end());
+                    // One card of V4.1, the logical root, sends and receives the rows of the CPUs for all. Only when several ranks share
+                    // the experts do the graphs of the other cards leave out the CPU stages, with their own copy of these roots.
+                    const int serving=profile.deepseek_v41 && input.cluster_inventory && input.cluster_inventory->world_size>1 ? std::max(0,overlay_plan.continuation_domain_spec.logical_root_participant) : -1;
                     for(const auto &controller:continuation_shards)
-                        admission->controller_devices.push_back(controller.device);
+                        if(serving<0 || controller.shard_index==serving)
+                            admission->controller_devices.push_back(controller.device);
                     if(admission->controller_devices.empty()) admission->controller_devices.push_back(device);
                     std::sort(admission->controller_devices.begin(),admission->controller_devices.end());
                     admission->controller_devices.erase(std::unique(admission->controller_devices.begin(),

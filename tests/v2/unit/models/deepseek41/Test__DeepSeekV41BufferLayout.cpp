@@ -9,7 +9,9 @@
 #include "models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "models/deepseek41/DeepSeekV41Config.h"
 #include "models/deepseek41/DeepSeekV41Schema.h"
+#include "models/deepseek41/DeepSeekV41TensorParallel.h"
 #include "planning/ActivationMemoryEstimator.h"
+#include "planning/DeepSeekV41DenseTPAdmission.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/WorkspaceMemoryEstimator.h"
 
@@ -226,4 +228,32 @@ TEST(DeepSeekV41BufferLayout, WorkspaceDoesNotGrowWithTheContext)
     EXPECT_EQ(bytes(256), bytes(1 << 20));
     // The grids compute the layers in the arena, so the workspace has no room for other expert or projection kernels.
     EXPECT_LT(bytes(256), std::size_t{8} << 20);
+}
+
+TEST(DeepSeekV41BufferLayout, OnlyCopiedDenseWeightsCostHostMemory)
+{
+    auto profile = ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture());
+    std::size_t vectors = 0, routers = 0, mixers = 0, down = 0;
+    for (auto &tensor : profile.tensors)
+    {
+        const auto has = [&](const char *text) { return tensor.name.find(text) != std::string::npos; };
+        if (has("_exps.") || has("per_layer_token_embd")) continue;
+        if (has("ffn_gate_inp")) routers += tensor.native_bytes;
+        else if (has("hc_attn_fn") || has("hc_ffn_fn")) mixers += tensor.native_bytes;
+        else if (tensor.K && tensor.K != tensor.elements && !has("engram_gate") && !has("_base") && !has("_scale") && !has("sinks"))
+        {
+            tensor.quant_type = "BF16";
+            tensor.native_bytes /= 2;
+            if (has("ffn_down_shexp")) down += tensor.native_bytes;
+        }
+        else vectors += tensor.native_bytes;
+    }
+    ASSERT_GT(down, 0u);
+    EXPECT_EQ(deepSeekV41HostWeightCopyBytes(profile, DeviceId::cuda(0), 0, 1, {}), vectors + routers + mixers) << "one card needs no clones and no cuts";
+    const std::vector<DeviceId> cards{DeviceId::cuda(0), DeviceId::cuda(1)};
+    const auto parts = DeepSeekV4TensorParallelGeometry::partition(groupedAttentionDimensions(*profile.deepseek_v41), 2).bindParticipants(cards, profile.expert_feed_forward_length, profile.vocab_size);
+    const auto bytes = [&](int shard) { return deepSeekV41HostWeightCopyBytes(profile, cards[static_cast<std::size_t>(shard)], shard, 2, parts.forRank(shard)); };
+    EXPECT_EQ(bytes(0) - bytes(1), vectors + routers + mixers) << "the first card pays for the originals";
+    EXPECT_GE(bytes(1), routers + down / 2);
+    EXPECT_LE(bytes(1), vectors + routers + mixers + down / 2);
 }

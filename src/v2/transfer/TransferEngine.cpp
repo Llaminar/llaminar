@@ -1577,6 +1577,7 @@ namespace llaminar2
         // backing gets pages of its own, which are then registered.
         if (memory_ && region && reinterpret_cast<std::uintptr_t>(region->mutableHostData()) % TransferEngine::mappedHostRegionAllocationBytes(1))
         {
+            LOG_INFO("[MappedHostTransferArena] The driver placed a backing of " << requested_backing_bytes << " bytes inside a shared page; it gets registered pages of its own");
             region.reset();
             region = transfer.allocateMappedHostRegion(requested_backing_bytes, devices_, HostTransferAccess::CrossProcessReadable);
         }

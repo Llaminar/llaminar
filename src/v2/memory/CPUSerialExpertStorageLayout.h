@@ -385,7 +385,8 @@ inline const CPUSerialExpertStorageAdmission& requireCPUSerialExpertStorageAdmis
             found=&admission;
         }
     }
-    if(!found) throw std::invalid_argument("CPU serial endpoint/controller lacks its frozen admitted storage declaration");
+    if(!found) throw std::invalid_argument("CPU serial endpoint/controller lacks its frozen admitted storage declaration: participant "+
+        std::to_string(participant)+" on "+allocator.toString()+" for "+controller.toString());
     return *found;
 }
 }
