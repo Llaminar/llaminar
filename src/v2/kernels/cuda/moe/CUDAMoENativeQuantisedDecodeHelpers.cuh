@@ -448,7 +448,7 @@ namespace
                 const uint32_t indices = group < 4 ? first_indices : last_indices;
                 const uint32_t index = (indices >> (8 * (group & 3))) & 0xffu;
                 const uint32_t grid = SharedIQ3 ? iq3_table[index]
-                    : __ldg(llaminar2::cuda_native_quantised::d_iq3xxs_grid + index);
+                    : __ldg(llaminar2::cuda_native_quantised::iq3_grid_table<CodebookId>() + index);
                 groups[group] = static_cast<int32_t>(
                     moe_iq3_apply_signs(
                         grid, (signs >> (4 * group)) & 0x0fu));
@@ -1720,9 +1720,7 @@ namespace
                 constexpr int entries = source_s ? 512 : 256;
                 constexpr int packets = ReductionWidth / 32;
                 __shared__ __align__(16) uint32_t table[entries];
-                const auto *original = source_s
-                    ? llaminar2::cuda_native_quantised::d_iq3s_grid
-                    : llaminar2::cuda_native_quantised::d_iq3xxs_grid;
+                const auto *original = llaminar2::cuda_native_quantised::iq3_grid_table<CodebookId>();
                 // The fixed-width CTA owns one route and a complete tile.
                 // Its lanes load the table together before any K32 math.
 #pragma unroll

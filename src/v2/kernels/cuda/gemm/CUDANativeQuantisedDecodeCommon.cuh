@@ -89,7 +89,22 @@ namespace llaminar2::cuda_native_quantised
     }
 
 #define LLAMINAR_CUDA_HAS_IQ1S_TERNARY_GRID 1
+
+    /** @return The linked table of an IQ3 codebook. */
+    template <uint8_t CODEBOOK_ID>
+    __device__ __forceinline__ const uint32_t *iq3_grid_table()
+    {
+        return CODEBOOK_ID == 11 ? d_iq3s_grid : d_iq3xxs_grid;
+    }
 #else
+    /** @brief Reject the IQ3 tables in a unit that cannot link them. */
+    template <uint8_t CODEBOOK_ID>
+    __device__ __forceinline__ const uint32_t *iq3_grid_table()
+    {
+        static_assert(CODEBOOK_ID != CODEBOOK_ID, "IQ3 grids need relocatable device code (-rdc=true)");
+        return nullptr;
+    }
+
     /** @brief Reject an IQ3 lookup in a unit that cannot link the shared tables. */
     template <uint8_t CODEBOOK_ID>
     __device__ __forceinline__ uint32_t iq3_grid_lookup(int)
