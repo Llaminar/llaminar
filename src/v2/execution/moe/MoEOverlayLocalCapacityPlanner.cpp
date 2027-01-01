@@ -886,9 +886,10 @@ namespace llaminar2
                 {
                     // Every local GPU continuation runner materializes an
                     // independent CPU graph workspace. The physical CPU resource
-                    // is shared, but those blocks may be live concurrently.
+                    // is shared, but those blocks may be live concurrently. In V4.1
+                    // one card sends and receives the rows of the CPUs for all.
                     config.concurrent_workspace_owners =
-                        std::max<std::size_t>(1u, local_gpu_graph_owners);
+                        profile.deepseek_v41 ? 1u : std::max<std::size_t>(1u, local_gpu_graph_owners);
                 }
                 const int overlay_segment_rows = std::min(
                     std::max(1, config.activation_seq_len),

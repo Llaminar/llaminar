@@ -224,4 +224,6 @@ TEST(DeepSeekV41BufferLayout, WorkspaceDoesNotGrowWithTheContext)
             .local_d_ff = profile.d_ff, .local_query_heads = profile.n_heads, .local_kv_heads = profile.n_kv_heads, .first_layer = 0, .last_layer = profile.n_layers - 1, .total_shards = 1});
     };
     EXPECT_EQ(bytes(256), bytes(1 << 20));
+    // The grids compute the layers in the arena, so the workspace has no room for other expert or projection kernels.
+    EXPECT_LT(bytes(256), std::size_t{8} << 20);
 }
