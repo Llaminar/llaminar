@@ -32,8 +32,8 @@ namespace
         scale = finite ? __fdiv_rn(top, 127.f) : NAN;
         return top > 0.f && finite ? static_cast<int>(rintf(__fdiv_rn(x, scale))) : 0;
     }
-    /** @brief Round @p values into row @p n. Every thread of the block calls it; the row is complete behind the barrier at its end. */
-    __device__ __forceinline__ void round(const float *values, int width, int n, Rows &rows)
+    /** @brief Round @p values into row @p n without a block barrier; caller must __syncthreads() before reading @p rows. */
+    __device__ __forceinline__ void roundNoSync(const float *values, int width, int n, Rows &rows)
     {
         constexpr int kOwn = kBlocks / 8;
         const int warp = threadIdx.x >> 5, k = threadIdx.x & 31, blocks = width / CUDADraftHeadPlane::kBlock;
@@ -54,6 +54,11 @@ namespace
             reinterpret_cast<std::int8_t *>(&rows.codes[block][4 * n + (k & 15) / 4])[(k & 3) + (k >> 4) * 4] = static_cast<std::int8_t>(code);
             if (!k) rows.scales[block][n] = scale * kPerScaleUnit;
         }
+    }
+    /** @brief Round @p values into row @p n. Every thread of the block calls it; the row is complete behind the barrier at its end. */
+    __device__ __forceinline__ void round(const float *values, int width, int n, Rows &rows)
+    {
+        roundNoSync(values, width, n, rows);
         __syncthreads();
     }
 
@@ -65,7 +70,7 @@ namespace
     __device__ __forceinline__ uint4 issue(const void *from)
     {
         uint4 v;
-        asm volatile("ld.global.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(from)); // Issue now, not at the first use.
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(from)); // Streaming read; issue now, not at first use.
         return v;
     }
     __device__ __forceinline__ void request(const CUDADraftHeadPlane &plane, int group, int block, Chunk &to)
@@ -83,26 +88,43 @@ namespace
     __device__ __forceinline__ float halfOf(unsigned bits) { return __half2float(__ushort_as_half(static_cast<unsigned short>(bits))); }
 
     /**
-     * @brief One step of the chains: the products of the kAhead blocks of @p now with the held blocks from @p first on.
+     * @brief One step of the chains across @p kBanks held 8-row banks, decoding each weight scale pair once.
      * Lane 4 g + t has the columns g (sum 0 and 1) and g + 8 (2 and 3) with the rows 2 t and 2 t + 1.
      */
-    __device__ __forceinline__ void accumulate(const Chunk &now, const Rows &rows, int first, float (&sum)[4])
+    template <int kBanks>
+    __device__ __forceinline__ void accumulateBanks(const Chunk &now, const Rows *held, int first, float (&sum)[kBanks][4])
     {
 #pragma unroll
         for (int b = 0; b < kAhead; ++b)
         {
             const uint4 a = now.codes[b];
-            const uint2 x = rows.codes[first + b][threadIdx.x & 31];
-            int dot[4];
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
-                         : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(x.x), "r"(x.y), "r"(0));
             const uint4 four = now.scales[b >> 2];
             const unsigned pair = (b & 3) == 0 ? four.x : (b & 3) == 1 ? four.y : (b & 3) == 2 ? four.z : four.w;
             const float w[2] = {halfOf(pair & 0xffffu), halfOf(pair >> 16)};
-            const float2 scale = *reinterpret_cast<const float2 *>(&rows.scales[first + b][2 * (threadIdx.x & 3)]);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) sum[i] = fmaf(static_cast<float>(dot[i]), (i & 1 ? scale.y : scale.x) * w[i >> 1], sum[i]);
+            for (int bank = 0; bank < kBanks; ++bank)
+            {
+                const uint2 x = held[bank].codes[first + b][threadIdx.x & 31];
+                int dot[4];
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
+                             : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(x.x), "r"(x.y), "r"(0));
+                const float2 scale = *reinterpret_cast<const float2 *>(&held[bank].scales[first + b][2 * (threadIdx.x & 3)]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sum[bank][i] = fmaf(static_cast<float>(dot[i]), (i & 1 ? scale.y : scale.x) * w[i >> 1], sum[bank][i]);
+            }
         }
+    }
+
+    /**
+     * @brief One step of the chains: the products of the kAhead blocks of @p now with the held blocks from @p first on.
+     * Lane 4 g + t has the columns g (sum 0 and 1) and g + 8 (2 and 3) with the rows 2 t and 2 t + 1.
+     */
+    __device__ __forceinline__ void accumulate(const Chunk &now, const Rows &rows, int first, float (&sum)[4])
+    {
+        float bankSum[1][4] = {{sum[0], sum[1], sum[2], sum[3]}};
+        accumulateBanks<1>(now, &rows, first, bankSum);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sum[i] = bankSum[0][i];
     }
 
     /**

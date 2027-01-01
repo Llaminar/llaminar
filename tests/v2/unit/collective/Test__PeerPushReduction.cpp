@@ -38,8 +38,8 @@ TEST(PeerPushReduction, InlineChannelsAreDisjointSlicesOfOneBank)
 {
     using llaminar2::PeerPushEndpoint;
     EXPECT_EQ(PeerPushLayout::create(1024,2,60).inlineChannels(),1u);
-    const auto layout = PeerPushLayout::create(256u*1024u,3,256);
-    ASSERT_EQ(layout.inlineChannels(),PeerPushLayout::inline_channels);
+    const auto layout = PeerPushLayout::create(48u*1024u,3,48);
+    ASSERT_EQ(layout.inlineChannels(),6u);
     EXPECT_EQ(layout.channelTableBytes(),6u*layout.endpointBytes());
     constexpr std::size_t columns = PeerPushLayout::inline_channel_columns, perLane = 2u*PeerPushLayout::threads;
     // One lane block per source rank and one slot per source rank and epoch parity: the last row must stay inside both.
@@ -59,8 +59,8 @@ TEST(PeerPushReduction, InlineChannelsAreDisjointSlicesOfOneBank)
     std::vector<PeerPushEndpoint> tables(3u*layout.inlineChannels());
     const llaminar2::PeerPushBinding binding{tables.data(),layout,nullptr,1,static_cast<int>(layout.inlineChannels())};
     EXPECT_EQ(binding.channel(0).endpoints,tables.data());
-    EXPECT_EQ(binding.channel(5).endpoints,tables.data()+15);
-    EXPECT_THROW((void)binding.channel(6),std::out_of_range);
+    EXPECT_EQ(binding.channel(layout.inlineChannels()-1u).endpoints,tables.data()+3u*(layout.inlineChannels()-1u));
+    EXPECT_THROW((void)binding.channel(layout.inlineChannels()),std::out_of_range);
     EXPECT_THROW((void)binding.channel(2).channel(1),std::out_of_range);
 }
 

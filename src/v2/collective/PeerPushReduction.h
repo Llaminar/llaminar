@@ -35,7 +35,7 @@ namespace llaminar2
 
         /** Columns of one sum that two adjacent kernels transport inline, and how many such sums may be open at once (rows of a grouped forward). */
         static constexpr std::size_t inline_channel_columns = 4096;
-        static constexpr std::size_t inline_channels = 6;
+        static constexpr std::size_t inline_channels = 40;
 
         std::size_t bank_elements = 0; ///< Whole fixed-block bank extent, never the transfer extent.
         std::size_t blocks = 0; ///< Retained progress lanes; launch only the selected row geometry.

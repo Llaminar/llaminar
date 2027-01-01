@@ -223,6 +223,28 @@ extern "C" bool cudaFp16_short_projection_group(
     int device_id, void *stream, const llaminar2::DeviceRowRange *rows = nullptr);
 
 /**
+ * @brief Enqueue batch-invariant 3-limb exact BF16 Tensor-Core LM-head projection (sm_80+, 0-ULP M=1 == M=2..N).
+ * @param d_A Persistent FP32 activations [M, K] (16-byte aligned).
+ * @param d_B_bf16 Persistent BF16 weights [N, K] (16-byte aligned).
+ * @param d_C Persistent FP32 outputs [M, N].
+ * @param M Physical rows. @param N Output columns. @param K Reduction width (multiple of 32).
+ * @param device_id Owning CUDA ordinal. @param stream Exact non-null CUDA stream.
+ * @param row_range Optional borrowed prefix range. @param request_rows Optional request-major holes.
+ * @return True when validated and submitted asynchronously.
+ */
+extern "C" bool cudaFp32xBf16_exact_3limb_tc_lmhead(
+    const float *d_A,
+    const void *d_B_bf16,
+    float *d_C,
+    int M,
+    int N,
+    int K,
+    int device_id,
+    void *stream,
+    const llaminar2::DeviceRowRange *row_range = nullptr,
+    const llaminar2::DeviceRequestRowRanges *request_rows = nullptr);
+
+/**
  * @brief Enqueue one compact short-row half projection group without pointer staging.
  * @param group Validated persistent addresses and distinct output column strides.
  * @param m Physical rows in the measured short-row domain [1,31].

@@ -411,7 +411,9 @@ private:
                     DeviceMoEWeightFormat::BF16, policy.shared, gate, up, row(Shared, s.hidden), halves.shared(layer_)},
                 .routed = row(Routed, s.hidden), .combined = row(Combined, s.hidden), .terminal = HCWriteArgs{.hidden = m.hidden()},
                 .boundary = cuda::DeviceOnlyPostAttention{cuda::NativePrefillLocalOwnership::CompleteReplica}, .flow = banks + r,
-                .ffnSum = (sumSource_ && layer_ + 1u < m.stages()) ? sum_.channel(r) : PeerPushBinding{}, .staticExperts = experts});
+                .ffnSum = (sumSource_ && (layer_ + 1u < m.stages() ||
+                    (CUDADraftExit::admits(m.hidden(), g.hc) && owner_->global(DrafterGlobalWeight::HCHeadFn).tensor->native_type() == TensorType::FP32)))
+                    ? sum_.channel(r) : PeerPushBinding{}, .staticExperts = experts});
         }
         if (requests_ > 1)
         {
@@ -452,8 +454,8 @@ class DraftExitStage final : public IComputeStage
     using Roots = std::array<TensorBase *, kIn.size() + kOut.size() + kWeights.size()>;
 
 public:
-    DraftExitStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int requests = 1)
-        : IComputeStage(owner->device()), owner_(std::move(owner)), requests_(requests), activations_(bindActivations(arena)), storage_(device(), roots()) {}
+    DraftExitStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int requests = 1, std::optional<InlineSum> sum = std::nullopt)
+        : IComputeStage(owner->device()), owner_(std::move(owner)), requests_(requests), sumSource_(std::move(sum)), activations_(bindActivations(arena)), storage_(device(), roots()) {}
 
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
@@ -465,7 +467,20 @@ public:
     {
         require(ctx && ctx->deviceId() == device() && reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive() && (!stream_ || stream_ == stream),
             "exit lost its original CUDA lane");
+        if (stream_)
+        {
+            storage_.validate();
+            if (sumSource_) sumSource_->verify(device(), sum_);
+            return true;
+        }
         storage_.seal();
+        if (sumSource_)
+        {
+            sum_ = sumSource_->bind(device());
+            const std::size_t rows = static_cast<std::size_t>(owner_->manifest().blockSize()) * static_cast<std::size_t>(requests_);
+            require(sum_.layout.participants == int(kHalves) && sum_.rank == int(owner_->halves()->half()) && std::size_t(sum_.channels) >= rows,
+                "exit inline sum does not cover all draft rows");
+        }
         stream_ = stream;
         return true;
     }
@@ -475,6 +490,7 @@ public:
         const auto exec = gpuExecution();
         require(exec.nativeStream() == stream_, "exit lost its original CUDA lane");
         storage_.validate();
+        if (sumSource_) sumSource_->verify(device(), sum_);
         const auto all = roots();
         const auto values = [&](std::size_t i) { return static_cast<float *>(all[i]->gpu_data_ptr()); };
         for (std::size_t i = 0; i <= kIn.size(); ++i) exec.requirePreparedInput(all[i]);
@@ -482,7 +498,8 @@ public:
         for (std::size_t i = kIn.size(); i < kIn.size() + kOut.size(); ++i) exec.requirePreparedOutput(all[i]);
         const auto &m = owner_->manifest();
         recordCUDADraftExit({.rows = m.blockSize() * requests_, .block = values(0), .post = values(1), .comb = values(2), .trunk = values(3), .mixer = values(6), .scale = values(7),
-            .base = values(8), .gain = values(9), .normEps = m.normEps(), .hcEps = m.block().hcEps, .outputEps = m.normEps(), .raw = values(4), .normalized = values(5)}, stream_);
+            .base = values(8), .gain = values(9), .normEps = m.normEps(), .hcEps = m.block().hcEps, .outputEps = m.normEps(), .raw = values(4), .normalized = values(5),
+            .sum = sumSource_ ? sum_ : PeerPushBinding{}}, stream_);
         for (std::size_t i = kIn.size(); i < kIn.size() + kOut.size(); ++i) exec.publish(all[i]);
         return true;
     }
@@ -496,10 +513,12 @@ public:
     std::uint64_t graphCaptureVariantSignature() const override
     {
         storage_.validateIfSealed();
+        if (stream_ && sumSource_) sumSource_->verify(device(), sum_);
         std::uint64_t h = 1469598103934665603ULL;
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
         mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
         mix(static_cast<std::uint64_t>(requests_));
+        mix(reinterpret_cast<std::uintptr_t>(sum_.endpoints));
         for (auto *t : roots()) { mix(reinterpret_cast<std::uintptr_t>(t)); mix(reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr())); }
         return h ? h : 1;
     }
@@ -531,6 +550,8 @@ private:
     }
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const int requests_;
+    const std::optional<InlineSum> sumSource_;
+    PeerPushBinding sum_{};
     const std::array<Root, kIn.size() + kOut.size()> activations_;
     PreparedStorage storage_;
     void *stream_ = nullptr;
@@ -650,8 +671,15 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
         require(w.tensor && w.immutable && w.tensor->gpu_data_ptr() && w.tensor->current_device() == device &&
             w.tensor->native_type() == rawFormat(role), "missing original immutable weight");
     }
-    const std::size_t count = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests) * static_cast<std::size_t>(m.hidden());
+    const std::size_t totalRows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests);
+    const std::size_t count = totalRows * static_cast<std::size_t>(m.hidden());
     std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
+    if (totalRows <= PeerPushLayout::inline_channels && split.communicator->hasRankOrderedPeerPush())
+    {
+        out.emplace_back(prefix, std::make_unique<DraftLayer>(owner, layer, std::move(a), Root{},
+            InlineSum::between(*split.communicator, split.participant), seats, LayerPhase::Both, requests));
+        return out;
+    }
     out.emplace_back(prefix + ".pre", std::make_unique<DraftLayer>(owner, layer, a, Root{}, std::nullopt, seats, LayerPhase::Pre, requests));
     {
         TPAllreduceStage::Params sum;
@@ -698,6 +726,18 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
     const int rows = m.blockSize() * requests, hc = g.hc, hidden = m.hidden();
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
     const auto combined = f(B::DSPARK_COMBINED), trunk = f(B::DSPARK_TRUNK);
+    std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
+#ifdef HAVE_CUDA
+    const bool exitAdmitted = CUDADraftExit::admits(hidden, hc) && owner->global(DrafterGlobalWeight::HCHeadFn).tensor->native_type() == TensorType::FP32;
+    const bool inlineExitSum = exitAdmitted && split.communicator->hasRankOrderedPeerPush() &&
+        static_cast<std::size_t>(rows) <= PeerPushLayout::inline_channels;
+    if (inlineExitSum)
+    {
+        out.emplace_back(prefix + ".exit", std::make_unique<DraftExitStage>(
+            std::move(owner), arena, requests, InlineSum::between(*split.communicator, split.participant)));
+        return out;
+    }
+#endif
     TPAllreduceStage::Params sum;
     sum.device_id = device;
     sum.tp_ctx = split.communicator;
@@ -708,10 +748,9 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
     sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
     sum.tensor_buffer_id = B::DSPARK_COMBINED;
     sum.sideband_device_index = split.participant;
-    std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
     out.emplace_back(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
 #ifdef HAVE_CUDA
-    if (CUDADraftExit::admits(hidden, hc) && owner->global(DrafterGlobalWeight::HCHeadFn).tensor->native_type() == TensorType::FP32)
+    if (exitAdmitted)
     {
         out.emplace_back(prefix + ".exit", std::make_unique<DraftExitStage>(std::move(owner), arena, requests));
         return out;

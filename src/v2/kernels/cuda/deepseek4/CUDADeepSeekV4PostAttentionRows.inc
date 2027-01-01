@@ -92,7 +92,8 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
     using S = decode_flow::PostAttentionRowsSchedule;
     using Boundary = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
     const auto count = static_cast<unsigned>(rows.size());
-    if (!count || count > decode_flow::kMaxServingBodyRows) throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows or too many rows");
+    const unsigned maxRows = (!rows.empty() && rows[0].staticExperts) ? decode_flow::kMaxDraftBodyRows : decode_flow::kMaxServingBodyRows;
+    if (!count || count > maxRows) throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows or too many rows");
     std::vector<PackedDecodePostAttentionProgram> sealed;
     sealed.reserve(count);
     for (unsigned r = 0; r < count; ++r)
@@ -119,7 +120,8 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
         : rows[0].staticExperts ? llaminarPostAttentionDraftRowsFlowEntry()
         : isHosted ? llaminarPostAttentionHostedRowsFlowEntry()
                    : llaminarPostAttentionRowsFlowEntry();
-    const auto admitted = Boundary::prepare(device, entry, kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
+    const unsigned sharedBytes = grouped ? decode_flow::kGroupedPostSharedBytes : 0u;
+    const auto admitted = Boundary::prepare(device, entry, kThreads, sharedBytes, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
     if (!S::admits(admitted.maximumGrid(), wide ? S::kMaxRows : count))
         throw std::invalid_argument("DeepSeek-V4 post-attention rows: the device does not keep the whole grid resident");
     const unsigned grid = grouped ? std::min(admitted.maximumGrid(), 528u) : S::kGrid;
