@@ -2174,6 +2174,15 @@ namespace llaminar2::moe_activation_packet_device
         packDispatchMetadataBlock(launch, smem);
     }
 
+    /** @brief One block's scratch while it publishes a compact row. */
+    struct CompactDispatchRowShared
+    {
+        std::uint32_t active;
+        std::int32_t source_row;
+        std::uint32_t use_q8_wire;
+        Q8DispatchWireScratch q8_scratch;
+    };
+
     /**
      * @brief Gather compact live hidden rows directly into the mapped packet.
      *
@@ -2185,15 +2194,19 @@ namespace llaminar2::moe_activation_packet_device
      * direct mapped access for decode-sized packets on the measured topology.
      * Shared-physical launches use the separate union writer, which publishes
      * each original row required by this channel group exactly once.
+     * @param launch Compact-row lane, whose metadata has already been published.
+     * @param compact_row Destination row. Rows behind the lane's live count remain untouched.
+     * @param smem Block scratch. Join the block before reusing it for another row.
      */
-    static __global__ void packDispatchHiddenKernel(
-        LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
+    static __device__ __forceinline__ void packCompactDispatchRow(
+        const MoEOverlayActivationDispatchPackLaunch &launch,
+        std::size_t compact_row,
+        CompactDispatchRowShared &smem)
     {
-        __shared__ std::uint32_t block_active;
-        __shared__ std::int32_t block_source_row;
-        __shared__ std::uint32_t use_q8_wire;
-        __shared__ Q8DispatchWireScratch q8_scratch;
-        const std::size_t compact_row = static_cast<std::size_t>(blockIdx.x);
+        auto &block_active = smem.active;
+        auto &block_source_row = smem.source_row;
+        auto &use_q8_wire = smem.use_q8_wire;
+        auto &q8_scratch = smem.q8_scratch;
         if (threadIdx.x == 0u)
         {
             block_active = 0u;
@@ -2259,6 +2272,14 @@ namespace llaminar2::moe_activation_packet_device
             for (std::size_t column = threadIdx.x; column < width; column += blockDim.x)
                 dst_row[column] = src_row[column];
         }
+    }
+
+    /** @brief Write every live compact row; each CTA owns one. */
+    static __global__ void packDispatchHiddenKernel(
+        LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
+    {
+        __shared__ CompactDispatchRowShared smem;
+        packCompactDispatchRow(launch, static_cast<std::size_t>(blockIdx.x), smem);
     }
 
     /** @brief One block's scratch while it publishes a shared original row. */

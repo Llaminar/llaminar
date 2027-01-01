@@ -425,7 +425,7 @@ namespace llaminar2
      * @brief Contract the remote activation packets and the colocated CPU ticket of one prefill layer into one launch.
      * @param graph Authority graph, after its post-attention region was lowered.
      * @param layer_prefix Layer stage-name prefix.
-     * @param rows The chunk's device-counted rows. A one-row bucket keeps its two fused publishers.
+     * @param rows The chunk's device-counted rows, one row included.
      * @param grid The layer's shared prefill selector, which gains the hand-over as its third role.
      * @throws std::logic_error If the layer lacks one of its original publishers or its route ledger.
      *

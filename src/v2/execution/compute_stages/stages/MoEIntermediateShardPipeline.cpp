@@ -5427,30 +5427,46 @@ void lowerCUDAPrefillCpuHandover(ComputeGraph &graph, const std::string &layer_p
     std::shared_ptr<deepseek4::cuda::DenseTPPrefillGridControl> grid)
 {
 #ifdef HAVE_CUDA
-    // A one-row bucket already publishes each packet in one fused kernel and has no shared activation matrix.
-    if (rows.physicalRows() == 1) return;
     const auto require = [&](bool condition, const char *reason) {
         if (!condition) throw std::logic_error(layer_prefix + "prefill CPU hand-over contraction failed: " + reason);
     };
     require(ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()) && rows.countOwner() && grid, "authority_or_count");
     const auto ticket_name = layer_prefix + "moe_overlay_ticket_publish";
-    const auto packets_name = layer_prefix + "moe_overlay_activation_dispatch_pack_batch";
+    // One row with one remote lane has a scalar publisher, named after its lane. All other shapes have one batch.
+    std::string packets_name;
+    for (const auto &name : graph.getExecutionOrder())
+        if (name.starts_with(layer_prefix + "moe_overlay_activation_dispatch_pack_"))
+        {
+            require(packets_name.empty(), "several_packet_publishers");
+            packets_name = name;
+        }
     const auto *ticket_node = graph.getNode(ticket_name);
-    const auto *packets_node = graph.getNode(packets_name);
+    const auto *packets_node = packets_name.empty() ? nullptr : graph.getNode(packets_name);
     const auto *ordered_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce");
     const auto *ticket = ticket_node ? dynamic_cast<const MoEOverlayTicketPublishStage *>(ticket_node->stage.get()) : nullptr;
-    const auto *packets = packets_node
+    const auto *batch = packets_node
         ? dynamic_cast<const MoEOverlayActivationDispatchPackBatchStage *>(packets_node->stage.get()) : nullptr;
+    const auto *scalar = packets_node
+        ? dynamic_cast<const MoEOverlayActivationDispatchPackStage *>(packets_node->stage.get()) : nullptr;
     const auto *ordered = ordered_node
         ? dynamic_cast<const MoECanonicalRouteReduceStage *>(ordered_node->stage.get()) : nullptr;
-    require(ticket && packets && ordered, "missing_ticket_packets_or_ledger");
+    require(ticket && (batch || scalar) && ordered, "missing_ticket_packets_or_ledger");
     require(ordered->params().node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort,
         "ledger_names_no_cohort");
+    // Decode shares the one-row graph shape but has no chunk count, so a one-row bucket arrives without one.
+    const auto counted = [&](auto params) {
+        require(params.active_row_count_device == rows.countOwner() ||
+            (!params.active_row_count_device && rows.physicalRows() == 1), "foreign_row_count");
+        params.active_row_count_device = rows.countOwner();
+        return params;
+    };
     // The unit before the CPU boundary ends at one of the two publishers. The launch takes over that cut.
     const auto terminal = ticket_node->heterogeneous_ticket_unit_contract ? ticket_name : packets_name;
     grid->declareCpuHandover();
     auto replacement = std::make_unique<CUDAPrefillCpuHandoverStage>(CUDAPrefillCpuHandoverStage::Declaration{
-        .ticket = ticket->params(), .packets = packets->getParams(),
+        .ticket = counted(ticket->params()),
+        .packets = batch ? CUDAPrefillCpuHandoverStage::Packets::of(counted(batch->getParams()))
+                         : CUDAPrefillCpuHandoverStage::Packets::of(counted(scalar->getParams())),
         .assignment = ordered->params().domain_route_assignment, .rows = rows, .grid = std::move(grid)});
     GraphComposer composer(graph);
     (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{

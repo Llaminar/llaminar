@@ -3260,18 +3260,21 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortInlineTicketReplay)
 }
 
 /**
- * @test The second GPU's hand-over is one control and one work node, and owes one epoch in every layer.
+ * @brief Replay the second GPU's hand-over of one prefill layer.
+ * @param M Row capacity of the bucket.
  *
  * The control must wait until the root has consumed the prior epoch. Batches without GPU-owned slots submit
  * no payload, yet still release, or the root would wait forever. An aborted lane publishes nothing, carries
  * the abort epoch on both ends, and the same capture works again after the lane was reset.
  */
-TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortPeerEpochReplay)
+static void replayCountedCohortPeerEpoch(int M)
 {
+    SCOPED_TRACE("capacity=" + std::to_string(M));
     const int ordinal = selectVisibleCUDA0();
     ScopedCUDAStream s;
-    constexpr int kTopK = 6, M = 65;
-    constexpr std::size_t slots = std::size_t(M) * kTopK, width = 67;
+    constexpr int kTopK = 6;
+    constexpr std::size_t width = 67;
+    const auto slots = static_cast<std::uint32_t>(M * kTopK);
     DeviceArray<float> dSource(slots * width), dMapped(slots * width);
     DeviceArray<std::int32_t> dOwners(slots), dLive(1);
     DeviceArray<std::uint64_t> dTags(slots);
@@ -3301,7 +3304,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortPeerEpochReplay)
     std::uint64_t released = 0;
     for (const auto &step : {Step{"full", M, Owner::Gpu, false}, Step{"one row", 1, Owner::Mixed, false},
             Step{"empty", 0, Owner::Gpu, false}, Step{"CPU only", M, Owner::Cpu, false}, Step{"skewed", M, Owner::Last, false},
-            Step{"partial", 7, Owner::Mixed, false}, Step{"aborted", M, Owner::Gpu, true}, Step{"after reset", M, Owner::Mixed, false}})
+            Step{"partial", std::min(M, 7), Owner::Mixed, false}, Step{"aborted", M, Owner::Gpu, true}, Step{"after reset", M, Owner::Mixed, false}})
     {
         SCOPED_TRACE(step.label);
         const int active = step.live * kTopK;
@@ -3354,11 +3357,18 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortPeerEpochReplay)
     }
 }
 
+/** @test The second GPU's hand-over is one control and one work node, and owes one epoch in every layer. */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortPeerEpochReplay)
+{
+    for (const int capacity : {1, 65}) ASSERT_NO_FATAL_FAILURE(replayCountedCohortPeerEpoch(capacity));
+}
+
 /**
  * @test One outbound launch hands the CPUs exactly the bytes of the separate publishers.
  *
  * Two remote lanes share one activation matrix; a third CPU participant is colocated. The reference is the
- * production metadata and union kernel pair, run on a second set of packets, grants and controls. The ticket
+ * production metadata and union kernel pair, run on a second set of packets, grants and controls. In a one-row
+ * bucket each lane has its own compact row, and the reference is the fused one-row publisher. The ticket
  * is checked against the router tables: routes of all live rows, hidden rows only where a route leaves the
  * GPUs. Bytes outside that set keep a poison value, so neither capacity nor unneeded rows cross the bus.
  * A malformed route aborts the lanes but still releases every consumer.
@@ -3371,13 +3381,14 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
     constexpr int kTopK = 6, kExperts = 16, kLanes = 2, kLocalCpu = 1;
     constexpr std::uint32_t kStage = 1; // Behind admission: the grant below is already active.
     constexpr float kPoison = -142.f;
-    enum class Routes { Mixed, GpuOnly, LocalOnly, LastRemote, Malformed };
+    enum class Routes { Mixed, GpuOnly, LocalOnly, RemoteOnly, LastRemote, Malformed };
     struct Step { const char *label; int live; Routes routes; };
 
-    for (const auto [M, kH] : {std::pair{2, 4096}, std::pair{65, 67}, std::pair{513, 512}})
+    for (const auto [M, kH] : {std::pair{1, 4096}, std::pair{1, 67}, std::pair{2, 4096}, std::pair{65, 67}, std::pair{513, 512}})
     {
         SCOPED_TRACE("rows=" + std::to_string(M) + " width=" + std::to_string(kH));
         const std::size_t slots = std::size_t(M) * kTopK, width = kH, cells = std::size_t(M) * width;
+        const bool oneRow = M == 1;
         std::vector<float> hidden(cells);
         for (std::size_t i = 0; i < cells; ++i) hidden[i] = 0.03125f * static_cast<float>(1u + i % 251u);
         DeviceArray<float> dHidden(cells), dExperts(slots), dWeights(slots);
@@ -3408,7 +3419,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
                 : rowIds(kLanes * rows), offsets(kLanes * (rows + 1)), experts(kLanes * slots), original(kLanes * slots),
                   compact(kLanes * slots), weights(kLanes * slots), hidden(cells) {}
         };
-        Packets reference(M, slots, cells), fused(M, slots, cells);
+        const std::size_t packetCells = oneRow ? kLanes * cells : cells;
+        Packets reference(M, slots, packetCells), fused(M, slots, packetCells);
         const auto lanesOf = [&](Packets &p) {
             std::vector<handover::PrefillCpuHandoverLane> lanes(kLanes);
             for (int lane = 0; lane < kLanes; ++lane)
@@ -3418,12 +3430,13 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
                     .packet = {.row_ids = p.rowIds.ptr + lane * M, .entry_offsets = p.offsets.ptr + lane * (M + 1),
                         .expert_ids = p.experts.ptr + lane * slots, .route_weights = p.weights.ptr + lane * slots,
                         .original_route_slots = p.original.ptr + lane * slots, .compact_route_slots = p.compact.ptr + lane * slots,
-                        .hidden_rows_fp32 = p.hidden.ptr, .row_capacity = std::size_t(M), .entry_capacity = slots,
+                        .hidden_rows_fp32 = p.hidden.ptr + (oneRow ? lane * cells : 0u), .row_capacity = std::size_t(M), .entry_capacity = slots,
                         .d_model = kH, .top_k = kTopK},
-                    .hidden_payload_layout = MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows,
+                    .hidden_payload_layout = oneRow ? MoEOverlayActivationHiddenPayloadLayout::CompactRows
+                                                    : MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows,
                     .control = p.controls.ptr + lane, .grant = p.grants.ptr + lane, .target_participant_id = 2 + lane,
                     .physical_rows = M, .stage_ordinal = kStage, .model_layer_index = 7};
-                if (!lane)
+                if (!lane && !oneRow)
                 {
                     lanes[lane].pack.shared_row_controls = p.controls.ptr;
                     lanes[lane].pack.shared_row_target_count = kLanes;
@@ -3448,12 +3461,19 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
         auto refused = fusedLanes;
         refused[1].pack.active_row_count_device = nullptr;
         EXPECT_THROW((void)handover::preparePrefillCpuHandover(ordinal, arguments, refused), std::invalid_argument);
+        if (oneRow)
+        {
+            refused = fusedLanes;
+            refused[1].pack.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch;
+            EXPECT_THROW((void)handover::preparePrefillCpuHandover(ordinal, arguments, refused), std::invalid_argument)
+                << "these lanes read one shared row that a compact lane does not write";
+        }
         const auto program = handover::preparePrefillCpuHandover(ordinal, arguments, fusedLanes);
         ASSERT_GT(program.arguments.resident, 0u);
 
         for (const auto &step : {Step{"full", M, Routes::Mixed}, Step{"one row", 1, Routes::Mixed}, Step{"empty", 0, Routes::Mixed},
                 Step{"partial", std::min(M, 17), Routes::Mixed}, Step{"no CPU route", M, Routes::GpuOnly},
-                Step{"local only", M, Routes::LocalOnly}, Step{"skewed", M, Routes::LastRemote},
+                Step{"local only", M, Routes::LocalOnly}, Step{"remote only", M, Routes::RemoteOnly}, Step{"skewed", M, Routes::LastRemote},
                 Step{"malformed", M, Routes::Malformed}, Step{"after abort", M, Routes::Mixed}})
         {
             SCOPED_TRACE(step.label);
@@ -3470,6 +3490,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
                 case Routes::Mixed: expert = row % 4 == 3 ? slot % 4 : (slot * 7 + row) % kExperts; break; // Every fourth row stays on the GPUs.
                 case Routes::GpuOnly: expert = slot % 4; break;
                 case Routes::LocalOnly: expert = 4 + slot % 4; break;
+                case Routes::RemoteOnly: expert = 8 + slot % 8; break;
                 case Routes::LastRemote: expert = slot + 1 == active ? 8 : slot % 4; break;
                 }
                 experts[slot] = static_cast<float>(expert);
@@ -3511,7 +3532,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
                 for (auto *ids : {&p->rowIds, &p->offsets, &p->experts, &p->original, &p->compact})
                     ids->upload(std::vector<std::int32_t>(ids->count, -7), s.stream);
                 p->weights.upload(std::vector<float>(p->weights.count, kPoison), s.stream);
-                p->hidden.upload(std::vector<float>(cells, kPoison), s.stream);
+                p->hidden.upload(std::vector<float>(packetCells, kPoison), s.stream);
                 p->signals.zero(s.stream);
             }
             for (auto *values : {&ticketExperts, &ticketWeights, &ticketHidden})
@@ -3521,7 +3542,11 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
             ticketSignal.zero(s.stream);
 
             for (const auto &lane : referenceLanes)
-                ASSERT_TRUE(cudaMoEOverlayActivationPackDispatch(&lane.pack, ordinal, s.stream));
+            {
+                const MoEOverlayActivationSingleRowDispatchPackLaunch single{.packet = lane.pack, .publication = lane.publication};
+                ASSERT_TRUE(oneRow ? cudaMoEOverlayActivationPackSingleRowDispatch(&single, ordinal, s.stream)
+                                   : cudaMoEOverlayActivationPackDispatch(&lane.pack, ordinal, s.stream));
+            }
             auto sealed = program.arguments;
             void *kernelArguments[]{&sealed};
             requireCUDA(cudaLaunchCooperativeKernel(program.function,
@@ -3530,7 +3555,11 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
             requireCUDA(cudaStreamSynchronize(s.stream), "prefill CPU hand-over completion");
 
             EXPECT_EQ(fused.rowIds.download(s.stream), reference.rowIds.download(s.stream));
-            EXPECT_EQ(fused.offsets.download(s.stream), reference.offsets.download(s.stream));
+            auto wantOffsets = reference.offsets.download(s.stream);
+            // The metadata scan clears the first offset before it finds the bad route. Nobody reads an aborted packet.
+            if (oneRow && step.routes == Routes::Malformed)
+                for (int lane = 0; lane < kLanes; ++lane) wantOffsets[lane * (M + 1)] = 0;
+            EXPECT_EQ(fused.offsets.download(s.stream), wantOffsets);
             EXPECT_EQ(fused.experts.download(s.stream), reference.experts.download(s.stream));
             EXPECT_EQ(fused.original.download(s.stream), reference.original.download(s.stream));
             EXPECT_EQ(fused.compact.download(s.stream), reference.compact.download(s.stream));

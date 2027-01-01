@@ -601,6 +601,11 @@ TEST(DeepSeekV4PrefillImages, CpuHandoverJoinsColdGridRosterOnce)
     EXPECT_THROW(handing.bind(program, &stream), std::invalid_argument);
     handing.retire(Role::CpuHandover);
     EXPECT_NO_THROW(handing.bind(program, &stream));
+    // A one-row bucket hands over like every other one.
+    Grid single(device, DeviceRowRange::deviceCounted(1, &count), positions.data(), false, Cut::JoinedWindow, grouped);
+    single.declareCpuHandover();
+    program.arguments.capacity = 1;
+    EXPECT_NO_THROW(single.bind(program, &stream));
     // The layer that keeps one terminal row never serves CPU experts.
     Grid terminal(device, rows, positions.data(), false, Cut::JoinedTerminalWindow, grouped, IndexQueryImage::FloatHeads,
         {kept.data(), positions.data()});

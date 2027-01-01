@@ -1025,7 +1025,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     handing.recordCpuHandover(stream_);
     ASSERT_TRUE(witness.endCapture());
     // One selector and three work nodes. With two collectives, and two inbound kernels behind the CPU, a
-    // layer of the first GPU then has eight, which is the engine's budget per layer.
+    // layer of the first GPU then has eight, which is the engine's budget per layer. Capacity 1 is included.
     std::vector<ll::GPUGraphKernelNodeInfo> layerKernels;
     std::string inventoryError;
     ASSERT_TRUE(witness.inspectKernelNodes(layerKernels, &inventoryError)) << inventoryError;

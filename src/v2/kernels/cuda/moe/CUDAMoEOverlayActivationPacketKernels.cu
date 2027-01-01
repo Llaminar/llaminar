@@ -479,8 +479,9 @@ namespace llaminar2::cuda_moe_packet
          *
          * Phase 1 writes the packet metadata, the ticket header and the live routes. The grid barrier then makes
          * each lane's validated grant visible, which decides whether the lane may send rows. Phase 2 stripes the
-         * live rows. Every block fences its mapped writes before the second grid barrier, so the releases behind
-         * it cover the whole payload for any CPU, whichever block wrote it.
+         * live rows: lanes that share one activation matrix have one writer for it, and a one-row bucket gives
+         * every lane its own compact row. Every block fences its mapped writes before the second grid barrier, so
+         * the releases behind it cover the whole payload for any CPU, whichever block wrote it.
          *
          * The colocated CPU gets only rows with a CPU route. It reads the ticket's hidden plane in two places,
          * MoESparseDispatchStage::execute() and MoERankBatchDispatchStage::packParticipant(). Both copy exactly
@@ -499,6 +500,7 @@ namespace llaminar2::cuda_moe_packet
             {
                 DispatchMetadataBlockShared metadata;
                 SharedDispatchRowShared row;
+                CompactDispatchRowShared compact;
             };
             __shared__ Scratch scratch;
             const auto grid = cooperative_groups::this_grid();
@@ -535,8 +537,11 @@ namespace llaminar2::cuda_moe_packet
                 for (unsigned lane = 0; lane < a.laneCount; ++lane)
                 {
                     const auto &pack = a.lanes[lane].pack;
-                    if (!pack.shared_row_writer) continue;
-                    packSharedDispatchRow(pack, static_cast<std::int32_t>(row), scratch.row);
+                    if (pack.hidden_payload_layout == MoEOverlayActivationHiddenPayloadLayout::CompactRows)
+                        packCompactDispatchRow(pack, row, scratch.compact);
+                    else if (pack.shared_row_writer)
+                        packSharedDispatchRow(pack, static_cast<std::int32_t>(row), scratch.row);
+                    else continue;
                     __syncthreads();
                 }
                 const std::size_t slot = static_cast<std::size_t>(row) * a.topK + threadIdx.x;
@@ -561,17 +566,19 @@ namespace llaminar2::cuda_moe_packet
         const auto &a = arguments;
         const auto &t = a.ticket;
         if (!a.lanes || !a.laneCount || a.laneCount != lanes.size() || a.resident || !a.hidden || !a.experts ||
-            !a.weights || !a.participants || !a.liveRows || a.capacity <= 1 || a.width <= 0 || a.topK <= 0 ||
+            !a.weights || !a.participants || !a.liveRows || a.capacity <= 0 || a.width <= 0 || a.topK <= 0 ||
             static_cast<unsigned>(a.topK) > kDispatchMetadataBlockThreads || !t.liveRows || !t.placementEpoch ||
             !t.requestEpoch || !t.experts || !t.weights || !t.hidden || !t.publication.valid())
-            throw std::invalid_argument("Prefill CPU hand-over requires a complete multi-row ticket and its device sources");
+            throw std::invalid_argument("Prefill CPU hand-over requires a complete ticket and its device sources");
         for (const auto &lane : lanes)
         {
             const auto &p = lane.pack;
             if (!p.valid() || !lane.publication.valid() || p.physical_rows != a.capacity ||
                 p.active_row_count_device != a.liveRows || p.packet.top_k != a.topK || p.packet.d_model != a.width ||
                 p.hidden_rows_fp32 != a.hidden || p.route_expert_ids_fp32 != a.experts || p.route_weights != a.weights ||
-                p.hidden_payload_layout != MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows)
+                p.hidden_payload_layout != MoEOverlayActivationPayloadSelection::forPhysicalRows(a.capacity).layout ||
+                // These policies let several one-row lanes read one shared row, which compact lanes never write.
+                (a.capacity == 1 && a.laneCount > 1 && moeOverlayWirePolicyUsesSharedSingleRowHidden(p.prefill_wire_policy)))
                 throw std::invalid_argument("Prefill CPU hand-over lane disagrees with the layer's rows, routes or hidden bank");
         }
         int per_processor = 0;
