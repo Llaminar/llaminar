@@ -388,40 +388,48 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
 {
     const Workload work;
     if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
-    const auto runner = makeRunner(work.model, 8704, prefillGraphBucketSizes(work.chunk));
-    if (servedOtherRank(*runner)) return;
-    std::ofstream logits(work.directory / "timing.f32", std::ios::binary); // Of every prompt and of the last token behind it, to compare placements.
     const auto now = [] { return std::chrono::steady_clock::now(); };
     const auto milliseconds = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+    const char *const longest = std::getenv("DEEPSEEK41_LONGEST_PROMPT");
+    const std::size_t limit = longest ? std::stoull(longest) : 8000;
+    const char *const wanted = std::getenv("DEEPSEEK41_DECODE_STEPS");
+    const int decodes = wanted ? std::stoi(wanted) : 200;
+    const auto begun = now();
+    const auto runner = makeRunner(work.model, static_cast<int>(limit) + 504 + decodes, prefillGraphBucketSizes(work.chunk));
+    std::cout << "ready after " << milliseconds(begun, now()) / 1000 << " s" << std::endl;
+    if (servedOtherRank(*runner)) return;
+    std::ofstream logits(work.directory / "timing.f32", std::ios::binary); // Of every prompt and of the last token behind it, to compare placements.
     prefill(*runner, work.longPrompt(300));
     (void)logitsOf(*runner, work.vocab);
-    const auto decoded = work.longPrompt(200);
-    for (const std::size_t rows : {16u, 300u, 1399u, 1600u, 8000u})
+    const auto decoded = work.longPrompt(static_cast<std::size_t>(decodes));
+    for (const std::size_t rows : {16u, 300u, 1399u, 1600u, 8000u, 32000u})
     {
+        if (rows > limit) continue;
+        const int repeats = rows > 8000 ? 3 : 7;
         const auto tokens = work.longPrompt(rows);
         std::vector<double> times;
-        for (int repeat = 0; repeat < 7; ++repeat)
+        for (int repeat = 0; repeat < repeats; ++repeat)
         {
             runner->clearCache();
             const auto start = now();
             if (!runner->prefill(tokens)) throw std::runtime_error(runner->lastError());
             const auto row = logitsOf(*runner, work.vocab);
             times.push_back(milliseconds(start, now()));
-            if (repeat == 6) append(logits, row);
+            if (repeat + 1 == repeats) append(logits, row);
         }
         std::ranges::sort(times);
         std::vector<double> steps;
-        for (int n = 0; n < 200; ++n)
+        for (int n = 0; n < decodes; ++n)
         {
             const auto start = now();
             feed(*runner, decoded[static_cast<std::size_t>(n)]);
             const auto row = logitsOf(*runner, work.vocab);
             steps.push_back(milliseconds(start, now()));
-            if (n == 199) append(logits, row);
+            if (n + 1 == decodes) append(logits, row);
         }
         std::ranges::sort(steps);
-        std::cout << "chunk " << work.chunk << ", prompt " << rows << ": median " << times[3] << " ms (" << times.front() << " to " << times.back() << "), " << static_cast<double>(rows) / times[3] * 1000
-                  << " tokens/s; decode behind it: median " << steps[100] << " ms, 10% " << steps[20] << ", 90% " << steps[180] << std::endl;
+        std::cout << "chunk " << work.chunk << ", prompt " << rows << ": median " << times[times.size() / 2] << " ms (" << times.front() << " to " << times.back() << "), " << static_cast<double>(rows) / times[times.size() / 2] * 1000
+                  << " tokens/s; decode behind it: median " << steps[steps.size() / 2] << " ms, 10% " << steps[steps.size() / 10] << ", 90% " << steps[steps.size() * 9 / 10] << std::endl;
     }
     runner->shutdownMPIWorkers();
 }

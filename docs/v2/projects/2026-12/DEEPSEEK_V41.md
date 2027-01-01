@@ -23,8 +23,9 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | First decode step, not tuned | H100 NVL, 10 layers and head: 4.7 ms at a few hundred tokens, 5.5 ms at 1,500. Reading the 6.2 GB of weights once takes 1.6 ms |
 | The place of an expert changes no byte | One card with `cpu:0`, `cpu:1` or both: tiny model with BF16, Q8_0 and acting SwiGLU limits, 1 or 3 of 6 experts on the card; real weights, first 10 layers, 200 or 20 of 384 on the card with both sockets. Logits equal the all-on-card run. Two cards with both CPUs, 383, 200 or 20 experts per layer on the cards: real weights, first 10 layers, same result. Layers with none or all of their experts on the cards beside other layers: tiny model only. Needs `--moe-residency-maintenance off` |
 | Two cards compute what one computes | Real weights, first 10 layers, all experts on the cards: every stage of 26 traced rows from the cards' own inputs within 6e-7 of FP64, no other route or shortlist entry. Everything but the partial sums has the same bytes on both cards, and another assignment of experts to cards gives the same logits. Seeded noise of 1e-7 in the engine moves the KL to the reference equally for one and two cards |
-| The complete model computes what the oracle computes | 38 rows behind prompts of 17, 2,700 and 2,880 tokens, 216 of 384 experts per layer on the cards, n-gram rows from the mapped file: top token equal in 35, mean KL of decoded rows 2e-3 to 6e-3. The largest KL, 0.17 in one row with a flat distribution, lies inside the spread of oracle runs with seeded noise of 1e-7. Five prompts were answered sensibly and ended by themselves |
-| Each rank holds what its plan says | First 10 layers, chunks of 2,048 and 512 rows, n-gram table mapped or spread over both nodes: at most 1.2 GiB above the plan per rank. The graphs of a card share the rows of their CPU tickets |
+| The complete model computes what the oracle computes | 38 rows behind prompts of 17, 2,700 and 2,880 tokens, 216 of 384 experts per layer on the cards, n-gram table mapped from the file or spread over the RAM of both nodes, with equal logits: top token equal in 35, mean KL of decoded rows 2e-3 to 6e-3. The largest KL, 0.17 in one row with a flat distribution, lies inside the spread of oracle runs with seeded noise of 1e-7. Five prompts were answered sensibly and ended by themselves |
+| Each rank holds what its plan says on 10 layers, not yet on 40 | First 10 layers, chunks of 2,048 and 512 rows, n-gram table mapped or spread over both nodes: at most 1.2 GiB above the plan per rank. The graphs of a card share the rows of their CPU tickets. **The complete model holds more: about 8.5 GiB above its plan of 307.5 GiB in chunks of 512 rows, nearly all in the reading rank, and about 1.5 GiB above 326.9 GiB in chunks of 2,048. Cause unknown** |
+| First speed of the complete model, not tuned | Release, 2 H100 NVL and 2 sockets, n-gram table in RAM, 230 to 232 (chunks of 512 rows) or 224 to 226 (2,048) of 384 experts per layer on the cards. Decode 24 to 25.5 ms per token. Prefill in tokens/s, 512 / 2,048 rows: 556 / 554 for 300 tokens, 747 / 1,086 for 1,600, 1,112 / 1,619 for 8,000, 1,221 / 1,767 for 32,000. Same logits for both chunk sizes. Loading takes 282 to 302 s |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
@@ -172,7 +173,7 @@ Each step ends with its own proof; later steps do not start on a red one.
 3. CPU graph on a layer slice, then the CPU expert tier. This is the second oracle for CUDA.
 4. CUDA tiles for the V4.1 geometry in `kernels/cuda/deepseek41/`, replayed one by one against the CPU primitives.
 5. Decode and prefill grids (four kinds + post) with the bounded suffix: done for one card.
-6. Experts on CPUs beside one card, and two cards: done. Mixed `2xCUDA + 2xCPU`: done for the first 10 layers. Then prefix archive.
+6. Experts on CPUs beside one card, two cards, and mixed `2xCUDA + 2xCPU`: done. Then prefix archive.
 7. Verification on the full model: KLD panel, terminal-row comparison, grid census (exactly 40 pre + 40 post per
    forward on each card), reset replay, zero spills, then Release timing against a measured roofline.
 
@@ -180,5 +181,9 @@ Not planned here: DSpark, image prompts, several requests per graph, ROCm. All f
 
 ## Open
 
-- CPU expert bandwidth is unmeasured. At 200-216 GPU experts about 44-48% of routed work is on the host when
-  routing is uniform, roughly 1.8-2.0 GiB of weights per token. This, not the GPU grids, is likely to bound decode.
+- What bounds decode is only partly known. With counters on, a token takes 26 ms; each socket computes its experts for 5 to 6 ms of it, one layer after the
+  other, and the CPU service beside the cards waits 16.5 ms for the next layer's rows. That wait holds the card's work and its wait for the
+  other socket; no counter separates the two. By the widths of the packets, 39 to 42% of the routes go to the CPUs.
+- The CPU's bare memory bandwidth, the n-gram gather rate for a chunk of 2,048 rows, and routing frequencies are unmeasured. So is a placement
+  that prefers layers 0-19 on the cards.
+- The memory above the plan of the complete model, see above.

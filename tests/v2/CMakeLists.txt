@@ -11574,9 +11574,11 @@ if(HAVE_CUDA)
         integration/kernels/deepseek41/Test__CUDADeepSeekV41Grids.cpp
         integration/kernels/deepseek41/Test__CUDADeepSeekV41Chunks.cpp
         integration/kernels/deepseek41/CUDADeepSeekV41RecordReplay.cu)
-    set_target_properties(v2_integration_cuda_deepseek41_grids PROPERTIES
-        CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
-        CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON)
+    if(TARGET v2_integration_cuda_deepseek41_grids) # A Release tree has only the selected test targets.
+        set_target_properties(v2_integration_cuda_deepseek41_grids PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON)
+    endif()
     target_include_directories(v2_integration_cuda_deepseek41_grids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(v2_integration_cuda_deepseek41_grids PRIVATE llaminar2_core v2_test_utils CUDA::cudart GTest::gtest_main)
     add_v2_test(V2_Integration_CUDA_DeepSeekV41Grids
@@ -11658,7 +11660,9 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 2 NO_MODELS TIMEOUT 120)
-    set_tests_properties(V2_Integration_CUDA_DeepSeekV41PlacementGraphs PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+    if(TEST V2_Integration_CUDA_DeepSeekV41PlacementGraphs)
+        set_tests_properties(V2_Integration_CUDA_DeepSeekV41PlacementGraphs PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+    endif()
     foreach(encoding BF16 Q8_0 Clamped)
         foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "OneCardHalfOnTwoCPUs;1;2" "OneCardFiveOnTwoCPUs;1;2"
                      "OneCardOneOnTwoCPUs;1;2" "OneCardUnevenCPU0;1;1" "OneCardUnevenCPU1;1;2" "OneCardUnevenTwoCPUs;1;2" "TwoCards;2;1" "TwoCardsOtherOwners;2;1"
@@ -11676,6 +11680,9 @@ if(HAVE_CUDA)
                 LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;ByteExact;Regression"
                 ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
                 MPI_PROCS ${ranks} NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 180)
+            if(NOT TEST ${test})
+                continue()
+            endif()
             if(cards GREATER 1)
                 set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
             endif()
