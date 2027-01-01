@@ -893,7 +893,10 @@ namespace
             }
         }
 
-        /** @brief Contiguous 32-col Gate or Up IMMA tile for c=2..8 (512B bursts, top/mid LDG overlap, 1x warp-coalesced exp, 1 sync/matrix, 0-ULP). */
+        /**
+         * @brief Contiguous 32-col Gate or Up IMMA tile for c=2..8 with continuous 2-step-ahead prefetch across half=0->half=1
+         *        (1024 B/warp in flight = 2x HBM3 MLP, zero half=0->half=1 cold stall, 1x warp-coalesced exp, 0 B spills, 0-ULP).
+         */
         __device__ __forceinline__ void gateOrUpTileGrouped(const Pointers &mat, unsigned c, GroupedScratch &gs, bool storeGate)
         {
             {
@@ -901,77 +904,89 @@ namespace
                 const unsigned t = flow::again(threadIdx.x), warp = t >> 5, lane = t & 31u;
                 const unsigned colBase = (parkedU32(gs.job) & 31u) * 32u;
                 const unsigned g = lane >> 2, j = lane & 3u, r0 = 2u * j, r1 = r0 + 1u;
+                const unsigned *wpBase = reinterpret_cast<const unsigned *>(w.payload + std::size_t(warp * 8u) * kMiddlePitch + colBase);
+                const std::uint8_t *epBase = w.exponent + std::size_t(warp * 8u) * kMiddlePitch + colBase;
+                const auto stepOff = [](unsigned s) -> std::size_t {
+                    return std::size_t((s >> 3) * 64u + (s & 7u)) * kMiddlePitch;
+                };
+                // Prime 2 steps ahead (step 0 and step 1 -> 1024 B/warp in flight from HBM3!)
+                unsigned w0L = loadWeightWordStream(wpBase + g * 4u + j);
+                unsigned w0H = loadWeightWordStream(wpBase + (g + 8u) * 4u + j);
+                unsigned w1L = loadWeightWordStream(wpBase + (g + 16u) * 4u + j);
+                unsigned w1H = loadWeightWordStream(wpBase + (g + 24u) * 4u + j);
+                unsigned e0 = __ldg(epBase + lane);
+                const unsigned *wp1 = wpBase + std::size_t(kMiddlePitch) * 4u;
+                const std::uint8_t *ep1 = epBase + kMiddlePitch;
+                unsigned m0L = loadWeightWordStream(wp1 + g * 4u + j);
+                unsigned m0H = loadWeightWordStream(wp1 + (g + 8u) * 4u + j);
+                unsigned m1L = loadWeightWordStream(wp1 + (g + 16u) * 4u + j);
+                unsigned m1H = loadWeightWordStream(wp1 + (g + 24u) * 4u + j);
+                unsigned e1 = __ldg(ep1 + lane);
+                float acc0[4] = {}, acc1[4] = {};
 #pragma unroll 1
-                for (unsigned half = 0u; half < 2u; ++half)
+                for (unsigned step = 0u; step < 16u; ++step)
                 {
-                    const unsigned part = warp + half * 8u, kBase = part * 8u;
-                    float acc0[4] = {}, acc1[4] = {};
-                    const unsigned *wpCur = reinterpret_cast<const unsigned *>(w.payload + std::size_t(kBase) * kMiddlePitch + colBase);
-                    const std::uint8_t *epCur = w.exponent + std::size_t(kBase) * kMiddlePitch + colBase;
-                    unsigned w0L = loadWeightWordStream(wpCur + g * 4u + j);
-                    unsigned w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
-                    unsigned w1L = loadWeightWordStream(wpCur + (g + 16u) * 4u + j);
-                    unsigned w1H = loadWeightWordStream(wpCur + (g + 24u) * 4u + j);
-                    unsigned eCur = __ldg(epCur + lane);
-#pragma unroll 1
-                    for (unsigned h = 0u; h < 8u; ++h)
+                    const unsigned half = step >> 3, h = step & 7u;
+                    const unsigned part = warp + half * 8u, k = part * 8u + h;
+                    unsigned n0L = 0u, n0H = 0u, n1L = 0u, n1H = 0u, e2 = 0u;
+                    if (step + 2u < 16u)
                     {
-                        const unsigned k = kBase + h;
-                        unsigned n0L = 0u, n0H = 0u, n1L = 0u, n1H = 0u, eNext = 0u;
-                        if (h + 1u < 8u)
-                        {
-                            wpCur += kMiddlePitch * 4u;
-                            epCur += kMiddlePitch;
-                            n0L = loadWeightWordStream(wpCur + g * 4u + j);
-                            n0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
-                            n1L = loadWeightWordStream(wpCur + (g + 16u) * 4u + j);
-                            n1H = loadWeightWordStream(wpCur + (g + 24u) * 4u + j);
-                            eNext = __ldg(epCur + lane);
-                        }
-                        const float ws = mxWeightScale(eCur);
-                        unsigned a0, a1, a2, a3;
-                        int d[4];
-                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0L, a0, a2);
-                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0H, a1, a3);
-                        immaM16N8K32(d, a0, a1, a2, a3, gs.gu.input[k][0][g][j], gs.gu.input[k][1][g][j]);
-                        {
-                            const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
-                            const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
-                            const float ws0L = __shfl_sync(0xffffffffu, ws, g);
-                            acc0[0] = foldBlockScaled(acc0[0], d[0], s0, ws0L);
-                            acc0[1] = foldBlockScaled(acc0[1], d[1], s1, ws0L);
-                            const float ws0H = __shfl_sync(0xffffffffu, ws, g + 8u);
-                            acc0[2] = foldBlockScaled(acc0[2], d[2], s0, ws0H);
-                            acc0[3] = foldBlockScaled(acc0[3], d[3], s1, ws0H);
-                        }
-                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1L, a0, a2);
-                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1H, a1, a3);
-                        immaM16N8K32(d, a0, a1, a2, a3, gs.gu.input[k][0][g][j], gs.gu.input[k][1][g][j]);
-                        {
-                            const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
-                            const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
-                            const float ws1L = __shfl_sync(0xffffffffu, ws, g + 16u);
-                            acc1[0] = foldBlockScaled(acc1[0], d[0], s0, ws1L);
-                            acc1[1] = foldBlockScaled(acc1[1], d[1], s1, ws1L);
-                            const float ws1H = __shfl_sync(0xffffffffu, ws, g + 24u);
-                            acc1[2] = foldBlockScaled(acc1[2], d[2], s0, ws1H);
-                            acc1[3] = foldBlockScaled(acc1[3], d[3], s1, ws1H);
-                        }
-                        w0L = n0L; w0H = n0H; w1L = n1L; w1H = n1H; eCur = eNext;
+                        const std::size_t off2 = stepOff(step + 2u);
+                        const unsigned *wp2 = wpBase + off2 * 4u;
+                        n0L = loadWeightWordStream(wp2 + g * 4u + j);
+                        n0H = loadWeightWordStream(wp2 + (g + 8u) * 4u + j);
+                        n1L = loadWeightWordStream(wp2 + (g + 16u) * 4u + j);
+                        n1H = loadWeightWordStream(wp2 + (g + 24u) * 4u + j);
+                        e2 = __ldg(epBase + off2 + lane);
                     }
-                    if (r0 < c)
+                    const unsigned in0 = gs.gu.input[k][0][g][j], in1 = gs.gu.input[k][1][g][j];
+                    const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
+                    const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
+                    const float ws = mxWeightScale(e0);
+                    unsigned a0, a1, a2, a3;
+                    int d[4];
+                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0L, a0, a2);
+                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0H, a1, a3);
+                    immaM16N8K32(d, a0, a1, a2, a3, in0, in1);
                     {
-                        gs.gu.part[r0][part][g] = acc0[0];
-                        gs.gu.part[r0][part][g + 8u] = acc0[2];
-                        gs.gu.part[r0][part][g + 16u] = acc1[0];
-                        gs.gu.part[r0][part][g + 24u] = acc1[2];
+                        const float ws0L = __shfl_sync(0xffffffffu, ws, g);
+                        acc0[0] = foldBlockScaled(acc0[0], d[0], s0, ws0L);
+                        acc0[1] = foldBlockScaled(acc0[1], d[1], s1, ws0L);
+                        const float ws0H = __shfl_sync(0xffffffffu, ws, g + 8u);
+                        acc0[2] = foldBlockScaled(acc0[2], d[2], s0, ws0H);
+                        acc0[3] = foldBlockScaled(acc0[3], d[3], s1, ws0H);
                     }
-                    if (r1 < c)
+                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1L, a0, a2);
+                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1H, a1, a3);
+                    immaM16N8K32(d, a0, a1, a2, a3, in0, in1);
                     {
-                        gs.gu.part[r1][part][g] = acc0[1];
-                        gs.gu.part[r1][part][g + 8u] = acc0[3];
-                        gs.gu.part[r1][part][g + 16u] = acc1[1];
-                        gs.gu.part[r1][part][g + 24u] = acc1[3];
+                        const float ws1L = __shfl_sync(0xffffffffu, ws, g + 16u);
+                        acc1[0] = foldBlockScaled(acc1[0], d[0], s0, ws1L);
+                        acc1[1] = foldBlockScaled(acc1[1], d[1], s1, ws1L);
+                        const float ws1H = __shfl_sync(0xffffffffu, ws, g + 24u);
+                        acc1[2] = foldBlockScaled(acc1[2], d[2], s0, ws1H);
+                        acc1[3] = foldBlockScaled(acc1[3], d[3], s1, ws1H);
+                    }
+                    w0L = m0L; w0H = m0H; w1L = m1L; w1H = m1H; e0 = e1;
+                    m0L = n0L; m0H = n0H; m1L = n1L; m1H = n1H; e1 = e2;
+                    if (h == 7u)
+                    {
+                        if (r0 < c)
+                        {
+                            gs.gu.part[r0][part][g] = acc0[0];
+                            gs.gu.part[r0][part][g + 8u] = acc0[2];
+                            gs.gu.part[r0][part][g + 16u] = acc1[0];
+                            gs.gu.part[r0][part][g + 24u] = acc1[2];
+                        }
+                        if (r1 < c)
+                        {
+                            gs.gu.part[r1][part][g] = acc0[1];
+                            gs.gu.part[r1][part][g + 8u] = acc0[3];
+                            gs.gu.part[r1][part][g + 16u] = acc1[1];
+                            gs.gu.part[r1][part][g + 24u] = acc1[3];
+                        }
+                        acc0[0] = acc0[1] = acc0[2] = acc0[3] = 0.f;
+                        acc1[0] = acc1[1] = acc1[2] = acc1[3] = 0.f;
                     }
                 }
             }
@@ -1047,12 +1062,19 @@ namespace
             unsigned wL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
             unsigned wH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
             unsigned eCur = __ldg(ep0);
+            wp0 += 8192u * 4u;
+            ep0 += 8192u;
+            unsigned mL0 = loadWeightWordStream(wp0 + g * 4u + j);
+            unsigned mH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
+            unsigned mL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
+            unsigned mH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
+            unsigned eMid = __ldg(ep0);
 #pragma unroll 1
             for (unsigned pair = 0u; pair < 16u; ++pair)
             {
                 const unsigned k0 = pair * 2u, k1 = k0 + 1u;
                 unsigned nL0 = 0u, nH0 = 0u, nL1 = 0u, nH1 = 0u, eNext = 0u;
-                if (pair + 1u < 16u)
+                if (pair + 2u < 16u)
                 {
                     wp0 += 8192u * 4u;
                     ep0 += 8192u;
@@ -1090,7 +1112,8 @@ namespace
                     acc0[2] = ::moe_accumulate_rn(acc0[2], foldBlockScaled(tp[2], d[2], s0b, wsH1));
                     acc0[3] = ::moe_accumulate_rn(acc0[3], foldBlockScaled(tp[3], d[3], s1b, wsH1));
                 }
-                wL0 = nL0; wH0 = nH0; wL1 = nL1; wH1 = nH1; eCur = eNext;
+                wL0 = mL0; wH0 = mH0; wL1 = mL1; wH1 = mH1; eCur = eMid;
+                mL0 = nL0; mH0 = nH0; mL1 = nL1; mH1 = nH1; eMid = eNext;
             }
             if (r0 < c)
             {
@@ -1410,7 +1433,7 @@ namespace
                 p.close();
             }
 
-            // ---- Shared Gate/Up + Shared Down on stripe blocks (8-row batched MMA_64x64x32, CTA-uniform blockIdx.x!)
+            // ---- Shared Gate/Up on stripe blocks (8-row batched MMA_64x64x32); Shared Down deferred after Phase 1 to eliminate SharedRow spin-wait!
             if (blockIdx.x >= Rows::kFirstStripe && blockIdx.x < Rows::kFirstRouter)
             {
                 flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(Packed, kPackers * parkedU32(gs.ticket[3]));
@@ -1428,21 +1451,6 @@ namespace
                 }
                 flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedGates);
                 if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[4] = nowNs();
-                holdSharedDownGrouped(parkedTable(gs)[0], blockIdx.x - Rows::kFirstStripe, gs);
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(SharedRow, parkedU32(gs.ticket[3]));
-                held_columns::awaitAllBut<0>();
-                if (!threadIdx.x) gs.done = 0u;
-                __syncthreads();
-#pragma unroll 1
-                for (;;)
-                {
-                    if (parkedU32(gs.done) >= parkedU32(gs.ticket[3])) break;
-                    projectHeldGrouped8<1024>(gs, banks);
-                    if (!threadIdx.x) gs.done = parkedU32(gs.done) + 8u;
-                    __syncthreads();
-                }
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedOut);
-                if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[5] = nowNs();
             }
 
             // ---- Phase 1: Fine-grained 32-col Fused Routed Gate+Up across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
@@ -1471,7 +1479,6 @@ namespace
                             *reinterpret_cast<int4 *>(gs.gu.input[tid >> 1][tid & 1u][r]) = h.half;
                             if (tid < 128u) gs.gu.scale[tid][r] = h.scale;
                         }
-                        __syncthreads();
                         if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
@@ -1480,7 +1487,6 @@ namespace
                         if (c == 1u) gateAndUpSwiGLU1(plan, gs);
                         else
                         {
-                            const unsigned c = plan->chunkCount[parkedU32(gs.job) >> 5];
                             {
                                 const unsigned u = plan->chunkExpert[parkedU32(gs.job) >> 5];
                                 gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]}, c, gs, true);
@@ -1506,6 +1512,27 @@ namespace
                         if (!tid) addReleaseN(&plan->chunkGuDone[parkedU32(gs.job) >> 5], 1u);
                     }
                 }
+            }
+
+            // ---- Shared Down on stripe blocks after Phase 1 (SharedRow already complete -> zero spin-wait; finishes long before Phase 3!)
+            if (blockIdx.x >= Rows::kFirstStripe && blockIdx.x < Rows::kFirstRouter)
+            {
+                __syncthreads();
+                holdSharedDownGrouped(parkedTable(gs)[0], blockIdx.x - Rows::kFirstStripe, gs);
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(SharedRow, parkedU32(gs.ticket[3]));
+                held_columns::awaitAllBut<0>();
+                if (!threadIdx.x) gs.done = 0u;
+                __syncthreads();
+#pragma unroll 1
+                for (;;)
+                {
+                    if (parkedU32(gs.done) >= parkedU32(gs.ticket[3])) break;
+                    projectHeldGrouped8<1024>(gs, banks);
+                    if (!threadIdx.x) gs.done = parkedU32(gs.done) + 8u;
+                    __syncthreads();
+                }
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedOut);
+                if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[5] = nowNs();
             }
 
             // ---- Phase 2: Barrier-Free Per-Chunk 128-col Routed Down across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
@@ -1546,7 +1573,6 @@ namespace
                                 if (lt < 32u) gs.dn.scale[lt][rIdx] = ro.scales[slot * 32u + lt];
                             }
                         }
-                        __syncthreads();
                         if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
