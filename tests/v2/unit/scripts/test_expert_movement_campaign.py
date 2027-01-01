@@ -1,10 +1,12 @@
 """Device-free tests of scripts/benchmarks/expert_movement_campaign.py with a stand-in for the engine."""
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -73,6 +75,22 @@ class ExpertMovementCampaign(unittest.TestCase):
         self.assertIn("2 quiet pairs, 2 positive", text.stdout)
         self.assertIn("in requests 2 positive, median +3.98 s", text.stdout)
 
+    def test_computing_run_of_another_engine_disturbs(self):
+        other = self.home / "other"
+        other.mkdir()
+        busy = other / "llaminar2"
+        # a copy, because the kernel names the process after the file and reports the resolved executable
+        shutil.copy(os.path.realpath(sys.executable), busy)
+        process = subprocess.Popen([str(busy), "-S", "-c", "while True: pass"], env=os.environ | {"PYTHONHOME": sys.base_prefix, "LD_LIBRARY_PATH": sys.base_prefix + "/lib"})
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        time.sleep(0.5)
+        self.assertIsNone(process.poll())
+        sys.path.insert(0, str(SCRIPT.parent))
+        import expert_movement_campaign as campaign
+        found = {own: campaign.compilers(own) for own in (self.engine, busy.resolve())}
+        self.assertGreaterEqual(found[self.engine], found[busy.resolve()] + 1)
+
     def test_report_leaves_out_disturbed_pairs(self):
         self.assertEqual(self.pair(0).returncode, 0)
         self.calm()
@@ -81,7 +99,7 @@ class ExpertMovementCampaign(unittest.TestCase):
         result["host"]["samples_with_compilers"] = 1
         path.write_text(json.dumps(result))
         text = self.call("report", "--out", str(self.home / "out"), "--base", "fixed", "--other", "moving").stdout
-        self.assertIn("repeat: a compiler ran", text)
+        self.assertIn("repeat: a compiler or another engine ran", text)
         self.assertNotIn("quiet pairs", text)
 
     def test_report_fails_when_tokens_differ(self):

@@ -30,8 +30,19 @@ COMPILERS = {"cicc", "cc1", "cc1plus", "ptxas", "cudafe++", "nvcc", "nvlink", "f
 SAMPLING = {"temperature": 0, "top_k": 1, "top_p": 1, "seed": 42}
 
 
-def compilers() -> int:
-    """Compiler processes that are running or waiting for the disk, of any session in this PID namespace."""
+def computing(process: Path) -> bool:
+    """Whether any thread of the process is running right now. An idle server does not count."""
+    try:
+        return any(") R " in (thread / "stat").read_text() for thread in (process / "task").iterdir())
+    except OSError:
+        return False
+
+
+def compilers(own: Path | None = None) -> int:
+    """
+    Processes of any session in this PID namespace that take the CPU from a timed run: compilers that are running or
+    waiting for the disk and, when `own` names the measured binary, computing runs of any other `llaminar2` binary.
+    """
     count = 0
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -42,20 +53,26 @@ def compilers() -> int:
             continue
         name, state = stat[stat.index("(") + 1:stat.rindex(")")], stat[stat.rindex(")") + 2]
         count += name in COMPILERS and state in "RD"
+        if own and name == "llaminar2":
+            try:
+                count += Path(os.readlink(entry / "exe")) != own and computing(entry)
+            except OSError:
+                continue
     return count
 
 
 class HostLoad(threading.Thread):
     """Samples compiler processes and the load average once a second."""
 
-    def __init__(self) -> None:
+    def __init__(self, own: Path) -> None:
         super().__init__(daemon=True)
+        self.own = own
         self.samples: list[tuple[float, int, float]] = []
         self.done = threading.Event()
 
     def run(self) -> None:
         while not self.done.wait(1.0):
-            self.samples.append((time.time(), compilers(), os.getloadavg()[0]))
+            self.samples.append((time.time(), compilers(self.own), os.getloadavg()[0]))
 
     def between(self, begin: float, end: float) -> dict:
         inside = [s for s in self.samples if begin <= s[0] <= end]
@@ -63,11 +80,11 @@ class HostLoad(threading.Thread):
                 "most_compilers": max((s[1] for s in inside), default=0), "mean_load": round(statistics.fmean([s[2] for s in inside]), 1) if inside else None}
 
 
-def wait_for_quiet(seconds: float, limit: float) -> float:
+def wait_for_quiet(seconds: float, limit: float, own: Path | None = None) -> float:
     """Wait until no compiler ran for `seconds`. Returns the time waited; raises after `limit`."""
     begin = quiet_since = time.time()
     while time.time() - quiet_since < seconds:
-        if compilers():
+        if compilers(own):
             quiet_since = time.time()
         if time.time() - begin > limit:
             raise TimeoutError(f"the host was not quiet for {seconds:.0f} s within {limit:.0f} s")
@@ -89,8 +106,8 @@ def run_once(args: argparse.Namespace, workload: dict, arm: str, extra: list[str
                "--top-p", "1", "--seed", "42", "--benchmark-campaign", str(home / "campaign.json")]
     environment = {k: v for k, v in os.environ.items() if k != "LLAMINAR_PERF_STATS_JSON"}
     environment |= {"LLAMINAR_BENCHMARK_WARMUP_ITERATIONS": "0", "LLAMINAR_BENCHMARK_ITERATIONS": "1"}
-    waited = wait_for_quiet(args.quiet_seconds, args.quiet_limit) if args.quiet_seconds else 0.0
-    load = HostLoad()
+    waited = wait_for_quiet(args.quiet_seconds, args.quiet_limit, args.binary.resolve()) if args.quiet_seconds else 0.0
+    load = HostLoad(args.binary.resolve())
     load.start()
     started, first = time.time(), None
     with open(home / "run.log", "wb") as log:
@@ -176,7 +193,7 @@ def report(args: argparse.Namespace) -> int:
             status |= not same
             print(f"  pair {pair}: {a['first_request_to_exit_s']:8.2f} -> {b['first_request_to_exit_s']:8.2f}  {difference:+7.2f}"
                   f"  in requests {request_seconds(a):8.2f} -> {request_seconds(b):8.2f}"
-                  f"  migrations {b['proposals']['migrations']:5d}  {'same tokens' if same else 'TOKENS DIFFER'}{'  repeat: a compiler ran' if disturbed else ''}")
+                  f"  migrations {b['proposals']['migrations']:5d}  {'same tokens' if same else 'TOKENS DIFFER'}{'  repeat: a compiler or another engine ran' if disturbed else ''}")
             if not disturbed:
                 gains.append(difference)
                 inside.append(request_seconds(a) - request_seconds(b))

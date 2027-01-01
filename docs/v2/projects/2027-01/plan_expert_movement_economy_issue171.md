@@ -86,8 +86,11 @@ No engine change.
   **decode-heavy** (short prompts, long answers).
 - Both GPUs under the lease. Record host load and compiler processes throughout.
 - No statistics file in timed runs. Counters come from separate proof runs.
-- **Rule fixed in advance:** if a compiler ran during either half of a pair, both halves are repeated. Nothing else
-  may be replaced.
+- **Rule fixed in advance:** if a compiler ran during any run of a pair or round, all of its runs are repeated. Nothing
+  else may be replaced.
+- **Rule widened during step 1** (2027-01-01, 22:25 UTC): a computing `llaminar2` run of another session counts like a
+  compiler. Such a run overlapped round 1 of the stable workload from 22:13 to 22:26 UTC, and its session reported it.
+  The driver now detects this by process, never by the measured time.
 
 **Done when** two fixed-placement runs of the same workload agree closely enough to see a 2% difference.
 
@@ -195,7 +198,7 @@ speed. Registered in `ProductionTestPreflight`.
 - Add replay tests for 1, 4 and 8 requests: same domain converges, mixed domains do not swap back and forth.
 - **The end-to-end test is blocked by fact 3.** Serving DeepSeek-V4 with CPU experts through the paged session is its
   own project: the kernel exists (`postAttentionHostedRowsFlowKernel`), but the session, planning and CPU hand-over
-  are not connected. It should be a separate issue.
+  are not connected. It is issue #172 and gets its own PR after step 1a, because both change the CPU hand-over.
 
 ### Step 5: layer quotas that follow demand
 
