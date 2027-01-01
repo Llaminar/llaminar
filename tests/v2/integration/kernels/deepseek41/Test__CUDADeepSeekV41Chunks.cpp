@@ -10,6 +10,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -346,6 +347,63 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
 }
 
 enum class Routes { Mixed, Skewed };
+/** @brief The operands of one post grid for a chunk, with every expert on the card. */
+template <class G> struct PostChunk
+{
+    PostGridArguments a;
+    std::vector<TestMatrix> matrices;
+    std::optional<ExpertBank<G>> bank;
+
+    PostChunk(GridFixture &f, int rows, Routes routes, TensorType dense, int limit = 0, int rowsAfter = 0, TensorType router = TensorType::FP32)
+    {
+        constexpr std::size_t kHidden = G::hidden, kRoutes = G::routes, kInner = G::expertWidth;
+        const auto R = static_cast<std::size_t>(rows);
+        a.normEps = a.hcEps = 1e-6f;
+        a.sinkhornIters = 20;
+        a.routeScale = 2.5f;
+        a.routedLimit = a.sharedLimit = 0.4f;
+        a.sharedWidth = G::expertWidth;
+        std::vector<std::int32_t> positions(R);
+        for (int r = 0; r < rows; ++r) positions[r] = 17 + r;
+        a.extents = {.position = f.upload("position", positions), .rows = f.upload("rows", std::vector{rows}), .rowsAfter = f.upload("rows_after", std::vector{rowsAfter}),
+                     .blocks = f.buffer<std::int32_t>("blocks", 64), .capacity = rows + 5, .inputLimit = limit, .queryLimit = limit, .chunk = true};
+        a.trunk = f.upload("trunk", f.uniform(R * 4 * kHidden, 3));
+        a.attention = f.upload("attention", f.uniform(R * kHidden));
+        a.attentionPost = f.upload("attention_post", f.gain(R * 4));
+        a.attentionComb = f.upload("attention_comb", f.gain(R * 16));
+        a.mixer = {.weight = f.upload("mixer_fn", f.uniform(24 * 4 * kHidden, 1.0f / std::sqrt(4.0f * kHidden))), .scale = f.upload("mixer_scale", f.gain(3)), .base = f.upload("mixer_base", f.normal(24)),
+                   .products = f.buffer<float>("mixer_products", R * kMixStride), .pre = f.upload("pre", f.gain(R * 4)), .post = f.buffer<float>("post", R * 4), .comb = f.buffer<float>("comb", R * 16)};
+        a.normalized = f.buffer<float>("normalized", R * kHidden);
+        a.normGain = f.upload("norm_gain", f.gain(kHidden));
+        const auto matrix = [&](const char *name, int outputs, int in, TensorType type) { return matrices.emplace_back(f.matrix(name, outputs, in, type)).grid; };
+        a.router = matrix("ffn_gate_inp", G::experts, G::hidden, router);
+        a.sharedGate = matrix("ffn_gate_shexp", G::expertWidth, G::hidden, dense);
+        a.sharedUp = matrix("ffn_up_shexp", G::expertWidth, G::hidden, dense);
+        a.sharedDown = matrix("ffn_down_shexp", G::hidden, G::expertWidth, dense);
+        // Skewed: every row takes the same experts, so one expert has all rows and most have none.
+        auto bias = f.normal(G::experts, 0.05f);
+        if (routes == Routes::Skewed)
+            for (int r = 0; r < G::routes; ++r) bias[(r * 61 + 3) % G::experts] += 1000;
+        a.routerBias = f.upload("bias", bias);
+        a.routerLogits = f.buffer<float>("logits", R * G::experts);
+        a.routeIds = f.buffer<float>("ids", R * kRoutes);
+        a.routeWeights = f.buffer<float>("weights", R * kRoutes);
+        a.experts = f.buffer<const void *>("selected", kRoutes);
+        a.localRoutes = f.buffer<std::int32_t>("local_routes", 1 + kRoutes);
+        a.expertRows = f.buffer<std::uint32_t>("expert_rows", static_cast<std::size_t>(G::experts) * expertRowWords(a.extents.capacity));
+        a.expertFirst = f.buffer<std::int32_t>("expert_first", 2 * (G::experts + 1));
+        a.routeOrder = f.buffer<std::int32_t>("route_order", R * kRoutes);
+        a.inputCodes = f.buffer<std::int8_t>("input_codes", R * kHidden);
+        a.inputScales = f.buffer<float>("input_scales", R * kHidden / 32);
+        a.activationCodes = f.buffer<std::int8_t>("activation_codes", R * kRoutes * kInner);
+        a.activationScales = f.buffer<float>("activation_scales", R * kRoutes * kInner / 32);
+        a.slots = f.buffer<float>("slots", R * kRoutes * kHidden);
+        a.sharedGateRow = f.buffer<float>("shared_gate", R * kInner);
+        a.sharedUpRow = f.buffer<float>("shared_up", R * kInner);
+        a.shared = f.buffer<float>("shared", R * kHidden);
+        a.runtime = bank.emplace(f).runtime;
+    }
+};
 /** @param router Encoding of the router, FP32 in the released file whatever the other dense matrices have. */
 template <class G> void replayPostChunk(int rows, Routes routes, TensorType dense, int limit = 0, int rowsAfter = 0, bool timed = false, TensorType router = TensorType::FP32)
 {
@@ -353,55 +411,10 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
     GridFixture f(static_cast<unsigned>(rows));
     constexpr std::size_t kHidden = G::hidden, kRoutes = G::routes, kInner = G::expertWidth;
     const auto R = static_cast<std::size_t>(rows);
-    PostGridArguments a;
-    a.normEps = a.hcEps = 1e-6f;
-    a.sinkhornIters = 20;
-    a.routeScale = 2.5f;
-    a.routedLimit = a.sharedLimit = 0.4f;
-    a.sharedWidth = G::expertWidth;
-    std::vector<std::int32_t> positions(R);
-    for (int r = 0; r < rows; ++r) positions[r] = 17 + r;
+    PostChunk<G> operands(f, rows, routes, dense, limit, rowsAfter, router);
+    PostGridArguments &a = operands.a;
     const std::int32_t *const one = f.upload("one", std::vector<std::int32_t>{1});
-    a.extents = {.position = f.upload("position", positions), .rows = f.upload("rows", std::vector{rows}), .rowsAfter = f.upload("rows_after", std::vector{rowsAfter}),
-                 .blocks = f.buffer<std::int32_t>("blocks", 64), .capacity = rows + 5, .inputLimit = limit, .queryLimit = limit, .chunk = true};
     const int inputs = trailingRows(limit, rows, rowsAfter), firstRow = rows - inputs;
-    a.trunk = f.upload("trunk", f.uniform(R * 4 * kHidden, 3));
-    a.attention = f.upload("attention", f.uniform(R * kHidden));
-    a.attentionPost = f.upload("attention_post", f.gain(R * 4));
-    a.attentionComb = f.upload("attention_comb", f.gain(R * 16));
-    a.mixer = {.weight = f.upload("mixer_fn", f.uniform(24 * 4 * kHidden, 1.0f / std::sqrt(4.0f * kHidden))), .scale = f.upload("mixer_scale", f.gain(3)), .base = f.upload("mixer_base", f.normal(24)),
-               .products = f.buffer<float>("mixer_products", R * kMixStride), .pre = f.upload("pre", f.gain(R * 4)), .post = f.buffer<float>("post", R * 4), .comb = f.buffer<float>("comb", R * 16)};
-    a.normalized = f.buffer<float>("normalized", R * kHidden);
-    a.normGain = f.upload("norm_gain", f.gain(kHidden));
-    std::vector<TestMatrix> matrices;
-    const auto matrix = [&](const char *name, int outputs, int in, TensorType type) { return matrices.emplace_back(f.matrix(name, outputs, in, type)).grid; };
-    a.router = matrix("ffn_gate_inp", G::experts, G::hidden, router);
-    a.sharedGate = matrix("ffn_gate_shexp", G::expertWidth, G::hidden, dense);
-    a.sharedUp = matrix("ffn_up_shexp", G::expertWidth, G::hidden, dense);
-    a.sharedDown = matrix("ffn_down_shexp", G::hidden, G::expertWidth, dense);
-    // Skewed: every row takes the same experts, so one expert has all rows and most have none.
-    auto bias = f.normal(G::experts, 0.05f);
-    if (routes == Routes::Skewed)
-        for (int r = 0; r < G::routes; ++r) bias[(r * 61 + 3) % G::experts] += 1000;
-    a.routerBias = f.upload("bias", bias);
-    a.routerLogits = f.buffer<float>("logits", R * G::experts);
-    a.routeIds = f.buffer<float>("ids", R * kRoutes);
-    a.routeWeights = f.buffer<float>("weights", R * kRoutes);
-    a.experts = f.buffer<const void *>("selected", kRoutes);
-    a.localRoutes = f.buffer<std::int32_t>("local_routes", 1 + kRoutes);
-    a.expertRows = f.buffer<std::uint32_t>("expert_rows", static_cast<std::size_t>(G::experts) * expertRowWords(a.extents.capacity));
-    a.expertFirst = f.buffer<std::int32_t>("expert_first", 2 * (G::experts + 1));
-    a.routeOrder = f.buffer<std::int32_t>("route_order", R * kRoutes);
-    a.inputCodes = f.buffer<std::int8_t>("input_codes", R * kHidden);
-    a.inputScales = f.buffer<float>("input_scales", R * kHidden / 32);
-    a.activationCodes = f.buffer<std::int8_t>("activation_codes", R * kRoutes * kInner);
-    a.activationScales = f.buffer<float>("activation_scales", R * kRoutes * kInner / 32);
-    a.slots = f.buffer<float>("slots", R * kRoutes * kHidden);
-    a.sharedGateRow = f.buffer<float>("shared_gate", R * kInner);
-    a.sharedUpRow = f.buffer<float>("shared_up", R * kInner);
-    a.shared = f.buffer<float>("shared", R * kHidden);
-    const ExpertBank<G> bank(f);
-    a.runtime = bank.runtime;
 
     const auto geometry = admitGridGeometry(GridShape::of<G>());
     const auto before = f.snapshot();
@@ -477,7 +490,8 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
                     ++compared;
                     EXPECT_TRUE(same("slots", slot, 4 * kHidden)) << "route slot " << slot;
                 }
-            EXPECT_GT(compared, 0);
+            // Measured: 185 and 161 of 260 routes of the tiny layer, 140 of 378 of the release layer.
+            EXPECT_GE(compared * 4, static_cast<int>(static_cast<std::size_t>(inputs) * kRoutes));
             std::cout << "    BF16 router: " << compared << " of " << static_cast<std::size_t>(inputs) * kRoutes << " routes have the same weight\n";
         }
         const double logits = distance(step, expected, "logits", G::experts, firstRow, rows), shared = distance(step, expected, "shared", kHidden, firstRow, rows);
@@ -492,6 +506,209 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
     ASSERT_EQ(f.snapshot(), actual);
 }
 
+/** @brief What goes wrong between the grid and the CPUs. */
+enum class PacketFault { None, PeerAborted, AdmissionAborted, NobodyServes, OutputMissing };
+/**
+ * @brief One post grid whose experts lie on the card, on the CPU of its rank and on the CPU of another rank, a third each.
+ * @details The outputs of a run with every expert on the card are the answers of both CPUs, so they are in place before the grid asks.
+ */
+template <class G> void replayExpertPackets(int rows, PacketFault fault = PacketFault::None, MoEOverlayActivationPrefillWirePolicy wire = MoEOverlayActivationPrefillWirePolicy::FP32Canonical)
+{
+    SCOPED_TRACE("expert packets, rows " + std::to_string(rows));
+    GridFixture f(static_cast<unsigned>(rows) + 7);
+    constexpr std::size_t kHidden = G::hidden, kRoutes = G::routes;
+    constexpr int kOwnCPU = 1, kOtherCPU = 2, kLayer = 7;
+    constexpr std::uint32_t kStage = 7;
+    const auto R = static_cast<std::size_t>(rows);
+    PostChunk<G> operands(f, rows, Routes::Mixed, TensorType::BF16);
+    PostGridArguments &a = operands.a;
+    const auto geometry = admitGridGeometry(GridShape::of<G>());
+    const auto before = f.snapshot();
+    f.run(*preparePostGrid(DeviceId::cuda(0), geometry, a), rows);
+    const auto reference = f.snapshot();
+    const auto ids = f.read("ids"), weights = f.read("weights"), slots = f.read("slots"), normalized = f.read("normalized");
+    f.restore(before);
+
+    // Places.
+    std::vector<std::int32_t> participants(G::experts);
+    auto table = f.read<DeviceMoELayerRuntime>("runtime");
+    for (int e = 0; e < G::experts; ++e)
+        if ((participants[e] = e % 3) != 0)
+        {
+            auto &bank = table.front().banks[0];
+            bank.local_compute_mask[e] = bank.resident_participant_mask[e] = 0;
+            bank.experts[e].owner_participant = -1;
+        }
+    const auto taken = [&](int participant) { return std::ranges::count_if(ids, [&](float id) { return participants[static_cast<int>(id)] == participant; }); };
+    // A single row may leave a CPU without work, which then gets an empty packet.
+    if (rows > 1)
+    {
+        ASSERT_GT(taken(kOwnCPU), 0);
+        ASSERT_GT(taken(kOtherCPU), 0);
+    }
+    f.buffers.at("runtime")->upload(table.data(), sizeof(table.front()));
+    if (fault == PacketFault::NobodyServes) participants[static_cast<int>(*std::ranges::find_if(ids, [&](float id) { return participants[static_cast<int>(id)] == kOwnCPU; }))] = 9;
+    const std::uint32_t *const bankEpoch = f.upload("bank_epoch", std::vector<std::uint32_t>{5});
+    const std::int32_t *const placed = f.upload("participants", participants);
+    const MoEOverlayRoutePlacementDeviceBinding placement{.banks = {{placed, bankEpoch}, {placed, bankEpoch}},
+        .ticket = f.upload("ticket", std::vector<DeviceMoEOverlayEpochTicket>{{.epoch = 5}}), .status = f.upload("ticket_status", std::vector<DeviceMoEOverlayEpochStatus>(1)),
+        .expert_count = static_cast<std::uint32_t>(G::experts)};
+
+    // The CPU of this rank returns its outputs in its own order.
+    const auto capacity = a.extents.capacity;
+    const auto entries = static_cast<std::size_t>(capacity) * kRoutes;
+    std::vector<std::int32_t> originalSlots(entries, -1), compactSlots(entries, -1);
+    std::vector<float> compact(entries * kHidden, NAN), canonical(entries * kHidden, NAN);
+    std::uint64_t returned = 0, laneEntries = 0, laneRows = 0;
+    for (std::size_t r = 0; r < R; ++r)
+    {
+        bool inLane = false;
+        for (std::size_t slot = r * kRoutes; slot < (r + 1) * kRoutes; ++slot)
+        {
+            const int participant = participants[static_cast<int>(ids[slot])];
+            if (participant == kOwnCPU)
+            {
+                const std::size_t place = R * kRoutes - 1 - returned;
+                originalSlots[returned] = static_cast<std::int32_t>(slot);
+                compactSlots[returned++] = static_cast<std::int32_t>(place);
+                std::copy_n(slots.data() + slot * kHidden, kHidden, compact.data() + place * kHidden);
+            }
+            if (participant != kOtherCPU) continue;
+            inLane = true;
+            ++laneEntries;
+            std::copy_n(slots.data() + slot * kHidden, kHidden, canonical.data() + slot * kHidden);
+        }
+        laneRows += inLane;
+    }
+    if (fault == PacketFault::OutputMissing) --returned;
+    const MoEOverlaySharedDispatchTarget consumer{.participant = kOwnCPU};
+    auto *const ticketSignal = f.upload("ticket_signal", std::vector<std::uint64_t>{0});
+    a.hosted.dispatch = {
+        .routes = {.experts = a.routeIds, .weights = a.routeWeights, .capacity = capacity, .top_k = G::routes, .expert_count = static_cast<std::uint32_t>(G::experts), .model_layer = kLayer},
+        .placement = placement, .consumers = f.upload("consumers", std::vector{consumer}), .consumer_count = 1,
+        .hidden = {.source = a.normalized, .destination = f.buffer<float>("ticket_hidden", entries / kRoutes * kHidden), .selected = f.buffer<std::int32_t>("ticket_rows", static_cast<std::size_t>(capacity) + 1),
+                   .capacity = capacity, .width = G::hidden},
+        .published_experts = f.buffer<float>("ticket_experts", entries), .published_weights = f.buffer<float>("ticket_weights", entries),
+        .published_live_rows = f.buffer<std::int32_t>("ticket_live", 1), .published_epoch = f.buffer<std::uint64_t>("ticket_epoch", 1), .publication = {ticketSignal, 3}};
+    a.hosted.returned = {
+        .control = f.upload("return_control", std::vector<MoEOverlayCanonicalRouteTicketControl>{{.workspace_generation = 1, .published_sequence = 4, .consumed_sequence = 3, .live_entry_count = returned,
+            .residency_epoch = 5, .layer_idx = kLayer, .route_capacity = static_cast<std::int32_t>(entries), .d_model = G::hidden,
+            .publication_status = static_cast<std::int32_t>(MoEOverlayCanonicalRouteTicketStatus::Success)}}),
+        .original_route_slots = f.upload("return_original", originalSlots), .compact_route_slots = f.upload("return_compact", compactSlots),
+        .compact_preweighted_contributions_fp32 = f.upload("return_values", compact), .canonical_route_contributions_fp32 = a.slots, .route_capacity = entries, .d_model = G::hidden};
+    a.hostedEntries = f.buffer<std::int32_t>("hosted_entries", 1);
+
+    // The CPU of the other rank answers the seventh stage of its lane.
+    const auto timeline = moeOverlayActivationLeasedTimelineValue(moeOverlayActivationBufferVisit(kStage));
+    const auto side = moeOverlayActivationBufferIndex(kStage);
+    std::vector<MoEOverlayActivationEpochControl> control(1);
+    control.front().buffers[side].return_descriptor = {.digest = {11, 12}, .timeline = timeline, .placement_epoch = 5, .live_rows = laneRows, .live_entries = laneEntries, .stage_ordinal = kStage, .model_layer_index = kLayer};
+    control.front().buffers[side].return_signal.value = fault == PacketFault::PeerAborted ? kMoEOverlayActivationAbortTimeline : timeline;
+    if (fault == PacketFault::PeerAborted || fault == PacketFault::AdmissionAborted) control.front().buffers[side].return_descriptor = {};
+    if (fault == PacketFault::AdmissionAborted) control.front().buffers[side].return_signal.value = kMoEOverlayActivationAbortTimeline;
+    auto *const lane = f.upload("lane_control", control);
+    MoEOverlayActivationDeviceEpochGrant grant{.digest = {11, 12}, .generation = 1, .placement_epoch = 5, .stage_count = 40, .physical_rows = capacity, .last_published_stage = kStage - 1, .last_consumed_stage = kStage - 1,
+        .state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active), .code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success), .graph_role = MoEOverlayInferenceGraphRole::MainPrefill};
+    if (fault == PacketFault::AdmissionAborted)
+    {
+        grant.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Aborted);
+        grant.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::InvalidControl);
+    }
+    auto *const held = f.upload("lane_grant", std::vector{grant});
+    const MoEOverlayMappedDispatchDeviceView packet{.row_ids = f.buffer<std::int32_t>("lane_row_ids", capacity), .entry_offsets = f.buffer<std::int32_t>("lane_offsets", static_cast<std::size_t>(capacity) + 1),
+        .expert_ids = f.buffer<std::int32_t>("lane_experts", entries), .route_weights = f.buffer<float>("lane_weights", entries), .original_route_slots = f.buffer<std::int32_t>("lane_original", entries),
+        .compact_route_slots = f.buffer<std::int32_t>("lane_compact", entries), .hidden_rows_fp32 = f.buffer<float>("lane_hidden", static_cast<std::size_t>(capacity) * kHidden),
+        .row_capacity = static_cast<std::size_t>(capacity), .entry_capacity = entries, .d_model = G::hidden, .top_k = G::routes};
+    const MoEOverlayMappedReturnDeviceView outputs{.canonical_route_contributions_fp32 = f.upload("lane_outputs", canonical), .route_slot_capacity = entries, .d_model = G::hidden};
+    a.lanes[0] = {.dispatch = {.placement = placement, .packet = packet, .control = lane, .grant = held, .target_participant_id = kOtherCPU, .retained_stage_count = 40, .physical_rows = capacity,
+                               .stage_ordinal = kStage, .model_layer_index = kLayer, .prefill_wire_policy = wire},
+                  .release = {&lane->buffers[side].dispatch_signal.value, timeline},
+                  .returned = {.dispatch = packet, .returned = outputs, .control = lane, .grant = held, .retained_stage_count = 40, .physical_rows = capacity, .stage_ordinal = kStage,
+                               .model_layer_index = kLayer, .prefill_wire_policy = wire},
+                  .arrival = {&lane->buffers[side].return_signal.value, timeline}};
+    a.laneCount = 1;
+    a.laneOffsets = f.buffer<std::int32_t>("lane_places", 2 * (static_cast<std::size_t>(capacity) + 1));
+
+    if (fault == PacketFault::NobodyServes || fault == PacketFault::OutputMissing)
+    {
+        // A trap ends the CUDA context, which nothing behind this line could still release.
+        try
+        {
+            f.run(*preparePostGrid(DeviceId::cuda(0), geometry, a), rows);
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << "stopped: " << e.what() << std::endl;
+            std::_Exit(3);
+        }
+        std::_Exit(0);
+    }
+    f.run(*preparePostGrid(DeviceId::cuda(0), geometry, a), rows);
+    f.expectGuards();
+    const auto actual = f.snapshot();
+    for (const auto &[name, width] : std::initializer_list<std::pair<const char *, std::size_t>>{{"trunk", 4 * kHidden}, {"normalized", kHidden}, {"ids", kRoutes}, {"weights", kRoutes}, {"shared", kHidden}})
+        expectRows(actual, reference, name, 4 * width, 0, rows);
+    const auto after = f.read<MoEOverlayActivationDeviceEpochGrant>("lane_grant").front();
+    const auto published = f.read<MoEOverlayActivationEpochControl>("lane_control").front();
+    EXPECT_EQ(f.read<MoEOverlayCanonicalRouteTicketControl>("return_control").front().consumed_sequence, 4u) << "the CPU never gets its buffer back";
+    EXPECT_EQ(f.read<std::uint64_t>("ticket_signal").front(), 3u);
+    EXPECT_EQ(published.buffers[side].dispatch_signal.value, timeline) << "the other rank still waits for this layer";
+    if (fault != PacketFault::None)
+    {
+        // The grid has ended, and the host learns the first cause.
+        EXPECT_EQ(after.state, static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Aborted));
+        EXPECT_EQ(after.code, static_cast<std::uint32_t>(fault == PacketFault::PeerAborted ? MoEOverlayActivationStatusCode::PeerAborted : MoEOverlayActivationStatusCode::InvalidControl));
+        if (fault == PacketFault::PeerAborted) EXPECT_EQ(published.continuation_status.code, after.code);
+        return;
+    }
+    expectRows(actual, reference, "slots", 4 * kRoutes * kHidden, 0, rows);
+
+    // Both packets hold the rows and routes that their CPU takes, and no others.
+    EXPECT_EQ(f.read<std::int32_t>("ticket_live").front(), rows);
+    EXPECT_EQ(f.read<std::uint64_t>("ticket_epoch").front(), 5u);
+    EXPECT_EQ(after.live_rows, laneRows);
+    EXPECT_EQ(after.live_entries, laneEntries);
+    EXPECT_EQ(after.last_published_stage, static_cast<std::int32_t>(kStage));
+    EXPECT_EQ(after.last_consumed_stage, static_cast<std::int32_t>(kStage));
+    const auto ticketHidden = f.read("ticket_hidden"), ticketExperts = f.read("ticket_experts"), ticketWeights = f.read("ticket_weights"), laneHidden = f.read("lane_hidden"), laneWeights = f.read("lane_weights");
+    const auto rowIds = f.read<std::int32_t>("lane_row_ids"), offsets = f.read<std::int32_t>("lane_offsets"), experts = f.read<std::int32_t>("lane_experts"), original = f.read<std::int32_t>("lane_original"),
+               places = f.read<std::int32_t>("lane_compact");
+    const auto codes = f.read<std::int8_t>("input_codes");
+    const auto scales = f.read("input_scales");
+    int row = 0, entry = 0;
+    for (std::size_t r = 0; r < R; ++r)
+    {
+        bool own = false;
+        int place = 0;
+        for (std::size_t slot = r * kRoutes; slot < (r + 1) * kRoutes; ++slot)
+        {
+            const int expert = static_cast<int>(ids[slot]);
+            ASSERT_EQ(ticketExperts[slot], ids[slot]);
+            ASSERT_EQ(ticketWeights[slot], weights[slot]);
+            own |= participants[expert] == kOwnCPU;
+            if (participants[expert] != kOtherCPU) continue;
+            if (place == 0)
+            {
+                ASSERT_EQ(rowIds[row], static_cast<int>(r));
+                ASSERT_EQ(offsets[row], entry);
+            }
+            ASSERT_EQ(experts[entry], expert);
+            ASSERT_EQ(laneWeights[entry], weights[slot]);
+            ASSERT_EQ(original[entry], static_cast<int>(slot));
+            ASSERT_EQ(places[entry++], row * G::routes + place++);
+        }
+        if (own) ASSERT_EQ(std::memcmp(ticketHidden.data() + r * kHidden, normalized.data() + r * kHidden, 4 * kHidden), 0) << "row " << r;
+        if (!place) continue;
+        const float *const sent = laneHidden.data() + static_cast<std::size_t>(row++) * kHidden;
+        if (wire == MoEOverlayActivationPrefillWirePolicy::FP32Canonical) ASSERT_EQ(std::memcmp(sent, normalized.data() + r * kHidden, 4 * kHidden), 0) << "row " << r;
+        else
+        {
+            ASSERT_EQ(std::memcmp(sent, codes.data() + r * kHidden, kHidden), 0) << "row " << r;
+            ASSERT_EQ(std::memcmp(sent + kHidden / 4, scales.data() + r * kHidden / 32, kHidden / 32 * 4), 0) << "row " << r;
+        }
+    }
+    EXPECT_EQ(offsets[row], entry);
+}
 /** @brief The four kinds with odd and even starts, open groups, n-gram rows, a shortlist that fills inside the chunk, and bounded suffixes. */
 template <class G> std::vector<ChunkCase> chunkCases(int rows, int ratioTwo, int ratioOne)
 {
@@ -523,6 +740,28 @@ TEST(CUDADeepSeekV41Chunks, TinyPostGrids)
             for (const auto routes : {Routes::Mixed, Routes::Skewed}) replayPostChunk<TinyGeometry>(rows, routes, dense);
     replayPostChunk<TinyGeometry>(20, Routes::Mixed, TensorType::BF16, 9, 3);
     for (const auto routes : {Routes::Mixed, Routes::Skewed}) replayPostChunk<TinyGeometry>(130, routes, TensorType::BF16, 0, 0, false, TensorType::BF16);
+}
+TEST(CUDADeepSeekV41ExpertPackets, KeepEveryByte)
+{
+    for (const int rows : {1, 2, 31, 32, 33, 64, 130}) replayExpertPackets<TinyGeometry>(rows);
+    for (const int rows : {1, 63, 512}) replayExpertPackets<ReleaseGeometry>(rows);
+    for (const int rows : {2, 130}) replayExpertPackets<TinyGeometry>(rows, PacketFault::None, MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchAllRoles);
+    replayExpertPackets<ReleaseGeometry>(63, PacketFault::None, MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchAllRoles);
+}
+TEST(CUDADeepSeekV41ExpertPackets, AnAbortOfTheOtherRankEndsTheGrid)
+{
+    for (const int rows : {1, 33})
+    {
+        replayExpertPackets<TinyGeometry>(rows, PacketFault::PeerAborted);
+        replayExpertPackets<TinyGeometry>(rows, PacketFault::AdmissionAborted);
+    }
+}
+/** @brief A route without an output must stop the grid, never leave the bytes of an earlier chunk in its slot. */
+TEST(CUDADeepSeekV41ExpertPacketsDeathTest, ARouteWithoutAnOutputStopsTheGrid)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(replayExpertPackets<TinyGeometry>(33, PacketFault::NobodyServes), ::testing::ExitedWithCode(3), "stopped: ");
+    EXPECT_EXIT(replayExpertPackets<TinyGeometry>(33, PacketFault::OutputMissing), ::testing::ExitedWithCode(3), "stopped: ");
 }
 class CUDADeepSeekV41ReleaseChunks : public ::testing::TestWithParam<int>
 {

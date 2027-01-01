@@ -889,7 +889,8 @@ namespace llaminar2
             const std::vector<ITensorGemm *> &down_gemms,
             void *stream,
             bool allow_existing_dynamic_bank,
-            const std::string &context)
+            const std::string &context,
+            bool allow_no_local_expert = false)
         {
             if (!runtime_table || layer_idx < 0)
                 return false;
@@ -922,7 +923,8 @@ namespace llaminar2
                         down_gemms,
                         stream,
                         allow_existing_dynamic_bank,
-                        context + " canonical parent"))
+                        context + " canonical parent",
+                        allow_no_local_expert))
                 {
                     return false;
                 }
@@ -1137,7 +1139,7 @@ namespace llaminar2
                 has_local_expert = true;
             }
 
-            if (!has_local_expert)
+            if (!has_local_expert && !allow_no_local_expert)
             {
                 LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": expert mask contains no local experts for layer "

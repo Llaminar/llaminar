@@ -150,6 +150,7 @@ MoERoutedModelPolicy DeepSeekV41Graph::makeMoEPolicy()
     policy.hosted_dispatch_family_topology = [this](DeviceId device) { return hostedExperts(device); };
     policy.hosted_dispatch_topology_for_forward = [this](DeviceId device) { return declaresWorkspaceOnly() ? std::nullopt : hostedExperts(device); };
     policy.allow_ungated_shared_expert = true;
+    policy.packets_in_every_layer = true;
     policy.configure_router = [this](MoERoutingStage::Params &route, int, const LayerWeights &layer) {
         route.scoring_function = MoERouterScoringPolicy::Function::SqrtSoftplus;
         route.scoring_route_scale = core_.config().deepseek_v41->routeScale;
@@ -244,6 +245,30 @@ bool DeepSeekV41Graph::declaresWorkspaceOnly() const
 {
     const auto *const input = core_.activeForwardInputConstruction();
     return !input || !executableForwardSubmissionIntent(input->graph_submission_intent);
+}
+
+bool DeepSeekV41Graph::hasCPUExperts() const
+{
+    const auto &plan = core_.config().moe.routed_expert_plan;
+    return plan && std::ranges::any_of(plan->domains, [](const RoutedExpertDomain &domain) {
+        return std::ranges::any_of(domain.participants, [](const GlobalDeviceAddress &member) { return member.isCPU(); });
+    });
+}
+
+bool DeepSeekV41Graph::servesExperts() const
+{
+    const auto &c = core_.config();
+    return !denseShare() || c.tp_device_idx == std::max(0, c.moe.routed_expert_plan->continuation_domain_spec.logical_root_participant);
+}
+
+void DeepSeekV41Graph::followTickets(const ComputeGraph &declared, ComputeGraph &graph, const std::string &grid)
+{
+    // All cards record the same cuts. The card that serves the CPUs has them at its tickets; another one only closes the same units.
+    const bool tickets = requiresHeterogeneousTicketSegmentation(declared.nativeCaptureEnvelope());
+    graph.setNativeCaptureEnvelope(tickets ? GraphNativeCaptureEnvelope::HeterogeneousTicketFollowerTransaction : GraphNativeCaptureEnvelope::DeviceOwnedTimelineTransaction);
+    if (!tickets) return;
+    for (const auto &name : declared.getExecutionOrder())
+        if (const auto &unit = declared.getNode(name)->heterogeneous_ticket_unit_contract) graph.setHeterogeneousTicketUnitContract(grid, *unit);
 }
 
 bool DeepSeekV41Graph::servesCPUs(const ComputeGraph &declared)
@@ -440,12 +465,13 @@ ComputeGraph DeepSeekV41Graph::buildFFNGraph(const LayerWeights &layer, Activati
             .sharedUp = preparedMatrix(core_, bindings.shared_expert_up, device), .sharedDown = preparedMatrix(core_, bindings.shared_expert_down, device),
             .routerBias = layer.deepseek_v41.router_bias, .runtime = placement};
         ComputeGraph graph;
-        if (!declaresWorkspaceOnly() && servesCPUs(declared)) graph = contractServedLayer(std::move(declared), std::move(post), device);
+        if (!declaresWorkspaceOnly() && servesCPUs(declared) && servesExperts()) graph = contractServedLayer(std::move(declared), std::move(post), device);
         else
         {
             const auto grid = prefixOf(layer_idx) + "post_attention";
             graph.addNode(grid, gridStage(device, std::move(post)), device);
             graph.setTerminalNode(grid);
+            if (!declaresWorkspaceOnly() && hasCPUExperts()) followTickets(declared, graph, grid);
         }
         if (frontier_)
         {
@@ -464,6 +490,10 @@ ComputeGraph DeepSeekV41Graph::buildFFNGraph(const LayerWeights &layer, Activati
 
 ComputeGraph DeepSeekV41Graph::contractServedLayer(ComputeGraph declared, DeepSeekV41GridStage::PostAttention post, DeviceId device)
 {
+    // The sums of the cards happen inside the grids, so the collectives that the service declared for them go without a trace.
+    for (const auto &name : declared.getExecutionOrder())
+        if (auto *const node = declared.getNode(name); node->device == device && node->stage->requiresCollectiveRuntimeCapture())
+            node->stage = std::make_unique<DeclaredStreamOperation>(device);
     const GraphComposer nodes(declared);
     std::vector<GraphNodeRef> members;
     std::optional<GraphNodeRef> dispatch, returned, cut;

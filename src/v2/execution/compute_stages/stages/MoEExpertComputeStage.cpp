@@ -830,6 +830,15 @@ namespace llaminar2
                 params_.expert_mask.begin(),
                 params_.expert_mask.end(),
                 [](bool enabled) { return enabled; });
+        const bool declares_layer_without_experts =
+            params_.prepared_engine_binding_lifecycle ==
+            MoEPreparedEngineBindingLifecycle::DeclarationWithoutExperts;
+        if (declares_layer_without_experts &&
+            (!params_.device_id.is_gpu() || !params_.moe_runtime_table || !empty_explicit_setup_mask))
+        {
+            throw std::invalid_argument(
+                "[MoEExpertComputeStage] a declaration without experts requires a GPU, its placement table and an empty expert mask");
+        }
         if (invocation_published_registry_bank &&
             (params_.expert_weight_resolution_policy !=
                  MoEExpertWeightResolutionPolicy::PreparedRegistryOnly ||
@@ -871,6 +880,7 @@ namespace llaminar2
         if (params_.expert_weight_resolution_policy ==
                 MoEExpertWeightResolutionPolicy::PreparedRegistryOnly &&
             !invocation_published_registry_bank &&
+            !declares_layer_without_experts &&
             !hasPreparedExpertGemmEnginesForLocalOwnership() &&
             !usesCpuStorageCache())
         {
@@ -2195,6 +2205,11 @@ namespace llaminar2
     bool MoEExpertComputeStage::execute(IDeviceContext *ctx)
     {
         clearCompletedCPUActiveExpertView();
+        if (params_.prepared_engine_binding_lifecycle == MoEPreparedEngineBindingLifecycle::DeclarationWithoutExperts)
+        {
+            LOG_ERROR("[MoEExpertComputeStage] layer " << params_.layer_idx << " was declared without experts and must be replaced by a resident grid");
+            return false;
+        }
         if(params_.cpu_joint_layer && !cpu_joint_invocation_bank_) {
             LOG_ERROR("CPU fragment execution requires its exact bound packet-epoch RCU lease");return false;
         }

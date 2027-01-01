@@ -510,12 +510,19 @@ void DeepSeekV41GridStage::prepareLaunch()
         sum.peer = deepseek4::InlineSum::between(*params_.cards, params_.card).bind(device());
         require(params_.cards->announcePeerBank(params_.card, static_cast<std::uint16_t *>(sum.bank)), "the cards have no direct access to each other's memory (peer push)");
     }
-    if (outbound_) post_.hosted = {outbound_->boundNativeHostedDispatch(), inbound_->boundCanonicalRouteTicket()};
+    if (outbound_)
+    {
+        post_.hosted = {outbound_->boundNativeHostedDispatch(), inbound_->boundCanonicalRouteTicket()};
+        borrowed_.emplace_back("outputs of the CPU of this rank", post_.hosted.returned.control);
+    }
     if (const auto *const operation = std::get_if<PostAttention>(&params_.operation))
     {
         require(operation->lanes.size() <= static_cast<std::size_t>(deepseek41::kMaxExpertLanes), "experts lie on the CPUs of more ranks than the grid has lanes for");
         for (std::size_t l = 0; l < operation->lanes.size(); ++l)
+        {
             post_.lanes[l] = MoEOverlayActivationGridLanes::bind(operation->lanes[l].lane, operation->lanes[l].placement, static_cast<std::int32_t>(rows_), operation->lanes[l].stage, operation->layer);
+            borrowed_.emplace_back("progress of a lane", post_.lanes[l].dispatch.grant);
+        }
     }
     program_ = post ? deepseek41::preparePostGrid(device(), geometry_, post_) : deepseek41::preparePreGrid(device(), geometry_, pre_);
     if (params_.chunk) params_.chunk->sizing(device(), chunk_words_).seal(role_, deepseek41::SizedRows::Layer, extents.inputLimit, program_->work());

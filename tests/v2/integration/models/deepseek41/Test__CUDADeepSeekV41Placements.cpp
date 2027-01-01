@@ -47,7 +47,10 @@ struct Placement
     const char *cpus; ///< Empty for none.
     int ranks;
     const char *owners = "ordinal"; ///< Which card gets which expert.
+    bool uneven = false;            ///< kUneven instead of the same number in every layer.
 };
+/** @brief Experts per layer on the cards: all of them in the first, in an inner and in the last layer, none in another one. */
+constexpr int kExperts = 6, kUneven[]{6, 3, 6, 6, 2, 0, 3, 6};
 std::ostream &operator<<(std::ostream &out, const Placement &p) { return out << p.name; }
 constexpr Placement kPlacements[]{
     {"OneCard", 1, -1, "", 1},
@@ -56,7 +59,18 @@ constexpr Placement kPlacements[]{
     {"OneCardHalfOnCPU1", 1, 3, "cpu:1", 2},
     {"OneCardHalfOnTwoCPUs", 1, 3, "cpu:0,cpu:1", 2},
     {"OneCardFiveOnTwoCPUs", 1, 1, "cpu:0,cpu:1", 2},
+    {"OneCardOneOnTwoCPUs", 1, 5, "cpu:0,cpu:1", 2},
+    {"OneCardUnevenCPU0", 1, -1, "cpu:0", 1, "ordinal", true},
+    {"OneCardUnevenCPU1", 1, -1, "cpu:1", 2, "ordinal", true},
+    {"OneCardUnevenTwoCPUs", 1, -1, "cpu:0,cpu:1", 2, "ordinal", true},
     {"TwoCards", 2, -1, "", 1},
+    {"TwoCardsHalfOnCPU0", 2, 3, "cpu:0", 1},
+    {"TwoCardsHalfOnCPU1", 2, 3, "cpu:1", 2},
+    {"TwoCardsHalfOnTwoCPUs", 2, 3, "cpu:0,cpu:1", 2},
+    {"TwoCardsFiveOnTwoCPUs", 2, 1, "cpu:0,cpu:1", 2},
+    {"TwoCardsOneOnTwoCPUs", 2, 5, "cpu:0,cpu:1", 2},
+    {"TwoCardsOtherOwnersTwoCPUs", 2, 3, "cpu:0,cpu:1", 2, "random"},
+    {"TwoCardsUnevenTwoCPUs", 2, -1, "cpu:0,cpu:1", 2, "ordinal", true},
     {"TwoCardsOtherOwners", 2, -1, "", 1, "random"},
 };
 
@@ -86,7 +100,14 @@ protected:
         }
         std::vector<char *> argv;
         for (auto &argument : arguments) argv.push_back(argument.data());
-        return OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        if (p.uneven)
+            for (const int cards : kUneven)
+            {
+                config.moe_routed_expert_plan->routed_tiers[0].resolved_live_experts_per_layer.push_back(cards);
+                config.moe_routed_expert_plan->routed_tiers[1].resolved_live_experts_per_layer.push_back(kExperts - cards);
+            }
+        return config;
     }
 };
 
@@ -159,7 +180,23 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
         }
         std::ranges::sort(all);
         EXPECT_TRUE(std::ranges::adjacent_find(all) == all.end()) << "two cards compute one expert of layer " << layer;
-        EXPECT_EQ(all.size(), static_cast<std::size_t>(placement.cardExperts < 0 ? 6 : placement.cardExperts)) << "layer " << layer;
+        EXPECT_EQ(all.size(), static_cast<std::size_t>(placement.uneven ? kUneven[layer] : placement.cardExperts < 0 ? kExperts : placement.cardExperts)) << "layer " << layer;
+    }
+
+    if (*placement.cpus)
+    {
+        const auto own = trace.outputsOfOwnCPU(), other = trace.outputsOfOtherCPU();
+        const std::string cpus = placement.cpus;
+        std::cout << "outputs of the CPU of this rank " << own << ", of the other rank " << other << std::endl;
+        EXPECT_GT(own + other, 0u) << "no CPU computed an expert";
+        if (cpus == "cpu:0") EXPECT_EQ(other, 0u);
+        if (cpus == "cpu:1") EXPECT_EQ(own, 0u);
+        // A single expert lies on one of them.
+        if (cpus == "cpu:0,cpu:1" && placement.cardExperts != kExperts - 1)
+        {
+            EXPECT_GT(own, 0u);
+            EXPECT_GT(other, 0u);
+        }
     }
 
     const std::string stem = std::string(DEEPSEEK41_PLACEMENT_LOGITS) + "-" + encoding + "-" + std::to_string(placement.cards);

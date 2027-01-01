@@ -10,6 +10,7 @@
 #include "execution/compute_stages/stages/deepseek41/DeepSeekV41StageOperands.h"
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "execution/local_execution/orchestrators/RankOrchestrator.h"
+#include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/moe/MoERuntimeTable.h"
 #include "execution/runner/OrchestrationRunner.h"
 #include "kernels/IKVCache.h"
@@ -26,6 +27,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -135,6 +137,7 @@ public:
             if (o.kind == Kind::Borrowed)
             {
                 borrowed[card + o.stage + "/" + o.operand] = o.address;
+                records[o.operand].insert(o.address);
                 return;
             }
             if (o.kind == Kind::Gain)
@@ -196,9 +199,20 @@ public:
             if (bank.local_compute_mask[e]) mine.push_back(static_cast<int>(e));
         return mine;
     }
+    /** @return Outputs that the CPU of this rank returned in the last run of every post grid that ran. */
+    std::uint64_t outputsOfOwnCPU() const
+    {
+        return total<MoEOverlayCanonicalRouteTicketControl>("outputs of the CPU of this rank", [](const auto &ticket) { return ticket.consumed_sequence ? ticket.live_entry_count : 0; });
+    }
+    /** @return Routes that the last graph sent to the CPU of another rank; its grids only accept as many outputs. */
+    std::uint64_t outputsOfOtherCPU() const
+    {
+        return total<MoEOverlayActivationDeviceEpochGrant>("progress of a lane", [](const auto &grant) { return grant.published_live_entries; });
+    }
     const int layers;
     std::mutex mutex;
     std::map<std::string, const void *> borrowed; ///< Values of other owners by "stage/name", such as "expert placement".
+    std::map<std::string, std::set<const void *>> records; ///< The same by name alone, of every graph; the graphs of a layer have tickets of their own.
     std::deque<Mark> marks;
     std::map<void *, std::string> last;
     std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> times; ///< Ends of stages, in the order in which they ran.
@@ -206,5 +220,19 @@ public:
     std::vector<std::string> order;
     std::map<std::string, std::map<std::size_t, Value>> values;
     std::map<std::string, int> passes;
+
+private:
+    template <class T, class Count> std::uint64_t total(const std::string &name, Count count) const
+    {
+        std::uint64_t sum = 0;
+        if (!records.contains(name)) return 0;
+        for (const auto *const address : records.at(name))
+        {
+            T record;
+            if (cudaMemcpy(&record, address, sizeof(T), cudaMemcpyDefault) != cudaSuccess) throw std::runtime_error(name);
+            sum += count(record);
+        }
+        return sum;
+    }
 };
 } // namespace llaminar2::test

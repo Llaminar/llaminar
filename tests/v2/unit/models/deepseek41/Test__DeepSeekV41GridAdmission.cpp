@@ -3,6 +3,8 @@
  * @brief What the GPU grids of a DeepSeek-V4.1 layer accept, without a GPU: geometry, formats, operands and live rows.
  */
 #include "DeepSeekV41MetadataFixture.h"
+#include "execution/moe/MoEOverlayHostedDispatchArena.h"
+#include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "kernels/deepseek41/DeepSeekV41Grids.h"
 #include "models/deepseek41/DeepSeekV41Config.h"
 
@@ -175,6 +177,75 @@ TEST(DeepSeekV41GridAdmission, PostGridNamesWhatItMisses)
     refused([](auto &a) { a.attention = nullptr; }, "attention output is not bound");
     refused([](auto &a) { a.localRoutes = nullptr; }, "routes of this card is not bound");
     refused([](auto &a) { a.hosted.dispatch.consumer_count = 1; }, "the tickets of the experts on the CPU are incomplete");
+}
+
+/** @brief A lane to the CPU of another rank has the shape of the grid and carries FP32 or the codes that the grid has already made. */
+TEST(DeepSeekV41GridAdmission, LanesNameWhatTheGridCannotCarry)
+{
+    const auto lane = [](std::int32_t rows) {
+        const MoEOverlayRoutePlacementBankDeviceView bank{somewhere<std::int32_t>(), somewhere<std::uint32_t>()};
+        const MoEOverlayMappedDispatchDeviceView packet{.row_ids = somewhere<std::int32_t>(), .entry_offsets = somewhere<std::int32_t>(), .expert_ids = somewhere<std::int32_t>(),
+            .route_weights = somewhere<float>(), .original_route_slots = somewhere<std::int32_t>(), .compact_route_slots = somewhere<std::int32_t>(), .hidden_rows_fp32 = somewhere<float>(),
+            .row_capacity = 8, .entry_capacity = 16, .d_model = 64, .top_k = 2};
+        auto *const grant = somewhere<MoEOverlayActivationDeviceEpochGrant>();
+        return MoEOverlayActivationGridLane{
+            .dispatch = {.placement = {.banks = {bank, bank}, .ticket = somewhere<DeviceMoEOverlayEpochTicket>(), .status = somewhere<DeviceMoEOverlayEpochStatus>(), .expert_count = 6}, .packet = packet,
+                         .control = somewhere<MoEOverlayActivationEpochControl>(), .grant = grant, .target_participant_id = 1, .physical_rows = rows},
+            .release = {somewhere<std::uint64_t>(), 1},
+            .returned = {.returned = {.canonical_route_contributions_fp32 = somewhere<float>(), .route_slot_capacity = 16, .d_model = 64}, .grant = grant},
+            .arrival = {somewhere<std::uint64_t>(), 1}};
+    };
+    const auto complete = [&] {
+        auto a = post();
+        a.lanes[0] = lane(a.extents.capacity);
+        a.laneCount = 1;
+        a.laneOffsets = somewhere<std::int32_t>();
+        return a;
+    };
+    EXPECT_EQ(refusal([&] { admitPostGrid(complete()); }), "");
+    const auto refused = [&](const std::function<void(PostGridArguments &)> &change, const char *text) {
+        auto a = complete();
+        change(a);
+        EXPECT_REFUSED(text, admitPostGrid(a));
+    };
+    refused([](auto &a) { a.laneCount = kMaxExpertLanes + 1; }, "experts lie on the CPUs of 9 other ranks; the grid has room for 8");
+    refused([](auto &a) { a.laneOffsets = nullptr; }, "row places of the lanes is not bound");
+    refused([](auto &a) { a.lanes[0].dispatch.grant = nullptr; }, "a lane to the CPU of another rank is incomplete");
+    refused([](auto &a) { a.lanes[0].arrival = {}; }, "a lane to the CPU of another rank is incomplete");
+    refused([](auto &a) { a.laneCount = 2; }, "a lane to the CPU of another rank is incomplete");
+    refused([](auto &a) { ++a.lanes[0].dispatch.physical_rows; }, "another shape or encoding than the grid");
+    refused([](auto &a) { a.lanes[0].returned.returned.d_model = 32; }, "another shape or encoding than the grid");
+    refused([](auto &a) { a.lanes[0].returned.returned.canonical_route_contributions_fp32 += 1; }, "outputs of a lane is not aligned to 16 bytes");
+    for (const auto wire : {MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16, MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles})
+        refused([wire](auto &a) { a.lanes[0].dispatch.prefill_wire_policy = wire; }, "another shape or encoding than the grid");
+    auto codes = complete();
+    codes.lanes[0].dispatch.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchAllRoles;
+    EXPECT_EQ(refusal([&] { admitPostGrid(codes); }), "");
+}
+/** @brief Only a model whose grid carries lanes may have experts on the CPU of another rank; for every other one that is an error. */
+TEST(DeepSeekV41GridAdmission, CPUsOfOtherRanksNeedLanes)
+{
+    using Topology = MoEOverlayHostedDispatchTopology;
+    RoutedExpertDomain cards{.name = "cards", .scope = ExecutionDomainScope::GLOBAL, .participants = {GlobalDeviceAddress::cuda(0, 0, "node")}, .world_ranks = {0}, .owner_rank = 0};
+    RoutedExpertDomain memory{.name = "memory", .scope = ExecutionDomainScope::GLOBAL, .participants = {GlobalDeviceAddress::cpu(0, "node"), GlobalDeviceAddress::cpu(1, "node")}, .world_ranks = {0, 1}, .owner_rank = 0};
+    MoERoutedExpertPlacementPlan plan;
+    plan.enabled = true;
+    plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+    plan.authority_execution = MoEOverlayAuthorityExecutionKind::HostResident;
+    plan.continuation_domain = plan.shared_expert_domain = cards.name;
+    plan.residency_policy = RoutedExpertResidencyPolicy::StaticById;
+    plan.domains = {cards, memory};
+    plan.routed_tiers = {{.name = "cards", .domain = cards.name, .priority = 0}, {.name = "memory", .domain = memory.name, .priority = 1, .fallback = true}};
+    EXPECT_REFUSED("CPU tier on a foreign world rank", (void)Topology::forRank(plan, 0));
+    const auto topology = Topology::forRank(plan, 0, Topology::ForeignCPUs::MappedLanes);
+    ASSERT_TRUE(topology);
+    EXPECT_TRUE(topology->mapped_ranks);
+    EXPECT_EQ(topology->cpu_members.size(), 1u);
+    plan.domains[1].participants.pop_back();
+    plan.domains[1].world_ranks.pop_back();
+    const auto local = Topology::forRank(plan, 0, Topology::ForeignCPUs::MappedLanes);
+    ASSERT_TRUE(local);
+    EXPECT_FALSE(local->mapped_ranks);
 }
 
 /** @brief A chunk needs scratch for whole passes and the sets of an expert's rows instead of the counters and descriptors of a decode step. */

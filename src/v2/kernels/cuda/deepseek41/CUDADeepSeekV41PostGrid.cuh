@@ -134,7 +134,9 @@ template <class G, bool Chunk> __device__ __forceinline__ void dispatchTile(cons
                 const int expert = s.chosen[r];
                 if (!s.held.source->local_compute_mask[expert])
                 {
-                    if (!servesCPUs(a) && !a.peer) __trap();
+                    // Somebody must fill the slot, or it would keep the output of an earlier chunk. Experts of CPUs have no owner among the cards.
+                    const bool onCard = s.held.source->experts[expert].owner_participant >= 0;
+                    if (onCard || !servesCPUs(a) ? !a.peer : !computedByCPU(a, expert)) __trap();
                     continue;
                 }
                 if constexpr (Chunk) atomicOr(atRow(a.expertRows, expert, expertRowWords(a.extents.capacity)) + row / 32, 1u << row % 32);
@@ -300,7 +302,11 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
         case PostWave::Collect:
             if (a.hosted)
             {
-                if (blockIdx.x == 0 && threadIdx.x == 0) awaitHostedOutputs(a);
+                if (blockIdx.x == 0 && threadIdx.x < 32)
+                {
+                    const int sent = countHostedRoutesWarp<G>(a, rows);
+                    if (threadIdx.x == 0) awaitHostedOutputs(a, sent);
+                }
                 grid.sync();
                 collectHostedOutputsWave<G>(a, rows);
                 grid.sync();

@@ -123,6 +123,12 @@ private:
     bool declaresWorkspaceOnly() const;
     /** @return The CPUs of this rank that compute experts for @p device, or nothing. */
     std::optional<MoEOverlayHostedDispatchTopology> hostedExperts(DeviceId device) const;
+    /** @return Whether CPUs hold experts beside the cards. */
+    bool hasCPUExperts() const;
+    /** @return Whether this card exchanges the rows of CPU experts for all cards. */
+    bool servesExperts() const;
+    /** @brief Give the grid of a card that serves no CPU the capture units of the card that does. */
+    static void followTickets(const ComputeGraph &declared, ComputeGraph &graph, const std::string &grid);
     /** @return Whether the declared FFN of a card sends rows to a CPU. */
     static bool servesCPUs(const ComputeGraph &declared);
     /** @brief Put the post grid in place of every GPU stage of a declared FFN. The CPUs serve their packets beside the grid. */

@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model, with `--no-prefix-cache`. One card may leave routed experts to the CPUs of its own and of other ranks. Two cards of one rank compute the dense layers together and hold half of the experts each. No prefix archive or full-model run exists yet.**
+contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model, with `--no-prefix-cache`. One card may leave routed experts to the CPUs of its own and of other ranks. Two cards of one rank compute the dense layers together and share the experts that they hold; CPUs beside two cards work with the tiny model and are not yet shown with real weights. No prefix archive or full-model run exists yet.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -21,7 +21,7 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | The CUDA decode grids compute the CPU's rows | Tiny model, each of 61 rows from the CPU's own state, BF16 and Q8_0 dense weights: 59 and 60 rows agree in every stage to 1.2e-6; in the others one value falls to the other side of a rounding boundary. Release shapes: records, index scores, shortlists, mixer products, stream writes and routed experts have the CPU's bytes |
 | The grids are right on the real weights, first 10 layers | One decoded row behind 17 and 1,600 prompt tokens, every stage from the card's own input: within 2.3e-7 of FP64, no other route or shortlist entry, 2 of 655,360 attention values on another rounding step. KL to seeded runs of the reference is close to that of the CPU engine |
 | First decode step, not tuned | H100 NVL, 10 layers and head: 4.7 ms at a few hundred tokens, 5.5 ms at 1,500. Reading the 6.2 GB of weights once takes 1.6 ms |
-| The place of an expert changes no byte | One card with `cpu:0`, `cpu:1` or both: tiny model with BF16, Q8_0 and acting SwiGLU limits, 1 or 3 of 6 experts on the card; real weights, first 10 layers, 200 or 20 of 384 on the card with both sockets. Logits equal the all-on-card run. Needs `--moe-residency-maintenance off` |
+| The place of an expert changes no byte | One card with `cpu:0`, `cpu:1` or both: tiny model with BF16, Q8_0 and acting SwiGLU limits, 1 or 3 of 6 experts on the card; real weights, first 10 layers, 200 or 20 of 384 on the card with both sockets. Logits equal the all-on-card run. Two cards with one or both CPUs, and layers with none or all of their experts on the cards: tiny model only, same result. Needs `--moe-residency-maintenance off` |
 | Two cards compute what one computes | Real weights, first 10 layers, all experts on the cards: every stage of 26 traced rows from the cards' own inputs within 6e-7 of FP64, no other route or shortlist entry. Everything but the partial sums has the same bytes on both cards, and another assignment of experts to cards gives the same logits. Seeded noise of 1e-7 in the engine moves the KL to the reference equally for one and two cards |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
@@ -105,6 +105,11 @@ memory of the other card (`PeerPushBank`), and the next grid there adds the two 
 bank protocol has one receive bank per card, so more than two cards are refused. Quantized matrices must be cut between blocks, or the
 plan is refused with the name of the tensor; the released BF16 matrices have no blocks.
 
+**Experts on CPUs.** One card, the logical root, serves the CPUs for both: it sends their rows and hands their outputs on to the other card.
+That one records the same capture units without tickets. Once any layer has an expert on a CPU, every layer sends a packet to every CPU,
+empty where it has no work, because both protocols count layers. A route that nobody serves, or a missing output, stops the grid, as its
+slot would otherwise keep an older output. When another rank gives up, the grid ends without its outputs and the epoch is marked as failed.
+
 KV, index keys, shortlist and candidate bitmap are arena roots with one writer and several reader layers. Capture
 identity must include the writer layer. V4 has no such cross-layer edge.
 
@@ -163,7 +168,7 @@ Each step ends with its own proof; later steps do not start on a red one.
 3. CPU graph on a layer slice, then the CPU expert tier. This is the second oracle for CUDA.
 4. CUDA tiles for the V4.1 geometry in `kernels/cuda/deepseek41/`, replayed one by one against the CPU primitives.
 5. Decode and prefill grids (four kinds + post) with the bounded suffix: done for one card.
-6. Experts on CPUs beside one card, and two cards: done. Then mixed `2xCUDA + 2xCPU`, prefix archive.
+6. Experts on CPUs beside one card, and two cards: done. Mixed `2xCUDA + 2xCPU`: tiny model done, real weights next. Then prefix archive.
 7. Verification on the full model: KLD panel, terminal-row comparison, grid census (exactly 40 pre + 40 post per
    forward on each card), reset replay, zero spills, then Release timing against a measured roofline.
 

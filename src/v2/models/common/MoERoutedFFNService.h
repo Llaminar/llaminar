@@ -173,6 +173,12 @@ namespace llaminar2
         /// Optional: per-layer shared expert SwiGLU activation policy.
         std::function<ExpertSwiGLUActivationPolicy(int layer_idx)> shared_swiglu_activation;
 
+        /**
+         * True when one resident grid per layer carries the packets of every layer in order. A layer whose experts all lie on the cards then still
+         * sends its CPUs an empty packet, and a card or a CPU may hold no expert of a layer.
+         */
+        bool packets_in_every_layer = false;
+
         /// True when a shared expert branch may execute without `shared_expert_gate_inp` (e.g., DeepSeek-V4).
         bool allow_ungated_shared_expert = false;
 

@@ -651,7 +651,8 @@ namespace llaminar2
                     down_gemms,
                     publication_stream,
                     /*allow_existing_dynamic_bank=*/true,
-                    "complete retained ExpertOverlay controller runtime"))
+                    "complete retained ExpertOverlay controller runtime",
+                    policy_.packets_in_every_layer))
             {
                 return false;
             }

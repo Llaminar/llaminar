@@ -27,6 +27,23 @@ __device__ __forceinline__ const std::int32_t *heldPlacement(const MoEOverlayRou
     return bank.route_participants;
 }
 
+/** @return Whether the CPU of this rank computes the experts of @p participant. */
+__device__ __forceinline__ bool isHosted(const PostGridArguments &a, int participant)
+{
+    bool found = false;
+#pragma unroll 1
+    for (unsigned i = 0; i < a.hosted.dispatch.consumer_count; ++i) found |= a.hosted.dispatch.consumers[i].participant == participant;
+    return found;
+}
+/** @return Whether a CPU that gets its rows from this card computes @p expert. */
+__device__ __forceinline__ bool computedByCPU(const PostGridArguments &a, int expert)
+{
+    bool found = a.hosted && isHosted(a, heldPlacement(a.hosted.dispatch.placement)[expert]);
+#pragma unroll 1
+    for (int l = 0; l < a.laneCount; ++l) found |= heldPlacement(a.lanes[l].dispatch.placement)[expert] == a.lanes[l].dispatch.target_participant_id;
+    return found;
+}
+
 /** @brief Copy the router records of every live row and the FFN input of the rows that a CPU expert takes; the whole grid takes part, then it must join. */
 template <class G> __device__ __forceinline__ void packHostedRowsWave(const PostGridArguments &a, const RowRange &rows)
 {
@@ -39,14 +56,7 @@ template <class G> __device__ __forceinline__ void packHostedRowsWave(const Post
             d.published_experts[at * G::routes + lane] = ids[lane];
             d.published_weights[at * G::routes + lane] = atRow(a.routeWeights, row, G::routes)[lane];
         }
-        bool wanted = false;
-        if (lane < G::routes)
-        {
-            const int participant = heldPlacement(d.placement)[static_cast<int>(ids[lane])];
-#pragma unroll 1
-            for (unsigned i = 0; i < d.consumer_count; ++i) wanted |= d.consumers[i].participant == participant;
-        }
-        if (!__any_sync(kFullWarp, wanted)) return;
+        if (!__any_sync(kFullWarp, lane < G::routes && isHosted(a, heldPlacement(d.placement)[static_cast<int>(ids[min(lane, G::routes - 1)])]))) return;
         const auto *const from = reinterpret_cast<const float4 *>(atRow(a.normalized, row, G::hidden));
         auto *const to = reinterpret_cast<float4 *>(atRow(d.hidden.destination, at, G::hidden));
 #pragma unroll 1
@@ -64,8 +74,21 @@ __device__ __forceinline__ void releaseHostedRows(const PostGridArguments &a, in
     *d.published_epoch = epoch;
     llaminar2::cuda::peer_push_row_sharded::storeReleaseSysU64(d.publication.signal, d.publication.value);
 }
-/** @brief Wait for the outputs of the CPU and note how many there are; one thread of the grid. */
-__device__ __forceinline__ void awaitHostedOutputs(const PostGridArguments &a)
+/** @return Routes of the live rows that the CPU computes; one warp. */
+template <class G> __device__ __forceinline__ int countHostedRoutesWarp(const PostGridArguments &a, const RowRange &rows)
+{
+    const std::int32_t *const placement = heldPlacement(a.hosted.dispatch.placement);
+    int count = 0;
+#pragma unroll 1
+    for (int at = static_cast<int>(threadIdx.x & 31u); at < rows.count; at += 32)
+#pragma unroll 1
+        for (int r = 0; r < G::routes; ++r) count += isHosted(a, placement[static_cast<int>(atRow(a.routeIds, rows.first + at, G::routes)[r])]);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) count += __shfl_xor_sync(kFullWarp, count, mask);
+    return count;
+}
+/** @brief Wait for the outputs of the CPU, one for each of the @p sent routes, and note how many there are; one thread of the grid. */
+__device__ __forceinline__ void awaitHostedOutputs(const PostGridArguments &a, int sent)
 {
     namespace wire = llaminar2::cuda::peer_push_row_sharded;
     const auto &r = a.hosted.returned;
@@ -75,7 +98,7 @@ __device__ __forceinline__ void awaitHostedOutputs(const PostGridArguments &a)
     const auto entries = __ldcv(&control->live_entry_count);
     // An aborted request publishes no output. Its grid still ends, and the host reports the failure.
     if (status != MoEOverlayCanonicalRouteTicketStatus::Aborted &&
-        (status != MoEOverlayCanonicalRouteTicketStatus::Success || entries > r.route_capacity || __ldcv(&control->d_model) != r.d_model))
+        (status != MoEOverlayCanonicalRouteTicketStatus::Success || entries != static_cast<std::uint64_t>(sent) || __ldcv(&control->d_model) != r.d_model))
         __trap();
     *a.hostedEntries = status == MoEOverlayCanonicalRouteTicketStatus::Success ? static_cast<std::int32_t>(entries) : 0;
 }
@@ -205,6 +228,12 @@ template <class G> __device__ __forceinline__ void releaseLaneRows(const PostGri
     std::uint64_t epoch = 0;
     (void)heldPlacement(d.placement, &epoch);
     auto &grant = *d.grant;
+    if (grant.state == packet::raw(MoEOverlayActivationEndpointState::Aborted))
+    {
+        // The epoch has failed and its first cause is published. The other rank still gets its edge, so its graph ends too.
+        llaminar2::cuda::peer_push_row_sharded::storeReleaseSysU64(a.lanes[l].release.signal, a.lanes[l].release.value);
+        return;
+    }
     if (grant.state != packet::raw(MoEOverlayActivationEndpointState::Active) || grant.code != packet::raw(MoEOverlayActivationStatusCode::Success) || grant.placement_epoch != epoch ||
         grant.physical_rows != d.physical_rows || grant.last_published_stage != static_cast<std::int32_t>(d.stage_ordinal) - 1 ||
         static_cast<std::size_t>(used) > d.packet.row_capacity || static_cast<std::size_t>(entries) > d.packet.entry_capacity)
@@ -214,14 +243,22 @@ template <class G> __device__ __forceinline__ void releaseLaneRows(const PostGri
     packet::finishDispatchMetadata(d, static_cast<std::uint64_t>(used), static_cast<std::uint64_t>(entries), used == 1 ? __ldcv(d.packet.row_ids) : -1);
     llaminar2::cuda::peer_push_row_sharded::storeReleaseSysU64(a.lanes[l].release.signal, a.lanes[l].release.value);
 }
-/** @brief Wait for the outputs of lane @p l and check that they answer its packet; one thread of the grid. */
+/** @brief Wait for the outputs of lane @p l and check that they answer its packet, or note that the other rank has given up; one thread of the grid. */
 __device__ __forceinline__ void awaitLaneOutputs(const PostGridArguments &a, int l)
 {
     namespace packet = ::llaminar2::moe_activation_packet_device;
     const auto &lane = a.lanes[l];
     const auto &r = lane.returned;
-    while (llaminar2::cuda::peer_push_row_sharded::loadAcquireSysU64(lane.arrival.signal) < lane.arrival.value) __nanosleep(64);
+    std::uint64_t seen;
+    while ((seen = llaminar2::cuda::peer_push_row_sharded::loadAcquireSysU64(lane.arrival.signal)) < lane.arrival.value) __nanosleep(64);
     auto *const control = const_cast<MoEOverlayActivationEpochControl *>(r.control);
+    if (seen == kMoEOverlayActivationAbortTimeline || r.grant->state == packet::raw(MoEOverlayActivationEndpointState::Aborted))
+    {
+        // The graph must end, so that the host can report the cause. An earlier failure of this epoch keeps its own.
+        packet::publishFailure(control, r.grant, MoEOverlayActivationEndpoint::Continuation, MoEOverlayActivationOperation::ConsumeReturn,
+                               MoEOverlayActivationStatusCode::PeerAborted, r.stage_ordinal, r.model_layer_index, seen);
+        return;
+    }
     const auto &answer = control->buffers[moeOverlayActivationBufferIndex(r.stage_ordinal)].return_descriptor;
     if (__ldcv(&answer.timeline) != lane.arrival.value || __ldcv(&answer.stage_ordinal) != r.stage_ordinal || __ldcv(&answer.model_layer_index) != r.model_layer_index ||
         __ldcv(&answer.placement_epoch) != r.grant->placement_epoch || __ldcv(&answer.live_rows) != r.grant->live_rows || __ldcv(&answer.live_entries) != r.grant->live_entries)
@@ -238,7 +275,9 @@ template <class G> __device__ __forceinline__ void collectLaneOutputsWave(const 
 #pragma unroll 1
         for (int l = 0; l < a.laneCount; ++l)
         {
-            if (heldPlacement(a.lanes[l].dispatch.placement)[expert] != a.lanes[l].dispatch.target_participant_id) continue;
+            if (heldPlacement(a.lanes[l].dispatch.placement)[expert] != a.lanes[l].dispatch.target_participant_id ||
+                a.lanes[l].returned.grant->state == ::llaminar2::moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Aborted))
+                continue;
             const auto *const from = reinterpret_cast<const float4 *>(atRow(a.lanes[l].returned.returned.canonical_route_contributions_fp32, slot, G::hidden));
             auto *const to = reinterpret_cast<float4 *>(atRow(a.slots, row * G::routes + route, G::hidden));
 #pragma unroll 1

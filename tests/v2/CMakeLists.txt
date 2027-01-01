@@ -11580,13 +11580,13 @@ if(HAVE_CUDA)
     target_include_directories(v2_integration_cuda_deepseek41_grids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(v2_integration_cuda_deepseek41_grids PRIVATE llaminar2_core v2_test_utils CUDA::cudart GTest::gtest_main)
     add_v2_test(V2_Integration_CUDA_DeepSeekV41Grids
-        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids> --gtest_filter=-*Chunks*
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids> --gtest_filter=-*Chunks*:*ExpertPackets*
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV41;ByteExact;Replay;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Grids)
     # Chunks of rows against the same rows one by one.
-    foreach(case "Tiny;CUDADeepSeekV41Chunks.*" "R63;*/R1:*/R2:*/R63" "R512;*/R512" "R513;*/R513" "R2048Pre;*PreGrids/R2048" "R2048Post;*PostGrids/R2048")
+    foreach(case "Tiny;CUDADeepSeekV41Chunks.*" "ExpertPackets;CUDADeepSeekV41ExpertPackets.*" "R63;*/R1:*/R2:*/R63" "R512;*/R512" "R513;*/R513" "R2048Pre;*PreGrids/R2048" "R2048Post;*PostGrids/R2048")
         list(GET case 0 name)
         list(GET case 1 filter)
         add_v2_test(V2_Integration_CUDA_DeepSeekV41Chunks_${name}
@@ -11596,6 +11596,12 @@ if(HAVE_CUDA)
             MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Chunks_${name})
     endforeach()
+    # Two grids that must stop with a trap, each in a process of its own.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41ExpertPacketsStop
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids> --gtest_filter=CUDADeepSeekV41ExpertPacketsDeathTest.*
+        LABELS "V2;Integration;CUDA;DeepSeekV41;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     # The same tiny model as above through the engine on one card.
     add_executable(v2_integration_cuda_deepseek41_engine
         integration/models/deepseek41/Test__CUDADeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp
@@ -11643,7 +11649,9 @@ if(HAVE_CUDA)
     target_link_libraries(v2_integration_cuda_deepseek41_placements llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
     foreach(encoding BF16 Q8_0 Clamped)
         foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "OneCardHalfOnTwoCPUs;1;2" "OneCardFiveOnTwoCPUs;1;2"
-                     "TwoCards;2;1" "TwoCardsOtherOwners;2;1")
+                     "OneCardOneOnTwoCPUs;1;2" "OneCardUnevenCPU0;1;1" "OneCardUnevenCPU1;1;2" "OneCardUnevenTwoCPUs;1;2" "TwoCards;2;1" "TwoCardsOtherOwners;2;1"
+                     "TwoCardsHalfOnCPU0;2;1" "TwoCardsHalfOnCPU1;2;2" "TwoCardsHalfOnTwoCPUs;2;2" "TwoCardsFiveOnTwoCPUs;2;2" "TwoCardsOneOnTwoCPUs;2;2"
+                     "TwoCardsOtherOwnersTwoCPUs;2;2" "TwoCardsUnevenTwoCPUs;2;2")
             list(GET case 0 name)
             list(GET case 1 cards)
             list(GET case 2 ranks)

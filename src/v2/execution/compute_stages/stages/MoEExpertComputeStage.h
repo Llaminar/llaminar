@@ -263,6 +263,8 @@ namespace llaminar2
     {
         CompleteAtConstruction = 0,
         SparseOverlayInvocationPublished = 1,
+        /// A GPU participant that owns no expert of the layer. The stage only declares the layer for the resident grid that replaces it; running it fails.
+        DeclarationWithoutExperts = 2,
     };
 
     /**
