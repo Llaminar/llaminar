@@ -200,10 +200,12 @@ namespace llaminar2::deepseek4::decode_flow
     struct PreAttentionRowArrivals
     {
         PreAttentionRowInputs::Arrival arrival[PreAttentionRowInputs::kBlocks];
+        PreAttentionRowInputs::Arrival preSplitState; ///< Dedicated readiness packet for hidden2Limb (disjoint from OutputB).
     };
     struct PreAttentionRowScratch
     {
         alignas(128) std::uint8_t limbs[PreAttentionRowInputs::kBlocks][PreAttentionRowInputs::kBytes]; ///< In the order of rows_panel::storeWide().
+        alignas(128) std::uint8_t hidden2Limb[2u * PreAttentionRowInputs::kBytes];                        ///< Pre-split 2-limb BF16 normalized hidden row for state matrices (disjoint from limbs).
         alignas(128) float query[1024];                                                                   ///< Query A, normalized for the readers of query B.
         alignas(128) float extraKept[64][6u * decode_flow::kThreads]; ///< Overflow KeptValues slot for a block's 4th value job when kMaxRows > 6.
     };
