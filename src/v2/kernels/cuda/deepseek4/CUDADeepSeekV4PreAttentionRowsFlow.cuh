@@ -1208,7 +1208,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     }
                     projectTeamsRows<2, 3u, 2u>(matrices, teams, rows, packedHiddenA,
                         [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
-                        [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
+                        [&](unsigned r, unsigned group) { all.phase(r).arriveLane(matrices.event(group)); });
                 }
                 else
                 {
@@ -1231,7 +1231,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         __syncthreads();
                         projectTeamsRows<1, 3u, 2u>(matrices, teams, rows, packedHiddenA,
                             [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
-                            [&](unsigned r, unsigned) { all.phase(r).arrive(States); });
+                            [&](unsigned r, unsigned) { all.phase(r).arriveLane(States); });
                         held::awaitAllBut<0>();
                         if (!RowsSchedule::stateUnit(roles(), false, b()) && !threadIdx.x) banks[0].discarded[247] = preNowNs();
                     }
@@ -1244,7 +1244,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         held::preloadTeams<8>(matrices, teams);
                         projectTeamsRows<1, 2u, 4u>(matrices, teams, rows, packedHiddenA,
                             [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
-                            [&](unsigned r, unsigned) { all.phase(r).arrive(IndexState); });
+                            [&](unsigned r, unsigned) { all.phase(r).arriveLane(IndexState); });
                         held::awaitAllBut<0>();
                     }
                 }
@@ -1284,7 +1284,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 static_assert(IndexState == IndexWeights + 1 && States == IndexWeights + 2);
                 projectTeamsRows<3, 3u, 2u>(matrices, teams, rows, packedHiddenA,
                     [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
-                    [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
+                    [&](unsigned r, unsigned group) { all.phase(r).arriveLane(matrices.event(group)); });
                 if constexpr (Wide)
                     if (!stateUnit() && !threadIdx.x) banks[0].discarded[247] = preNowNs();
             }
@@ -1513,7 +1513,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         }
                         projectTeamsRows<1, 3u, 2u>(matrices, teams, rows, packedHiddenA,
                             [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
-                            [&](unsigned r, unsigned) { all.phase(r).arrive(States); });
+                            [&](unsigned r, unsigned) { all.phase(r).arriveLane(States); });
                         if (!compUnit() && !threadIdx.x) banks[0].discarded[247] = preNowNs();
                     }
                 }

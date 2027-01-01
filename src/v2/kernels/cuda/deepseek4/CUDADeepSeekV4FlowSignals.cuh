@@ -152,6 +152,11 @@ namespace llaminar2::deepseek4::cuda::flow
             }
             __syncthreads();
         }
+        /** @brief Publish one arrival from the calling thread (caller must have already __syncthreads()'d). */
+        __device__ __forceinline__ void arriveLane(unsigned event) const
+        {
+            addRelease(counter(event));
+        }
         /** @brief Close this phase from the calling thread (for parallel multi-row close across threads of one CTA). */
         __device__ __forceinline__ void closeLane() const
         {

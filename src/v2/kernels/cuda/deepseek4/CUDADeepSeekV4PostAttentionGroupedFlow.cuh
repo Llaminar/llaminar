@@ -363,7 +363,7 @@ namespace
             const float inv2 = h2 ? gs.router.row[r2] : 0.f;
             const float inv3 = h3 ? gs.router.row[r3] : 0.f;
             float s0[kRowsPerRouter] = {}, s1[kRowsPerRouter] = {}, s2[kRowsPerRouter] = {}, s3[kRowsPerRouter] = {};
-#pragma unroll 2
+#pragma unroll 4
             for (unsigned j = 0; j < 16; ++j)
             {
                 const unsigned idx = t + 256u * j;
@@ -826,7 +826,7 @@ namespace
             return ::llaminar2::device_native_quantised_contract::singleScaleBlock(dot, mxWeightScale(exponent), s0);
         }
 
-        /** @brief Interleaved software-pipelined c==1 32-col Gate+Up+SwiGLU with prefetched payloads & exponents (0-ULP). */
+        /** @brief Continuous 2x-MLP software-pipelined c==1 32-col Gate+Up+SwiGLU across half=0->half=1 (zero cold stalls, 0-ULP). */
         __device__ __forceinline__ void gateAndUpSwiGLU1(const WideGroupScratch *plan, GroupedScratch &gs)
         {
             const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
@@ -835,45 +835,54 @@ namespace
             const unsigned col = (cj0 & 31u) * 32u + lane;
             const Plane wG = plane(Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]});
             const Plane wU = plane(Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]});
+            const auto stepOff = [&](unsigned s) -> std::size_t {
+                return std::size_t((warp + (s >> 3) * 8u) * 8u + (s & 7u)) * kMiddlePitch + col;
+            };
+            std::size_t off0 = stepOff(0u);
+            int4 pG = loadWeightStream16(wG.payload + off0);
+            int4 pU = loadWeightStream16(wU.payload + off0);
+            unsigned eG = __ldg(wG.exponent + off0);
+            unsigned eU = __ldg(wU.exponent + off0);
+            float psG = 0.f, psU = 0.f;
 #pragma unroll 1
-            for (unsigned half = 0u; half < 2u; ++half)
+            for (unsigned step = 0u; step < 16u; ++step)
             {
-                const unsigned part = warp + half * 8u, kBase = part * 8u;
-                float psG = 0.f, psU = 0.f;
-                std::size_t off = std::size_t(kBase) * kMiddlePitch + col;
-                int4 pG = loadWeightStream16(wG.payload + off);
-                int4 pU = loadWeightStream16(wU.payload + off);
-                unsigned eG = __ldg(wG.exponent + off);
-                unsigned eU = __ldg(wU.exponent + off);
-#pragma unroll 1
-                for (unsigned h = 0u; h < 8u; ++h)
-                {
-                    const unsigned k = kBase + h;
-                    unsigned inLo[4], inHi[4];
+                const unsigned half = step >> 3, h = step & 7u;
+                const unsigned part = warp + half * 8u, k = part * 8u + h;
+                unsigned inLo[4], inHi[4];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                    {
-                        inLo[j] = gs.gu.input[k][0][0][j];
-                        inHi[j] = gs.gu.input[k][1][0][j];
-                    }
-                    const float s0 = gs.gu.scale[k][0];
-                    const std::size_t nextOff = off + kMiddlePitch;
-                    psG = __fadd_rn(psG, contrib1Linear(inLo, inHi, s0, pG, eG));
-                    if (h + 1u < 8u)
-                    {
-                        pG = loadWeightStream16(wG.payload + nextOff);
-                        eG = __ldg(wG.exponent + nextOff);
-                    }
-                    psU = __fadd_rn(psU, contrib1Linear(inLo, inHi, s0, pU, eU));
-                    if (h + 1u < 8u)
-                    {
-                        pU = loadWeightStream16(wU.payload + nextOff);
-                        eU = __ldg(wU.exponent + nextOff);
-                    }
-                    off = nextOff;
+                for (int j = 0; j < 4; ++j)
+                {
+                    inLo[j] = gs.gu.input[k][0][0][j];
+                    inHi[j] = gs.gu.input[k][1][0][j];
                 }
-                gs.gu.part1[0][part][lane] = psG;
-                gs.gu.part1[1][part][lane] = psU;
+                const float s0 = gs.gu.scale[k][0];
+                const std::size_t nextOff = (step + 1u < 16u) ? stepOff(step + 1u) : 0u;
+                int4 nG = {};
+                unsigned neG = 0u;
+                if (step + 1u < 16u)
+                {
+                    nG = loadWeightStream16(wG.payload + nextOff);
+                    neG = __ldg(wG.exponent + nextOff);
+                }
+                psG = __fadd_rn(psG, contrib1Linear(inLo, inHi, s0, pG, eG));
+                pG = nG; eG = neG;
+                int4 nU = {};
+                unsigned neU = 0u;
+                if (step + 1u < 16u)
+                {
+                    nU = loadWeightStream16(wU.payload + nextOff);
+                    neU = __ldg(wU.exponent + nextOff);
+                }
+                psU = __fadd_rn(psU, contrib1Linear(inLo, inHi, s0, pU, eU));
+                pU = nU; eU = neU;
+                if (h == 7u)
+                {
+                    gs.gu.part1[0][part][lane] = psG;
+                    gs.gu.part1[1][part][lane] = psU;
+                    psG = 0.f;
+                    psU = 0.f;
+                }
             }
             __syncthreads();
             if (t < 32u)
@@ -1175,15 +1184,27 @@ namespace
                 const bool router0 = b >= Rows::kFirstRouter && b < Rows::kFirstSingle;
                 const bool router1 = G > kRouter2End && b >= kRouter2Start && b < kRouter2End;
                 const unsigned stripe = b - Rows::kFirstStripe;
-                // Dynamic batch per 16-worker group: 1 row (<=16), 2 rows (17..32), 3 rows (33..48) -> ALWAYS 1 wave, max parallelism!
-                const unsigned resBatch = (rows + (kStripes / residual::kWorkers) - 1u) / (kStripes / residual::kWorkers);
+                // Expand residual pool across idle non-Coefficients/non-Router0/non-Planner blocks on Hopper (G >= 528 -> 13 groups = 416 blocks!):
+                // cuts residual rounds at rows=24 from 3->2 (-33%), rows=32 from 4->3 (-25%), and Draft rows=40 from 5->4 (-20%)!
+                constexpr unsigned kCoeffStart = Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows; // 383
+                const unsigned maxResGroups = (G >= 528u) ? 13u : (kStripes / residual::kWorkers);
+                unsigned resId = ~0u;
+                if (stripeBlock) resId = stripe;                                                                             // 0..255   (256 blocks)
+                else if (G >= 528u)
+                {
+                    if (b == 0u) resId = kStripes;                                                                           // 256      (  1 block )
+                    else if (b >= Rows::kFirstSingle && b < kCoeffStart) resId = kStripes + 1u + (b - Rows::kFirstSingle);   // 257..296 ( 40 blocks)
+                    else if (b >= kExtraRankStart && b < G - 1u) resId = kStripes + 41u + (b - kExtraRankStart);             // 297..346 ( 50 blocks)
+                    else if (router1) resId = kStripes + 91u + (b - kRouter2Start);                                          // 347..432 ( 86 blocks)
+                }
+                const unsigned resBatch = (rows + maxResGroups - 1u) / maxResGroups;
                 const unsigned resGroups = (rows + resBatch - 1u) / resBatch;
-                const bool streamBlock = stripeBlock && stripe < residual::kWorkers * resGroups;
+                const bool streamBlock = resId < residual::kWorkers * resGroups;
 
-                // ---- Preload shared weights / router rows + gain (both 86-block router teams preload in parallel!)
+                // ---- Preload shared weights / router rows + gain for blocks not currently in residual!
                 const auto *const tbl0 = parkedTable(gs);
                 if (stripeBlock && !streamBlock) holdSharedGateUpGrouped(tbl0[0], stripe, gs);
-                else if (router0 || router1)
+                else if ((router0 || router1) && !streamBlock)
                 {
                     const unsigned rIdx = router0 ? (b - Rows::kFirstRouter) : (b - kRouter2Start);
                     holdRouterRowsGrouped(tbl0[0].routerGate, rIdx * kRowsPerRouter, gs);
@@ -1193,10 +1214,10 @@ namespace
                     for (unsigned j = 0; j < 4; ++j) gDst[t + 256u * j] = __ldg(gSrc + t + 256u * j);
                 }
 
-                // ---- Adaptive Single-Wave Batched Residual (1..3 rows/group across up to 256 blocks, 0-ULP!)
+                // ---- Adaptive Single-Wave Batched Residual (resBatch=1 for <=27 rows, resBatch=2 for 28..40 rows, 0-ULP!)
                 if (streamBlock)
                 {
-                    const unsigned group = stripe / residual::kWorkers, worker = stripe % residual::kWorkers;
+                    const unsigned group = resId / residual::kWorkers, worker = resId % residual::kWorkers;
                     const unsigned rBase = group * resBatch, count = min(resBatch, rows - rBase);
                     const float *const mixW = static_cast<const float *>(tbl0[0].mix.floatingWeights);
 #pragma unroll 1
@@ -1213,7 +1234,18 @@ namespace
                         residualCollapseGrouped(tbl0[rBase + rr].read, banks[rBase + rr].residual, tag, worker, rr, gs.residual);
                         phase.arrive(Hidden);
                     }
-                    holdSharedGateUpGrouped(parkedTable(gs)[0], parkedU32(gs.ticket[0]) - Rows::kFirstStripe, gs);
+                    if (stripeBlock) holdSharedGateUpGrouped(parkedTable(gs)[0], parkedU32(gs.ticket[0]) - Rows::kFirstStripe, gs);
+                    else if (router1)
+                    {
+                        // router0 already cached the 2 MB routerGate + 16 KB gain in L2!
+                        __syncthreads();
+                        const auto *const tR = parkedTable(gs);
+                        holdRouterRowsGrouped(tR[0].routerGate, (parkedU32(gs.ticket[0]) - kRouter2Start) * kRowsPerRouter, gs);
+                        const float4 *const gSrc = reinterpret_cast<const float4 *>(tR[0].read.gain);
+                        float4 *const gDst = reinterpret_cast<float4 *>(gs.router.gain);
+#pragma unroll
+                        for (unsigned j = 0; j < 4; ++j) gDst[t + 256u * j] = __ldg(gSrc + t + 256u * j);
+                    }
                 }
             }
 

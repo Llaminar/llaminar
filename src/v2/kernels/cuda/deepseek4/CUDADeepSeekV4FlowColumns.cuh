@@ -279,8 +279,8 @@ namespace llaminar2::deepseek4::cuda::held_columns
             const unsigned most = max(s.end[0][grp] - before(0u), s.end[1][grp] - before(1u));
             if (!most)
             {
-#pragma unroll 1
-                for (unsigned row = 0u; row < rows; ++row) done(row, grp);
+                __syncthreads();
+                for (unsigned row = thread(); row < rows; row += 256u) done(row, grp);
             }
 #pragma unroll 1
             for (unsigned base = 0u; base < most; base += TeamScratch::kRound)
@@ -358,9 +358,9 @@ namespace llaminar2::deepseek4::cuda::held_columns
                     }
                     if (base + TeamScratch::kRound >= most)
                     {
+                        __syncthreads();
                         const unsigned endRow = min(first + 16u, rows);
-#pragma unroll 1
-                        for (unsigned row = first; row < endRow; ++row) done(row, grp);
+                        if (const unsigned row = first + thread(); row < endRow) done(row, grp);
                     }
                 }
                 __syncthreads();
