@@ -2491,8 +2491,44 @@ namespace llaminar2
                  policy.adaptive_max_chunk_real_tokens == 0 &&
                  policy.atomic_spans.empty())
         {
+            std::vector<double> stage_compute_weights;
+            const auto inv = config_.mpi_ctx ? config_.mpi_ctx->clusterInventory() : nullptr;
+            if (inv)
+            {
+                auto rank_cores = [&](int rank_id) -> double {
+                    for (const auto &r : inv->ranks)
+                        if (r.rank == rank_id && r.cpu_cores > 0)
+                            return static_cast<double>(r.cpu_cores);
+                    return 0.0;
+                };
+                stage_compute_weights.reserve(config_.topology.stages.size());
+                bool all_valid = true;
+                for (const auto &stage : config_.topology.stages)
+                {
+                    double w = 0.0;
+                    if (stage.is_global_tp && !stage.participating_ranks.empty())
+                    {
+                        for (const int r : stage.participating_ranks)
+                            w += rank_cores(r);
+                    }
+                    else if (stage.owning_rank >= 0)
+                    {
+                        w = rank_cores(stage.owning_rank);
+                    }
+                    if (w > 0.0)
+                        stage_compute_weights.push_back(w);
+                    else
+                    {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if (!all_valid)
+                    stage_compute_weights.clear();
+            }
             const int balanced_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
-                stage_layers, policy.bucket_sizes, seq_len, policy.width_policy);
+                stage_layers, policy.bucket_sizes, seq_len, policy.width_policy,
+                stage_compute_weights);
             if (balanced_chunk > 0)
                 policy.fixed_chunk_real_tokens = balanced_chunk;
         }

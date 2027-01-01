@@ -411,6 +411,176 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         // Single-Scale Weight Packers: 1-Pass All-z (M<=24) & Quarter-Major (M>24)
         // =====================================================================
 
+#if defined(__AVX512VBMI__) && defined(__AVX512BITALG__)
+        template <bool SingleZ>
+#if defined(__GNUC__) && !defined(__clang__)
+        __attribute__((noinline, optimize("fp-contract=off", "no-associative-math")))
+#else
+        __attribute__((noinline))
+#endif
+        void packIQ3XXSPanelVBMIBitalgAMX(
+            const CPUNativeQuantisedPackedWeights &packed,
+            int chunk,
+            int z_begin,
+            int z_end,
+            int kb_begin,
+            int kb_end,
+            int prefetch_blocks,
+            SingleZPanelViewAMX *panels) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            using Ops = multi_scale::SIMD<16>;
+            using L = coded_metadata::Lanes<Ops>;
+            constexpr int CB = 12;
+            constexpr auto geom = preparedBlockGeometry(CPUNativeQuantisedEncoding::CompactMultiScale, false, CB, 0);
+            const auto geo = packed.geometry();
+            const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
+            const int z_hi = SingleZ ? (z_begin + 1) : z_end;
+            auto dst_panel = [&](int z) noexcept -> SingleZPanelViewAMX & {
+                return SingleZ ? panels[0] : panels[z];
+            };
+
+            const __m512i mask_7f = _mm512_set1_epi8(0x7F);
+            const __m512i mask_80 = _mm512_set1_epi8(static_cast<char>(0x80u));
+            const __m512i scale_weights = _mm512_set1_epi32(0x08040201);
+            const __m512i m00ff = _mm512_set1_epi32(0x00FF00FF);
+            const __m512i m0000ffff = _mm512_set1_epi32(0x0000FFFF);
+            const __m512i rep_byte0 = _mm512_set4_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0x00000000);
+            const __m512i rep_byte1 = _mm512_set4_epi32(0x0d0d0d0d, 0x09090909, 0x05050505, 0x01010101);
+            const __m512i rep_byte2 = _mm512_set4_epi32(0x0e0e0e0e, 0x0a0a0a0a, 0x06060606, 0x02020202);
+            const __m512i rep_byte3 = _mm512_set4_epi32(0x0f0f0f0f, 0x0b0b0b0b, 0x07070707, 0x03030303);
+            const __m512i sbit_lo = _mm512_set1_epi32(0x08040201);
+            const __m512i sbit_hi = _mm512_set1_epi32(static_cast<int>(0x80402010u));
+            const __m512i zero = _mm512_setzero_si512();
+            const __m512i iq3xxs_mag_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+                4, 12, 20, 28, 36, 44, 52, 62, 0, 0, 0, 0, 0, 0, 0, 0));
+            const __m512 iq3xxs_scale_lut = _mm512_setr_ps(
+                0.25f, 0.75f, 1.25f, 1.75f, 2.25f, 2.75f, 3.25f, 3.75f,
+                4.25f, 4.75f, 5.25f, 5.75f, 6.25f, 6.75f, 7.25f, 7.75f);
+
+            auto decode_pair = [&]<int PairIdx>(
+                __m512i w0, __mmask64 mh0, __m512i w1, __mmask64 mh1,
+                __m512i &lo0, __m512i &hi0, __m512i &lo1, __m512i &hi1) __attribute__((always_inline)) {
+                const uint8_t *tbl = multi_scale::kIQ3XXSNibbleTables[PairIdx].data();
+                asm("" : "+r"(tbl));
+                const __m512i t0 = _mm512_load_si512(tbl + 0);
+                const __m512i t1 = _mm512_load_si512(tbl + 64);
+                const __m512i t2 = _mm512_load_si512(tbl + 128);
+                const __m512i t3 = _mm512_load_si512(tbl + 192);
+                const __m512i p0 = _mm512_mask_mov_epi8(
+                    _mm512_permutex2var_epi8(t0, w0, t1), mh0, _mm512_permutex2var_epi8(t2, w0, t3));
+                const __m512i p1 = _mm512_mask_mov_epi8(
+                    _mm512_permutex2var_epi8(t0, w1, t1), mh1, _mm512_permutex2var_epi8(t2, w1, t3));
+                // Every nibble in kIQ3XXSNibbleTables is in {0..7} (bit 3 & bit 7 = 0 -> zero `& 0x0F`).
+                const __m512i a0 = _mm512_shuffle_epi8(iq3xxs_mag_lut, p0);
+                const __m512i b0 = _mm512_shuffle_epi8(iq3xxs_mag_lut, _mm512_srli_epi16(p0, 4));
+                lo0 = _mm512_ternarylogic_epi32(a0, _mm512_slli_epi32(b0, 8), m00ff, 0xE4);
+                hi0 = _mm512_ternarylogic_epi32(_mm512_srli_epi32(a0, 8), b0, m00ff, 0xE4);
+                const __m512i a1 = _mm512_shuffle_epi8(iq3xxs_mag_lut, p1);
+                const __m512i b1 = _mm512_shuffle_epi8(iq3xxs_mag_lut, _mm512_srli_epi16(p1, 4));
+                lo1 = _mm512_ternarylogic_epi32(a1, _mm512_slli_epi32(b1, 8), m00ff, 0xE4);
+                hi1 = _mm512_ternarylogic_epi32(_mm512_srli_epi32(a1, 8), b1, m00ff, 0xE4);
+            };
+
+            int out_base = 0;
+            for (int k_sb = kb_begin; k_sb < kb_end;)
+            {
+                const int next = std::min(kb_end, static_cast<int>(geo.superblockEnd(k_sb)));
+                const int sb_len = next - k_sb;
+                const auto *u = root + geo.blockOffset(0, k_sb);
+                const auto *hdr = root + geo.headerOffset(0, k_sb);
+                __m512 d_vec_z[4]{};
+                for (int z = z_begin; z < z_hi; ++z)
+                {
+                    const int slot = SingleZ ? 0 : z;
+                    d_vec_z[slot] = std::bit_cast<__m512>(L::half(L::template superblockWords<static_cast<uint8_t>(CB)>(hdr, z * 16)));
+                }
+                for (int bi = 0; bi < sb_len; ++bi, u += geom.block_stride)
+                {
+                    const int dst_bi = out_base + bi;
+                    if (prefetch_blocks > 0)
+                    {
+                        if constexpr (SingleZ)
+                        {
+                            const size_t zoff = static_cast<size_t>(z_begin) * 64u;
+                            if (prefetch_blocks >= 4)
+                            {
+                                const int pf_l2_kb = k_sb + bi + 24;
+                                if (pf_l2_kb < packed.blocks_per_row)
+                                {
+                                    const char *pf_l2 = reinterpret_cast<const char *>(root + geo.blockOffset(0, pf_l2_kb));
+                                    _mm_prefetch(pf_l2 + zoff + 0u, _MM_HINT_T1);
+                                    _mm_prefetch(pf_l2 + zoff + 256u, _MM_HINT_T1);
+                                    _mm_prefetch(pf_l2 + zoff + 512u, _MM_HINT_T1);
+                                }
+                            }
+                            const int l1_dist = (prefetch_blocks >= 4) ? 6 : prefetch_blocks;
+                            const int pf_kb = std::min(k_sb + bi + l1_dist, packed.blocks_per_row - 1);
+                            const char *pf = reinterpret_cast<const char *>(root + geo.blockOffset(0, pf_kb));
+                            _mm_prefetch(pf + zoff + 0u, _MM_HINT_T0);
+                            _mm_prefetch(pf + zoff + 256u, _MM_HINT_T0);
+                            _mm_prefetch(pf + zoff + 512u, _MM_HINT_T0);
+                        }
+                        else
+                        {
+                            const int pf_kb = std::min(k_sb + bi + prefetch_blocks, packed.blocks_per_row - 1);
+                            const char *pf = reinterpret_cast<const char *>(root + geo.blockOffset(0, pf_kb));
+                            for (size_t off = 0; off < geom.block_stride; off += 128u)
+                                _mm_prefetch(pf + off, _MM_HINT_T1);
+                        }
+                    }
+                    for (int z = z_begin; z < z_hi; ++z)
+                    {
+                        auto &dp = dst_panel(z);
+                        const int col = z * 16;
+                        const int slot = SingleZ ? 0 : z;
+                        const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
+                        const __m512i w1 = _mm512_loadu_si512(u + 1 * 256 + col * 4);
+                        const __m512i w2_raw = _mm512_loadu_si512(u + 2 * 256 + col * 4);
+                        const __m512i low7 = _mm512_and_si512(w2_raw, mask_7f);
+                        const __m512i w2 = _mm512_ternarylogic_epi32(
+                            low7, _mm512_slli_epi16(_mm512_popcnt_epi8(low7), 7), mask_80, 0xF8);
+                        const __m512i sbits = _mm512_srli_epi16(_mm512_and_si512(w2_raw, mask_80), 7);
+                        const __m512i code = _mm512_dpbusd_epi32(zero, sbits, scale_weights);
+                        _mm512_store_ps(dp.scale[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                            _mm512_mul_ps(d_vec_z[slot], _mm512_permutexvar_ps(code, iq3xxs_scale_lut))));
+                        const __mmask64 mh0 = _mm512_movepi8_mask(w0);
+                        const __mmask64 mh1 = _mm512_movepi8_mask(w1);
+                        __m512i t01_lo0, t01_hi0, t01_lo1, t01_hi1;
+                        __m512i t23_lo0, t23_hi0, t23_lo1, t23_hi1;
+                        decode_pair.template operator()<0>(w0, mh0, w1, mh1, t01_lo0, t01_hi0, t01_lo1, t01_hi1);
+                        decode_pair.template operator()<1>(w0, mh0, w1, mh1, t23_lo0, t23_hi0, t23_lo1, t23_hi1);
+                        const __m512i r0 = _mm512_ternarylogic_epi32(t01_lo0, _mm512_slli_epi32(t23_lo0, 16), m0000ffff, 0xE4);
+                        const __m512i r1 = _mm512_ternarylogic_epi32(t01_hi0, _mm512_slli_epi32(t23_hi0, 16), m0000ffff, 0xE4);
+                        const __m512i r2 = _mm512_ternarylogic_epi32(_mm512_srli_epi32(t01_lo0, 16), t23_lo0, m0000ffff, 0xE4);
+                        const __m512i r3 = _mm512_ternarylogic_epi32(_mm512_srli_epi32(t01_hi0, 16), t23_hi0, m0000ffff, 0xE4);
+                        const __m512i sr0 = _mm512_shuffle_epi8(w2, rep_byte0);
+                        const __m512i sr1 = _mm512_shuffle_epi8(w2, rep_byte1);
+                        _mm512_store_si512(dp.q[dst_bi][0], _mm512_mask_sub_epi8(r0, _mm512_test_epi8_mask(sr0, sbit_lo), zero, r0));
+                        _mm512_store_si512(dp.q[dst_bi][1], _mm512_mask_sub_epi8(r1, _mm512_test_epi8_mask(sr0, sbit_hi), zero, r1));
+                        _mm512_store_si512(dp.q[dst_bi][2], _mm512_mask_sub_epi8(r2, _mm512_test_epi8_mask(sr1, sbit_lo), zero, r2));
+                        _mm512_store_si512(dp.q[dst_bi][3], _mm512_mask_sub_epi8(r3, _mm512_test_epi8_mask(sr1, sbit_hi), zero, r3));
+                        const __m512i r4 = _mm512_ternarylogic_epi32(t01_lo1, _mm512_slli_epi32(t23_lo1, 16), m0000ffff, 0xE4);
+                        const __m512i r5 = _mm512_ternarylogic_epi32(t01_hi1, _mm512_slli_epi32(t23_hi1, 16), m0000ffff, 0xE4);
+                        const __m512i r6 = _mm512_ternarylogic_epi32(_mm512_srli_epi32(t01_lo1, 16), t23_lo1, m0000ffff, 0xE4);
+                        const __m512i r7 = _mm512_ternarylogic_epi32(_mm512_srli_epi32(t01_hi1, 16), t23_hi1, m0000ffff, 0xE4);
+                        const __m512i sr2 = _mm512_shuffle_epi8(w2, rep_byte2);
+                        const __m512i sr3 = _mm512_shuffle_epi8(w2, rep_byte3);
+                        _mm512_store_si512(dp.q[dst_bi][4], _mm512_mask_sub_epi8(r4, _mm512_test_epi8_mask(sr2, sbit_lo), zero, r4));
+                        _mm512_store_si512(dp.q[dst_bi][5], _mm512_mask_sub_epi8(r5, _mm512_test_epi8_mask(sr2, sbit_hi), zero, r5));
+                        _mm512_store_si512(dp.q[dst_bi][6], _mm512_mask_sub_epi8(r6, _mm512_test_epi8_mask(sr3, sbit_lo), zero, r6));
+                        _mm512_store_si512(dp.q[dst_bi][7], _mm512_mask_sub_epi8(r7, _mm512_test_epi8_mask(sr3, sbit_hi), zero, r7));
+                    }
+                }
+                out_base += sb_len;
+                k_sb = next;
+            }
+        }
+#endif // __AVX512VBMI__ && __AVX512BITALG__
+
         template <PanelCodebookKindAMX Kind, bool SingleZ>
         LLAMINAR_AMX_EXACT_NOINLINE void packSingleScalePanelRangeAMX(
             const CPUNativeQuantisedPackedWeights &packed,
@@ -425,6 +595,17 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
+#endif
+#if defined(__AVX512VBMI__) && defined(__AVX512BITALG__)
+            if constexpr (Kind == PanelCodebookKindAMX::IQ3_XXS)
+            {
+                if (multi_scale::cpuSupportsAVX512VBMIBitalg())
+                {
+                    packIQ3XXSPanelVBMIBitalgAMX<SingleZ>(
+                        packed, chunk, z_begin, z_end, kb_begin, kb_end, prefetch_blocks, panels);
+                    return;
+                }
+            }
 #endif
             using Ops = multi_scale::SIMD<16>;
             using I = typename Ops::I;
@@ -690,175 +871,244 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                             const __m512i mask_ff = _mm512_set1_epi32(0xFF);
                             const __m512i m256 = _mm512_set1_epi32(256);
                             const __m512i rep_byte0 = _mm512_set4_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0x00000000);
+                            const __m512i rep_byte1 = _mm512_set4_epi32(0x0d0d0d0d, 0x09090909, 0x05050505, 0x01010101);
+                            const __m512i rep_byte2 = _mm512_set4_epi32(0x0e0e0e0e, 0x0a0a0a0a, 0x06060606, 0x02020202);
+                            const __m512i rep_byte3 = _mm512_set4_epi32(0x0f0f0f0f, 0x0b0b0b0b, 0x07070707, 0x03030303);
                             const __m512i sbit_lo = _mm512_set1_epi32(0x08040201);
                             const __m512i sbit_hi = _mm512_set1_epi32(static_cast<int>(0x80402010u));
                             const __m512i zero = _mm512_setzero_si512();
+                            const __m512 odd16_lut = _mm512_setr_ps(
+                                1.0f, 3.0f, 5.0f, 7.0f, 9.0f, 11.0f, 13.0f, 15.0f,
+                                17.0f, 19.0f, 21.0f, 23.0f, 25.0f, 27.0f, 29.0f, 31.0f);
                             for (int z = z_begin; z < z_hi; ++z)
                             {
                                 auto &dp = dst_panel(z);
                                 const int col = z * 16;
+                                const int slot = SingleZ ? 0 : z;
                                 const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
                                 const __m512i w1 = _mm512_loadu_si512(u + 1 * 256 + col * 4);
                                 const __m512i w2 = _mm512_loadu_si512(u + 2 * 256 + col * 4);
                                 const __m512i w3 = _mm512_cvtepu8_epi32(_mm_loadu_si128(
                                     reinterpret_cast<const __m128i *>(u + 3 * 256 + col)));
-                                auto unpack_pair = [&]<int Pair>() noexcept {
-                                    constexpr int ge = Pair * 2;
-                                    constexpr int go = ge + 1;
-                                    const __m512i qs = (ge < 4) ? w0 : w1;
-                                    const __m512i idx_e = _mm512_or_si512(
-                                        _mm512_and_si512((ge % 4) == 0 ? qs : _mm512_srli_epi32(qs, 8 * (ge % 4)), mask_ff),
-                                        _mm512_and_si512(_mm512_slli_epi32(w2, 8 - ge), m256));
-                                    const __m512i idx_o = _mm512_or_si512(
-                                        _mm512_and_si512(_mm512_srli_epi32(qs, 8 * (go % 4)), mask_ff),
-                                        _mm512_and_si512(_mm512_slli_epi32(w2, 8 - go), m256));
-                                    const __m512i raw_e = _mm512_i32gather_epi32(idx_e, iq3s_grid, 4);
-                                    const __m512i raw_o = _mm512_i32gather_epi32(idx_o, iq3s_grid, 4);
-                                    const __m512i ssrc = (Pair == 3) ? w3 : _mm512_srli_epi32(w2, 8 * (1 + Pair));
-                                    const __m512i srep = _mm512_shuffle_epi8(ssrc, rep_byte0);
-                                    _mm512_store_si512(dp.q[dst_bi][ge], _mm512_mask_sub_epi8(raw_e, _mm512_test_epi8_mask(srep, sbit_lo), zero, raw_e));
-                                    _mm512_store_si512(dp.q[dst_bi][go], _mm512_mask_sub_epi8(raw_o, _mm512_test_epi8_mask(srep, sbit_hi), zero, raw_o));
+                                auto iq3s_idx = [&]<int G>(const __m512i qs) __attribute__((always_inline)) -> __m512i {
+                                    constexpr int sh = 8 * (G % 4);
+                                    const __m512i lo8 = (sh == 24)
+                                        ? _mm512_srli_epi32(qs, 24)
+                                        : _mm512_and_si512(sh == 0 ? qs : _mm512_srli_epi32(qs, sh), mask_ff);
+                                    return _mm512_or_si512(lo8, _mm512_and_si512(_mm512_slli_epi32(w2, 8 - G), m256));
                                 };
-                                unpack_pair.template operator()<0>();
-                                unpack_pair.template operator()<1>();
-                                unpack_pair.template operator()<2>();
-                                unpack_pair.template operator()<3>();
+                                // Half 0 (groups 0..3): overlap 4 gathers with scale LUT decode.
+                                const __m512i r0 = _mm512_i32gather_epi32(iq3s_idx.template operator()<0>(w0), iq3s_grid, 4);
+                                const __m512i r1 = _mm512_i32gather_epi32(iq3s_idx.template operator()<1>(w0), iq3s_grid, 4);
+                                const __m512i r2 = _mm512_i32gather_epi32(iq3s_idx.template operator()<2>(w0), iq3s_grid, 4);
+                                const __m512i r3 = _mm512_i32gather_epi32(iq3s_idx.template operator()<3>(w0), iq3s_grid, 4);
+
+                                const __m512i code = std::bit_cast<__m512i>(L::nibbles(u + data_off, col));
+                                const __m512 sc = _mm512_mul_ps(std::bit_cast<__m512>(d_vec_z[slot]),
+                                    _mm512_permutexvar_ps(code, odd16_lut));
+                                _mm512_store_ps(dp.scale[dst_bi], sc);
+
+                                const __m512i sr0 = _mm512_shuffle_epi8(w2, rep_byte1);
+                                const __m512i sr1 = _mm512_shuffle_epi8(w2, rep_byte2);
+                                _mm512_store_si512(dp.q[dst_bi][0], _mm512_mask_sub_epi8(r0, _mm512_test_epi8_mask(sr0, sbit_lo), zero, r0));
+                                _mm512_store_si512(dp.q[dst_bi][1], _mm512_mask_sub_epi8(r1, _mm512_test_epi8_mask(sr0, sbit_hi), zero, r1));
+                                _mm512_store_si512(dp.q[dst_bi][2], _mm512_mask_sub_epi8(r2, _mm512_test_epi8_mask(sr1, sbit_lo), zero, r2));
+                                _mm512_store_si512(dp.q[dst_bi][3], _mm512_mask_sub_epi8(r3, _mm512_test_epi8_mask(sr1, sbit_hi), zero, r3));
+
+                                // Half 1 (groups 4..7): overlap 4 gathers with sign byte replication.
+                                const __m512i r4 = _mm512_i32gather_epi32(iq3s_idx.template operator()<4>(w1), iq3s_grid, 4);
+                                const __m512i r5 = _mm512_i32gather_epi32(iq3s_idx.template operator()<5>(w1), iq3s_grid, 4);
+                                const __m512i r6 = _mm512_i32gather_epi32(iq3s_idx.template operator()<6>(w1), iq3s_grid, 4);
+                                const __m512i r7 = _mm512_i32gather_epi32(iq3s_idx.template operator()<7>(w1), iq3s_grid, 4);
+                                const __m512i sr2 = _mm512_shuffle_epi8(w2, rep_byte3);
+                                const __m512i sr3 = _mm512_shuffle_epi8(w3, rep_byte0);
+                                _mm512_store_si512(dp.q[dst_bi][4], _mm512_mask_sub_epi8(r4, _mm512_test_epi8_mask(sr2, sbit_lo), zero, r4));
+                                _mm512_store_si512(dp.q[dst_bi][5], _mm512_mask_sub_epi8(r5, _mm512_test_epi8_mask(sr2, sbit_hi), zero, r5));
+                                _mm512_store_si512(dp.q[dst_bi][6], _mm512_mask_sub_epi8(r6, _mm512_test_epi8_mask(sr3, sbit_lo), zero, r6));
+                                _mm512_store_si512(dp.q[dst_bi][7], _mm512_mask_sub_epi8(r7, _mm512_test_epi8_mask(sr3, sbit_hi), zero, r7));
                             }
                         }
                         else if constexpr (Kind == PanelCodebookKindAMX::IQ3_XXS)
                         {
                             const __m512i mask_ff = _mm512_set1_epi32(0xFF);
                             const __m512i rep_byte0 = _mm512_set4_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0x00000000);
+                            const __m512i rep_byte1 = _mm512_set4_epi32(0x0d0d0d0d, 0x09090909, 0x05050505, 0x01010101);
+                            const __m512i rep_byte2 = _mm512_set4_epi32(0x0e0e0e0e, 0x0a0a0a0a, 0x06060606, 0x02020202);
+                            const __m512i rep_byte3 = _mm512_set4_epi32(0x0f0f0f0f, 0x0b0b0b0b, 0x07070707, 0x03030303);
                             const __m512i sbit_lo = _mm512_set1_epi32(0x08040201);
                             const __m512i sbit_hi = _mm512_set1_epi32(static_cast<int>(0x80402010u));
                             const __m512i zero = _mm512_setzero_si512();
+                            const __m512 iq3xxs_scale_lut = _mm512_setr_ps(
+                                0.25f, 0.75f, 1.25f, 1.75f, 2.25f, 2.75f, 3.25f, 3.75f,
+                                4.25f, 4.75f, 5.25f, 5.75f, 6.25f, 6.75f, 7.25f, 7.75f);
                             for (int z = z_begin; z < z_hi; ++z)
                             {
                                 auto &dp = dst_panel(z);
                                 const int col = z * 16;
+                                const int slot = SingleZ ? 0 : z;
                                 const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
                                 const __m512i w1 = _mm512_loadu_si512(u + 1 * 256 + col * 4);
-                                const __m512i w2 = multi_scale::avx512_compact::restoreSignParityAVX512(
-                                    _mm512_loadu_si512(u + 2 * 256 + col * 4));
-                                auto decode_q = [&]<int Q>() noexcept {
-                                    const __m512i wq = (Q < 2) ? w0 : w1;
-                                    constexpr int sh_e = 8 * ((2 * Q) % 4);
-                                    constexpr int sh_o = 8 * ((2 * Q + 1) % 4);
-                                    const __m512i idx_e = _mm512_and_si512(sh_e == 0 ? wq : _mm512_srli_epi32(wq, sh_e), mask_ff);
-                                    const __m512i idx_o = _mm512_and_si512(_mm512_srli_epi32(wq, sh_o), mask_ff);
-                                    const __m512i raw_e = _mm512_i32gather_epi32(idx_e, llaminar2::iq3xxs_grid, 4);
-                                    const __m512i raw_o = _mm512_i32gather_epi32(idx_o, llaminar2::iq3xxs_grid, 4);
-                                    const __m512i srep = _mm512_shuffle_epi8(
-                                        Q == 0 ? w2 : _mm512_srli_epi32(w2, Q * 8), rep_byte0);
-                                    _mm512_store_si512(dp.q[dst_bi][2 * Q], _mm512_mask_sub_epi8(raw_e, _mm512_test_epi8_mask(srep, sbit_lo), zero, raw_e));
-                                    _mm512_store_si512(dp.q[dst_bi][2 * Q + 1], _mm512_mask_sub_epi8(raw_o, _mm512_test_epi8_mask(srep, sbit_hi), zero, raw_o));
-                                };
-                                decode_q.template operator()<0>();
-                                decode_q.template operator()<1>();
-                                decode_q.template operator()<2>();
-                                decode_q.template operator()<3>();
+                                const __m512i w2_raw = _mm512_loadu_si512(u + 2 * 256 + col * 4);
+
+                                // Half 0 (groups 0..3): overlap 4 gathers with parity + LUT scale decode!
+                                const __m512i r0 = _mm512_i32gather_epi32(_mm512_and_si512(w0, mask_ff), llaminar2::iq3xxs_grid, 4);
+                                const __m512i r1 = _mm512_i32gather_epi32(_mm512_and_si512(_mm512_srli_epi32(w0, 8), mask_ff), llaminar2::iq3xxs_grid, 4);
+                                const __m512i r2 = _mm512_i32gather_epi32(_mm512_and_si512(_mm512_srli_epi32(w0, 16), mask_ff), llaminar2::iq3xxs_grid, 4);
+                                const __m512i r3 = _mm512_i32gather_epi32(_mm512_srli_epi32(w0, 24), llaminar2::iq3xxs_grid, 4);
+
+                                const __m512i w2 = multi_scale::avx512_compact::restoreSignParityAVX512(w2_raw);
+                                const I w2_ri = std::bit_cast<I>(w2_raw);
+                                const __m512i code = std::bit_cast<__m512i>(
+                                    ((w2_ri >> 7) & 1) | ((w2_ri >> 14) & 2) | ((w2_ri >> 21) & 4) | ((w2_ri >> 28) & 8));
+                                _mm512_store_ps(dp.scale[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                                    _mm512_mul_ps(std::bit_cast<__m512>(d_vec_z[slot]),
+                                                  _mm512_permutexvar_ps(code, iq3xxs_scale_lut))));
+
+                                const __m512i sr0 = _mm512_shuffle_epi8(w2, rep_byte0);
+                                const __m512i sr1 = _mm512_shuffle_epi8(w2, rep_byte1);
+                                _mm512_store_si512(dp.q[dst_bi][0], _mm512_mask_sub_epi8(r0, _mm512_test_epi8_mask(sr0, sbit_lo), zero, r0));
+                                _mm512_store_si512(dp.q[dst_bi][1], _mm512_mask_sub_epi8(r1, _mm512_test_epi8_mask(sr0, sbit_hi), zero, r1));
+                                _mm512_store_si512(dp.q[dst_bi][2], _mm512_mask_sub_epi8(r2, _mm512_test_epi8_mask(sr1, sbit_lo), zero, r2));
+                                _mm512_store_si512(dp.q[dst_bi][3], _mm512_mask_sub_epi8(r3, _mm512_test_epi8_mask(sr1, sbit_hi), zero, r3));
+
+                                // Half 1 (groups 4..7): overlap 4 gathers with sign byte replication.
+                                const __m512i r4 = _mm512_i32gather_epi32(_mm512_and_si512(w1, mask_ff), llaminar2::iq3xxs_grid, 4);
+                                const __m512i r5 = _mm512_i32gather_epi32(_mm512_and_si512(_mm512_srli_epi32(w1, 8), mask_ff), llaminar2::iq3xxs_grid, 4);
+                                const __m512i r6 = _mm512_i32gather_epi32(_mm512_and_si512(_mm512_srli_epi32(w1, 16), mask_ff), llaminar2::iq3xxs_grid, 4);
+                                const __m512i r7 = _mm512_i32gather_epi32(_mm512_srli_epi32(w1, 24), llaminar2::iq3xxs_grid, 4);
+                                const __m512i sr2 = _mm512_shuffle_epi8(w2, rep_byte2);
+                                const __m512i sr3 = _mm512_shuffle_epi8(w2, rep_byte3);
+                                _mm512_store_si512(dp.q[dst_bi][4], _mm512_mask_sub_epi8(r4, _mm512_test_epi8_mask(sr2, sbit_lo), zero, r4));
+                                _mm512_store_si512(dp.q[dst_bi][5], _mm512_mask_sub_epi8(r5, _mm512_test_epi8_mask(sr2, sbit_hi), zero, r5));
+                                _mm512_store_si512(dp.q[dst_bi][6], _mm512_mask_sub_epi8(r6, _mm512_test_epi8_mask(sr3, sbit_lo), zero, r6));
+                                _mm512_store_si512(dp.q[dst_bi][7], _mm512_mask_sub_epi8(r7, _mm512_test_epi8_mask(sr3, sbit_hi), zero, r7));
                             }
                         }
                         else if constexpr (Kind == PanelCodebookKindAMX::IQ2_XXS)
                         {
                             const __m512i mask_ff = _mm512_set1_epi32(0xFF);
-                            const __m512i iq2_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+                            const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+                            const __m512i iq2_mag_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
                                 8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
                             const __m512i rep_byte0 = _mm512_set4_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0x00000000);
+                            const __m512i rep_byte1 = _mm512_set4_epi32(0x0d0d0d0d, 0x09090909, 0x05050505, 0x01010101);
+                            const __m512i rep_byte2 = _mm512_set4_epi32(0x0e0e0e0e, 0x0a0a0a0a, 0x06060606, 0x02020202);
+                            const __m512i rep_byte3 = _mm512_set4_epi32(0x0f0f0f0f, 0x0b0b0b0b, 0x07070707, 0x03030303);
                             const __m512i sbit_lo = _mm512_set1_epi32(0x08040201);
                             const __m512i sbit_hi = _mm512_set1_epi32(static_cast<int>(0x80402010u));
                             const __m512i zero = _mm512_setzero_si512();
+                            const __m512 iq2_scale_lut = _mm512_setr_ps(
+                                0.125f, 0.375f, 0.625f, 0.875f, 1.125f, 1.375f, 1.625f, 1.875f,
+                                2.125f, 2.375f, 2.625f, 2.875f, 3.125f, 3.375f, 3.625f, 3.875f);
                             for (int z = z_begin; z < z_hi; ++z)
                             {
                                 auto &dp = dst_panel(z);
                                 const int col = z * 16;
+                                const int slot = SingleZ ? 0 : z;
                                 const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
-                                const __m512i w1 = multi_scale::avx512_compact::restoreSignParityAVX512(
-                                    _mm512_loadu_si512(u + 1 * 256 + col * 4));
-                                auto decode_q = [&]<int Q>() noexcept {
-                                    const __m512i idx = _mm512_and_si512(
-                                        Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
-                                    const __m512i packed32 = _mm512_i32gather_epi32(
-                                        idx, multi_scale::kIQ2XXSPack32.data(), 4);
-                                    const __m512i raw_lo = _mm512_shuffle_epi8(iq2_lut, packed32);
-                                    const __m512i raw_hi = _mm512_shuffle_epi8(iq2_lut, _mm512_srli_epi16(packed32, 4));
-                                    const __m512i srep = _mm512_shuffle_epi8(
-                                        Q == 0 ? w1 : _mm512_srli_epi32(w1, Q * 8), rep_byte0);
-                                    _mm512_store_si512(dp.q[dst_bi][2 * Q], _mm512_mask_sub_epi8(raw_lo, _mm512_test_epi8_mask(srep, sbit_lo), zero, raw_lo));
-                                    _mm512_store_si512(dp.q[dst_bi][2 * Q + 1], _mm512_mask_sub_epi8(raw_hi, _mm512_test_epi8_mask(srep, sbit_hi), zero, raw_hi));
+                                const __m512i w1_raw = _mm512_loadu_si512(u + 1 * 256 + col * 4);
+
+                                // Issue all 4 vpgatherdd first; hide parity + LUT scale behind gathers.
+                                const __m512i p0 = _mm512_i32gather_epi32(_mm512_and_si512(w0, mask_ff), multi_scale::kIQ2XXSPack32.data(), 4);
+                                const __m512i p1 = _mm512_i32gather_epi32(_mm512_and_si512(_mm512_srli_epi32(w0, 8), mask_ff), multi_scale::kIQ2XXSPack32.data(), 4);
+                                const __m512i p2 = _mm512_i32gather_epi32(_mm512_and_si512(_mm512_srli_epi32(w0, 16), mask_ff), multi_scale::kIQ2XXSPack32.data(), 4);
+                                const __m512i p3 = _mm512_i32gather_epi32(_mm512_srli_epi32(w0, 24), multi_scale::kIQ2XXSPack32.data(), 4);
+
+                                const __m512i w1 = multi_scale::avx512_compact::restoreSignParityAVX512(w1_raw);
+                                const I w1_ri = std::bit_cast<I>(w1_raw);
+                                const __m512i code = std::bit_cast<__m512i>(
+                                    ((w1_ri >> 7) & 1) | ((w1_ri >> 14) & 2) | ((w1_ri >> 21) & 4) | ((w1_ri >> 28) & 8));
+                                _mm512_store_ps(dp.scale[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                                    _mm512_mul_ps(std::bit_cast<__m512>(d_vec_z[slot]),
+                                                  _mm512_permutexvar_ps(code, iq2_scale_lut))));
+
+                                auto store_iq2 = [&](int q, __m512i p, __m512i sr) __attribute__((always_inline)) {
+                                    const __m512i raw_lo = _mm512_shuffle_epi8(iq2_mag_lut, _mm512_and_si512(p, mask_0f));
+                                    const __m512i raw_hi = _mm512_shuffle_epi8(iq2_mag_lut, _mm512_and_si512(_mm512_srli_epi16(p, 4), mask_0f));
+                                    _mm512_store_si512(dp.q[dst_bi][2 * q],
+                                        _mm512_mask_sub_epi8(raw_lo, _mm512_test_epi8_mask(sr, sbit_lo), zero, raw_lo));
+                                    _mm512_store_si512(dp.q[dst_bi][2 * q + 1],
+                                        _mm512_mask_sub_epi8(raw_hi, _mm512_test_epi8_mask(sr, sbit_hi), zero, raw_hi));
                                 };
-                                decode_q.template operator()<0>();
-                                decode_q.template operator()<1>();
-                                decode_q.template operator()<2>();
-                                decode_q.template operator()<3>();
+                                store_iq2(0, p0, _mm512_shuffle_epi8(w1, rep_byte0));
+                                store_iq2(1, p1, _mm512_shuffle_epi8(w1, rep_byte1));
+                                store_iq2(2, p2, _mm512_shuffle_epi8(w1, rep_byte2));
+                                store_iq2(3, p3, _mm512_shuffle_epi8(w1, rep_byte3));
                             }
                         }
-                        else // IQ1_S (16): compressed 32-bit kIQ1SPack32 (1x vpgatherdd, zero vpermt2d)
+                        else // IQ1_S (16): 4-way overlapped vpgatherdd + LUT scale/min decode
                         {
                             const __m512i mask_ff = _mm512_set1_epi32(0xFF);
                             const __m512i mask_700 = _mm512_set1_epi32(0x700);
                             const __m512i mask03 = _mm512_set1_epi8(0x03);
                             const __m512i ones8 = _mm512_set1_epi8(1);
+                            const __m512 odd8_rep_lut = _mm512_setr_ps(
+                                1.0f, 3.0f, 5.0f, 7.0f, 9.0f, 11.0f, 13.0f, 15.0f,
+                                1.0f, 3.0f, 5.0f, 7.0f, 9.0f, 11.0f, 13.0f, 15.0f);
+                            const __m512i c_pos125 = _mm512_set1_epi32(0x3e000000);
+                            const __m512i bit3_mask = _mm512_set1_epi32(8);
                             for (int z = z_begin; z < z_hi; ++z)
                             {
                                 auto &dp = dst_panel(z);
                                 const int col = z * 16;
+                                const int slot = SingleZ ? 0 : z;
                                 const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
                                 const __m512i w1 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
                                     reinterpret_cast<const __m256i *>(u + 1 * 256 + col * 2)));
-                                auto decode_q = [&]<int Q>() noexcept {
-                                    const __m512i lo8 = _mm512_and_si512(
-                                        Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
-                                    __m512i hi3;
-                                    if constexpr (Q == 0) hi3 = _mm512_and_si512(_mm512_slli_epi32(w1, 8), mask_700);
-                                    else if constexpr (Q == 1) hi3 = _mm512_and_si512(_mm512_slli_epi32(w1, 5), mask_700);
-                                    else if constexpr (Q == 2) hi3 = _mm512_and_si512(_mm512_slli_epi32(w1, 2), mask_700);
-                                    else hi3 = _mm512_and_si512(_mm512_srli_epi32(w1, 1), mask_700);
-                                    const __m512i packed32 = _mm512_i32gather_epi32(
-                                        _mm512_or_si512(lo8, hi3), multi_scale::kIQ1SPack32.data(), 4);
-                                    _mm512_store_si512(dp.q[dst_bi][2 * Q],
-                                        _mm512_sub_epi8(_mm512_and_si512(packed32, mask03), ones8));
-                                    _mm512_store_si512(dp.q[dst_bi][2 * Q + 1],
-                                        _mm512_sub_epi8(_mm512_and_si512(_mm512_srli_epi16(packed32, 4), mask03), ones8));
+                                const __m512i p0 = _mm512_i32gather_epi32(
+                                    _mm512_or_si512(_mm512_and_si512(w0, mask_ff), _mm512_and_si512(_mm512_slli_epi32(w1, 8), mask_700)),
+                                    multi_scale::kIQ1SPack32.data(), 4);
+                                const __m512i p1 = _mm512_i32gather_epi32(
+                                    _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32(w0, 8), mask_ff), _mm512_and_si512(_mm512_slli_epi32(w1, 5), mask_700)),
+                                    multi_scale::kIQ1SPack32.data(), 4);
+                                const __m512i p2 = _mm512_i32gather_epi32(
+                                    _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32(w0, 16), mask_ff), _mm512_and_si512(_mm512_slli_epi32(w1, 2), mask_700)),
+                                    multi_scale::kIQ1SPack32.data(), 4);
+                                const __m512i p3 = _mm512_i32gather_epi32(
+                                    _mm512_or_si512(_mm512_srli_epi32(w0, 24), _mm512_and_si512(_mm512_srli_epi32(w1, 1), mask_700)),
+                                    multi_scale::kIQ1SPack32.data(), 4);
+
+                                const __m512i code = _mm512_srli_epi32(w1, 12);
+                                const __m512 dl = _mm512_mul_ps(std::bit_cast<__m512>(d_vec_z[slot]),
+                                    _mm512_permutexvar_ps(code, odd8_rep_lut));
+                                const __m512 delta = _mm512_castsi512_ps(_mm512_xor_si512(
+                                    c_pos125, _mm512_slli_epi32(_mm512_and_si512(code, bit3_mask), 28)));
+                                _mm512_store_ps(dp.scale[dst_bi], multi_scale::avx512_compact::stagedAVX512(dl));
+                                _mm512_store_ps(dp.min[dst_bi], multi_scale::avx512_compact::stagedAVX512(_mm512_mul_ps(dl, delta)));
+
+                                auto store_iq1 = [&](int q, __m512i p) __attribute__((always_inline)) {
+                                    _mm512_store_si512(dp.q[dst_bi][2 * q], _mm512_sub_epi8(_mm512_and_si512(p, mask03), ones8));
+                                    _mm512_store_si512(dp.q[dst_bi][2 * q + 1], _mm512_sub_epi8(_mm512_and_si512(_mm512_srli_epi16(p, 4), mask03), ones8));
                                 };
-                                decode_q.template operator()<0>();
-                                decode_q.template operator()<1>();
-                                decode_q.template operator()<2>();
-                                decode_q.template operator()<3>();
+                                store_iq1(0, p0);
+                                store_iq1(1, p1);
+                                store_iq1(2, p2);
+                                store_iq1(3, p3);
                             }
                         }
 
-                        for (int z = z_begin; z < z_hi; ++z)
+                        if constexpr (Kind == PanelCodebookKindAMX::Q4_K ||
+                                      Kind == PanelCodebookKindAMX::Q5_K ||
+                                      Kind == PanelCodebookKindAMX::IQ4_XS)
                         {
-                            auto &dp = dst_panel(z);
-                            const int col = z * 16;
-                            const int slot = SingleZ ? 0 : z;
-                            if constexpr (Kind == PanelCodebookKindAMX::Q4_K || Kind == PanelCodebookKindAMX::Q5_K)
+                            for (int z = z_begin; z < z_hi; ++z)
                             {
-                                const auto factors = coded_metadata::reconstruct<5, Ops>(
-                                    L::template code<CB>(u + data_off, col), {d_vec_z[slot], min_vec_z[slot]});
-                                std::memcpy(dp.scale[dst_bi], &factors.primary, 64);
-                                std::memcpy(dp.min[dst_bi], &factors.secondary, 64);
-                            }
-                            else if constexpr (Kind == PanelCodebookKindAMX::IQ4_XS)
-                            {
-                                const auto sc = coded_metadata::sourceScaleFactors<meta_cb, Ops>(
-                                    L::template code<meta_cb>(u + data_off, col), d_vec_z[slot]).primary;
-                                std::memcpy(dp.scale[dst_bi], &sc, 64);
-                            }
-                            else if constexpr (Kind == PanelCodebookKindAMX::IQ3_S)
-                            {
-                                const auto code = multi_scale::compactCode<11, Ops>(u, static_cast<int>(data_off), col);
-                                const auto sc = multi_scale::iq3sSourceScale<Ops>(code, header_z[slot]);
-                                std::memcpy(dp.scale[dst_bi], &sc, 64);
-                            }
-                            else
-                            {
-                                const auto code = multi_scale::compactCode<CB, Ops>(u, static_cast<int>(data_off), col);
-                                const auto factors = coded_metadata::reconstruct<static_cast<uint8_t>(CB), Ops>(code, header_z[slot]);
-                                std::memcpy(dp.scale[dst_bi], &factors.primary, 64);
-                                if constexpr (Kind == PanelCodebookKindAMX::IQ1_S)
+                                auto &dp = dst_panel(z);
+                                const int col = z * 16;
+                                const int slot = SingleZ ? 0 : z;
+                                if constexpr (Kind == PanelCodebookKindAMX::Q4_K || Kind == PanelCodebookKindAMX::Q5_K)
+                                {
+                                    const auto factors = coded_metadata::reconstruct<5, Ops>(
+                                        L::template code<CB>(u + data_off, col), {d_vec_z[slot], min_vec_z[slot]});
+                                    std::memcpy(dp.scale[dst_bi], &factors.primary, 64);
                                     std::memcpy(dp.min[dst_bi], &factors.secondary, 64);
+                                }
+                                else // IQ4_XS
+                                {
+                                    const auto sc = coded_metadata::sourceScaleFactors<meta_cb, Ops>(
+                                        L::template code<meta_cb>(u + data_off, col), d_vec_z[slot]).primary;
+                                    std::memcpy(dp.scale[dst_bi], &sc, 64);
+                                }
                             }
                         }
                     }
@@ -1073,7 +1323,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
-            alignas(64) int32_t c_buf[2][16][16]; // 2 KiB L1d-hot
+            alignas(64) int32_t c_buf[3][16][16]; // 3 KiB L1d-hot
             if (m_tile_runtime < FixedM)
             {
                 const __m512i z = _mm512_setzero_si512();
@@ -1081,6 +1331,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 {
                     _mm512_store_si512(c_buf[0][r], z);
                     _mm512_store_si512(c_buf[1][r], z);
+                    _mm512_store_si512(c_buf[2][r], z);
                 }
             }
             const bool load_init = (mode == PanelAccumModeAMX::Accumulate);
@@ -1090,17 +1341,19 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             for (int r = 0; r < FixedM; ++r)
                 fp[r] = (load_init && r < m_tile_runtime) ? _mm512_loadu_ps(dst_buf[r] + col_offset) : _mm512_setzero_ps();
 
-            auto launch0 = [&](int k) __attribute__((always_inline)) {
-                _tile_zero(0);
+            auto launch_a = [&](auto tmm_c, int k) __attribute__((always_inline)) {
+                constexpr int tc = decltype(tmm_c)::value;
+                _tile_zero(tc);
                 _tile_loadd(4, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
                 _tile_loadd(5, panel.q[k][0], 64);
-                _tile_dpbssd(0, 4, 5);
+                _tile_dpbssd(tc, 4, 5);
             };
-            auto launch1 = [&](int k) __attribute__((always_inline)) {
-                _tile_zero(1);
+            auto launch_b = [&](auto tmm_c, int k) __attribute__((always_inline)) {
+                constexpr int tc = decltype(tmm_c)::value;
+                _tile_zero(tc);
                 _tile_loadd(6, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
                 _tile_loadd(7, panel.q[k][0], 64);
-                _tile_dpbssd(1, 6, 7);
+                _tile_dpbssd(tc, 6, 7);
             };
             auto drain = [&](int slot, int k) __attribute__((always_inline)) {
                 const __m512 sc = _mm512_load_ps(panel.scale[k]);
@@ -1116,58 +1369,77 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 }
             };
 
-            int tail_slot[3];
-            int tail_k[3];
-            int n_tail = 0;
-            bool post_store0 = false;
+            using T0 = std::integral_constant<int, 0>;
+            using T1 = std::integral_constant<int, 1>;
+            using T2 = std::integral_constant<int, 2>;
             if (panel_len == 1)
             {
-                launch0(0);
+                launch_a(T0{}, 0);
                 _tile_stored(0, c_buf[0][0], 64);
-                tail_slot[0] = 0;
-                tail_k[0] = 0;
-                n_tail = 1;
+                drain(0, 0);
             }
-            else if (panel_len >= 2)
+            else if (panel_len == 2)
             {
-                launch0(0);
-                launch1(1);
+                launch_a(T0{}, 0);
+                launch_b(T1{}, 1);
                 _tile_stored(0, c_buf[0][0], 64);
-                int bi = 2;
-                for (; bi + 1 < panel_len; bi += 2)
+                drain(0, 0);
+                _tile_stored(1, c_buf[1][0], 64);
+                drain(1, 1);
+            }
+            else if (panel_len >= 3)
+            {
+                launch_a(T0{}, 0);
+                launch_b(T1{}, 1);
+                _tile_stored(0, c_buf[0][0], 64);
+                launch_a(T2{}, 2);
+                _tile_stored(1, c_buf[1][0], 64);
+                int bi = 3;
+                for (; bi + 2 < panel_len; bi += 3)
                 {
-                    launch0(bi + 0);
-                    _tile_stored(1, c_buf[1][0], 64);
-                    drain(0, bi - 2);
+                    launch_b(T0{}, bi + 0);
+                    drain(0, bi - 3);
+                    _tile_stored(2, c_buf[2][0], 64);
 
-                    launch1(bi + 1);
+                    launch_a(T1{}, bi + 1);
+                    drain(1, bi - 2);
                     _tile_stored(0, c_buf[0][0], 64);
-                    drain(1, bi - 1);
-                }
-                if (bi < panel_len)
-                {
-                    launch0(bi);
+
+                    launch_b(T2{}, bi + 2);
+                    drain(2, bi - 1);
                     _tile_stored(1, c_buf[1][0], 64);
-                    tail_slot[0] = 0; tail_k[0] = bi - 2;
-                    tail_slot[1] = 1; tail_k[1] = bi - 1;
-                    tail_slot[2] = 0; tail_k[2] = bi;
-                    n_tail = 3;
-                    post_store0 = true;
+                }
+                const int rem = panel_len - bi;
+                if (rem == 0)
+                {
+                    drain(0, bi - 3);
+                    _tile_stored(2, c_buf[2][0], 64);
+                    drain(1, bi - 2);
+                    drain(2, bi - 1);
+                }
+                else if (rem == 1)
+                {
+                    launch_b(T0{}, bi);
+                    drain(0, bi - 3);
+                    _tile_stored(2, c_buf[2][0], 64);
+                    drain(1, bi - 2);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(2, bi - 1);
+                    drain(0, bi);
                 }
                 else
                 {
-                    _tile_stored(1, c_buf[1][0], 64);
-                    tail_slot[0] = 0; tail_k[0] = bi - 2;
-                    tail_slot[1] = 1; tail_k[1] = bi - 1;
-                    n_tail = 2;
-                }
-            }
-#pragma GCC unroll 1
-            for (int ti = 0; ti < n_tail; ++ti)
-            {
-                drain(tail_slot[ti], tail_k[ti]);
-                if (ti == 0 && post_store0)
+                    launch_b(T0{}, bi);
+                    drain(0, bi - 3);
+                    _tile_stored(2, c_buf[2][0], 64);
+                    launch_a(T1{}, bi + 1);
+                    drain(1, bi - 2);
                     _tile_stored(0, c_buf[0][0], 64);
+                    drain(2, bi - 1);
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(0, bi);
+                    drain(1, bi + 1);
+                }
             }
 
             if (mode == PanelAccumModeAMX::FoldOrdered)
@@ -1407,7 +1679,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
-            alignas(64) int32_t c_buf[2][16][16];
+            alignas(64) int32_t c_buf[3][16][16];
             if (m_tile_runtime < FixedM)
             {
                 const __m512i z = _mm512_setzero_si512();
@@ -1415,6 +1687,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 {
                     _mm512_store_si512(c_buf[0][r], z);
                     _mm512_store_si512(c_buf[1][r], z);
+                    _mm512_store_si512(c_buf[2][r], z);
                 }
             }
 
@@ -1444,17 +1717,19 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             bool tot_initialized = !is_first_group;
             int in_tile = 0;
 
-            auto launch0 = [&](int k) __attribute__((always_inline)) {
-                _tile_zero(0);
+            auto launch_a = [&](auto tmm_c, int k) __attribute__((always_inline)) {
+                constexpr int tc = decltype(tmm_c)::value;
+                _tile_zero(tc);
                 _tile_loadd(4, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
                 _tile_loadd(5, panel.q[k][0], 64);
-                _tile_dpbssd(0, 4, 5);
+                _tile_dpbssd(tc, 4, 5);
             };
-            auto launch1 = [&](int k) __attribute__((always_inline)) {
-                _tile_zero(1);
+            auto launch_b = [&](auto tmm_c, int k) __attribute__((always_inline)) {
+                constexpr int tc = decltype(tmm_c)::value;
+                _tile_zero(tc);
                 _tile_loadd(6, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
                 _tile_loadd(7, panel.q[k][0], 64);
-                _tile_dpbssd(1, 6, 7);
+                _tile_dpbssd(tc, 6, 7);
             };
             auto drain = [&](int slot, int k) __attribute__((always_inline)) {
                 const __m512 sc = _mm512_load_ps(panel.scale[k]);
@@ -1511,58 +1786,77 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 }
             };
 
-            int tail_slot[3];
-            int tail_k[3];
-            int n_tail = 0;
-            bool post_store0 = false;
+            using T0 = std::integral_constant<int, 0>;
+            using T1 = std::integral_constant<int, 1>;
+            using T2 = std::integral_constant<int, 2>;
             if (panel_len == 1)
             {
-                launch0(0);
+                launch_a(T0{}, 0);
                 _tile_stored(0, c_buf[0][0], 64);
-                tail_slot[0] = 0;
-                tail_k[0] = 0;
-                n_tail = 1;
+                drain(0, 0);
             }
-            else if (panel_len >= 2)
+            else if (panel_len == 2)
             {
-                launch0(0);
-                launch1(1);
+                launch_a(T0{}, 0);
+                launch_b(T1{}, 1);
                 _tile_stored(0, c_buf[0][0], 64);
-                int bi = 2;
-                for (; bi + 1 < panel_len; bi += 2)
+                drain(0, 0);
+                _tile_stored(1, c_buf[1][0], 64);
+                drain(1, 1);
+            }
+            else if (panel_len >= 3)
+            {
+                launch_a(T0{}, 0);
+                launch_b(T1{}, 1);
+                _tile_stored(0, c_buf[0][0], 64);
+                launch_a(T2{}, 2);
+                _tile_stored(1, c_buf[1][0], 64);
+                int bi = 3;
+                for (; bi + 2 < panel_len; bi += 3)
                 {
-                    launch0(bi + 0);
-                    _tile_stored(1, c_buf[1][0], 64);
-                    drain(0, bi - 2);
+                    launch_b(T0{}, bi + 0);
+                    drain(0, bi - 3);
+                    _tile_stored(2, c_buf[2][0], 64);
 
-                    launch1(bi + 1);
+                    launch_a(T1{}, bi + 1);
+                    drain(1, bi - 2);
                     _tile_stored(0, c_buf[0][0], 64);
-                    drain(1, bi - 1);
-                }
-                if (bi < panel_len)
-                {
-                    launch0(bi);
+
+                    launch_b(T2{}, bi + 2);
+                    drain(2, bi - 1);
                     _tile_stored(1, c_buf[1][0], 64);
-                    tail_slot[0] = 0; tail_k[0] = bi - 2;
-                    tail_slot[1] = 1; tail_k[1] = bi - 1;
-                    tail_slot[2] = 0; tail_k[2] = bi;
-                    n_tail = 3;
-                    post_store0 = true;
+                }
+                const int rem = panel_len - bi;
+                if (rem == 0)
+                {
+                    drain(0, bi - 3);
+                    _tile_stored(2, c_buf[2][0], 64);
+                    drain(1, bi - 2);
+                    drain(2, bi - 1);
+                }
+                else if (rem == 1)
+                {
+                    launch_b(T0{}, bi);
+                    drain(0, bi - 3);
+                    _tile_stored(2, c_buf[2][0], 64);
+                    drain(1, bi - 2);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(2, bi - 1);
+                    drain(0, bi);
                 }
                 else
                 {
-                    _tile_stored(1, c_buf[1][0], 64);
-                    tail_slot[0] = 0; tail_k[0] = bi - 2;
-                    tail_slot[1] = 1; tail_k[1] = bi - 1;
-                    n_tail = 2;
-                }
-            }
-#pragma GCC unroll 1
-            for (int ti = 0; ti < n_tail; ++ti)
-            {
-                drain(tail_slot[ti], tail_k[ti]);
-                if (ti == 0 && post_store0)
+                    launch_b(T0{}, bi);
+                    drain(0, bi - 3);
+                    _tile_stored(2, c_buf[2][0], 64);
+                    launch_a(T1{}, bi + 1);
+                    drain(1, bi - 2);
                     _tile_stored(0, c_buf[0][0], 64);
+                    drain(2, bi - 1);
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(0, bi);
+                    drain(1, bi + 1);
+                }
             }
 
             const __m512 z0 = _mm512_setzero_ps();
@@ -3123,6 +3417,126 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             IQ1MSigns = 2,
         };
 
+#if defined(__AVX512BITALG__)
+#if defined(__GNUC__) && !defined(__clang__)
+        __attribute__((noinline, optimize("fp-contract=off", "no-associative-math")))
+#else
+        __attribute__((noinline))
+#endif
+        void packIQ2XSDualZPanelBitalgAMX(
+            const CPUNativeQuantisedPackedWeights &packed,
+            int chunk,
+            int z,
+            int kb_begin,
+            int kb_end,
+            int prefetch_blocks,
+            const DualZPanelViewAMX &panel) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            using Ops = multi_scale::SIMD<16>;
+            using L = coded_metadata::Lanes<Ops>;
+            constexpr int CB = 14;
+            constexpr auto geom = preparedBlockGeometry(CPUNativeQuantisedEncoding::CompactMultiScale, false, CB, 0);
+            const auto geo = packed.geometry();
+            const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
+            const int col = z * 16;
+
+            const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+            const __m512i mask_7f = _mm512_set1_epi8(0x7F);
+            const __m512i mask_80 = _mm512_set1_epi8(static_cast<char>(0x80u));
+            const __m512i hi_mask = _mm512_set1_epi32(0x100);
+            const __m512i iq2_mag_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+                8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            const __m512i rep_byte0 = _mm512_set4_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0x00000000);
+            const __m512i rep_byte1 = _mm512_set4_epi32(0x0d0d0d0d, 0x09090909, 0x05050505, 0x01010101);
+            const __m512i rep_byte2 = _mm512_set4_epi32(0x0e0e0e0e, 0x0a0a0a0a, 0x06060606, 0x02020202);
+            const __m512i rep_byte3 = _mm512_set4_epi32(0x0f0f0f0f, 0x0b0b0b0b, 0x07070707, 0x03030303);
+            const __m512i sbit_lo = _mm512_set1_epi32(0x08040201);
+            const __m512i sbit_hi = _mm512_set1_epi32(static_cast<int>(0x80402010u));
+            const __m512i zero = _mm512_setzero_si512();
+            const __m512 iq2_scale_lut = _mm512_setr_ps(
+                0.125f, 0.375f, 0.625f, 0.875f, 1.125f, 1.375f, 1.625f, 1.875f,
+                2.125f, 2.375f, 2.625f, 2.875f, 3.125f, 3.375f, 3.625f, 3.875f);
+            const uint32_t *const pack32 = multi_scale::kIQ2XSPack32.data();
+
+            int out_base = 0;
+            for (int k_sb = kb_begin; k_sb < kb_end;)
+            {
+                const int next = std::min(kb_end, static_cast<int>(geo.superblockEnd(k_sb)));
+                const int sb_len = next - k_sb;
+                const auto *u = root + geo.blockOffset(0, k_sb);
+                const auto *hdr = root + geo.headerOffset(0, k_sb);
+                const __m512 d_sb = std::bit_cast<__m512>(L::half(L::template superblockWords<static_cast<uint8_t>(CB)>(hdr, col)));
+
+                for (int bi = 0; bi < sb_len; ++bi, u += geom.block_stride)
+                {
+                    const int dst_bi = out_base + bi;
+                    if (prefetch_blocks >= 4)
+                    {
+                        const int pf_l2_kb = k_sb + bi + 24;
+                        if (pf_l2_kb < packed.blocks_per_row)
+                        {
+                            const char *const pf_l2 = reinterpret_cast<const char *>(root + geo.blockOffset(0, pf_l2_kb));
+                            _mm_prefetch(pf_l2 + col * 4, _MM_HINT_T1);
+                            _mm_prefetch(pf_l2 + 256u + col * 4, _MM_HINT_T1);
+                            _mm_prefetch(pf_l2 + 512u + col, _MM_HINT_T1);
+                        }
+                    }
+                    const int l1_dist = (prefetch_blocks >= 4) ? 6 : prefetch_blocks;
+                    const int pf_kb = std::min(k_sb + bi + l1_dist, packed.blocks_per_row - 1);
+                    const char *const pf = reinterpret_cast<const char *>(root + geo.blockOffset(0, pf_kb));
+                    _mm_prefetch(pf + col * 4, _MM_HINT_T0);
+                    _mm_prefetch(pf + 256u + col * 4, _MM_HINT_T0);
+                    _mm_prefetch(pf + 512u + col, _MM_HINT_T0);
+                    const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
+                    const __m512i w1_raw = _mm512_loadu_si512(u + 1 * 256 + col * 4);
+                    const __m512i w2_raw = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(u + 2 * 256 + col)));
+                    auto iq2_idx = [&]<int Q>() __attribute__((always_inline)) -> __m512i {
+                        const __m512i lo8 = (Q == 3)
+                            ? _mm512_srli_epi32(w0, 24)
+                            : _mm512_and_si512(Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
+                        return _mm512_or_si512(lo8, _mm512_and_si512(_mm512_slli_epi32(w1_raw, 8 - Q), hi_mask));
+                    };
+                    const __m512i p0 = _mm512_i32gather_epi32(iq2_idx.template operator()<0>(), pack32, 4);
+                    const __m512i p1 = _mm512_i32gather_epi32(iq2_idx.template operator()<1>(), pack32, 4);
+                    const __m512i p2 = _mm512_i32gather_epi32(iq2_idx.template operator()<2>(), pack32, 4);
+                    const __m512i p3 = _mm512_i32gather_epi32(iq2_idx.template operator()<3>(), pack32, 4);
+
+                    // Merge [s_Q0..s_Q3] once -> single vpopcntb + 3-op vpdpbusd scale code0.
+                    const __m512i signs_raw = _mm512_or_si512(_mm512_srli_epi32(w1_raw, 8), _mm512_slli_epi32(w2_raw, 24));
+                    const __m512i low7 = _mm512_and_si512(signs_raw, mask_7f);
+                    const __m512i signs = _mm512_ternarylogic_epi32(
+                        low7, _mm512_slli_epi16(_mm512_popcnt_epi8(low7), 7), mask_80, 0xF8);
+                    const __m512i code0 = _mm512_dpbusd_epi32(
+                        zero, _mm512_srli_epi16(_mm512_and_si512(signs_raw, mask_80), 7), sbit_lo);
+                    _mm512_store_ps(panel.scale_low[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                        _mm512_mul_ps(d_sb, _mm512_permutexvar_ps(code0, iq2_scale_lut))));
+                    _mm512_store_ps(panel.scale_high[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                        _mm512_mul_ps(d_sb, _mm512_permutexvar_ps(_mm512_srli_epi32(w1_raw, 4), iq2_scale_lut))));
+
+                    auto store_iq2 = [&](int q, __m512i p, __m512i sr) __attribute__((always_inline)) {
+                        const __m512i raw_lo = _mm512_shuffle_epi8(iq2_mag_lut, p);
+                        const __m512i raw_hi = _mm512_shuffle_epi8(iq2_mag_lut, _mm512_srli_epi16(p, 4));
+                        _mm512_store_si512(panel.q[dst_bi][2 * q],
+                            _mm512_mask_sub_epi8(raw_lo, _mm512_test_epi8_mask(sr, sbit_lo), zero, raw_lo));
+                        _mm512_store_si512(panel.q[dst_bi][2 * q + 1],
+                            _mm512_mask_sub_epi8(raw_hi, _mm512_test_epi8_mask(sr, sbit_hi), zero, raw_hi));
+                    };
+                    store_iq2(0, p0, _mm512_shuffle_epi8(signs, rep_byte0));
+                    store_iq2(1, p1, _mm512_shuffle_epi8(signs, rep_byte1));
+                    store_iq2(2, p2, _mm512_shuffle_epi8(signs, rep_byte2));
+                    store_iq2(3, p3, _mm512_shuffle_epi8(signs, rep_byte3));
+                }
+                out_base += sb_len;
+                k_sb = next;
+            }
+        }
+#endif // __AVX512BITALG__
+
         template <PanelCodebookKindAMX Kind>
         LLAMINAR_AMX_EXACT_NOINLINE void packDualScaleZPanelAMX(
             const CPUNativeQuantisedPackedWeights &packed,
@@ -3136,6 +3550,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
+#endif
+#if defined(__AVX512BITALG__)
+            if constexpr (Kind == PanelCodebookKindAMX::IQ2_XS)
+            {
+                if (multi_scale::cpuSupportsAVX512VBMIBitalg())
+                {
+                    packIQ2XSDualZPanelBitalgAMX(packed, chunk, z, kb_begin, kb_end, prefetch_blocks, panel);
+                    return;
+                }
+            }
 #endif
             const int col = z * 16;
             if constexpr (Kind == PanelCodebookKindAMX::Q6_K)
@@ -3220,12 +3644,22 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 [[maybe_unused]] const __m512i mask03 = _mm512_set1_epi8(0x03);
                 [[maybe_unused]] const __m512i ones8 = _mm512_set1_epi8(1);
                 [[maybe_unused]] const __m512i mask_ff = _mm512_set1_epi32(0xFF);
-                [[maybe_unused]] const __m512i iq2_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+                [[maybe_unused]] const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+                [[maybe_unused]] const __m512i iq2_mag_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
                     8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
                 [[maybe_unused]] const __m512i rep_byte0 = _mm512_set4_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0x00000000);
+                [[maybe_unused]] const __m512i rep_byte1 = _mm512_set4_epi32(0x0d0d0d0d, 0x09090909, 0x05050505, 0x01010101);
+                [[maybe_unused]] const __m512i rep_byte2 = _mm512_set4_epi32(0x0e0e0e0e, 0x0a0a0a0a, 0x06060606, 0x02020202);
+                [[maybe_unused]] const __m512i rep_byte3 = _mm512_set4_epi32(0x0f0f0f0f, 0x0b0b0b0b, 0x07070707, 0x03030303);
                 [[maybe_unused]] const __m512i sbit_lo = _mm512_set1_epi32(0x08040201);
                 [[maybe_unused]] const __m512i sbit_hi = _mm512_set1_epi32(static_cast<int>(0x80402010u));
                 [[maybe_unused]] const __m512i zero = _mm512_setzero_si512();
+                [[maybe_unused]] const __m512 iq2_scale_lut = _mm512_setr_ps(
+                    0.125f, 0.375f, 0.625f, 0.875f, 1.125f, 1.375f, 1.625f, 1.875f,
+                    2.125f, 2.375f, 2.625f, 2.875f, 3.125f, 3.375f, 3.625f, 3.875f);
+                [[maybe_unused]] const __m512 odd16_lut = _mm512_setr_ps(
+                    1.0f, 3.0f, 5.0f, 7.0f, 9.0f, 11.0f, 13.0f, 15.0f,
+                    17.0f, 19.0f, 21.0f, 23.0f, 25.0f, 27.0f, 29.0f, 31.0f);
 
                 int out_base = 0;
                 for (int k_sb = kb_begin; k_sb < kb_end;)
@@ -3235,14 +3669,36 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                     const auto *u = root + geo.blockOffset(0, k_sb);
                     const auto *hdr = root + geo.headerOffset(0, k_sb);
                     const auto header = L::template superblockWords<static_cast<uint8_t>(CB)>(hdr, col);
+                    [[maybe_unused]] const __m512 d_sb = std::bit_cast<__m512>(L::half(header));
 
                     for (int bi = 0; bi < sb_len; ++bi, u += geom.block_stride)
                     {
                         const int dst_bi = out_base + bi;
-                        if (bi + prefetch_blocks < sb_len)
+                        if (prefetch_blocks >= 4)
                         {
-                            const char *pf = reinterpret_cast<const char *>(u + static_cast<size_t>(prefetch_blocks) * geom.block_stride);
-                            _mm_prefetch(pf + col * 4, _MM_HINT_T1);
+                            const int pf_l2_kb = k_sb + bi + 24;
+                            if (pf_l2_kb < packed.blocks_per_row)
+                            {
+                                const char *pf_l2 = reinterpret_cast<const char *>(root + geo.blockOffset(0, pf_l2_kb));
+                                _mm_prefetch(pf_l2 + col * 4, _MM_HINT_T1);
+                                if (geom.block_stride >= 512u)
+                                    _mm_prefetch(pf_l2 + 256u + col * 4, _MM_HINT_T1);
+                                if constexpr (Kind == PanelCodebookKindAMX::IQ2_S || Kind == PanelCodebookKindAMX::IQ2_XS ||
+                                              Kind == PanelCodebookKindAMX::Q3_K)
+                                    _mm_prefetch(pf_l2 + 512u + (Kind == PanelCodebookKindAMX::Q3_K ? col * 4 : col), _MM_HINT_T1);
+                            }
+                        }
+                        const int l1_dist = (prefetch_blocks >= 4) ? 6 : prefetch_blocks;
+                        const int pf_kb = k_sb + bi + l1_dist;
+                        if (pf_kb < packed.blocks_per_row)
+                        {
+                            const char *pf = reinterpret_cast<const char *>(root + geo.blockOffset(0, pf_kb));
+                            _mm_prefetch(pf + col * 4, _MM_HINT_T0);
+                            if (geom.block_stride >= 512u)
+                                _mm_prefetch(pf + 256u + col * 4, _MM_HINT_T0);
+                            if constexpr (Kind == PanelCodebookKindAMX::IQ2_S || Kind == PanelCodebookKindAMX::IQ2_XS ||
+                                          Kind == PanelCodebookKindAMX::Q3_K)
+                                _mm_prefetch(pf + 512u + (Kind == PanelCodebookKindAMX::Q3_K ? col * 4 : col), _MM_HINT_T0);
                         }
                         if constexpr (Kind == PanelCodebookKindAMX::Q3_K)
                         {
@@ -3250,10 +3706,10 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                             const __m512i w1 = _mm512_loadu_si512(u + 1 * 256 + col * 4);
                             const __m512i w2 = _mm512_loadu_si512(u + 2 * 256 + col * 4);
                             __m512i g0, g1, g2, g3, g4, g5, g6, g7;
-                            multi_scale::avx512_compact::decodeQ3KGroupPairAVX512<0>(w0, w2, mask03, sub_4, g0, g1);
-                            multi_scale::avx512_compact::decodeQ3KGroupPairAVX512<1>(w0, w2, mask03, sub_4, g2, g3);
-                            multi_scale::avx512_compact::decodeQ3KGroupPairAVX512<2>(w1, w2, mask03, sub_4, g4, g5);
-                            multi_scale::avx512_compact::decodeQ3KGroupPairAVX512<3>(w1, w2, mask03, sub_4, g6, g7);
+                            multi_scale::avx512_compact::decodeQ3KGroupPairAVX512<0>(w0, w2, mask03, ones8, sbit_lo, sbit_hi, rep_byte0, g0, g1);
+                            multi_scale::avx512_compact::decodeQ3KGroupPairAVX512<1>(w0, w2, mask03, ones8, sbit_lo, sbit_hi, rep_byte1, g2, g3);
+                            multi_scale::avx512_compact::decodeQ3KGroupPairAVX512<2>(w1, w2, mask03, ones8, sbit_lo, sbit_hi, rep_byte2, g4, g5);
+                            multi_scale::avx512_compact::decodeQ3KGroupPairAVX512<3>(w1, w2, mask03, ones8, sbit_lo, sbit_hi, rep_byte3, g6, g7);
                             _mm512_store_si512(panel.q[dst_bi][0], _mm512_sub_epi8(g0, sub_4));
                             _mm512_store_si512(panel.q[dst_bi][1], _mm512_sub_epi8(g1, sub_4));
                             _mm512_store_si512(panel.q[dst_bi][2], _mm512_sub_epi8(g2, sub_4));
@@ -3262,6 +3718,17 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                             _mm512_store_si512(panel.q[dst_bi][5], _mm512_sub_epi8(g5, sub_4));
                             _mm512_store_si512(panel.q[dst_bi][6], _mm512_sub_epi8(g6, sub_4));
                             _mm512_store_si512(panel.q[dst_bi][7], _mm512_sub_epi8(g7, sub_4));
+
+                            const __m512i lo8 = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                                reinterpret_cast<const __m128i *>(u + data_off + col)));
+                            const __m512i hi4 = std::bit_cast<__m512i>(L::nibbles(u + data_off + 64, col));
+                            const __m512i code = _mm512_or_si512(lo8, _mm512_slli_epi32(hi4, 8));
+                            const __m512i mask63 = _mm512_set1_epi32(63);
+                            const __m512i v32 = _mm512_set1_epi32(32);
+                            _mm512_store_ps(panel.scale_low[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                                _mm512_mul_ps(d_sb, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(code, mask63), v32)))));
+                            _mm512_store_ps(panel.scale_high[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                                _mm512_mul_ps(d_sb, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(_mm512_srli_epi32(code, 6), mask63), v32)))));
                         }
                         else if constexpr (Kind == PanelCodebookKindAMX::Q2_K)
                         {
@@ -3275,92 +3742,120 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                             _mm512_store_si512(panel.q[dst_bi][5], _mm512_and_si512(_mm512_srli_epi32(w1, 2), mask03));
                             _mm512_store_si512(panel.q[dst_bi][6], _mm512_and_si512(_mm512_srli_epi32(w1, 4), mask03));
                             _mm512_store_si512(panel.q[dst_bi][7], _mm512_and_si512(_mm512_srli_epi32(w1, 6), mask03));
+
+                            const auto code = multi_scale::compactCode<CB, Ops>(u, static_cast<int>(data_off), col);
+                            const auto factors = coded_metadata::reconstruct<static_cast<uint8_t>(CB), Ops>(code, header);
+                            std::memcpy(panel.scale_low[dst_bi], &factors.primary, 64);
+                            std::memcpy(panel.scale_high[dst_bi], &factors.secondary, 64);
+                            std::memcpy(panel.extra0[dst_bi], &factors.emin_low, 64);
+                            std::memcpy(panel.extra1[dst_bi], &factors.emin_high, 64);
                         }
                         else if constexpr (Kind == PanelCodebookKindAMX::IQ2_S || Kind == PanelCodebookKindAMX::IQ2_XS)
                         {
-                            const __m512i w0 = std::bit_cast<__m512i>(multi_scale::payloadWord<CB, Ops>(u, 0, col));
-                            const __m512i w1 = std::bit_cast<__m512i>(multi_scale::payloadWord<CB, Ops>(u, 1, col));
-                            const __m512i w2 = std::bit_cast<__m512i>(multi_scale::payloadWord<CB, Ops>(u, 2, col));
+                            const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
+                            const __m512i w1_raw = _mm512_loadu_si512(u + 1 * 256 + col * 4);
+                            const __m512i w2_raw = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                                reinterpret_cast<const __m128i *>(u + 2 * 256 + col)));
                             const uint32_t *const pack32 = (CB == 13)
                                 ? multi_scale::kIQ2SPack32.data()
                                 : multi_scale::kIQ2XSPack32.data();
                             const __m512i hi_mask = _mm512_set1_epi32(CB == 13 ? 0x300 : 0x100);
-                            auto decode_q = [&]<int Q>() noexcept {
-                                const __m512i lo8 = _mm512_and_si512(
-                                    Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
+                            auto iq2_idx = [&]<int Q>() __attribute__((always_inline)) -> __m512i {
+                                const __m512i lo8 = (Q == 3)
+                                    ? _mm512_srli_epi32(w0, 24)
+                                    : _mm512_and_si512(Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
                                 const __m512i hi_bits = (CB == 13)
-                                    ? _mm512_and_si512(_mm512_slli_epi32(w1, 8 - Q * 2), hi_mask)
-                                    : _mm512_and_si512(_mm512_slli_epi32(w1, 8 - Q), hi_mask);
-                                const __m512i packed32 = _mm512_i32gather_epi32(
-                                    _mm512_or_si512(lo8, hi_bits), pack32, 4);
-                                const __m512i raw_lo = _mm512_shuffle_epi8(iq2_lut, packed32);
-                                const __m512i raw_hi = _mm512_shuffle_epi8(iq2_lut, _mm512_srli_epi16(packed32, 4));
-                                constexpr int sb = 5 + Q;
-                                const __m512i sw = (sb / 4 == 1) ? w1 : w2;
-                                const __m512i srep = _mm512_shuffle_epi8(
-                                    (sb % 4) == 0 ? sw : _mm512_srli_epi32(sw, (sb % 4) * 8), rep_byte0);
-                                _mm512_store_si512(panel.q[dst_bi][2 * Q],
-                                    _mm512_mask_sub_epi8(raw_lo, _mm512_test_epi8_mask(srep, sbit_lo), zero, raw_lo));
-                                _mm512_store_si512(panel.q[dst_bi][2 * Q + 1],
-                                    _mm512_mask_sub_epi8(raw_hi, _mm512_test_epi8_mask(srep, sbit_hi), zero, raw_hi));
+                                    ? _mm512_and_si512(_mm512_slli_epi32(w1_raw, 8 - Q * 2), hi_mask)
+                                    : _mm512_and_si512(_mm512_slli_epi32(w1_raw, 8 - Q), hi_mask);
+                                return _mm512_or_si512(lo8, hi_bits);
                             };
-                            decode_q.template operator()<0>();
-                            decode_q.template operator()<1>();
-                            decode_q.template operator()<2>();
-                            decode_q.template operator()<3>();
+                            // Issue all 4 vpgatherdd first to overlap gather latency with parity/sign/scale decode.
+                            const __m512i p0 = _mm512_i32gather_epi32(iq2_idx.template operator()<0>(), pack32, 4);
+                            const __m512i p1 = _mm512_i32gather_epi32(iq2_idx.template operator()<1>(), pack32, 4);
+                            const __m512i p2 = _mm512_i32gather_epi32(iq2_idx.template operator()<2>(), pack32, 4);
+                            const __m512i p3 = _mm512_i32gather_epi32(iq2_idx.template operator()<3>(), pack32, 4);
+
+                            const __m512i w1 = (CB == 14)
+                                ? multi_scale::avx512_compact::restoreSignParityAVX512(w1_raw) : w1_raw;
+                            const __m512i w2 = (CB == 14)
+                                ? multi_scale::avx512_compact::restoreSignParityAVX512(w2_raw) : w2_raw;
+
+                            // Hide scale reconstruction behind gathers (exact 0-ULP LUT + Port-5-free stagedAVX512).
+                            if constexpr (Kind == PanelCodebookKindAMX::IQ2_S)
+                            {
+                                const __m512i code = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                                    reinterpret_cast<const __m128i *>(u + data_off + col)));
+                                _mm512_store_ps(panel.scale_low[dst_bi], _mm512_mul_ps(d_sb, _mm512_permutexvar_ps(code, iq2_scale_lut)));
+                                _mm512_store_ps(panel.scale_high[dst_bi], _mm512_mul_ps(d_sb, _mm512_permutexvar_ps(_mm512_srli_epi32(code, 4), iq2_scale_lut)));
+                            }
+                            else
+                            {
+                                const I w1_ri = std::bit_cast<I>(w1_raw);
+                                const I w2_ri = std::bit_cast<I>(w2_raw);
+                                const __m512i code0 = std::bit_cast<__m512i>(
+                                    ((w1_ri >> 15) & 1) | ((w1_ri >> 22) & 2) |
+                                    ((w1_ri >> 29) & 4) | ((w2_ri >> 4) & 8));
+                                _mm512_store_ps(panel.scale_low[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                                    _mm512_mul_ps(d_sb, _mm512_permutexvar_ps(code0, iq2_scale_lut))));
+                                _mm512_store_ps(panel.scale_high[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                                    _mm512_mul_ps(d_sb, _mm512_permutexvar_ps(_mm512_srli_epi32(w1_raw, 4), iq2_scale_lut))));
+                            }
+
+                            auto store_iq2 = [&](int q, __m512i p, __m512i sr) __attribute__((always_inline)) {
+                                const __m512i raw_lo = _mm512_shuffle_epi8(iq2_mag_lut, _mm512_and_si512(p, mask_0f));
+                                const __m512i raw_hi = _mm512_shuffle_epi8(iq2_mag_lut, _mm512_and_si512(_mm512_srli_epi16(p, 4), mask_0f));
+                                _mm512_store_si512(panel.q[dst_bi][2 * q],
+                                    _mm512_mask_sub_epi8(raw_lo, _mm512_test_epi8_mask(sr, sbit_lo), zero, raw_lo));
+                                _mm512_store_si512(panel.q[dst_bi][2 * q + 1],
+                                    _mm512_mask_sub_epi8(raw_hi, _mm512_test_epi8_mask(sr, sbit_hi), zero, raw_hi));
+                            };
+                            store_iq2(0, p0, _mm512_shuffle_epi8(w1, rep_byte1));
+                            store_iq2(1, p1, _mm512_shuffle_epi8(w1, rep_byte2));
+                            store_iq2(2, p2, _mm512_shuffle_epi8(w1, rep_byte3));
+                            store_iq2(3, p3, _mm512_shuffle_epi8(w2, rep_byte0));
                         }
-                        else // IQ1_M (17): compressed 32-bit kIQ1SPack32 + precomputed 16-lane sign masks
+                        else // IQ1_M (17): 4-way overlapped vpgatherdd + LUT scale decode
                         {
-                            const __m512i w0 = std::bit_cast<__m512i>(multi_scale::payloadWord<17, Ops>(u, 0, col));
-                            const __m512i w1 = std::bit_cast<__m512i>(multi_scale::payloadWord<17, Ops>(u, 1, col));
+                            const __m512i w0 = _mm512_loadu_si512(u + 0 * 256 + col * 4);
+                            const __m512i w1 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                reinterpret_cast<const __m256i *>(u + 1 * 256 + col * 2)));
                             const __m512i mask_700 = _mm512_set1_epi32(0x700);
-                            auto decode_q = [&]<int Q>() noexcept {
-                                const __m512i lo8 = _mm512_and_si512(
-                                    Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
+                            auto iq1m_idx = [&]<int Q>() __attribute__((always_inline)) -> __m512i {
+                                const __m512i lo8 = (Q == 3)
+                                    ? _mm512_srli_epi32(w0, 24)
+                                    : _mm512_and_si512(Q == 0 ? w0 : _mm512_srli_epi32(w0, Q * 8), mask_ff);
                                 constexpr int sh = (Q / 2) * 8 + (Q % 2) * 4;
                                 const __m512i hi3 = (sh < 8)
                                     ? _mm512_and_si512(_mm512_slli_epi32(w1, 8 - sh), mask_700)
                                     : (sh == 8)
                                         ? _mm512_and_si512(w1, mask_700)
                                         : _mm512_and_si512(_mm512_srli_epi32(w1, sh - 8), mask_700);
-                                const __m512i packed32 = _mm512_i32gather_epi32(
-                                    _mm512_or_si512(lo8, hi3), multi_scale::kIQ1SPack32.data(), 4);
-                                _mm512_store_si512(panel.q[dst_bi][2 * Q],
-                                    _mm512_sub_epi8(_mm512_and_si512(packed32, mask03), ones8));
-                                _mm512_store_si512(panel.q[dst_bi][2 * Q + 1],
-                                    _mm512_sub_epi8(_mm512_and_si512(_mm512_srli_epi16(packed32, 4), mask03), ones8));
+                                return _mm512_or_si512(lo8, hi3);
                             };
-                            decode_q.template operator()<0>();
-                            decode_q.template operator()<1>();
-                            decode_q.template operator()<2>();
-                            decode_q.template operator()<3>();
+                            const __m512i p0 = _mm512_i32gather_epi32(iq1m_idx.template operator()<0>(), multi_scale::kIQ1SPack32.data(), 4);
+                            const __m512i p1 = _mm512_i32gather_epi32(iq1m_idx.template operator()<1>(), multi_scale::kIQ1SPack32.data(), 4);
+                            const __m512i p2 = _mm512_i32gather_epi32(iq1m_idx.template operator()<2>(), multi_scale::kIQ1SPack32.data(), 4);
+                            const __m512i p3 = _mm512_i32gather_epi32(iq1m_idx.template operator()<3>(), multi_scale::kIQ1SPack32.data(), 4);
+
                             panel.iq1m_neg[dst_bi][0] = static_cast<uint16_t>(_mm512_test_epi32_mask(w1, _mm512_set1_epi32(1 << 3)));
                             panel.iq1m_neg[dst_bi][1] = static_cast<uint16_t>(_mm512_test_epi32_mask(w1, _mm512_set1_epi32(1 << 7)));
                             panel.iq1m_neg[dst_bi][2] = static_cast<uint16_t>(_mm512_test_epi32_mask(w1, _mm512_set1_epi32(1 << 11)));
                             panel.iq1m_neg[dst_bi][3] = static_cast<uint16_t>(_mm512_test_epi32_mask(w1, _mm512_set1_epi32(1 << 15)));
-                        }
+                            const __m512i code = std::bit_cast<__m512i>(L::template code<17>(u + data_off, col));
+                            const __m512i m7 = _mm512_set1_epi32(7);
+                            _mm512_store_ps(panel.scale_low[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                                _mm512_mul_ps(d_sb, _mm512_permutexvar_ps(_mm512_and_si512(code, m7), odd16_lut))));
+                            _mm512_store_ps(panel.scale_high[dst_bi], multi_scale::avx512_compact::stagedAVX512(
+                                _mm512_mul_ps(d_sb, _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(code, 3), m7), odd16_lut))));
 
-                        const auto code = multi_scale::compactCode<CB, Ops>(u, static_cast<int>(data_off), col);
-                        if constexpr (Kind == PanelCodebookKindAMX::IQ2_S)
-                        {
-                            const F low_c = __builtin_convertvector(code & 15, F);
-                            const F high_c = __builtin_convertvector((code >> 4) & 15, F);
-                            const F base = L::half(header);
-                            const F sc0 = (base * (low_c + 0.5f)) * 0.25f;
-                            const F sc1 = (base * (high_c + 0.5f)) * 0.25f;
-                            std::memcpy(panel.scale_low[dst_bi], &sc0, 64);
-                            std::memcpy(panel.scale_high[dst_bi], &sc1, 64);
-                        }
-                        else
-                        {
-                            const auto factors = coded_metadata::reconstruct<static_cast<uint8_t>(CB), Ops>(code, header);
-                            std::memcpy(panel.scale_low[dst_bi], &factors.primary, 64);
-                            std::memcpy(panel.scale_high[dst_bi], &factors.secondary, 64);
-                            if constexpr (Kind == PanelCodebookKindAMX::Q2_K)
-                            {
-                                std::memcpy(panel.extra0[dst_bi], &factors.emin_low, 64);
-                                std::memcpy(panel.extra1[dst_bi], &factors.emin_high, 64);
-                            }
+                            auto store_iq1 = [&](int q, __m512i p) __attribute__((always_inline)) {
+                                _mm512_store_si512(panel.q[dst_bi][2 * q], _mm512_sub_epi8(_mm512_and_si512(p, mask03), ones8));
+                                _mm512_store_si512(panel.q[dst_bi][2 * q + 1], _mm512_sub_epi8(_mm512_and_si512(_mm512_srli_epi16(p, 4), mask03), ones8));
+                            };
+                            store_iq1(0, p0);
+                            store_iq1(1, p1);
+                            store_iq1(2, p2);
+                            store_iq1(3, p3);
                         }
                     }
                     out_base += sb_len;
@@ -3656,23 +4151,15 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 }
             };
 
-            int tail_c[3];
-            int tail_k[3];
-            int n_tail = 0;
-            bool post_store01 = false;
             if (panel_len == 1)
             {
                 launch01(0);
                 _tile_stored(0, c_buf[0][0], 64);
                 _tile_stored(1, c_buf[1][0], 64);
-                tail_c[0] = 0;
-                tail_k[0] = 0;
-                n_tail = 1;
+                drain(0, 0);
             }
             else if (panel_len >= 2)
             {
-                // 1-step delayed drain (`2slot-del1`): hides AMX store-to-load latency completely
-                // by overlapping `launch(k)` and `_tile_stored(k-1)` with AVX-512 drain of `c_buf(k-2)`.
                 launch01(0);
                 launch23(1);
                 _tile_stored(0, c_buf[0][0], 64);
@@ -3681,43 +4168,32 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 for (; bi + 1 < panel_len; bi += 2)
                 {
                     launch01(bi + 0);
+                    drain(0, bi - 2);
                     _tile_stored(2, c_buf[2][0], 64);
                     _tile_stored(3, c_buf[3][0], 64);
-                    drain(0, bi - 2);
 
                     launch23(bi + 1);
+                    drain(2, bi - 1);
                     _tile_stored(0, c_buf[0][0], 64);
                     _tile_stored(1, c_buf[1][0], 64);
-                    drain(2, bi - 1);
                 }
                 if (bi < panel_len)
                 {
                     launch01(bi);
+                    drain(0, bi - 2);
                     _tile_stored(2, c_buf[2][0], 64);
                     _tile_stored(3, c_buf[3][0], 64);
-                    tail_c[0] = 0; tail_k[0] = bi - 2;
-                    tail_c[1] = 2; tail_k[1] = bi - 1;
-                    tail_c[2] = 0; tail_k[2] = bi;
-                    n_tail = 3;
-                    post_store01 = true;
+                    drain(2, bi - 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(0, bi);
                 }
                 else
                 {
+                    drain(0, bi - 2);
                     _tile_stored(2, c_buf[2][0], 64);
                     _tile_stored(3, c_buf[3][0], 64);
-                    tail_c[0] = 0; tail_k[0] = bi - 2;
-                    tail_c[1] = 2; tail_k[1] = bi - 1;
-                    n_tail = 2;
-                }
-            }
-#pragma GCC unroll 1
-            for (int ti = 0; ti < n_tail; ++ti)
-            {
-                drain(tail_c[ti], tail_k[ti]);
-                if (ti == 0 && post_store01)
-                {
-                    _tile_stored(0, c_buf[0][0], 64);
-                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(2, bi - 1);
                 }
             }
             if (mode == PanelAccumModeAMX::FoldOrdered)
@@ -3892,18 +4368,12 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 }
             };
 
-            int tail_c[3];
-            int tail_k[3];
-            int n_tail = 0;
-            bool post_store01 = false;
             if (panel_len == 1)
             {
                 launch01(0);
                 _tile_stored(0, c_buf[0][0], 64);
                 _tile_stored(1, c_buf[1][0], 64);
-                tail_c[0] = 0;
-                tail_k[0] = 0;
-                n_tail = 1;
+                drain(0, 0);
             }
             else if (panel_len >= 2)
             {
@@ -3915,43 +4385,32 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 for (; bi + 1 < panel_len; bi += 2)
                 {
                     launch01(bi + 0);
+                    drain(0, bi - 2);
                     _tile_stored(2, c_buf[2][0], 64);
                     _tile_stored(3, c_buf[3][0], 64);
-                    drain(0, bi - 2);
 
                     launch23(bi + 1);
+                    drain(2, bi - 1);
                     _tile_stored(0, c_buf[0][0], 64);
                     _tile_stored(1, c_buf[1][0], 64);
-                    drain(2, bi - 1);
                 }
                 if (bi < panel_len)
                 {
                     launch01(bi);
+                    drain(0, bi - 2);
                     _tile_stored(2, c_buf[2][0], 64);
                     _tile_stored(3, c_buf[3][0], 64);
-                    tail_c[0] = 0; tail_k[0] = bi - 2;
-                    tail_c[1] = 2; tail_k[1] = bi - 1;
-                    tail_c[2] = 0; tail_k[2] = bi;
-                    n_tail = 3;
-                    post_store01 = true;
+                    drain(2, bi - 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(0, bi);
                 }
                 else
                 {
+                    drain(0, bi - 2);
                     _tile_stored(2, c_buf[2][0], 64);
                     _tile_stored(3, c_buf[3][0], 64);
-                    tail_c[0] = 0; tail_k[0] = bi - 2;
-                    tail_c[1] = 2; tail_k[1] = bi - 1;
-                    n_tail = 2;
-                }
-            }
-#pragma GCC unroll 1
-            for (int ti = 0; ti < n_tail; ++ti)
-            {
-                drain(tail_c[ti], tail_k[ti]);
-                if (ti == 0 && post_store01)
-                {
-                    _tile_stored(0, c_buf[0][0], 64);
-                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(2, bi - 1);
                 }
             }
 

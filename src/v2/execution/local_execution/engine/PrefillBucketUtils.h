@@ -139,16 +139,20 @@ namespace llaminar2
         const std::vector<int> &stage_layer_counts,
         const std::vector<int> &bucket_sizes,
         int real_token_count,
-        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding);
+        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding,
+        const std::vector<double> &stage_compute_weights = {});
 
     /**
      * @brief Derive a balanced real-token chunk size for cross-host TCP CPU TP prefill.
      *
-     * Over WAN/cross-host TCP, single FP32 AllReduce payloads above 2 MiB exceed Linux's
-     * idle TCP receive-window autotuning threshold (`~1.5 MiB`) and incur multiple extra
-     * WAN RTT zero-window stalls per layer. Keeping chunks balanced at `<= 1.25 MiB` per
-     * AllReduce whenever an unchunked pass would exceed `2 MiB` eliminates those stalls
-     * while leaving shorter prompts (`<= 2 MiB`) completely untouched.
+     * Over WAN/cross-host TCP, single AllReduce payloads above 2 MiB exceed Linux's
+     * idle TCP receive-window autotuning threshold (`~1.5 MiB`) when using unpipelined
+     * collective rings and incur extra WAN RTT zero-window stalls per layer. When the
+     * small-rank pipelined P2P transport is active (`2..4` ranks in UPIBackend), it
+     * already splits payloads into pipelined 1 MiB bidirectional fragments on the wire,
+     * so slicing prefill into small chunks only multiplies MoE expert DRAM reloads and
+     * returns `0`. Otherwise chunks stay balanced at `<= 1.25 MiB` per AllReduce using
+     * the actual wire element width (`wire_element_bytes`).
      *
      * @return Positive balanced chunk size strictly below `real_token_count`, or `0` to keep default chunking.
      */
@@ -156,7 +160,9 @@ namespace llaminar2
         int d_model,
         const std::vector<int> &bucket_sizes,
         int real_token_count,
-        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding);
+        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding,
+        std::size_t wire_element_bytes = sizeof(float),
+        bool pipelined_p2p_transport = false);
 
     /**
      * @brief Result of applying PrefillChunkSchedulerPolicy.

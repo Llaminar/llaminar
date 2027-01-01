@@ -123,6 +123,11 @@ public:
         return true;
     }
 
+    CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+    {
+        return device().is_cpu() ? CPURetainedTeamMode::MasterSingle : CPURetainedTeamMode::None;
+    }
+
     ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_ROUTE; }
 
     std::string name() const override { return "dsv4_hash_expert_prefetch"; }
@@ -1521,7 +1526,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             GraphComposer composer(graph);
             (void)composer.add({.name = attended, .stage = core_.createTPAllreduceStage(&tensor(BufferId::ATTN_PROJ),
                     static_cast<std::size_t>(rows) * m.hidden(), device, layer_idx, true, attended,
-                    buffers.idFor(BufferId::ATTN_PROJ), {}, "fp32"),
+                    buffers.idFor(BufferId::ATTN_PROJ), {},
+                    device.is_cpu() ? std::optional<std::string>{} : std::optional<std::string>{"fp32"}),
                 .device = device, .data_deps = {composer.ref(projected.output)}});
             recorded.projection_sum_node = attended;
             recorded.q_norm_rope_node = deepseek4::deepSeekV4VerifierProjectionPrefix(original->layer) + "q_rotary";
@@ -1867,7 +1873,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     {
         attentionResult = prefix + "wo_b_sum";
         auto sum = core_.createTPAllreduceStage(&tensor(BufferId::ATTN_PROJ), static_cast<std::size_t>(rows) * m.hidden(),
-            device, layer_idx, true, attentionResult, buffers.idFor(BufferId::ATTN_PROJ), {}, "fp32");
+            device, layer_idx, true, attentionResult, buffers.idFor(BufferId::ATTN_PROJ), {},
+            device.is_cpu() ? std::optional<std::string>{} : std::optional<std::string>{"fp32"});
 #ifdef HAVE_CUDA
         if (prefill_rows && prefill_rows->bf16AttentionBlock)
         {

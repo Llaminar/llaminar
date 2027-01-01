@@ -13,6 +13,7 @@
 #include "../../../transfer/TransferEngine.h"
 #include "../../../utils/Logger.h"
 #include "../../../utils/KernelProfiler.h"
+#include "../../../utils/OpenMPUtils.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
 #include "../../../kernels/KernelFactory.h"
 #include "../../../loaders/PreparedWeightStore.h"
@@ -140,8 +141,42 @@ namespace llaminar2
         return dynamic_cast<IWorkspaceConsumer *>(kernel);
     }
 
+    void EmbeddingStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() == CPURetainedTeamMode::None)
+            return;
+        auto *kernel = getOrCreateKernel();
+        auto *embed_table_base = dynamic_cast<const TensorBase *>(params_.embed_table);
+        if (kernel && embed_table_base)
+        {
+            const int local_vocab_size = params_.local_vocab_size > 0
+                                             ? params_.local_vocab_size
+                                             : static_cast<int>(embed_table_base->rows());
+            kernel->setVocabRange(params_.vocab_offset, local_vocab_size);
+            kernel->setAllowOutOfRangeTokenIds(allowsZeroOutput());
+        }
+    }
+
     bool EmbeddingStage::execute(IDeviceContext *ctx)
     {
+        const bool in_collective_team =
+            ::llaminar::v2::inLexicalWorkshare() &&
+            cpuRetainedTeamMode() == CPURetainedTeamMode::CollectiveTeam;
+        if (in_collective_team && cached_kernel_)
+        {
+            auto *embed_table_base = dynamic_cast<const TensorBase *>(params_.embed_table);
+            auto *output_base = dynamic_cast<TensorBase *>(params_.output);
+            if (!embed_table_base || !output_base || !params_.token_ids ||
+                params_.num_tokens <= 0 || params_.d_model <= 0)
+            {
+                return false;
+            }
+            return cached_kernel_->apply_tensor(
+                embed_table_base, params_.token_ids, params_.num_tokens,
+                params_.d_model, output_base, params_.mpi_ctx,
+                params_.device_id.toKernelDeviceIndex());
+        }
+
         LOG_TRACE("[EmbeddingStage] Execute: num_tokens=" << params_.num_tokens
                                                           << " d_model=" << params_.d_model
                                                           << " vocab_size=" << params_.vocab_size);

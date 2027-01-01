@@ -35,6 +35,8 @@ struct DSparkBlockAttentionArgs
     float *output = nullptr;                 ///< [blockRows, heads, headDim], distinct from query.
     /// Execution-side word: which of the consecutive rings at `ring`, `window` records each, belongs to the request. Null: there is one ring.
     const std::uint32_t *seat = nullptr;
+    /// Optional live query prefix in [1, blockRows] for terminal-layer dead-row trimming (Track 113); 0 runs all blockRows queries while keeping all blockRows keys visible.
+    int queryRows = 0;
 };
 
 /**

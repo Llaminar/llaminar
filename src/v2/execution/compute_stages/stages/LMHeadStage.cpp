@@ -11,6 +11,7 @@
 #include "CPULMHeadShadowScreen.h"
 #include "StageWeightBytesEstimate.h"
 #include "collective/ITPContext.h"
+#include "kernels/cpu/CPURetainedTeamBarrier.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
@@ -32,8 +33,11 @@
 #include "kernels/common/VerifierProjectionBundle.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace llaminar2
@@ -57,7 +61,9 @@ namespace llaminar2
         std::shared_ptr<const cpu::lm_head_shadow::CPULMHeadShadowSlab> prewarmed_shadow_slab;
         cpu::lm_head_shadow::CPULMHeadShadowEngine shadow_engine;
         cpu::lm_head_shadow::CPUVerifierCompactArgmaxScratch verifier_argmax_scratch;
+        std::array<float, 2> native_compact_pair{};
         bool shadow_ready = false;
+        bool native_compact_argmax_ready = false;
         bool verifier_shadow_ready = false;
         bool multi_row_verifier = false;
         bool ready = false;
@@ -68,7 +74,8 @@ namespace llaminar2
     {
         const bool want_cpu_shadow =
             !params_.device_id.is_gpu() &&
-            ((params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0) ||
+            ((params_.cpu_shadow_screen.has_value() &&
+              cpu::lm_head_shadow::isShadowModeUsingQ4Slab(params_.cpu_shadow_screen->mode)) ||
              (params_.cpu_verifier_compact_argmax.has_value() &&
               params_.cpu_verifier_compact_argmax->use_exact_certified_shadow));
         if (want_cpu_shadow &&
@@ -421,7 +428,7 @@ namespace llaminar2
             !params_.device_id.is_gpu() &&
             (params_.seq_len == 1 || supported_prefill_last_row) &&
             params_.cpu_shadow_screen.has_value() &&
-            params_.cpu_shadow_screen->mode != 0;
+            cpu::lm_head_shadow::isShadowModeUsingQ4Slab(params_.cpu_shadow_screen->mode);
         const bool has_cpu_verifier_shadow =
             !params_.device_id.is_gpu() &&
             supported_verifier_rows &&
@@ -461,6 +468,7 @@ namespace llaminar2
             retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
         retained_cpu_state_->ready = false;
         retained_cpu_state_->shadow_ready = false;
+        retained_cpu_state_->native_compact_argmax_ready = false;
         retained_cpu_state_->verifier_shadow_ready = false;
         retained_cpu_state_->multi_row_verifier = false;
         retained_cpu_state_->kernel = nullptr;
@@ -496,7 +504,8 @@ namespace llaminar2
             params_.seq_len > 1 && !params_.compute_all_positions && !params_.verifier_row_range.has_value();
         if (params_.seq_len == 1 || single_row_prefill)
         {
-            if (params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0)
+            if (params_.cpu_shadow_screen.has_value() &&
+                cpu::lm_head_shadow::isShadowModeUsingQ4Slab(params_.cpu_shadow_screen->mode))
             {
                 const auto &scfg = *params_.cpu_shadow_screen;
                 const auto mode = static_cast<cpu::lm_head_shadow::CPULMHeadShadowMode>(scfg.mode);
@@ -540,6 +549,11 @@ namespace llaminar2
             }
             retained_cpu_state_->kernel = native_kernel;
             retained_cpu_state_->hidden_base = hidden_base;
+            retained_cpu_state_->logits_base = logits_base;
+            retained_cpu_state_->native_compact_argmax_ready =
+                params_.cpu_shadow_screen.has_value() &&
+                params_.cpu_shadow_screen->mode ==
+                    static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::NativeCompactArgmax);
             retained_cpu_state_->ready = true;
             return;
         }
@@ -665,6 +679,36 @@ namespace llaminar2
                         static_cast<size_t>(row_offset) * static_cast<size_t>(params_.d_model);
                 }
                 retained_cpu_state_->kernel->executeSingleRowInTeam(binding);
+                if (retained_cpu_state_->native_compact_argmax_ready &&
+                    params_.cpu_shadow_screen.has_value() &&
+                    retained_cpu_state_->logits_base != nullptr)
+                {
+                    cpu::retainedTeamBarrier();
+                    const auto &scfg = *params_.cpu_shadow_screen;
+                    const bool ok = cpu::lm_head_shadow::executeCPUVerifierCompactArgmaxInTeam(
+                        retained_cpu_state_->logits_base->data(),
+                        1,
+                        params_.vocab_size,
+                        scfg.vocab_offset,
+                        scfg.tp_ctx,
+                        retained_cpu_state_->native_compact_pair.data(),
+                        retained_cpu_state_->verifier_argmax_scratch);
+                    if (ok && omp_get_thread_num() == 0 && retained_cpu_state_->compact_result_ptr)
+                    {
+                        auto *cr = retained_cpu_state_->compact_result_ptr;
+                        cr->magic = cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kValidMagic;
+                        cr->producer_tag = scfg.compact_producer_tag;
+                        cr->local_count = 0;
+                        cr->local_vocab_limit = params_.vocab_size;
+                        cr->gathered_count = 0;
+                        cr->gathered_vocab_limit = scfg.full_vocab;
+                        cr->global_top1_val = retained_cpu_state_->native_compact_pair[0];
+                        cr->global_top1_id = std::bit_cast<std::int32_t>(
+                            retained_cpu_state_->native_compact_pair[1]);
+                        cr->global_top2_val = -std::numeric_limits<float>::infinity();
+                    }
+                    return ok;
+                }
                 return true;
             }
             const int lm_m = params_.seq_len;
@@ -1311,7 +1355,7 @@ namespace llaminar2
 
         if (!params_.device_id.is_gpu() &&
             params_.cpu_shadow_screen.has_value() &&
-            params_.cpu_shadow_screen->mode != 0 &&
+            cpu::lm_head_shadow::isShadowModeUsingQ4Slab(params_.cpu_shadow_screen->mode) &&
             lm_m == 1)
         {
             if (!retained_cpu_state_ || !retained_cpu_state_->shadow_ready)
@@ -1351,17 +1395,18 @@ namespace llaminar2
 
         // Clear any previous CPU shadow compact result before non-shadow execution (prefill,
         // stochastic, penalized, KLD, or verifier) so samplers never observe a stale token.
+        cpu::lm_head_shadow::CPULMHeadShadowCompactResult *non_retained_compact_result = nullptr;
         if (!params_.device_id.is_gpu() && bound_workspace_ &&
             bound_workspace_->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) &&
             bound_workspace_->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) >=
                 sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
         {
-            auto *cr = static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
+            non_retained_compact_result = static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
                 bound_workspace_->getBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
-            if (cr)
+            if (non_retained_compact_result)
             {
-                cr->magic = 0;
-                cr->producer_tag = 0;
+                non_retained_compact_result->magic = 0;
+                non_retained_compact_result->producer_tag = 0;
             }
         }
 
@@ -1445,27 +1490,66 @@ namespace llaminar2
             return false;
         }
 
-        if (!params_.device_id.is_gpu() &&
+        const bool want_verifier_compact =
+            !params_.device_id.is_gpu() &&
             params_.cpu_verifier_compact_argmax.has_value() &&
-            params_.cpu_verifier_compact_argmax->pairs_output != nullptr)
+            params_.cpu_verifier_compact_argmax->pairs_output != nullptr;
+        const bool want_native_compact =
+            !params_.device_id.is_gpu() &&
+            !want_verifier_compact &&
+            lm_m == 1 &&
+            params_.cpu_shadow_screen.has_value() &&
+            params_.cpu_shadow_screen->mode ==
+                static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::NativeCompactArgmax);
+        if (want_verifier_compact || want_native_compact)
         {
-            auto *pairs_base = requireTensorBasePtr(params_.cpu_verifier_compact_argmax->pairs_output, "pairs_output");
-            if (!pairs_base)
-                return false;
             if (!retained_cpu_state_)
                 retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
-            auto original_rows = params_.verifier_row_range.value_or(DeviceRowRange::fullyActive(lm_m));
-            const int live_rows = original_rows.activeRowsFor(
-                original_rows.countOwner() ? *original_rows.countOwner() : original_rows.countCapacity());
-            const auto &vcfg = *params_.cpu_verifier_compact_argmax;
+            float *pairs_out = nullptr;
+            int live_rows = 1;
+            int vocab_offset = 0;
+            ITPContext *tp_ctx = nullptr;
+            if (want_verifier_compact)
+            {
+                auto *pairs_base = requireTensorBasePtr(params_.cpu_verifier_compact_argmax->pairs_output, "pairs_output");
+                if (!pairs_base)
+                    return false;
+                auto original_rows = params_.verifier_row_range.value_or(DeviceRowRange::fullyActive(lm_m));
+                live_rows = original_rows.activeRowsFor(
+                    original_rows.countOwner() ? *original_rows.countOwner() : original_rows.countCapacity());
+                vocab_offset = params_.cpu_verifier_compact_argmax->vocab_offset;
+                tp_ctx = params_.cpu_verifier_compact_argmax->tp_ctx;
+                pairs_out = pairs_base->mutable_data();
+            }
+            else
+            {
+                vocab_offset = params_.cpu_shadow_screen->vocab_offset;
+                tp_ctx = params_.cpu_shadow_screen->tp_ctx;
+                pairs_out = retained_cpu_state_->native_compact_pair.data();
+            }
             bool ok = true;
             OMP_LAYER_PARALLEL({
                 const bool res = cpu::lm_head_shadow::executeCPUVerifierCompactArgmaxInTeam(
-                    logits->data(), live_rows, params_.vocab_size, vcfg.vocab_offset,
-                    vcfg.tp_ctx, pairs_base->mutable_data(), retained_cpu_state_->verifier_argmax_scratch);
+                    logits->data(), live_rows, params_.vocab_size, vocab_offset,
+                    tp_ctx, pairs_out, retained_cpu_state_->verifier_argmax_scratch);
                 if (omp_get_thread_num() == 0)
                     ok = res;
             });
+            if (ok && want_native_compact && non_retained_compact_result)
+            {
+                const auto &scfg = *params_.cpu_shadow_screen;
+                non_retained_compact_result->magic =
+                    cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kValidMagic;
+                non_retained_compact_result->producer_tag = scfg.compact_producer_tag;
+                non_retained_compact_result->local_count = 0;
+                non_retained_compact_result->local_vocab_limit = params_.vocab_size;
+                non_retained_compact_result->gathered_count = 0;
+                non_retained_compact_result->gathered_vocab_limit = scfg.full_vocab;
+                non_retained_compact_result->global_top1_val = retained_cpu_state_->native_compact_pair[0];
+                non_retained_compact_result->global_top1_id = std::bit_cast<std::int32_t>(
+                    retained_cpu_state_->native_compact_pair[1]);
+                non_retained_compact_result->global_top2_val = -std::numeric_limits<float>::infinity();
+            }
             return ok;
         }
 

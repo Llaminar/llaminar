@@ -178,11 +178,13 @@ namespace llaminar2
         StageBufferContract bufferContract() const override;
 
         /**
-         * @brief Opt single-row CPU FP32 embedding into the retained team's MasterSingle lane.
+         * @brief Opt CPU FP32 embedding into the enclosing retained OpenMP team.
          *
-         * Single-token CPU embedding lookup uses no OpenMP pragmas and copies one
-         * row, so running it on Thread 0 inside the enclosing retained OpenMP team
-         * avoids an extra team fork/join per decode step.
+         * Single-token CPU embedding runs serially with zero OpenMP pragmas on
+         * Thread 0 (`MasterSingle`). Multi-token CPU embedding distributes rows
+         * across all workers via `OMP_WORKSHARE_REGION` inside `CPUEmbeddingKernelT`
+         * and therefore participates as `CollectiveTeam` so every worker enters
+         * the workshare barrier together without deadlocking.
          */
         CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
         {
@@ -195,17 +197,15 @@ namespace llaminar2
                 params_.output &&
                 params_.output->native_type() == TensorType::FP32)
             {
-                return CPURetainedTeamMode::MasterSingle;
+                return params_.num_tokens == 1
+                           ? CPURetainedTeamMode::MasterSingle
+                           : CPURetainedTeamMode::CollectiveTeam;
             }
             return CPURetainedTeamMode::None;
         }
 
-        /** @brief Pre-resolve the cached CPU embedding kernel on Thread 0 before team entry. */
-        void prepareForRetainedTeam(IDeviceContext *) override
-        {
-            if (cpuRetainedTeamMode() == CPURetainedTeamMode::MasterSingle)
-                (void)getOrCreateKernel();
-        }
+        /** @brief Pre-resolve and configure the cached CPU embedding kernel on Thread 0 before team entry. */
+        void prepareForRetainedTeam(IDeviceContext *) override;
 
         // IWorkspaceConsumerStage Implementation
         IWorkspaceConsumer *getKernelAsWorkspaceConsumer() override;

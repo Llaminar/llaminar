@@ -1505,4 +1505,178 @@ TEST(CPUMTP0SidecarReplay, SubchunkQ6KAndQ8MultiRowBatchExact0ULPReplay)
     }
 }
 
+/**
+ * @test CPU LM-head Q4_0 shadow width gate + NativeCompactArgmax 0-ULP & 8B TP allgather contract.
+ * @details Verifies that `isNativeQuantWiderThanQ4Shadow` enables Q4_0 shadow screening ONLY for
+ *          formats strictly wider than 18 B / 32 weights (`Q5_*`, `Q6_K`, `Q8_0`), while `Q4_K` and
+ *          narrower formats use `NativeCompactArgmax` (0 Q4_0 shadow slab, 0-ULP bit-identical top1,
+ *          and fused 8-byte TP argmax allgather in both retained-team and standalone execution).
+ */
+TEST(CPUMTP0SidecarReplay, NativeCompactArgmaxQ4WidthGateAndZeroULPParity)
+{
+    using namespace cpu::lm_head_shadow;
+
+    // 1. Width-gate classification across native quantised formats + shadow mode predicates.
+    for (const char *narrow : {"Q4_0", "Q4_1", "Q4_K", "IQ4_NL", "IQ4_XS", "MXFP4",
+                               "Q3_K", "IQ3_S", "IQ3_XXS", "Q2_K", "IQ2_S", "IQ2_XS", "IQ2_XXS",
+                               "IQ1_S", "IQ1_M", "Q2_0"})
+    {
+        EXPECT_FALSE(isNativeQuantWiderThanQ4Shadow(narrow)) << "format=" << narrow;
+    }
+    for (const char *wide : {"Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0"})
+    {
+        EXPECT_TRUE(isNativeQuantWiderThanQ4Shadow(wide)) << "format=" << wide;
+    }
+    EXPECT_FALSE(isNativeQuantWiderThanQ4Shadow(nullptr));
+    EXPECT_FALSE(isNativeQuantWiderThanQ4Shadow("FP32"));
+
+    EXPECT_FALSE(isShadowModeUsingQ4Slab(static_cast<std::uint8_t>(CPULMHeadShadowMode::Disabled)));
+    EXPECT_TRUE(isShadowModeUsingQ4Slab(static_cast<std::uint8_t>(CPULMHeadShadowMode::ShortlistQ4Shadow)));
+    EXPECT_TRUE(isShadowModeUsingQ4Slab(static_cast<std::uint8_t>(CPULMHeadShadowMode::UnrefinedQ4Shadow)));
+    EXPECT_TRUE(isShadowModeUsingQ4Slab(static_cast<std::uint8_t>(CPULMHeadShadowMode::ExactCertified)));
+    EXPECT_FALSE(isShadowModeUsingQ4Slab(static_cast<std::uint8_t>(CPULMHeadShadowMode::NativeCompactArgmax)));
+
+    // 2. End-to-end LMHeadStage in NativeCompactArgmax mode on Q4_K (retained-team & standalone, tp=1 & tp=2).
+    const auto &formats = quantizedMoEVerifierFormats();
+    const auto it = std::find_if(formats.begin(), formats.end(), [](const auto &f) {
+        return std::string_view(f.label) == "Q4_K";
+    });
+    ASSERT_NE(it, formats.end());
+
+    const DeviceId cpu = DeviceId::cpu();
+    constexpr int V = 256;
+    constexpr int H = 256;
+    auto weight = it->create({static_cast<size_t>(V), static_cast<size_t>(H)}, 4242u);
+
+    PreparedWeightStore store;
+    test::admitCPUPreparedStoreForTest(store, {weight.get()});
+    auto binding = test::makePreparedWeightTestBinding(
+        weight.get(), cpu, "output.weight", store.modelId());
+    const auto prep_ref = store.prepareGemm(binding);
+    auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(
+        store.gemmKernel(prep_ref));
+    ASSERT_NE(native_kernel, nullptr);
+
+    auto hidden = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, static_cast<size_t>(H)});
+    const auto h_vec = makeDeterministicVector(H, 733);
+    std::memcpy(hidden->mutable_data(), h_vec.data(), h_vec.size() * sizeof(float));
+
+    std::vector<float> oracle_logits(V, 0.0f);
+    runExactNativeFullVocabOracle(native_kernel->packedWeights(), hidden->data(), oracle_logits.data(), 4);
+    float oracle_best = -std::numeric_limits<float>::infinity();
+    int oracle_idx = -1;
+    for (int c = 0; c < V; ++c)
+    {
+        if (oracle_idx < 0 || oracle_logits[c] > oracle_best)
+        {
+            oracle_best = oracle_logits[c];
+            oracle_idx = c;
+        }
+    }
+
+    if (!llaminar2::hasCPUBackend())
+        llaminar2::initCPUBackend(-1);
+    auto ctx = IDeviceContext::create(cpu);
+    ASSERT_NE(ctx, nullptr);
+
+    auto logits_buf = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, static_cast<size_t>(V)});
+    LMHeadStage::Params base{};
+    base.device_id = cpu;
+    base.hidden_states = hidden.get();
+    base.lm_head_weight = weight.get();
+    base.logits = logits_buf.get();
+    base.seq_len = 1;
+    base.d_model = H;
+    base.vocab_size = V;
+    base.compute_all_positions = false;
+    base.prepared_ref = prep_ref;
+    base.prepared_store = &store;
+    base.cpu_shadow_screen = LMHeadStage::CPUShadowScreenConfig{
+        .mode = static_cast<std::uint8_t>(CPULMHeadShadowMode::NativeCompactArgmax),
+        .gathered_logits = nullptr,
+        .vocab_offset = 0,
+        .full_vocab = V,
+        .prefix_cols = 0,
+        .refine_top_k = 1,
+        .tp_ctx = nullptr,
+        .skip_dense_logits_write = true,
+        .compact_producer_tag = CPULMHeadShadowCompactResult::kProducerMain,
+    };
+
+    LMHeadStage stage_local(base);
+    EXPECT_FALSE(stage_local.isCollectiveStage());
+
+    DeviceWorkspaceManager workspace(cpu, 1u << 22);
+    WorkspaceRequirements ws_reqs = stage_local.getWorkspaceRequirements(1, V, H);
+    if (auto *kconsumer = stage_local.getKernelAsWorkspaceConsumer())
+        ws_reqs.merge(kconsumer->getWorkspaceRequirements(1, V, H));
+    ASSERT_TRUE(workspace.allocate(ws_reqs));
+    stage_local.bindWorkspace(&workspace);
+
+    auto *cr = static_cast<CPULMHeadShadowCompactResult *>(
+        workspace.getBuffer(kLMHeadCPUShadowCompactResultBufferName));
+    ASSERT_NE(cr, nullptr);
+
+    // 2a) Single-rank retained-team execution matches exact native GEMV 0-ULP.
+    EXPECT_EQ(stage_local.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::CollectiveTeam);
+    stage_local.prepareForRetainedTeam(ctx.get());
+    {
+        llaminar::v2::ThreadCountGuard team(4);
+        std::atomic<bool> ok{true};
+        OMP_LAYER_PARALLEL({
+            if (!stage_local.execute(ctx.get()))
+                ok.store(false, std::memory_order_relaxed);
+        });
+        ASSERT_TRUE(ok.load());
+    }
+    EXPECT_EQ(cr->magic, CPULMHeadShadowCompactResult::kValidMagic);
+    EXPECT_EQ(cr->producer_tag, CPULMHeadShadowCompactResult::kProducerMain);
+    EXPECT_EQ(cr->global_top1_id, oracle_idx);
+    EXPECT_EQ(std::memcmp(&cr->global_top1_val, &oracle_best, sizeof(float)), 0);
+
+    // 2b) TP=2 execution (both retained-team & standalone) uses 8B (2-float) allgather and preserves global argmax.
+    for (const bool peer_wins : {false, true})
+    {
+        MockReplayTPContext mock_tp(/*deg=*/2, /*rank=*/1, /*fast_shmem=*/false);
+        const std::int32_t peer_gid = 19;
+        const float peer_val = peer_wins ? (oracle_best + 5.0f) : (oracle_best - 5.0f);
+        mock_tp.setPeerPayload(0, {peer_val, std::bit_cast<float>(peer_gid)});
+
+        LMHeadStage::Params tp_params = base;
+        tp_params.cpu_shadow_screen->vocab_offset = V;
+        tp_params.cpu_shadow_screen->full_vocab = V * 2;
+        tp_params.cpu_shadow_screen->tp_ctx = &mock_tp;
+
+        LMHeadStage stage_tp(tp_params);
+        EXPECT_TRUE(stage_tp.isCollectiveStage());
+        stage_tp.bindWorkspace(&workspace);
+        stage_tp.prepareForRetainedTeam(ctx.get());
+        cr->magic = 0;
+        {
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            OMP_LAYER_PARALLEL({
+                if (!stage_tp.execute(ctx.get()))
+                    ok.store(false, std::memory_order_relaxed);
+            });
+            ASSERT_TRUE(ok.load());
+        }
+        EXPECT_EQ(mock_tp.callCount(), 1);
+        EXPECT_EQ(mock_tp.lastSendFloats(), 2u);
+        EXPECT_EQ(cr->magic, CPULMHeadShadowCompactResult::kValidMagic);
+        EXPECT_EQ(cr->global_top1_id, peer_wins ? peer_gid : (V + oracle_idx));
+        const float want_val = peer_wins ? peer_val : oracle_best;
+        EXPECT_EQ(std::memcmp(&cr->global_top1_val, &want_val, sizeof(float)), 0);
+
+        // Standalone non-retained call must match identically.
+        cr->magic = 0;
+        ASSERT_TRUE(stage_tp.execute(ctx.get()));
+        EXPECT_EQ(mock_tp.callCount(), 2);
+        EXPECT_EQ(mock_tp.lastSendFloats(), 2u);
+        EXPECT_EQ(cr->magic, CPULMHeadShadowCompactResult::kValidMagic);
+        EXPECT_EQ(cr->global_top1_id, peer_wins ? peer_gid : (V + oracle_idx));
+        EXPECT_EQ(std::memcmp(&cr->global_top1_val, &want_val, sizeof(float)), 0);
+    }
+}
+
 } // namespace llaminar2::test

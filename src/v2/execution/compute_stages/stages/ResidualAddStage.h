@@ -62,6 +62,8 @@ namespace llaminar2
         StageDumpInfo buildDumpInfoImpl() const override;
         StageBufferRequirements getBufferRequirements() const override;
         StageBufferContract bufferContract() const override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override;
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
     private:
         Params params_;

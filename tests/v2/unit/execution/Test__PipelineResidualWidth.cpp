@@ -172,3 +172,30 @@ TEST(PipelineResidualWidth, CrossHostCPUTPPrefillChunkSizingStaysUnderTCPWindowC
         2048, exactPrefillGraphWidths(512), 581, PrefillChunkWidthPolicy::ExactRetained), 0);
 }
 
+/** @test Heterogeneous CPU PP stage compute weights prevent misclassifying compute-balanced splits (e.g. 5:1 on 4c:1c) as imbalanced. */
+TEST(PipelineResidualWidth, HeterogeneousCPUPPStageWeightsAndCrossHostTPWireWidth)
+{
+    const std::vector<int> buckets = {64, 128, 256, 384, 448, 512};
+
+    // Unweighted {5, 1} looks 5:1 imbalanced (returns 0), whereas with {4.0, 1.0} core weights
+    // the effective stage times are 5/4=1.25 vs 1/1=1.0 (balanced!) -> selects balanced microbatches.
+    EXPECT_EQ(resolveBalancedCPUPPPrefillChunkRealTokens({5, 1}, buckets, 480), 0);
+    const int hetero_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
+        {5, 1}, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, {4.0, 1.0});
+    EXPECT_GT(hetero_chunk, 0);
+    EXPECT_LT(hetero_chunk, 480);
+
+    // Cross-host TCP CPU TP: FP16 wire width (2 bytes/elem) halves wire bytes per token vs FP32,
+    // and active small-rank pipelined P2P transport skips unnecessary MoE chunk slicing (returns 0).
+    const int fp32_chunk = resolveCrossHostCPUTPPrefillChunkRealTokens(
+        4096, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, sizeof(float), /*pipelined_p2p_transport=*/false);
+    const int fp16_chunk = resolveCrossHostCPUTPPrefillChunkRealTokens(
+        4096, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, 2u, /*pipelined_p2p_transport=*/false);
+    EXPECT_GT(fp32_chunk, 0);
+    EXPECT_GT(fp16_chunk, fp32_chunk);
+    EXPECT_EQ(resolveCrossHostCPUTPPrefillChunkRealTokens(
+        4096, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, 2u, /*pipelined_p2p_transport=*/true), 0);
+    EXPECT_EQ(resolveCrossHostCPUTPPrefillChunkRealTokens(
+        4096, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, sizeof(float), /*pipelined_p2p_transport=*/true), 0);
+}
+

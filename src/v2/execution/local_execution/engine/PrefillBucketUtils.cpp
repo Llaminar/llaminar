@@ -412,7 +412,8 @@ namespace llaminar2
         const std::vector<int> &stage_layer_counts,
         const std::vector<int> &bucket_sizes,
         int real_token_count,
-        PrefillChunkWidthPolicy width_policy)
+        PrefillChunkWidthPolicy width_policy,
+        const std::vector<double> &stage_compute_weights)
     {
         if (width_policy != PrefillChunkWidthPolicy::RetainedPadding ||
             stage_layer_counts.size() < 2u ||
@@ -429,8 +430,37 @@ namespace llaminar2
             min_layers = std::min(min_layers, layers);
             max_layers = std::max(max_layers, layers);
         }
-        if (static_cast<std::int64_t>(min_layers) * 3 < max_layers)
+        bool use_compute_weights =
+            stage_compute_weights.size() == stage_layer_counts.size();
+        if (use_compute_weights)
+        {
+            for (const double w : stage_compute_weights)
+            {
+                if (!std::isfinite(w) || w <= 0.0)
+                {
+                    use_compute_weights = false;
+                    break;
+                }
+            }
+        }
+        if (use_compute_weights)
+        {
+            double min_load = std::numeric_limits<double>::infinity();
+            double max_load = 0.0;
+            for (std::size_t i = 0; i < stage_layer_counts.size(); ++i)
+            {
+                const double load =
+                    static_cast<double>(stage_layer_counts[i]) / stage_compute_weights[i];
+                min_load = std::min(min_load, load);
+                max_load = std::max(max_load, load);
+            }
+            if (min_load * 3.0 < max_load)
+                return 0;
+        }
+        else if (static_cast<std::int64_t>(min_layers) * 3 < max_layers)
+        {
             return 0;
+        }
         const std::vector<int> buckets = normalizePrefillGraphBuckets(bucket_sizes);
         if (buckets.empty())
             return 0;
@@ -457,11 +487,15 @@ namespace llaminar2
         int d_model,
         const std::vector<int> &bucket_sizes,
         int real_token_count,
-        PrefillChunkWidthPolicy width_policy)
+        PrefillChunkWidthPolicy width_policy,
+        std::size_t wire_element_bytes,
+        bool pipelined_p2p_transport)
     {
-        if (width_policy != PrefillChunkWidthPolicy::RetainedPadding ||
+        if (pipelined_p2p_transport ||
+            width_policy != PrefillChunkWidthPolicy::RetainedPadding ||
             d_model <= 0 ||
-            real_token_count <= 0)
+            real_token_count <= 0 ||
+            wire_element_bytes == 0u)
         {
             return 0;
         }
@@ -471,7 +505,7 @@ namespace llaminar2
         const int max_bucket = buckets.back();
         if (max_bucket < 64)
             return 0;
-        const std::size_t row_bytes = static_cast<std::size_t>(d_model) * sizeof(float);
+        const std::size_t row_bytes = static_cast<std::size_t>(d_model) * wire_element_bytes;
         if (row_bytes == 0u)
             return 0;
         constexpr std::size_t kCrossHostTPWindowTriggerBytes = 2u * 1024u * 1024u; // 2.0 MiB

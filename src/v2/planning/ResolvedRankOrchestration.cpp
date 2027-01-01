@@ -146,7 +146,13 @@ namespace llaminar2
         const auto bound = DenseDomain::bind(plan, original);
         if (bound.mappedService() && !hasIdenticalNativeMixedTierCuts(plan, profile))
             throw std::invalid_argument("DeepSeek-V4 mapped CPU and CUDA experts must retain identical source-aligned Down cuts");
-        if (batchSize != 1 || retainsMTPGraphCapacity(mtp) || config.tp_allreduce_precision_override != "fp32")
+        const bool precision_ok = bound.isCPU()
+            ? (config.tp_allreduce_precision_override.empty() ||
+               config.tp_allreduce_precision_override == "fp16" ||
+               config.tp_allreduce_precision_override == "bf16" ||
+               config.tp_allreduce_precision_override == "fp32")
+            : (config.tp_allreduce_precision_override == "fp32");
+        if (batchSize != 1 || retainsMTPGraphCapacity(mtp) || !precision_ok)
             throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary request, FP32 collectives, and no predictor");
         const bool images = !config.mmproj_path.empty();
         if (bound.isCPU())
@@ -696,7 +702,7 @@ namespace llaminar2
             speculation = resolveSpeculation(config, model, inventory.world_size, inventory.ranks.front(), speculation_note);
         else
             resolveMTPStartupPolicy(config, model.memoryProfile());
-        resolveModelCollectiveStartupPolicy(config, model.memoryProfile());
+        resolveModelCollectiveStartupPolicy(config, model.memoryProfile(), !inventory.hasAnyGPU());
         const auto geometry = model.executionModelConfig();
         bindOverlay(config, inventory, MoEExpertOverlayPlanInstallOrigin::UserDeclaredDomains,
             model.memoryProfile(), true);
@@ -946,6 +952,8 @@ namespace llaminar2
             rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(std::move(assignment));
         }
         else if (profile.deepseek_v4 && rank_plan.usesGlobalTP() && overlay &&
+                 rank_plan.primary_device.isCPU() &&
+                 (!overlay_execution || overlay_execution->ownsContinuationGraph()) &&
                  overlay->continuation_domain_spec.effectiveDensePolicy() == DenseParallelPolicy::TensorParallel)
         {
             auto [bound, assignment] = deepseek4::DenseTPAdmission::bind(*overlay, model, config,

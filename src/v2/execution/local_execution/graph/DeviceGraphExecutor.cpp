@@ -3216,7 +3216,7 @@ namespace llaminar2
         const bool stage_dump_active = policy.stage_dump && debugEnv().stage_dump.enabled;
         const bool transfer_profiling_active = policy.profiling && TransferProfiler::isEnabled();
         const bool retained_cpu_team_eligible =
-            all_cpu_schedule && !cpu_stage_timing_active && !collective_ctx_ &&
+            all_cpu_schedule && !cpu_stage_timing_active &&
             !isGraphCaptureActive() &&
             policy.graph_recording_authority == StageRunPolicy::GraphRecordingAuthority::RuntimeExecution &&
             !validation_active && !profiling_active && !stage_dump_active &&
@@ -3235,6 +3235,7 @@ namespace llaminar2
         for (size_t i = 0; i < schedule.size(); ++i)
         {
             if (retained_cpu_team_eligible &&
+                !(collective_ctx_ && schedule[i].is_collective) &&
                 schedule[i].node && schedule[i].node->stage &&
                 schedule[i].node->stage->cpuRetainedTeamMode() != IComputeStage::CPURetainedTeamMode::None)
             {
@@ -3242,6 +3243,8 @@ namespace llaminar2
                 bool has_collective_team = false;
                 while (run_end < schedule.size() && schedule[run_end].node && schedule[run_end].node->stage)
                 {
+                    if (collective_ctx_ && schedule[run_end].is_collective)
+                        break;
                     const auto mode = schedule[run_end].node->stage->cpuRetainedTeamMode();
                     if (mode == IComputeStage::CPURetainedTeamMode::None)
                         break;

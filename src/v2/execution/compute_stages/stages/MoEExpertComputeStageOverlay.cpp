@@ -3,6 +3,7 @@
  * @brief MoEExpertComputeStage workspace binding, sparse overlay invocation, and auxiliary stage execution.
  */
 #include "MoEExpertComputeStageInternal.h"
+#include "../../../kernels/cpu/CPURetainedTeamBarrier.h"
 #include "../../../kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "../../../utils/OpenMPUtils.h"
 #include <numeric>
@@ -534,20 +535,24 @@ namespace llaminar2
                       "multi-row publication requires a device-resident row copy primitive before capture");
             return false;
         }
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_decode_equivalent_verifier_prefill_runs",
-            1.0,
-            "verifier",
-            params_.device_id.toString(),
-            {{"stage", "shared_expert"},
-             {"route", params_.seq_len == 1
-                           ? "single_row_decode"
-                           : ((params_.device_id.is_cuda() ||
-                               params_.device_id.is_rocm())
-                                  ? "gemm_grouped_verifier_hooks"
-                                  : "cpu_grouped_verifier_hooks")},
-             {"seq_len", std::to_string(params_.seq_len)}});
+        if ((!::llaminar::v2::inLexicalWorkshare() || omp_get_thread_num() == 0) &&
+            PerfStatsCollector::isDomainEnabled("mtp"))
+        {
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "moe_decode_equivalent_verifier_prefill_runs",
+                1.0,
+                "verifier",
+                params_.device_id.toString(),
+                {{"stage", "shared_expert"},
+                 {"route", params_.seq_len == 1
+                               ? "single_row_decode"
+                               : ((params_.device_id.is_cuda() ||
+                                   params_.device_id.is_rocm())
+                                      ? "gemm_grouped_verifier_hooks"
+                                      : "cpu_grouped_verifier_hooks")},
+                 {"seq_len", std::to_string(params_.seq_len)}});
+        }
 
         if (params_.seq_len == 1)
         {
@@ -594,14 +599,16 @@ namespace llaminar2
             return execute(ctx);
         }
 
-        if (!validatePlannedScratch(params_.seq_len, intermediate))
+        if (!::llaminar::v2::inLexicalWorkshare() && !validatePlannedScratch(params_.seq_len, intermediate))
             return false;
 
         std::vector<ITensorGemm::TensorProjectionDesc> projections = {
             {cached_gate_gemm_, scratch_gate_, intermediate, nullptr, "shared_gate"},
             {cached_up_gemm_, scratch_up_, intermediate, nullptr, "shared_up"}};
-        auto verifier_scopes = beginVerifierDecodeEquivalentScopes(
-            {cached_gate_gemm_, cached_up_gemm_, cached_down_gemm_});
+        auto verifier_scopes = params_.device_id.is_gpu()
+                                   ? beginVerifierDecodeEquivalentScopes(
+                                         {cached_gate_gemm_, cached_up_gemm_, cached_down_gemm_})
+                                   : std::vector<VerifierKernelModeScopePtr>{};
         if (!cached_gate_gemm_->multiply_fused_verifier_rows_decode_equivalent(
                 params_.input,
                 projections,
@@ -610,10 +617,12 @@ namespace llaminar2
                 nullptr,
                 getWorkspace()))
         {
-            LOG_ERROR("[SharedExpertFFNStage] Grouped verifier shared gate/up projection failed"
-                      << " m=" << params_.seq_len
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
+            OMP_SINGLE([&]() {
+                LOG_ERROR("[SharedExpertFFNStage] Grouped verifier shared gate/up projection failed"
+                          << " m=" << params_.seq_len
+                          << " d_model=" << d_model
+                          << " intermediate=" << intermediate);
+            });
             return false;
         }
         if (params_.device_id.is_gpu())
@@ -624,10 +633,12 @@ namespace llaminar2
         }
 
         if (params_.swiglu_activation.clampsOperands() &&
-            !ensureMoEKernel()->clampSwiGLUOperands(
+            !kernel->clampSwiGLUOperands(
                 scratch_gate_, scratch_up_, params_.seq_len * intermediate, params_.swiglu_activation.operandLimit()))
         {
-            LOG_ERROR("[SharedExpertFFNStage] Shared SwiGLU operand clamp failed");
+            OMP_SINGLE([&]() {
+                LOG_ERROR("[SharedExpertFFNStage] Shared SwiGLU operand clamp failed");
+            });
             return false;
         }
         if (!cached_down_gemm_->multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
@@ -641,26 +652,32 @@ namespace llaminar2
                 0.0f,
                 getWorkspace()))
         {
-            LOG_ERROR("[SharedExpertFFNStage] Grouped verifier shared SwiGLU/down projection failed"
-                      << " m=" << params_.seq_len
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
+            OMP_SINGLE([&]() {
+                LOG_ERROR("[SharedExpertFFNStage] Grouped verifier shared SwiGLU/down projection failed"
+                          << " m=" << params_.seq_len
+                          << " d_model=" << d_model
+                          << " intermediate=" << intermediate);
+            });
             return false;
         }
         if (params_.device_id.is_gpu())
             gpuExecution().publish(params_.output);
 
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_shared_grouped_decode_equivalent_verifier_prefill_rows",
-            static_cast<double>(params_.seq_len),
-            "verifier",
-             params_.device_id.toString(),
-            {{"stage", "shared_expert"},
-             {"route", (params_.device_id.is_cuda() ||
-                         params_.device_id.is_rocm())
-                           ? "gemm_grouped_verifier_hooks"
-                           : "cpu_grouped_verifier_hooks"}});
+        if ((!::llaminar::v2::inLexicalWorkshare() || omp_get_thread_num() == 0) &&
+            PerfStatsCollector::isDomainEnabled("mtp"))
+        {
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "moe_shared_grouped_decode_equivalent_verifier_prefill_rows",
+                static_cast<double>(params_.seq_len),
+                "verifier",
+                params_.device_id.toString(),
+                {{"stage", "shared_expert"},
+                 {"route", (params_.device_id.is_cuda() ||
+                            params_.device_id.is_rocm())
+                               ? "gemm_grouped_verifier_hooks"
+                               : "cpu_grouped_verifier_hooks"}});
+        }
         return true;
     }
 
@@ -2350,152 +2367,201 @@ namespace llaminar2
 
         if (params_.device_id.is_cpu())
         {
-            const bool dense_allreduce_slots =
-                params_.canonical_route_layout ==
-                    MoECanonicalRoutePublicationLayout::
-                        DenseOriginalRouteSlots;
-            const bool packed_rooted_rows =
-                params_.canonical_route_layout ==
-                    MoECanonicalRoutePublicationLayout::
-                        PackedIndexedRouteRows;
-            if ((!dense_allreduce_slots && !packed_rooted_rows) ||
-                (dense_allreduce_slots &&
-                 params_.reduction_role !=
-                     MoECanonicalRouteReductionRole::
-                         AllreduceParticipant) ||
-                (packed_rooted_rows &&
-                 params_.reduction_role !=
-                     MoECanonicalRouteReductionRole::RootOwner) ||
-                params_.canonical_route_arithmetic !=
-                    MoECanonicalRouteArithmeticPolicy::
-                        UnweightedExpertRowThenOrderedFMA ||
-                !params_.routing_weights)
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] CPU canonical reduction "
-                    "received incompatible ownership, arithmetic, or layout"
-                    << " role=" << static_cast<int>(params_.reduction_role)
-                    << " arithmetic="
-                    << moeCanonicalRouteArithmeticPolicyToString(
-                           params_.canonical_route_arithmetic)
-                    << " layout="
-                    << moeCanonicalRoutePublicationLayoutToString(
-                           params_.canonical_route_layout)
-                    << " routing_weights="
-                    << (params_.routing_weights != nullptr));
-                return false;
-            }
-
-            const float *route_rows =
-                params_.canonical_route_contributions->data();
-            const float *route_weights = params_.routing_weights->data();
-            float *output = params_.output->mutable_data();
-            if (!route_rows || !route_weights || !output)
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] CPU canonical reduction "
-                    "could not access host tensors");
-                return false;
-            }
-
-            const size_t route_slot_count =
-                static_cast<size_t>(params_.seq_len) *
-                static_cast<size_t>(params_.top_k);
+            const bool in_team = ::llaminar::v2::inLexicalWorkshare();
+            const int tid = in_team ? omp_get_thread_num() : 0;
             const bool publication_timing_enabled =
                 PerfStatsCollector::isDomainEnabled(
                     "moe_canonical_publication");
-            const auto publication_start = publication_timing_enabled
-                                               ? PerfStatsCollector::Clock::now()
-                                               : PerfStatsCollector::Clock::time_point{};
+            const auto publication_start =
+                (publication_timing_enabled && tid == 0)
+                    ? PerfStatsCollector::Clock::now()
+                    : PerfStatsCollector::Clock::time_point{};
+
+            const float *route_rows = nullptr;
+            const float *route_weights = nullptr;
+            float *output = nullptr;
+            bool packed_rooted_rows = false;
             size_t gathered_record_count = 0u;
-            if (packed_rooted_rows)
+
+            if (!in_team || tid == 0)
             {
-                const size_t record_capacity =
-                    canonical_moe_route_record::recordCapacity(
-                        params_.canonical_route_contributions->numel(),
-                        params_.d_model);
-                gathered_record_count =
-                    canonical_moe_route_record::readRecordCount(
-                        route_rows,
-                        params_.canonical_route_contributions->numel());
-                if (record_capacity < route_slot_count ||
-                    gathered_record_count > route_slot_count ||
-                    packed_record_for_route_slot_.size() != route_slot_count)
+                bool prep_ok = true;
+                const bool dense_allreduce_slots =
+                    params_.canonical_route_layout ==
+                        MoECanonicalRoutePublicationLayout::
+                            DenseOriginalRouteSlots;
+                packed_rooted_rows =
+                    params_.canonical_route_layout ==
+                        MoECanonicalRoutePublicationLayout::
+                            PackedIndexedRouteRows;
+                if ((!dense_allreduce_slots && !packed_rooted_rows) ||
+                    (dense_allreduce_slots &&
+                     params_.reduction_role !=
+                         MoECanonicalRouteReductionRole::
+                             AllreduceParticipant) ||
+                    (packed_rooted_rows &&
+                     params_.reduction_role !=
+                         MoECanonicalRouteReductionRole::RootOwner) ||
+                    params_.canonical_route_arithmetic !=
+                        MoECanonicalRouteArithmeticPolicy::
+                            UnweightedExpertRowThenOrderedFMA ||
+                    !params_.routing_weights)
                 {
                     LOG_ERROR(
-                        "[MoECanonicalRouteReduceStage] Packed CPU route "
-                        "publication has invalid capacity/count"
-                        << " capacity=" << record_capacity
-                        << " gathered=" << gathered_record_count
-                        << " route_slots=" << route_slot_count
-                        << " lookup="
-                        << packed_record_for_route_slot_.size());
-                    return false;
+                        "[MoECanonicalRouteReduceStage] CPU canonical reduction "
+                        "received incompatible ownership, arithmetic, or layout"
+                        << " role=" << static_cast<int>(params_.reduction_role)
+                        << " arithmetic="
+                        << moeCanonicalRouteArithmeticPolicyToString(
+                               params_.canonical_route_arithmetic)
+                        << " layout="
+                        << moeCanonicalRoutePublicationLayoutToString(
+                               params_.canonical_route_layout)
+                        << " routing_weights="
+                        << (params_.routing_weights != nullptr));
+                    prep_ok = false;
                 }
 
-                std::fill(
-                    packed_record_for_route_slot_.begin(),
-                    packed_record_for_route_slot_.end(),
-                    -1);
-                size_t expected_records = 0u;
-                for (size_t record_index = 0;
-                     record_index < gathered_record_count;
-                     ++record_index)
+                if (prep_ok)
                 {
-                    const float *const route_record =
-                        canonical_moe_route_record::record(
-                            route_rows,
-                            record_index,
+                    route_rows = params_.canonical_route_contributions->data();
+                    route_weights = params_.routing_weights->data();
+                    output = params_.output->mutable_data();
+                    if (!route_rows || !route_weights || !output)
+                    {
+                        LOG_ERROR(
+                            "[MoECanonicalRouteReduceStage] CPU canonical reduction "
+                            "could not access host tensors");
+                        prep_ok = false;
+                    }
+                }
+
+                if (prep_ok && packed_rooted_rows)
+                {
+                    const size_t route_slot_count =
+                        static_cast<size_t>(params_.seq_len) *
+                        static_cast<size_t>(params_.top_k);
+                    const size_t record_capacity =
+                        canonical_moe_route_record::recordCapacity(
+                            params_.canonical_route_contributions->numel(),
                             params_.d_model);
-                    const size_t flat_slot = static_cast<size_t>(
-                        canonical_moe_route_record::readFlatRouteSlot(
-                            route_record,
-                            params_.d_model));
-                    if (flat_slot >= route_slot_count ||
-                        route_weights[flat_slot] == 0.0f ||
-                        packed_record_for_route_slot_[flat_slot] >= 0)
+                    gathered_record_count =
+                        canonical_moe_route_record::readRecordCount(
+                            route_rows,
+                            params_.canonical_route_contributions->numel());
+                    if (record_capacity < route_slot_count ||
+                        gathered_record_count > route_slot_count ||
+                        packed_record_for_route_slot_.size() != route_slot_count)
                     {
                         LOG_ERROR(
                             "[MoECanonicalRouteReduceStage] Packed CPU route "
-                            "record has an invalid, inert, or duplicate slot"
-                            << " record=" << record_index
-                            << " slot=" << flat_slot
+                            "publication has invalid capacity/count"
+                            << " capacity=" << record_capacity
+                            << " gathered=" << gathered_record_count
                             << " route_slots=" << route_slot_count
-                            << " weight="
-                            << (flat_slot < route_slot_count
-                                    ? route_weights[flat_slot]
-                                    : 0.0f));
-                        return false;
+                            << " lookup="
+                            << packed_record_for_route_slot_.size());
+                        prep_ok = false;
                     }
-                    packed_record_for_route_slot_[flat_slot] =
-                        static_cast<int32_t>(record_index);
-                }
-                for (size_t flat_slot = 0;
-                     flat_slot < route_slot_count;
-                     ++flat_slot)
-                {
-                    if (route_weights[flat_slot] == 0.0f)
-                        continue;
-                    ++expected_records;
-                    if (packed_record_for_route_slot_[flat_slot] < 0)
+
+                    if (prep_ok)
                     {
-                        LOG_ERROR(
-                            "[MoECanonicalRouteReduceStage] Packed CPU route "
-                            "publication is missing a live original slot"
-                            << " slot=" << flat_slot
-                            << " weight=" << route_weights[flat_slot]);
-                        return false;
+                        std::fill(
+                            packed_record_for_route_slot_.begin(),
+                            packed_record_for_route_slot_.end(),
+                            -1);
+                        size_t expected_records = 0u;
+                        for (size_t record_index = 0;
+                             record_index < gathered_record_count;
+                             ++record_index)
+                        {
+                            const float *const route_record =
+                                canonical_moe_route_record::record(
+                                    route_rows,
+                                    record_index,
+                                    params_.d_model);
+                            const size_t flat_slot = static_cast<size_t>(
+                                canonical_moe_route_record::readFlatRouteSlot(
+                                    route_record,
+                                    params_.d_model));
+                            if (flat_slot >= route_slot_count ||
+                                route_weights[flat_slot] == 0.0f ||
+                                packed_record_for_route_slot_[flat_slot] >= 0)
+                            {
+                                LOG_ERROR(
+                                    "[MoECanonicalRouteReduceStage] Packed CPU route "
+                                    "record has an invalid, inert, or duplicate slot"
+                                    << " record=" << record_index
+                                    << " slot=" << flat_slot
+                                    << " route_slots=" << route_slot_count
+                                    << " weight="
+                                    << (flat_slot < route_slot_count
+                                            ? route_weights[flat_slot]
+                                            : 0.0f));
+                                prep_ok = false;
+                                break;
+                            }
+                            packed_record_for_route_slot_[flat_slot] =
+                                static_cast<int32_t>(record_index);
+                        }
+                        if (prep_ok)
+                        {
+                            for (size_t flat_slot = 0;
+                                 flat_slot < route_slot_count;
+                                 ++flat_slot)
+                            {
+                                if (route_weights[flat_slot] == 0.0f)
+                                    continue;
+                                ++expected_records;
+                                if (packed_record_for_route_slot_[flat_slot] < 0)
+                                {
+                                    LOG_ERROR(
+                                        "[MoECanonicalRouteReduceStage] Packed CPU route "
+                                        "publication is missing a live original slot"
+                                        << " slot=" << flat_slot
+                                        << " weight=" << route_weights[flat_slot]);
+                                    prep_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (prep_ok && expected_records != gathered_record_count)
+                        {
+                            LOG_ERROR(
+                                "[MoECanonicalRouteReduceStage] Packed CPU route "
+                                "record total does not match live router slots"
+                                << " expected=" << expected_records
+                                << " gathered=" << gathered_record_count);
+                            prep_ok = false;
+                        }
                     }
                 }
-                if (expected_records != gathered_record_count)
+
+                if (in_team)
                 {
-                    LOG_ERROR(
-                        "[MoECanonicalRouteReduceStage] Packed CPU route "
-                        "record total does not match live router slots"
-                        << " expected=" << expected_records
-                        << " gathered=" << gathered_record_count);
+                    retained_team_prep_ok_ = prep_ok;
+                    retained_team_packed_ = packed_rooted_rows;
+                    retained_team_gathered_ = gathered_record_count;
+                    retained_team_route_rows_ = route_rows;
+                    retained_team_route_weights_ = route_weights;
+                    retained_team_output_ = output;
+                }
+                else if (!prep_ok)
+                {
                     return false;
                 }
+            }
+
+            if (in_team)
+            {
+                cpu::retainedTeamBarrier();
+                if (!retained_team_prep_ok_)
+                    return false;
+                packed_rooted_rows = retained_team_packed_;
+                gathered_record_count = retained_team_gathered_;
+                route_rows = retained_team_route_rows_;
+                route_weights = retained_team_route_weights_;
+                output = retained_team_output_;
             }
 
             cpu::moe::CanonicalRouteFoldPlan fold_plan;
@@ -2513,17 +2579,20 @@ namespace llaminar2
                     },
                     &fold_plan))
             {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] CPU canonical ordered "
-                    "route fold rejected a validated publication"
-                    << " rows=" << params_.seq_len
-                    << " top_k=" << params_.top_k
-                    << " d_model=" << params_.d_model
-                    << " packed=" << packed_rooted_rows);
+                if (!in_team || tid == 0)
+                {
+                    LOG_ERROR(
+                        "[MoECanonicalRouteReduceStage] CPU canonical ordered "
+                        "route fold rejected a validated publication"
+                        << " rows=" << params_.seq_len
+                        << " top_k=" << params_.top_k
+                        << " d_model=" << params_.d_model
+                        << " packed=" << packed_rooted_rows);
+                }
                 return false;
             }
 
-            if (publication_timing_enabled)
+            if (publication_timing_enabled && (!in_team || tid == 0))
             {
                 const PerfStatsCollector::Tags publication_tags{
                     {"top_k", std::to_string(params_.top_k)},
@@ -4040,6 +4109,465 @@ namespace llaminar2
         info.addScalarInt("participant_count", params_.participant_count);
         info.addScalarBool("owns_finalization", owns_finalization);
         return info;
+    }
+
+    bool MoEExpertComputeStage::executeCPUSparseOverlayOneRowInTeam(IDeviceContext *ctx)
+    {
+        (void)ctx;
+        const int tid = omp_get_thread_num();
+        const int d_model = params_.d_model;
+        const int num_experts = params_.num_experts;
+        const int top_k = params_.top_k;
+        const int intermediate = params_.expert_intermediate;
+        CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan tid0_plan{};
+
+        auto build_native_plan = [&](const Q8_1Block *published_router_q8) -> bool
+        {
+            using Projection = CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
+            const size_t routes = static_cast<size_t>(retained_one_row_state_.num_active);
+            const size_t blocks = static_cast<size_t>(intermediate) / Q8_1Block::BLOCK_SIZE;
+            auto activation = CPUInvocationWorkspace::available<Q8_1Block>(
+                bound_workspace_, kCPUProjectionQ8);
+            if (!bound_workspace_ || activation.size() < routes * blocks)
+                return false;
+            std::array<Projection, 32> gate_up{};
+            std::array<Projection, 16> down{};
+            for (size_t route = 0; route < routes; ++route)
+            {
+                const int eid = retained_one_row_state_.expert_ids[route];
+                auto *ng = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeGateGemm(eid));
+                auto *nu = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeUpGemm(eid));
+                auto *nd = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeDownGemm(eid));
+                if (!ng || !nu || !nd)
+                    return false;
+                gate_up[2u * route] = {
+                    .kernel = ng,
+                    .input_q8 = published_router_q8,
+                    .output = scratch_gate_batch_[route]->mutable_data(),
+                    .rows = 1,
+                    .n = intermediate,
+                    .ldc = intermediate};
+                gate_up[2u * route + 1u] = {
+                    .kernel = nu,
+                    .input_q8 = published_router_q8,
+                    .output = scratch_up_batch_[route]->mutable_data(),
+                    .rows = 1,
+                    .n = intermediate,
+                    .ldc = intermediate};
+                down[route] = {
+                    .kernel = nd,
+                    .input_q8 = activation.data() + route * blocks,
+                    .output = retained_one_row_state_.down_ptrs[route],
+                    .rows = 1,
+                    .n = d_model,
+                    .ldc = d_model};
+            }
+            auto partials = CPUInvocationWorkspace::available<float>(
+                bound_workspace_, kCPUProjectionPartials);
+            if (!CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowPlan(
+                    tid0_plan,
+                    std::span(gate_up).first(2u * routes),
+                    std::span(down).first(routes),
+                    d_model,
+                    intermediate,
+                    std::max(1, omp_get_num_threads()),
+                    activeISALevel(),
+                    partials.size(),
+                    params_.swiglu_activation.operandLimit()))
+            {
+                return false;
+            }
+            retained_one_row_state_.down_act_blocks = routes * blocks;
+            retained_one_row_state_.plan_ptr = &tid0_plan;
+            return true;
+        };
+
+        if (tid == 0)
+        {
+            retained_one_row_state_ = {};
+            clearCompletedCPUActiveExpertView();
+
+            auto prepare_tid0 = [&]() -> bool
+            {
+                if (d_model <= 0 || intermediate <= 0 || num_experts <= 0 ||
+                    top_k <= 0 || top_k > 16 || top_k > num_experts ||
+                    (d_model % Q8_1Block::BLOCK_SIZE) != 0 ||
+                    (intermediate % Q8_1Block::BLOCK_SIZE) != 0 ||
+                    !params_.input || !params_.output ||
+                    !params_.routing_indices || !params_.routing_weights ||
+                    !cpu_grouped_backing_ ||
+                    static_cast<int>(scratch_gate_batch_.size()) < top_k ||
+                    static_cast<int>(scratch_up_batch_.size()) < top_k ||
+                    !scratch_out_)
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] Retained-team CPU M=1 MoE missing setup storage or invalid geometry (layer="
+                              << params_.layer_idx << ")");
+                    return false;
+                }
+
+                IMoEKernel *kernel = ensureMoEKernel();
+                auto *cpu_moe_kernel = dynamic_cast<CPUMoEKernel *>(kernel);
+                if (!kernel || !cpu_moe_kernel)
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] Retained-team CPU M=1 MoE requires CPUMoEKernel");
+                    return false;
+                }
+
+                float *cpu_canonical_rows = nullptr;
+                float *cpu_packed_records = nullptr;
+                TensorBase *const publication =
+                    params_.canonical_route_contributions
+                        ? params_.canonical_route_contributions
+                        : params_.output;
+                if (params_.canonical_route_contributions)
+                {
+                    cpu_canonical_rows = publication->mutable_data();
+                    if (!cpu_canonical_rows)
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] CPU decode lacks its canonical route publication");
+                        return false;
+                    }
+                }
+                const bool packed_canonical_records =
+                    params_.canonical_route_contributions &&
+                    params_.canonical_route_layout ==
+                        MoECanonicalRoutePublicationLayout::PackedIndexedRouteRows;
+                const bool host_packet_dense_canonical =
+                    params_.canonical_route_contributions &&
+                    params_.canonical_route_layout ==
+                        MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots &&
+                    sparse_overlay_binding_kind_ ==
+                        SparseOverlayBindingKind::HostPacketPublication;
+                if (packed_canonical_records)
+                {
+                    const size_t capacity = canonical_moe_route_record::recordCapacity(
+                        publication->numel(), d_model);
+                    if (capacity < static_cast<size_t>(top_k) ||
+                        !canonical_moe_route_record::writeRecordCount(
+                            cpu_canonical_rows, publication->numel(), 0u))
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] CPU decode packed route publication buffer is undersized");
+                        return false;
+                    }
+                    cpu_packed_records = cpu_canonical_rows;
+                }
+                else
+                {
+                    const size_t publication_rows =
+                        cpu_canonical_rows ? static_cast<size_t>(top_k) : 1u;
+                    const size_t publication_elements =
+                        publication_rows * static_cast<size_t>(d_model);
+                    if (cpu_canonical_rows && publication->numel() < publication_elements)
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] CPU decode dense canonical publication is undersized");
+                        return false;
+                    }
+                    if (!host_packet_dense_canonical)
+                        kernel->zeroBuffer(publication, publication_elements * sizeof(float));
+                }
+
+                const float *routing_idx_data = params_.routing_indices->data();
+                const float *routing_wt_data = params_.routing_weights->data();
+                float *output = params_.output->mutable_data();
+                if (!routing_idx_data || !routing_wt_data || !output)
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] Retained-team CPU M=1 MoE could not access host tensors");
+                    return false;
+                }
+
+                int routing_int_indices[16] = {};
+                bool compute_here[16] = {};
+                for (int k = 0; k < top_k; ++k)
+                {
+                    const float weight = routing_wt_data[k];
+                    if (!std::isfinite(weight))
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] Non-finite decode route weight at slot "
+                                  << k << " for layer " << params_.layer_idx);
+                        return false;
+                    }
+                    if (weight == 0.0f)
+                    {
+                        routing_int_indices[k] = -1;
+                        continue;
+                    }
+                    routing_int_indices[k] = static_cast<int>(routing_idx_data[k]);
+                    if (routing_int_indices[k] < 0 || routing_int_indices[k] >= num_experts)
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] Invalid routed expert id "
+                                  << routing_int_indices[k] << " at decode slot " << k);
+                        return false;
+                    }
+                }
+                if (params_.replica_set.num_replicated > 0)
+                {
+                    params_.replica_set.assignForToken(
+                        routing_int_indices,
+                        routing_wt_data,
+                        top_k,
+                        params_.my_socket_id,
+                        cpu_joint_invocation_layer_
+                            ? cpu_joint_invocation_layer_->resident_mask
+                            : params_.expert_mask,
+                        compute_here,
+                        params_.layer_idx);
+                }
+                else
+                {
+                    for (int k = 0; k < top_k; ++k)
+                        compute_here[k] = (routing_wt_data[k] != 0.0f) && activeExpertResident(routing_int_indices[k]);
+                }
+
+                if (!cpu_joint_invocation_layer_)
+                    ensureGemmEnginesCached();
+
+                int num_active = 0;
+                for (int k = 0; k < top_k; ++k)
+                {
+                    if (!compute_here[k])
+                        continue;
+                    const int eid = routing_int_indices[k];
+                    retained_one_row_state_.expert_ids[num_active] = eid;
+                    retained_one_row_state_.route_slots[num_active] = k;
+                    retained_one_row_state_.weights[num_active] = routing_wt_data[k];
+                    if (cpu_packed_records)
+                    {
+                        float *const record = canonical_moe_route_record::record(
+                            cpu_packed_records, static_cast<size_t>(num_active), d_model);
+                        if (!canonical_moe_route_record::writeFlatRouteSlot(
+                                record, d_model, static_cast<size_t>(k)))
+                        {
+                            LOG_ERROR("[MoEExpertComputeStage] CPU decode lost its original packed route slot");
+                            return false;
+                        }
+                        retained_one_row_state_.down_ptrs[num_active] = record;
+                    }
+                    else if (cpu_canonical_rows)
+                    {
+                        retained_one_row_state_.down_ptrs[num_active] =
+                            cpu_canonical_rows + static_cast<size_t>(k) * static_cast<size_t>(d_model);
+                    }
+                    else
+                    {
+                        if (static_cast<int>(scratch_down_batch_.size()) <= num_active ||
+                            !scratch_down_batch_[static_cast<size_t>(num_active)])
+                        {
+                            LOG_ERROR("[MoEExpertComputeStage] CPU decode exceeds its declared route output capacity");
+                            return false;
+                        }
+                        retained_one_row_state_.down_ptrs[num_active] =
+                            scratch_down_batch_[static_cast<size_t>(num_active)]->mutable_data();
+                    }
+                    ++num_active;
+                }
+
+                retained_one_row_state_.num_active = num_active;
+                retained_one_row_state_.has_canonical_rows = (cpu_canonical_rows != nullptr);
+                retained_one_row_state_.packed_records = cpu_packed_records;
+                retained_one_row_state_.output = output;
+                retained_one_row_state_.cpu_moe_kernel_ptr = cpu_moe_kernel;
+
+                if (num_active == 0)
+                {
+                    retained_one_row_state_.mode = 1;
+                    retained_one_row_state_.ok = true;
+                    return true;
+                }
+
+                const float *input_rows = params_.input->data();
+                if (!input_rows)
+                    return false;
+
+                const bool use_exact_q8_wire =
+                    sparse_overlay_binding_kind_ ==
+                        SparseOverlayBindingKind::HostPacketPublication &&
+                    sparse_overlay_cpu_hidden_exact_q8_;
+                if (params_.cpu_router_q8_input_publication ==
+                    CPURouterQ8InputPublicationPolicy::PublishTransportedRows)
+                {
+                    if (use_exact_q8_wire)
+                    {
+                        if (!cpu_moe_kernel->publishTransportedExactQ8RouterHidden(
+                                input_rows, /*rows=*/1, d_model))
+                        {
+                            LOG_ERROR("[MoEExpertComputeStage] CPU ExpertOverlay exact-Q8 publication failed (layer="
+                                      << params_.layer_idx << ")");
+                            return false;
+                        }
+                        if (PerfStatsCollector::isDomainEnabled("moe_overlay"))
+                        {
+                            PerfStatsCollector::addCounter(
+                                "moe_overlay",
+                                "cpu_transport_router_q8_publications",
+                                1.0,
+                                "decode",
+                                params_.device_id.toString(),
+                                {{"layer", std::to_string(params_.layer_idx)},
+                                 {"rows", "1"},
+                                 {"d_model", std::to_string(d_model)},
+                                 {"source", "compact_transport_serial_row_exact_q8"}});
+                        }
+                    }
+                    else
+                    {
+                        // publishTransportedRouterQ8Hidden uses OMP_SINGLE internally, so every thread invokes it.
+                        retained_one_row_state_.mode = 3;
+                        retained_one_row_state_.ok = true;
+                        return true;
+                    }
+                }
+                else if (use_exact_q8_wire)
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] ExactQ8 CPU dispatch wire requires PublishTransportedRows policy");
+                    return false;
+                }
+
+                const Q8_1Block *published_router_q8 =
+                    cpu_moe_kernel->publishedRouterQ8Hidden(input_rows, /*rows=*/1, d_model);
+                if (!published_router_q8 || !build_native_plan(published_router_q8))
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] Retained-team CPU M=1 MoE could not prepare native plan (layer="
+                              << params_.layer_idx << ")");
+                    return false;
+                }
+                retained_one_row_state_.mode = 2;
+                retained_one_row_state_.ok = true;
+                return true;
+            };
+
+            if (!prepare_tid0())
+            {
+                retained_one_row_state_.mode = 0;
+                retained_one_row_state_.ok = false;
+            }
+        }
+
+        cpu::retainedTeamBarrier();
+
+        if (retained_one_row_state_.mode == 3)
+        {
+            auto *cpu_moe_kernel = static_cast<CPUMoEKernel *>(retained_one_row_state_.cpu_moe_kernel_ptr);
+            const float *input_rows = params_.input->data();
+            const bool pub_ok = cpu_moe_kernel->publishTransportedRouterQ8Hidden(
+                input_rows, /*rows=*/1, d_model);
+            if (tid == 0)
+            {
+                if (!pub_ok)
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] CPU ExpertOverlay FP32-wire router Q8 publication failed (layer="
+                              << params_.layer_idx << ")");
+                    retained_one_row_state_.mode = 0;
+                    retained_one_row_state_.ok = false;
+                }
+                else
+                {
+                    if (PerfStatsCollector::isDomainEnabled("moe_overlay"))
+                    {
+                        PerfStatsCollector::addCounter(
+                            "moe_overlay",
+                            "cpu_transport_router_q8_publications",
+                            1.0,
+                            "decode",
+                            params_.device_id.toString(),
+                            {{"layer", std::to_string(params_.layer_idx)},
+                             {"rows", "1"},
+                             {"d_model", std::to_string(d_model)},
+                             {"source", "compact_transport_serial_row"}});
+                    }
+                    const Q8_1Block *published_router_q8 =
+                        cpu_moe_kernel->publishedRouterQ8Hidden(input_rows, /*rows=*/1, d_model);
+                    if (!published_router_q8 || !build_native_plan(published_router_q8))
+                    {
+                        LOG_ERROR("[MoEExpertComputeStage] Retained-team CPU M=1 MoE could not prepare native plan after Q8 publish (layer="
+                                  << params_.layer_idx << ")");
+                        retained_one_row_state_.mode = 0;
+                        retained_one_row_state_.ok = false;
+                    }
+                    else
+                    {
+                        retained_one_row_state_.mode = 2;
+                        retained_one_row_state_.ok = true;
+                    }
+                }
+            }
+            cpu::retainedTeamBarrier();
+        }
+
+        if (retained_one_row_state_.mode == 0)
+            return false;
+        if (retained_one_row_state_.mode == 1)
+            return retained_one_row_state_.ok;
+
+        const auto &ready_plan =
+            *static_cast<const CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan *>(
+                retained_one_row_state_.plan_ptr);
+        auto activation = CPUInvocationWorkspace::available<Q8_1Block>(
+            bound_workspace_, kCPUProjectionQ8).first(retained_one_row_state_.down_act_blocks);
+        auto partials = CPUInvocationWorkspace::available<float>(
+            bound_workspace_, kCPUProjectionPartials);
+        const bool exec_ok = CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
+            ready_plan, activation, partials.data(), partials.size());
+        cpu::retainedTeamBarrier();
+
+        if (!exec_ok)
+            return false;
+
+        if (tid == 0)
+        {
+            const int num_active = retained_one_row_state_.num_active;
+            if (!retained_one_row_state_.has_canonical_rows)
+            {
+                for (int i = 0; i < num_active; ++i)
+                {
+                    primitives::vec_axpy(
+                        retained_one_row_state_.output,
+                        retained_one_row_state_.down_ptrs[i],
+                        retained_one_row_state_.weights[i],
+                        d_model);
+                }
+            }
+            if (retained_one_row_state_.packed_records &&
+                !canonical_moe_route_record::writeRecordCount(
+                    retained_one_row_state_.packed_records,
+                    params_.canonical_route_contributions->numel(),
+                    static_cast<size_t>(num_active)))
+            {
+                LOG_ERROR("[MoEExpertComputeStage] CPU decode could not publish its packed route record count");
+                retained_one_row_state_.ok = false;
+            }
+            else
+            {
+                for (int i = 0; i < num_active; ++i)
+                {
+                    const int expert = retained_one_row_state_.expert_ids[i];
+                    auto pos = std::lower_bound(
+                        cpu_grouped_active_experts_.begin(),
+                        cpu_grouped_active_experts_.end(),
+                        expert);
+                    if (pos == cpu_grouped_active_experts_.end() || *pos != expert)
+                        cpu_grouped_active_experts_.insert(pos, expert);
+                }
+                if (retained_one_row_state_.has_canonical_rows &&
+                    PerfStatsCollector::isRecordFamilyEnabled("kernel", "cpu_moe_single_row_down_direct_publication"))
+                {
+                    PerfStatsCollector::addCounter(
+                        "kernel", "cpu_moe_single_row_down_direct_publication",
+                        static_cast<double>(num_active), "gemm", "cpu",
+                        {{"layout", retained_one_row_state_.packed_records ? "packed" : "dense"}});
+                }
+                if (PerfStatsCollector::isDomainEnabled("kernel"))
+                {
+                    PerfStatsCollector::addCounter(
+                        "kernel", "cpu_moe_decode_router_q8_reuse_calls",
+                        1.0, "moe", "cpu",
+                        {{"top_k", std::to_string(top_k)},
+                         {"active_experts", std::to_string(num_active)}});
+                }
+                retained_one_row_state_.ok = true;
+            }
+        }
+        cpu::retainedTeamBarrier();
+        return retained_one_row_state_.ok;
     }
 
 } // namespace llaminar2

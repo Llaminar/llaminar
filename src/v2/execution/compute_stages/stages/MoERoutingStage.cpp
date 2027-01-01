@@ -1121,8 +1121,12 @@ namespace llaminar2
          * invocation, and focused regression tests compare those rows against a
          * diagnostic serial oracle outside production execution.
          */
-        IMoEKernel *kernel = ensureMoEKernel();
-        cached_routing_ = MoERoutingResult{};
+        IMoEKernel *kernel = ::llaminar::v2::inLexicalWorkshare() && moe_kernel_
+                                 ? moe_kernel_
+                                 : ensureMoEKernel();
+        OMP_SINGLE([&]() {
+            cached_routing_ = MoERoutingResult{};
+        });
         if (!kernel->routeWithTensors(
                 full_input,
                 params_.gate_weights,
@@ -1135,8 +1139,10 @@ namespace llaminar2
                 full_output_weights,
                 cached_routing_))
         {
-            LOG_ERROR("[MoERoutingStage] Grouped CPU decode-equivalent verifier routing failed "
-                      "for layer " << params_.layer_idx);
+            OMP_SINGLE([&]() {
+                LOG_ERROR("[MoERoutingStage] Grouped CPU decode-equivalent verifier routing failed "
+                          "for layer " << params_.layer_idx);
+            });
             return false;
         }
 
@@ -1145,80 +1151,100 @@ namespace llaminar2
         if (cached_routing_.expert_indices.size() < expected_topk ||
             cached_routing_.expert_weights.size() < expected_topk)
         {
-            LOG_ERROR("[MoERoutingStage] Grouped CPU verifier routing produced incomplete "
-                      "top-k results for layer " << params_.layer_idx);
-            routing_indices_f32_.clear();
-            routing_weights_.clear();
-            router_logits_.clear();
-            invalidateDumpInfoCache();
+            OMP_SINGLE([&]() {
+                LOG_ERROR("[MoERoutingStage] Grouped CPU verifier routing produced incomplete "
+                          "top-k results for layer " << params_.layer_idx);
+                routing_indices_f32_.clear();
+                routing_weights_.clear();
+                router_logits_.clear();
+                invalidateDumpInfoCache();
+            });
             return false;
         }
 
-        if (!cached_routing_.router_logits.empty())
-            router_logits_ = std::move(cached_routing_.router_logits);
-        else
-            router_logits_.clear();
-        stashRoutingResults(cached_routing_.expert_indices,
-                            cached_routing_.expert_weights,
-                            seq_len,
-                            top_k);
+        bool published_ok = true;
+        auto finish_routing = [&]() -> bool {
+            if (!cached_routing_.router_logits.empty())
+                router_logits_ = std::move(cached_routing_.router_logits);
+            else
+                router_logits_.clear();
+            stashRoutingResults(cached_routing_.expert_indices,
+                                cached_routing_.expert_weights,
+                                seq_len,
+                                top_k);
 
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_decode_equivalent_verifier_prefill_runs",
-            1.0,
-            "verifier",
-            params_.device_id.toString(),
-            {{"stage", "router"},
-             {"route", "grouped_tensor"},
-             {"seq_len", std::to_string(seq_len)},
-             {"layer", std::to_string(params_.layer_idx)}});
-        if (params_.device_id.is_cpu() &&
-            params_.cpu_expert_storage_cache &&
-            params_.layer_idx >= 0 &&
-            params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx) &&
-            full_indices && full_output_weights)
-        {
-            const float *idx_data = full_indices->data();
-            const float *wt_data = full_output_weights->data();
-            if (idx_data && wt_data)
+            if (PerfStatsCollector::isDomainEnabled("mtp"))
             {
-                const int logical_rows =
-                    params_.host_logical_row_count > 0
-                        ? std::min(params_.host_logical_row_count, seq_len)
-                        : seq_len;
-                const std::size_t max_wave =
-                    params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx);
-                std::vector<int> wave_experts;
-                wave_experts.reserve(std::min<std::size_t>(
-                    max_wave, static_cast<std::size_t>(logical_rows) * static_cast<std::size_t>(top_k)));
-                for (int r = 0; r < logical_rows && wave_experts.size() < max_wave; ++r)
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "moe_decode_equivalent_verifier_prefill_runs",
+                    1.0,
+                    "verifier",
+                    params_.device_id.toString(),
+                    {{"stage", "router"},
+                     {"route", "grouped_tensor"},
+                     {"seq_len", std::to_string(seq_len)},
+                     {"layer", std::to_string(params_.layer_idx)}});
+            }
+            if (params_.device_id.is_cpu() &&
+                params_.cpu_expert_storage_cache &&
+                params_.layer_idx >= 0 &&
+                params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx) &&
+                full_indices && full_output_weights)
+            {
+                const float *idx_data = full_indices->data();
+                const float *wt_data = full_output_weights->data();
+                if (idx_data && wt_data)
                 {
-                    for (int k = 0; k < top_k && wave_experts.size() < max_wave; ++k)
+                    const int logical_rows =
+                        params_.host_logical_row_count > 0
+                            ? std::min(params_.host_logical_row_count, seq_len)
+                            : seq_len;
+                    const std::size_t max_wave =
+                        params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx);
+                    std::vector<int> wave_experts;
+                    wave_experts.reserve(std::min<std::size_t>(
+                        max_wave, static_cast<std::size_t>(logical_rows) * static_cast<std::size_t>(top_k)));
+                    for (int r = 0; r < logical_rows && wave_experts.size() < max_wave; ++r)
                     {
-                        const std::size_t slot =
-                            static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k) +
-                            static_cast<std::size_t>(k);
-                        if (wt_data[slot] == 0.0f)
-                            continue;
-                        const int eid = static_cast<int>(idx_data[slot]);
-                        if (eid < 0 || eid >= num_experts)
-                            continue;
-                        if (std::find(wave_experts.begin(), wave_experts.end(), eid) == wave_experts.end())
-                            wave_experts.push_back(eid);
+                        for (int k = 0; k < top_k && wave_experts.size() < max_wave; ++k)
+                        {
+                            const std::size_t slot =
+                                static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k) +
+                                static_cast<std::size_t>(k);
+                            if (wt_data[slot] == 0.0f)
+                                continue;
+                            const int eid = static_cast<int>(idx_data[slot]);
+                            if (eid < 0 || eid >= num_experts)
+                                continue;
+                            if (std::find(wave_experts.begin(), wave_experts.end(), eid) == wave_experts.end())
+                                wave_experts.push_back(eid);
+                        }
+                    }
+                    if (!wave_experts.empty())
+                    {
+                        params_.cpu_expert_storage_cache->prefetchExact(params_.layer_idx, wave_experts);
                     }
                 }
-                if (!wave_experts.empty())
-                {
-                    params_.cpu_expert_storage_cache->prefetchExact(params_.layer_idx, wave_experts);
-                }
+            }
+
+            // Every executed candidate costs service, even when MTP later rejects
+            // it. Preserve one whole invocation; request groups are concurrent work,
+            // not serial samples. Accepted KV/GDN/token publication is independent.
+            return publishCPURoutingEvidence();
+        };
+        if (::llaminar::v2::inLexicalWorkshare())
+        {
+#pragma omp single copyprivate(published_ok)
+            {
+                published_ok = finish_routing();
             }
         }
-
-        // Every executed candidate costs service, even when MTP later rejects
-        // it. Preserve one whole invocation; request groups are concurrent work,
-        // not serial samples. Accepted KV/GDN/token publication is independent.
-        return publishCPURoutingEvidence();
+        else
+        {
+            published_ok = finish_routing();
+        }
+        return published_ok;
     }
 
     bool MoERoutingStage::prepareGroupedVerifierHistogramProducer(

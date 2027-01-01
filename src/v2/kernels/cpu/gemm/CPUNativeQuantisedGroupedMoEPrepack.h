@@ -134,12 +134,15 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
         AlignedPrepackVec<float> f0;
         AlignedPrepackVec<float> f1;
         AlignedPrepackVec<std::array<float, 4>> qf;
+        AlignedPrepackVec<uint8_t> tile_safe;
 
-        bool ensure(size_t total_tile_blocks, const GroupedPrepackSpec512 &spec) noexcept
+        bool ensure(size_t total_tile_blocks, const GroupedPrepackSpec512 &spec, size_t total_tiles = 0) noexcept
         {
             if (total_tile_blocks == 0)
                 return true;
             if (!a_q8.ensure(total_tile_blocks * 48u) || !sa.ensure(total_tile_blocks * 6u))
+                return false;
+            if (total_tiles > 0 && !tile_safe.ensure(total_tiles))
                 return false;
             if (spec.ss_center != 0 && !bias0.ensure(total_tile_blocks * 6u))
                 return false;
@@ -163,7 +166,8 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             const float *const *scale_ptrs,
             int rows,
             int k_blocks,
-            const GroupedPrepackSpec512 &spec) noexcept
+            const GroupedPrepackSpec512 &spec,
+            size_t tile_offset = 0) noexcept
         {
             const int nt = (rows + 5) / 6;
             for (int t = 0; t < nt; ++t)
@@ -171,7 +175,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 const int r0 = t * 6;
                 const int tr = std::min(6, rows - r0);
                 const size_t db = blk_offset + static_cast<size_t>(t) * static_cast<size_t>(k_blocks);
-                codebook_panels::packAVX512IndexedTile(
+                const bool safe = codebook_panels::packAVX512IndexedTile(
                     row_ptrs + r0,
                     low_ptrs ? (low_ptrs + r0) : nullptr,
                     scale_ptrs ? (scale_ptrs + r0) : nullptr,
@@ -186,6 +190,8 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                     spec.need_f01 ? (f0.data() + db * 6u) : nullptr,
                     spec.need_f01 ? (f1.data() + db * 6u) : nullptr,
                     spec.need_qf ? (qf.data() + db * 6u) : nullptr);
+                if (tile_safe.data())
+                    tile_safe.data()[tile_offset + static_cast<size_t>(t)] = safe ? 1u : 0u;
             }
         }
 
@@ -197,7 +203,8 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             int m_tile,
             int k_blocks,
             size_t src_row_stride,
-            const GroupedPrepackSpec512 &spec) noexcept
+            const GroupedPrepackSpec512 &spec,
+            size_t tile_index = 0) noexcept
         {
             const Q8_1Block *q8_p[6];
             const int16_t *low_p[6];
@@ -209,7 +216,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 low_p[r] = src_low ? (src_low + ro) : nullptr;
                 dr_p[r] = src_dr ? (src_dr + ro) : nullptr;
             }
-            codebook_panels::packAVX512IndexedTile(
+            const bool safe = codebook_panels::packAVX512IndexedTile(
                 q8_p, src_low ? low_p : nullptr, src_dr ? dr_p : nullptr,
                 m_tile, k_blocks, spec.ss_center, spec.ds_center, spec.use_q5_sum,
                 a_q8.data() + blk_offset * 48u,
@@ -222,11 +229,13 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 spec.need_f01 ? (f0.data() + blk_offset * 6u) : nullptr,
                 spec.need_f01 ? (f1.data() + blk_offset * 6u) : nullptr,
                 spec.need_qf ? (qf.data() + blk_offset * 6u) : nullptr);
+            if (tile_safe.data())
+                tile_safe.data()[tile_index] = safe ? 1u : 0u;
         }
 
         [[nodiscard]] codebook_panels::PrepackedAVX512InputView sliceView(
             size_t blk_offset, int rows, int k_blocks, const GroupedPrepackSpec512 &spec,
-            int row_tile_offset = 0) const noexcept
+            int row_tile_offset = 0, size_t tile_offset = 0) const noexcept
         {
             return codebook_panels::PrepackedAVX512InputView{
                 a_q8.data() + blk_offset * 48u,
@@ -239,7 +248,8 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 spec.need_f01 ? (f0.data() + blk_offset * 6u) : nullptr,
                 spec.need_f01 ? (f1.data() + blk_offset * 6u) : nullptr,
                 spec.need_qf ? (qf.data() + blk_offset * 6u) : nullptr,
-                rows, k_blocks, row_tile_offset, spec.ss_center, spec.ds_center, spec.use_q5_sum
+                rows, k_blocks, row_tile_offset, spec.ss_center, spec.ds_center, spec.use_q5_sum,
+                tile_safe.data() ? (tile_safe.data() + tile_offset) : nullptr
             };
         }
     };
@@ -249,6 +259,8 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
     struct GroupedPrepackSpecAVX2
     {
         bool eligible = false;
+        bool need_a_q8 = false;
+        bool need_a_i16 = false;
         int ss_center = 0;
         int ds_center = 0;
         bool use_q5_sum = false;
@@ -257,10 +269,21 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
         bool need_f01 = false;
         bool need_qf = false;
 
-        void absorb(const CPUNativeQuantisedPackedWeights &w) noexcept
+        void absorb(const CPUNativeQuantisedPackedWeights &w, int rows = 12) noexcept
         {
+            if (codebook_panels_avx2::classifyCodebookPanelAVX2(w) ==
+                codebook_panels_avx2::PanelCodebookKindAVX2::Q8_Direct)
+            {
+                if (rows >= 12)
+                {
+                    need_a_i16 = true;
+                    eligible = true;
+                }
+                return;
+            }
             if (codebook_panels_avx2::codebookPanelIsNibbleSplitAVX2(w))
                 return;
+            need_a_q8 = true;
             const bool ds = codebook_panels_avx2::codebookPanelIsDualScaleAVX2(w);
             const int ctr = codebook_panels_avx2::codebookPanelCenterAVX2(w);
             if (ctr != 0)
@@ -287,6 +310,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
     struct AVX2PrepackBuffer
     {
         AlignedPrepackVec<int32_t> a_q8;
+        AlignedPrepackVec<int32_t> a_i16;
         AlignedPrepackVec<float> sa;
         AlignedPrepackVec<int32_t> bias0;
         AlignedPrepackVec<int32_t> ds_bias0;
@@ -296,12 +320,17 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
         AlignedPrepackVec<float> f0;
         AlignedPrepackVec<float> f1;
         AlignedPrepackVec<std::array<float, 4>> qf;
+        AlignedPrepackVec<uint16_t> blk_flags;
 
         bool ensure(size_t total_tile_blocks, const GroupedPrepackSpecAVX2 &spec) noexcept
         {
             if (total_tile_blocks == 0)
                 return true;
-            if (!a_q8.ensure(total_tile_blocks * 32u) || !sa.ensure(total_tile_blocks * 4u))
+            if (spec.need_a_q8 && !a_q8.ensure(total_tile_blocks * 32u))
+                return false;
+            if (spec.need_a_i16 && !a_i16.ensure(total_tile_blocks * 64u))
+                return false;
+            if (!sa.ensure(total_tile_blocks * 4u) || !blk_flags.ensure(total_tile_blocks))
                 return false;
             if (spec.ss_center != 0 && !bias0.ensure(total_tile_blocks * 4u))
                 return false;
@@ -338,7 +367,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                     low_ptrs ? (low_ptrs + r0) : nullptr,
                     scale_ptrs ? (scale_ptrs + r0) : nullptr,
                     tr, k_blocks, spec.ss_center, spec.ds_center, spec.use_q5_sum,
-                    a_q8.data() + db * 32u,
+                    spec.need_a_q8 ? (a_q8.data() + db * 32u) : nullptr,
                     sa.data() + db * 4u,
                     (spec.ss_center != 0) ? (bias0.data() + db * 4u) : nullptr,
                     (spec.ds_center != 0) ? (ds_bias0.data() + db * 4u) : nullptr,
@@ -347,7 +376,9 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                     spec.need_sf ? (sf.data() + db * 4u) : nullptr,
                     spec.need_f01 ? (f0.data() + db * 4u) : nullptr,
                     spec.need_f01 ? (f1.data() + db * 4u) : nullptr,
-                    spec.need_qf ? (qf.data() + db * 4u) : nullptr);
+                    spec.need_qf ? (qf.data() + db * 4u) : nullptr,
+                    spec.need_a_i16 ? (a_i16.data() + db * 64u) : nullptr,
+                    blk_flags.data() + db);
             }
         }
 
@@ -374,24 +405,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             codebook_panels_avx2::packAVX2IndexedTile(
                 q8_p, src_low ? low_p : nullptr, src_dr ? dr_p : nullptr,
                 m_tile, k_blocks, spec.ss_center, spec.ds_center, spec.use_q5_sum,
-                a_q8.data() + blk_offset * 32u,
-                sa.data() + blk_offset * 4u,
-                (spec.ss_center != 0) ? (bias0.data() + blk_offset * 4u) : nullptr,
-                (spec.ds_center != 0) ? (ds_bias0.data() + blk_offset * 4u) : nullptr,
-                (spec.ds_center != 0) ? (ds_bias1.data() + blk_offset * 4u) : nullptr,
-                spec.need_ssa ? (ssa.data() + blk_offset * 4u) : nullptr,
-                spec.need_sf ? (sf.data() + blk_offset * 4u) : nullptr,
-                spec.need_f01 ? (f0.data() + blk_offset * 4u) : nullptr,
-                spec.need_f01 ? (f1.data() + blk_offset * 4u) : nullptr,
-                spec.need_qf ? (qf.data() + blk_offset * 4u) : nullptr);
-        }
-
-        [[nodiscard]] codebook_panels_avx2::PrepackedAVX2InputView sliceView(
-            size_t blk_offset, int rows, int k_blocks, const GroupedPrepackSpecAVX2 &spec,
-            int row_tile_offset = 0) const noexcept
-        {
-            return codebook_panels_avx2::PrepackedAVX2InputView{
-                a_q8.data() + blk_offset * 32u,
+                spec.need_a_q8 ? (a_q8.data() + blk_offset * 32u) : nullptr,
                 sa.data() + blk_offset * 4u,
                 (spec.ss_center != 0) ? (bias0.data() + blk_offset * 4u) : nullptr,
                 (spec.ds_center != 0) ? (ds_bias0.data() + blk_offset * 4u) : nullptr,
@@ -401,6 +415,27 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 spec.need_f01 ? (f0.data() + blk_offset * 4u) : nullptr,
                 spec.need_f01 ? (f1.data() + blk_offset * 4u) : nullptr,
                 spec.need_qf ? (qf.data() + blk_offset * 4u) : nullptr,
+                spec.need_a_i16 ? (a_i16.data() + blk_offset * 64u) : nullptr,
+                blk_flags.data() + blk_offset);
+        }
+
+        [[nodiscard]] codebook_panels_avx2::PrepackedAVX2InputView sliceView(
+            size_t blk_offset, int rows, int k_blocks, const GroupedPrepackSpecAVX2 &spec,
+            int row_tile_offset = 0) const noexcept
+        {
+            return codebook_panels_avx2::PrepackedAVX2InputView{
+                spec.need_a_q8 ? (a_q8.data() + blk_offset * 32u) : nullptr,
+                sa.data() + blk_offset * 4u,
+                (spec.ss_center != 0) ? (bias0.data() + blk_offset * 4u) : nullptr,
+                (spec.ds_center != 0) ? (ds_bias0.data() + blk_offset * 4u) : nullptr,
+                (spec.ds_center != 0) ? (ds_bias1.data() + blk_offset * 4u) : nullptr,
+                spec.need_ssa ? (ssa.data() + blk_offset * 4u) : nullptr,
+                spec.need_sf ? (sf.data() + blk_offset * 4u) : nullptr,
+                spec.need_f01 ? (f0.data() + blk_offset * 4u) : nullptr,
+                spec.need_f01 ? (f1.data() + blk_offset * 4u) : nullptr,
+                spec.need_qf ? (qf.data() + blk_offset * 4u) : nullptr,
+                spec.need_a_i16 ? (a_i16.data() + blk_offset * 64u) : nullptr,
+                blk_flags.data() + blk_offset,
                 rows, k_blocks, row_tile_offset, spec.ss_center, spec.ds_center, spec.use_q5_sum
             };
         }
@@ -448,7 +483,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (isa >= ISALevel::AVX512 && rows >= 6 && (!w0_amx || !w1_amx))
+            if (isa >= ISALevel::AVX512 && rows >= 3 && (!w0_amx || !w1_amx))
             {
                 GroupedPrepackSpec512 spec{};
                 if (!w0_amx && w0 && codebook_panels::supportsCodebookPanelAVX512(*w0) &&
@@ -459,26 +494,27 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                     spec.absorb(*w1);
                 if (spec.eligible)
                 {
-                    const size_t nblk = static_cast<size_t>((rows + 5) / 6) * static_cast<size_t>(k_blocks);
-                    if (avx512_buf.ensure(nblk, spec))
+                    const size_t nt = static_cast<size_t>((rows + 5) / 6);
+                    const size_t nblk = nt * static_cast<size_t>(k_blocks);
+                    if (avx512_buf.ensure(nblk, spec, nt))
                     {
-                        avx512_buf.packIndexedAt(0u, row_ptrs, low_ptrs, scale_ptrs, rows, k_blocks, spec);
-                        storage.avx512 = avx512_buf.sliceView(0u, rows, k_blocks, spec);
+                        avx512_buf.packIndexedAt(0u, row_ptrs, low_ptrs, scale_ptrs, rows, k_blocks, spec, 0u);
+                        storage.avx512 = avx512_buf.sliceView(0u, rows, k_blocks, spec, 0, 0u);
                         views.avx512 = &storage.avx512;
                     }
                 }
             }
 #endif
 #if defined(__AVX2__)
-            if (isa == ISALevel::AVX2 && rows >= 4)
+            if (isa == ISALevel::AVX2 && rows >= 3)
             {
                 GroupedPrepackSpecAVX2 spec{};
                 if (w0 && codebook_panels_avx2::supportsCodebookPanelAVX2(*w0) &&
                     rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*w0))
-                    spec.absorb(*w0);
+                    spec.absorb(*w0, rows);
                 if (w1 && codebook_panels_avx2::supportsCodebookPanelAVX2(*w1) &&
                     rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*w1))
-                    spec.absorb(*w1);
+                    spec.absorb(*w1, rows);
                 if (spec.eligible)
                 {
                     const size_t nblk = static_cast<size_t>((rows + 3) >> 2) * static_cast<size_t>(k_blocks);
@@ -521,7 +557,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (isa >= ISALevel::AVX512 && rows >= 6 &&
+            if (isa >= ISALevel::AVX512 && rows >= 3 &&
                 codebook_panels::supportsCodebookPanelAVX512(*w) &&
                 rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(*w))
             {
@@ -529,11 +565,12 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 spec.absorb(*w);
                 if (spec.eligible)
                 {
-                    const size_t nblk = static_cast<size_t>((rows + 5) / 6) * static_cast<size_t>(k_blocks);
-                    if (avx512_buf.ensure(nblk, spec))
+                    const size_t nt = static_cast<size_t>((rows + 5) / 6);
+                    const size_t nblk = nt * static_cast<size_t>(k_blocks);
+                    if (avx512_buf.ensure(nblk, spec, nt))
                     {
-                        avx512_buf.packIndexedAt(0u, row_ptrs, low_ptrs, scale_ptrs, rows, k_blocks, spec);
-                        storage.avx512 = avx512_buf.sliceView(0u, rows, k_blocks, spec);
+                        avx512_buf.packIndexedAt(0u, row_ptrs, low_ptrs, scale_ptrs, rows, k_blocks, spec, 0u);
+                        storage.avx512 = avx512_buf.sliceView(0u, rows, k_blocks, spec, 0, 0u);
                         views.avx512 = &storage.avx512;
                     }
                 }
@@ -541,12 +578,12 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             }
 #endif
 #if defined(__AVX2__)
-            if (isa == ISALevel::AVX2 && rows >= 4 &&
+            if (isa == ISALevel::AVX2 && rows >= 3 &&
                 codebook_panels_avx2::supportsCodebookPanelAVX2(*w) &&
                 rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*w))
             {
                 GroupedPrepackSpecAVX2 spec{};
-                spec.absorb(*w);
+                spec.absorb(*w, rows);
                 if (spec.eligible)
                 {
                     const size_t nblk = static_cast<size_t>((rows + 3) >> 2) * static_cast<size_t>(k_blocks);
@@ -599,7 +636,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (isa >= ISALevel::AVX512 && rows >= 6)
+            if (isa >= ISALevel::AVX512 && rows >= 3)
             {
                 GroupedPrepackSpec512 spec{};
                 for (int p = 0; p < num_projs; ++p)
@@ -617,18 +654,19 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 }
                 if (spec.eligible)
                 {
-                    const size_t nblk = static_cast<size_t>((rows + 5) / 6) * static_cast<size_t>(k_blocks);
-                    if (avx512_buf.ensure(nblk, spec))
+                    const size_t nt = static_cast<size_t>((rows + 5) / 6);
+                    const size_t nblk = nt * static_cast<size_t>(k_blocks);
+                    if (avx512_buf.ensure(nblk, spec, nt))
                     {
-                        avx512_buf.packIndexedAt(0u, row_ptrs, nullptr, nullptr, rows, k_blocks, spec);
-                        storage.avx512 = avx512_buf.sliceView(0u, rows, k_blocks, spec);
+                        avx512_buf.packIndexedAt(0u, row_ptrs, nullptr, nullptr, rows, k_blocks, spec, 0u);
+                        storage.avx512 = avx512_buf.sliceView(0u, rows, k_blocks, spec, 0, 0u);
                         views.avx512 = &storage.avx512;
                     }
                 }
             }
 #endif
 #if defined(__AVX2__)
-            if (isa == ISALevel::AVX2 && rows >= 4)
+            if (isa == ISALevel::AVX2 && rows >= 3)
             {
                 GroupedPrepackSpecAVX2 spec{};
                 for (int p = 0; p < num_projs; ++p)
@@ -636,7 +674,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                     const auto *w = packed_ptrs[p];
                     if (w && codebook_panels_avx2::supportsCodebookPanelAVX2(*w) &&
                         rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*w))
-                        spec.absorb(*w);
+                        spec.absorb(*w, rows);
                 }
                 if (spec.eligible)
                 {
@@ -678,6 +716,8 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         size_t gu_512_blk_off = 0;
         size_t dn_512_blk_off = 0;
+        size_t gu_512_tile_off = 0;
+        size_t dn_512_tile_off = 0;
         GroupedPrepackSpec512 gu_512_spec{};
         GroupedPrepackSpec512 dn_512_spec{};
 #endif
@@ -705,6 +745,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         AVX512PrepackBuffer gu_512_buf, dn_512_buf;
         size_t gu_512_total_blk = 0, dn_512_total_blk = 0;
+        size_t gu_512_total_tiles = 0, dn_512_total_tiles = 0;
         GroupedPrepackSpec512 gu_512_all{}, dn_512_all{};
 #endif
 #if defined(__AVX2__)
@@ -724,6 +765,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
 #endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
             gu_512_total_blk = 0; dn_512_total_blk = 0;
+            gu_512_total_tiles = 0; dn_512_total_tiles = 0;
             gu_512_all = {}; dn_512_all = {};
 #endif
 #if defined(__AVX2__)
@@ -781,7 +823,7 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (isa >= ISALevel::AVX512 && sr >= 6)
+            if (isa >= ISALevel::AVX512 && sr >= 3)
             {
                 const size_t nt6 = static_cast<size_t>((sr + 5) / 6);
                 if (!g_amx && g_w && codebook_panels::supportsCodebookPanelAVX512(*g_w) &&
@@ -793,7 +835,9 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 if (hm.gu_512_spec.eligible)
                 {
                     hm.gu_512_blk_off = gu_512_total_blk;
+                    hm.gu_512_tile_off = gu_512_total_tiles;
                     gu_512_total_blk += nt6 * static_cast<size_t>(hm.gu_k_blocks);
+                    gu_512_total_tiles += nt6;
                     any_gu_pre = true;
                     gu_512_all.eligible = true;
                     if (hm.gu_512_spec.ss_center != 0) gu_512_all.ss_center = 1;
@@ -810,7 +854,9 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                     if (hm.dn_512_spec.eligible)
                     {
                         hm.dn_512_blk_off = dn_512_total_blk;
+                        hm.dn_512_tile_off = dn_512_total_tiles;
                         dn_512_total_blk += nt6 * static_cast<size_t>(hm.dn_k_blocks);
+                        dn_512_total_tiles += nt6;
                         dn_512_all.eligible = true;
                         if (hm.dn_512_spec.ss_center != 0) dn_512_all.ss_center = 1;
                         if (hm.dn_512_spec.ds_center != 0) dn_512_all.ds_center = 1;
@@ -823,21 +869,23 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             }
 #endif
 #if defined(__AVX2__)
-            if (isa == ISALevel::AVX2 && sr >= 4)
+            if (isa == ISALevel::AVX2 && sr >= 3)
             {
                 const size_t nt4 = static_cast<size_t>((sr + 3) >> 2);
                 if (g_w && codebook_panels_avx2::supportsCodebookPanelAVX2(*g_w) &&
                     sr >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*g_w))
-                    hm.gu_avx2_spec.absorb(*g_w);
+                    hm.gu_avx2_spec.absorb(*g_w, sr);
                 if (u_w && codebook_panels_avx2::supportsCodebookPanelAVX2(*u_w) &&
                     sr >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*u_w))
-                    hm.gu_avx2_spec.absorb(*u_w);
+                    hm.gu_avx2_spec.absorb(*u_w, sr);
                 if (hm.gu_avx2_spec.eligible)
                 {
                     hm.gu_avx2_blk_off = gu_avx2_total_blk;
                     gu_avx2_total_blk += nt4 * static_cast<size_t>(hm.gu_k_blocks);
                     any_gu_pre = true;
                     gu_avx2_all.eligible = true;
+                    gu_avx2_all.need_a_q8 |= hm.gu_avx2_spec.need_a_q8;
+                    gu_avx2_all.need_a_i16 |= hm.gu_avx2_spec.need_a_i16;
                     if (hm.gu_avx2_spec.ss_center != 0) gu_avx2_all.ss_center = 1;
                     if (hm.gu_avx2_spec.ds_center != 0) gu_avx2_all.ds_center = 1;
                     gu_avx2_all.need_ssa |= hm.gu_avx2_spec.need_ssa;
@@ -848,12 +896,14 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                 if (d_w && codebook_panels_avx2::supportsCodebookPanelAVX2(*d_w) &&
                     sr >= codebook_panels_avx2::codebookPanelMinRowsAVX2(*d_w))
                 {
-                    hm.dn_avx2_spec.absorb(*d_w);
+                    hm.dn_avx2_spec.absorb(*d_w, sr);
                     if (hm.dn_avx2_spec.eligible)
                     {
                         hm.dn_avx2_blk_off = dn_avx2_total_blk;
                         dn_avx2_total_blk += nt4 * static_cast<size_t>(hm.dn_k_blocks);
                         dn_avx2_all.eligible = true;
+                        dn_avx2_all.need_a_q8 |= hm.dn_avx2_spec.need_a_q8;
+                        dn_avx2_all.need_a_i16 |= hm.dn_avx2_spec.need_a_i16;
                         if (hm.dn_avx2_spec.ss_center != 0) dn_avx2_all.ss_center = 1;
                         if (hm.dn_avx2_spec.ds_center != 0) dn_avx2_all.ds_center = 1;
                         dn_avx2_all.need_ssa |= hm.dn_avx2_spec.need_ssa;
@@ -877,8 +927,8 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             if (any_dn_amx) dn_amx_buf.ensure(dn_amx_total_blk, any_dn_amx_sum, any_dn_amx_low, any_dn_amx_qsums);
 #endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (gu_512_all.eligible && !gu_512_buf.ensure(gu_512_total_blk, gu_512_all)) gu_512_all.eligible = false;
-            if (dn_512_all.eligible && !dn_512_buf.ensure(dn_512_total_blk, dn_512_all)) dn_512_all.eligible = false;
+            if (gu_512_all.eligible && !gu_512_buf.ensure(gu_512_total_blk, gu_512_all, gu_512_total_tiles)) gu_512_all.eligible = false;
+            if (dn_512_all.eligible && !dn_512_buf.ensure(dn_512_total_blk, dn_512_all, dn_512_total_tiles)) dn_512_all.eligible = false;
 #endif
 #if defined(__AVX2__)
             if (gu_avx2_all.eligible && !gu_avx2_buf.ensure(gu_avx2_total_blk, gu_avx2_all)) gu_avx2_all.eligible = false;
@@ -916,8 +966,8 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
             if (gu_512_all.eligible && hm.gu_512_spec.eligible)
             {
                 gu_512_buf.packIndexedAt(
-                    hm.gu_512_blk_off, rows_p, lows_p, scales_p, hm.strip_rows, hm.gu_k_blocks, hm.gu_512_spec);
-                dst_v.avx512 = gu_512_buf.sliceView(hm.gu_512_blk_off, hm.strip_rows, hm.gu_k_blocks, hm.gu_512_spec);
+                    hm.gu_512_blk_off, rows_p, lows_p, scales_p, hm.strip_rows, hm.gu_k_blocks, hm.gu_512_spec, hm.gu_512_tile_off);
+                dst_v.avx512 = gu_512_buf.sliceView(hm.gu_512_blk_off, hm.strip_rows, hm.gu_k_blocks, hm.gu_512_spec, 0, hm.gu_512_tile_off);
             }
 #endif
 #if defined(__AVX2__)
@@ -987,9 +1037,10 @@ namespace llaminar2::cpu::native_quantised::grouped_moe_prepack
                     const size_t db = hm.dn_512_blk_off + static_cast<size_t>(t) * static_cast<size_t>(hm.dn_k_blocks);
                     dn_512_buf.packContiguousTileAt(
                         db, swiglu_base + src_off, low_base ? (low_base + src_off) : nullptr,
-                        scale_base ? (scale_base + src_off) : nullptr, tr, hm.dn_k_blocks, row_stride, hm.dn_512_spec);
+                        scale_base ? (scale_base + src_off) : nullptr, tr, hm.dn_k_blocks, row_stride, hm.dn_512_spec,
+                        hm.dn_512_tile_off + static_cast<size_t>(t));
                 }
-                dst_v.avx512 = dn_512_buf.sliceView(hm.dn_512_blk_off, hm.strip_rows, hm.dn_k_blocks, hm.dn_512_spec);
+                dst_v.avx512 = dn_512_buf.sliceView(hm.dn_512_blk_off, hm.strip_rows, hm.dn_k_blocks, hm.dn_512_spec, 0, hm.dn_512_tile_off);
             }
 #endif
 #if defined(__AVX2__)

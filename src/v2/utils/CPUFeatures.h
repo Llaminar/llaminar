@@ -124,8 +124,9 @@ namespace llaminar2
 #endif
 
 #if LLAMINAR_COMPILED_WITH_AMX && \
-    (!LLAMINAR_COMPILED_WITH_AVX512 || !defined(__AMX_TILE__) || !defined(__AMX_INT8__) || !defined(__AMX_BF16__))
-#error "Declared AMX envelope requires AVX512 plus AMX-TILE, AMX-INT8 and AMX-BF16"
+    (!LLAMINAR_COMPILED_WITH_AVX512 || !defined(__AVX512VBMI__) || !defined(__AVX512BITALG__) || \
+     !defined(__AMX_TILE__) || !defined(__AMX_INT8__) || !defined(__AMX_BF16__))
+#error "Declared AMX envelope requires AVX512, AVX512VBMI, AVX512BITALG plus AMX-TILE, AMX-INT8 and AMX-BF16"
 #endif
 #if !LLAMINAR_COMPILED_WITH_AMX && (defined(__AMX_TILE__) || defined(__AMX_INT8__) || defined(__AMX_BF16__))
 #error "Compiler enables AMX outside the declared AMX envelope"

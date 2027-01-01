@@ -1795,6 +1795,94 @@ namespace llaminar2
              * normalization then retain their serial per-row operation order. The
              * schedule changes ownership only; it cannot change any row's bytes.
              */
+            // DeepSeek-V4 hash-routed layers select experts deterministically from token_ids
+            // via hash_table[token * top_k + k]; the other (num_experts - top_k) logits are
+            // never read (unless an image token uses image_bias or stage_dump snapshots logits).
+            // Evaluate ONLY the top_k hashed expert rows with the exact 0-ULP per-row dot
+            // kernel across all 3 CPU router formats (BF16, FP32, FP16 — 42.7x fewer FLOPs &
+            // DRAM reads for E=256, top_k=6, bit-identical!).
+            const bool can_hash_shortcircuit =
+                !router_scoring_.isSoftmax() &&
+                router_scoring_.hash_table != nullptr &&
+                router_scoring_.token_ids != nullptr &&
+                top_k <= 16 &&
+                (gate_type == TensorType::BF16 ||
+                 gate_type == TensorType::FP32 ||
+                 gate_type == TensorType::FP16) &&
+                !debugEnv().stage_dump.enabled &&
+                [&]() -> bool {
+                    if (!router_scoring_.image_bias)
+                        return true;
+                    for (int r = 0; r < seq_len; ++r)
+                        if (router_scoring_.isImageToken(router_scoring_.token_ids[r]))
+                            return false;
+                    return true;
+                }();
+            if (can_hash_shortcircuit)
+            {
+                const ISALevel isa = activeISALevel();
+                const float *const gate_fp32 =
+                    (gate_type == TensorType::FP32) ? static_cast<const float *>(gate_weights) : nullptr;
+                auto eval_hash_dot = [&](const float *hidden_row, int expert) noexcept -> float {
+                    if (gate_type == TensorType::BF16)
+                        return gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
+                            hidden_row, gate_weights, static_cast<size_t>(expert) * d_model, d_model, isa);
+                    if (gate_type == TensorType::FP16)
+                        return gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16, true>(
+                            hidden_row, gate_weights, static_cast<size_t>(expert) * d_model, d_model, isa);
+                    return primitives::vec_dot(gate_fp32 + static_cast<size_t>(expert) * d_model, hidden_row, d_model);
+                };
+                if (seq_len == 1 && top_k > 1)
+                {
+                    // Single-row decode: parallelize across the top_k expert dots inside the team.
+                    const int token = router_scoring_.token_ids[0];
+                    const float *const hidden_row = hidden;
+#pragma omp for schedule(static)
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const int expert = router_scoring_.hash_table[static_cast<size_t>(token) * top_k + k];
+                        result.expert_indices[static_cast<size_t>(k)] = expert;
+                        const float x = eval_hash_dot(hidden_row, expert);
+                        result.expert_weights[static_cast<size_t>(k)] =
+                            std::sqrt(x > 20.0f ? x : std::log1p(std::exp(x)));
+                    }
+#pragma omp single
+                    {
+                        float sum = 0.0f;
+                        for (int k = 0; k < top_k; ++k)
+                            sum += result.expert_weights[static_cast<size_t>(k)];
+                        for (int k = 0; k < top_k; ++k)
+                            result.expert_weights[static_cast<size_t>(k)] =
+                                result.expert_weights[static_cast<size_t>(k)] / sum * router_scoring_.route_scale;
+                    }
+                    return;
+                }
+#pragma omp for schedule(static)
+                for (int row = 0; row < seq_len; ++row)
+                {
+                    const int token = router_scoring_.token_ids[row];
+                    const float *const hidden_row = hidden + static_cast<size_t>(row) * d_model;
+                    float scores[16];
+                    float sum = 0.0f;
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const int expert = router_scoring_.hash_table[static_cast<size_t>(token) * top_k + k];
+                        const size_t route_index = static_cast<size_t>(row) * top_k + k;
+                        result.expert_indices[route_index] = expert;
+                        const float x = eval_hash_dot(hidden_row, expert);
+                        const float s = std::sqrt(x > 20.0f ? x : std::log1p(std::exp(x)));
+                        scores[k] = s;
+                        sum += s;
+                    }
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const size_t route_index = static_cast<size_t>(row) * top_k + k;
+                        result.expert_weights[route_index] = scores[k] / sum * router_scoring_.route_scale;
+                    }
+                }
+                return;
+            }
+
             // Half dots reuse one fixed SIMD schedule across every live M. This
             // joined dot phase precedes the unchanged per-row finalization phase;
             // no hidden roundtrip, activation bank, or duplicate gate cache exists.
@@ -1815,7 +1903,8 @@ namespace llaminar2
                         {"expert_q8_source","original_fp32_hidden"},{"reduction","fixed_256_lane_tree"}});
                 }
             }
-            else if (gate_type == TensorType::BF16)
+
+            if (gate_type == TensorType::BF16)
             {
                 // Native BF16 is a source representation, not the FP16 operand
                 // policy. Widen weights in registers and keep original FP32 A.

@@ -1939,12 +1939,52 @@ namespace llaminar2
             if (all_cpu && stages.size() >= 2u && workload.promptTokens() >= 128)
             {
                 std::vector<int> stage_layers;
+                std::vector<double> stage_compute_weights;
                 stage_layers.reserve(stages.size());
+                stage_compute_weights.reserve(stages.size());
+                const auto &discovery_ranks = candidate.membership().discoveryRanks();
+                bool all_weights_valid = true;
                 for (const auto &stage : stages)
+                {
                     stage_layers.push_back(stage.last_layer - stage.first_layer + 1);
+                    if (all_weights_valid)
+                    {
+                        double w = 0.0;
+                        std::set<int> counted_ranks;
+                        for (const auto &dev : candidate.devicePlans())
+                        {
+                            if (dev.execution_role != DeviceExecutionMemoryRole::ContinuationGraph)
+                                continue;
+                            const int dev_first = std::max(0, dev.first_layer);
+                            const int dev_last = dev.last_layer < 0 ? model_.mainLayerCount() - 1 : dev.last_layer;
+                            if (dev_first != stage.first_layer || dev_last != stage.last_layer)
+                                continue;
+                            const int disc_rank = (dev.world_rank >= 0 &&
+                                                   static_cast<std::size_t>(dev.world_rank) < discovery_ranks.size())
+                                                      ? discovery_ranks[static_cast<std::size_t>(dev.world_rank)]
+                                                      : dev.world_rank;
+                            if (!counted_ranks.insert(disc_rank).second)
+                                continue;
+                            for (const auto &r : inventory_.ranks)
+                            {
+                                if (r.rank == disc_rank && r.cpu_cores > 0)
+                                {
+                                    w += static_cast<double>(r.cpu_cores);
+                                    break;
+                                }
+                            }
+                        }
+                        if (w > 0.0)
+                            stage_compute_weights.push_back(w);
+                        else
+                            all_weights_valid = false;
+                    }
+                }
+                if (!all_weights_valid)
+                    stage_compute_weights.clear();
                 const int balanced_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
                     stage_layers, std::vector<int>{capacity}, workload.promptTokens(),
-                    PrefillChunkWidthPolicy::RetainedPadding);
+                    PrefillChunkWidthPolicy::RetainedPadding, stage_compute_weights);
                 if (balanced_chunk > 0)
                     capacity = std::min(capacity, balanced_chunk);
             }

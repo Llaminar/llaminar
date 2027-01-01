@@ -903,24 +903,30 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                     const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
                     const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-                    if constexpr (Codebook == 7 && Lanes == 16 && Rows == 1 && strips == 4)
+                    if constexpr (Codebook == 7 && Lanes == 16 && Rows <= 2 && strips == 4)
                     {
-                        // Zero-spill linear cache-line-streaming Q5_K M=1 AVX-512 superblock traversal:
-                        // hoist superblock (d, dmin) once per superblock, keep group and block loops
-                        // compact (unroll 1) to fit DSB uOp cache with 0 ZMM spills, and stream dual-level T1+T0.
-                        F sb_d[4], sb_dmin[4];
+                        // Zero-spill linear cache-line-streaming Q5_K M=1..2 AVX-512 superblock traversal:
+                        // hoist superblock (d, dmin) once per superblock, share decoded w_lo/w_hi across
+                        // Rows, keep group/block loops compact (unroll 1), and stream dual-level T1+T0.
+                        alignas(64) float sb_d_arr[4][16];
+                        alignas(64) float sb_dmin_arr[4][16];
 #pragma GCC unroll 4
                         for (int strip = 0; strip < 4; ++strip)
                         {
                             const I word = L::template superblockWords<7>(header, pass + strip * 16);
-                            sb_d[strip] = L::half(word);
-                            sb_dmin[strip] = L::half(word >> 16);
+                            _mm512_store_ps(sb_d_arr[strip], std::bit_cast<__m512>(L::half(word)));
+                            _mm512_store_ps(sb_dmin_arr[strip], std::bit_cast<__m512>(L::half(word >> 16)));
                         }
                         const int bpr = packed.blocks_per_row;
+                        const int total_chunks = (packed.N + 63) / 64;
                         const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
                         const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
                         const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
-                        const std::uint8_t *const tail_next = next_chunk_data;
+                        const std::uint8_t *const tail_next = next_chunk_data
+                            ? next_chunk_data
+                            : ((chunk + 1 < total_chunks)
+                                ? (packed.interleavedBase() + geometry.blockOffset(chunk + 1, 0))
+                                : nullptr);
                         auto emit_pf = [&](const char *p1, const char *p0, std::size_t off) noexcept {
                             if (use_t1)
                             {
@@ -985,8 +991,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                             {
                                 prefetch_sb_hdr.template operator()<false>(pf_dist);
                             }
-                            const Q8_1Block &a = activation[0][kb];
-                            I dots[4]{};
+                            I dots[Rows][4]{};
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
@@ -1000,8 +1005,13 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                 emit_pf(pf_t1, pf_t0, goff + 128u);
                                 emit_pf(pf_t1, pf_t0, goff + 192u);
                                 emit_pf(pf_t1, pf_t0, 1024u + static_cast<std::size_t>(g) * 64u);
-                                const I a_lo = activationWord<I>(a, g);
-                                const I a_hi = activationWord<I>(a, g + 4);
+                                I a_lo[Rows], a_hi[Rows];
+#pragma GCC unroll 2
+                                for (std::size_t r = 0; r < Rows; ++r)
+                                {
+                                    a_lo[r] = activationWord<I>(activation[r][kb], g);
+                                    a_hi[r] = activationWord<I>(activation[r][kb], g + 4);
+                                }
                                 const std::uint8_t *const nib_base = unit + g * 256;
                                 const std::uint8_t *const f_lo = unit + 1024 + 32 * g;
                                 const std::uint8_t *const f_hi = unit + 1024 + 32 * (g + 4);
@@ -1017,26 +1027,43 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                         _mm512_maskz_mov_epi8(m_lo, z16), raw, z15, 0xF8);
                                     const __m512i w_hi = _mm512_ternarylogic_epi32(
                                         _mm512_maskz_mov_epi8(m_hi, z16), _mm512_srli_epi32(raw, 4), z15, 0xF8);
-                                    dots[strip] = SIMD<16>::dot(dots[strip], std::bit_cast<I>(w_lo), a_lo);
-                                    dots[strip] = SIMD<16>::dot(dots[strip], std::bit_cast<I>(w_hi), a_hi);
+#pragma GCC unroll 2
+                                    for (std::size_t r = 0; r < Rows; ++r)
+                                    {
+                                        dots[r][strip] = SIMD<16>::dot(dots[r][strip], std::bit_cast<I>(w_lo), a_lo[r]);
+                                        dots[r][strip] = SIMD<16>::dot(dots[r][strip], std::bit_cast<I>(w_hi), a_hi[r]);
+                                    }
                                 }
                             }
                             emit_pf(pf_t1, pf_t0, data_stride + 0u);
                             emit_pf(pf_t1, pf_t0, data_stride + 64u);
                             emit_pf(pf_t1, pf_t0, block_stride - 1u);
-                            const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
+                            float scale_a[Rows];
+                            int sum_qs[Rows];
+#pragma GCC unroll 2
+                            for (std::size_t r = 0; r < Rows; ++r)
+                            {
+                                scale_a[r] = nativeQuantisedFP16ScaleToFP32(activation[r][kb].d);
+                                sum_qs[r] = activation[r][kb].sum_qs;
+                            }
 #pragma GCC unroll 4
                             for (int strip = 0; strip < 4; ++strip)
                             {
                                 const int col = pass + strip * 16;
                                 const I code = zeroExtendBytes<16>(unit + data_stride + col) |
                                                (L::nibbles(unit + data_stride + 64, col) << 8);
-                                const F scale0 = L::staged(sb_d[strip] * L::toFloat(code & 63));
-                                const F scale1 = L::staged(-sb_dmin[strip] * L::toFloat((code >> 6) & 63));
-                                acc[0][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
-                                    std::bit_cast<__m512>(acc[0][strip]), std::bit_cast<__m512i>(dots[strip]),
-                                    std::bit_cast<__m512>(scale0), a.sum_qs,
-                                    std::bit_cast<__m512>(scale1), scale_a, Policy));
+                                const F sbd = std::bit_cast<F>(_mm512_load_ps(sb_d_arr[strip]));
+                                const F sbdm = std::bit_cast<F>(_mm512_load_ps(sb_dmin_arr[strip]));
+                                const F scale0 = L::staged(sbd * L::toFloat(code & 63));
+                                const F scale1 = L::staged(-sbdm * L::toFloat((code >> 6) & 63));
+#pragma GCC unroll 2
+                                for (std::size_t r = 0; r < Rows; ++r)
+                                {
+                                    acc[r][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
+                                        std::bit_cast<__m512>(acc[r][strip]), std::bit_cast<__m512i>(dots[r][strip]),
+                                        std::bit_cast<__m512>(scale0), sum_qs[r],
+                                        std::bit_cast<__m512>(scale1), scale_a[r], Policy));
+                                }
                             }
                         }
                         continue;
@@ -1254,7 +1281,12 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         {
             const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
             const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
-            const std::uint8_t *const tail_next = next_chunk_data;
+            const int total_chunks = (packed.N + 63) / 64;
+            const std::uint8_t *const tail_next = next_chunk_data
+                ? next_chunk_data
+                : ((chunk + 1 < total_chunks)
+                    ? (packed.interleavedBase() + geometry.blockOffset(chunk + 1, 0))
+                    : nullptr);
             for (int pass = pass_begin; pass < pass_end; pass += 16 * strips)
             {
                 F acc[Rows][strips];
@@ -1284,36 +1316,30 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                     const int superblock_end = std::min(last, static_cast<int>(geometry.superblockEnd(kb)));
                     const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
                     const std::uint8_t *const first_unit = row_base + geometry.blockOffset(0, kb);
-                    // Widen every strip's superblock d once; it stays in registers
-                    // for the superblock's blocks. For single-strip wide prefill
-                    // tiles (strips == 1), Q4_K's superblock dmin also fits in one
-                    // ZMM register and avoids 8x redundant FP16->FP32 widens.
-                    F base[strips];
-                    [[maybe_unused]] F dmin_hoisted[strips <= 2 ? strips : 1]{};
-                    [[maybe_unused]] F dmin4_hoisted[Codebook == 5 && Rows == 1 && strips == 4 && !SingleSubchunk ? 4 : 1]{};
-#pragma GCC unroll 4
-                    for (int strip = 0; strip < strips; ++strip)
-                    {
-                        if constexpr (Codebook == 5)
-                        {
-                            const I sb_word = L::template superblockWords<5>(header, pass + strip * 16);
-                            base[strip] = L::half(sb_word);
-                            if constexpr (strips <= 2)
-                                dmin_hoisted[strip] = L::half(sb_word >> 16);
-                            else if constexpr (Rows == 1 && strips == 4 && !SingleSubchunk)
-                                dmin4_hoisted[strip] = L::half(sb_word >> 16);
-                        }
-                        else
-                        {
-                            base[strip] = iq4xsBases<16>(header, pass + strip * 16);
-                        }
-                    }
                     const std::uint8_t *unit = first_unit;
-                    if constexpr ((Codebook == 5 || Codebook == 4) && Rows == 1 && strips == 4 && !SingleSubchunk)
+                    if constexpr ((Codebook == 5 || Codebook == 4) && Rows <= 2 && strips == 4 && !SingleSubchunk)
                     {
-                        // Zero-spill linear cache-line-streaming Q4_K / IQ4_XS M=1 AVX-512 superblock traversal:
-                        // reuses hoisted superblock factors, keeps group & block loops compact (unroll 1) to fit
-                        // DSB uOp cache with 0 ZMM spills, and streams cache-adaptive dual-level T1+T0 prefetches.
+                        // Zero-spill linear cache-line-streaming Q4_K / IQ4_XS M=1..2 AVX-512 superblock traversal:
+                        // hoists superblock factors once per superblock (stack-backed so M=2 fits in ZMMs with 0
+                        // spills), shares decoded nibbles/LUTs and block scales across Rows, keeps group & block loops
+                        // compact (unroll 1) for DSB uOp cache, and streams cache-adaptive dual-level T1+T0 prefetches.
+                        alignas(64) float sb_d_arr[4][16];
+                        [[maybe_unused]] alignas(64) float sb_dmin_arr[4][16];
+#pragma GCC unroll 4
+                        for (int strip = 0; strip < 4; ++strip)
+                        {
+                            if constexpr (Codebook == 5)
+                            {
+                                const I sb_word = L::template superblockWords<5>(header, pass + strip * 16);
+                                _mm512_store_ps(sb_d_arr[strip], std::bit_cast<__m512>(L::half(sb_word)));
+                                _mm512_store_ps(sb_dmin_arr[strip], std::bit_cast<__m512>(L::half(sb_word >> 16)));
+                            }
+                            else
+                            {
+                                _mm512_store_ps(sb_d_arr[strip],
+                                                std::bit_cast<__m512>(iq4xsBases<16>(header, pass + strip * 16)));
+                            }
+                        }
                         const __m512i mask0f = _mm512_set1_epi8(0x0F);
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
@@ -1372,8 +1398,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                             {
                                 prefetch_sb_hdr.template operator()<false>(pf_dist_m1);
                             }
-                            const Q8_1Block &a = activation[0][k];
-                            I dots[4]{};
+                            I dots[Rows][4]{};
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
@@ -1386,8 +1411,13 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                 emit_pf_m1(pf_t1, pf_t0, goff + 64u);
                                 emit_pf_m1(pf_t1, pf_t0, goff + 128u);
                                 emit_pf_m1(pf_t1, pf_t0, goff + 192u);
-                                const I a_lo = activationWord<I>(a, g);
-                                const I a_hi = activationWord<I>(a, g + 4);
+                                I a_lo[Rows], a_hi[Rows];
+#pragma GCC unroll 2
+                                for (std::size_t r = 0; r < Rows; ++r)
+                                {
+                                    a_lo[r] = activationWord<I>(activation[r][k], g);
+                                    a_hi[r] = activationWord<I>(activation[r][k], g + 4);
+                                }
                                 const std::uint8_t *const nib_base = unit + g * 256;
 #pragma GCC unroll 4
                                 for (int strip = 0; strip < 4; ++strip)
@@ -1401,8 +1431,12 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                         w_lo = _mm512_shuffle_epi8(decode_lut, w_lo);
                                         w_hi = _mm512_shuffle_epi8(decode_lut, w_hi);
                                     }
-                                    dots[strip] = SIMD<16>::dot(dots[strip], std::bit_cast<I>(w_lo), a_lo);
-                                    dots[strip] = SIMD<16>::dot(dots[strip], std::bit_cast<I>(w_hi), a_hi);
+#pragma GCC unroll 2
+                                    for (std::size_t r = 0; r < Rows; ++r)
+                                    {
+                                        dots[r][strip] = SIMD<16>::dot(dots[r][strip], std::bit_cast<I>(w_lo), a_lo[r]);
+                                        dots[r][strip] = SIMD<16>::dot(dots[r][strip], std::bit_cast<I>(w_hi), a_hi[r]);
+                                    }
                                 }
                             }
                             emit_pf_m1(pf_t1, pf_t0, data_stride + 0u);
@@ -1412,35 +1446,76 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                 emit_pf_m1(pf_t1, pf_t0, block_stride - 1u);
                             }
                             const std::uint8_t *const planes = unit + data_stride;
-                            const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
-                            [[maybe_unused]] const int center_term = center * static_cast<int>(a.sum_qs);
+                            float scale_a[Rows];
+                            [[maybe_unused]] int sum_qs[Rows];
+                            [[maybe_unused]] int center_term[Rows];
+#pragma GCC unroll 2
+                            for (std::size_t r = 0; r < Rows; ++r)
+                            {
+                                scale_a[r] = nativeQuantisedFP16ScaleToFP32(activation[r][k].d);
+                                sum_qs[r] = activation[r][k].sum_qs;
+                                center_term[r] = center * static_cast<int>(activation[r][k].sum_qs);
+                            }
 #pragma GCC unroll 4
                             for (int strip = 0; strip < 4; ++strip)
                             {
                                 const int col = pass + strip * 16;
                                 if constexpr (Codebook == 5)
                                 {
-                                    const coded_metadata::Q4KBaseFactors<F> q4k{base[strip], dmin4_hoisted[strip]};
+                                    const F sbd = std::bit_cast<F>(_mm512_load_ps(sb_d_arr[strip]));
+                                    const F sbdm = std::bit_cast<F>(_mm512_load_ps(sb_dmin_arr[strip]));
+                                    const coded_metadata::Q4KBaseFactors<F> q4k{sbd, sbdm};
                                     const auto factors = coded_metadata::reconstruct<5, Ops>(
                                         q4kCodes<16>(planes, col), q4k);
-                                    acc[0][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
-                                        std::bit_cast<__m512>(acc[0][strip]), std::bit_cast<__m512i>(dots[strip]),
-                                        std::bit_cast<__m512>(factors.primary), a.sum_qs,
-                                        std::bit_cast<__m512>(factors.secondary), scale_a, Policy));
+#pragma GCC unroll 2
+                                    for (std::size_t r = 0; r < Rows; ++r)
+                                    {
+                                        acc[r][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
+                                            std::bit_cast<__m512>(acc[r][strip]),
+                                            std::bit_cast<__m512i>(dots[r][strip]),
+                                            std::bit_cast<__m512>(factors.primary), sum_qs[r],
+                                            std::bit_cast<__m512>(factors.secondary), scale_a[r], Policy));
+                                    }
                                 }
                                 else
                                 {
+                                    const F sbd = std::bit_cast<F>(_mm512_load_ps(sb_d_arr[strip]));
                                     const auto scale0 = coded_metadata::sourceScaleFactors<kNativeQuantisedIQ4XSSourceScaleCodebook, Ops>(
-                                        iq4xsCodes<16>(planes, col), base[strip]).primary;
-                                    acc[0][strip] = std::bit_cast<F>(accumulateSingleScaleBlockAVX512(
-                                        std::bit_cast<__m512>(acc[0][strip]),
-                                        std::bit_cast<__m512i>(dots[strip] - center_term),
-                                        std::bit_cast<__m512>(scale0), scale_a, Policy));
+                                        iq4xsCodes<16>(planes, col), sbd).primary;
+#pragma GCC unroll 2
+                                    for (std::size_t r = 0; r < Rows; ++r)
+                                    {
+                                        acc[r][strip] = std::bit_cast<F>(accumulateSingleScaleBlockAVX512(
+                                            std::bit_cast<__m512>(acc[r][strip]),
+                                            std::bit_cast<__m512i>(dots[r][strip] - center_term[r]),
+                                            std::bit_cast<__m512>(scale0), scale_a[r], Policy));
+                                    }
                                 }
                             }
                         }
                         kb = superblock_end;
                         continue;
+                    }
+                    // Widen every strip's superblock d once; it stays in registers
+                    // for the superblock's blocks. For single-strip wide prefill
+                    // tiles (strips == 1), Q4_K's superblock dmin also fits in one
+                    // ZMM register and avoids 8x redundant FP16->FP32 widens.
+                    F base[strips];
+                    [[maybe_unused]] F dmin_hoisted[strips <= 2 ? strips : 1]{};
+#pragma GCC unroll 4
+                    for (int strip = 0; strip < strips; ++strip)
+                    {
+                        if constexpr (Codebook == 5)
+                        {
+                            const I sb_word = L::template superblockWords<5>(header, pass + strip * 16);
+                            base[strip] = L::half(sb_word);
+                            if constexpr (strips <= 2)
+                                dmin_hoisted[strip] = L::half(sb_word >> 16);
+                        }
+                        else
+                        {
+                            base[strip] = iq4xsBases<16>(header, pass + strip * 16);
+                        }
                     }
                     for (int k = kb; k < superblock_end; ++k, unit += block_stride)
                     {

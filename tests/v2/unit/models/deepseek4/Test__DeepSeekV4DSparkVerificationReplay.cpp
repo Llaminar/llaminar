@@ -562,4 +562,68 @@ TEST(DeepSeekV4DSparkDepthSelectionReplay, MeasuredPricesCoverEveryDepth)
         EXPECT_THROW((void)speculativeTransactionPrice(method, SpeculativeCostCurve::None), std::invalid_argument);
     }
 }
+
+/**
+ * @test Track 113 dsparkMaxFeasibleDepth is a sound mathematical upper bound on chooseDSparkVerificationDepth.
+ * @details Whenever `(j + 1) * cost[j + 1] > (j + 2) * cost[j]`, no finite confidence vector can
+ *          ever select depth > j, so terminal-layer trimming to `dsparkMaxFeasibleDepth` is 0-ULP exact.
+ */
+TEST(DeepSeekV4DSparkDepthSelectionReplay, Track113MaxFeasibleDepthBoundsConfidenceCost)
+{
+    constexpr int cap = 5;
+    // Edge guards: zero capacity, Fixed mode, and missing/short price tables fall back safely.
+    const std::array<std::uint64_t, cap + 1> flatPrice{1000, 1050, 1100, 1150, 1200, 1250};
+    const DSparkVerificationPrice flatView{flatPrice.data(), cap + 1};
+    EXPECT_EQ(dsparkMaxFeasibleDepth(DSparkVerificationDepthMode::ConfidenceCost, 0, flatView), 0);
+    EXPECT_EQ(dsparkMaxFeasibleDepth(DSparkVerificationDepthMode::Fixed, cap, flatView), cap);
+    EXPECT_EQ(dsparkMaxFeasibleDepth(DSparkVerificationDepthMode::ConfidenceCost, cap, {}), cap);
+    EXPECT_EQ(dsparkMaxFeasibleDepth(DSparkVerificationDepthMode::ConfidenceCost, cap, flatView), cap);
+
+    // Steep cost jump after depth 1: 2*c[2] > 3*c[1] => k_feasible == 1.
+    const std::array<std::uint64_t, cap + 1> steepAt1{1000, 1100, 2000, 3000, 4000, 5000};
+    const DSparkVerificationPrice steep1View{steepAt1.data(), cap + 1};
+    EXPECT_EQ(dsparkMaxFeasibleDepth(DSparkVerificationDepthMode::ConfidenceCost, cap, steep1View), 1);
+
+    // Steep cost jump at depth 0: 1*c[1] > 2*c[0] => still returns 1 to preserve confidence[0] finiteness validation.
+    const std::array<std::uint64_t, cap + 1> steepAt0{1000, 2500, 5000, 7500, 10000, 12500};
+    const DSparkVerificationPrice steep0View{steepAt0.data(), cap + 1};
+    EXPECT_EQ(dsparkMaxFeasibleDepth(DSparkVerificationDepthMode::ConfidenceCost, cap, steep0View), 1);
+
+    // Steep cost jump after depth 2: 3*c[3] > 4*c[2] => k_feasible == 2.
+    const std::array<std::uint64_t, cap + 1> steepAt2{1000, 1400, 1800, 2600, 3400, 4200};
+    const DSparkVerificationPrice steep2View{steepAt2.data(), cap + 1};
+    EXPECT_EQ(dsparkMaxFeasibleDepth(DSparkVerificationDepthMode::ConfidenceCost, cap, steep2View), 2);
+
+    // Exhaustive randomized verification: no finite confidence vector (including +30 certainty)
+    // can ever cause chooseDSparkVerificationDepth to exceed dsparkMaxFeasibleDepth.
+    std::mt19937 rng(113);
+    std::uniform_int_distribution<std::uint64_t> step(1, 3000);
+    std::uniform_real_distribution<float> extremeLogit(-30.f, 30.f);
+    for (int trial = 0; trial < 1000; ++trial)
+    {
+        std::array<std::uint64_t, cap + 1> prices{};
+        prices[0] = 1000;
+        for (int k = 1; k <= cap; ++k)
+            prices[k] = prices[k - 1] + step(rng);
+        const DSparkVerificationPrice view{prices.data(), cap + 1};
+        const int feasible = dsparkMaxFeasibleDepth(DSparkVerificationDepthMode::ConfidenceCost, cap, view);
+        ASSERT_GE(feasible, 1);
+        ASSERT_LE(feasible, cap);
+
+        const DSparkVerificationDepthInput live{cap, cap, 64, 64, DSparkAnchorVisibility::PendingOutput, false, 64};
+        std::array<float, cap> certain{};
+        certain.fill(30.f);
+        const auto maxChosen = chooseDSparkVerificationDepth(
+            DSparkVerificationDepthMode::ConfidenceCost, live, certain.data(), view);
+        ASSERT_TRUE(maxChosen.valid());
+        EXPECT_LE(maxChosen.proposals, feasible) << "trial=" << trial;
+
+        std::array<float, cap> randConf{};
+        for (float &c : randConf) c = extremeLogit(rng);
+        const auto chosen = chooseDSparkVerificationDepth(
+            DSparkVerificationDepthMode::ConfidenceCost, live, randConf.data(), view);
+        ASSERT_TRUE(chosen.valid());
+        EXPECT_LE(chosen.proposals, feasible) << "trial=" << trial;
+    }
+}
 } // namespace llaminar2::test

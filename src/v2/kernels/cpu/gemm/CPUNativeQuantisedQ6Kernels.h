@@ -716,9 +716,19 @@ namespace llaminar2::cpu::native_quantised
 
             const auto geometry = q6Geometry(packed);
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+            const int total_chunks = (packed.N + 63) / 64;
+            const std::uint8_t *const tail_next = (chunk + 1 < total_chunks)
+                ? (packed.interleavedBase() + geometry.blockOffset(chunk + 1, 0)) : nullptr;
+            const int bpr = packed.blocks_per_row;
+            const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(geometry.block_stride);
+            const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(geometry.block_stride);
+            const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
             const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
             for (int z_base = 0; z_base < 4; z_base += 2)
             {
+                const std::size_t z_byte = static_cast<std::size_t>(z_base) * 64u;
+                const std::size_t z_m_off = 1024u + static_cast<std::size_t>(z_base) * 16u;
+                const std::size_t z_c_off = 1536u + static_cast<std::size_t>(z_base) * 32u;
                 __m512 fp00 = accumulate
                     ? _mm512_loadu_ps(output0 + z_base * 16)
                     : _mm512_setzero_ps();
@@ -735,6 +745,43 @@ namespace llaminar2::cpu::native_quantised
                 for (int kb = kb_start; kb < kb_end; ++kb)
                 {
                     const auto *unit = data + geometry.blockOffset(0, kb);
+                    if (use_t1)
+                    {
+                        if (const char *const pf1 = avx512_cache_plan::resolveSuperblockStreamPrefetchPtrAVX512(
+                                data, tail_next, geometry, kb, kb_end, bpr, pf_dist))
+                        {
+                            _mm_prefetch(pf1 + 0 * 256u + z_byte, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + 0 * 256u + z_byte + 64u, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + 1 * 256u + z_byte, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + 1 * 256u + z_byte + 64u, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + 2 * 256u + z_byte, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + 2 * 256u + z_byte + 64u, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + 3 * 256u + z_byte, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + 3 * 256u + z_byte + 64u, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + z_m_off, _MM_HINT_T1);
+                            _mm_prefetch(pf1 + z_c_off, _MM_HINT_T1);
+                        }
+                        if (const char *const pf0 = avx512_cache_plan::resolveSuperblockStreamPrefetchPtrAVX512(
+                                data, tail_next, geometry, kb, kb_end, bpr, pf_l1))
+                        {
+                            _mm_prefetch(pf0 + 0 * 256u + z_byte, _MM_HINT_T0);
+                            _mm_prefetch(pf0 + 1 * 256u + z_byte, _MM_HINT_T0);
+                            _mm_prefetch(pf0 + 2 * 256u + z_byte, _MM_HINT_T0);
+                            _mm_prefetch(pf0 + 3 * 256u + z_byte, _MM_HINT_T0);
+                            _mm_prefetch(pf0 + z_m_off, _MM_HINT_T0);
+                            _mm_prefetch(pf0 + z_c_off, _MM_HINT_T0);
+                        }
+                    }
+                    else if (const char *const pf0 = avx512_cache_plan::resolveSuperblockStreamPrefetchPtrAVX512(
+                                 data, tail_next, geometry, kb, kb_end, bpr, pf_dist))
+                    {
+                        _mm_prefetch(pf0 + 0 * 256u + z_byte, _MM_HINT_T0);
+                        _mm_prefetch(pf0 + 1 * 256u + z_byte, _MM_HINT_T0);
+                        _mm_prefetch(pf0 + 2 * 256u + z_byte, _MM_HINT_T0);
+                        _mm_prefetch(pf0 + 3 * 256u + z_byte, _MM_HINT_T0);
+                        _mm_prefetch(pf0 + z_m_off, _MM_HINT_T0);
+                        _mm_prefetch(pf0 + z_c_off, _MM_HINT_T0);
+                    }
                     const auto *coefficients = reinterpret_cast<const std::uint16_t *>(unit + 1536);
                     const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, kb));
                     __m512i dot_low00 = _mm512_setzero_si512();

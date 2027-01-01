@@ -4,8 +4,8 @@
  */
 
 #include "utils/LlaminarPaths.h"
+#include "utils/DebugEnv.h"
 
-#include <cstdlib>
 #include <filesystem>
 #include <vector>
 
@@ -20,13 +20,13 @@ namespace llaminar2::paths
     {
         std::filesystem::path resolveHomeRoot()
         {
-            if (const char *override_home = std::getenv("LLAMINAR_HOME");
+            if (const char *override_home = DebugEnv::envValue("LLAMINAR_HOME");
                 override_home && override_home[0] != '\0')
             {
                 return std::filesystem::path(override_home);
             }
 
-            if (const char *home = std::getenv("HOME"); home && home[0] != '\0')
+            if (const char *home = DebugEnv::envValue("HOME"); home && home[0] != '\0')
             {
                 return std::filesystem::path(home) / ".llaminar";
             }
@@ -41,7 +41,7 @@ namespace llaminar2::paths
                 return std::filesystem::path(result->pw_dir) / ".llaminar";
             }
 #else
-            if (const char *userprofile = std::getenv("USERPROFILE");
+            if (const char *userprofile = DebugEnv::envValue("USERPROFILE");
                 userprofile && userprofile[0] != '\0')
             {
                 return std::filesystem::path(userprofile) / ".llaminar";

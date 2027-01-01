@@ -3176,6 +3176,7 @@ namespace llaminar2::cpu::native_quantised
                 // On large-L2 cores (>= 1.5 MiB), dual-level T1 (~34 KiB ahead into L2) +
                 // T0 (~4 KiB ahead into L1d) eliminates 4 KiB page-crossing and L2->L1 latency;
                 // on smaller L2 cores, issue 256B-stride _MM_HINT_T0 prefetches.
+#pragma GCC unroll 8
                 for (int group = 0; group < 8; ++group)
                 {
                     const size_t goff = static_cast<size_t>(group) * 256u;
@@ -3190,13 +3191,11 @@ namespace llaminar2::cpu::native_quantised
                             _mm_prefetch(pfg + 128, _MM_HINT_T1);
                             _mm_prefetch(pfg + 192, _MM_HINT_T1);
                         }
-                        if (pf_t0 != nullptr)
+                        if (pf_t0 != nullptr && (group & 1) == 0)
                         {
                             const char *const pfg0 = pf_t0 + goff;
                             _mm_prefetch(pfg0 + 0, _MM_HINT_T0);
-                            _mm_prefetch(pfg0 + 64, _MM_HINT_T0);
                             _mm_prefetch(pfg0 + 128, _MM_HINT_T0);
-                            _mm_prefetch(pfg0 + 192, _MM_HINT_T0);
                         }
                     }
                     else if (pf_t1 != nullptr)
@@ -4846,9 +4845,11 @@ namespace llaminar2::cpu::native_quantised
             throw std::invalid_argument(
                 "AVX-512 non-nibble two-row kernel received an unsupported packed encoding");
 
+        const int total_chunks = (packed.N + 63) / 64;
+        const int eff_next = (next_chunk >= 0) ? next_chunk : ((chunk + 1 < total_chunks) ? (chunk + 1) : -1);
         const uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
-        const uint8_t *const next_chunk_base = (next_chunk >= 0)
-            ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0)) : nullptr;
+        const uint8_t *const next_chunk_base = (eff_next >= 0)
+            ? (packed.interleavedBase() + packed.blockOffset(eff_next, 0)) : nullptr;
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t scale_off = static_cast<size_t>(packed.data_stride);
         const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
@@ -4886,6 +4887,7 @@ namespace llaminar2::cpu::native_quantised
                 __m512i ia1_0 = _mm512_setzero_si512(), ia1_1 = _mm512_setzero_si512();
                 __m512i ia1_2 = _mm512_setzero_si512(), ia1_3 = _mm512_setzero_si512();
 
+#pragma GCC unroll 8
                 for (int group = 0; group < 8; ++group)
                 {
                     const size_t goff = static_cast<size_t>(group) * 256u;
@@ -4900,13 +4902,11 @@ namespace llaminar2::cpu::native_quantised
                             _mm_prefetch(pfg + 128, _MM_HINT_T1);
                             _mm_prefetch(pfg + 192, _MM_HINT_T1);
                         }
-                        if (pf_t0 != nullptr)
+                        if (pf_t0 != nullptr && (group & 1) == 0)
                         {
                             const char *const pfg0 = pf_t0 + goff;
                             _mm_prefetch(pfg0 + 0, _MM_HINT_T0);
-                            _mm_prefetch(pfg0 + 64, _MM_HINT_T0);
                             _mm_prefetch(pfg0 + 128, _MM_HINT_T0);
-                            _mm_prefetch(pfg0 + 192, _MM_HINT_T0);
                         }
                     }
                     else if (pf_t1 != nullptr)
@@ -5845,7 +5845,8 @@ namespace llaminar2::cpu::native_quantised
         int chunk,
         int kb_start,
         int kb_end,
-        bool accumulate)
+        bool accumulate,
+        int next_chunk = -1)
     {
         if (packed.usesCompactMultiScale())
         {
@@ -5876,91 +5877,181 @@ namespace llaminar2::cpu::native_quantised
             throw std::invalid_argument(
                 "AVX-512 non-nibble three-row kernel received an unsupported packed encoding");
 
-
-
+        const int total_chunks = (packed.N + 63) / 64;
+        const int eff_next = (next_chunk >= 0) ? next_chunk : ((chunk + 1 < total_chunks) ? (chunk + 1) : -1);
         const uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
+        const uint8_t *const next_chunk_base = (eff_next >= 0)
+            ? (packed.interleavedBase() + packed.blockOffset(eff_next, 0)) : nullptr;
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
         const size_t scale_off = static_cast<size_t>(packed.data_stride);
+        const int pf_dist = avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+        const int pf_l1 = avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
+        const bool use_t1 = avx512_cache_plan::decodeStreamPrefetchT1AVX512();
+        const int bpr = packed.blocks_per_row;
         const __m512i sign_bit = _mm512_set1_epi8(-128);
 
-        auto run_3row_q8 = [&]<bool GPUAligned>() noexcept {
-            for (int zbase = 0; zbase < 4; zbase += 2)
+        // Single-pass 4Z streaming (reads every Q8_0 block exactly once instead of 2 passes).
+        // Peak ZMM live set: 12 FP32 + 12 INT32 + 3 A + 1 B + 1 sign_bit = 29 ZMMs <= 32.
+        auto run_3row_q8 = [&]<bool GPUAligned, bool UseT1>() noexcept {
+            __m512 fp0_0 = accumulate ? _mm512_loadu_ps(C_row0 + 0)  : _mm512_setzero_ps();
+            __m512 fp0_1 = accumulate ? _mm512_loadu_ps(C_row0 + 16) : _mm512_setzero_ps();
+            __m512 fp0_2 = accumulate ? _mm512_loadu_ps(C_row0 + 32) : _mm512_setzero_ps();
+            __m512 fp0_3 = accumulate ? _mm512_loadu_ps(C_row0 + 48) : _mm512_setzero_ps();
+            __m512 fp1_0 = accumulate ? _mm512_loadu_ps(C_row1 + 0)  : _mm512_setzero_ps();
+            __m512 fp1_1 = accumulate ? _mm512_loadu_ps(C_row1 + 16) : _mm512_setzero_ps();
+            __m512 fp1_2 = accumulate ? _mm512_loadu_ps(C_row1 + 32) : _mm512_setzero_ps();
+            __m512 fp1_3 = accumulate ? _mm512_loadu_ps(C_row1 + 48) : _mm512_setzero_ps();
+            __m512 fp2_0 = accumulate ? _mm512_loadu_ps(C_row2 + 0)  : _mm512_setzero_ps();
+            __m512 fp2_1 = accumulate ? _mm512_loadu_ps(C_row2 + 16) : _mm512_setzero_ps();
+            __m512 fp2_2 = accumulate ? _mm512_loadu_ps(C_row2 + 32) : _mm512_setzero_ps();
+            __m512 fp2_3 = accumulate ? _mm512_loadu_ps(C_row2 + 48) : _mm512_setzero_ps();
+
+            for (int kb = kb_start; kb < kb_end; ++kb)
             {
-                __m512 fp0_0 = accumulate ? _mm512_loadu_ps(C_row0 + zbase * 16) : _mm512_setzero_ps();
-                __m512 fp0_1 = accumulate ? _mm512_loadu_ps(C_row0 + (zbase + 1) * 16) : _mm512_setzero_ps();
-                __m512 fp1_0 = accumulate ? _mm512_loadu_ps(C_row1 + zbase * 16) : _mm512_setzero_ps();
-                __m512 fp1_1 = accumulate ? _mm512_loadu_ps(C_row1 + (zbase + 1) * 16) : _mm512_setzero_ps();
-                __m512 fp2_0 = accumulate ? _mm512_loadu_ps(C_row2 + zbase * 16) : _mm512_setzero_ps();
-                __m512 fp2_1 = accumulate ? _mm512_loadu_ps(C_row2 + (zbase + 1) * 16) : _mm512_setzero_ps();
-                const size_t z_byte_off = static_cast<size_t>(zbase) * 64u;
-                const int col0 = zbase * 16;
+                const Q8_1Block &a0 = A_q8_row0[kb];
+                const Q8_1Block &a1 = A_q8_row1[kb];
+                const Q8_1Block &a2 = A_q8_row2[kb];
+                const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
+                const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                    unit, next_chunk_base, kb, kb_end, bpr, pf_dist, block_stride);
+                const char *const pf_t0 = UseT1
+                    ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                          unit, next_chunk_base, kb, kb_end, bpr, pf_l1, block_stride)
+                    : nullptr;
 
-                for (int kb = kb_start; kb < kb_end; ++kb)
+                __m512i ia0_0 = _mm512_setzero_si512(), ia0_1 = _mm512_setzero_si512();
+                __m512i ia0_2 = _mm512_setzero_si512(), ia0_3 = _mm512_setzero_si512();
+                __m512i ia1_0 = _mm512_setzero_si512(), ia1_1 = _mm512_setzero_si512();
+                __m512i ia1_2 = _mm512_setzero_si512(), ia1_3 = _mm512_setzero_si512();
+                __m512i ia2_0 = _mm512_setzero_si512(), ia2_1 = _mm512_setzero_si512();
+                __m512i ia2_2 = _mm512_setzero_si512(), ia2_3 = _mm512_setzero_si512();
+
+#pragma GCC unroll 8
+                for (int group = 0; group < 8; ++group)
                 {
-                    const uint8_t *const unit = chunk_base + static_cast<size_t>(kb) * block_stride;
-                    const uint8_t *const pf = (kb + 1 < kb_end) ? (unit + block_stride) : unit;
-                    _mm_prefetch(reinterpret_cast<const char *>(pf + scale_off + static_cast<size_t>(col0) * 2u), _MM_HINT_T0);
-                    const Q8_1Block &a0 = A_q8_row0[kb];
-                    const Q8_1Block &a1 = A_q8_row1[kb];
-                    const Q8_1Block &a2 = A_q8_row2[kb];
-
-                    __m512i ia0_0 = _mm512_setzero_si512(), ia0_1 = _mm512_setzero_si512();
-                    __m512i ia1_0 = _mm512_setzero_si512(), ia1_1 = _mm512_setzero_si512();
-                    __m512i ia2_0 = _mm512_setzero_si512(), ia2_1 = _mm512_setzero_si512();
-
-                    for (int group = 0; group < 8; ++group)
+                    const size_t goff = static_cast<size_t>(group) * 256u;
+                    const uint8_t *const gp = unit + goff;
+                    if constexpr (UseT1)
                     {
-                        const uint8_t *const gp = unit + static_cast<size_t>(group) * 256u + z_byte_off;
-                        if ((group & 1) == 0)
+                        if (pf_t1 != nullptr)
                         {
-                            _mm_prefetch(reinterpret_cast<const char *>(pf + static_cast<size_t>(group) * 256u + z_byte_off), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char *>(pf + static_cast<size_t>(group) * 256u + z_byte_off + 64u), _MM_HINT_T0);
+                            const char *const pfg = pf_t1 + goff;
+                            _mm_prefetch(pfg + 0, _MM_HINT_T1);
+                            _mm_prefetch(pfg + 64, _MM_HINT_T1);
+                            _mm_prefetch(pfg + 128, _MM_HINT_T1);
+                            _mm_prefetch(pfg + 192, _MM_HINT_T1);
                         }
-                        const __m512i b0 = _mm512_xor_si512(_mm512_load_si512(gp), sign_bit);
-                        const __m512i b1 = _mm512_xor_si512(_mm512_load_si512(gp + 64u), sign_bit);
-                        const __m512i a0_bc = _mm512_set1_epi32(nativeActivationWord(a0, group * 4));
-                        ia0_0 = _mm512_dpbusd_epi32(ia0_0, b0, a0_bc);
-                        ia0_1 = _mm512_dpbusd_epi32(ia0_1, b1, a0_bc);
-                        const __m512i a1_bc = _mm512_set1_epi32(nativeActivationWord(a1, group * 4));
-                        ia1_0 = _mm512_dpbusd_epi32(ia1_0, b0, a1_bc);
-                        ia1_1 = _mm512_dpbusd_epi32(ia1_1, b1, a1_bc);
-                        const __m512i a2_bc = _mm512_set1_epi32(nativeActivationWord(a2, group * 4));
-                        ia2_0 = _mm512_dpbusd_epi32(ia2_0, b0, a2_bc);
-                        ia2_1 = _mm512_dpbusd_epi32(ia2_1, b1, a2_bc);
+                        if (pf_t0 != nullptr && (group & 1) == 0)
+                        {
+                            const char *const pfg0 = pf_t0 + goff;
+                            _mm_prefetch(pfg0 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pfg0 + 128, _MM_HINT_T0);
+                        }
                     }
+                    else if (pf_t1 != nullptr)
+                    {
+                        _mm_prefetch(pf_t1 + goff, _MM_HINT_T0);
+                    }
+                    const __m512i a0_bc = _mm512_set1_epi32(nativeActivationWord(a0, group * 4));
+                    const __m512i a1_bc = _mm512_set1_epi32(nativeActivationWord(a1, group * 4));
+                    const __m512i a2_bc = _mm512_set1_epi32(nativeActivationWord(a2, group * 4));
 
-                    const uint16_t *const scale_ptr = reinterpret_cast<const uint16_t *>(unit + scale_off) + col0;
-                    const __m512 bscale0 = loadScales512(packed, scale_ptr);
-                    const __m512 bscale1 = loadScales512(packed, scale_ptr + 16);
-
-                    const __m512i u0 = q8WeightBias512(a0);
-                    const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
-                    fp0_0 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp0_0, _mm512_sub_epi32(ia0_0, u0), bscale0, d0);
-                    fp0_1 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp0_1, _mm512_sub_epi32(ia0_1, u0), bscale1, d0);
-
-                    const __m512i u1 = q8WeightBias512(a1);
-                    const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
-                    fp1_0 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp1_0, _mm512_sub_epi32(ia1_0, u1), bscale0, d1);
-                    fp1_1 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp1_1, _mm512_sub_epi32(ia1_1, u1), bscale1, d1);
-
-                    const __m512i u2 = q8WeightBias512(a2);
-                    const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d);
-                    fp2_0 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp2_0, _mm512_sub_epi32(ia2_0, u2), bscale0, d2);
-                    fp2_1 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp2_1, _mm512_sub_epi32(ia2_1, u2), bscale1, d2);
+#define INT8_3ROW_SUBCHUNK(Z, IA0, IA1, IA2)                                     \
+    {                                                                            \
+        const __m512i b = _mm512_xor_si512(                                      \
+            _mm512_load_si512(gp + static_cast<size_t>(Z) * 64u),                \
+            sign_bit);                                                           \
+        IA0 = _mm512_dpbusd_epi32(IA0, b, a0_bc);                                \
+        IA1 = _mm512_dpbusd_epi32(IA1, b, a1_bc);                                \
+        IA2 = _mm512_dpbusd_epi32(IA2, b, a2_bc);                                \
+    }
+                    INT8_3ROW_SUBCHUNK(0, ia0_0, ia1_0, ia2_0)
+                    INT8_3ROW_SUBCHUNK(1, ia0_1, ia1_1, ia2_1)
+                    INT8_3ROW_SUBCHUNK(2, ia0_2, ia1_2, ia2_2)
+                    INT8_3ROW_SUBCHUNK(3, ia0_3, ia1_3, ia2_3)
+#undef INT8_3ROW_SUBCHUNK
+                }
+                if constexpr (UseT1)
+                {
+                    if (pf_t1 != nullptr)
+                    {
+                        _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T1);
+                        _mm_prefetch(pf_t1 + scale_off + 64, _MM_HINT_T1);
+                    }
+                    if (pf_t0 != nullptr)
+                    {
+                        _mm_prefetch(pf_t0 + scale_off, _MM_HINT_T0);
+                        _mm_prefetch(pf_t0 + scale_off + 64, _MM_HINT_T0);
+                    }
+                }
+                else if (pf_t1 != nullptr)
+                {
+                    _mm_prefetch(pf_t1 + scale_off, _MM_HINT_T0);
                 }
 
-                _mm512_storeu_ps(C_row0 + col0, fp0_0);
-                _mm512_storeu_ps(C_row0 + col0 + 16, fp0_1);
-                _mm512_storeu_ps(C_row1 + col0, fp1_0);
-                _mm512_storeu_ps(C_row1 + col0 + 16, fp1_1);
-                _mm512_storeu_ps(C_row2 + col0, fp2_0);
-                _mm512_storeu_ps(C_row2 + col0 + 16, fp2_1);
+                const uint16_t *const b_scales = reinterpret_cast<const uint16_t *>(unit + scale_off);
+                const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
+                const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
+                const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d);
+                const __m512i u0 = q8WeightBias512(a0);
+                const __m512i u1 = q8WeightBias512(a1);
+                const __m512i u2 = q8WeightBias512(a2);
+
+                // Stream 1 scale vector at a time across the 3 rows to avoid ZMM pressure in epilogue.
+                {
+                    const __m512 bs0 = loadScales512(packed, b_scales);
+                    fp0_0 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp0_0, _mm512_sub_epi32(ia0_0, u0), bs0, d0);
+                    fp1_0 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp1_0, _mm512_sub_epi32(ia1_0, u1), bs0, d1);
+                    fp2_0 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp2_0, _mm512_sub_epi32(ia2_0, u2), bs0, d2);
+                }
+                {
+                    const __m512 bs1 = loadScales512(packed, b_scales + 16);
+                    fp0_1 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp0_1, _mm512_sub_epi32(ia0_1, u0), bs1, d0);
+                    fp1_1 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp1_1, _mm512_sub_epi32(ia1_1, u1), bs1, d1);
+                    fp2_1 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp2_1, _mm512_sub_epi32(ia2_1, u2), bs1, d2);
+                }
+                {
+                    const __m512 bs2 = loadScales512(packed, b_scales + 32);
+                    fp0_2 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp0_2, _mm512_sub_epi32(ia0_2, u0), bs2, d0);
+                    fp1_2 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp1_2, _mm512_sub_epi32(ia1_2, u1), bs2, d1);
+                    fp2_2 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp2_2, _mm512_sub_epi32(ia2_2, u2), bs2, d2);
+                }
+                {
+                    const __m512 bs3 = loadScales512(packed, b_scales + 48);
+                    fp0_3 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp0_3, _mm512_sub_epi32(ia0_3, u0), bs3, d0);
+                    fp1_3 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp1_3, _mm512_sub_epi32(ia1_3, u1), bs3, d1);
+                    fp2_3 = accumulateSingleScaleBlockAVX512Static<GPUAligned>(fp2_3, _mm512_sub_epi32(ia2_3, u2), bs3, d2);
+                }
             }
+
+            _mm512_storeu_ps(C_row0 + 0,  fp0_0);
+            _mm512_storeu_ps(C_row0 + 16, fp0_1);
+            _mm512_storeu_ps(C_row0 + 32, fp0_2);
+            _mm512_storeu_ps(C_row0 + 48, fp0_3);
+            _mm512_storeu_ps(C_row1 + 0,  fp1_0);
+            _mm512_storeu_ps(C_row1 + 16, fp1_1);
+            _mm512_storeu_ps(C_row1 + 32, fp1_2);
+            _mm512_storeu_ps(C_row1 + 48, fp1_3);
+            _mm512_storeu_ps(C_row2 + 0,  fp2_0);
+            _mm512_storeu_ps(C_row2 + 16, fp2_1);
+            _mm512_storeu_ps(C_row2 + 32, fp2_2);
+            _mm512_storeu_ps(C_row2 + 48, fp2_3);
         };
         if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-            run_3row_q8.template operator()<true>();
+        {
+            if (use_t1)
+                run_3row_q8.template operator()<true, true>();
+            else
+                run_3row_q8.template operator()<true, false>();
+        }
+        else if (use_t1)
+        {
+            run_3row_q8.template operator()<false, true>();
+        }
         else
-            run_3row_q8.template operator()<false>();
+        {
+            run_3row_q8.template operator()<false, false>();
+        }
     }
 
     /**

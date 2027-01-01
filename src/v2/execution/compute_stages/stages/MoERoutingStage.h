@@ -346,7 +346,6 @@ namespace llaminar2
         {
             if (!params_.device_id.is_gpu() &&
                 !params_.owned_rows &&
-                !params_.force_decode_equivalent_verifier_prefill &&
                 !sp_prefill_tp_ctx_ &&
                 params_.input && params_.gate_weights &&
                 params_.output_indices && params_.output_weights &&

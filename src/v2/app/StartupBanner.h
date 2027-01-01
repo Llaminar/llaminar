@@ -36,6 +36,7 @@ namespace llaminar2
         // Phase 1: Cluster topology
         const ClusterInventory *cluster{nullptr};
         int threads_per_rank{0};
+        int threads_per_rank_max{0}; ///< Optional upper bound when ranks have heterogeneous thread budgets.
         std::string bind_policy; // e.g. "socket", "core"
 
         // Phase 2: Inference configuration

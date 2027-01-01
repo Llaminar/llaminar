@@ -97,10 +97,579 @@ int workerCount()
     return llaminar::v2::inLexicalWorkshare() ? omp_get_num_threads() : omp_get_max_threads();
 }
 
-/** @brief Undo the query rotation of one attention head. One instance serves every reader, so all of them round alike. */
-[[gnu::noinline]] void rotateBack(float *output, int dim, const RopePolicy &rope, int position)
+/** @brief Precomputed RoPE inverse frequencies for one policy (avoids per-head powf). */
+struct RopeFreqTable
 {
-    rotateTail(output, dim, rope, position, true);
+    int pairs = 0;
+    float freq[kMaxHeadDim / 2]{};
+
+    explicit RopeFreqTable(const RopePolicy &policy) noexcept : pairs(policy.ropeDim / 2)
+    {
+        for (int p = 0; p < pairs; ++p)
+            freq[p] = ropeFrequency(policy, p);
+    }
+
+    inline void cosSin(int position, bool inverse, float *cs_out) const noexcept
+    {
+        const float pos = static_cast<float>(position);
+        for (int p = 0; p < pairs; ++p)
+        {
+            const float angle = pos * freq[p];
+            cs_out[2 * p] = cosf(angle);
+            cs_out[2 * p + 1] = inverse ? -sinf(angle) : sinf(angle);
+        }
+    }
+};
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define LLAMINAR_DSV4_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
+#else
+#define LLAMINAR_DSV4_NO_CONTRACT
+#endif
+
+/** @brief Fold triangular causal work symmetrically across static OpenMP slices (bijection on [0, rows)). */
+inline int foldCausalRow(int raw, int rows) noexcept
+{
+    return (raw & 1) ? (rows - 1 - (raw >> 1)) : (raw >> 1);
+}
+
+/** @brief Vectorized FP64 sum-of-squares (no FMA contraction) for RMSNorm in hcRead and headNormRope. */
+LLAMINAR_DSV4_NO_CONTRACT inline double sumSquaresFP64(ISALevel isa, const float *x, int n) noexcept
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    int i = 0;
+    double ss = 0.0;
+#if defined(__AVX512F__)
+    if (isa >= ISALevel::AVX512 && n >= 8)
+    {
+        __m512d s0 = _mm512_setzero_pd();
+        __m512d s1 = _mm512_setzero_pd();
+        __m512d s2 = _mm512_setzero_pd();
+        __m512d s3 = _mm512_setzero_pd();
+        for (; i + 32 <= n; i += 32)
+        {
+            const __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 0));
+            const __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 8));
+            const __m512d d2 = _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 16));
+            const __m512d d3 = _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 24));
+            s0 = _mm512_add_pd(s0, _mm512_mul_pd(d0, d0));
+            s1 = _mm512_add_pd(s1, _mm512_mul_pd(d1, d1));
+            s2 = _mm512_add_pd(s2, _mm512_mul_pd(d2, d2));
+            s3 = _mm512_add_pd(s3, _mm512_mul_pd(d3, d3));
+        }
+        s0 = _mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3));
+        for (; i + 8 <= n; i += 8)
+        {
+            const __m512d d = _mm512_cvtps_pd(_mm256_loadu_ps(x + i));
+            s0 = _mm512_add_pd(s0, _mm512_mul_pd(d, d));
+        }
+        ss = _mm512_reduce_add_pd(s0);
+    }
+    else
+#endif
+#if defined(__AVX2__)
+    if (isa >= ISALevel::AVX2 && n >= 4)
+    {
+        __m256d s0 = _mm256_setzero_pd();
+        __m256d s1 = _mm256_setzero_pd();
+        __m256d s2 = _mm256_setzero_pd();
+        __m256d s3 = _mm256_setzero_pd();
+        for (; i + 16 <= n; i += 16)
+        {
+            const __m256d d0 = _mm256_cvtps_pd(_mm_loadu_ps(x + i + 0));
+            const __m256d d1 = _mm256_cvtps_pd(_mm_loadu_ps(x + i + 4));
+            const __m256d d2 = _mm256_cvtps_pd(_mm_loadu_ps(x + i + 8));
+            const __m256d d3 = _mm256_cvtps_pd(_mm_loadu_ps(x + i + 12));
+            s0 = _mm256_add_pd(s0, _mm256_mul_pd(d0, d0));
+            s1 = _mm256_add_pd(s1, _mm256_mul_pd(d1, d1));
+            s2 = _mm256_add_pd(s2, _mm256_mul_pd(d2, d2));
+            s3 = _mm256_add_pd(s3, _mm256_mul_pd(d3, d3));
+        }
+        s0 = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
+        for (; i + 4 <= n; i += 4)
+        {
+            const __m256d d = _mm256_cvtps_pd(_mm_loadu_ps(x + i));
+            s0 = _mm256_add_pd(s0, _mm256_mul_pd(d, d));
+        }
+        const __m128d lo = _mm256_castpd256_pd128(s0);
+        const __m128d hi = _mm256_extractf128_pd(s0, 1);
+        const __m128d sum2 = _mm_add_pd(lo, hi);
+        ss = _mm_cvtsd_f64(_mm_add_sd(sum2, _mm_unpackhi_pd(sum2, sum2)));
+    }
+#endif
+    (void)isa;
+    for (; i < n; ++i) ss += static_cast<double>(x[i]) * x[i];
+    return ss;
+}
+
+/** @brief Exact elementwise `v[d] = (v[d] * inv) * (gain ? gain[d] : 1.0f)` (0-ULP identical across ISAs). */
+LLAMINAR_DSV4_NO_CONTRACT inline void scaleGainInPlace(ISALevel isa, float *v, int n, float inv, const float *gain) noexcept
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    int d = 0;
+#if defined(__AVX512F__)
+    if (isa >= ISALevel::AVX512)
+    {
+        const __m512 vinv = _mm512_set1_ps(inv);
+        if (gain)
+        {
+            for (; d + 16 <= n; d += 16)
+                _mm512_storeu_ps(v + d, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(v + d), vinv), _mm512_loadu_ps(gain + d)));
+        }
+        else
+        {
+            for (; d + 16 <= n; d += 16)
+                _mm512_storeu_ps(v + d, _mm512_mul_ps(_mm512_loadu_ps(v + d), vinv));
+        }
+    }
+    else
+#endif
+#if defined(__AVX2__)
+    if (isa >= ISALevel::AVX2)
+    {
+        const __m256 vinv = _mm256_set1_ps(inv);
+        if (gain)
+        {
+            for (; d + 8 <= n; d += 8)
+                _mm256_storeu_ps(v + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(v + d), vinv), _mm256_loadu_ps(gain + d)));
+        }
+        else
+        {
+            for (; d + 8 <= n; d += 8)
+                _mm256_storeu_ps(v + d, _mm256_mul_ps(_mm256_loadu_ps(v + d), vinv));
+        }
+    }
+#endif
+    (void)isa;
+    if (gain)
+        for (; d < n; ++d) v[d] = (v[d] * inv) * gain[d];
+    else
+        for (; d < n; ++d) v[d] = v[d] * inv;
+}
+
+/** @brief Rotate trailing rope channels using precomputed interleaved [cos, sin] (0-ULP identical across all ISAs & rotateTail). */
+[[gnu::noinline]] LLAMINAR_DSV4_NO_CONTRACT void applyRopeTail(
+    ISALevel isa, float *output, int dim, int pairs, const float *cs_tab) noexcept
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    float *tail = output + (dim - pairs * 2);
+    int pair = 0;
+#if defined(__AVX512F__)
+    if (isa >= ISALevel::AVX512 && pairs >= 8)
+    {
+        for (; pair + 8 <= pairs; pair += 8)
+        {
+            const __m512 v = _mm512_loadu_ps(tail + 2 * pair);
+            const __m512 x0 = _mm512_moveldup_ps(v);
+            const __m512 x1 = _mm512_movehdup_ps(v);
+            const __m512 cs = _mm512_loadu_ps(cs_tab + 2 * pair);
+            const __m512 sc = _mm512_permute_ps(cs, 0xB1);
+            const __m512 prod = _mm512_mul_ps(x1, sc);
+            _mm512_storeu_ps(tail + 2 * pair, _mm512_fmaddsub_ps(x0, cs, prod));
+        }
+    }
+    else
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+    if (isa >= ISALevel::AVX2 && pairs >= 4)
+    {
+        for (; pair + 4 <= pairs; pair += 4)
+        {
+            const __m256 v = _mm256_loadu_ps(tail + 2 * pair);
+            const __m256 x0 = _mm256_moveldup_ps(v);
+            const __m256 x1 = _mm256_movehdup_ps(v);
+            const __m256 cs = _mm256_loadu_ps(cs_tab + 2 * pair);
+            const __m256 sc = _mm256_permute_ps(cs, 0xB1);
+            const __m256 prod = _mm256_mul_ps(x1, sc);
+            _mm256_storeu_ps(tail + 2 * pair, _mm256_fmaddsub_ps(x0, cs, prod));
+        }
+    }
+#endif
+    (void)isa;
+    for (; pair < pairs; ++pair)
+    {
+        const float c = cs_tab[2 * pair];
+        const float s = cs_tab[2 * pair + 1];
+        const float x0 = tail[2 * pair];
+        const float x1 = tail[2 * pair + 1];
+        tail[2 * pair] = std::fma(x0, c, -(x1 * s));
+        tail[2 * pair + 1] = std::fma(x0, s, x1 * c);
+    }
+}
+
+/** @brief Exact 0-ULP SIMD Walsh-Hadamard transform (Sylvester order, scaled by n^-0.5). */
+LLAMINAR_DSV4_NO_CONTRACT inline void hadamardSIMD(ISALevel isa, float *values, int n) noexcept
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#if defined(__AVX512F__)
+    if (isa >= ISALevel::AVX512 && n >= 16 && (n & 15) == 0)
+    {
+        auto stage1to8 = [](__m512 v) __attribute__((always_inline)) -> __m512 {
+            // h = 1
+            {
+                const __m512 a = _mm512_moveldup_ps(v);
+                const __m512 b = _mm512_movehdup_ps(v);
+                v = _mm512_mask_mov_ps(_mm512_add_ps(a, b), __mmask16{0xAAAAu}, _mm512_sub_ps(a, b));
+            }
+            // h = 2
+            {
+                const __m512 a = _mm512_permute_ps(v, 0x44);
+                const __m512 b = _mm512_permute_ps(v, 0xEE);
+                v = _mm512_mask_mov_ps(_mm512_add_ps(a, b), __mmask16{0xCCCCu}, _mm512_sub_ps(a, b));
+            }
+            // h = 4
+            {
+                const __m512 a = _mm512_shuffle_f32x4(v, v, 0xA0);
+                const __m512 b = _mm512_shuffle_f32x4(v, v, 0xF5);
+                v = _mm512_mask_mov_ps(_mm512_add_ps(a, b), __mmask16{0xF0F0u}, _mm512_sub_ps(a, b));
+            }
+            // h = 8
+            {
+                const __m512 a = _mm512_shuffle_f32x4(v, v, 0x44);
+                const __m512 b = _mm512_shuffle_f32x4(v, v, 0xEE);
+                v = _mm512_mask_mov_ps(_mm512_add_ps(a, b), __mmask16{0xFF00u}, _mm512_sub_ps(a, b));
+            }
+            return v;
+        };
+        const __m512 vscale = _mm512_set1_ps(qat::hadamardScale(n));
+        if (n == 128)
+        {
+            __m512 v[8];
+#pragma GCC unroll 8
+            for (int k = 0; k < 8; ++k) v[k] = stage1to8(_mm512_loadu_ps(values + k * 16));
+            auto bfly = [](__m512 &a, __m512 &b) __attribute__((always_inline)) {
+                const __m512 sum = _mm512_add_ps(a, b);
+                const __m512 diff = _mm512_sub_ps(a, b);
+                a = sum;
+                b = diff;
+            };
+            // h = 16
+            bfly(v[0], v[1]); bfly(v[2], v[3]); bfly(v[4], v[5]); bfly(v[6], v[7]);
+            // h = 32
+            bfly(v[0], v[2]); bfly(v[1], v[3]); bfly(v[4], v[6]); bfly(v[5], v[7]);
+            // h = 64
+            bfly(v[0], v[4]); bfly(v[1], v[5]); bfly(v[2], v[6]); bfly(v[3], v[7]);
+#pragma GCC unroll 8
+            for (int k = 0; k < 8; ++k) _mm512_storeu_ps(values + k * 16, _mm512_mul_ps(v[k], vscale));
+            return;
+        }
+        for (int i = 0; i < n; i += 16)
+            _mm512_storeu_ps(values + i, stage1to8(_mm512_loadu_ps(values + i)));
+        for (int h = 16; h < n; h *= 2)
+            for (int i = 0; i < n; i += 2 * h)
+                for (int j = i; j < i + h; j += 16)
+                {
+                    const __m512 a = _mm512_loadu_ps(values + j);
+                    const __m512 b = _mm512_loadu_ps(values + j + h);
+                    _mm512_storeu_ps(values + j, _mm512_add_ps(a, b));
+                    _mm512_storeu_ps(values + j + h, _mm512_sub_ps(a, b));
+                }
+        for (int i = 0; i < n; i += 16)
+            _mm512_storeu_ps(values + i, _mm512_mul_ps(_mm512_loadu_ps(values + i), vscale));
+        return;
+    }
+#endif
+#if defined(__AVX2__)
+    if (isa >= ISALevel::AVX2 && n >= 8 && (n & 7) == 0)
+    {
+        auto stage1to4 = [](__m256 v) __attribute__((always_inline)) -> __m256 {
+            {
+                const __m256 a = _mm256_moveldup_ps(v);
+                const __m256 b = _mm256_movehdup_ps(v);
+                v = _mm256_blend_ps(_mm256_add_ps(a, b), _mm256_sub_ps(a, b), 0xAA);
+            }
+            {
+                const __m256 a = _mm256_permute_ps(v, 0x44);
+                const __m256 b = _mm256_permute_ps(v, 0xEE);
+                v = _mm256_blend_ps(_mm256_add_ps(a, b), _mm256_sub_ps(a, b), 0xCC);
+            }
+            {
+                const __m256 a = _mm256_permute2f128_ps(v, v, 0x00);
+                const __m256 b = _mm256_permute2f128_ps(v, v, 0x11);
+                v = _mm256_blend_ps(_mm256_add_ps(a, b), _mm256_sub_ps(a, b), 0xF0);
+            }
+            return v;
+        };
+        for (int i = 0; i < n; i += 8)
+            _mm256_storeu_ps(values + i, stage1to4(_mm256_loadu_ps(values + i)));
+        for (int h = 8; h < n; h *= 2)
+            for (int i = 0; i < n; i += 2 * h)
+                for (int j = i; j < i + h; j += 8)
+                {
+                    const __m256 a = _mm256_loadu_ps(values + j);
+                    const __m256 b = _mm256_loadu_ps(values + j + h);
+                    _mm256_storeu_ps(values + j, _mm256_add_ps(a, b));
+                    _mm256_storeu_ps(values + j + h, _mm256_sub_ps(a, b));
+                }
+        const __m256 vscale = _mm256_set1_ps(qat::hadamardScale(n));
+        for (int i = 0; i < n; i += 8)
+            _mm256_storeu_ps(values + i, _mm256_mul_ps(_mm256_loadu_ps(values + i), vscale));
+        return;
+    }
+#endif
+    (void)isa;
+    qat::hadamard(values, n);
+}
+
+/** @brief Exact 0-ULP SIMD QAT post-op (FP8NopeBF16Rope / HadamardFP4 / HadamardE4M3). */
+LLAMINAR_DSV4_NO_CONTRACT inline void applyQatSIMD(
+    ISALevel isa, ActivationQuant quant, float *values, int headDim, int ropeDim) noexcept
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (quant == ActivationQuant::None)
+        return;
+    if (quant == ActivationQuant::FP8NopeBF16Rope)
+    {
+        const int nope = headDim - ropeDim;
+#if defined(__AVX512F__)
+        if (isa >= ISALevel::AVX512)
+        {
+            const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+            const __m512i sign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+            const __m512 v448 = _mm512_set1_ps(448.0f);
+            const __m512 vsub_thresh = _mm512_set1_ps(0.015625f);
+            const __m512 v512 = _mm512_set1_ps(512.0f);
+            const __m512 v_inv512 = _mm512_set1_ps(0.001953125f);
+            const __m512i v257 = _mm512_set1_epi32(257);
+            const __m512i v3 = _mm512_set1_epi32(3);
+            const __m512i v121 = _mm512_set1_epi32(121);
+            for (int b = 0; b < nope; b += kFP8BlockSize)
+            {
+                float *blk = values + b;
+                const __m512 v0 = _mm512_loadu_ps(blk + 0);
+                const __m512 v1 = _mm512_loadu_ps(blk + 16);
+                const __m512 v2 = _mm512_loadu_ps(blk + 32);
+                const __m512 v3v = _mm512_loadu_ps(blk + 48);
+                auto abs_ps = [&](__m512 x) __attribute__((always_inline)) {
+                    return _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x), abs_mask));
+                };
+                // Put abs_ps first so x86 vmaxps treats NaN like fmaxf(0, abs).
+                __m512 vmax = _mm512_max_ps(abs_ps(v0), _mm512_setzero_ps());
+                vmax = _mm512_max_ps(abs_ps(v1), vmax);
+                vmax = _mm512_max_ps(abs_ps(v2), vmax);
+                vmax = _mm512_max_ps(abs_ps(v3v), vmax);
+                const float amax = _mm512_reduce_max_ps(vmax);
+                const int k = qat::fp8ScaleExponent(amax);
+                const __m512 vinv = _mm512_set1_ps(qat::exp2i(-k));
+                const __m512 vsc = _mm512_set1_ps(qat::exp2i(k));
+                auto fq16 = [&](__m512 v) __attribute__((always_inline)) -> __m512 {
+                    const __m512 x = _mm512_mul_ps(v, vinv);
+                    const __m512i xi = _mm512_castps_si512(x);
+                    const __m512i sign = _mm512_and_si512(xi, sign_mask);
+                    const __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(xi, abs_mask));
+                    const __m512 a = _mm512_min_ps(ax, v448);
+                    const __mmask16 is_sub = _mm512_cmp_ps_mask(a, vsub_thresh, _CMP_LT_OQ);
+                    const __m512 mag_sub = _mm512_mul_ps(
+                        _mm512_roundscale_ps(_mm512_mul_ps(a, v512), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                        v_inv512);
+                    const __m512i e_biased = _mm512_max_epi32(_mm512_srli_epi32(_mm512_castps_si512(a), 23), v121);
+                    const __m512 exp_up = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_sub_epi32(v257, e_biased), 23));
+                    const __m512 exp_dn = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_sub_epi32(e_biased, v3), 23));
+                    const __m512 mag_norm = _mm512_mul_ps(
+                        _mm512_roundscale_ps(_mm512_mul_ps(a, exp_up), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                        exp_dn);
+                    const __m512 mag = _mm512_mask_blend_ps(is_sub, mag_norm, mag_sub);
+                    const __m512 signed_val = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(mag), sign));
+                    return _mm512_mul_ps(signed_val, vsc);
+                };
+                _mm512_storeu_ps(blk + 0, fq16(v0));
+                _mm512_storeu_ps(blk + 16, fq16(v1));
+                _mm512_storeu_ps(blk + 32, fq16(v2));
+                _mm512_storeu_ps(blk + 48, fq16(v3v));
+            }
+            const __m512i v7fff = _mm512_set1_epi32(0x7FFF);
+            const __m512i v1 = _mm512_set1_epi32(1);
+            const __m512i vhi = _mm512_set1_epi32(static_cast<int>(0xFFFF0000u));
+            int c = nope;
+            for (; c + 16 <= headDim; c += 16)
+            {
+                const __m512i bits = _mm512_loadu_si512(values + c);
+                const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), v1);
+                const __m512i rounded = _mm512_and_si512(_mm512_add_epi32(_mm512_add_epi32(bits, v7fff), lsb), vhi);
+                _mm512_storeu_si512(values + c, rounded);
+            }
+            for (; c < headDim; ++c) values[c] = qat::decodeBF16(qat::encodeBF16(values[c]));
+            return;
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2)
+        {
+            const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+            const __m256i sign_mask = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+            const __m256 v448 = _mm256_set1_ps(448.0f);
+            const __m256 vsub_thresh = _mm256_set1_ps(0.015625f);
+            const __m256 v512 = _mm256_set1_ps(512.0f);
+            const __m256 v_inv512 = _mm256_set1_ps(0.001953125f);
+            const __m256i v257 = _mm256_set1_epi32(257);
+            const __m256i v3 = _mm256_set1_epi32(3);
+            const __m256i v121 = _mm256_set1_epi32(121);
+            for (int b = 0; b < nope; b += kFP8BlockSize)
+            {
+                float *blk = values + b;
+                __m256 vmax = _mm256_setzero_ps();
+                for (int i = 0; i < kFP8BlockSize; i += 8)
+                {
+                    const __m256 ax = _mm256_castsi256_ps(_mm256_and_si256(
+                        _mm256_castps_si256(_mm256_loadu_ps(blk + i)), abs_mask));
+                    vmax = _mm256_max_ps(ax, vmax);
+                }
+                const __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+                const __m128 m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+                const float amax = _mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1)));
+                const int k = qat::fp8ScaleExponent(amax);
+                const __m256 vinv = _mm256_set1_ps(qat::exp2i(-k));
+                const __m256 vsc = _mm256_set1_ps(qat::exp2i(k));
+                for (int i = 0; i < kFP8BlockSize; i += 8)
+                {
+                    const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(blk + i), vinv);
+                    const __m256i xi = _mm256_castps_si256(x);
+                    const __m256i sign = _mm256_and_si256(xi, sign_mask);
+                    const __m256 ax = _mm256_castsi256_ps(_mm256_and_si256(xi, abs_mask));
+                    const __m256 a = _mm256_min_ps(ax, v448);
+                    const __m256 is_sub = _mm256_cmp_ps(a, vsub_thresh, _CMP_LT_OQ);
+                    const __m256 mag_sub = _mm256_mul_ps(
+                        _mm256_round_ps(_mm256_mul_ps(a, v512), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                        v_inv512);
+                    const __m256i e_biased = _mm256_max_epi32(_mm256_srli_epi32(_mm256_castps_si256(a), 23), v121);
+                    const __m256 exp_up = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(v257, e_biased), 23));
+                    const __m256 exp_dn = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(e_biased, v3), 23));
+                    const __m256 mag_norm = _mm256_mul_ps(
+                        _mm256_round_ps(_mm256_mul_ps(a, exp_up), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                        exp_dn);
+                    const __m256 mag = _mm256_blendv_ps(mag_norm, mag_sub, is_sub);
+                    const __m256 signed_val = _mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(mag), sign));
+                    _mm256_storeu_ps(blk + i, _mm256_mul_ps(signed_val, vsc));
+                }
+            }
+            const __m256i v7fff = _mm256_set1_epi32(0x7FFF);
+            const __m256i v1 = _mm256_set1_epi32(1);
+            const __m256i vhi = _mm256_set1_epi32(static_cast<int>(0xFFFF0000u));
+            int c = nope;
+            for (; c + 8 <= headDim; c += 8)
+            {
+                const __m256i bits = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(values + c));
+                const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(bits, 16), v1);
+                const __m256i rounded = _mm256_and_si256(_mm256_add_epi32(_mm256_add_epi32(bits, v7fff), lsb), vhi);
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(values + c), rounded);
+            }
+            for (; c < headDim; ++c) values[c] = qat::decodeBF16(qat::encodeBF16(values[c]));
+            return;
+        }
+#endif
+        qat::apply(quant, values, headDim, ropeDim);
+        return;
+    }
+    if (quant == ActivationQuant::HadamardE4M3)
+    {
+        hadamardSIMD(isa, values, headDim);
+        return;
+    }
+    if (quant == ActivationQuant::HadamardFP4)
+    {
+        hadamardSIMD(isa, values, headDim);
+#if defined(__AVX512F__)
+        if (isa >= ISALevel::AVX512)
+        {
+            const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+            const __m512i sign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+            const __m512 v6 = _mm512_set1_ps(6.0f);
+            const __m512 v4 = _mm512_set1_ps(4.0f);
+            const __m512 v2 = _mm512_set1_ps(2.0f);
+            const __m512 v1 = _mm512_set1_ps(1.0f);
+            const __m512 v05 = _mm512_set1_ps(0.5f);
+            for (int b = 0; b < headDim; b += kFP4BlockSize)
+            {
+                float *blk = values + b;
+                const __m512 v0 = _mm512_loadu_ps(blk + 0);
+                const __m512 v1v = _mm512_loadu_ps(blk + 16);
+                const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+                const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1v), abs_mask));
+                const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a1, _mm512_max_ps(a0, _mm512_setzero_ps())));
+                const int k = qat::fp4ScaleExponent(amax);
+                const __m512 vinv = _mm512_set1_ps(qat::exp2i(-k));
+                const __m512 vsc = _mm512_set1_ps(qat::exp2i(k));
+                auto fq16 = [&](__m512 v) __attribute__((always_inline)) -> __m512 {
+                    const __m512 x = _mm512_mul_ps(v, vinv);
+                    const __m512i xi = _mm512_castps_si512(x);
+                    const __m512i sign = _mm512_and_si512(xi, sign_mask);
+                    const __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(xi, abs_mask));
+                    const __m512 a = _mm512_min_ps(ax, v6);
+                    const __mmask16 lt2 = _mm512_cmp_ps_mask(a, v2, _CMP_LT_OQ);
+                    const __mmask16 lt4 = _mm512_cmp_ps_mask(a, v4, _CMP_LT_OQ);
+                    const __m512 s = _mm512_mask_blend_ps(lt2, _mm512_mask_blend_ps(lt4, v05, v1), v2);
+                    const __m512 inv_s = _mm512_mask_blend_ps(lt2, _mm512_mask_blend_ps(lt4, v2, v1), v05);
+                    const __m512 mag = _mm512_mul_ps(
+                        _mm512_roundscale_ps(_mm512_mul_ps(a, s), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                        inv_s);
+                    const __m512 signed_val = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(mag), sign));
+                    return _mm512_mul_ps(signed_val, vsc);
+                };
+                _mm512_storeu_ps(blk + 0, fq16(v0));
+                _mm512_storeu_ps(blk + 16, fq16(v1v));
+            }
+            return;
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2)
+        {
+            const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+            const __m256i sign_mask = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+            const __m256 v6 = _mm256_set1_ps(6.0f);
+            const __m256 v4 = _mm256_set1_ps(4.0f);
+            const __m256 v2 = _mm256_set1_ps(2.0f);
+            const __m256 v1 = _mm256_set1_ps(1.0f);
+            const __m256 v05 = _mm256_set1_ps(0.5f);
+            for (int b = 0; b < headDim; b += kFP4BlockSize)
+            {
+                float *blk = values + b;
+                __m256 vmax = _mm256_setzero_ps();
+                for (int i = 0; i < kFP4BlockSize; i += 8)
+                {
+                    const __m256 ax = _mm256_castsi256_ps(_mm256_and_si256(
+                        _mm256_castps_si256(_mm256_loadu_ps(blk + i)), abs_mask));
+                    vmax = _mm256_max_ps(ax, vmax);
+                }
+                const __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+                const __m128 m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+                const float amax = _mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1)));
+                const int k = qat::fp4ScaleExponent(amax);
+                const __m256 vinv = _mm256_set1_ps(qat::exp2i(-k));
+                const __m256 vsc = _mm256_set1_ps(qat::exp2i(k));
+                for (int i = 0; i < kFP4BlockSize; i += 8)
+                {
+                    const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(blk + i), vinv);
+                    const __m256i xi = _mm256_castps_si256(x);
+                    const __m256i sign = _mm256_and_si256(xi, sign_mask);
+                    const __m256 ax = _mm256_castsi256_ps(_mm256_and_si256(xi, abs_mask));
+                    const __m256 a = _mm256_min_ps(ax, v6);
+                    const __m256 lt2 = _mm256_cmp_ps(a, v2, _CMP_LT_OQ);
+                    const __m256 lt4 = _mm256_cmp_ps(a, v4, _CMP_LT_OQ);
+                    const __m256 s = _mm256_blendv_ps(_mm256_blendv_ps(v05, v1, lt4), v2, lt2);
+                    const __m256 inv_s = _mm256_blendv_ps(_mm256_blendv_ps(v2, v1, lt4), v05, lt2);
+                    const __m256 mag = _mm256_mul_ps(
+                        _mm256_round_ps(_mm256_mul_ps(a, s), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                        inv_s);
+                    const __m256 signed_val = _mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(mag), sign));
+                    _mm256_storeu_ps(blk + i, _mm256_mul_ps(signed_val, vsc));
+                }
+            }
+            return;
+        }
+#endif
+        for (int b = 0; b < headDim; b += kFP4BlockSize) qat::fakeQuantFP4Block(values + b, kFP4BlockSize);
+    }
 }
 
 /**
@@ -142,14 +711,34 @@ void attendRows(int rows, int heads, int dim, float scale, const RopePolicy &rop
     float *output, Position position, Keys keys)
 {
     const auto isa = activeISALevel();
+    const RopeFreqTable freqs(rope);
     const int width = cpu_keys::unitsPerTask(rows, heads, cpu_keys::kTaskHeads, 2, workerCount()), groups = (heads + width - 1) / width;
-    forTasks(rows * groups, [&](int task) {
-        const int row = task / groups, head = task % groups * width, count = std::min(width, heads - head);
+    const int total_tasks = rows * groups;
+    auto run_task = [&](int task) {
+        const int row = foldCausalRow(task / groups, rows), head = task % groups * width, count = std::min(width, heads - head);
         const auto offset = (static_cast<std::size_t>(row) * heads + head) * dim;
         const auto [visible, key] = keys(row);
         cpu_keys::attend(isa, query + offset, sinks + head, count, dim, scale, visible, key, output + offset);
-        for (int h = 0; h < count; ++h) rotateBack(output + offset + static_cast<std::size_t>(h) * dim, dim, rope, position(row));
-    });
+        if (freqs.pairs > 0)
+        {
+            float cs_tab[kMaxHeadDim];
+            freqs.cosSin(position(row), true, cs_tab);
+            for (int h = 0; h < count; ++h)
+                applyRopeTail(isa, output + offset + static_cast<std::size_t>(h) * dim, dim, freqs.pairs, cs_tab);
+        }
+    };
+    if (total_tasks >= 32)
+    {
+        auto work = [&]() {
+#pragma omp for schedule(dynamic, 4)
+            for (int task = 0; task < total_tasks; ++task) run_task(task);
+        };
+        OMP_WORKSHARE_REGION(work);
+    }
+    else
+    {
+        forTasks(total_tasks, run_task);
+    }
 }
 
 /** @brief Index queries of a few rows, their score scratch, and where their selection goes. */
@@ -200,14 +789,19 @@ void selectIndexBlocks(const IndexSelection &a, Visible visible, Entry entry)
     const int parts = (tiles + width - 1) / width;
     if (parts <= 1)
     {
-        forTasks(a.rows, [&](int row) { score(row, 0, most); select(row); });
+        forTasks(a.rows, [&](int raw) {
+            const int row = foldCausalRow(raw, a.rows);
+            score(row, 0, most);
+            select(row);
+        });
         return;
     }
     forTasks(a.rows * parts, [&](int task) {
+        const int row = foldCausalRow(task / parts, a.rows);
         const int first = task % parts * width * tileKeys;
-        score(task / parts, first, first + width * tileKeys);
+        score(row, first, first + width * tileKeys);
     });
-    forTasks(a.rows, select);
+    forTasks(a.rows, [&](int raw) { select(foldCausalRow(raw, a.rows)); });
 }
 
 /** @brief Check typed source/output spans as complete half-open byte ranges before a workshare. */
@@ -306,8 +900,7 @@ public:
         const auto isa = activeISALevel();
         forTasks(rows, [&](int r) {
             const float *x = a.trunk + static_cast<std::size_t>(r) * width;
-            double ss = 0.0;
-            for (int i = 0; i < width; ++i) ss += static_cast<double>(x[i]) * x[i];
+            const double ss = sumSquaresFP64(isa, x, width);
             const float rs = 1.0f / sqrtf(static_cast<float>(ss / width) + a.normEps);
             const float *m = a.mixes + static_cast<std::size_t>(r) * mixWidth;
             float pre[cpu_streams::kMaxStreams];
@@ -328,10 +921,9 @@ public:
                 std::copy(out, out + a.hidden, a.mixed + static_cast<std::size_t>(r) * a.hidden);
             if (a.gain)
             {
-                double s2 = 0.0;
-                for (int d = 0; d < a.hidden; ++d) s2 += static_cast<double>(out[d]) * out[d];
+                const double s2 = sumSquaresFP64(isa, out, a.hidden);
                 const float inv = 1.0f / sqrtf(static_cast<float>(s2 / a.hidden) + a.outputEps);
-                for (int d = 0; d < a.hidden; ++d) out[d] = out[d] * inv * a.gain[d];
+                scaleGainInPlace(isa, out, a.hidden, inv, a.gain);
             }
         });
     }
@@ -343,6 +935,17 @@ public:
         const int rows = liveRows(a.extent);
         const int hc = a.hc;
         const auto isa = activeISALevel();
+        if (rows == 1 && a.hidden >= 512)
+        {
+            constexpr int kChunk = 256;
+            const int chunks = (a.hidden + kChunk - 1) / kChunk;
+            forTasks(chunks, [&](int c) {
+                const int d0 = c * kChunk;
+                const int d1 = std::min(a.hidden, d0 + kChunk);
+                cpu_streams::writeRange(isa, a.trunk, hc, a.hidden, d0, d1, a.block, a.post, a.comb, a.output);
+            });
+            return;
+        }
         forTasks(rows, [&](int r) {
             const std::size_t row = static_cast<std::size_t>(r), base = row * hc * a.hidden;
             cpu_streams::write(isa, a.trunk + base, hc, a.hidden, a.block + row * a.hidden, a.post + row * hc,
@@ -371,18 +974,34 @@ public:
                 "headNormRope requires data, positions (when rotating) and headDim >= ropeDim");
         requireQuant(a.quant, a.headDim, a.rope.ropeDim);
         const int rows = liveRows(a.extent);
-        forTasks(rows * a.heads, [&](int task) {
-            const int r = task / a.heads;
-            float *v = a.data + static_cast<std::size_t>(task) * a.headDim;
-            if (a.normalize)
+        if (rows == 0) return;
+        const auto isa = activeISALevel();
+        const RopeFreqTable freqs(a.rope);
+        const int workers = std::max(1, workerCount());
+        const int head_chunk = (rows >= workers)
+            ? a.heads
+            : std::max(1, (a.heads + workers - 1) / workers);
+        const int groups = (a.heads + head_chunk - 1) / head_chunk;
+        forTasks(rows * groups, [&](int task) {
+            const int r = task / groups;
+            const int h0 = (task % groups) * head_chunk;
+            const int h_end = std::min(a.heads, h0 + head_chunk);
+            float cs_tab[kMaxHeadDim];
+            if (freqs.pairs > 0)
+                freqs.cosSin(a.positions[r], a.inverse, cs_tab);
+            for (int h = h0; h < h_end; ++h)
             {
-                double ss = 0.0;
-                for (int d = 0; d < a.headDim; ++d) ss += static_cast<double>(v[d]) * v[d];
-                const float inv = 1.0f / sqrtf(static_cast<float>(ss / a.headDim) + a.eps);
-                for (int d = 0; d < a.headDim; ++d) v[d] = v[d] * inv * (a.gain ? a.gain[d] : 1.0f);
+                float *v = a.data + (static_cast<std::size_t>(r) * a.heads + h) * a.headDim;
+                if (a.normalize)
+                {
+                    const double ss = sumSquaresFP64(isa, v, a.headDim);
+                    const float inv = 1.0f / sqrtf(static_cast<float>(ss / a.headDim) + a.eps);
+                    scaleGainInPlace(isa, v, a.headDim, inv, a.gain);
+                }
+                if (freqs.pairs > 0)
+                    applyRopeTail(isa, v, a.headDim, freqs.pairs, cs_tab);
+                applyQatSIMD(isa, a.quant, v, a.headDim, a.rope.ropeDim);
             }
-            if (a.rope.ropeDim > 0) rotateTail(v, a.headDim, a.rope, a.positions[r], a.inverse);
-            qat::apply(a.quant, v, a.headDim, a.rope.ropeDim);
         });
     }
 
@@ -795,7 +1414,9 @@ void runCPUDeepSeekV4VerifierSparseAttention(const DeepSeekV4CPUVerifierSparseAt
 
 void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, std::span<float> decodedContext)
 {
-    require(a.blockRows > 0 && a.heads > 0 && a.window > 0 && a.format.valid() &&
+    const int queryRows = a.queryRows > 0 ? a.queryRows : a.blockRows;
+    require(a.blockRows > 0 && queryRows > 0 && queryRows <= a.blockRows &&
+            a.heads > 0 && a.window > 0 && a.format.valid() &&
             a.format.headDim <= kMaxHeadDim && a.format.ropeDim == a.rope.ropeDim &&
             a.blockRows <= std::numeric_limits<int>::max() / a.heads,
             "DSpark block attention geometry");
@@ -817,8 +1438,8 @@ void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, std
         forTasks(live, [&](int slot) {
             cpu_keys::decode(isa, a.format, ring + slot * stride, decodedContext.data() + static_cast<std::size_t>(slot) * dim);
         });
-    attendRows(a.blockRows, a.heads, dim, a.scale, a.rope, a.query, a.sinks, a.output, [&](int row) { return frontier + row; }, [&](int) {
-        // Unlike target attention, even the first query sees the last draft row.
+    attendRows(queryRows, a.heads, dim, a.scale, a.rope, a.query, a.sinks, a.output, [&](int row) { return frontier + row; }, [&](int) {
+        // Unlike target attention, even the first query sees all blockRows draft keys (Track 113 tight_rows).
         return std::pair{live + a.blockRows, [&, live, dim](int i, float *) -> const float * {
             return i < live ? decodedContext.data() + static_cast<std::size_t>(i) * dim : a.blockKV + static_cast<std::size_t>(i - live) * dim;
         }};
@@ -917,7 +1538,9 @@ void runCPUDeepSeekV4NextNAttention(const NextNAttentionArgs &a, std::span<float
             return i < live ? decoded.data() + static_cast<std::size_t>(i) * dim : a.key;
         }};
     });
-    qat::packKVEntry(a.format, a.key, a.pending + static_cast<std::size_t>(a.step) * stride);
+    OMP_SINGLE([&]() {
+        qat::packKVEntry(a.format, a.key, a.pending + static_cast<std::size_t>(a.step) * stride);
+    });
 }
 
 std::unique_ptr<IDeepSeekV4Kernels> createCPUDeepSeekV4Kernels()

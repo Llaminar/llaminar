@@ -2196,10 +2196,10 @@ namespace llaminar2
     IComputeStage::CPURetainedTeamMode MoEExpertComputeStage::cpuRetainedTeamMode() const noexcept
     {
         if (params_.device_id.is_gpu() ||
-            params_.seq_len <= 1 ||
+            params_.seq_len < 1 ||
             usesCpuStorageCache() ||
-            params_.canonical_route_contributions != nullptr ||
-            params_.force_decode_equivalent_verifier_prefill ||
+            (params_.canonical_route_contributions != nullptr &&
+             (params_.seq_len != 1 || params_.force_decode_equivalent_verifier_prefill)) ||
             params_.force_grouped_verifier_prefill_for_decode ||
             params_.prefix_runtime_device_rehydration ||
             overlay_service_telemetry_layer_ != nullptr ||
@@ -2390,6 +2390,7 @@ namespace llaminar2
                 {
                     clearCPUApportionedResidencyPointers();
                     cpu_apportioned_retained_lease_.reset();
+                    releaseCPUJointInvocation();
                 }
             }
             return completed;
@@ -2634,6 +2635,11 @@ namespace llaminar2
 
         if (params_.force_decode_equivalent_verifier_prefill)
         {
+            if (!is_gpu && llaminar::v2::inLexicalWorkshare() &&
+                !usesCpuStorageCache() && !params_.canonical_route_contributions)
+            {
+                return executeCPUGroupedDecodeEquivalentRows(ctx, CPUGroupedRowsPurpose::MTPVerifier);
+            }
             return executeDecodeEquivalentVerifierPrefill(ctx);
         }
 
@@ -2650,6 +2656,12 @@ namespace llaminar2
         if (params_.seq_len == 1 &&
             !params_.force_grouped_verifier_prefill_for_decode)
         {
+            if (!is_gpu && llaminar::v2::inLexicalWorkshare() && !usesCpuStorageCache())
+            {
+                if (params_.canonical_route_contributions || cpu_host_packet)
+                    return executeCPUSparseOverlayOneRowInTeam(ctx);
+                return executeCPUGroupedDecodeEquivalentRows(ctx, CPUGroupedRowsPurpose::Decode);
+            }
             return executeSingleToken(ctx, serviceTelemetryPhaseHint());
         }
 
@@ -4327,9 +4339,18 @@ namespace llaminar2
         if (llaminar::v2::inLexicalWorkshare() &&
             !usesCpuStorageCache() &&
             !params_.canonical_route_contributions &&
-            purpose == CPUGroupedRowsPurpose::OrdinaryPrefill &&
+            (purpose == CPUGroupedRowsPurpose::OrdinaryPrefill ||
+             purpose == CPUGroupedRowsPurpose::MTPVerifier ||
+             purpose == CPUGroupedRowsPurpose::Decode) &&
             !borrowed_transport_hidden)
         {
+            const bool verifier_rows = (purpose == CPUGroupedRowsPurpose::MTPVerifier);
+            const bool decode_rows = (purpose == CPUGroupedRowsPurpose::Decode);
+            const auto proj_purpose = decode_rows
+                ? cpu::native_quantised::ProjectionRowsPurpose::Decode
+                : (verifier_rows ? cpu::native_quantised::ProjectionRowsPurpose::MTPVerifier
+                                 : cpu::native_quantised::ProjectionRowsPurpose::Prefill);
+
             CPUGroupedMoESerialWorkspace::InvocationLease team_serial_lease;
             if (omp_get_thread_num() == 0 && params_.cpu_grouped_serial_workspace)
             {
@@ -4391,6 +4412,8 @@ namespace llaminar2
                     {
                         const float *row_weights =
                             routing_wt_data + static_cast<size_t>(row) * static_cast<size_t>(top_k);
+                        int routing_int_indices[16] = {};
+                        bool compute_here[16] = {};
                         for (int route = 0; route < top_k; ++route)
                         {
                             const size_t flat_slot =
@@ -4400,35 +4423,58 @@ namespace llaminar2
                             if (!std::isfinite(weight))
                                 return out;
                             if (weight == 0.0f)
+                            {
+                                routing_int_indices[route] = -1;
                                 continue;
+                            }
                             const int expert_id = static_cast<int>(routing_idx_data[flat_slot]);
                             if (expert_id < 0 || expert_id >= num_experts)
                                 return out;
-
-                            bool compute_here = false;
-                            if (has_prefill_mask)
+                            routing_int_indices[route] = expert_id;
+                        }
+                        if ((verifier_rows || decode_rows) && has_replicas)
+                        {
+                            params_.replica_set.assignForToken(
+                                routing_int_indices, row_weights, top_k, params_.my_socket_id,
+                                active_mask, compute_here, params_.layer_idx);
+                        }
+                        else
+                        {
+                            for (int route = 0; route < top_k; ++route)
                             {
-                                compute_here = params_.replica_set.prefill_mask[static_cast<size_t>(expert_id)];
-                            }
-                            else if (!active_mask.empty())
-                            {
-                                compute_here = active_mask[static_cast<size_t>(expert_id)];
-                                if (compute_here && has_replicas &&
-                                    params_.replica_set.isReplicatedForLayer(params_.layer_idx, expert_id) &&
-                                    params_.replica_set.ownerParticipant(params_.layer_idx, expert_id) != params_.my_socket_id)
+                                if (row_weights[route] == 0.0f)
+                                    continue;
+                                const int expert_id = routing_int_indices[route];
+                                if (!verifier_rows && !decode_rows && has_prefill_mask)
                                 {
-                                    compute_here = false;
+                                    compute_here[route] =
+                                        params_.replica_set.prefill_mask[static_cast<size_t>(expert_id)];
+                                }
+                                else if (!active_mask.empty())
+                                {
+                                    bool local = active_mask[static_cast<size_t>(expert_id)];
+                                    if (!verifier_rows && !decode_rows && local && has_replicas &&
+                                        params_.replica_set.isReplicatedForLayer(params_.layer_idx, expert_id) &&
+                                        params_.replica_set.ownerParticipant(params_.layer_idx, expert_id) != params_.my_socket_id)
+                                        local = false;
+                                    compute_here[route] = local;
+                                }
+                                else
+                                {
+                                    compute_here[route] = (expert_id >= local_start && expert_id < local_end);
                                 }
                             }
-                            else
-                            {
-                                compute_here = (expert_id >= local_start && expert_id < local_end);
-                            }
-                            if (!compute_here)
+                        }
+                        for (int route = 0; route < top_k; ++route)
+                        {
+                            if (!compute_here[route])
                                 continue;
-
+                            const int expert_id = routing_int_indices[route];
+                            const size_t flat_slot =
+                                static_cast<size_t>(row) * static_cast<size_t>(top_k) +
+                                static_cast<size_t>(route);
                             const int local_slot = static_cast<int>(cpu_grouped_route_slots_.size());
-                            cpu_grouped_route_slots_.push_back({row, route, expert_id, weight});
+                            cpu_grouped_route_slots_.push_back({row, route, expert_id, row_weights[route]});
                             cpu_grouped_original_to_local_[flat_slot] = local_slot;
                             ++cpu_grouped_expert_counts_[static_cast<size_t>(expert_id)];
                         }
@@ -4575,18 +4621,18 @@ namespace llaminar2
                             .kernel = ng, .input_q8 = expert_input,
                             .output = gate_rows + static_cast<size_t>(expert_begin) * static_cast<size_t>(intermediate),
                             .bias = nullptr, .rows = expert_rows, .n = intermediate, .ldc = intermediate,
-                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill};
+                            .purpose = proj_purpose};
                         tl_gu_descs[static_cast<size_t>(gu_count++)] = {
                             .kernel = nu, .input_q8 = expert_input,
                             .output = up_rows + static_cast<size_t>(expert_begin) * static_cast<size_t>(intermediate),
                             .bias = nullptr, .rows = expert_rows, .n = intermediate, .ldc = intermediate,
-                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill};
+                            .purpose = proj_purpose};
                         tl_down_descs[static_cast<size_t>(down_count++)] = {
                             .kernel = nd,
                             .input_q8 = grouped_swiglu_q8.data() + static_cast<size_t>(expert_begin) * static_cast<size_t>(swiglu_q8_bpr),
                             .output = down_rows + static_cast<size_t>(expert_begin) * static_cast<size_t>(d_model),
                             .bias = nullptr, .rows = expert_rows, .n = d_model, .ldc = d_model,
-                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill};
+                            .purpose = proj_purpose};
                     }
 
                     out.ok = true;
@@ -4638,28 +4684,61 @@ namespace llaminar2
             }
 
             const ISALevel accum_isa = activeISALevel();
-#pragma omp for schedule(static)
-            for (int row = 0; row < seq_len; ++row)
+            if (seq_len == 1)
             {
-                float *row_output = prep.output + static_cast<size_t>(row) * static_cast<size_t>(d_model);
-                const float *route_ptrs[16];
+                const float *base_ptrs[16];
                 float route_weights[16];
                 int live_k = 0;
                 for (int route = 0; route < top_k; ++route)
                 {
-                    const size_t flat_slot =
-                        static_cast<size_t>(row) * static_cast<size_t>(top_k) + static_cast<size_t>(route);
-                    const int local_slot = cpu_grouped_original_to_local_[flat_slot];
+                    const int local_slot = cpu_grouped_original_to_local_[static_cast<size_t>(route)];
                     if (local_slot < 0)
                         continue;
                     const auto &slot = cpu_grouped_route_slots_[static_cast<size_t>(local_slot)];
                     const int output_position = cpu_grouped_local_to_expert_position_[static_cast<size_t>(local_slot)];
-                    route_ptrs[live_k] = prep.native_down_rows + static_cast<size_t>(output_position) * static_cast<size_t>(d_model);
+                    base_ptrs[live_k] = prep.native_down_rows + static_cast<size_t>(output_position) * static_cast<size_t>(d_model);
                     route_weights[live_k] = slot.weight;
                     ++live_k;
                 }
-                cpu::qwen4exp_moe::fusedWeightedRouteFoldAndSharedGateSlice(
-                    route_ptrs, route_weights, live_k, row_output, nullptr, nullptr, 0.0f, d_model, accum_isa);
+                constexpr int kFoldChunk = 256;
+                const int n_chunks = (d_model + kFoldChunk - 1) / kFoldChunk;
+#pragma omp for schedule(static)
+                for (int ch = 0; ch < n_chunks; ++ch)
+                {
+                    const int c0 = ch * kFoldChunk;
+                    const int len = std::min(kFoldChunk, d_model - c0);
+                    const float *slice_ptrs[16];
+                    for (int k = 0; k < live_k; ++k)
+                        slice_ptrs[k] = base_ptrs[k] + c0;
+                    cpu::qwen4exp_moe::fusedWeightedRouteFoldAndSharedGateSlice(
+                        slice_ptrs, route_weights, live_k, prep.output + c0, nullptr, nullptr, 0.0f, len, accum_isa);
+                }
+            }
+            else
+            {
+#pragma omp for schedule(static)
+                for (int row = 0; row < seq_len; ++row)
+                {
+                    float *row_output = prep.output + static_cast<size_t>(row) * static_cast<size_t>(d_model);
+                    const float *route_ptrs[16];
+                    float route_weights[16];
+                    int live_k = 0;
+                    for (int route = 0; route < top_k; ++route)
+                    {
+                        const size_t flat_slot =
+                            static_cast<size_t>(row) * static_cast<size_t>(top_k) + static_cast<size_t>(route);
+                        const int local_slot = cpu_grouped_original_to_local_[flat_slot];
+                        if (local_slot < 0)
+                            continue;
+                        const auto &slot = cpu_grouped_route_slots_[static_cast<size_t>(local_slot)];
+                        const int output_position = cpu_grouped_local_to_expert_position_[static_cast<size_t>(local_slot)];
+                        route_ptrs[live_k] = prep.native_down_rows + static_cast<size_t>(output_position) * static_cast<size_t>(d_model);
+                        route_weights[live_k] = slot.weight;
+                        ++live_k;
+                    }
+                    cpu::qwen4exp_moe::fusedWeightedRouteFoldAndSharedGateSlice(
+                        route_ptrs, route_weights, live_k, row_output, nullptr, nullptr, 0.0f, d_model, accum_isa);
+                }
             }
             if (omp_get_thread_num() == 0)
             {

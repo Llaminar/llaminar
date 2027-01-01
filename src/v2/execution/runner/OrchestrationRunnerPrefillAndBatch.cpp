@@ -156,6 +156,16 @@ namespace llaminar2
             mpi_ctx_ && mpi_ctx_->clusterInventory() &&
             mpi_ctx_->clusterInventory()->node_count > 1 &&
             prompt_atomic_spans_.empty();
+        const int cross_host_tp_world =
+            (mpi_ctx_ && mpi_ctx_->clusterInventory()) ? mpi_ctx_->clusterInventory()->world_size : 0;
+        // UPIBackend::exchangeSmallRankPipelinedBytes pipelines 2..4 rank TCP transfers in 1 MiB
+        // full-duplex fragments, avoiding TCP window stalls without multiplying MoE expert reloads.
+        const bool cross_host_tp_pipelined_p2p = (cross_host_tp_world >= 2 && cross_host_tp_world <= 4);
+        const std::size_t cross_host_tp_wire_bytes =
+            (config_.tp_allreduce_precision_override == "fp16" ||
+             config_.tp_allreduce_precision_override == "bf16")
+                ? sizeof(std::uint16_t)
+                : sizeof(float);
         const int cross_host_cpu_tp_chunk =
             (cross_host_cpu_tp && !buckets.empty() && planning_model_metadata_)
                 ? resolveCrossHostCPUTPPrefillChunkRealTokens(
@@ -166,7 +176,9 @@ namespace llaminar2
                       (model_ctx_ && model_ctx_->architecture() == kDeepSeekV4Architecture &&
                        deepseek4::requiresExactMappedWidths(config_.moe_routed_expert_plan.get()))
                           ? PrefillChunkWidthPolicy::ExactRetained
-                          : PrefillChunkWidthPolicy::RetainedPadding)
+                          : PrefillChunkWidthPolicy::RetainedPadding,
+                      cross_host_tp_wire_bytes,
+                      cross_host_tp_pipelined_p2p)
                 : 0;
         const bool all_pp_stages_cpu = [&]() -> bool {
             if (!plan_.usesPipelineParallel())
@@ -227,6 +239,7 @@ namespace llaminar2
             // Model-declared atomic spans (image blocks) of this request.
             policy.atomic_spans = prompt_atomic_spans_;
             std::vector<int> pp_stage_layers;
+            std::vector<double> pp_stage_compute_weights;
             bool hosted_cpu_pp = false;
             if (const auto *global = dynamic_cast<const GlobalOrchestrator *>(runner_.get()))
             {
@@ -244,8 +257,40 @@ namespace llaminar2
                     hosted_cpu_pp = true;
                     const auto &stages = global->topology().stages;
                     pp_stage_layers.reserve(stages.size());
+                    const auto inv = mpi_ctx_ ? mpi_ctx_->clusterInventory() : nullptr;
+                    auto rank_cores = [&](int rank_id) -> double {
+                        if (!inv) return 0.0;
+                        for (const auto &r : inv->ranks)
+                            if (r.rank == rank_id && r.cpu_cores > 0)
+                                return static_cast<double>(r.cpu_cores);
+                        return 0.0;
+                    };
+                    bool all_weights_valid = (inv != nullptr);
+                    if (all_weights_valid)
+                        pp_stage_compute_weights.reserve(stages.size());
                     for (const auto &stage : stages)
+                    {
                         pp_stage_layers.push_back(stage.layerCount());
+                        if (all_weights_valid)
+                        {
+                            double w = 0.0;
+                            if (stage.is_global_tp && !stage.participating_ranks.empty())
+                            {
+                                for (const int r : stage.participating_ranks)
+                                    w += rank_cores(r);
+                            }
+                            else if (stage.owning_rank >= 0)
+                            {
+                                w = rank_cores(stage.owning_rank);
+                            }
+                            if (w > 0.0)
+                                pp_stage_compute_weights.push_back(w);
+                            else
+                                all_weights_valid = false;
+                        }
+                    }
+                    if (!all_weights_valid)
+                        pp_stage_compute_weights.clear();
                 }
             }
             else if (plan_.local_pp_layer_boundaries.size() >= 3u)
@@ -262,7 +307,8 @@ namespace llaminar2
                 policy.atomic_spans.empty())
             {
                 const int balanced_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
-                    pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy);
+                    pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy,
+                    pp_stage_compute_weights);
                 if (balanced_chunk > 0)
                     policy.fixed_chunk_real_tokens = balanced_chunk;
             }

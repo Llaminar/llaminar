@@ -233,7 +233,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         switch (classifyCodebookPanelAMX(p))
         {
         case PanelCodebookKindAMX::Q8_Direct:
-            return 6;
+            return 12;
         case PanelCodebookKindAMX::MXFP4:
         case PanelCodebookKindAMX::Q4_0:
         case PanelCodebookKindAMX::IQ4_NL:
@@ -241,25 +241,25 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         case PanelCodebookKindAMX::Q4_1:
         case PanelCodebookKindAMX::Q5_0:
         case PanelCodebookKindAMX::Q5_1:
-            return 8;
+            return 12;
         case PanelCodebookKindAMX::Q4_K:
         case PanelCodebookKindAMX::Q5_K:
         case PanelCodebookKindAMX::Q2_0:
-            return 16;
-        // 1-step delayed-drain zero-spill DualScale AMX consumers beat AVX-512 on
-        // Q6_K, Q3_K, IQ2_S, and IQ2_XS across both BackendNative and GPUAlignedExpert
-        // (and all bpr >= 16); Q2_K and IQ1_M stay on prepacked AVX-512 R=6.
+            return 12;
+        // DualScale AMX uses half-width K=16 tiles (2x tdpbssd + 2x tilestored per block):
+        // beats Wave 11 AVX-512 6x32 on wide BackendNative dense prefill (M >= 16, e.g. Q6_K),
+        // while GPUAlignedExpert routed experts (e.g. IQ2_XS with avg ~11 tokens/expert) run
+        // faster on Wave 11 AVX-512 6x32 SafeAdd half-panels until M >= 32.
         case PanelCodebookKindAMX::Q6_K:
         case PanelCodebookKindAMX::Q3_K:
         case PanelCodebookKindAMX::IQ2_S:
         case PanelCodebookKindAMX::IQ2_XS:
-            return gpu_aligned ? 16 : 8;
+            return gpu_aligned ? 32 : 16;
         case PanelCodebookKindAMX::IQ3_S:
         case PanelCodebookKindAMX::IQ2_XXS:
-            return gpu_aligned ? 28 : 16;
         case PanelCodebookKindAMX::IQ3_XXS:
         case PanelCodebookKindAMX::IQ1_S:
-            return 32;
+            return gpu_aligned ? 16 : 12;
         case PanelCodebookKindAMX::IQ1_M:
         case PanelCodebookKindAMX::Q2_K:
         default:

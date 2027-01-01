@@ -2421,6 +2421,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/cpu/qwen4exp/CPUQwen4ExpKernels.cpp
     kernels/deepseek4/DeepSeekV4Kernels.cpp
     kernels/cpu/deepseek4/CPUDeepSeekV4Kernels.cpp
+    kernels/cpu/deepseek4/CPUDeepSeekV4GroupedFast.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp

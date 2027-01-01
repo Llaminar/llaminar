@@ -188,6 +188,36 @@ namespace llaminar2::cpu::native_quantised::avx512_cache_plan
         };
     }
 
+    /** @brief Dual-distance L2 (T1) + L1 (T0) cold-DRAM panel-unpack prefetch lookahead (in K blocks). */
+    struct PanelStreamPrefetchAVX512
+    {
+        int l2_blocks = 0; ///< Far-horizon `_MM_HINT_T1` lookahead into private L2 (0 = disabled on tiny L2)
+        int l1_blocks = 3; ///< Near-horizon `_MM_HINT_T0` lookahead into L1d
+    };
+
+    /**
+     * @brief Compute cache-adaptive dual-distance L2 (`T1`) + L1 (`T0`) lookahead for cold-DRAM
+     *        weight panel unpacking (e.g., high-entropy MoE experts and multi-token verifiers).
+     *
+     * On large-L2 server cores (>= 1.5 MiB effective L2, e.g. Emerald/Sapphire/Granite Rapids),
+     * targets +24 blocks (`T1`, ~14 KiB into L2) + +6 blocks (`T0`, ~3.5 KiB into L1d), hiding
+     * full DDR5 miss latency (~90 ns) during compact/dual-scale unpacking. Scales down smoothly
+     * on medium (768 KiB..1.5 MiB -> +12/+4) and small (<= 512 KiB -> 0/+3) L2 caches.
+     */
+    [[nodiscard]] inline constexpr PanelStreamPrefetchAVX512 computePanelStreamPrefetchAVX512(
+        const DetectedCacheSizesAVX512 &cache,
+        bool smt_contended = false) noexcept
+    {
+        const size_t raw_l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{512u * 1024u};
+        const uint32_t active_smt = (smt_contended && cache.smt_threads > 1u) ? cache.smt_threads : 1u;
+        const size_t eff_l2 = std::max<size_t>(size_t{256u * 1024u}, raw_l2 / active_smt);
+        if (eff_l2 >= size_t{1536u * 1024u})
+            return {24, 6};
+        if (eff_l2 >= size_t{768u * 1024u})
+            return {12, 4};
+        return {0, 3};
+    }
+
     /**
      * @brief Gate `_mm512_stream_ps` non-temporal output stores using runtime shared L3 size
      *        and 64-byte alignment of every output row's 64-column chunk.
@@ -203,10 +233,20 @@ namespace llaminar2::cpu::native_quantised::avx512_cache_plan
             return false;
         if (((n_cols * sizeof(float)) & 63u) != 0u)
             return false;
-        const size_t out_bytes = static_cast<size_t>(rows) * n_cols * sizeof(float);
+        const auto &cache = detectedCacheSizesAVX512();
+        const size_t ldc_bytes = n_cols * sizeof(float);
+        const size_t out_bytes = static_cast<size_t>(rows) * ldc_bytes;
         const size_t thresh = computeAVX512CacheTilingPlan(
-            detectedCacheSizesAVX512(), 128, false, false, false).nt_store_threshold_bytes;
-        return out_bytes >= thresh;
+            cache, 128, false, false, false).nt_store_threshold_bytes;
+        if (out_bytes >= thresh)
+            return true;
+        // Wide power-of-2 / 4 KiB-multiple strides (e.g. attn_q_b N=32768 -> 128 KiB stride,
+        // matching 2 MiB 16-way L2 way size) collide all rows into a single L1d/L2 set and
+        // evict L2-resident prepacked activations when written with write-allocate stores.
+        const size_t eff_l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{512u * 1024u};
+        const size_t conflict_thresh = std::max<size_t>(size_t{8u * 1024u * 1024u}, eff_l2 * 8u);
+        return rows >= 64 && ldc_bytes >= size_t{65536u} && ((ldc_bytes & 4095u) == 0u) &&
+               out_bytes >= conflict_thresh;
     }
 
     /**

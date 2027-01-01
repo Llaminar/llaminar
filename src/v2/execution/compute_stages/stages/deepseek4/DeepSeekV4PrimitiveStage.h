@@ -19,6 +19,7 @@
 #include "../../StageValueBindings.h"
 #include "../../../local_execution/graph/PreparedStorageSeal.h"
 #include "../../../../kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "../../../../kernels/cpu/deepseek4/CPUDeepSeekV4GroupedFast.h"
 #include "../../../../kernels/IKVCache.h"
 
 #include <memory>
@@ -281,6 +282,10 @@ public:
     std::uint64_t graphCaptureVariantSignature() const override;
     /** @brief Sealed configuration. */
     const Params &getParams() const noexcept { return params_; }
+    /** @brief Opt CPU primitive stages (non-paged) into the enclosing retained OpenMP team. */
+    CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override;
+    /** @brief Preallocate Q8 grouped-projection scratch on Thread 0 before team entry. */
+    void prepareForRetainedTeam(IDeviceContext *context) override;
 
 private:
     enum class Access { Input, Output };
@@ -318,5 +323,6 @@ private:
     std::vector<WeightOperand> weights_;
     std::vector<NativeIntInput> native_inputs_;
     std::unique_ptr<deepseek4::IDeepSeekV4Kernels> kernels_;
+    std::unique_ptr<deepseek4::cpu_grouped_fast::Scratch> grouped_scratch_;
 };
 } // namespace llaminar2

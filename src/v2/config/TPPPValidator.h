@@ -253,11 +253,17 @@ namespace llaminar2
                     {
                         const DeepSeekV4Config exact(*source);
                         const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(exact);
-                        (void)deepseek4::DenseDomain::bind(*plan, geometry);
+                        const auto bound = deepseek4::DenseDomain::bind(*plan, geometry);
                         // --mmproj is admitted on CUDA: rank admission seals rooted image
                         // publication from the original continuation member.
                         // A server can take more requests in one session, so its rank plan checks their number (DenseTPAdmission).
-                        if ((config.batch_size != 1 && !config.servesRequests()) || config.tp_allreduce_precision_override != "fp32")
+                        const bool precision_ok = bound.isCPU()
+                            ? (config.tp_allreduce_precision_override.empty() ||
+                               config.tp_allreduce_precision_override == "fp16" ||
+                               config.tp_allreduce_precision_override == "bf16" ||
+                               config.tp_allreduce_precision_override == "fp32")
+                            : (config.tp_allreduce_precision_override == "fp32");
+                        if ((config.batch_size != 1 && !config.servesRequests()) || !precision_ok)
                             throw std::invalid_argument("DeepSeek-V4 dense TP requires one request and FP32 collective precision");
                     }
                 }

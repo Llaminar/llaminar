@@ -8,6 +8,7 @@
 #include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "tensors/Tensors.h"
+#include "utils/OpenMPUtils.h"
 
 #include <algorithm>
 #include <limits>
@@ -45,6 +46,10 @@ public:
           storage_(device, std::array{trunk.tensor, capture.tensor})
     { storage_.seal(); }
 
+    /** @return HC capture runs inside the retained OpenMP team on CPU. */
+    CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+    { return device().is_cpu() ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None; }
+
     /** @brief Select the exact live suffix or fixed rows and publish only this layer's feature columns. */
     bool execute(IDeviceContext *context) override
     {
@@ -60,7 +65,15 @@ public:
         args.output = static_cast<float *>(capture_.tensor->raw_mutable_data());
         // NextN continues all residual streams; DSpark reads their mean.
         if (wholeResidual_)
-            std::copy_n(args.trunk, static_cast<std::size_t>(args.rows) * args.hc * args.hidden, args.output);
+        {
+            const std::size_t total = static_cast<std::size_t>(args.rows) * args.hc * args.hidden;
+            auto copy_work = [&]() {
+#pragma omp for schedule(static)
+                for (std::size_t i = 0; i < total; ++i)
+                    args.output[i] = args.trunk[i];
+            };
+            OMP_WORKSHARE_REGION(copy_work);
+        }
         else runCPUDeepSeekV4DSparkHCCapture(args);
         return true;
     }

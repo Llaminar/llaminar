@@ -1947,6 +1947,29 @@ namespace llaminar2
         bool executeSingleToken(IDeviceContext *ctx, MoEOverlayServicePhaseHint phase);
 
         /**
+         * @brief Execute M=1 CPU canonical/sparse-overlay native-quantised MoE inside a retained OpenMP team.
+         */
+        bool executeCPUSparseOverlayOneRowInTeam(IDeviceContext *ctx);
+
+        struct RetainedOneRowSharedState
+        {
+            uint8_t mode = 0; ///< 0=fail, 1=empty_done, 2=run_native_plan, 3=collective_q8_then_plan
+            bool ok = false;
+            bool has_canonical_rows = false;
+            int num_active = 0;
+            size_t down_act_blocks = 0;
+            const void *plan_ptr = nullptr;
+            void *cpu_moe_kernel_ptr = nullptr;
+            float *packed_records = nullptr;
+            float *output = nullptr;
+            int expert_ids[16] = {};
+            int route_slots[16] = {};
+            float weights[16] = {};
+            float *down_ptrs[16] = {};
+        };
+        RetainedOneRowSharedState retained_one_row_state_{};
+
+        /**
          * @brief Execute verifier-sized batches with grouped serial-row math.
          *
          * MTP state publication restores live KV/GDN/conv state from a selected
@@ -2453,7 +2476,7 @@ namespace llaminar2
         CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
         {
             if (!params_.device_id.is_gpu() &&
-                !params_.force_decode_equivalent_verifier_prefill &&
+                (!params_.force_decode_equivalent_verifier_prefill || params_.seq_len >= 2) &&
                 params_.input && params_.gate_w && params_.up_w && params_.down_w && params_.output &&
                 params_.seq_len >= 1)
                 return CPURetainedTeamMode::CollectiveTeam;
@@ -2943,6 +2966,16 @@ namespace llaminar2
         {
             return "moe_canonical_route_reduce";
         }
+        /** @brief Run M=1 CPU canonical ordered route fold inside a retained OpenMP team. */
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (params_.device_id.is_cpu() && params_.seq_len == 1 &&
+                    !params_.node_local_route_exchange &&
+                    !params_.gated_shared_residual &&
+                    !params_.node_local_shared_expert_output)
+                       ? CPURetainedTeamMode::CollectiveTeam
+                       : CPURetainedTeamMode::None;
+        }
         /** @return A sparse cohort peer is an active, graph-local publisher even for M1. */
         bool isCollectiveStage() const override
         {
@@ -3068,6 +3101,12 @@ namespace llaminar2
             pinned_route_evidence_views_;
         mutable std::unique_ptr<IMoEKernel> owned_moe_kernel_;
         mutable IMoEKernel *moe_kernel_ = nullptr;
+        bool retained_team_prep_ok_ = false;
+        bool retained_team_packed_ = false;
+        size_t retained_team_gathered_ = 0u;
+        const float *retained_team_route_rows_ = nullptr;
+        const float *retained_team_route_weights_ = nullptr;
+        float *retained_team_output_ = nullptr;
     };
 
     /**
@@ -3108,6 +3147,12 @@ namespace llaminar2
         std::string name() const override
         {
             return "moe_canonical_route_gather";
+        }
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (params_.device_id.is_cpu() && params_.seq_len == 1)
+                       ? CPURetainedTeamMode::MasterSingle
+                       : CPURetainedTeamMode::None;
         }
         size_t estimatedFlops() const override { return 0u; }
         bool supportsBackend(ComputeBackendType backend) const override;
@@ -3162,6 +3207,12 @@ namespace llaminar2
         std::string name() const override
         {
             return "moe_canonical_output_broadcast";
+        }
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (params_.device_id.is_cpu() && params_.seq_len == 1)
+                       ? CPURetainedTeamMode::MasterSingle
+                       : CPURetainedTeamMode::None;
         }
         size_t estimatedFlops() const override { return 0u; }
         bool supportsBackend(ComputeBackendType backend) const override;

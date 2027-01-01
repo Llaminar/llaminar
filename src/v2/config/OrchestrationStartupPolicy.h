@@ -31,10 +31,14 @@ namespace llaminar2
      * @throws std::invalid_argument when an explicit precision conflicts with the contract.
      *
      * A model whose capability record requires FP32 dense collectives
-     * (DeepSeek-V4) gets "fp32" when the precision is unset or a default alias;
-     * any other explicit precision is rejected. Other models are unchanged.
+     * (DeepSeek-V4) gets "fp32" on GPU topologies (rejecting conflicting
+     * explicit precisions), while CPU-only Global TP topologies default to
+     * "fp16" and admit explicit fp16/bf16/fp32. Other models are unchanged.
      */
-    void resolveModelCollectiveStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model);
+    void resolveModelCollectiveStartupPolicy(
+        OrchestrationConfig &config,
+        const ModelMemoryProfile &model,
+        bool cpu_only_cluster = false);
     /**
      * @brief Publish explicit prefill and deterministic startup settings once.
      * @param config Fully parsed configuration, before any model admission.

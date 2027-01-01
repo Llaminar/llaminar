@@ -99,6 +99,7 @@ namespace
     constexpr GroupedExpertSchedule chooseGroupedExpertSchedule(std::size_t strips, std::size_t experts, int routes,
         int largest, int intermediate, int workers, bool oneRowEach) noexcept
     {
+        if (oneRowEach && experts <= 16u) return GroupedExpertSchedule::StandaloneRows;
         if (strips >= static_cast<std::size_t>(std::max(2, workers * 5))) return GroupedExpertSchedule::WholeExperts;
         if (oneRowEach) return GroupedExpertSchedule::StandaloneRows;
         constexpr int wideExpert = 1024;
