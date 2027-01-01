@@ -11541,7 +11541,7 @@ endfunction()
 add_dsv41_tiny_model("")
 add_dsv41_tiny_model("-bf16" --dense bf16 --experts mxfp4)
 add_dsv41_tiny_model("-q8_0" --dense q8_0 --experts mxfp4)
-add_dsv41_tiny_model("-clamped" --dense q8_0 --experts mxfp4 --swiglu-limit 0.5)
+add_dsv41_tiny_model("-clamped" --dense q8_0 --experts mxfp4 --swiglu-limit 0.5 --output-b bf16)
 add_executable(v2_integration_deepseek41_engine
     integration/models/deepseek41/Test__DeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp
     "${DSV41_TINY_MODEL}.gguf" "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
@@ -11642,16 +11642,23 @@ if(HAVE_CUDA)
         DEEPSEEK41_TINY_MODEL_CLAMPED="${DSV41_TINY_MODEL}-clamped.gguf")
     target_link_libraries(v2_integration_cuda_deepseek41_placements llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
     foreach(encoding BF16 Q8_0 Clamped)
-        foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "OneCardHalfOnTwoCPUs;1;2" "OneCardFiveOnTwoCPUs;1;2")
+        foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "OneCardHalfOnTwoCPUs;1;2" "OneCardFiveOnTwoCPUs;1;2"
+                     "TwoCards;2;1" "TwoCardsOtherOwners;2;1")
             list(GET case 0 name)
             list(GET case 1 cards)
             list(GET case 2 ranks)
+            if(cards GREATER 1 AND encoding STREQUAL Q8_0 AND NOT name STREQUAL TwoCards)
+                continue() # Two cards would cut its blocks; TwoCards shows the refusal.
+            endif()
             set(test V2_Integration_CUDA_DeepSeekV41Placement_${name}_${encoding})
             add_v2_test(${test}
                 COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Tiny/*KeepsEveryByte/${name}${encoding}
                 LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;ByteExact;Regression"
                 ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
                 MPI_PROCS ${ranks} NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 180)
+            if(cards GREATER 1)
+                set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+            endif()
             if(name MATCHES "^(OneCard|TwoCards)$")
                 set_tests_properties(${test} PROPERTIES FIXTURES_SETUP DeepSeekV41Logits${cards}${encoding})
             else()

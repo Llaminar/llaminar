@@ -1010,11 +1010,12 @@ namespace llaminar2
                 const int embed_len = model_ctx_->embeddingLength();
                 // Flash Next attention expands H into 24 independent 256-wide
                 // heads. Its source key_length, never H/heads, owns slicing.
-                const bool explicit_head_geometry = model_ctx_->architecture() == "qwen4exp";
+                // DeepSeek-V4.1 has 64 heads of 512 channels over a width of 5120.
+                const bool explicit_head_geometry = model_ctx_->architecture() == "qwen4exp" || model_ctx_->architecture() == kDeepSeekV41Architecture;
                 const int head_dim = explicit_head_geometry ? model_ctx_->keyLength()
                     : (n_heads > 0 ? embed_len / n_heads : 0);
                 if (explicit_head_geometry && head_dim <= 0)
-                    throw std::invalid_argument("qwen4exp TP slicing requires explicit source attention.key_length");
+                    throw std::invalid_argument(model_ctx_->architecture() + " TP slicing requires explicit source attention.key_length");
                 if (n_heads > 0 && head_dim > 0)
                 {
                     wm_config.dimensions.n_heads = n_heads;

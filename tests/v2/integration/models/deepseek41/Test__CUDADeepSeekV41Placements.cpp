@@ -5,6 +5,8 @@
  * Every placement runs in a process (or a set of MPI ranks) of its own, because a process owns a card once. It writes its logits to a file;
  * CTest runs the placement with every expert on the cards first, and the others compare with its file.
  */
+#include "DeepSeekV41EngineTrace.h"
+
 #include "backends/BackendManager.h"
 #include "config/OrchestrationConfigParser.h"
 #include "execution/runner/IOrchestrationRunner.h"
@@ -44,6 +46,7 @@ struct Placement
     int cards, cardExperts;
     const char *cpus; ///< Empty for none.
     int ranks;
+    const char *owners = "ordinal"; ///< Which card gets which expert.
 };
 std::ostream &operator<<(std::ostream &out, const Placement &p) { return out << p.name; }
 constexpr Placement kPlacements[]{
@@ -53,9 +56,11 @@ constexpr Placement kPlacements[]{
     {"OneCardHalfOnCPU1", 1, 3, "cpu:1", 2},
     {"OneCardHalfOnTwoCPUs", 1, 3, "cpu:0,cpu:1", 2},
     {"OneCardFiveOnTwoCPUs", 1, 1, "cpu:0,cpu:1", 2},
+    {"TwoCards", 2, -1, "", 1},
+    {"TwoCardsOtherOwners", 2, -1, "", 1, "random"},
 };
 
-/** @return The model file of an encoding. Clamped is Q8_0 with SwiGLU limits that act, as they do in the released model. */
+/** @return The model file of an encoding. Clamped is Q8_0 with SwiGLU limits that act, as they do in the released model, and a BF16 attn_output_b that two cards can cut. */
 const char *modelFile(const std::string &encoding)
 {
     return encoding == "BF16" ? DEEPSEEK41_TINY_MODEL_BF16 : encoding == "Q8_0" ? DEEPSEEK41_TINY_MODEL_Q8_0 : DEEPSEEK41_TINY_MODEL_CLAMPED;
@@ -76,7 +81,7 @@ protected:
             for (int card = 1; card < p.cards; ++card) cards += ",cuda:" + std::to_string(card);
             cards += ";priority=0";
             if (p.cardExperts >= 0) cards += ";max-experts-per-layer=" + std::to_string(p.cardExperts);
-            arguments.insert(arguments.end(), {"--expert-tier", cards});
+            arguments.insert(arguments.end(), {"--expert-tier", cards, "--moe-routed-expert-owner-order", p.owners});
             if (*p.cpus) arguments.insert(arguments.end(), {"--expert-tier", std::string("memory=") + p.cpus + ";priority=10"});
         }
         std::vector<char *> argv;
@@ -89,6 +94,8 @@ protected:
 std::vector<float> logits(IOrchestrationRunner &runner)
 {
     std::vector<float> all;
+    runner.setSkipLogitsGatherDecode(false);
+    runner.setSkipLogitsGatherPrefill(false);
     const auto keep = [&] {
         const float *row = runner.lastLogits();
         if (!row) throw std::runtime_error("no logits: " + runner.lastError());
@@ -117,8 +124,16 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
     mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
     const auto numa = NUMATopology::detectLocalNUMANode();
     if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    DeepSeekV41LaunchTrace trace(8, DeepSeekV41LaunchTrace::Keep::Gains);
     auto runner = TestOrchestrationHelper::create(config());
     ASSERT_NE(runner, nullptr);
+    if (placement.cards > 1 && std::string(encoding) == "Q8_0")
+    {
+        // Each card would take 16 of the 32 inputs of a block.
+        EXPECT_FALSE(runner->initialize());
+        EXPECT_NE(runner->lastError().find("2 cards cannot share blk.0.attn_output_b.weight (Q8_0)"), std::string::npos) << runner->lastError();
+        return;
+    }
     ASSERT_TRUE(runner->initialize()) << runner->lastError();
     if (placement.ranks > 1) runner->setMPICoordinatedMode(true);
     if (placement.ranks > 1 && world(MPI_Comm_rank) != runner->coordinatedRootRank())
@@ -130,8 +145,25 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
     if (placement.ranks > 1) runner->shutdownMPIWorkers();
     ASSERT_EQ(values.size(), 5u * 10u * kVocab);
 
+    // Equal logits say nothing about a placement that did not take place.
+    for (int layer = 0; layer < trace.layers; ++layer)
+    {
+        std::vector<int> all;
+        for (int card = 0; card < placement.cards; ++card)
+        {
+            const auto mine = trace.expertsOn(card, layer);
+            std::cout << "layer " << layer << ", card " << card << " computes";
+            for (const int e : mine) std::cout << " " << e;
+            std::cout << std::endl;
+            all.insert(all.end(), mine.begin(), mine.end());
+        }
+        std::ranges::sort(all);
+        EXPECT_TRUE(std::ranges::adjacent_find(all) == all.end()) << "two cards compute one expert of layer " << layer;
+        EXPECT_EQ(all.size(), static_cast<std::size_t>(placement.cardExperts < 0 ? 6 : placement.cardExperts)) << "layer " << layer;
+    }
+
     const std::string stem = std::string(DEEPSEEK41_PLACEMENT_LOGITS) + "-" + encoding + "-" + std::to_string(placement.cards);
-    if (placement.cardExperts < 0 && !*placement.cpus)
+    if (placement.cardExperts < 0 && !*placement.cpus && std::string(placement.owners) == "ordinal")
     {
         std::ofstream(stem, std::ios::binary).write(reinterpret_cast<const char *>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
         return;

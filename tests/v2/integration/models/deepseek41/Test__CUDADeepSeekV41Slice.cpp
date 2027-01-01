@@ -4,13 +4,15 @@
  *
  * Needs a slice of scripts/deepseek41/slice_gguf_layers.py and its histories, named by DEEPSEEK41_SLICE and DEEPSEEK41_HISTORIES, and
  * a directory for the results in DEEPSEEK41_OUTPUT; without them the tests are skipped. DEEPSEEK41_CHUNK is the largest chunk, 512 by
- * default. PrefillsAndDecodes writes, per case:
+ * default. DEEPSEEK41_PLACEMENT holds command line arguments of another placement, for example "--expert-tier cards=cuda:0,cuda:1;priority=0
+ * --moe-residency-maintenance off". PrefillsAndDecodes writes, per case:
  *   rows/<case>.f32  logits of the last prompt row and of the decoded rows, in the form that scripts/deepseek41/frozen_history_panel.py scores,
  *   <case>.trace     every stage value of the last prompt chunk (side 0) and of every decoded row (sides 1, 2, ...).
  */
 #include "DeepSeekV41EngineTrace.h"
 
 #include "backends/BackendManager.h"
+#include "config/OrchestrationConfigParser.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include "utils/TestOrchestrationHelper.h"
@@ -24,7 +26,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <set>
+#include <sstream>
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -42,12 +46,18 @@ struct Case
 std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, int context, std::vector<int> buckets)
 {
     if (!hasCPUBackend()) initCPUBackend(0);
-    auto config = TestOrchestrationHelper::buildSimpleConfig(model, DeviceId::cuda(0), context);
-    config.prefix_cache.enabled = false;
-    config.ngram_table_policy.storage = ImmutableRowStoragePreference::MemoryMapped;
+    std::vector<std::string> arguments{"llaminar2", "-m", model, "-c", std::to_string(context), "--no-prefix-cache", "--ngram-storage", "mmap"};
+    const char *const placement = std::getenv("DEEPSEEK41_PLACEMENT");
+    std::istringstream words(placement ? placement : "--device cuda:0");
+    for (std::string word; words >> word;) arguments.push_back(word);
+    std::vector<char *> argv;
+    for (auto &argument : arguments) argv.push_back(argument.data());
+    const auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
     mutableDebugEnv().execution.prefill_graph_bucket_sizes = std::move(buckets);
     auto runner = TestOrchestrationHelper::create(config);
     if (!runner || !runner->initialize()) throw std::runtime_error(runner ? runner->lastError() : "no runner");
+    runner->setSkipLogitsGatherDecode(false);
+    runner->setSkipLogitsGatherPrefill(false);
     return runner;
 }
 void prefill(IOrchestrationRunner &runner, const std::vector<std::int32_t> &tokens)
@@ -211,6 +221,91 @@ TEST(CUDADeepSeekV41Slice, GeneratesWithSampling)
         for (const auto token : sampled) std::cout << " " << token;
         std::cout << std::endl;
     }
+}
+
+/**
+ * @brief The same cases with seeded noise of 1e-7 in the engine: how far two correct runs of it lie apart.
+ * @details Every draw multiplies each value of the two norm gains of every layer by 1 + 1e-7 * normal, equally on all cards. Draw 0 is the
+ * plain engine. Writes draws/<draw>/<case>.f32; DEEPSEEK41_DRAWS is their number.
+ */
+TEST(CUDADeepSeekV41Slice, DISABLED_Draws)
+{
+    const Workload work;
+    const char *const count = std::getenv("DEEPSEEK41_DRAWS");
+    if (work.cases.empty() || !count) GTEST_SKIP() << "no slice of the released weights or no number of draws was named";
+    DeepSeekV41LaunchTrace trace(work.layers, DeepSeekV41LaunchTrace::Keep::Gains);
+    const auto runner = makeRunner(work.model, 2048, {work.chunk});
+    for (const auto &c : work.cases) (void)rowsOf(*runner, c, work.vocab);
+    struct Norm { float *address; std::vector<float> values; unsigned seed; };
+    std::vector<Norm> norms;
+    for (const auto &[stage, gains] : trace.gains)
+    {
+        const auto name = stage.substr(stage.find(':') + 1); // Without the card: all of them get the same noise.
+        if (name.find("_grid_L") == std::string::npos) continue;
+        ASSERT_GE(gains.front().elements, 64u); // The stream read declares its gain first.
+        Norm norm{const_cast<float *>(gains.front().address), std::vector<float>(gains.front().elements), static_cast<unsigned>(std::hash<std::string>{}(name))};
+        ASSERT_EQ(cudaMemcpy(norm.values.data(), norm.address, norm.values.size() * 4, cudaMemcpyDeviceToHost), cudaSuccess);
+        norms.push_back(std::move(norm));
+    }
+    ASSERT_GE(norms.size(), 2u * static_cast<std::size_t>(work.layers));
+    for (int draw = 0; draw < std::atoi(count); ++draw)
+    {
+        for (const auto &norm : norms)
+        {
+            std::mt19937 random(norm.seed + static_cast<unsigned>(draw) * 7919u);
+            std::normal_distribution<double> noise(0, 1e-7);
+            auto values = norm.values;
+            if (draw)
+                for (auto &v : values) v = static_cast<float>(v * (1 + noise(random)));
+            ASSERT_EQ(cudaMemcpy(norm.address, values.data(), values.size() * 4, cudaMemcpyHostToDevice), cudaSuccess);
+        }
+        const auto directory = work.directory / "draws" / std::to_string(draw);
+        std::filesystem::create_directories(directory);
+        for (const auto &c : work.cases)
+        {
+            std::ofstream out(directory / (c.id + ".f32"), std::ios::binary);
+            append(out, rowsOf(*runner, c, work.vocab));
+        }
+    }
+}
+
+/** @brief Where the time of a chunk and of a decode step goes: the mean time from the end of one stage to the end of the next, per card. */
+TEST(CUDADeepSeekV41Slice, DISABLED_Timeline)
+{
+    const Workload work;
+    if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
+    DeepSeekV41LaunchTrace trace(work.layers, DeepSeekV41LaunchTrace::Keep::Times);
+    const auto runner = makeRunner(work.model, 8704, prefillGraphBucketSizes(work.chunk));
+    const auto tokens = work.longPrompt(static_cast<std::size_t>(3 * work.chunk));
+    const auto report = [&](const char *what, int repeats, int forwards) {
+        std::map<std::string, std::pair<double, int>> sums;
+        std::map<std::string, std::chrono::steady_clock::time_point> before;
+        const std::lock_guard lock(trace.mutex);
+        for (const auto &[stage, time] : trace.times)
+        {
+            const auto colon = stage.find(':');
+            const std::string card = colon == std::string::npos ? "card0" : stage.substr(0, colon);
+            if (before.contains(card))
+            {
+                auto &[sum, n] = sums[card + " " + stage.substr(colon == std::string::npos ? 0 : colon + 1)];
+                sum += std::chrono::duration<double, std::milli>(time - before[card]).count();
+                ++n;
+            }
+            before[card] = time;
+        }
+        std::cout << "== " << what << std::endl;
+        for (const auto &[stage, sum] : sums) std::cout << stage << ": " << sum.first / (repeats * forwards) << " ms per forward" << std::endl;
+        trace.times.clear();
+    };
+    prefill(*runner, tokens);
+    (void)logitsOf(*runner, work.vocab);
+    for (int n = 0; n < 3; ++n) feed(*runner, tokens[static_cast<std::size_t>(n)]);
+    (void)logitsOf(*runner, work.vocab);
+    { const std::lock_guard lock(trace.mutex); trace.times.clear(); }
+    for (int repeat = 0; repeat < 3; ++repeat) { prefill(*runner, tokens); (void)logitsOf(*runner, work.vocab); }
+    report("prefill, three chunks", 3, 3);
+    for (int n = 0; n < 100; ++n) { feed(*runner, tokens[static_cast<std::size_t>(n)]); (void)logitsOf(*runner, work.vocab); }
+    report("decode", 100, 1);
 }
 
 /** @brief Wall time without any observer: prompts by length, and decode steps behind them. */

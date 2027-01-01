@@ -139,8 +139,13 @@ void DeepSeekV41Stage::observe(void *stream) const
     for (const auto &o : operands_)
     {
         const auto *base = static_cast<const std::byte *>(device().is_cpu() ? o.tensor->raw_data() : o.tensor->gpu_data_ptr());
-        DeepSeekV41LaunchObserver::observer_({name(), o.name, base + o.offset * 4, o.rows, o.columns, o.access != Access::Read, o.access != Access::Private, stream});
+        DeepSeekV41LaunchObserver::observer_({name(), o.name, base + o.offset * 4, o.rows, o.columns, o.access != Access::Read, o.access != Access::Private, stream, device()});
     }
+    for (const auto *weight : weights_)
+        if (weight->native_type() == TensorType::FP32)
+            DeepSeekV41LaunchObserver::observer_({name(), "gain", device().is_cpu() ? weight->raw_data() : const_cast<TensorBase *>(weight)->gpu_data_ptr(), 1, weight->numel(), false, true, stream, device(), DeepSeekV41LaunchObservation::Kind::Gain});
+    for (const auto &[operand, address] : borrowed_)
+        DeepSeekV41LaunchObserver::observer_({name(), operand, address, 0, 0, false, true, stream, device(), DeepSeekV41LaunchObservation::Kind::Borrowed});
 }
 
 void DeepSeekV41Stage::requireContext(const IDeviceContext *context) const

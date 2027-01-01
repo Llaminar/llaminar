@@ -11,7 +11,7 @@ namespace llaminar2::test
 /** @brief Small directory with the release layer pattern compressed to ten layers. */
 inline GGUFModel deepSeekV41MetadataFixture()
 {
-    constexpr std::uint64_t d = 64, heads = 4, hd = 128, rank = 32, groups = 2, low = 32, ih = 2, id = 64, ff = 32, experts = 6, vocab = 32;
+    constexpr std::uint64_t d = 64, heads = 4, hd = 128, rank = 32, groups = 2, low = 32, ih = 2, id = 64, ff = 64, experts = 6, vocab = 32;
     const std::vector<std::int32_t> ratios{0, 2, 2, 2, 1, 1, 1, 1, 1, 1, 0}; // Trailing drafter entry, as in the release file.
     constexpr std::size_t layers = 10;
     GGUFModel model;
@@ -59,7 +59,9 @@ inline GGUFModel deepSeekV41MetadataFixture()
     i32s("engram.token_map", map);
 
     const auto tensor = [&](const std::string &name, std::vector<std::uint64_t> shape) {
-        model.tensors.push_back({.name = name, .dimensions = std::move(shape), .type = GGUFTensorType::F32, .offset = 0, .size_bytes = 0, .split_idx = 0});
+        std::uint64_t bytes = 4;
+        for (const auto extent : shape) bytes *= extent;
+        model.tensors.push_back({.name = name, .dimensions = std::move(shape), .type = GGUFTensorType::F32, .offset = 0, .size_bytes = bytes, .split_idx = 0});
     };
     tensor("token_embd.weight", {vocab, d}); tensor("output.weight", {vocab, d}); tensor("output_norm.weight", {d});
     tensor("per_layer_token_embd.weight", {180, 32});

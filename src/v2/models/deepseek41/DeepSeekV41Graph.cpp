@@ -9,7 +9,10 @@
 #include "DeepSeekV41Config.h"
 #include "DeepSeekV41EngramLookup.h"
 #include "DeepSeekV41Schema.h"
+#include "DeepSeekV41TensorParallel.h"
 #include "../ModelCapabilities.h"
+#include "../../collective/ILocalTPContext.h"
+#include "../../config/TensorParallelConfig.h"
 #include "../../execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4HostedPostSchedule.h"
 #include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41EngramExchangeStage.h"
@@ -54,14 +57,6 @@ DeepSeekV41PreparedMatrix preparedMatrix(const ParticipantGraphCore &core, const
 {
     return {binding ? binding->tensor : nullptr, core.preparedRefForGraphWeight(binding, device).value_or(PreparedWeightRef{})};
 }
-std::unique_ptr<DeepSeekV41GridStage> gridStage(const ParticipantGraphCore &core, const std::shared_ptr<DeepSeekV41ChunkGraph> &chunk, DeviceId device,
-                                                DeepSeekV41GridStage::Operation operation)
-{
-    return std::make_unique<DeepSeekV41GridStage>(DeepSeekV41GridStage::Params{
-        .device = device, .arena = core.arena(), .store = core.preparedWeightStore(), .model = core.config().deepseek_v41,
-        .contextTokens = core.config().max_seq_len, .positions = static_cast<const std::int32_t *>(core.modelForwardInput().position_ids_device),
-        .chunk = chunk, .operation = std::move(operation)});
-}
 /** @brief Stands for a stream operation that a grid computes, in the FFN graph that only declares the shared experts of a layer. */
 class DeclaredStreamOperation final : public IComputeStage
 {
@@ -82,11 +77,31 @@ DeepSeekV41Graph::DeepSeekV41Graph(const GraphConfig &config, std::shared_ptr<IM
     if (!c.deepseek_v41) throw std::invalid_argument("DeepSeek-V4.1 graph requires an authenticated deepseek41 GGUF configuration");
     if (!c.default_device.is_cpu() && !c.default_device.is_cuda())
         throw std::invalid_argument(std::string(caps.unsupported_backend_message));
-    if ((c.tp_config && c.tp_config->worldSize() > 1) || c.pp_layer_offset != 0 || c.n_layers != c.deepseek_v41->layers)
+    const auto *const cards = dynamic_cast<const ILocalTPContext *>(c.tp_ctx);
+    if (c.pp_layer_offset != 0 || c.n_layers != c.deepseek_v41->layers ||
+        (c.tp_config && c.tp_config->worldSize() > 1 && (!c.default_device.is_cuda() || !cards || cards->degree() != c.tp_config->worldSize())))
         throw std::invalid_argument(std::string(caps.participants_message));
+    (void)denseShare();
 }
 
 DeepSeekV41Graph::~DeepSeekV41Graph() = default;
+
+std::optional<DeepSeekV41DenseShare> DeepSeekV41Graph::denseShare() const
+{
+    const auto &c = core_.config();
+    if (!c.tp_config || c.tp_config->worldSize() == 1) return std::nullopt;
+    return deepSeekV41DenseShare(DeepSeekV41MemoryGeometry::fromConfig(*c.deepseek_v41), c.tp_config->forRank(c.tp_device_idx), c.tp_config->worldSize());
+}
+
+std::unique_ptr<DeepSeekV41GridStage> DeepSeekV41Graph::gridStage(DeviceId device, DeepSeekV41GridStage::Operation operation) const
+{
+    const auto &c = core_.config();
+    const auto share = denseShare();
+    return std::make_unique<DeepSeekV41GridStage>(DeepSeekV41GridStage::Params{
+        .device = device, .arena = core_.arena(), .store = core_.preparedWeightStore(), .model = c.deepseek_v41, .contextTokens = c.max_seq_len, .share = share,
+        .cards = share ? dynamic_cast<ILocalTPContext *>(c.tp_ctx) : nullptr, .card = share ? c.tp_device_idx : 0,
+        .positions = static_cast<const std::int32_t *>(core_.modelForwardInput().position_ids_device), .chunk = chunk_, .operation = std::move(operation)});
+}
 
 GraphSchema DeepSeekV41Graph::getSchema() const
 {
@@ -100,7 +115,7 @@ GraphResolverConfig DeepSeekV41Graph::getResolverConfig(int seq_len) const
     auto resolver = core_.getResolverConfig(seq_len);
     moe_.applyMoEResolverConfig(resolver, seq_len);
     applyDeepSeekV41BufferGeometry(resolver, DeepSeekV41MemoryGeometry::fromConfig(*core_.config().deepseek_v41),
-                                   std::max(resolver.seq_len, core_.config().max_activation_rows), core_.config().max_seq_len, arenaProgram());
+                                   std::max(resolver.seq_len, core_.config().max_activation_rows), core_.config().max_seq_len, arenaProgram(), denseShare());
     return resolver;
 }
 
@@ -212,7 +227,7 @@ ParticipantForwardHooks DeepSeekV41Graph::makeForwardHooks()
                                           BufferId, const int32_t *) {
         if (device.is_gpu())
         {
-            graph.addNode("final_norm", gridStage(core_, chunk_, device, DeepSeekV41GridStage::ReadHead{.norm = core_.modelFinalNorm()}), device);
+            graph.addNode("final_norm", gridStage(device, DeepSeekV41GridStage::ReadHead{.norm = core_.modelFinalNorm()}), device);
             graph.addDependency("final_norm", dependency);
             return std::string("final_norm");
         }
@@ -387,7 +402,7 @@ ComputeGraph DeepSeekV41Graph::buildAttentionGraph(const LayerWeights &layer, Ac
     if (device.is_gpu())
     {
         const std::string grid = prefixOf(layer_idx) + "pre_attention";
-        graph.addNode(grid, gridStage(core_, chunk_, device, DeepSeekV41GridStage::PreAttention{
+        graph.addNode(grid, gridStage(device, DeepSeekV41GridStage::PreAttention{
             .layer = layer_idx, .norm = layer.attn_norm, .weights = preparedWeights(core_, layer_idx, device)}), device);
         // No grid behind the last attention reads or stores state by position.
         if (kv_cache && layer_idx + 1 == core_.numLayers())
@@ -429,7 +444,7 @@ ComputeGraph DeepSeekV41Graph::buildFFNGraph(const LayerWeights &layer, Activati
         else
         {
             const auto grid = prefixOf(layer_idx) + "post_attention";
-            graph.addNode(grid, gridStage(core_, chunk_, device, std::move(post)), device);
+            graph.addNode(grid, gridStage(device, std::move(post)), device);
             graph.setTerminalNode(grid);
         }
         if (frontier_)
@@ -490,7 +505,7 @@ ComputeGraph DeepSeekV41Graph::contractServedLayer(ComputeGraph declared, DeepSe
         service = deepseek4::bindOriginalHostedPostSchedule(declared, *dispatch, *returned, *cut);
     }
     const auto terminal = nodes.ref(declared.terminalNode());
-    LocalMegakernelRegionSpec region{.members = std::move(members), .terminal = terminal, .replacement = gridStage(core_, chunk_, device, std::move(post))};
+    LocalMegakernelRegionSpec region{.members = std::move(members), .terminal = terminal, .replacement = gridStage(device, std::move(post))};
     const auto grid = service ? lowerHostedMegakernelRegion(declared, std::move(region), std::move(*service)) : lowerLocalMegakernelRegion(declared, std::move(region));
     if (lanes.empty()) return declared;
 

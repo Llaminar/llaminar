@@ -107,7 +107,7 @@ enum class ModelCUDABuildRequirement : std::uint8_t
 enum class ModelParticipants : std::uint8_t
 {
     Any,               ///< Every topology that the shared placement services resolve.
-    CardWithCPUExperts, ///< One participant computes the dense layers. Beside a CUDA card, CPUs of its host may hold whole routed experts.
+    CardsWithCPUExperts, ///< One CPU, or the CUDA cards of one rank, compute the dense layers. Beside cards, CPUs of their host may hold whole routed experts.
 };
 
 /** @brief Capabilities of one model architecture. */
@@ -301,9 +301,10 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.attention_state = AttentionStateOwner::ModelBanks;
         caps.compute = {.cpu = true, .cuda = true, .rocm = false};
         caps.unsupported_backend_message = "DeepSeek V4.1: the CPU and CUDA backends are implemented; ROCm is not";
-        caps.participants = ModelParticipants::CardWithCPUExperts;
-        caps.participants_message = "DeepSeek V4.1: one CPU or one CUDA card computes the dense layers, and CPUs of the same host may hold whole "
-                                    "routed experts beside the card (--expert-tier); other splits are not implemented";
+        caps.participants = ModelParticipants::CardsWithCPUExperts;
+        caps.participants_message = "DeepSeek V4.1: one CPU, one CUDA card, or the CUDA cards of the first --expert-tier compute the dense layers, and CPUs of "
+                                    "the same host may hold whole routed experts beside them (a second --expert-tier); other splits are not implemented";
+        caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
         caps.sharded_routed_experts = false;
         caps.sharded_routed_experts_message = "DeepSeek V4.1: every routed expert stays whole; remove tensor-sharded expert computation";
         caps.moving_routed_experts = false;

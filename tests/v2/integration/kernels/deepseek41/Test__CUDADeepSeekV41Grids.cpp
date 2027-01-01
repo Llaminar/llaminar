@@ -202,6 +202,8 @@ template <class G> void replayPreGrid(const PreCase &c, TensorType dense, int po
     a.outputUp = outputUp.grid;
     a.kvGain = f.upload("kv_gain", kvGain);
     a.queryGain = f.upload("query_gain", queryGain);
+    a.heads = G::heads;
+    a.outputGroups = G::outputGroups;
     a.sinks = f.upload("sinks", sinks);
     a.kv = f.buffer<float>("kv", G::headDim);
     a.queryLow = f.buffer<float>("query_low", G::queryRank);
@@ -495,6 +497,7 @@ template <class G> void replayPostGrid(TensorType dense, unsigned seed)
     a.sinkhornIters = kSinkhorn;
     a.routeScale = 2.5f;
     a.routedLimit = a.sharedLimit = 0.4f;
+    a.sharedWidth = G::expertWidth;
     a.extents = {.position = f.upload("position", std::vector<std::int32_t>{17}), .capacity = 1};
     const auto trunk = f.normal(4u * G::hidden, 3), attention = f.normal(G::hidden), post = f.gain(4), comb = f.gain(16), pre = f.gain(4), gain = f.gain(G::hidden), bias = f.normal(G::experts, 0.05f);
     a.trunk = f.upload("trunk", trunk);

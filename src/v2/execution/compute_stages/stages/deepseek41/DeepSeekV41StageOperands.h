@@ -48,6 +48,8 @@ struct DeepSeekV41LaunchObservation
     std::size_t rows, columns;
     bool written, valid; ///< Not valid: private scratch without a defined end state.
     void *stream;
+    DeviceId device;
+    enum class Kind : std::uint8_t { Operand, Gain, Borrowed } kind = Kind::Operand; ///< Gain: an immutable FP32 weight. Borrowed: another owner's value of unnamed extent.
 };
 class DeepSeekV41LaunchObserver
 {
@@ -143,6 +145,9 @@ private:
     DeviceWorkspaceManager *workspace_ = nullptr;
     std::vector<Operand> operands_;
     std::vector<const TensorBase *> weights_;
+protected:
+    std::vector<std::pair<const char *, const void *>> borrowed_; ///< Addresses that other owners keep for the life of the graph.
+private:
     std::vector<Matrix> matrices_;
     std::vector<std::shared_ptr<TensorBase>> views_;
     std::uint64_t identity_ = 14695981039346656037ull;

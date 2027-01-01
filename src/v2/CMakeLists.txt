@@ -2273,6 +2273,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PlanningNativeContextEvidence.cpp
     planning/PlanningCUDAPeerPush.cpp
     planning/ResolvedRankOrchestration.cpp
+    planning/DeepSeekV41DenseTPAdmission.cpp
     planning/AutomaticOrchestrationCandidates.cpp
     planning/OrchestrationCandidateAdmission.cpp
     planning/AutomaticOrchestrationPlanner.cpp
@@ -2469,6 +2470,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek41/DeepSeekV41Config.cpp
     models/deepseek41/DeepSeekV41GraphConfigBuilder.cpp
     models/deepseek41/DeepSeekV41MemoryGeometry.cpp
+    models/deepseek41/DeepSeekV41TensorParallel.cpp
     models/deepseek41/DeepSeekV41BufferLayout.cpp
     models/deepseek41/DeepSeekV41AuxiliaryState.cpp
     models/deepseek41/DeepSeekV41EngramLookup.cpp

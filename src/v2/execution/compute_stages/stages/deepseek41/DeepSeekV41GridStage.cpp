@@ -4,6 +4,7 @@
  */
 #include "DeepSeekV41GridStage.h"
 
+#include "../deepseek4/DeepSeekV4InlineSum.h"
 #include "../../../../loaders/ModelLoader.h"
 #include "../../../../memory/BufferArena.h"
 #include "../../../../tensors/TensorKernels.h"
@@ -137,6 +138,7 @@ void DeepSeekV41DeviceStage::borrow(const void *address, const char *name)
 {
     require(address != nullptr, std::string(name) + " has no device address");
     identify(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address)));
+    borrowed_.emplace_back(name, address);
 }
 
 bool DeepSeekV41DeviceStage::prepareGraphLaunch(IDeviceContext *context, void *stream)
@@ -185,10 +187,13 @@ void DeepSeekV41DeviceStage::invalidateKernelDynamicState()
 
 DeepSeekV41GridStage::DeepSeekV41GridStage(Params params)
     : DeepSeekV41DeviceStage(params.device, *checked(params).arena, params.store), params_(std::move(params)),
-      layout_(DeepSeekV41MemoryGeometry::fromConfig(*params_.model), params_.contextTokens), scratch_(DeepSeekV41GridScratch::resolve(layout_, capacityOf(params_))),
-      ffn_(DeepSeekV41FFNOutput::resolve(layout_.geometry(), capacityOf(params_))), rows_(count(capacityOf(params_))), geometry_(deepseek41::admitGridGeometry(shapeOf(*params_.model)))
+      layout_(DeepSeekV41MemoryGeometry::fromConfig(*params_.model), params_.contextTokens), share_(params_.share.value_or(DeepSeekV41DenseShare::whole(layout_.geometry()))),
+      scratch_(DeepSeekV41GridScratch::resolve(layout_, capacityOf(params_), share_)),
+      ffn_(DeepSeekV41FFNOutput::resolve(layout_.geometry(), capacityOf(params_), static_cast<int>(share_.participants))), rows_(count(capacityOf(params_))), geometry_(deepseek41::admitGridGeometry(shapeOf(*params_.model)))
 {
     const auto &m = *params_.model;
+    require((share_.participants > 1) == (params_.cards != nullptr), "a part of the dense layers needs the communicator of its cards");
+    for (const auto value : {share_.heads, share_.output_groups, share_.shared_width, share_.participants, static_cast<std::uint32_t>(params_.card)}) identify(static_cast<std::uint64_t>(value));
     borrow(params_.positions, "positions");
     identify(static_cast<std::uint64_t>(params_.operation.index()));
     if (params_.chunk)
@@ -229,10 +234,19 @@ void DeepSeekV41GridStage::bindExtents(deepseek41::LiveExtents &extents, int inp
     extents.queryLimit = queries;
 }
 
+void DeepSeekV41GridStage::bindPeer(deepseek41::PeerSum &sum, bool receives)
+{
+    if (!params_.cards) return;
+    borrow(params_.cards, "communicator of the cards");
+    bind(sum.bank, BufferId::DSV41_FFN_OUTPUT, kFP32, 1, ffn_.elements, receives ? Access::ReadWrite : Access::Write, "results_of_the_other_card");
+    bind(sum.partial, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(params_.model->hidden), receives ? Access::Read : Access::Write, "part_of_the_other_card", ffn_.peerPart);
+}
+
 void DeepSeekV41GridStage::bindPrologue(int previousLayer)
 {
     const auto &m = *params_.model;
     auto &p = pre_.prologue;
+    bindPeer(pre_.peer, previousLayer >= 0);
     if (previousLayer < 0)
     {
         bind(p.embedding, BufferId::NORMALIZED, kFP32, rows_, count(m.hidden), Access::Read, "embedding");
@@ -267,9 +281,11 @@ void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
     const auto scratch = [&]<class T>(T *&slot, std::size_t columns, const char *name, std::size_t offset, Access access = Access::Write) {
         bind(slot, BufferId::DSV41_SCRATCH, kFP32, rows_, columns, access, name, offset);
     };
-    const int width = m.heads * m.headDim, low = m.outputGroups * m.outputLoraRank;
+    const int heads = static_cast<int>(share_.heads), groups = static_cast<int>(share_.output_groups), width = heads * m.headDim, low = groups * m.outputLoraRank;
     identify(static_cast<std::uint64_t>(layer));
     auto &a = pre_;
+    a.heads = heads;
+    a.outputGroups = groups;
     switch (policy.kind)
     {
     case DeepSeekV41AttentionKind::Window: a.kind = PreGridKind::Window; break;
@@ -318,12 +334,12 @@ void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
     bindGain(a.queryGain, w.q_a_norm.weight, count(m.qLoraRank), named("attn_q_a_norm.weight"));
     bindMatrix(a.queryUp, w.q_b, width, m.qLoraRank, named("attn_q_b.weight"));
     scratch(a.query, count(width), "query", scratch_.query);
-    bindGain(a.sinks, w.sinks.weight, count(m.heads), named("attn_sinks.weight"));
+    bindGain(a.sinks, w.sinks.weight, count(heads), named("attn_sinks.weight"));
     a.attentionRows = scratch_.attentionRows;
-    bind(a.attentionWeights, BufferId::DSV41_SCRATCH, kFP32, count(scratch_.attentionRows), deepseek41::attentionWeightElements(m.heads, m.window, m.indexerTopK), Access::Private,
+    bind(a.attentionWeights, BufferId::DSV41_SCRATCH, kFP32, count(scratch_.attentionRows), deepseek41::attentionWeightElements(heads, m.window, m.indexerTopK), Access::Private,
          "attention_weights", scratch_.attentionWeights);
     scratch(a.attended, count(width), "attended", scratch_.attended);
-    bindMatrix(a.outputDown, w.output_a, low, width / m.outputGroups, named("attn_output_a.weight"), MatrixSource::Tensor);
+    bindMatrix(a.outputDown, w.output_a, low, width / groups, named("attn_output_a.weight"), MatrixSource::Tensor);
     scratch(a.outputLow, count(low), "output_low", scratch_.outputLow);
     bindMatrix(a.outputUp, w.output_b, m.hidden, low, named("attn_output_b.weight"));
     bind(a.output, BufferId::ATTN_PROJ, kFP32, rows_, count(m.hidden), Access::Write, "attention_output");
@@ -396,6 +412,8 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     const auto named = [&](const char *role) { return tensorName(layer, role); };
     auto &a = post_;
     identify(static_cast<std::uint64_t>(layer));
+    bindPeer(a.peer, true);
+    const int sharedWidth = a.sharedWidth = static_cast<int>(share_.shared_width);
     const int limit = layer < m.lastKVSource() ? 0 : m.suffixInputs(layer + 1, m.contextLength);
     bindExtents(a.extents, limit, limit);
     a.normEps = m.normEps;
@@ -447,11 +465,11 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     a.sharedLimit = policy.sharedSwiGLU.operandLimit();
     identify(a.routedLimit);
     identify(a.sharedLimit);
-    bindMatrix(a.sharedGate, operation.sharedGate, m.expertIntermediate, m.hidden, named("ffn_gate_shexp.weight"));
-    bindMatrix(a.sharedUp, operation.sharedUp, m.expertIntermediate, m.hidden, named("ffn_up_shexp.weight"));
-    bindMatrix(a.sharedDown, operation.sharedDown, m.hidden, m.expertIntermediate, named("ffn_down_shexp.weight"));
-    bind(a.sharedGateRow, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertIntermediate), Access::Private, "shared_activation", scratch_.sharedGate);
-    bind(a.sharedUpRow, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertIntermediate), Access::Private, "shared_up", scratch_.sharedUp);
+    bindMatrix(a.sharedGate, operation.sharedGate, sharedWidth, m.hidden, named("ffn_gate_shexp.weight"));
+    bindMatrix(a.sharedUp, operation.sharedUp, sharedWidth, m.hidden, named("ffn_up_shexp.weight"));
+    bindMatrix(a.sharedDown, operation.sharedDown, m.hidden, sharedWidth, named("ffn_down_shexp.weight"));
+    bind(a.sharedGateRow, BufferId::DSV41_SCRATCH, kFP32, rows_, count(sharedWidth), Access::Private, "shared_activation", scratch_.sharedGate);
+    bind(a.sharedUpRow, BufferId::DSV41_SCRATCH, kFP32, rows_, count(sharedWidth), Access::Private, "shared_up", scratch_.sharedUp);
     bind(a.shared, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.hidden), Access::Write, "shared_output", ffn_.shared);
 }
 
@@ -485,6 +503,12 @@ void DeepSeekV41GridStage::prepareLaunch()
     {
         extents.rowsAfter = params_.chunk->binding().requestRows ? chunk_words_ + DeepSeekV41ChunkWords::kRowsAfter : nullptr;
         extents.blocks = chunk_words_ + DeepSeekV41ChunkWords::kBlocks + role_;
+    }
+    if (params_.cards)
+    {
+        auto &sum = post ? post_.peer : pre_.peer;
+        sum.peer = deepseek4::InlineSum::between(*params_.cards, params_.card).bind(device());
+        require(params_.cards->announcePeerBank(params_.card, static_cast<std::uint16_t *>(sum.bank)), "the cards have no direct access to each other's memory (peer push)");
     }
     if (outbound_) post_.hosted = {outbound_->boundNativeHostedDispatch(), inbound_->boundCanonicalRouteTicket()};
     if (const auto *const operation = std::get_if<PostAttention>(&params_.operation))

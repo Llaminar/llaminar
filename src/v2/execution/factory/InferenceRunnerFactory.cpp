@@ -2797,6 +2797,8 @@ namespace llaminar2
         const GraphConfig &graph, const MoERoutedExpertPlacementPlan *plan)
     {
         if (!plan || plan->domains.size() == 1) return TensorParallelMainPlacement::FullMainRankLocal;
+        // Its graph refuses partial layer ranges, and the CPUs beside the cards hold routed experts only.
+        if (graph.deepseek_v41) return TensorParallelMainPlacement::FullMainRankLocal;
         if (graph.deepseek_v4 && graph.pp_layer_offset == 0 && graph.n_layers == graph.deepseek_v4->layers() &&
             deepseek4::MappedShardDomain::bind(*plan))
             return TensorParallelMainPlacement::FullMainRankLocal;
@@ -2869,7 +2871,7 @@ namespace llaminar2
         };
         auto tp_config = [&]
         {
-            if (graph_config.deepseek_v4)
+            if (graph_config.deepseek_v4 || graph_config.deepseek_v41)
             {
                 // The prepared store already owns the source-coordinate windows.
                 // Do not infer the graph's query or shared-expert intervals from
@@ -2883,7 +2885,7 @@ namespace llaminar2
                         retained_assignment->assignments().begin(), [](const auto &device, const auto &member) {
                             return device.toLocalDeviceId() == member.device;
                         }))
-                    throw std::invalid_argument("DeepSeek-V4 graph requires its prepared continuation TP assignment");
+                    throw std::invalid_argument("DeepSeek graph requires its prepared continuation TP assignment");
                 return *retained_assignment;
             }
             if(!graph_config.flash_next)

@@ -233,12 +233,14 @@ namespace llaminar2
          * and explicit choices retain their own policies. No model path or filename participates.
          */
         /** @return Whether one participant computes the dense layers and, beside a CUDA card, only CPUs hold routed experts. */
-        bool isCardWithCPUExperts(const std::vector<RankExecutionPlan> &plans, const MoERoutedExpertPlacementPlan *experts)
+        bool isCardsWithCPUExperts(const std::vector<RankExecutionPlan> &plans, const MoERoutedExpertPlacementPlan *experts)
         {
+            const auto cuda = [](const GlobalDeviceAddress &member) { return member.device_type == DeviceType::CUDA; };
             if (!experts || !experts->enabled)
                 return plans.size() == 1u && plans.front().local_tp_devices.size() <= 1u && plans.front().local_pp_devices.empty() && plans.front().my_domains.empty();
             const auto domain = std::ranges::find(experts->domains, experts->continuation_domain, &RoutedExpertDomain::name);
-            if (domain == experts->domains.end() || domain->participants.size() != 1u ||
+            if (domain == experts->domains.end() || domain->participants.empty() ||
+                (domain->participants.size() > 1u && !std::ranges::all_of(domain->participants, cuda)) ||
                 (!experts->shared_expert_domain.empty() && experts->shared_expert_domain != domain->name) ||
                 (!experts->base_model_domain.empty() && experts->base_model_domain != domain->name))
                 return false;
@@ -357,6 +359,9 @@ namespace llaminar2
             if (model.name == "deepseek4" && distinct_local_gpu_domain && devices.front().device_type == DeviceType::CUDA &&
                 !mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
                 ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow)
+                return MTPTerminalHeadPolicy::VocabularySharded;
+            // Its cards always compute every dense layer together. A whole head on each of them would take the place of 34 routed experts per card.
+            if (model.name == "deepseek41" && distinct_local_gpu_domain && devices.front().device_type == DeviceType::CUDA)
                 return MTPTerminalHeadPolicy::VocabularySharded;
             const auto resolved_sidecar_policy = mtpSidecarDensePolicyForDomain(
                 mtp.sidecar_dense_policy, devices, ranks, model);
@@ -571,7 +576,7 @@ namespace llaminar2
                 throw std::invalid_argument(std::string(caps.routed_expert_storage_message));
         }
         if (!caps.prefix_archive && config.prefix_cache.enabled) throw std::invalid_argument(std::string(caps.prefix_archive_message));
-        if (caps.participants == ModelParticipants::CardWithCPUExperts && !isCardWithCPUExperts(plans, config.moe_routed_expert_plan.get()))
+        if (caps.participants == ModelParticipants::CardsWithCPUExperts && !isCardsWithCPUExperts(plans, config.moe_routed_expert_plan.get()))
             throw std::invalid_argument(std::string(caps.participants_message));
         if (!caps.several_requests && (config.batch_size != 1 || config.parallel > 1)) throw std::invalid_argument(std::string(caps.single_request_message));
         if (caps.rocm_whole_model_only)

@@ -28,6 +28,13 @@ __device__ __forceinline__ unsigned freshThread()
     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(thread));
     return thread;
 }
+/** @brief An argument of the launch, read again at every call for the reason of freshThread(): products and divisions by it stay in their wave. */
+__device__ __forceinline__ int freshArgument(int value)
+{
+    int fresh;
+    asm volatile("mov.s32 %0, %1;" : "=r"(fresh) : "r"(value));
+    return fresh;
+}
 /** @brief Shared memory of a grid; its launch asks for sizeof(Scratch) bytes, because static shared memory ends at 48 KiB. */
 template <class Scratch> __device__ __forceinline__ Scratch &gridScratch()
 {

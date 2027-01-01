@@ -25,6 +25,7 @@
 #include "models/deepseek4/DeepSeekV4Schema.h"
 #include "models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "models/deepseek41/DeepSeekV41Schema.h"
+#include "models/deepseek41/DeepSeekV41TensorParallel.h"
 #include "models/nemochonk/NemoChonkBufferLayout.h"
 #include "models/nemochonk/NemoChonkSchema.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
@@ -350,11 +351,19 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
     }
     if (profile.deepseek_v41)
     {
-        if (geometry.context_tokens <= 0 || geometry.total_shards != 1 || geometry.batch_size != 1)
-            throw std::invalid_argument("DeepSeek-V4.1 activation admission requires one participant, one request and its context");
+        if (geometry.context_tokens <= 0 || geometry.batch_size != 1)
+            throw std::invalid_argument("DeepSeek-V4.1 activation admission requires one request and its context");
+        std::optional<DeepSeekV41DenseShare> share;
+        if (geometry.total_shards > 1)
+        {
+            const auto &assignment = geometry.shared_tp_assignment;
+            if (!assignment || assignment->device != device || assignment->local_rank != geometry.shard_index)
+                throw std::invalid_argument("DeepSeek-V4.1 activation admission requires the card's part of the dense layers");
+            share = deepSeekV41DenseShare(*profile.deepseek_v41, *assignment, geometry.total_shards);
+        }
         const auto program = device.is_gpu() ? DeepSeekV41ArenaProgram::GPUGrids : DeepSeekV41ArenaProgram::CPUStages;
         applyDeepSeekV41BufferLayout(schema, program);
-        applyDeepSeekV41BufferGeometry(resolver, *profile.deepseek_v41, resolver.seq_len, geometry.context_tokens, program);
+        applyDeepSeekV41BufferGeometry(resolver, *profile.deepseek_v41, resolver.seq_len, geometry.context_tokens, program, share);
     }
     if (profile.nemochonk)
     {

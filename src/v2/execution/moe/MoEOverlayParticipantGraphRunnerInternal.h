@@ -38,6 +38,7 @@
 #include "execution/compute_stages/stages/MoECPUExpertShardRouteStage.h"
 #include "execution/moe/ExpertShardSourceSelection.h"
 #include "models/common/RoutedExpertActivation.h"
+#include "models/ModelCapabilities.h"
 #include "MoEOverlayHostServiceContract.h"
 #include "MoEOverlayParticipantResidency.h"
 #include "MoEExpertOverlayPreparationPlan.h"

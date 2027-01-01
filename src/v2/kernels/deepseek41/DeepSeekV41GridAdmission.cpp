@@ -4,6 +4,7 @@
  */
 #include "DeepSeekV41Grids.h"
 
+#include "collective/PeerPushBank.h"
 #include "tensors/TensorKernels.h"
 #include "tensors/Tensors.h"
 
@@ -53,6 +54,18 @@ void requireExtents(const LiveExtents &extents)
         if (reinterpret_cast<std::uintptr_t>(words) % 4) refuse("a row count is not aligned to 4 bytes");
     if (extents.inputLimit < 0 || extents.queryLimit < 0 || (extents.inputLimit > 0 && (extents.queryLimit == 0 || extents.queryLimit > extents.inputLimit)))
         refuse("the queries of a layer must be among its inputs");
+}
+void requirePeer(const PeerSum &sum)
+{
+    const auto &b = sum.peer;
+    if (!sum)
+    {
+        if (sum.partial || b.endpoints) refuse("the other card has no bank");
+        return;
+    }
+    if (!b.endpoints || !b.abort || b.layout.participants != PeerPushBank::participants || b.rank < 0 || b.rank >= b.layout.participants)
+        refuse("the sums of two cards need a prepared peer push between exactly these two");
+    require({{"bank of the other card's results", sum.bank}, {"part of the other card", sum.partial}}, 16);
 }
 void requireMixer(const GridMixer &m, float normEps, float hcEps, int iterations)
 {
@@ -116,6 +129,7 @@ void admitPreGrid(const PreGridArguments &a)
     else
         require({{"route outputs", p.slots}, {"shared expert output", p.shared}, {"FFN write weights", p.post},
                  {"FFN stream mixing", p.comb}}, 4);
+    requirePeer(a.peer);
     if (a.kind == PreGridKind::Head) return;
 
     requireMixer(a.mixer, a.normEps, a.hcEps, a.sinkhornIters);
@@ -211,6 +225,7 @@ void admitExpertLanes(const PostGridArguments &a)
 void admitPostGrid(const PostGridArguments &a)
 {
     requireExtents(a.extents);
+    requirePeer(a.peer);
     requireMixer(a.mixer, a.normEps, a.hcEps, a.sinkhornIters);
     require({{"streams", a.trunk}, {"stream read", a.normalized}, {"expert input codes", a.inputCodes}, {"expert activation codes", a.activationCodes},
              {"shared Gate row", a.sharedGateRow}, {"shared Up row", a.sharedUpRow}}, 16);

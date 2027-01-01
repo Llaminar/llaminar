@@ -249,14 +249,13 @@ template <bool Chunk, int Tasks, int MaxInputs, class Rows>
 __device__ __forceinline__ void denseWave(const DenseTask (&tasks)[Tasks], DenseScratch<MaxInputs, Chunk> &scratch, Rows rowsOf)
 {
     const auto tiles = [&](int t) { return tasks[t].template tiles<Chunk>(Chunk ? rowsOf(tasks[t].rows).count : 1); };
-    unsigned total = 0;
-#pragma unroll 1
-    for (int t = 0; t < Tasks; ++t) total += tiles(t);
-    for (unsigned tile = blockIdx.x; tile < total; tile += gridDim.x)
+    // The number of all tiles would hold a register through the largest tile.
+    for (unsigned tile = blockIdx.x;; tile += gridDim.x)
     {
         unsigned local = tile;
         int t = 0;
-        while (local >= tiles(t)) local -= tiles(t++);
+        while (t < Tasks && local >= tiles(t)) local -= tiles(t++);
+        if (t == Tasks) return;
         denseTile<Chunk>(tasks[t], Chunk ? rowsOf(tasks[t].rows) : RowRange{}, local, scratch);
     }
 }

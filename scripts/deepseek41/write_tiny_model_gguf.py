@@ -1,6 +1,6 @@
 """Write the tiny DeepSeek-V4.1 model of tiny_model.py as one GGUF file.
 
-Usage: write_tiny_model_gguf.py <output> [--dense f32|bf16|q8_0] [--experts f32|bf16|q8_0|mxfp4] [--swiglu-limit X]
+Usage: write_tiny_model_gguf.py <output> [--dense f32|bf16|q8_0] [--experts f32|bf16|q8_0|mxfp4] [--swiglu-limit X] [--output-b KIND]
 
 Without options every tensor is FP32 and the file is the model of the expected logits. The other encodings change the
 weights, so such a file only serves comparisons of the engine with itself. They widen the experts from 48 to 64, because a
@@ -8,6 +8,9 @@ quantized row needs whole blocks of 32.
 
 The FFN operands of this model stay near 1, so its own SwiGLU limit of 10 never acts. --swiglu-limit X gives layer i the
 limit X * (1 + i / 8); with X = 0.5 a participant that misses the limit, or takes the one of another layer, computes other bytes.
+
+Two cards take one of the two output groups each, so they cut attn_output_b after 16 inputs. --output-b bf16 makes that possible in a model
+whose other matrices are quantized in blocks of 32.
 """
 
 import argparse
@@ -116,6 +119,7 @@ def main():
     parser.add_argument("--dense", choices=("f32", "bf16", "q8_0"), default="f32")
     parser.add_argument("--experts", choices=tuple(KINDS), default="f32")
     parser.add_argument("--swiglu-limit", type=float)
+    parser.add_argument("--output-b", choices=("f32", "bf16", "q8_0"))
     options = parser.parse_args()
     dense, experts = KINDS[options.dense], KINDS[options.experts]
     width = m.EXPERT_WIDTH if (dense, experts) == (F32, F32) else 64
@@ -125,6 +129,8 @@ def main():
         kind = F32
         if tensor.kind == "matrix":
             kind = experts if tensor.name.endswith("_exps.weight") else dense
+        if options.output_b and tensor.name.endswith("attn_output_b.weight"):
+            kind = KINDS[options.output_b]
         # As in the released file, the router and the mixers stay FP32. The n-gram rows are too narrow for a block.
         if tensor.name.endswith(("_fn.weight", "ffn_gate_inp.weight", "per_layer_token_embd.weight")):
             kind = F32

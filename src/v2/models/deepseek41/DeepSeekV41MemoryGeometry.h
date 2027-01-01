@@ -35,6 +35,17 @@ struct DeepSeekV41MemoryGeometry
     bool operator==(const DeepSeekV41MemoryGeometry &) const = default;
 };
 
+/** @brief What one of several participants computes of the dense layers. Everything that is not named here is computed by each of them. */
+struct DeepSeekV41DenseShare
+{
+    std::uint32_t heads = 0, output_groups = 0; ///< Whole output groups of the attention and the heads that they read.
+    std::uint32_t shared_width = 0;             ///< Inner values of the shared expert.
+    std::uint32_t participants = 1;
+    /** @return The share of a participant that computes the dense layers alone. */
+    static DeepSeekV41DenseShare whole(const DeepSeekV41MemoryGeometry &g) noexcept { return {g.heads, g.output_groups, g.expert_width, 1}; }
+    bool operator==(const DeepSeekV41DenseShare &) const = default;
+};
+
 /**
  * @brief Where each layer's state lies in the persistent banks of one request.
  * @details Every layer owns a raw window ring. Only a KV source owns compressed KV, index keys and, above ratio 1, an

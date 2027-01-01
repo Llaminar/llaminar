@@ -73,6 +73,19 @@ namespace llaminar2
         const auto caps = modelCapabilitiesOf(model.architecture);
         if (auto &storage = config.ngram_table_policy.storage; caps.automatic_row_table_in_ram && storage == ImmutableRowStoragePreference::Automatic)
             storage = ImmutableRowStoragePreference::RAM;
+        // Cards that compute its dense layers do so together: a copy of them on every card would leave less room for experts and save nothing.
+        if (caps.participants == ModelParticipants::CardsWithCPUExperts && config.moe_routed_expert_plan &&
+            config.moe_routed_expert_plan->continuation_dense_policy_intent == MoEContinuationDensePolicyIntent::Automatic)
+        {
+            auto plan = std::make_shared<MoERoutedExpertPlacementPlan>(*config.moe_routed_expert_plan);
+            const auto cards = std::ranges::find(plan->domains, plan->continuation_domain, &RoutedExpertDomain::name);
+            if (cards != plan->domains.end() && cards->participants.size() > 1)
+            {
+                plan->continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
+                plan->continuation_dense_policy_intent = MoEContinuationDensePolicyIntent::Explicit;
+                config.moe_routed_expert_plan = std::move(plan);
+            }
+        }
         if (!caps.sharded_routed_experts)
         {
             const auto whole = [](RoutedExpertComputePolicy policy) {
@@ -82,6 +95,16 @@ namespace llaminar2
                 (config.moe_routed_expert_plan && !std::ranges::all_of(config.moe_routed_expert_plan->domains, whole, &RoutedExpertDomain::routed_compute_policy)))
                 throw std::invalid_argument(std::string(caps.sharded_routed_experts_message));
             config.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
+            // An unspecified domain of several cards would otherwise cut its experts.
+            if (config.moe_routed_expert_plan)
+            {
+                auto plan = std::make_shared<MoERoutedExpertPlacementPlan>(*config.moe_routed_expert_plan);
+                const auto keepWhole = [](auto &domain) { domain.routed_compute_policy = RoutedExpertComputePolicy::Apportioned; };
+                std::ranges::for_each(plan->domains, keepWhole);
+                std::ranges::for_each(plan->dense_domains, keepWhole);
+                std::ranges::for_each(config.domain_definitions, keepWhole);
+                config.moe_routed_expert_plan = std::move(plan);
+            }
         }
         // Without a tier there is no other place for an expert, and the default of dynamic maintenance has nothing to do.
         if (!caps.moving_routed_experts && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)

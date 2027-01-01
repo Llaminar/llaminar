@@ -2,8 +2,9 @@
  * @file DeepSeekV41Schema.h
  * @brief Declarative DeepSeek-V4.1 weight inventory, placement and core activation roots.
  *
- * Every attention, mixer, indexer and Engram operand is replicated: one participant computes whole layers, and
- * ModelCapabilities refuses any other topology. Model-owned arena roots come from DeepSeekV41BufferLayout.
+ * Several cards cut the query, the sinks and the grouped output by whole output groups, and the shared expert by its inner values. Every
+ * mixer, compressor, indexer and Engram operand is replicated, so that all cards keep the same state and choose the same shortlists.
+ * Model-owned arena roots come from DeepSeekV41BufferLayout.
  */
 #pragma once
 
@@ -49,8 +50,16 @@ public:
         WeightShardingConfig config;
         config.default_mode = Mode::Replicate;
         model_schema::appendVocabParallelExactSharding(config);
-        for (const char *prefix : {"hc_", "attn_", "indexer", "engram_", "exp_probs_b"})
-            config.patterns.emplace_back(prefix, Mode::Replicate, WeightDimensionType::None, "DeepSeek-V4.1 operand of one whole layer");
+        using Dim = WeightDimensionType;
+        using Match = WeightShardingPattern::Match;
+        config.patterns = {
+            {"attn_q_b.weight", Mode::ColumnParallel, Dim::DeepSeekV4QueryRows, "Queries of whole output groups", Match::ExactLayerOperand},
+            {"attn_sinks.weight", Mode::ColumnParallel, Dim::DeepSeekV4SinkElements, "Sinks of their heads", Match::ExactLayerOperand},
+            {"attn_output_a.weight", Mode::ColumnParallel, Dim::DeepSeekV4GroupedRows, "Whole output groups", Match::ExactLayerOperand},
+            {"attn_output_b.weight", Mode::InputParallel, Dim::DeepSeekV4OutputColumns, "Inputs from these groups", Match::ExactLayerOperand},
+        };
+        for (const char *prefix : {"hc_", "attn_q_a", "attn_kv", "attn_compressor", "attn_norm", "indexer", "engram_", "exp_probs_b"})
+            config.patterns.emplace_back(prefix, Mode::Replicate, Dim::None, "DeepSeek-V4.1 operand that every card needs whole");
         model_schema::appendSharedMoEWeightShardingPatterns(config, /*include_shared_expert_gate=*/false);
         return config;
     }

@@ -26,6 +26,7 @@
 namespace llaminar2
 {
 class CapturedDeviceStorageLease;
+class ILocalTPContext;
 
 /** @brief What the stages of one prompt chunk graph share: the device words that describe the chunk, and the sizes of their launches. */
 class DeepSeekV41ChunkGraph
@@ -160,6 +161,9 @@ public:
         PreparedWeightStore *store = nullptr;
         std::shared_ptr<const DeepSeekV41Config> model;
         int contextTokens = 0;
+        std::optional<DeepSeekV41DenseShare> share; ///< Dense layers that this card computes; empty for all of them.
+        ILocalTPContext *cards = nullptr;        ///< Communicator of the cards that share the dense layers; null for one card.
+        int card = 0;                            ///< Place of this card in it.
         const std::int32_t *positions = nullptr; ///< Device address of the first live position, stable for the life of the graph.
         std::shared_ptr<DeepSeekV41ChunkGraph> chunk; ///< The chunk graph of this stage; null in decode.
         Operation operation;
@@ -176,7 +180,7 @@ public:
     /** @brief Arm the outgoing ticket before every replay. */
     bool prepareGraphLaunch(IDeviceContext *context, void *stream) override;
     /** @return Whether the grid itself exchanges rows with other participants. */
-    bool isCollectiveStage() const override { return post_.laneCount > 0; }
+    bool isCollectiveStage() const override { return post_.laneCount > 0 || params_.cards; }
     /** @return Transfers inside the grid need no communicator at capture. */
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
     {
@@ -197,6 +201,8 @@ private:
     void bindCompressedKV(const PreAttention &operation);
     void bindPrologue(int previousLayer);
     void bindPostAttention(const PostAttention &operation);
+    /** @brief Bind the bank through which the two cards add their parts. @param receives Whether the grid adds a part of the other card. */
+    void bindPeer(deepseek41::PeerSum &sum, bool receives);
     void bindHostedExperts(const HostedTickets &tickets);
     /** @brief Rows of the grid. @param inputs @param queries Trailing positions that the last logits need, 0 for all. */
     void bindExtents(deepseek41::LiveExtents &extents, int inputs, int queries);
@@ -205,6 +211,7 @@ private:
 
     Params params_;
     DeepSeekV41StateLayout layout_;
+    DeepSeekV41DenseShare share_;
     DeepSeekV41GridScratch scratch_;
     DeepSeekV41FFNOutput ffn_;
     std::size_t rows_ = 1; ///< Capacity of the chunk.

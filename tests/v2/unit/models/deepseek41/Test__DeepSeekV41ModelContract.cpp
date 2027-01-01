@@ -34,6 +34,7 @@ template <class Action> std::string rejection(Action action)
 }
 
 /** @brief One rank with two CPU sockets, or with one socket and one card of each GPU backend. */
+/** @param cards Three CUDA cards on one NUMA node beside one ROCm card, or none. */
 ClusterInventory inventory(bool cards)
 {
     ClusterInventory cluster;
@@ -46,18 +47,19 @@ ClusterInventory inventory(bool cards)
     rank.cpu_cores = rank.cpu_worker_threads = 8;
     for (const int socket : {0, 1})
         if (!cards) rank.cpu_socket_info.emplace_back().numa_node = socket;
-    for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
+    for (const auto &[backend, ordinal] : {std::pair{DeviceType::CUDA, 0}, {DeviceType::CUDA, 1}, {DeviceType::CUDA, 2}, {DeviceType::ROCm, 0}})
     {
         if (!cards) break;
         DeviceInfo card;
         card.type = backend;
-        card.local_device_id = 0;
+        card.local_device_id = ordinal;
         card.numa_node = 0;
-        card.uuid = deviceTypeToString(backend);
+        card.uuid = deviceTypeToString(backend) + std::to_string(ordinal);
         rank.gpus.push_back(card);
     }
-    rank.p2p_cuda_count = rank.p2p_rocm_count = cards;
-    rank.p2p_cuda.assign(cards, false);
+    rank.p2p_cuda_count = cards ? 3 : 0;
+    rank.p2p_rocm_count = cards;
+    rank.p2p_cuda.assign(cards ? 9 : 0, true);
     rank.p2p_rocm.assign(cards, false);
     cluster.ranks.push_back(rank);
     cluster.buildNodeAggregations();
@@ -86,7 +88,8 @@ TEST(DeepSeekV41ModelContract, SchemaNamesEveryTensorOfTheDirectoryOnce)
     }
 }
 
-TEST(DeepSeekV41ModelContract, AttentionOperandsAreReplicatedAndExpertsAreNot)
+/** @brief Cards cut the query, the sinks and the grouped output; what makes stored state or a shortlist is whole on every card. */
+TEST(DeepSeekV41ModelContract, OnlyGroupedAttentionSharedAndRoutedExpertsAreCut)
 {
     const auto sharding = DeepSeekV41SchemaFactory{}.getWeightShardingConfig();
     for (const auto &suffix : DeepSeekV41SchemaFactory{}.layerWeightSuffixes())
@@ -94,6 +97,8 @@ TEST(DeepSeekV41ModelContract, AttentionOperandsAreReplicatedAndExpertsAreNot)
         const bool expert = suffix.ends_with("_exps.weight"), shared = suffix.ends_with("_shexp.weight");
         const auto mode = sharding.getMode("blk.3." + suffix);
         if (expert) EXPECT_EQ(mode, WeightShardingMode::ExpertIdApportioned) << suffix;
+        else if (suffix == "attn_q_b.weight" || suffix == "attn_sinks.weight" || suffix == "attn_output_a.weight") EXPECT_EQ(mode, WeightShardingMode::ColumnParallel) << suffix;
+        else if (suffix == "attn_output_b.weight") EXPECT_EQ(mode, WeightShardingMode::InputParallel) << suffix;
         else if (!shared) EXPECT_EQ(mode, WeightShardingMode::Replicate) << suffix;
     }
     EXPECT_TRUE(isImmutableFP32WeightRole(inferWeightRole("blk.1.engram_gate.weight")));
@@ -144,11 +149,11 @@ TEST(DeepSeekV41ModelContract, EngramTableStaysInRAMUnlessAMappingIsRequested)
     EXPECT_EQ(storage({"--ngram-storage", "mmap"}), ImmutableRowStoragePreference::MemoryMapped);
 }
 
-TEST(DeepSeekV41ModelContract, AdmitsACardWithCPUExpertsAndNamesEveryOtherRequest)
+TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherRequest)
 {
     constexpr auto caps = modelCapabilitiesOf(kDeepSeekV41Architecture);
     static_assert(caps.compute.cpu && caps.compute.cuda && !caps.compute.rocm && caps.prefill_in_chunks);
-    static_assert(caps.participants == ModelParticipants::CardWithCPUExperts && !caps.several_requests && !caps.pipeline_parallel && !caps.learned_mtp);
+    static_assert(caps.participants == ModelParticipants::CardsWithCPUExperts && !caps.several_requests && !caps.pipeline_parallel && !caps.learned_mtp);
     static_assert(!caps.dspark.any() && !caps.nextn.any() && !caps.prompt_images.any());
     static_assert(!caps.packed_cpu_kv && !caps.paged_gpu_kv && !caps.paged_gpu_group && !caps.paged_gpu_predictor);
     static_assert(modelCapabilitiesOf("qwen4exp").routed_expert_ssd_storage && !modelCapabilitiesOf("qwen4exp").row_table_whole_on_host);
@@ -184,6 +189,10 @@ TEST(DeepSeekV41ModelContract, AdmitsACardWithCPUExpertsAndNamesEveryOtherReques
     EXPECT_EQ(tiers("cuda:0", "cpu:0", still), "");
     EXPECT_EQ(tiers("cuda:0", "cpu:0", {}), caps.moving_routed_experts_message);
     EXPECT_EQ(tiers("cuda:0", "cpu:0;expert_compute=tensor-sharded", still), caps.sharded_routed_experts_message);
+    EXPECT_EQ(tiers("cuda:0,cuda:1", "cpu:0", still), "");
+    EXPECT_EQ(verdict({"--expert-tier", "cards=cuda:0,cuda:1;priority=0", "--moe-residency-maintenance", "off"}), "");
+    EXPECT_EQ(verdict({"--tp-devices", "cuda:0,cuda:1", "--moe-residency-maintenance", "off"}), caps.participants_message);
+    EXPECT_NE(tiers("cuda:0,cuda:1,cuda:2", "cpu:0", still).find("one or 2 cards can compute the dense layers, not 3"), std::string::npos);
     EXPECT_EQ(tiers("cpu:0", "cuda:0", still), caps.participants_message);
     EXPECT_EQ(tiers("cpu:0", "cpu:1", still, false), caps.participants_message);
     EXPECT_EQ(verdict({"--tp-devices", "cpu:0,cpu:1"}, false), caps.participants_message);

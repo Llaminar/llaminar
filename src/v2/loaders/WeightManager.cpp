@@ -4,7 +4,8 @@
  */
 #include "WeightManagerInternal.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
-#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/deepseek41/DeepSeekV41TensorParallel.h"
+#include "loaders/ModelLoader.h"
 #include <fstream>
 #include <chrono>
 #include "utils/DebugEnv.h"
@@ -2855,8 +2856,9 @@ namespace llaminar2
             const auto *directory = loader_.ggufDirectory();
             if (!directory)
                 throw std::invalid_argument("DeepSeek-V4 TP requires its original GGUF directory");
-            deepseek_v4_source_geometry_ = std::make_unique<DeepSeekV4MemoryGeometry>(
-                DeepSeekV4MemoryGeometry::fromConfig(DeepSeekV4Config(*directory)));
+            const auto attention = groupedAttentionDimensions(*directory);
+            if (!attention) throw std::invalid_argument(directory->architecture + " has no attention in whole output groups");
+            deepseek_v4_source_geometry_ = std::make_unique<DeepSeekV4MemoryGeometry>(*attention);
         });
         const auto &model = *deepseek_v4_source_geometry_;
         if (tp.totalHeads() != static_cast<int>(model.heads) || tp.totalKVHeads() != 1 ||

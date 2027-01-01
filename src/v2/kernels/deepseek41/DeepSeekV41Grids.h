@@ -16,6 +16,7 @@
 
 #include "DeepSeekV41Kernels.h"
 #include "backends/DeviceId.h"
+#include "collective/PeerPushReduction.h"
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/moe/MoEOverlayHostedDispatchRows.h"
 #include "tensors/TensorType.h"
@@ -148,6 +149,19 @@ struct LaunchWork
     }
 };
 
+/**
+ * @brief The other card, when two cards compute the dense layers together.
+ * @details A card computes whole output groups of the attention and a part of the shared expert, both as FP32 parts of a sum, and some of
+ * the routed experts. Its grids store these results at the same place of the other card's bank; see CUDADeepSeekV41PeerSum.cuh.
+ */
+struct PeerSum
+{
+    PeerPushBinding peer{};     ///< Progress words of the two cards, from their communicator.
+    void *bank = nullptr;       ///< This card's bank, whose address the other card knows; both banks have one layout.
+    float *partial = nullptr;   ///< [rows, hidden] inside the bank: the other card's part of the attention output or of the shared expert.
+    DSV4_HD explicit constexpr operator bool() const noexcept { return bank != nullptr; }
+};
+
 /** @brief What a pre grid does to the streams before its own read. @c rows is the capacity of the chunk here and below. */
 struct StreamPrologue
 {
@@ -188,6 +202,8 @@ struct PreGridArguments
     LiveExtents extents;
     PreGridKind kind = PreGridKind::Window;
     StreamPrologue prologue;
+    PeerSum peer;                 ///< Parts of the other card, which the prologue adds; this grid sends its attention output there.
+    int heads = 0, outputGroups = 0; ///< Heads and output groups that this card computes.
     float *trunk = nullptr;       ///< [rows, 4, hidden].
     float *normalized = nullptr;  ///< [rows, hidden] stream read.
     const float *normGain = nullptr;
@@ -217,7 +233,7 @@ struct PreGridArguments
     const float *latentGain = nullptr, *indexKeyGain = nullptr;
     // Query.
     GridMatrix queryDown, queryUp;
-    float *queryLow = nullptr, *query = nullptr; ///< [rows, queryRank], [rows, heads, headDim].
+    float *queryLow = nullptr, *query = nullptr; ///< [rows, queryRank], [rows, heads, headDim] for the heads of this card.
     const float *queryGain = nullptr;
     // Shortlist.
     GridMatrix indexQuery, indexWeights;
@@ -287,8 +303,10 @@ struct PostGridArguments
     float *inputScales = nullptr, *activationScales = nullptr;     ///< One per 32 codes.
     float *slots = nullptr;                      ///< [rows, routes, hidden] outputs, multiplied by the weights of their routes.
     float routedLimit = 0, sharedLimit = 0;      ///< SwiGLU operand limits, 0 for none.
+    int sharedWidth = 0;                         ///< Inner values of the shared expert that this card computes.
+    PeerSum peer;                                ///< Parts of the other card, which the attention write adds; this grid sends its FFN output there.
     GridMatrix sharedGate, sharedUp, sharedDown;
-    float *sharedGateRow = nullptr, *sharedUpRow = nullptr, *shared = nullptr; ///< [rows, expertWidth] twice, [rows, hidden].
+    float *sharedGateRow = nullptr, *sharedUpRow = nullptr, *shared = nullptr; ///< [rows, sharedWidth] twice, [rows, hidden]; the latter is this card's part.
 };
 /** @return Whether a CPU waits for a packet of every layer, also of one that computes nothing. */
 DSV4_HD constexpr bool servesCPUs(const PostGridArguments &a) noexcept { return a.laneCount > 0 || a.hosted; }

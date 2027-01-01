@@ -50,7 +50,8 @@ const std::vector<DeepSeekV41BufferDeclaration> kGPUDeclarations = [] {
     return all;
 }();
 
-std::vector<std::pair<std::string, std::size_t>> formulas(const DeepSeekV41MemoryGeometry &g, int rows, int contextTokens, DeepSeekV41ArenaProgram program)
+std::vector<std::pair<std::string, std::size_t>> formulas(const DeepSeekV41MemoryGeometry &g, int rows, int contextTokens, DeepSeekV41ArenaProgram program,
+                                                            const DeepSeekV41DenseShare &share)
 {
     const DeepSeekV41StateLayout layout(g, contextTokens);
     const bool grids = program == DeepSeekV41ArenaProgram::GPUGrids;
@@ -66,11 +67,11 @@ std::vector<std::pair<std::string, std::size_t>> formulas(const DeepSeekV41Memor
         {"dsv41_carry_elements", layout.carryBankElements()},
         // The n-grams that end at the next token need the order - 1 tokens before it.
         {"dsv41_token_history", std::max<std::size_t>(1, g.engram_order - 1u)},
-        {"dsv41_scratch_words", grids ? DeepSeekV41GridScratch::resolve(layout, rows).words : DeepSeekV41PreAttentionScratch::resolve(layout, rows).words},
+        {"dsv41_scratch_words", grids ? DeepSeekV41GridScratch::resolve(layout, rows, share).words : DeepSeekV41PreAttentionScratch::resolve(layout, rows).words},
     };
     if (grids)
     {
-        all.emplace_back("dsv41_ffn_output_elements", DeepSeekV41FFNOutput::resolve(g, rows).elements);
+        all.emplace_back("dsv41_ffn_output_elements", DeepSeekV41FFNOutput::resolve(g, rows, static_cast<int>(share.participants)).elements);
         all.emplace_back("dsv41_vocab", g.vocab);
         all.emplace_back("dsv41_engram_native_words", product(static_cast<std::size_t>(rows), product(product(g.engram_layers.size(), g.engram_rows_per_layer), g.engram_row_bytes) / 4));
         all.emplace_back("dsv41_chunk_word_count", DeepSeekV41ChunkWords::kWords);
@@ -119,7 +120,7 @@ DeepSeekV41PreAttentionScratch DeepSeekV41PreAttentionScratch::resolve(const Dee
     return s;
 }
 
-DeepSeekV41GridScratch DeepSeekV41GridScratch::resolve(const DeepSeekV41StateLayout &layout, int rows)
+DeepSeekV41GridScratch DeepSeekV41GridScratch::resolve(const DeepSeekV41StateLayout &layout, int rows, const DeepSeekV41DenseShare &share)
 {
     if (rows <= 0) throw std::invalid_argument("DeepSeek-V4.1 grid scratch requires positive rows");
     const auto &g = layout.geometry();
@@ -150,14 +151,14 @@ DeepSeekV41GridScratch DeepSeekV41GridScratch::resolve(const DeepSeekV41StateLay
     place(s.latent, product(r, g.head_dim));
     place(s.indexKey, product(r, g.index_dim));
     place(s.queryRank, product(r, g.q_rank));
-    place(s.query, product(r, product(g.heads, g.head_dim)));
+    place(s.query, product(r, product(share.heads, g.head_dim)));
     place(s.indexQuery, product(r, product(g.index_heads, g.index_dim)));
     place(s.indexWeights, product(r, g.index_heads));
     place(s.scores, product(static_cast<std::size_t>(s.scoreRows), s.scoreStride));
     place(s.blockScores, product(static_cast<std::size_t>(s.scoreRows), s.blockStride));
-    place(s.attentionWeights, product(static_cast<std::size_t>(s.attentionRows), deepseek41::attentionWeightElements(static_cast<int>(g.heads), static_cast<int>(g.window), static_cast<int>(g.index_topk))));
-    place(s.attended, product(r, product(g.heads, g.head_dim)));
-    place(s.outputLow, product(r, product(g.output_groups, g.output_rank)));
+    place(s.attentionWeights, product(static_cast<std::size_t>(s.attentionRows), deepseek41::attentionWeightElements(static_cast<int>(share.heads), static_cast<int>(g.window), static_cast<int>(g.index_topk))));
+    place(s.attended, product(r, product(share.heads, g.head_dim)));
+    place(s.outputLow, product(r, product(share.output_groups, g.output_rank)));
     end = shared;
     place(s.routerLogits, product(r, g.experts));
     place(s.experts, product(2, g.routes)); // Pointers.
@@ -171,20 +172,21 @@ DeepSeekV41GridScratch DeepSeekV41GridScratch::resolve(const DeepSeekV41StateLay
     place(s.inputScales, product(r, g.hidden / 32));
     place(s.activationCodes, product(r, product(g.routes, g.expert_width) / 4));
     place(s.activationScales, product(r, product(g.routes, g.expert_width) / 32));
-    place(s.sharedGate, product(r, g.expert_width));
-    place(s.sharedUp, product(r, g.expert_width));
+    place(s.sharedGate, product(r, share.shared_width));
+    place(s.sharedUp, product(r, share.shared_width));
     s.words = most;
     return s;
 }
 
-DeepSeekV41FFNOutput DeepSeekV41FFNOutput::resolve(const DeepSeekV41MemoryGeometry &g, int rows)
+DeepSeekV41FFNOutput DeepSeekV41FFNOutput::resolve(const DeepSeekV41MemoryGeometry &g, int rows, int participants)
 {
     const auto r = static_cast<std::size_t>(rows);
     DeepSeekV41FFNOutput f;
     f.shared = product(r, product(g.routes, g.hidden));
     f.routeWeights = sum(f.shared, product(r, g.hidden));
     f.routeIds = sum(f.routeWeights, product(r, g.routes));
-    f.elements = sum(f.routeIds, product(r, g.routes));
+    f.peerPart = product((sum(f.routeIds, product(r, g.routes)) + 15) / 16, 16);
+    f.elements = participants > 1 ? sum(f.peerPart, product(r, g.hidden)) : sum(f.routeIds, product(r, g.routes));
     return f;
 }
 
@@ -209,9 +211,9 @@ void applyDeepSeekV41BufferLayout(GraphSchema &schema, DeepSeekV41ArenaProgram p
 }
 
 void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens,
-                                    DeepSeekV41ArenaProgram program)
+                                    DeepSeekV41ArenaProgram program, const std::optional<DeepSeekV41DenseShare> &share)
 {
-    for (const auto &[name, value] : formulas(geometry, rows, contextTokens, program)) resolver.custom_formulas[name] = value;
+    for (const auto &[name, value] : formulas(geometry, rows, contextTokens, program, share.value_or(DeepSeekV41DenseShare::whole(geometry)))) resolver.custom_formulas[name] = value;
     for (const auto &entry : deepSeekV41BufferDeclarations(program)) resolver.buffer_name_to_id[entry.spec.name] = entry.id;
 }
 } // namespace llaminar2

@@ -589,13 +589,13 @@ namespace llaminar2
             for (const auto &participant : participants)
                 devices.push_back(participant.toLocalDeviceId());
 
-            if (profile.deepseek_v4)
+            if (profile.deepseek_v4 || profile.deepseek_v41)
             {
                 const auto &retained = request.plan.runtime.retained_local_tp_assignment;
                 if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
                     !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
                         [](DeviceId device, const DeviceShardingAssignment &member) { return device == member.device; }))
-                    throw std::invalid_argument("DeepSeek-V4 rank BOM lacks the original dense TP assignment");
+                    throw std::invalid_argument("DeepSeek rank BOM lacks the original dense TP assignment");
                 cfg.bindTensorParallelAssignment(retained->forRank(cfg.shard_index));
                 return;
             }

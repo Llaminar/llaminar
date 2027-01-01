@@ -2489,7 +2489,7 @@ namespace llaminar2
                             }
                         }
                         const bool permits_prefill_fixed_point =
-                            (config_.model_context->model().architecture != "deepseek4");
+                            !modelCapabilitiesOf(config_.model_context->model().architecture).requiresFP32DenseCollectives();
                         const bool prefill_token_prefold =
                             !geometry.isRoot() &&
                             continuation_is_gpu &&

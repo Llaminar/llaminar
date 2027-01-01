@@ -107,7 +107,7 @@ TEST(DeepSeekV41BufferLayout, GridRegionsThatLiveTogetherDoNotOverlap)
         for (const std::size_t r : {1u, 63u, 512u, 2048u})
         {
             const DeepSeekV41StateLayout layout(g, 70000);
-            const auto s = DeepSeekV41GridScratch::resolve(layout, static_cast<int>(r));
+            const auto s = DeepSeekV41GridScratch::resolve(layout, static_cast<int>(r), DeepSeekV41DenseShare::whole(g));
             using Region = std::pair<std::size_t, std::size_t>;
             const auto apart = [&](std::vector<Region> regions) {
                 std::ranges::sort(regions);
@@ -130,14 +130,20 @@ TEST(DeepSeekV41BufferLayout, GridRegionsThatLiveTogetherDoNotOverlap)
             apart({mixes, {s.routerLogits, r * g.experts}, {s.experts, 2 * g.routes}, {s.expertRows, g.experts * ((r + 31) / 32)}, {s.expertFirst, 2 * (g.experts + 1)},
                    {s.routeOrder, r * g.routes}, {s.inputCodes, r * g.hidden / 4}, {s.inputScales, r * g.hidden / 32}, {s.activationCodes, r * g.routes * g.expert_width / 4},
                    {s.activationScales, r * g.routes * g.expert_width / 32}, {s.sharedGate, r * g.expert_width}, {s.sharedUp, r * g.expert_width}});
-            const auto f = DeepSeekV41FFNOutput::resolve(g, static_cast<int>(r));
+            const auto f = DeepSeekV41FFNOutput::resolve(g, static_cast<int>(r), 1);
             EXPECT_EQ(f.elements, r * (g.routes * g.hidden + g.hidden + 2 * g.routes));
+            // Two cards compute half of the heads and of the shared expert each, and keep room for one part of the other card.
+            const DeepSeekV41DenseShare half{g.heads / 2, g.output_groups / 2, g.expert_width / 2, 2};
+            const auto both = DeepSeekV41FFNOutput::resolve(g, static_cast<int>(r), 2);
+            EXPECT_TRUE(both.slots == f.slots && both.shared == f.shared && both.routeWeights == f.routeWeights && both.routeIds == f.routeIds);
+            EXPECT_TRUE(both.peerPart >= f.elements && both.peerPart % 16 == 0 && both.elements == both.peerPart + r * g.hidden);
+            EXPECT_LT(DeepSeekV41GridScratch::resolve(layout, static_cast<int>(r), half).words, s.words);
         }
     // Scores of a million positions stay inside their budget: fewer rows share a pass.
-    const auto longest = DeepSeekV41GridScratch::resolve(DeepSeekV41StateLayout(release(), 1 << 20), 2048);
+    const auto longest = DeepSeekV41GridScratch::resolve(DeepSeekV41StateLayout(release(), 1 << 20), 2048, DeepSeekV41DenseShare::whole(release()));
     EXPECT_EQ(longest.scoreRows, 64);
     EXPECT_LE(longest.scoreRows * longest.scoreStride * sizeof(float), kDeepSeekV41GridScoreBudgetBytes);
-    EXPECT_THROW((void)DeepSeekV41GridScratch::resolve(DeepSeekV41StateLayout(release(), 4096), 0), std::invalid_argument);
+    EXPECT_THROW((void)DeepSeekV41GridScratch::resolve(DeepSeekV41StateLayout(release(), 4096), 0, DeepSeekV41DenseShare::whole(release())), std::invalid_argument);
 }
 
 /** @brief A card holds the token map and the lookup lane; a CPU participant does not pay for them. */

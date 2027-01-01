@@ -185,6 +185,8 @@ template <class G> void replayPreChunk(const ChunkCase &c, TensorType dense, int
         a.outputUp = matrix("attn_output_b", G::hidden, kLow);
         a.kvGain = f.upload("kv_gain", f.gain(G::headDim));
         a.queryGain = f.upload("query_gain", f.gain(G::queryRank));
+        a.heads = G::heads;
+        a.outputGroups = G::outputGroups;
         a.sinks = f.upload("sinks", f.normal(G::heads));
         a.kv = f.buffer<float>("kv", R * G::headDim);
         a.queryLow = f.buffer<float>("query_low", R * G::queryRank);
@@ -356,6 +358,7 @@ template <class G> void replayPostChunk(int rows, Routes routes, TensorType dens
     a.sinkhornIters = 20;
     a.routeScale = 2.5f;
     a.routedLimit = a.sharedLimit = 0.4f;
+    a.sharedWidth = G::expertWidth;
     std::vector<std::int32_t> positions(R);
     for (int r = 0; r < rows; ++r) positions[r] = 17 + r;
     const std::int32_t *const one = f.upload("one", std::vector<std::int32_t>{1});

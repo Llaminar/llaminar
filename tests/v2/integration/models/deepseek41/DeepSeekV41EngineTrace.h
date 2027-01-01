@@ -9,6 +9,8 @@
 
 #include "execution/compute_stages/stages/deepseek41/DeepSeekV41StageOperands.h"
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
+#include "execution/local_execution/orchestrators/RankOrchestrator.h"
+#include "execution/moe/MoERuntimeTable.h"
 #include "execution/runner/OrchestrationRunner.h"
 #include "kernels/IKVCache.h"
 #include "memory/BufferArena.h"
@@ -17,11 +19,16 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llaminar2
@@ -51,9 +58,12 @@ struct DeviceGraphOrchestratorModelStateTestAccess
     {
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     }
+    /** @return The participant that computes the dense layers; the first card when there are several. */
     static DeviceGraphOrchestrator &of(IOrchestrationRunner &runner)
     {
-        return dynamic_cast<DeviceGraphOrchestrator &>(OrchestrationRunnerResolvedAdmissionTestAccess::inference(runner));
+        auto &inference = OrchestrationRunnerResolvedAdmissionTestAccess::inference(runner);
+        if (auto *const rank = dynamic_cast<RankOrchestrator *>(&inference)) return dynamic_cast<DeviceGraphOrchestrator &>(*rank->deviceRunner(0));
+        return dynamic_cast<DeviceGraphOrchestrator &>(inference);
     }
     static DeepSeekV41RequestState take(IOrchestrationRunner &runner, int frontier)
     {
@@ -103,19 +113,52 @@ namespace llaminar2::test
 /**
  * @brief The last value of every operand of every V4.1 stage, by "stage/operand". GPU values are copied inside the captured graphs.
  * @details The decode graph and the chunk graphs name their stages alike, so a card has a value for each extent that a graph gave an operand.
+ * Keys of a second card start with "card1:". Its grids store into the bank of the first card while that runs on, so a value that came from the
+ * other card is settled only as an operand that a grid reads: the slots of a layer as "route_outputs" of the next grid.
  */
 class DeepSeekV41LaunchTrace
 {
 public:
     struct Value { std::size_t rows, columns; bool written; std::vector<float> host; void *device = nullptr; };
-    explicit DeepSeekV41LaunchTrace(int modelLayers) : layers(modelLayers)
+    /** @brief What is recorded: the value of every operand, only the addresses of the gains, or the time at which every stage has ended. */
+    enum class Keep { Values, Gains, Times };
+    explicit DeepSeekV41LaunchTrace(int modelLayers, Keep keep = Keep::Values) : layers(modelLayers)
     {
-        DeepSeekV41LaunchObserver::observer_ = [this](const DeepSeekV41LaunchObservation &o) {
-            if (!o.valid) return;
+        DeepSeekV41LaunchObserver::observer_ = [this, keep](const DeepSeekV41LaunchObservation &o) {
+            if (!o.valid || std::string_view(o.operand).ends_with("of_the_other_card")) return;
+            const std::lock_guard lock(mutex); // Every card records its graphs in a thread of its own.
+            const std::string card = o.device.is_gpu() && o.device.ordinal > 0 ? "card" + std::to_string(o.device.ordinal) + ":" : "";
             // The stream stages of the CPU carry no layer in their name, but each runs once per layer and forward.
             const bool stream_stage = !o.stream && o.stage.find("_FFN") != std::string::npos;
             if (stream_stage && std::string(o.operand) == "streams") ++passes[o.stage];
-            const auto key = (stream_stage ? o.stage + "_L" + std::to_string((passes[o.stage] - 1) % layers) : o.stage) + "/" + o.operand;
+            using Kind = DeepSeekV41LaunchObservation::Kind;
+            if (o.kind == Kind::Borrowed)
+            {
+                borrowed[card + o.stage + "/" + o.operand] = o.address;
+                return;
+            }
+            if (o.kind == Kind::Gain)
+            {
+                auto &known = gains[card + o.stage];
+                const Gain gain{static_cast<const float *>(o.address), o.columns};
+                if (std::ranges::find(known, gain.address, &Gain::address) == known.end()) known.push_back(gain);
+                return;
+            }
+            if (keep == Keep::Gains) return;
+            if (keep == Keep::Times)
+            {
+                // One host node behind every stage of a captured graph. It costs some microseconds, so the sum is not the time without it.
+                if (std::exchange(last[o.stream], card + o.stage) == card + o.stage) return;
+                auto *const mark = &marks.emplace_back(this, card + o.stage);
+                if (cudaLaunchHostFunc(static_cast<cudaStream_t>(o.stream), [](void *data) {
+                        auto &m = *static_cast<Mark *>(data);
+                        const auto now = std::chrono::steady_clock::now();
+                        const std::lock_guard running(m.trace->mutex);
+                        m.trace->times.emplace_back(m.stage, now);
+                    }, mark) != cudaSuccess) throw std::runtime_error("trace time");
+                return;
+            }
+            const auto key = card + (stream_stage ? o.stage + "_L" + std::to_string((passes[o.stage] - 1) % layers) : o.stage) + "/" + o.operand;
             const auto count = o.rows * o.columns;
             if (!values.contains(key)) order.push_back(key);
             auto &sizes = values[key];
@@ -139,7 +182,27 @@ public:
     }
     /** @brief Value of the chunk graphs, which have the largest extents, or of the decode graph. */
     const Value &of(const std::string &key, bool chunk) const { return chunk ? values.at(key).rbegin()->second : values.at(key).begin()->second; }
+    struct Gain { const float *address; std::size_t elements; };
+    struct Mark { DeepSeekV41LaunchTrace *trace; std::string stage; };
+    /** @return Experts that card @p card computes in @p layer, from the placement table on that card. */
+    std::vector<int> expertsOn(int card, int layer)
+    {
+        const auto key = (card ? "card" + std::to_string(card) + ":" : "") + "deepseek41_post_grid_L" + std::to_string(layer) + "/expert placement";
+        std::vector<DeviceMoELayerRuntime> table(1);
+        if (cudaMemcpy(table.data(), borrowed.at(key), sizeof(DeviceMoELayerRuntime), cudaMemcpyDeviceToHost) != cudaSuccess) throw std::runtime_error("placement table");
+        const auto &bank = table[0].banks[table[0].active_bank];
+        std::vector<int> mine;
+        for (std::uint32_t e = 0; e < bank.expert_count; ++e)
+            if (bank.local_compute_mask[e]) mine.push_back(static_cast<int>(e));
+        return mine;
+    }
     const int layers;
+    std::mutex mutex;
+    std::map<std::string, const void *> borrowed; ///< Values of other owners by "stage/name", such as "expert placement".
+    std::deque<Mark> marks;
+    std::map<void *, std::string> last;
+    std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> times; ///< Ends of stages, in the order in which they ran.
+    std::map<std::string, std::vector<Gain>> gains; ///< FP32 weights by stage, in the order of their declaration.
     std::vector<std::string> order;
     std::map<std::string, std::map<std::size_t, Value>> values;
     std::map<std::string, int> passes;

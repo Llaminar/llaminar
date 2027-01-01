@@ -27,6 +27,7 @@ enum class PostWave : int
     GateUp,     ///< Routed Gate/Up; shared Down.
     Down,
     Collect,    ///< Outputs of the experts on CPUs.
+    SendPeer,   ///< Outputs of this card go to the other card: its part of the shared expert and the slots of the routes that it holds.
     Count
 };
 inline constexpr int kPostWaves = static_cast<int>(PostWave::Count), kPostDensePerWave = 3;
@@ -133,7 +134,7 @@ template <class G, bool Chunk> __device__ __forceinline__ void dispatchTile(cons
                 const int expert = s.chosen[r];
                 if (!s.held.source->local_compute_mask[expert])
                 {
-                    if (!servesCPUs(a)) __trap();
+                    if (!servesCPUs(a) && !a.peer) __trap();
                     continue;
                 }
                 if constexpr (Chunk) atomicOr(atRow(a.expertRows, expert, expertRowWords(a.extents.capacity)) + row / 32, 1u << row % 32);
@@ -237,6 +238,8 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
     // The CPU serves the tickets of all layers in order, so one block sends and collects an empty one for a layer that computes nothing.
     const LiveSpan span = liveSpan<Chunk>(a.extents, servesCPUs(a));
     const RowRange rows{span.firstInput(), span.inputs};
+    // Without rows neither neighbour of this grid runs, and the other card does not start its own.
+    const bool sends = a.peer && rows.count > 0;
     const auto expertTiles = [&](int columnTiles, auto compute) {
         __syncthreads(); // The dense tiles of this block have left the shared memory.
         if (threadIdx.x == 0) scratch.experts.held = plan::acquire(placementRoutes<G>(a));
@@ -251,11 +254,14 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
     {
         if (!Chunk && index == static_cast<int>(PostWave::Order)) continue;
         if (!servesCPUs(a) && (index == static_cast<int>(PostWave::Send) || index == static_cast<int>(PostWave::Collect))) continue;
+        if (!sends && index == static_cast<int>(PostWave::SendPeer)) continue;
         denseWave<Chunk>(image.dense[index], scratch.dense, [&](RowSet) { return rows; });
         switch (static_cast<PostWave>(index))
         {
         case PostWave::WriteAttention:
-            writeStreamsWave<G::hidden>(rows, a.trunk, a.attentionPost, a.attentionComb, [&](int row, int c) { return atRow(a.attention, row, G::hidden)[c]; });
+            if (sends) awaitPeer(a.peer);
+            writeStreamsWave<G::hidden>(rows, a.trunk, a.attentionPost, a.attentionComb, [&](int row, int c) { return sumOfCards<G::hidden>(a.attention, a.peer, row, c); });
+            if (sends) retirePeer(a.peer, grid);
             if constexpr (Chunk) clearExpertRowsWave<G>(a, span.rows);
             break;
         case PostWave::Read:
@@ -274,11 +280,11 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
             break;
         case PostWave::Dispatch:
             forRowTiles(rows, 1, [&](int row, int) { dispatchTile<G, Chunk>(a, row, scratch); });
-            forRowTiles(rows, kElementTiles<G::expertWidth>, [&](int row, int tile) {
+            forRowTiles(rows, (a.sharedWidth + static_cast<int>(kThreads) - 1) / static_cast<int>(kThreads), [&](int row, int tile) {
                 const int c = tile * static_cast<int>(kThreads) + static_cast<int>(freshThread());
-                if (c >= G::expertWidth) return;
-                float &gate = atRow(a.sharedGateRow, row, G::expertWidth)[c];
-                gate = llaminar2::device_swiglu_contract::swigluValue(gate, atRow(a.sharedUpRow, row, G::expertWidth)[c], a.sharedLimit);
+                if (c >= a.sharedWidth) return;
+                float &gate = atRow(a.sharedGateRow, row, a.sharedWidth)[c];
+                gate = llaminar2::device_swiglu_contract::swigluValue(gate, atRow(a.sharedUpRow, row, a.sharedWidth)[c], a.sharedLimit);
             });
             break;
         case PostWave::Send:
@@ -305,6 +311,28 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
             grid.sync();
             collectLaneOutputsWave<G>(a, rows);
             break;
+        case PostWave::SendPeer:
+        {
+            __syncthreads();
+            if (threadIdx.x == 0) scratch.experts.held = plan::acquire(placementRoutes<G>(a));
+            const PeerMemory there = awaitPeerRetired(a.peer);
+            const auto &bank = *scratch.experts.held.source;
+            forRowWarps(rows, (G::routes + 1) * kCopyPieces<G::hidden>, [&](int row, int item) {
+                const int route = item / kCopyPieces<G::hidden>, piece = item % kCopyPieces<G::hidden>;
+                if (route == G::routes)
+                {
+                    copyRowPiece<G::hidden>(atRow(a.shared, row, G::hidden), atRow(there.of(a.peer.partial), row, G::hidden), piece);
+                    return;
+                }
+                // The card that serves the CPUs also hands on what they return; no card owns their experts.
+                const int expert = static_cast<int>(atRow(a.routeIds, row, G::routes)[route]);
+                if (!bank.local_compute_mask[expert] && !(servesCPUs(a) && bank.experts[expert].owner_participant < 0)) return;
+                float *const slot = atRow(a.slots, row * G::routes + route, G::hidden);
+                copyRowPiece<G::hidden>(slot, there.of(slot), piece);
+            });
+            releaseToPeer(a.peer, grid);
+            break;
+        }
         case PostWave::Order:
             if constexpr (Chunk)
             {

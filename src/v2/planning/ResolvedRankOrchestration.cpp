@@ -20,6 +20,7 @@
 #include "planning/RankMemoryPlanInputs.h"
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "planning/DeepSeekV4DenseTPAdmission.h"
+#include "planning/DeepSeekV41DenseTPAdmission.h"
 #include "planning/WeightShardGeometry.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
@@ -943,6 +944,9 @@ namespace llaminar2
                 throw std::invalid_argument("DeepSeek-V4 dense TP image tower must own the first original continuation member");
             rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(std::move(assignment));
         }
+        if (profile.deepseek_v41 && rank_plan.usesLocalTP() && overlay)
+            rank_plan.runtime.retained_local_tp_assignment =
+                std::make_shared<const TensorParallelConfig>(admitDeepSeekV41DenseCards(*overlay, model, rank_plan.runtime.mtp));
         if (speculation) rank_plan.speculative_target_rows = speculation->comparisons() + 1;
         // An expert-only rank follows the target's rows; the drafter belongs to the continuation.
         if (speculation && overlay_execution && !overlay_execution->ownsContinuationGraph()) speculation.reset();

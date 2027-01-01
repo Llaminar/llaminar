@@ -14,6 +14,7 @@
 #include "../../kernels/deepseek41/DeepSeekV41Grids.h"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 
 namespace llaminar2
@@ -55,13 +56,17 @@ struct DeepSeekV41GridScratch
                 sharedGate = 0, sharedUp = 0;
     std::size_t words = 0; ///< Extent of the whole root.
     /** @throws std::invalid_argument for non-positive rows; std::overflow_error for unrepresentable extents. */
-    static DeepSeekV41GridScratch resolve(const DeepSeekV41StateLayout &layout, int rows);
+    static DeepSeekV41GridScratch resolve(const DeepSeekV41StateLayout &layout, int rows, const DeepSeekV41DenseShare &share);
 };
-/** @brief Element offsets inside BufferId::DSV41_FFN_OUTPUT for a chunk of rows. */
+/**
+ * @brief Element offsets inside BufferId::DSV41_FFN_OUTPUT for a chunk of rows.
+ * @details Two cards store their results into each other's root: the slots of their routes at the place where the other card would have put
+ * them, and their part of the attention output or of the shared expert into @c peerPart.
+ */
 struct DeepSeekV41FFNOutput
 {
-    std::size_t slots = 0, shared = 0, routeWeights = 0, routeIds = 0, elements = 0;
-    static DeepSeekV41FFNOutput resolve(const DeepSeekV41MemoryGeometry &geometry, int rows);
+    std::size_t slots = 0, shared = 0, routeWeights = 0, routeIds = 0, peerPart = 0, elements = 0;
+    static DeepSeekV41FFNOutput resolve(const DeepSeekV41MemoryGeometry &geometry, int rows, int participants);
 };
 /**
  * @brief Launches of a captured prompt chunk that the card sizes before every replay.
@@ -91,7 +96,10 @@ std::span<const DeepSeekV41BufferDeclaration> deepSeekV41BufferDeclarations(Deep
 
 /** @brief Widen the trunk to four streams and append every model-owned root. @throws std::invalid_argument when applied twice. */
 void applyDeepSeekV41BufferLayout(GraphSchema &schema, DeepSeekV41ArenaProgram program = DeepSeekV41ArenaProgram::CPUStages);
-/** @brief Publish the dimension formulas and buffer identities for one admitted row and context envelope. */
+/**
+ * @brief Publish the dimension formulas and buffer identities for one admitted row and context envelope.
+ * @param share Dense layers that this participant computes; empty for all of them.
+ */
 void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens,
-                                    DeepSeekV41ArenaProgram program = DeepSeekV41ArenaProgram::CPUStages);
+                                    DeepSeekV41ArenaProgram program = DeepSeekV41ArenaProgram::CPUStages, const std::optional<DeepSeekV41DenseShare> &share = {});
 } // namespace llaminar2

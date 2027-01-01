@@ -16,7 +16,7 @@
 #include "config/GDNHeadAssignment.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "loaders/WeightIdentity.h"
-#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/deepseek41/DeepSeekV41TensorParallel.h"
 #include "tensors/NativeTensorExtent.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
 #include <algorithm>
@@ -370,19 +370,20 @@ namespace llaminar2
             if (isDeepSeekV4AttentionShardDimension(dim))
             {
                 const auto type = tensorTypeFromName(tensor.quant_type);
-                if (!assignment || !profile.deepseek_v4 || !type || !tensor.K ||
+                const auto attention = groupedAttentionDimensions(profile);
+                if (!assignment || !attention || !type || !tensor.K ||
                     !tensor.elements || tensor.elements % tensor.K || resident_experts || expert ||
-                    profile.n_heads != static_cast<int>(profile.deepseek_v4->heads) || profile.n_kv_heads != 1)
-                    throw std::invalid_argument("DeepSeek-V4 TP BOM lacks original attention source or participant: " + tensor.name);
+                    profile.n_heads != static_cast<int>(attention->heads) || profile.n_kv_heads != 1)
+                    throw std::invalid_argument("DeepSeek TP BOM lacks original attention source or participant: " + tensor.name);
                 const bool vector = dim == Dim::DeepSeekV4SinkElements;
                 const auto rows = tensor.elements / tensor.K;
                 auto source = deepSeekV4AttentionNativeSource(*type,
                     vector ? std::vector<std::size_t>{tensor.K} : std::vector<std::size_t>{tensor.K, rows});
-                const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, total_shards);
+                const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*attention, total_shards);
                 const auto window = geometry.weightWindow(dim, *assignment, source);
                 if ((vector && rows != 1) || nativeMatrixExtent(rows, tensor.K,
                         source.native_group_elements, source.native_group_bytes) != tensor.native_bytes)
-                    throw std::invalid_argument("DeepSeek-V4 TP BOM native bytes disagree with the original codebook: " + tensor.name);
+                    throw std::invalid_argument("DeepSeek TP BOM native bytes disagree with the original codebook: " + tensor.name);
                 return {checkedProduct(window.rows, window.columns),
                     vector ? std::nullopt : std::optional{WeightShardMatrix{window.rows, window.columns, 1}}, window};
             }

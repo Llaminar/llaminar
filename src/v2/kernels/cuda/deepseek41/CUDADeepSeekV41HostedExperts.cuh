@@ -9,15 +9,13 @@
 #pragma once
 
 #include "CUDADeepSeekV41Common.cuh"
+#include "CUDADeepSeekV41PeerSum.cuh"
 #include "CUDADeepSeekV41Tiles.cuh"
 #include "kernels/common/MoEOverlayActivationPacketDevice.inl"
 #include "kernels/cuda/ops/CUDAPeerPushBulk.cuh"
 
 namespace llaminar2::deepseek41::cuda_grid
 {
-/** @brief Columns that one warp copies. */
-inline constexpr int kCopyColumns = 1024;
-template <class G> inline constexpr int kCopyPieces = (G::hidden + kCopyColumns - 1) / kCopyColumns;
 
 /** @brief Participants of every expert in the placement bank that the request holds. */
 __device__ __forceinline__ const std::int32_t *heldPlacement(const MoEOverlayRoutePlacementDeviceBinding &placement, std::uint64_t *epoch = nullptr)
@@ -33,7 +31,7 @@ __device__ __forceinline__ const std::int32_t *heldPlacement(const MoEOverlayRou
 template <class G> __device__ __forceinline__ void packHostedRowsWave(const PostGridArguments &a, const RowRange &rows)
 {
     const auto &d = a.hosted.dispatch;
-    forRowWarps(rows, kCopyPieces<G>, [&](int row, int piece) {
+    forRowWarps(rows, kCopyPieces<G::hidden>, [&](int row, int piece) {
         const int lane = static_cast<int>(threadIdx.x & 31u), at = row - rows.first;
         const float *const ids = atRow(a.routeIds, row, G::routes);
         if (piece == 0 && lane < G::routes)
@@ -85,11 +83,11 @@ __device__ __forceinline__ void awaitHostedOutputs(const PostGridArguments &a)
 template <class G> __device__ __forceinline__ void collectHostedOutputsWave(const PostGridArguments &a, const RowRange &rows)
 {
     const auto &r = a.hosted.returned;
-    const int items = *a.hostedEntries * kCopyPieces<G>, lane = static_cast<int>(threadIdx.x & 31u);
+    const int items = *a.hostedEntries * kCopyPieces<G::hidden>, lane = static_cast<int>(threadIdx.x & 31u);
 #pragma unroll 1
     for (int item = static_cast<int>(blockIdx.x * kWarps + (threadIdx.x >> 5)); item < items; item += static_cast<int>(gridDim.x * kWarps))
     {
-        const int entry = item / kCopyPieces<G>, piece = item % kCopyPieces<G>;
+        const int entry = item / kCopyPieces<G::hidden>, piece = item % kCopyPieces<G::hidden>;
         const int slot = __ldcv(r.original_route_slots + entry), source = __ldcv(r.compact_route_slots + entry);
         if (slot < 0 || slot >= rows.count * G::routes || source < 0 || static_cast<std::size_t>(source) >= r.route_capacity) __trap();
         const auto *const from = reinterpret_cast<const float4 *>(atRow(r.compact_preweighted_contributions_fp32, source, G::hidden));
@@ -153,8 +151,8 @@ __device__ __forceinline__ bool laneTakesCodes(const MoEOverlayActivationDispatc
 /** @brief Write the records and the FFN input of the rows of every lane into its packet; the whole grid takes part, then it must join. */
 template <class G> __device__ __forceinline__ void packLaneRowsWave(const PostGridArguments &a, const RowRange &rows)
 {
-    forRowWarps(rows, a.laneCount * kCopyPieces<G>, [&](int row, int item) {
-        const int lane = static_cast<int>(threadIdx.x & 31u), at = row - rows.first, l = item / kCopyPieces<G>, piece = item % kCopyPieces<G>;
+    forRowWarps(rows, a.laneCount * kCopyPieces<G::hidden>, [&](int row, int item) {
+        const int lane = static_cast<int>(threadIdx.x & 31u), at = row - rows.first, l = item / kCopyPieces<G::hidden>, piece = item % kCopyPieces<G::hidden>;
         const auto &d = a.lanes[l].dispatch;
         const float *const ids = atRow(a.routeIds, row, G::routes);
         const unsigned mine = __ballot_sync(kFullWarp, lane < G::routes && heldPlacement(d.placement)[static_cast<int>(ids[min(lane, G::routes - 1)])] == d.target_participant_id);
@@ -234,8 +232,8 @@ __device__ __forceinline__ void awaitLaneOutputs(const PostGridArguments &a, int
 /** @brief Put every output of every lane, weighted there, into the slot of its route; the whole grid takes part. */
 template <class G> __device__ __forceinline__ void collectLaneOutputsWave(const PostGridArguments &a, const RowRange &rows)
 {
-    forRowWarps(rows, G::routes * kCopyPieces<G>, [&](int row, int item) {
-        const int lane = static_cast<int>(threadIdx.x & 31u), route = item / kCopyPieces<G>, piece = item % kCopyPieces<G>, slot = (row - rows.first) * G::routes + route;
+    forRowWarps(rows, G::routes * kCopyPieces<G::hidden>, [&](int row, int item) {
+        const int lane = static_cast<int>(threadIdx.x & 31u), route = item / kCopyPieces<G::hidden>, piece = item % kCopyPieces<G::hidden>, slot = (row - rows.first) * G::routes + route;
         const int expert = static_cast<int>(atRow(a.routeIds, row, G::routes)[route]);
 #pragma unroll 1
         for (int l = 0; l < a.laneCount; ++l)

@@ -4,12 +4,16 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV41PeerSum.cuh"
 #include "CUDADeepSeekV41Tiles.cuh"
 
 namespace llaminar2::deepseek41::cuda_grid
 {
-/** @brief The whole grid takes part. Weighted routes are added in route order, as in every expert fold of the engine. */
-template <class G> __device__ __forceinline__ void streamPrologueWave(const RowRange &rows, const StreamPrologue &p, float *trunk, float *pre)
+/**
+ * @brief The whole grid takes part. Weighted routes are added in route order, as in every expert fold of the engine.
+ * @details With a second card the shared expert arrives in two parts, and the slots of its routes are already in place.
+ */
+template <class G> __device__ __forceinline__ void streamPrologueWave(const RowRange &rows, const StreamPrologue &p, const PeerSum &peer, float *trunk, float *pre)
 {
     if (p.embedding)
     {
@@ -29,7 +33,7 @@ template <class G> __device__ __forceinline__ void streamPrologueWave(const RowR
         float routed = 0;
 #pragma unroll
         for (int r = 0; r < G::routes; ++r) routed = moe_accumulate_rn(routed, slots[r * G::hidden + c]);
-        return __fadd_rn(routed, atRow(p.shared, row, G::hidden)[c]);
+        return __fadd_rn(routed, sumOfCards<G::hidden>(p.shared, peer, row, c));
     });
 }
 } // namespace llaminar2::deepseek41::cuda_grid
