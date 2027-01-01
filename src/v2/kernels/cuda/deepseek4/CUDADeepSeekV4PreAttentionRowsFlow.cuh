@@ -370,17 +370,48 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     }
 
     template <int Dim, CompressedStream Kind, IndexerStorage Storage, bool Wide, class At, class Banks, class Completes, class Await, class Ready>
-    __device__ __forceinline__ void foldSeats(const Forward<Wide> &all, const PreAttentionSeats::Compressor &from, const At &at, const Banks &banks, const Completes &completes, const Await &await, const Ready &ready,
-                                              cuda_detail::CompressorIntervalScratch &bank)
+    __device__ __forceinline__ void foldSeatsStrided(const Forward<Wide> &all, const PreAttentionSeats::Compressor &from, const At &at, const Banks &banks, const Completes &completes, const Await &await, const Ready &ready,
+                                                     cuda_detail::CompressorIntervalScratch &bank, unsigned lane, unsigned stride)
     {
+        unsigned seatIdx = 0u;
 #pragma unroll 1
         for (unsigned first = 0; first < all.rows;)
         {
             const unsigned w = rowWidthOf(all, first);
-            foldRows<Dim, Kind, Storage>(w, int(at(first)), [&](unsigned r) { return banks(first + r); }, [&](unsigned r) { return completes(first + r); },
-                                         [&](unsigned r) { await(first + r); }, [&](unsigned r) { ready(first + r); }, false, nullptr, bank, SeatHome<Wide>{all, from, first});
+            if (seatIdx % stride == lane)
+                foldRows<Dim, Kind, Storage>(w, int(at(first)), [&](unsigned r) { return banks(first + r); }, [&](unsigned r) { return completes(first + r); },
+                                             [&](unsigned r) { await(first + r); }, [&](unsigned r) { ready(first + r); }, false, nullptr, bank, SeatHome<Wide>{all, from, first});
             first += w;
+            ++seatIdx;
         }
+    }
+    template <int Dim, CompressedStream Kind, IndexerStorage Storage, bool Wide, class At, class Banks, class Of, class Completes, class Await, class Ready>
+    __device__ __forceinline__ void commitSeatsStrided(const Forward<Wide> &all, const PreAttentionSeats::Compressor &from, const At &at, const Banks &banks, const Of &of, const Completes &completes, const Await &await, const Ready &ready,
+                                                       cuda_detail::CompressorIntervalScratch &bank, unsigned lane, unsigned stride)
+    {
+        unsigned seatIdx = 0u;
+#pragma unroll 1
+        for (unsigned first = 0; first < all.rows;)
+        {
+            const unsigned w = rowWidthOf(all, first);
+            if (seatIdx % stride == lane)
+            {
+                foldRows<Dim, Kind, Storage>(w, int(at(first)), [&](unsigned r) { return banks(first + r); }, [&](unsigned r) { return completes(first + r); },
+                                             [&](unsigned r) { await(first + r); }, [&](unsigned r) { ready(first + r); }, false, nullptr, bank, SeatHome<Wide>{all, from, first});
+#pragma unroll 1
+                for (unsigned j = 0; j < w; ++j)
+                    carryRow<Dim, Kind, Storage>(0u, int(at(first + j)), [&](unsigned) { return of(first + j); }, [&](unsigned) { await(first + j); });
+            }
+            first += w;
+            ++seatIdx;
+        }
+        __syncthreads();
+    }
+    template <int Dim, CompressedStream Kind, IndexerStorage Storage, bool Wide, class At, class Banks, class Completes, class Await, class Ready>
+    __device__ __forceinline__ void foldSeats(const Forward<Wide> &all, const PreAttentionSeats::Compressor &from, const At &at, const Banks &banks, const Completes &completes, const Await &await, const Ready &ready,
+                                              cuda_detail::CompressorIntervalScratch &bank)
+    {
+        foldSeatsStrided<Dim, Kind, Storage>(all, from, at, banks, completes, await, ready, bank, 0u, 1u);
     }
     /** @brief commitRows() for rows of different requests. @param of seatStateOf() of a row. */
     template <int Dim, CompressedStream Kind, IndexerStorage Storage, bool Wide, class At, class Banks, class Of, class Completes, class Await, class Ready>
@@ -1552,18 +1583,34 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
                 else runLate(job - Jobs::Late);
             }
-            else if (job == Jobs::State && compressed())
+            else if ((job == Jobs::State || (Wide && Selected && Seats && job >= Jobs::First + kMaxRows && job < Jobs::First + 2u * kMaxRows - 1u)) && compressed())
             {
                 if constexpr (Selected && Seats)
                 {
-                    foldSeats<512, CompressedStream::Attention, IndexerStorage::MXFP4>(all, table.seats.attention, at, mainBanks, completes,
-                        [&](unsigned r) { all.phase(r).await(States, compBlocks()); }, [&](unsigned r) { all.phase(r).arrive(EntryReady); }, scratch.compressor);
-                    if (!wideSplitMainState())
+                    if constexpr (Wide)
+                    {
+                        const unsigned lane = job == Jobs::State ? 0u : (job - (Jobs::First + kMaxRows) + 1u);
+                        if (!wideSplitMainState())
+                            commitSeatsStrided<512, CompressedStream::Attention, IndexerStorage::MXFP4>(all, table.seats.attention, at, mainBanks, mainState, completes,
+                                [&](unsigned r) { all.phase(r).await(States, compBlocks()); }, [&](unsigned r) { all.phase(r).arrive(EntryReady); }, scratch.compressor, lane, kMaxRows);
+                        else
+                        {
+                            foldSeatsStrided<512, CompressedStream::Attention, IndexerStorage::MXFP4>(all, table.seats.attention, at, mainBanks, completes,
+                                [&](unsigned r) { all.phase(r).await(States, compBlocks()); }, [&](unsigned r) { all.phase(r).arrive(EntryReady); }, scratch.compressor, lane, kMaxRows);
+                            __syncthreads();
+                        }
+                    }
+                    else
+                    {
+                        foldSeats<512, CompressedStream::Attention, IndexerStorage::MXFP4>(all, table.seats.attention, at, mainBanks, completes,
+                            [&](unsigned r) { all.phase(r).await(States, compBlocks()); }, [&](unsigned r) { all.phase(r).arrive(EntryReady); }, scratch.compressor);
+                        if (!wideSplitMainState())
 #pragma unroll 1
-                        for (unsigned r = 0u; r < rows; ++r)
-                            carryRow<512, CompressedStream::Attention, IndexerStorage::MXFP4>(0u, int(at(r)), [&](unsigned) { return mainState(r); },
-                                [&](unsigned) { all.phase(r).await(States, compBlocks()); });
-                    __syncthreads();
+                            for (unsigned r = 0u; r < rows; ++r)
+                                carryRow<512, CompressedStream::Attention, IndexerStorage::MXFP4>(0u, int(at(r)), [&](unsigned) { return mainState(r); },
+                                    [&](unsigned) { all.phase(r).await(States, compBlocks()); });
+                        __syncthreads();
+                    }
                 }
                 else if constexpr (Selected)
                     commitRows<512, CompressedStream::Attention, IndexerStorage::MXFP4>(rows, int(start()),
@@ -1593,9 +1640,18 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             }
             else if constexpr (Selected)
             {
-                if (Seats && job == Jobs::IndexState && !RowsSchedule::sharesLateIndex(rows, scoring()))
-                    commitSeats<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(all, table.seats.indexer, at, indexBanks, indexState, completes,
-                        [&](unsigned r) { all.phase(r).await(IndexState, indexStateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, scratch.compressor);
+                if (Seats && (job == Jobs::IndexState || (Wide && job >= Jobs::First + 2u * kMaxRows - 1u && job < Jobs::First + 3u * kMaxRows - 2u)) && !RowsSchedule::sharesLateIndex(rows, scoring()))
+                {
+                    if constexpr (Wide)
+                    {
+                        const unsigned lane = job == Jobs::IndexState ? 0u : (job - (Jobs::First + 2u * kMaxRows - 1u) + 1u);
+                        commitSeatsStrided<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(all, table.seats.indexer, at, indexBanks, indexState, completes,
+                            [&](unsigned r) { all.phase(r).await(IndexState, indexStateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, scratch.compressor, lane, kMaxRows);
+                    }
+                    else
+                        commitSeats<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(all, table.seats.indexer, at, indexBanks, indexState, completes,
+                            [&](unsigned r) { all.phase(r).await(IndexState, indexStateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, scratch.compressor);
+                }
                 else if (job == Jobs::IndexState && !RowsSchedule::sharesLateIndex(rows, scoring())) // Otherwise see lateIndexJob().
                     commitRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()),
                         [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); }, completes,
@@ -2447,7 +2503,13 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 if constexpr (Wide) asm volatile("" : "+l"(lateStorage));
                 auto &lateComp = reinterpret_cast<IngressScratch *>(lateStorage)->compressor;
                 const auto projected = [&](unsigned r) { all.phase(r).await(IndexState, indexStateBlocks()); };
-                if (Seats && !late)
+                if constexpr (Seats && Wide)
+                {
+                    if (late < kMaxRows)
+                        commitSeatsStrided<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(all, table.seats.indexer, at, indexBanks, indexState, completes,
+                            projected, [](unsigned) {}, lateComp, late, kMaxRows);
+                }
+                else if (Seats && !late)
                     foldSeats<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(all, table.seats.indexer, at, indexBanks, completes, projected,
                         [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, lateComp);
                 else if (!late)
@@ -2475,59 +2537,59 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 __syncthreads();
             }
         // ---- output projection
-        const auto own = [&] { return roles().outputColumns(b()); }; // Computed anew like the numbers above.
-        if (own().count)
+        if constexpr (Wide)
         {
-            __syncthreads();
-            if constexpr (Wide)
-                if (!b() && !threadIdx.x) banks[0].discarded[252] = preNowNs();
-            const auto block = [&] { return RowInputs::kOutputB + own().first / 128u; };
-            if constexpr (Wide)
+            const unsigned splitCol = min(roles().attention, 256u) & ~7u;
+            const unsigned helperLimit = roles().grid > 2u * kMaxRows + 1u ? roles().grid - 2u * kMaxRows - 1u : 256u;
+            if (b() < 256u)
             {
-                rows_panel::holdWideAsync(exact.outputB.codes + std::size_t(own().first) * 4096u, b() < roles().attention ? 64u : 32u, panel);
+                __syncthreads();
+                if (!b() && !threadIdx.x) banks[0].discarded[252] = preNowNs();
+                const unsigned ownFirst = 16u * b();
+                const unsigned blk = RowInputs::kOutputB + (ownFirst >> 7);
+                rows_panel::holdWideAsync(exact.outputB.codes + std::size_t(ownFirst) * 4096u, 64u, panel);
                 constexpr unsigned kBlock = Forward<Wide>::kCap;
-                if (threadIdx.x == kBlock) panel.peak[kBlock] = block();
+                if (threadIdx.x == kBlock) panel.peak[kBlock] = blk;
                 float (&part)[2][8][8][16] = *reinterpret_cast<float (*)[2][8][8][16]>(panel.input);
-                const unsigned r0 = RowsSchedule::outputProducer(roles(), b());
-                const unsigned exponent = held_panel::factor<4096>(exact.outputB, own().first);
-#pragma unroll 1
-                for (unsigned first = 0u; first < rows; first += 8u)
+                const unsigned r0 = b() & 7u;
+                const unsigned exponent = held_panel::factor<4096>(exact.outputB, ownFirst);
+                if (b() < splitCol)
                 {
-                    if (r0 < RowsSchedule::kHolders && first + r0 < rows)
+#pragma unroll 1
+                    for (unsigned first = 0u; first < rows; first += 8u)
                     {
-                        const unsigned r = first + r0;
-                        all.phase(first >> 3).await(LowRank, kOutputBlocks);
-                        publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel);
-                    }
-                    if (!first) held::awaitAllBut<0>();
-                    const unsigned rem = min(8u, rows - first);
-                    if (const unsigned dr = threadIdx.x; dr < rem)
-                        (void)awaitArrival(all, first + dr, block(), &panel.peak[8u + dr]);
-                    __syncthreads();
-                    const unsigned buf = (first >> 3) & 1u;
-                    {
-                        float c0[4], c1[4];
-                        rows_panel::multiplyWide8([&](unsigned r, unsigned at) {
-                            const unsigned offset = r * unsigned(sizeof(RowScratch)) + unsigned(offsetof(RowScratch, limbs)) + parked(panel.peak[kBlock]) * RowInputs::kBytes + at;
-                            return reinterpret_cast<const std::uint8_t *>(all.table.scratch) + std::size_t(offset);
-                        }, first, rem, panel, c0, c1);
-                        float *const to0 = part[buf][threadIdx.x >> 5][threadIdx.x & 3u] + (threadIdx.x >> 2 & 7u);
-                        to0[0] = c0[0] + c0[1];
-                        to0[8] = c0[2] + c0[3];
-                        float *const to1 = part[buf][threadIdx.x >> 5][4u + (threadIdx.x & 3u)] + (threadIdx.x >> 2 & 7u);
-                        to1[0] = c1[0] + c1[1];
-                        to1[8] = c1[2] + c1[3];
-                    }
-                    __syncthreads();
-                    if (const unsigned row = threadIdx.x >> 4, number = threadIdx.x & 15u; row < rem)
-                    {
-                        float q[4];
-#pragma unroll
-                        for (unsigned j = 0; j < 4; ++j) q[j] = part[buf][2u * j][row][number] + part[buf][2u * j + 1u][row][number];
-                        const auto mine = own();
-                        if (number < mine.count)
+                        if (first + r0 < rows)
                         {
-                            const unsigned column = mine.first + number;
+                            const unsigned r = first + r0;
+                            all.phase(first >> 3).await(LowRank, kOutputBlocks);
+                            publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], blk, all.tag(r), panel);
+                        }
+                        if (!first) held::awaitAllBut<0>();
+                        const unsigned rem = min(8u, rows - first);
+                        if (const unsigned dr = threadIdx.x; dr < rem)
+                            (void)awaitArrival(all, first + dr, blk, &panel.peak[8u + dr]);
+                        __syncthreads();
+                        const unsigned buf = (first >> 3) & 1u;
+                        {
+                            float c0[4], c1[4];
+                            rows_panel::multiplyWide8([&](unsigned r, unsigned at) {
+                                const unsigned offset = r * unsigned(sizeof(RowScratch)) + unsigned(offsetof(RowScratch, limbs)) + parked(panel.peak[kBlock]) * RowInputs::kBytes + at;
+                                return reinterpret_cast<const std::uint8_t *>(all.table.scratch) + std::size_t(offset);
+                            }, first, rem, panel, c0, c1);
+                            float *const to0 = part[buf][threadIdx.x >> 5][threadIdx.x & 3u] + (threadIdx.x >> 2 & 7u);
+                            to0[0] = c0[0] + c0[1];
+                            to0[8] = c0[2] + c0[3];
+                            float *const to1 = part[buf][threadIdx.x >> 5][4u + (threadIdx.x & 3u)] + (threadIdx.x >> 2 & 7u);
+                            to1[0] = c1[0] + c1[1];
+                            to1[8] = c1[2] + c1[3];
+                        }
+                        __syncthreads();
+                        if (const unsigned row = threadIdx.x >> 4, number = threadIdx.x & 15u; row < rem)
+                        {
+                            float q[4];
+#pragma unroll
+                            for (unsigned j = 0; j < 4; ++j) q[j] = part[buf][2u * j][row][number] + part[buf][2u * j + 1u][row][number];
+                            const unsigned column = 16u * b() + number;
                             const float y = ((q[0] + q[1]) + (q[2] + q[3])) * __uint_as_float(parked(panel.peak[8u + row]));
                             const auto &to = all[first + row].outputSum;
                             all[first + row].output[column] = y;
@@ -2535,9 +2597,78 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         }
                     }
                 }
+                else
+                {
+                    const bool hasHelper = (256u + (b() - splitCol)) < helperLimit;
+                    const unsigned step = hasHelper ? 16u : 8u;
+#pragma unroll 1
+                    for (unsigned r = r0; r < rows; r += step)
+                    {
+                        all.phase(r >> 3).await(LowRank, kOutputBlocks);
+                        publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], blk, all.tag(r), panel);
+                    }
+                    held::awaitAllBut<0>();
+                    if (const unsigned r = threadIdx.x; r < rows)
+                        (void)awaitArrival(all, r, blk, &panel.peak[r]);
+                    __syncthreads();
+#pragma unroll 1
+                    for (unsigned first = 0u; first < rows; first += 8u)
+                    {
+                        const unsigned rem = min(8u, rows - first);
+                        const unsigned buf = (first >> 3) & 1u;
+                        {
+                            float c0[4], c1[4];
+                            rows_panel::multiplyWide8([&](unsigned r, unsigned at) {
+                                const unsigned offset = r * unsigned(sizeof(RowScratch)) + unsigned(offsetof(RowScratch, limbs)) + parked(panel.peak[kBlock]) * RowInputs::kBytes + at;
+                                return reinterpret_cast<const std::uint8_t *>(all.table.scratch) + std::size_t(offset);
+                            }, first, rem, panel, c0, c1);
+                            float *const to0 = part[buf][threadIdx.x >> 5][threadIdx.x & 3u] + (threadIdx.x >> 2 & 7u);
+                            to0[0] = c0[0] + c0[1];
+                            to0[8] = c0[2] + c0[3];
+                            float *const to1 = part[buf][threadIdx.x >> 5][4u + (threadIdx.x & 3u)] + (threadIdx.x >> 2 & 7u);
+                            to1[0] = c1[0] + c1[1];
+                            to1[8] = c1[2] + c1[3];
+                        }
+                        __syncthreads();
+                        if (const unsigned row = threadIdx.x >> 4, number = threadIdx.x & 15u; row < rem)
+                        {
+                            float q[4];
+#pragma unroll
+                            for (unsigned j = 0; j < 4; ++j) q[j] = part[buf][2u * j][row][number] + part[buf][2u * j + 1u][row][number];
+                            const unsigned column = 16u * b() + number;
+                            const float y = ((q[0] + q[1]) + (q[2] + q[3])) * __uint_as_float(parked(panel.peak[first + row]));
+                            const auto &to = all[first + row].outputSum;
+                            all[first + row].output[column] = y;
+                            if (to.endpoints) ::llaminar2::cuda::inline_rank_sum::send(to, column, y, ::llaminar2::cuda::inline_rank_sum::epochOf(to, column));
+                        }
+                    }
+                }
+                __syncthreads();
             }
-            else
+            else if (b() < helperLimit && b() - 256u < 256u - splitCol)
             {
+                __syncthreads();
+                const unsigned targetB = splitCol + (b() - 256u);
+                const unsigned ownFirst = 16u * targetB;
+                const unsigned blk = RowInputs::kOutputB + (ownFirst >> 7);
+                const unsigned r0 = (targetB & 7u) + 8u;
+                const unsigned exponent = held_panel::factor<4096>(exact.outputB, ownFirst);
+#pragma unroll 1
+                for (unsigned r = r0; r < rows; r += 16u)
+                {
+                    all.phase(r >> 3).await(LowRank, kOutputBlocks);
+                    publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], blk, all.tag(r), panel);
+                }
+                __syncthreads();
+            }
+        }
+        else
+        {
+            const auto own = [&] { return roles().outputColumns(b()); }; // Computed anew like the numbers above.
+            if (own().count)
+            {
+                __syncthreads();
+                const auto block = [&] { return RowInputs::kOutputB + own().first / 128u; };
                 {
                     const auto *const codes = exact.outputB.codes + std::size_t(own().first) * 4096u;
                     if (b() < roles().attention) rows_panel::holdWide<4>(codes, 64u, panel);
@@ -2559,8 +2690,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         if (to.endpoints) ::llaminar2::cuda::inline_rank_sum::send(to, column, y, ::llaminar2::cuda::inline_rank_sum::epochOf(to, column));
                     }
                 }, panel);
+                __syncthreads();
             }
-            __syncthreads();
         }
         if (!b())
         {
@@ -2569,6 +2700,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             all.phase(0).await(Opened, parked(frame.grid)); // Every block has read the launch numbers.
             if (const unsigned r = threadIdx.x; r < rows) all.phase(r).closeLane();
         }
+        if constexpr (Wide)
+            if (!threadIdx.x)
+                atomicMax(reinterpret_cast<unsigned long long *>(&banks[0].discarded[255]),
+                    ((static_cast<unsigned long long>(preNowNs()) & 0x001FFFFFFFFFFFFFULL) << 10) | static_cast<unsigned long long>(b()));
     }
 }
 #endif

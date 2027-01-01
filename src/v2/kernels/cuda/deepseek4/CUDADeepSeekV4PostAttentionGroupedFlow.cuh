@@ -544,7 +544,8 @@ namespace
                             codes = live.codes;
                             scales = live.scales;
                         }
-                        *reinterpret_cast<uint2 *>(&b(r * 8u + pCol, off)) = *reinterpret_cast<const uint2 *>(codes + p * 128u + lane * 8u);
+                        const unsigned dstAddr = static_cast<unsigned>(__cvta_generic_to_shared(&b(r * 8u + pCol, off)));
+                        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(dstAddr), "l"(codes + p * 128u + lane * 8u) : "memory");
                         if (lane < 8u)
                         {
                             if constexpr (K == 1024u)
@@ -556,7 +557,7 @@ namespace
                             else s.factor[r][group * 8u + lane] = scales[p + lane] * expScale;
                         }
                     }
-                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\nfence.proxy.async.shared::cta;" ::: "memory");
                     if constexpr (K == 1024u) __syncthreads();
                     else asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
                 }
@@ -1507,10 +1508,13 @@ namespace
                         for (unsigned r = 0u; r < cLoad; ++r)
                         {
                             const unsigned rowIdx = plan->chunkPairs[chunk][r] >> 3;
-                            const HiddenPart h = requestHidden(parkedTable(gs)[rowIdx]);
-                            *reinterpret_cast<int4 *>(gs.gu.input[tid >> 1][tid & 1u][r]) = h.half;
-                            if (tid < 128u) gs.gu.scale[tid][r] = h.scale;
+                            const auto &ex = parkedTable(gs)[rowIdx].experts;
+                            const unsigned dstAddr = static_cast<unsigned>(__cvta_generic_to_shared(gs.gu.input[tid >> 1][tid & 1u][r]));
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstAddr),
+                                "l"(reinterpret_cast<const int4 *>(ex.hiddenCodes) + tid) : "memory");
+                            if (tid < 128u) gs.gu.scale[tid][r] = ex.hiddenScales[tid];
                         }
+                        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
                         if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
@@ -1600,11 +1604,13 @@ namespace
                                 const unsigned pair = plan->chunkPairs[chunk][rIdx];
                                 const auto &ro = parkedTable(gs)[pair >> 3].experts.routed;
                                 const unsigned slot = pair & 7u;
-                                const int4 half = load16(reinterpret_cast<const int4 *>(ro.codes + std::size_t(slot) * 1024u) + lt);
-                                *reinterpret_cast<int4 *>(gs.dn.input[lt >> 1][lt & 1u][rIdx]) = half;
+                                const unsigned dstAddr = static_cast<unsigned>(__cvta_generic_to_shared(gs.dn.input[lt >> 1][lt & 1u][rIdx]));
+                                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstAddr),
+                                    "l"(reinterpret_cast<const int4 *>(ro.codes + std::size_t(slot) * 1024u) + lt) : "memory");
                                 if (lt < 32u) gs.dn.scale[lt][rIdx] = ro.scales[slot * 32u + lt];
                             }
                         }
+                        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
                         if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
