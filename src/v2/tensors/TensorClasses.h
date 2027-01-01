@@ -2948,6 +2948,13 @@ namespace llaminar2
          */
         BF16Tensor(const std::vector<size_t> &shape, AlignedVector<uint16_t> bf16_data,
                    DeviceId device = DeviceId::cpu());
+        /**
+         * @brief Borrow the words of a mapped model file without copying them.
+         * @param mapped First word; the file is mapped read-only, so the tensor cannot be written.
+         * @param mapping Keeps the mapping alive until the tensor releases its host data.
+         * @throws std::invalid_argument When @p bytes does not match @p shape.
+         */
+        BF16Tensor(const std::vector<size_t> &shape, const uint8_t *mapped, size_t bytes, std::shared_ptr<void> mapping);
         ~BF16Tensor() override;
 
         // TensorBase interface
@@ -2977,8 +2984,13 @@ namespace llaminar2
                 decltype(host_bf16_data_) empty;
                 std::swap(host_bf16_data_, empty);
             }
+            mapped_ = nullptr;
+            mapping_.reset();
             raw_data_released_ = true;
         }
+
+        /** @return Whether the host data are pages of a mapped model file. */
+        bool is_mmap_data() const override { return mapped_ != nullptr || (parent_ && parent_->is_mmap_data()); }
 
         /** @return True after this tensor's host-weight release transition. */
         bool is_raw_data_released() const override { return raw_data_released_ || (parent_ && parent_->is_raw_data_released()); }
@@ -3085,11 +3097,13 @@ namespace llaminar2
         const uint16_t *bf16_data() const
         {
             if (is_raw_data_released()) return nullptr;
-            return is_view_ ? (parent_data_ptr_->data() + view_offset_) : host_bf16_data_.data();
+            if (is_view_) return parent_->bf16_data() + view_offset_;
+            return mapped_ ? mapped_ : host_bf16_data_.data();
         }
         uint16_t *mutable_bf16_data()
         {
             if (is_raw_data_released()) return nullptr;
+            if (is_mmap_data()) throw std::logic_error("BF16Tensor: the words of a mapped model file cannot be written");
             return is_view_ ? (parent_data_ptr_->data() + view_offset_) : host_bf16_data_.data();
         }
         void from_fp32(const float *fp32_data, size_t count);
@@ -3126,6 +3140,8 @@ namespace llaminar2
         AlignedVector<uint16_t> *parent_data_ptr_; // Borrowed data pointer (only used when is_view_)
         size_t view_offset_;                       // Offset into parent data (only used when is_view_)
         std::shared_ptr<BF16Tensor> parent_;       // Keep parent alive (only used when is_view_)
+        const uint16_t *mapped_ = nullptr;         // Words of a mapped model file instead of host_bf16_data_
+        std::shared_ptr<void> mapping_;            // Keeps mapped_ valid
 
         void *device_data_;                          // Device-side storage
         mutable AlignedVector<float> dequant_cache_; // For data() calls (64-byte aligned)

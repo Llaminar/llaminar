@@ -10,6 +10,10 @@
 #include "execution/runner/OrchestrationRunner.h"
 #include "interfaces/IModelContext.h"
 #include "loaders/HostImmutableRowProvider.h"
+#include "loaders/ModelLoader.h"
+#include "tensors/TensorClasses.h"
+#include "tensors/TensorFactory.h"
+#include "utils/MPIContext.h"
 #include "utils/DebugEnv.h"
 #include "utils/PerfStatsCollector.h"
 #include "utils/TestOrchestrationHelper.h"
@@ -155,6 +159,36 @@ TEST(DeepSeekV41Engine, EngramTableLivesWhereItWasAdmitted)
 }
 
 /** @brief A separate drafter is refused with the reason, for any file and also while MTP is off. */
+/** @brief A card reads BF16 weights from the mapped file. A CPU gets a copy with the same words, because it keeps them. */
+TEST(DeepSeekV41Engine, CardsReadBF16WeightsFromTheMappedFile)
+{
+    const MPIContext alone(0, 1, MPI_COMM_NULL);
+    TensorFactory factory(alone);
+    ModelLoader loader(&factory);
+    ASSERT_TRUE(loader.loadModel(DEEPSEEK41_TINY_MODEL_BF16));
+    const std::string name = "blk.0.attn_output_a.weight";
+    const auto shape = loader.getTensorShape(name).value();
+    const auto compare = [&](const std::shared_ptr<TensorBase> &card, const std::shared_ptr<TensorBase> &cpu) {
+        ASSERT_TRUE(card && cpu);
+        ASSERT_EQ(card->native_type(), TensorType::BF16);
+        EXPECT_TRUE(card->is_mmap_data());
+        EXPECT_FALSE(cpu->is_mmap_data());
+        ASSERT_EQ(card->shape(), cpu->shape());
+        ASSERT_EQ(card->size_bytes(), cpu->size_bytes());
+        EXPECT_EQ(std::memcmp(card->raw_data(), cpu->raw_data(), cpu->size_bytes()), 0);
+        std::vector<float> a(card->shape()[0] * card->shape()[1]), b(a.size());
+        card->to_fp32(a.data());
+        cpu->to_fp32(b.data());
+        EXPECT_EQ(a, b);
+        EXPECT_THROW((void)dynamic_cast<BF16Tensor &>(*card).mutable_bf16_data(), std::logic_error);
+        card->release_host_weight_data();
+        EXPECT_EQ(card->raw_data(), nullptr);
+        EXPECT_FALSE(card->is_mmap_data());
+    };
+    compare(loader.loadTensor(name, DeviceId::cuda(0)), loader.loadTensor(name, DeviceId::cpu()));
+    compare(loader.loadTensorRowSlice(name, shape[0] / 2, shape[0], DeviceId::cuda(1)), loader.loadTensorRowSlice(name, shape[0] / 2, shape[0], DeviceId::cpu()));
+}
+
 TEST(DeepSeekV41Engine, RefusesASeparateDrafter)
 {
     for (const auto policy : {MTPActivationPolicy::Disabled, MTPActivationPolicy::Automatic})

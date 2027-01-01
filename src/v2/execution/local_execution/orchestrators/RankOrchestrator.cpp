@@ -7,6 +7,9 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/ModelCapabilities.h"
 #include <chrono>
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include <iomanip>
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -1595,6 +1598,10 @@ namespace llaminar2
                     {
                         LOG_DEBUG("RankOrchestrator: Host weight release after graph materialization: "
                                   << released << " tensors released");
+#ifdef __linux__
+                        // Copies below the mmap threshold lie between live blocks of the heap, which would keep their pages.
+                        if (model_ctx_->architecture() == "deepseek41") ::malloc_trim(0);
+#endif
                     }
                 }
             }

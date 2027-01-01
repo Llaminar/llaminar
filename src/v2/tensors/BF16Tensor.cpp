@@ -89,6 +89,16 @@ namespace llaminar2
             throw std::invalid_argument("BF16Tensor: data size mismatch");
     }
 
+    BF16Tensor::BF16Tensor(const std::vector<size_t> &shape, const uint8_t *mapped, size_t bytes, std::shared_ptr<void> mapping)
+        : shape_(shape), device_(DeviceId::cpu()), is_view_(false), parent_data_ptr_(nullptr), view_offset_(0),
+          mapped_(reinterpret_cast<const uint16_t *>(mapped)), mapping_(std::move(mapping)), device_data_(nullptr)
+    {
+        size_t words = 1;
+        for (const size_t dimension : shape) words *= dimension;
+        if (shape.empty() || !mapped || !mapping_ || reinterpret_cast<std::uintptr_t>(mapped) % alignof(uint16_t) || bytes != words * sizeof(uint16_t))
+            throw std::invalid_argument("BF16Tensor: mapped words do not match the shape");
+    }
+
     // Private view constructor
     BF16Tensor::BF16Tensor(const std::vector<size_t> &shape,
                            DeviceId device,
@@ -122,9 +132,7 @@ namespace llaminar2
         if (dequant_cache_.empty())
         {
             // Get the actual data pointer (owned or borrowed)
-            const uint16_t *bf16_ptr = is_view_
-                                           ? (parent_data_ptr_->data() + view_offset_)
-                                           : host_bf16_data_.data();
+            const uint16_t *bf16_ptr = bf16_data();
 
             // Calculate element count from shape
             size_t element_count = 1;
@@ -152,22 +160,12 @@ namespace llaminar2
 
     void *BF16Tensor::raw_host_data_ptr()
     {
-        if (is_raw_data_released()) return nullptr;
-        if (is_view_)
-        {
-            return parent_data_ptr_->data() + view_offset_;
-        }
-        return host_bf16_data_.data();
+        return const_cast<uint16_t *>(bf16_data());
     }
 
     const void *BF16Tensor::raw_host_data_ptr() const
     {
-        if (is_raw_data_released()) return nullptr;
-        if (is_view_)
-        {
-            return parent_data_ptr_->data() + view_offset_;
-        }
-        return host_bf16_data_.data();
+        return bf16_data();
     }
 
     bool BF16Tensor::copyFrom(const TensorBase *src)
@@ -260,9 +258,7 @@ namespace llaminar2
     void BF16Tensor::from_fp32(const float *fp32_data, size_t count)
     {
         // Get the actual data pointer (owned or borrowed)
-        uint16_t *bf16_ptr = is_view_
-                                 ? (parent_data_ptr_->data() + view_offset_)
-                                 : host_bf16_data_.data();
+        uint16_t *bf16_ptr = mutable_bf16_data();
 
         // Calculate expected element count from shape
         size_t expected_count = 1;
@@ -290,9 +286,7 @@ namespace llaminar2
     void BF16Tensor::to_fp32(float *fp32_data, size_t count) const
     {
         // Get the actual data pointer (owned or borrowed)
-        const uint16_t *bf16_ptr = is_view_
-                                       ? (parent_data_ptr_->data() + view_offset_)
-                                       : host_bf16_data_.data();
+        const uint16_t *bf16_ptr = bf16_data();
 
         // Calculate expected element count from shape
         size_t expected_count = 1;
@@ -737,7 +731,7 @@ namespace llaminar2
             return false;
         }
 
-        uint16_t *dst = is_view_ ? (parent_data_ptr_->data() + view_offset_) : host_bf16_data_.data();
+        uint16_t *dst = mutable_bf16_data();
 
 ::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel
@@ -783,7 +777,7 @@ namespace llaminar2
         }
 
         // Get pointer to source BF16 data
-        const uint16_t *bf16_ptr = host_bf16_data_.data() + row_idx * cols + k_start;
+        const uint16_t *bf16_ptr = bf16_data() + row_idx * cols + k_start;
 
         // Use vectorized decode + quantize (auto-dispatches to AVX512/AVX2/scalar)
         simd::decode_bf16_to_q8_0(
@@ -809,7 +803,7 @@ namespace llaminar2
         }
 
         // Get pointer to source BF16 data
-        const uint16_t *bf16_ptr = host_bf16_data_.data() + row_idx * cols + k_start;
+        const uint16_t *bf16_ptr = bf16_data() + row_idx * cols + k_start;
 
         // Use thread-local storage to avoid heap allocation
         thread_local Q8_1Block q8_1_block;
@@ -843,7 +837,7 @@ namespace llaminar2
 
         const int k_blocks = (k + 31) / 32;
         Q8_1Block *all_blocks = reinterpret_cast<Q8_1Block *>(q8_1_buffer);
-        const uint16_t *bf16_data = host_bf16_data_.data();
+        const uint16_t *bf16_data = this->bf16_data();
 
 ::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel

@@ -128,6 +128,11 @@ namespace llaminar2
         return std::make_unique<BF16Tensor>(shape, std::move(bf16_data));
     }
 
+    std::unique_ptr<BF16Tensor> TensorFactory::createBF16ZeroCopy(const std::vector<size_t> &shape, const uint8_t *mapped, size_t bytes, std::shared_ptr<void> mapping)
+    {
+        return std::make_unique<BF16Tensor>(shape, mapped, bytes, std::move(mapping));
+    }
+
     std::unique_ptr<INT32Tensor> TensorFactory::createINT32(const std::vector<size_t> &shape)
     {
         if (numa_node_ >= 0)
