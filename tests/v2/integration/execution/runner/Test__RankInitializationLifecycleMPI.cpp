@@ -20,6 +20,7 @@
  */
 
 #include "execution/runner/RankInitializationLifecycle.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "execution/runner/OrchestrationRunner.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "planning/PlanningModelMetadata.h"
@@ -162,7 +163,7 @@ namespace llaminar2::test
                 ++reads;
                 if (rank != 0) throw std::runtime_error("Follower must never read GGUF metadata");
                 ModelMemoryProfile profile;
-                profile.architecture = "qwen2";
+                profile.architecture = llaminar2::test::syntheticQwen2Arch();
                 profile.n_layers = 3;
                 profile.d_model = 512;
                 profile.n_heads = 8;

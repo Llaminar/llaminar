@@ -21,7 +21,7 @@
 #include "backends/IWorkerGPUContext.h"
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "execution/local_execution/orchestrators/PipelineForwardGraphEdges.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "memory/BufferArena.h"
 #include "transfer/TransferEngine.h"
 #include <gtest/gtest.h>

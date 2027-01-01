@@ -20,6 +20,7 @@
 #include "mocks/MockModelContext.h"
 #include "utils/TestTensorFactory.h"
 #include "utils/CPUFactoryTestAdmission.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "loaders/ModelContext.h"
 
 using namespace llaminar2;
@@ -148,8 +149,9 @@ TEST(Test__FactoryPPStageConfig, InjectedFactoryRejectsInvalidScopeBeforeMateria
 TEST(Test__FactoryPPStageConfig, PipelineConstructionLeavesGraphDeclarationToComposer)
 {
     initCPUBackend(-1);
+    const std::string arch = syntheticMoEArch();
     auto model = MockModelContextBuilder()
-        .setArchitecture("qwen35moe").setBlockCount(3)
+        .setArchitecture(arch).setBlockCount(3)
         .setEmbeddingLength(32).setHeadCount(1).setHeadCountKV(1)
         .setFeedForwardLength(64).setVocabSize(32).setContextLength(64)
         .addTensor("token_embd.weight", TestTensorFactory::createFP32({32, 32}))
@@ -157,15 +159,15 @@ TEST(Test__FactoryPPStageConfig, PipelineConstructionLeavesGraphDeclarationToCom
         .addTensor("output.weight", TestTensorFactory::createFP32({32, 32}))
         .build();
     auto &loader = model->mockLoader();
-    loader.setIntParam("qwen35moe.expert_count", 4);
-    loader.setIntParam("qwen35moe.expert_used_count", 2);
-    loader.setIntParam("qwen35moe.expert_feed_forward_length", 64);
-    loader.setIntParam("qwen35moe.full_attention_interval", 1);
-    loader.setIntParam("qwen35moe.ssm.conv_kernel", 4);
-    loader.setIntParam("qwen35moe.ssm.state_size", 32);
-    loader.setIntParam("qwen35moe.ssm.inner_size", 32);
-    loader.setIntParam("qwen35moe.ssm.group_count", 1);
-    loader.setIntParam("qwen35moe.ssm.time_step_rank", 1);
+    loader.setIntParam(arch + ".expert_count", 4);
+    loader.setIntParam(arch + ".expert_used_count", 2);
+    loader.setIntParam(arch + ".expert_feed_forward_length", 64);
+    loader.setIntParam(arch + ".full_attention_interval", 1);
+    loader.setIntParam(arch + ".ssm.conv_kernel", 4);
+    loader.setIntParam(arch + ".ssm.state_size", 32);
+    loader.setIntParam(arch + ".ssm.inner_size", 32);
+    loader.setIntParam(arch + ".ssm.group_count", 1);
+    loader.setIntParam(arch + ".ssm.time_step_rank", 1);
 
     for (int stage = 0; stage < 3; ++stage)
     {

@@ -12,7 +12,7 @@
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "loaders/PreparedWeightStore.h"
 #include "mocks/MockMPIContext.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "utils/TestTensorFactory.h"
 #include "utils/CPUPreparedStoreTestAdmission.h"
 #include <cstring>

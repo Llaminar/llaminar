@@ -71,18 +71,17 @@ inline bool usesRetainedCUDAGDN(bool selected, DeviceId device,
 /**
  * @brief Resolve retained CUDA full-GDN at the graph and PMA boundaries.
  * @param qualified Whether the original GDN layer projection formats qualify.
- * @return Explicit diagnostic override or the qualified ordinary default.
+ * @return Always @p qualified; silent non-megakernel GPU fallback overrides are retired.
  */
 inline bool qfnRetainedCUDAGDNEnabled(bool qualified)
 {
-    static const std::optional<bool> selected = []() -> std::optional<bool> {
-        const char *value = DebugEnv::envValue("LLAMINAR_QFN_RETAINED_CUDA_GDN");
-        if (!value) return std::nullopt;
-        if (std::string_view(value) == "0") return false;
+    if (const char *value = DebugEnv::envValue("LLAMINAR_QFN_RETAINED_CUDA_GDN"))
+    {
         if (std::string_view(value) == "1") return true;
-        throw std::invalid_argument("LLAMINAR_QFN_RETAINED_CUDA_GDN requires 0 or 1");
-    }();
-    return selected.value_or(qualified);
+        throw std::invalid_argument(
+            "LLAMINAR_QFN_RETAINED_CUDA_GDN=0 is retired; non-megakernel CUDA GDN fallback is forbidden");
+    }
+    return qualified;
 }
 
 /** @brief Select the CUDA retained QSA Pre-/Post-Attention megakernels across all CUDA topologies. */
@@ -98,14 +97,13 @@ inline bool usesRetainedCUDAQSAAttention(bool selected, DeviceId device,
 /** @brief Resolve retained CUDA QSA megakernel selection at the graph and PMA boundaries. */
 inline bool qfnRetainedCUDAQSAAttentionEnabled(bool qualified)
 {
-    static const std::optional<bool> selected = []() -> std::optional<bool> {
-        const char *value = DebugEnv::envValue("LLAMINAR_QFN_RETAINED_CUDA_QSA");
-        if (!value) return std::nullopt;
-        if (std::string_view(value) == "0") return false;
+    if (const char *value = DebugEnv::envValue("LLAMINAR_QFN_RETAINED_CUDA_QSA"))
+    {
         if (std::string_view(value) == "1") return true;
-        throw std::invalid_argument("LLAMINAR_QFN_RETAINED_CUDA_QSA requires 0 or 1");
-    }();
-    return selected.value_or(qualified);
+        throw std::invalid_argument(
+            "LLAMINAR_QFN_RETAINED_CUDA_QSA=0 is retired; non-megakernel CUDA QSA fallback is forbidden");
+    }
+    return qualified;
 }
 
 /** @brief Select the ROCm retained QSA Pre-/Post-Attention megakernels across all ROCm topologies. */
@@ -119,14 +117,13 @@ inline bool usesRetainedROCmQSAAttention(bool selected, DeviceId device,
 /** @brief Resolve retained ROCm QSA megakernel selection at the graph and PMA boundaries. */
 inline bool qfnRetainedROCmQSAAttentionEnabled(bool qualified)
 {
-    static const std::optional<bool> selected = []() -> std::optional<bool> {
-        const char *value = DebugEnv::envValue("LLAMINAR_QFN_RETAINED_ROCM_QSA");
-        if (!value) return std::nullopt;
-        if (std::string_view(value) == "0") return false;
+    if (const char *value = DebugEnv::envValue("LLAMINAR_QFN_RETAINED_ROCM_QSA"))
+    {
         if (std::string_view(value) == "1") return true;
-        throw std::invalid_argument("LLAMINAR_QFN_RETAINED_ROCM_QSA requires 0 or 1");
-    }();
-    return selected.value_or(qualified);
+        throw std::invalid_argument(
+            "LLAMINAR_QFN_RETAINED_ROCM_QSA=0 is retired; non-megakernel ROCm QSA fallback is forbidden");
+    }
+    return qualified;
 }
 
 /**

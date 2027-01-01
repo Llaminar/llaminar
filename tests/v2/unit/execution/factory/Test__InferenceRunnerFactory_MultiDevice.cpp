@@ -10,6 +10,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include <gmock/gmock.h>
 
 #include "execution/factory/InferenceRunnerFactory.h"
@@ -389,8 +390,9 @@ namespace
     std::shared_ptr<MockModelContext> makeMoEModelContextWithTrailingMTP()
     {
         constexpr int kRawLayerCount = kMoELayers + 1;
+        const std::string arch = llaminar2::test::syntheticMoEArch();
         auto model_ctx = MockModelContextBuilder()
-                             .setArchitecture("qwen35moe")
+                             .setArchitecture(arch)
                              .setBlockCount(kRawLayerCount)
                              .setEmbeddingLength(kMoEDModel)
                              .setHeadCount(4)
@@ -401,12 +403,12 @@ namespace
                              .build();
 
         auto &loader = model_ctx->mockLoader();
-        loader.setIntParam("qwen35moe.expert_count", kMoEExperts);
+        loader.setIntParam(arch + ".expert_count", kMoEExperts);
         loader.setIntParam(
-            "qwen35moe.expert_feed_forward_length",
+            arch + ".expert_feed_forward_length",
             kMoEIntermediate);
-        loader.setIntParam("qwen35moe.expert_shared_count", 1);
-        loader.setIntParam("qwen35moe.nextn_predict_layers", 1);
+        loader.setIntParam(arch + ".expert_shared_count", 1);
+        loader.setIntParam(arch + ".nextn_predict_layers", 1);
 
         const std::string prefix =
             "blk." + std::to_string(kMoELayers) + ".";
@@ -639,7 +641,7 @@ namespace
     /** @brief Apply/injected factories reject missing MTP before device allocation. */
     TEST(Test__InferenceRunnerFactory_MTPAdmission, PlainModelRejectsBeforeAnyBackendIsTouched)
     {
-        for (const std::string architecture : {"qwen35", "qwen35moe"})
+        for (const std::string architecture : {llaminar2::test::syntheticDenseArch(), llaminar2::test::syntheticMoEArch()})
         for (const auto device : {DeviceId::cpu(), DeviceId::cuda(71), DeviceId::rocm(93)})
         for (const bool active : {false, true})
         {

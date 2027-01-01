@@ -623,7 +623,7 @@ namespace llaminar2
         {
             const std::string &arch = model.architecture;
             const bool hyper_connected = arch == "qwen4exp";
-            if (!hyper_connected && arch != "qwen35" && arch != "qwen35moe")
+            if (!hyper_connected)
                 return;
 
             struct FusedPairSpec

@@ -26,6 +26,7 @@
 #include "../../mocks/MockModelContext.h"
 
 #include <gtest/gtest.h>
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 
 #include <algorithm>
 #include <string>
@@ -43,11 +44,12 @@ struct Family
     int kv_heads;
 };
 constexpr Family kDeepSeekV4{"deepseek4", 64, 1};
-constexpr Family kQwen35MoE{"qwen35moe", 32, 2};
+constexpr Family kQwen35MoE{test::kTestSyntheticMoEArch.data(), 32, 2};
 
 /** @return Four-layer MoE planning identity of @p family, without MTP layers or tensor payloads. */
 PlanningModelMetadata metadata(const Family &family)
 {
+    test::ensureSyntheticPlanningFixtureArchitecturesRegistered();
     ModelMemoryProfile profile;
     profile.architecture = family.architecture;
     profile.n_layers = 4;
@@ -69,6 +71,7 @@ PlanningModelMetadata metadata(const Family &family)
 /** @return Loaded-model view consumed by TPPPValidator. */
 auto model(const Family &family)
 {
+    test::ensureSyntheticPlanningFixtureArchitecturesRegistered();
     return test::MockModelContextBuilder().setArchitecture(family.architecture).setBlockCount(4)
         .setEmbeddingLength(512).setHeadCount(family.heads).setHeadCountKV(family.kv_heads)
         .setFeedForwardLength(1536).setVocabSize(320).build();

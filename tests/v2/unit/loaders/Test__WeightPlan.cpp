@@ -1166,7 +1166,7 @@ TEST(Test__GDNProjectionArithmetic, ExplicitPolicyRejectsUnknownValues)
 TEST(Test__GDNProjectionArithmetic, SourceAwareSelectionPreservesOtherOperators)
 {
     using Contract = PreparedWeightRepresentationContract;
-    for (const auto architecture : {"qwen35", "qwen35moe", "qwen4exp"})
+    for (const auto architecture : {"qwen4exp"})
     {
         for (const auto name : {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight",
                                 "blk.0.ssm_alpha.weight", "blk.0.ssm_beta.weight", "blk.0.ssm_out.weight"})
@@ -1185,19 +1185,22 @@ TEST(Test__GDNProjectionArithmetic, SourceAwareSelectionPreservesOtherOperators)
                       Contract::resolve(role, TensorType::Q6_K));
         }
     }
+    for (const auto retired : {"qwen35", "qwen35moe"})
+        EXPECT_FALSE(Contract::isGDNProjectionSource(WeightRole::FusedQKV, "blk.0.attn_qkv.weight", retired));
     for (const auto name : {"blk.3.attn_q.weight", "blk.3.attn_k.weight", "blk.3.attn_v.weight",
                             "blk.3.attn_output.weight", "blk.0.ffn_gate_inp.weight", "blk.0.ffn_gate_exps.weight",
                             "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight", "output.weight", "token_embd.weight"})
     {
         const auto role = inferWeightRole(name);
-        EXPECT_FALSE(Contract::isGDNProjectionSource(role, name, "qwen35moe"));
-        EXPECT_EQ(Contract::resolve(role, TensorType::Q6_K, name, "qwen35moe", GDNProjectionArithmetic::FP32),
+        EXPECT_FALSE(Contract::isGDNProjectionSource(role, name, "qwen4exp"));
+        EXPECT_EQ(Contract::resolve(role, TensorType::Q6_K, name, "qwen4exp", GDNProjectionArithmetic::FP32,
+                                    MoERouterArithmetic::Native),
                   Contract::resolve(role, TensorType::Q6_K));
     }
     for (const auto name : {"blk.x.attn_qkv.weight", "blk..attn_qkv.weight", "blk.-1.attn_qkv.weight",
                             "blk.0.attn_qkv.weight.extra", "other.blk.0.attn_qkv.weight"})
-        EXPECT_FALSE(Contract::isGDNProjectionSource(WeightRole::FusedQKV, name, "qwen35moe"));
-    EXPECT_FALSE(Contract::isGDNProjectionSource(WeightRole::MoERouter, "blk.0.attn_qkv.weight", "qwen35moe"));
+        EXPECT_FALSE(Contract::isGDNProjectionSource(WeightRole::FusedQKV, name, "qwen4exp"));
+    EXPECT_FALSE(Contract::isGDNProjectionSource(WeightRole::MoERouter, "blk.0.attn_qkv.weight", "qwen4exp"));
     EXPECT_FALSE(Contract::isGDNProjectionSource(WeightRole::FusedQKV, "blk.0.attn_qkv.weight", "llama"));
 }
 
@@ -1222,7 +1225,7 @@ TEST(Test__GDNProjectionArithmetic, ActualMaterializerPreservesOriginalValuesAnd
     source->to_fp32(expected.data());
     std::vector<uint8_t> original(source->size_bytes());
     std::memcpy(original.data(), source->raw_data(), original.size());
-    auto loader = MockModelLoaderBuilder().setArchitecture("qwen35moe")
+    auto loader = MockModelLoaderBuilder().setArchitecture("qwen4exp")
         .addTensor("blk.0.attn_qkv.weight", std::make_shared<Q6_KTensor>(source->shape(), original))
         .addTensor("blk.0.attn_gate.weight", std::make_shared<Q6_KTensor>(source->shape(), original))
         .addTensor("blk.0.ssm_out.weight", std::make_shared<Q6_KTensor>(source->shape(), original))
@@ -1268,7 +1271,7 @@ TEST(Test__GDNProjectionArithmetic, ActualMaterializerPreservesOriginalValuesAnd
 TEST(Test__GDNProjectionArithmetic, HalfSourceAndOperandPolicyStayScoped)
 {
     using Contract = PreparedWeightRepresentationContract;
-    for (const auto architecture : {"qwen35", "qwen35moe", "qwen4exp"})
+    for (const auto architecture : {"qwen4exp"})
         for (const auto name : {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_alpha.weight",
                                "blk.0.ssm_beta.weight", "blk.0.ssm_out.weight"})
         {
@@ -1290,14 +1293,17 @@ TEST(Test__GDNProjectionArithmetic, HalfSourceAndOperandPolicyStayScoped)
             EXPECT_EQ(Contract::operandPrecision(role, TensorType::Q6_K, name, architecture, GDNProjectionArithmetic::FP16),
                 FloatingActivationOperandPrecision::FP16RNE);
         }
+    for (const auto retired : {"qwen35", "qwen35moe"})
+        EXPECT_EQ(Contract::operandPrecision(WeightRole::FusedQKV, TensorType::Q6_K, "blk.0.attn_qkv.weight", retired,
+            GDNProjectionArithmetic::FP16), FloatingActivationOperandPrecision::Native);
     for (const auto name : {"blk.3.attn_q.weight", "blk.3.attn_output.weight", "blk.0.ffn_gate_inp.weight",
                            "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up.weight", "output.weight", "token_embd.weight"})
     {
         const auto role = inferWeightRole(name);
-        EXPECT_EQ(Contract::resolve(role, TensorType::Q6_K, name, "qwen35moe", GDNProjectionArithmetic::FP16),
-            Contract::resolve(role, TensorType::Q6_K));
-        EXPECT_EQ(Contract::operandPrecision(role, TensorType::Q6_K, name, "qwen35moe", GDNProjectionArithmetic::FP16),
-            FloatingActivationOperandPrecision::Native);
+        EXPECT_EQ(Contract::resolve(role, TensorType::Q6_K, name, "qwen4exp", GDNProjectionArithmetic::FP16,
+            MoERouterArithmetic::Native), Contract::resolve(role, TensorType::Q6_K));
+        EXPECT_EQ(Contract::operandPrecision(role, TensorType::Q6_K, name, "qwen4exp", GDNProjectionArithmetic::FP16,
+            MoERouterArithmetic::Native), FloatingActivationOperandPrecision::Native);
     }
     EXPECT_EQ(Contract::operandPrecision(WeightRole::FusedQKV, TensorType::Q6_K, "blk.0.attn_qkv.weight", "llama",
         GDNProjectionArithmetic::FP16), FloatingActivationOperandPrecision::Native);
@@ -1363,7 +1369,7 @@ TEST(Test__GDNProjectionArithmetic, HalfMaterializationRejectsOverflowAndAdmitsC
         ~Restore() { mutableDebugEnv().gemm.gdn_projection_arithmetic = previous; }
     } restore;
     mutableDebugEnv().gemm.gdn_projection_arithmetic = GDNProjectionArithmetic::FP16;
-    auto loader = MockModelLoaderBuilder().setArchitecture("qwen35moe")
+    auto loader = MockModelLoaderBuilder().setArchitecture("qwen4exp")
         .addFP32RandomTensor("blk.0.ssm_alpha.weight", {1, 32}).build();
     WeightManager manager(*loader);
     InferenceStrategy strategy;
@@ -1391,22 +1397,22 @@ TEST(Test__MoERouterArithmetic, OriginalSourceAndOperandPolicyAreScoped)
     ASSERT_EQ(inferWeightRole(name), WeightRole::MoERouter);
     for (const auto type : {TensorType::Q6_K, TensorType::Q8_0, TensorType::FP32, TensorType::BF16})
     {
-        EXPECT_EQ(Contract::resolve(WeightRole::MoERouter, type, name, "qwen35moe",
+        EXPECT_EQ(Contract::resolve(WeightRole::MoERouter, type, name, "qwen4exp",
             GDNProjectionArithmetic::Native, MoERouterArithmetic::FP16), ModelPreparedWeightRepresentation::FP16);
-        EXPECT_EQ(Contract::resolve(WeightRole::MoERouter, type, name, "qwen35moe",
+        EXPECT_EQ(Contract::resolve(WeightRole::MoERouter, type, name, "qwen4exp",
             GDNProjectionArithmetic::Native, MoERouterArithmetic::Native),
             Contract::resolve(WeightRole::MoERouter, type));
     }
-    EXPECT_EQ(Contract::resolve(WeightRole::MoERouter, TensorType::FP16, name, "qwen35moe",
+    EXPECT_EQ(Contract::resolve(WeightRole::MoERouter, TensorType::FP16, name, "qwen4exp",
         GDNProjectionArithmetic::Native, MoERouterArithmetic::FP16), ModelPreparedWeightRepresentation::SourceNative);
     for (const auto source_name : {"blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
                                   "blk.0.ffn_down_exps.weight", "blk.3.attn_output.weight",
                                   "output.weight", "token_embd.weight"})
     {
         const auto role = inferWeightRole(source_name);
-        EXPECT_EQ(Contract::resolve(role, TensorType::Q6_K, source_name, "qwen35moe",
+        EXPECT_EQ(Contract::resolve(role, TensorType::Q6_K, source_name, "qwen4exp",
             GDNProjectionArithmetic::Native, MoERouterArithmetic::FP16), Contract::resolve(role, TensorType::Q6_K));
-        EXPECT_EQ(Contract::operandPrecision(role, TensorType::Q6_K, source_name, "qwen35moe",
+        EXPECT_EQ(Contract::operandPrecision(role, TensorType::Q6_K, source_name, "qwen4exp",
             GDNProjectionArithmetic::Native, MoERouterArithmetic::FP16), FloatingActivationOperandPrecision::Native);
     }
 }
@@ -1423,7 +1429,7 @@ TEST(Test__MoERouterArithmetic, MaterializationSealsHalfOperandsAndPreservesNati
     for (size_t i = 0; i < source->numel(); ++i)
         source->mutable_typed_data()[i] = static_cast<float>(i + 1) / 129.0f;
     const std::vector<float> original(source->data(), source->data() + source->numel());
-    auto loader = MockModelLoaderBuilder().setArchitecture("qwen35moe")
+    auto loader = MockModelLoaderBuilder().setArchitecture("qwen4exp")
         .addTensor("blk.0.ffn_gate_inp.weight", source)
         .addFP32RandomTensor("blk.0.ffn_up.weight", {3, 32}).build();
     WeightManager manager(*loader);
@@ -1491,7 +1497,7 @@ TEST(Test__GDNProjectionArithmetic, HalfAlphaBetaSelectsOnlyOriginalFloatingCont
 {
     using Contract = PreparedWeightRepresentationContract;
     constexpr auto mode = GDNProjectionArithmetic::FP16AlphaBeta;
-    for (const auto architecture : {"qwen35", "qwen35moe", "qwen4exp"})
+    for (const auto architecture : {"qwen4exp"})
         for (const auto name : {"blk.0.ssm_alpha.weight", "blk.12.ssm_beta.weight"})
         {
             const auto role = inferWeightRole(name);
@@ -1515,17 +1521,17 @@ TEST(Test__GDNProjectionArithmetic, HalfAlphaBetaSelectsOnlyOriginalFloatingCont
                            "blk.x.ssm_alpha.weight", "blk.0.ssm_beta.weight.extra"})
     {
         const auto role = inferWeightRole(name);
-        EXPECT_EQ(Contract::effectiveGDNArithmetic(role, TensorType::FP32, name, "qwen35moe", mode), GDNProjectionArithmetic::Native);
-        EXPECT_EQ(Contract::operandPrecision(role, TensorType::FP32, name, "qwen35moe", mode), FloatingActivationOperandPrecision::Native);
+        EXPECT_EQ(Contract::effectiveGDNArithmetic(role, TensorType::FP32, name, "qwen4exp", mode), GDNProjectionArithmetic::Native);
+        EXPECT_EQ(Contract::operandPrecision(role, TensorType::FP32, name, "qwen4exp", mode, MoERouterArithmetic::Native), FloatingActivationOperandPrecision::Native);
         for (const auto type : {TensorType::FP32, TensorType::FP16, TensorType::Q6_K, TensorType::IQ3_S})
-            EXPECT_EQ(Contract::resolve(role, type, name, "qwen35moe", mode), Contract::resolve(role, type));
+            EXPECT_EQ(Contract::resolve(role, type, name, "qwen4exp", mode, MoERouterArithmetic::Native), Contract::resolve(role, type));
         for (const auto format : {"F32", "F16", "Q6_K", "IQ3_S"})
-            EXPECT_EQ(Contract::resolve(role, format, name, "qwen35moe", mode), Contract::resolve(role, format));
+            EXPECT_EQ(Contract::resolve(role, format, name, "qwen4exp", mode, MoERouterArithmetic::Native), Contract::resolve(role, format));
     }
     EXPECT_EQ(Contract::effectiveGDNArithmetic(WeightRole::GDNAlphaBetaProjection,
         TensorType::FP32, "blk.0.ssm_alpha.weight", "llama", mode), GDNProjectionArithmetic::Native);
     EXPECT_EQ(Contract::effectiveGDNArithmetic(WeightRole::MoERouter,
-        TensorType::FP32, "blk.0.ssm_alpha.weight", "qwen35moe", mode), GDNProjectionArithmetic::Native);
+        TensorType::FP32, "blk.0.ssm_alpha.weight", "qwen4exp", mode), GDNProjectionArithmetic::Native);
 }
 
 /** @brief The default is explicitly MoE-scoped and retains original-source conversion guards. */
@@ -1537,38 +1543,38 @@ TEST(Test__GDNProjectionArithmetic, DefaultHalfMoEAlphaBetaPreservesDenseNative)
     EXPECT_EQ(parseGDNProjectionArithmetic("fp16_moe_alpha_beta"), mode);
     EXPECT_EQ(gdnProjectionArithmeticName(mode), "fp16_moe_alpha_beta");
     EXPECT_EQ(Contract::effectiveGDNArithmetic(WeightRole::MoERouter,
-        TensorType::FP32, "blk.0.ssm_alpha.weight", "qwen35moe", mode), GDNProjectionArithmetic::Native);
-    for (const auto architecture : {"qwen35", "qwen35moe", "llama"})
+        TensorType::FP32, "blk.0.ssm_alpha.weight", "qwen4exp", mode), GDNProjectionArithmetic::Native);
+    for (const auto architecture : {"qwen35", "qwen35moe", "qwen4exp", "llama"})
         for (const auto name : {"blk.0.ssm_alpha.weight", "blk.12.ssm_beta.weight",
                                "blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight",
                                "blk.0.ffn_gate_inp.weight", "blk.0.ffn_up_exps.weight", "output.weight",
                                "blk.x.ssm_alpha.weight", "blk.0.ssm_beta.weight.extra"})
         {
             const auto role = inferWeightRole(name);
-            const bool selected = std::string_view(architecture) == "qwen35moe" &&
+            const bool selected = std::string_view(architecture) == "qwen4exp" &&
                 Contract::isGDNProjectionSource(role, name, architecture) &&
                 role == WeightRole::GDNAlphaBetaProjection;
             EXPECT_EQ(Contract::effectiveGDNArithmetic(role, TensorType::FP32, name, architecture, mode),
                 selected ? GDNProjectionArithmetic::FP16 : GDNProjectionArithmetic::Native);
-            EXPECT_EQ(Contract::operandPrecision(role, TensorType::FP32, name, architecture, mode), selected ?
+            EXPECT_EQ(Contract::operandPrecision(role, TensorType::FP32, name, architecture, mode, MoERouterArithmetic::Native), selected ?
                 FloatingActivationOperandPrecision::FP16RNE : FloatingActivationOperandPrecision::Native);
             for (const auto type : {TensorType::FP32, TensorType::FP16, TensorType::BF16})
-                EXPECT_EQ(Contract::resolve(role, type, name, architecture, mode), selected ?
+                EXPECT_EQ(Contract::resolve(role, type, name, architecture, mode, MoERouterArithmetic::Native), selected ?
                     (type == TensorType::FP16 ? ModelPreparedWeightRepresentation::SourceNative :
                         ModelPreparedWeightRepresentation::FP16) : Contract::resolve(role, type));
             for (const auto format : {"F32", "FP32", "F16", "FP16", "BF16"})
-                EXPECT_EQ(Contract::resolve(role, format, name, architecture, mode), selected ?
+                EXPECT_EQ(Contract::resolve(role, format, name, architecture, mode, MoERouterArithmetic::Native), selected ?
                     (std::string_view(format) == "F16" || std::string_view(format) == "FP16" ?
                         ModelPreparedWeightRepresentation::SourceNative : ModelPreparedWeightRepresentation::FP16) :
                     Contract::resolve(role, format));
             for (const auto type : {TensorType::Q6_K, TensorType::Q8_0, TensorType::IQ3_S})
             {
-                EXPECT_EQ(Contract::resolve(role, type, name, architecture, mode), Contract::resolve(role, type));
-                EXPECT_EQ(Contract::operandPrecision(role, type, name, architecture, mode),
+                EXPECT_EQ(Contract::resolve(role, type, name, architecture, mode, MoERouterArithmetic::Native), Contract::resolve(role, type));
+                EXPECT_EQ(Contract::operandPrecision(role, type, name, architecture, mode, MoERouterArithmetic::Native),
                           FloatingActivationOperandPrecision::Native);
             }
             for (const auto format : {"Q6_K", "Q8_0", "IQ3_S"})
-                EXPECT_EQ(Contract::resolve(role, format, name, architecture, mode), Contract::resolve(role, format));
+                EXPECT_EQ(Contract::resolve(role, format, name, architecture, mode, MoERouterArithmetic::Native), Contract::resolve(role, format));
         }
 }
 
@@ -1583,7 +1589,7 @@ TEST(Test__GDNProjectionArithmetic, HalfAlphaBetaMaterializationLeavesWideQuanti
     std::shared_ptr<TensorBase> wide(TestTensorFactory::createQ6_KRandom({2, 256}, 9817));
     std::vector<uint8_t> original(wide->size_bytes());
     std::memcpy(original.data(), wide->raw_data(), original.size());
-    auto loader = MockModelLoaderBuilder().setArchitecture("qwen35moe")
+    auto loader = MockModelLoaderBuilder().setArchitecture("qwen4exp")
         .addTensor("blk.0.attn_qkv.weight", wide).addTensor("blk.0.attn_gate.weight", wide)
         .addTensor("blk.0.ssm_out.weight", wide).addTensor("blk.0.ffn_up.weight", wide)
         .addFP32RandomTensor("blk.0.ssm_alpha.weight", {2, 256})

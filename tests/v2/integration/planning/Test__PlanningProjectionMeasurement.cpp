@@ -14,6 +14,7 @@
 #include "utils/CPUFeatures.h"
 #include "utils/DebugEnv.h"
 #include "../../utils/PlanningGGUFFixture.h"
+#include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include "../../utils/QuantizedVerifierFormats.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -195,15 +196,14 @@ namespace
         if (!hasCPUBackend()) initCPUBackend(-1);
         for (const auto source_type : {TensorType::FP32, TensorType::BF16})
         {
-            PlanningGGUFFixture fixture(false, false, GGUFTensorType::F32, 256,
-                PlanningGGUFFixture::sourceType(source_type));
+            Qwen4ExpPlanningGGUFFixture fixture(false, PlanningGGUFFixture::sourceType(source_type));
             for (const auto &name : {"blk.0.ssm_alpha.weight", "blk.0.ssm_beta.weight"})
             {
                 std::unique_ptr<TensorBase> tensor;
                 if (source_type == TensorType::FP32)
-                    tensor = TestTensorFactory::createFP32Random({256, 256}, 713);
+                    tensor = TestTensorFactory::createFP32Random({48, 2560}, 713);
                 else
-                    tensor = TestTensorFactory::createBF16Random({256, 256}, 713);
+                    tensor = TestTensorFactory::createBF16Random({48, 2560}, 713);
                 fixture.writePayload(name, 0,
                     {static_cast<const uint8_t *>(tensor->raw_data()), tensor->size_bytes()});
             }
@@ -386,11 +386,10 @@ TEST(PlanningExecutionMeasurementIntegration, CPU_ProjectionConvertedRootLifecyc
         SCOPED_TRACE(tensorTypeName(source_type));
         mutableDebugEnv().gemm.gdn_projection_arithmetic = source_type == TensorType::FP32 ?
             GDNProjectionArithmetic::FP16AlphaBeta : GDNProjectionArithmetic::FP32;
-        PlanningGGUFFixture fixture(false, false, GGUFTensorType::F32, 256,
-            PlanningGGUFFixture::sourceType(source_type));
+        Qwen4ExpPlanningGGUFFixture fixture(false, PlanningGGUFFixture::sourceType(source_type));
         std::unique_ptr<TensorBase> original;
-        if (source_type == TensorType::FP32) original = TestTensorFactory::createFP32Random({256,256}, 713);
-        else original = TestTensorFactory::createBF16Random({256,256}, 713);
+        if (source_type == TensorType::FP32) original = TestTensorFactory::createFP32Random({48,2560}, 713);
+        else original = TestTensorFactory::createBF16Random({48,2560}, 713);
         fixture.writePayload("blk.0.ssm_alpha.weight", 0,
             {static_cast<const uint8_t *>(original->raw_data()), original->size_bytes()});
         PlanningModelSource source(fixture.path());
@@ -420,7 +419,7 @@ TEST(PlanningExecutionMeasurementIntegration, CPU_ProjectionConvertedRootLifecyc
                     memory, DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights, CPUWeightStoragePlacement::local()));
                 const auto *values = static_cast<const float *>(sample.tensor().raw_data());
                 const auto *words = static_cast<const uint16_t *>(half->raw_data());
-                for (size_t index = 0; index < 9u * 256; ++index)
+                for (size_t index = 0; index < 9u * 2560; ++index)
                     ASSERT_EQ(words[index], canonicalPreparedHalfBits(values[index]));
                 EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights,
                     PhysicalMemoryMaterializationKind::NewAllocation), physical);

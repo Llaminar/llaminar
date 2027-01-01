@@ -1836,10 +1836,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/RoPEStage.cpp
     execution/compute_stages/stages/ResidualAddStage.cpp
     execution/compute_stages/stages/FusedResidualNormStage.cpp
-    execution/compute_stages/stages/FusedAddAllreduceStage.cpp
     execution/compute_stages/stages/AllreduceStage.cpp
     execution/compute_stages/stages/AllGatherStage.cpp
-    execution/compute_stages/stages/AllGatherVStage.cpp
     execution/compute_stages/stages/SendActivationsStage.cpp
     execution/compute_stages/stages/ReceiveActivationsStage.cpp
     execution/compute_stages/stages/MoEExpertComputeStage.cpp
@@ -2100,7 +2098,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/graph/GraphBuilderRegistry.cpp
     execution/local_execution/graph/SchemaFactoryRegistry.cpp
     execution/local_execution/model/LayerExecutor.cpp
-    execution/local_execution/model/ModelExecutor.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
@@ -2133,7 +2130,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/Qwen4ExpFixedHeadPipelinePort.cpp
     execution/local_execution/orchestrators/PipelineMaintenanceAdmission.cpp
     execution/local_execution/orchestrators/PipelineMetadataExchange.cpp
-    execution/local_execution/orchestrators/MultiDomainOrchestrator.cpp
     execution/local_execution/orchestrators/LogitsGatherer.cpp
     execution/local_execution/orchestrators/DeviceSampler.cpp
     execution/sampling/DistributedStochasticSampler.cpp
@@ -2143,7 +2139,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp
     execution/local_execution/orchestrators/RankOrchestratorMovement.cpp
     execution/local_execution/orchestrators/RankOrchestratorConfig.cpp
-    execution/local_execution/model/HeterogeneousLayerExecutor.cpp
     execution/local_execution/coherence/CrossDomainTransfer.cpp
     execution/config/HybridPrecisionConfig.cpp
     execution/config/InferenceMode.cpp
@@ -2370,15 +2365,13 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/common/ParticipantGraphCoreForward.cpp
     models/common/RankPlanGraphConfigProjector.cpp
     models/ModelRegistrations.cpp
+    # Internal pre-contraction IR base classes inherited by Qwen4ExpGraph (not registered as serving models).
     models/qwen/QwenGraphBase.cpp
     models/qwen/QwenGraphBaseResidual.cpp
-    models/qwen/QwenStandardGraph.cpp
     models/qwen/QwenStandardGraphConfigBuilder.cpp
     models/qwen/Qwen2BufferSpec.cpp
-    # Qwen3.5 Dense (hybrid GDN + Full Attention)
     models/qwen35/Qwen35Graph.cpp
     models/qwen35/Qwen35GraphConfigBuilder.cpp
-    # Qwen3.5 MoE (hybrid GDN + Full Attention + Mixture of Experts)
     models/qwen35moe/Qwen35MoEGraph.cpp
     models/qwen35moe/Qwen35MoEGraphConfigBuilder.cpp
     # Qwen3.8 Flash Next: authenticated geometry and native residual/PLE primitives.
@@ -2564,8 +2557,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/common/PreparedEmbeddingWeights.cpp
     # Universal device kernel cache (hipBLAS, cuBLAS handles, etc.)
     kernels/DeviceKernelCache.cpp
-    # Testing infrastructure
-    testing/PerfHarness.cpp
     utils/BatchPaddingUtils.cpp
     utils/MPIBootstrap.cpp
     utils/NUMATopology.cpp
@@ -2622,7 +2613,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/TPAllreduceStage.cpp
     execution/compute_stages/stages/TPLocalReduceOverlap.cpp
     execution/compute_stages/stages/LocalPPTransferStage.cpp
-    execution/compute_stages/stages/GlobalPPTransferStage.cpp
     # Global Pipeline Parallelism topology and planning
     execution/global_pp/GlobalPPTopology.cpp
     execution/global_pp/GlobalPPRankPlanBuilder.cpp

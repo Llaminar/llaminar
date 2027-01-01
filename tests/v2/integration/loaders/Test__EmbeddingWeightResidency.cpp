@@ -8,6 +8,7 @@
  * EmbeddingStage. No test-side upload of model weights is permitted here.
  */
 #include "backends/GPUDeviceContextPool.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "execution/compute_stages/stages/EmbeddingStage.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "loaders/PreparedWeightStore.h"
@@ -120,7 +121,7 @@ std::shared_ptr<PhysicalMemoryAuthority> vocabularyMemory(
     const TensorBase &source, const std::vector<DeviceId> &devices, bool sharded)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 1;
     profile.d_model = source.cols();
     profile.vocab_size = source.rows();
@@ -528,7 +529,7 @@ std::shared_ptr<PhysicalMemoryAuthority> concurrentVocabularyMemory(
     const TensorBase &source, const std::vector<DeviceId> &devices)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 1;
     profile.d_model = source.cols();
     profile.vocab_size = source.rows();

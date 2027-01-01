@@ -74,7 +74,7 @@ TEST(PagedKVTierConfig, DefaultTieredStorageWithQ16UsesNativePool)
     ASSERT_EQ(prefix.storage_mode, PrefixCacheStorageMode::Tiered);
     ASSERT_TRUE(resolvePackedCPUServingLimits(prefix).diskEnabled());
     const PackedCPUServingFacts facts{.serving = true, .single_cpu_participant = true,
-        .architecture = "qwen2"};
+        .architecture = "qwen4exp"};
     EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
     prefix.storage_mode = PrefixCacheStorageMode::Ram;
     EXPECT_FALSE(resolvePackedCPUServingLimits(prefix).diskEnabled());
@@ -171,7 +171,7 @@ PackedCPUServingFacts eligibleServing()
     return PackedCPUServingFacts{
         .serving = true,
         .single_cpu_participant = true,
-        .architecture = "qwen2",
+        .architecture = "qwen4exp",
     };
 }
 
@@ -218,14 +218,17 @@ TEST(PagedKVTierConfig, RanksTakeThePoolForWhatTheyShare)
 TEST(PagedKVTierConfig, OnlyGraphsWithPooledAppendAndAttentionAdmitPages)
 {
     auto facts = eligibleServing();
-    for (const auto architecture : {"qwen2", "qwen3", "qwen35", "qwen35moe", "qwen4exp", "deepseek4", "nemochonk"})
+    for (const auto architecture : {"qwen4exp", "deepseek4", "nemochonk"})
     {
         facts.architecture = architecture;
         EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << architecture;
     }
-    facts.architecture = "unknown";
-    EXPECT_TRUE(selectsRing(facts));
-    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("unknown"), std::string::npos);
+    for (const auto retired : {"qwen2", "qwen3", "qwen35", "qwen35moe", "unknown"})
+    {
+        facts.architecture = retired;
+        EXPECT_TRUE(selectsRing(facts)) << retired;
+        EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find(retired), std::string::npos);
+    }
 }
 
 /** @test Disk retention is independent of the graph's choice of KV owner.

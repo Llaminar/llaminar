@@ -306,21 +306,17 @@ TEST(Test__GPUServingPages, SavedStatesTakeOnlyWhatOneContextLeaves)
 
 TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
 {
-    const GPUServingFacts good{.serving = true, .cuda_cards = 1, .mtp = false, .architecture = "qwen35moe"};
+    const GPUServingFacts good{.serving = true, .cuda_cards = 1, .mtp = false, .architecture = "qwen4exp"};
     EXPECT_EQ(gpuServingRefusal(good), "");
     const auto refused = [&](auto change, const std::string &why) { auto f = good; change(f); EXPECT_NE(gpuServingRefusal(f).find(why), std::string::npos) << gpuServingRefusal(f); };
     refused([](auto &f) { f.serving = false; }, "drives the runner");
     refused([](auto &f) { f.cuda_cards = 0; }, "CUDA devices");
     refused([](auto &f) { f.cuda_cards = 2; }, "several GPUs");
-    refused([](auto &f) { f.mtp = true; f.architecture = "qwen3"; }, "--mtp");
+    refused([](auto &f) { f.architecture = "qwen35moe"; }, "no serving bodies");
+    refused([](auto &f) { f.mtp = true; f.architecture = "qwen3"; }, "no serving bodies");
     auto drafts = good;
     drafts.mtp = true;
-    EXPECT_EQ(gpuServingRefusal(drafts), "") << "this predictor has serving bodies";
-    const GPUServingFacts qwen4{.serving = true, .cuda_cards = 1, .mtp = false, .architecture = "qwen4exp"};
-    EXPECT_EQ(gpuServingRefusal(qwen4), "");
-    auto qwen4_mtp = qwen4;
-    qwen4_mtp.mtp = true;
-    EXPECT_EQ(gpuServingRefusal(qwen4_mtp), "") << "qwen4exp predictor has serving bodies";
+    EXPECT_EQ(gpuServingRefusal(drafts), "") << "qwen4exp predictor has serving bodies";
     const GPUServingFacts dsv4_one{.serving = true, .cuda_cards = 1, .architecture = "deepseek4"};
     EXPECT_EQ(gpuServingRefusal(dsv4_one), "") << "single-GPU DeepSeek-V4 has exact serving bodies";
     auto dsv4_one_drafter = dsv4_one;
