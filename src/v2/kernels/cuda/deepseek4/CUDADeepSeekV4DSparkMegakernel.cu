@@ -293,15 +293,15 @@ namespace
         float warpSums[4][kWarps];
     };
 
-    /** @brief Single-pass 3-stage BK64 BN=64 Q8_0 scratch (26.1 KiB: ldmatrix + m16n8k32 + cp.async.cg.L2::128B, 0 extra SMEM!). */
+    /** @brief Single-pass 3-stage BK64 BN=64 Q8_0 scratch (27.9 KiB: ldmatrix + m16n8k32 + cp.async.cg.L2::128B, 48-row padded A!). */
     struct alignas(16) MegaQ8Scratch
     {
-        alignas(16) std::int8_t a[3][kMaxRows * bk::SMEM_STRIDE_64]; //  9,600 B (3 stages x 40 rows x 80B)
+        alignas(16) std::int8_t a[3][48u * bk::SMEM_STRIDE_64];      // 11,520 B (3 stages x 48 padded rows x 80B: safe for pass-2 m16n8k32)
         alignas(16) std::int8_t b[3][64 * bk::SMEM_STRIDE_64];       // 15,360 B (3 stages x 64 cols x 80B)
         alignas(16) std::uint16_t wScale[3][2][64];                  //    768 B (3 stages x 2 halves x 64 cols)
         alignas(16) float aScale[3][kMaxRows * 2];                   //    960 B (3 stages x 40 rows x 2 halves)
     };
-    static_assert(sizeof(MegaQ8Scratch) <= 27u * 1024u);
+    static_assert(sizeof(MegaQ8Scratch) <= 29u * 1024u);
 
     /** @brief Routed MXFP4 Gate/Up + Down scratch (17.4 KiB: 8-row IMMA + c==1 DP4A). */
     union alignas(16) MegaMXFP4Scratch
@@ -742,6 +742,20 @@ namespace
         const unsigned r0 = lane >> 2u;
         const unsigned c0 = warpN + static_cast<unsigned>(bk::frag_col(static_cast<int>(lane), 0));
         const unsigned c1 = c0 + 1u;
+
+        if (passes > 2u)
+        {
+            // Zero padded rows 40..47 across all 3 stages once so pass-2 ldmatrix.m8n8.x4 never reads OOB or races with cp.async.
+            // 3 stages x 8 rows x 64 active bytes = 96 x 16B zero stores; issueKt only writes rows 0..39.
+            if (tid < 96u)
+            {
+                const unsigned stg = tid >> 5u;
+                const unsigned padRow = kMaxRows + ((tid >> 2u) & 7u);
+                const unsigned vec = (tid & 3u) * 16u;
+                *reinterpret_cast<int4 *>(&sc.a[stg][padRow * kStride + vec]) = make_int4(0, 0, 0, 0);
+            }
+            __syncthreads();
+        }
 
         const unsigned stride = gridDim.x;
         const unsigned lead = taskOffset % stride;
@@ -3309,7 +3323,10 @@ CUDADSparkMegakernelProgram CUDADSparkMegakernelProgram::prepare(DeviceId device
     else
         embStride = static_cast<std::size_t>(b.hidden) * (b.embeddingType == TensorType::FP32 ? sizeof(float) : sizeof(std::uint16_t));
 
-    require(b.hcHeadFn && b.hcHeadScale && b.hcHeadBase && b.outputNorm &&
+    const auto isAligned16 = [](const void *p) noexcept -> bool {
+        return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+    };
+    require(b.hcHeadFn && isAligned16(b.hcHeadFn) && b.hcHeadScale && b.hcHeadBase && b.outputNorm &&
         b.markovW1 && (b.markovW1Type == TensorType::BF16 || b.markovW1Type == TensorType::FP32) &&
         b.markovW2Plane.codes && b.markovW2Plane.scales && b.markovW2Plane.first == 0 &&
         b.markovW2Plane.columns == b.vocab && b.markovW2Plane.width == static_cast<int>(kMarkovRank) &&
@@ -3324,20 +3341,22 @@ CUDADSparkMegakernelProgram CUDADSparkMegakernelProgram::prepare(DeviceId device
         b.sharedUpOut && b.headMixOut && b.headRaw && b.logits && b.markovW1Out && b.markovBiasOut &&
         b.confInput && b.confidence && b.support && b.proposal && b.probability,
         "missing activation roots");
+    require(isAligned16(b.trunk) && isAligned16(b.query) && isAligned16(b.kv) && isAligned16(b.attn),
+        "vectorized activation roots must be 16-byte aligned");
     require(b.denseCodes.size() >= maxRows * kOutWidth && b.denseScales.size() >= maxRows * (kOutWidth / 32u) &&
         b.hiddenCodes.size() >= maxRows * kHidden && b.hiddenScales.size() >= maxRows * (kHidden / 32u) &&
-        reinterpret_cast<std::uintptr_t>(b.denseCodes.data()) % 16u == 0u &&
-        reinterpret_cast<std::uintptr_t>(b.hiddenCodes.data()) % 16u == 0u &&
+        isAligned16(b.denseCodes.data()) && isAligned16(b.hiddenCodes.data()) &&
         b.routerLogits.size() >= maxRows * kExperts &&
         b.expertCounts.size() >= kExperts && b.expertOffsets.size() >= kExperts &&
         b.origToGrouped.size() >= maxSlots && b.groupedSlots.size() >= maxSlots &&
         b.groupedWeights.size() >= maxSlots &&
-        b.swigluCodes.size() >= maxSlots * kExpertWidth && b.swigluScales.size() >= maxSlots * (kExpertWidth / 32u) &&
+        b.swigluCodes.size() >= maxSlots * kExpertWidth && isAligned16(b.swigluCodes.data()) &&
+        b.swigluScales.size() >= maxSlots * (kExpertWidth / 32u) &&
         b.downOut.size() >= maxSlots * kHidden &&
         b.liveTileIds.size() >= liveTileCapacity(static_cast<int>(maxSlots), b.experts) &&
         b.liveTileExtent.size() >= 1u &&
         b.deviceLayerBank.size() >= deviceLayerBankBytes(static_cast<std::size_t>(b.stages)) &&
-        reinterpret_cast<std::uintptr_t>(b.deviceLayerBank.data()) % 16u == 0u,
+        isAligned16(b.deviceLayerBank.data()),
         "insufficient serial workspace capacity");
 
     bk::ResidentBK64Projection headQ6{};
@@ -3380,11 +3399,13 @@ CUDADSparkMegakernelProgram CUDADSparkMegakernelProgram::prepare(DeviceId device
     for (int s = 0; s < b.stages; ++s)
     {
         const auto &src = b.layers[s];
-        require(src.hcAttnFn && src.hcAttnScale && src.hcAttnBase && src.attnNorm && src.queryANorm &&
-            src.kvNorm && src.attnSinks && src.outA && (reinterpret_cast<std::uintptr_t>(src.outA) % 16u == 0u) &&
-            src.hcFfnFn && src.hcFfnScale && src.hcFfnBase && src.ffnNorm && src.routerBf16 && src.routerBias &&
+        require(src.hcAttnFn && isAligned16(src.hcAttnFn) && src.hcAttnScale && src.hcAttnBase && src.attnNorm &&
+            src.queryANorm && isAligned16(src.queryANorm) && src.kvNorm && isAligned16(src.kvNorm) &&
+            src.attnSinks && src.outA && isAligned16(src.outA) &&
+            src.hcFfnFn && isAligned16(src.hcFfnFn) && src.hcFfnScale && src.hcFfnBase && src.ffnNorm &&
+            src.routerBf16 && src.routerBias &&
             src.expertGate && src.expertUp && src.expertDown && src.ring,
-            "incomplete layer weights or ring");
+            "incomplete or unaligned layer weights or ring");
         hostLayers[static_cast<std::size_t>(s)] = DeviceMegaLayer{
             .hcAttnFn = src.hcAttnFn, .hcAttnScale = src.hcAttnScale, .hcAttnBase = src.hcAttnBase,
             .attnNorm = src.attnNorm, .queryANorm = src.queryANorm, .kvNorm = src.kvNorm, .attnSinks = src.attnSinks,

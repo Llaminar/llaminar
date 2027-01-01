@@ -5,6 +5,7 @@
 #pragma once
 #include "CUDADeepSeekV4DraftHead.h"
 #include <cuda_fp16.h>
+#include <type_traits>
 
 namespace llaminar2::deepseek4::draft_head
 {
@@ -62,10 +63,13 @@ namespace
         __syncthreads();
     }
 
-    /** @brief What one lane needs of kAhead blocks of a group of columns. */
+    /** @brief What one lane needs of kStep blocks of a group of columns. */
+    template <int kStep = kAhead>
     struct Chunk
     {
-        uint4 codes[kAhead], scales[kAhead / 4];
+        static_assert(kStep == 2 || (kStep > 0 && kStep % 4 == 0));
+        uint4 codes[kStep];
+        std::conditional_t<kStep == 2, uint2, uint4> scales[kStep == 2 ? 1 : (kStep / 4)];
     };
     __device__ __forceinline__ uint4 issue(const void *from)
     {
@@ -73,17 +77,33 @@ namespace
         asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(from)); // Streaming read; issue now, not at first use.
         return v;
     }
-    __device__ __forceinline__ void request(const CUDADraftHeadPlane &plane, int group, int block, Chunk &to)
+    __device__ __forceinline__ uint2 issue2(const void *from)
+    {
+        uint2 v;
+        asm volatile("ld.global.cs.v2.u32 {%0,%1},[%2];" : "=r"(v.x), "=r"(v.y) : "l"(from));
+        return v;
+    }
+    template <int kStep = kAhead>
+    __device__ __forceinline__ void request(const CUDADraftHeadPlane &plane, int group, int block, Chunk<kStep> &to)
     {
         if (group * CUDADraftHeadPlane::kGroup >= plane.columns) return;
         const int lane = threadIdx.x & 31;
         const std::size_t blocks = static_cast<std::size_t>(group) * (plane.width / CUDADraftHeadPlane::kBlock) + block;
         const auto *const codes = plane.codes + blocks * 512 + 16 * lane;
-        const auto *const scales = reinterpret_cast<const std::uint8_t *>(plane.scales) + blocks * 32 + 16 * (lane >> 2);
 #pragma unroll
-        for (int b = 0; b < kAhead; ++b) to.codes[b] = issue(codes + 512 * b);
+        for (int b = 0; b < kStep; ++b) to.codes[b] = issue(codes + 512 * b);
+        if constexpr (kStep == 2)
+        {
+            const std::size_t qBlocks = static_cast<std::size_t>(group) * (plane.width / CUDADraftHeadPlane::kBlock) + (block & ~3);
+            const auto *const scales = reinterpret_cast<const std::uint8_t *>(plane.scales) + qBlocks * 32 + 16 * (lane >> 2) + ((block & 2) ? 8 : 0);
+            to.scales[0] = issue2(scales);
+        }
+        else
+        {
+            const auto *const scales = reinterpret_cast<const std::uint8_t *>(plane.scales) + blocks * 32 + 16 * (lane >> 2);
 #pragma unroll
-        for (int q = 0; q < kAhead / 4; ++q) to.scales[q] = issue(scales + 128 * q);
+            for (int q = 0; q < kStep / 4; ++q) to.scales[q] = issue(scales + 128 * q);
+        }
     }
     __device__ __forceinline__ float halfOf(unsigned bits) { return __half2float(__ushort_as_half(static_cast<unsigned short>(bits))); }
 
@@ -91,15 +111,24 @@ namespace
      * @brief One step of the chains across @p kBanks held 8-row banks, decoding each weight scale pair once.
      * Lane 4 g + t has the columns g (sum 0 and 1) and g + 8 (2 and 3) with the rows 2 t and 2 t + 1.
      */
-    template <int kBanks>
-    __device__ __forceinline__ void accumulateBanks(const Chunk &now, const Rows *held, int first, float (&sum)[kBanks][4])
+    template <int kBanks, int kStep = kAhead>
+    __device__ __forceinline__ void accumulateBanks(const Chunk<kStep> &now, const Rows *held, int first, float (&sum)[kBanks][4])
     {
 #pragma unroll
-        for (int b = 0; b < kAhead; ++b)
+        for (int b = 0; b < kStep; ++b)
         {
             const uint4 a = now.codes[b];
-            const uint4 four = now.scales[b >> 2];
-            const unsigned pair = (b & 3) == 0 ? four.x : (b & 3) == 1 ? four.y : (b & 3) == 2 ? four.z : four.w;
+            unsigned pair;
+            if constexpr (kStep == 2)
+            {
+                const uint2 two = now.scales[0];
+                pair = (b & 1) == 0 ? two.x : two.y;
+            }
+            else
+            {
+                const uint4 four = now.scales[b >> 2];
+                pair = (b & 3) == 0 ? four.x : (b & 3) == 1 ? four.y : (b & 3) == 2 ? four.z : four.w;
+            }
             const float w[2] = {halfOf(pair & 0xffffu), halfOf(pair >> 16)};
 #pragma unroll
             for (int bank = 0; bank < kBanks; ++bank)
@@ -119,10 +148,10 @@ namespace
      * @brief One step of the chains: the products of the kAhead blocks of @p now with the held blocks from @p first on.
      * Lane 4 g + t has the columns g (sum 0 and 1) and g + 8 (2 and 3) with the rows 2 t and 2 t + 1.
      */
-    __device__ __forceinline__ void accumulate(const Chunk &now, const Rows &rows, int first, float (&sum)[4])
+    __device__ __forceinline__ void accumulate(const Chunk<kAhead> &now, const Rows &rows, int first, float (&sum)[4])
     {
         float bankSum[1][4] = {{sum[0], sum[1], sum[2], sum[3]}};
-        accumulateBanks<1>(now, &rows, first, bankSum);
+        accumulateBanks<1, kAhead>(now, &rows, first, bankSum);
 #pragma unroll
         for (int i = 0; i < 4; ++i) sum[i] = bankSum[0][i];
     }
@@ -135,9 +164,9 @@ namespace
     __device__ __forceinline__ void project(const CUDADraftHeadPlane &plane, const Rows &rows, Emit &&emit)
     {
         const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, blocks = plane.width / CUDADraftHeadPlane::kBlock, step = static_cast<int>(gridDim.x) * 8;
-        Chunk arriving;
+        Chunk<kAhead> arriving;
         int group = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
-        request(plane, group, 0, arriving);
+        request<kAhead>(plane, group, 0, arriving);
 #pragma unroll 1
         for (; group * CUDADraftHeadPlane::kGroup < plane.columns; group += step)
         {
@@ -145,9 +174,9 @@ namespace
 #pragma unroll 1
             for (int first = 0; first < blocks; first += kAhead)
             {
-                const Chunk now = arriving;
+                const Chunk<kAhead> now = arriving;
                 const bool last = first + kAhead == blocks;
-                request(plane, last ? group + step : group, last ? 0 : first + kAhead, arriving);
+                request<kAhead>(plane, last ? group + step : group, last ? 0 : first + kAhead, arriving);
                 accumulate(now, rows, first, sum);
             }
 #pragma unroll

@@ -67,20 +67,21 @@ namespace
                 draft_head::roundNoSync(hidden + static_cast<std::size_t>(req * blockStride + loc) * plane.width, plane.width, r & 7, held[r >> 3]);
             }
             __syncthreads();
-            draft_head::Chunk arriving;
+            constexpr int kStep = (kBanks >= 3) ? 2 : draft_head::kAhead;
+            draft_head::Chunk<kStep> arriving;
             int group = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
-            draft_head::request(plane, group, 0, arriving);
+            draft_head::request<kStep>(plane, group, 0, arriving);
 #pragma unroll 1
             for (; group * CUDADraftHeadPlane::kGroup < plane.columns; group += step)
             {
                 float sum[kBanks][4] = {};
 #pragma unroll 1
-                for (int first = 0; first < blocks; first += draft_head::kAhead)
+                for (int first = 0; first < blocks; first += kStep)
                 {
-                    const draft_head::Chunk now = arriving;
-                    const bool last = first + draft_head::kAhead == blocks;
-                    draft_head::request(plane, last ? group + step : group, last ? 0 : first + draft_head::kAhead, arriving);
-                    draft_head::accumulateBanks<kBanks>(now, held, first, sum);
+                    const draft_head::Chunk<kStep> now = arriving;
+                    const bool last = first + kStep == blocks;
+                    draft_head::request<kStep>(plane, last ? group + step : group, last ? 0 : first + kStep, arriving);
+                    draft_head::accumulateBanks<kBanks, kStep>(now, held, first, sum);
                 }
 #pragma unroll
                 for (int bank = 0; bank < kBanks; ++bank)

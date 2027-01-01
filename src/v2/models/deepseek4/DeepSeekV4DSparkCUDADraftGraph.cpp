@@ -21,15 +21,18 @@
 #include "memory/BufferArena.h"
 #include "transfer/TransferEngine.h"
 #ifdef HAVE_CUDA
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "interfaces/IWorkspaceConsumer.h"
+#include "kernels/common/NativeQuantisedScaleLoad.h"
 #include "kernels/common/PreparedEmbeddingWeights.h"
 #include "kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkMegakernel.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DraftHead.h"
+#include "kernels/cuda/gemm/CUDANativeQuantisedResidentBK64.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "tensors/TensorKernels.h"
 #endif
@@ -237,18 +240,28 @@ public:
         b.seat = serving_.seat;
         b.servingWindow = serving_.window;
 
-        // Target embedding
+        // Target embedding (ownership + geometry validated identically to DSparkCUDADraftIngress).
         b.embeddingType = embedding_.tensor->native_type();
         if (embedding_.ref)
         {
             const auto *h = embedding_.store->embeddingHandle(*embedding_.ref);
-            verify(h && h->weights && h->weights->device_data, "mega lost prepared target embedding");
-            b.embeddingSource = h->weights->device_data;
-            b.embeddingLayout = h->weights->layout;
-            b.embeddingTables = h->weights->iq_tables;
+            verify(h && h->tensor == embedding_.tensor.get() && h->device_id == device() && h->weights,
+                "mega lost prepared target embedding handle");
+            const auto &w = *h->weights;
+            const auto vocab = static_cast<std::size_t>(g.vocab);
+            verify(w.device_id == device() && w.device_data && w.vocab_offset == 0 && w.vocab_size == vocab &&
+                w.total_vocab == vocab && w.d_model == m.hidden() &&
+                w.layout == NativeEmbeddingLayout::forSource(b.embeddingType, vocab, m.hidden()),
+                "mega target embedding handle does not match whole original vocabulary");
+            b.embeddingSource = w.device_data;
+            b.embeddingLayout = w.layout;
         }
         else
+        {
+            verify(embedding_.tensor->current_device() == device() && embedding_.tensor->gpu_data_ptr(),
+                "mega floating target embedding is not resident on the CUDA participant");
             b.embeddingSource = embedding_.tensor->gpu_data_ptr();
+        }
 
         // Per-layer weights, expert directories, and rings
         const auto inspectQ8 = [&](std::size_t layer, S role, int n, int k) -> DeviceNativeQuantisedMatrixDesc {
@@ -268,7 +281,6 @@ public:
             const PersistentWorkspacePublicationKey key{
                 .word0 = workspace_->id(), .word1 = reinterpret_cast<std::uintptr_t>(owner_.get()),
                 .word2 = layer, .word3 = static_cast<std::uint64_t>(g.experts)};
-            struct PublishedDir { const void *ptr; bool uniformMXFP4; };
             const auto pub = workspace_->getOrCreatePersistentPublication(metaName, key, 1, [&](std::size_t slot) -> std::shared_ptr<void> {
                 verify(slot == 0u, "mega expert directory slot changed");
                 const auto tables = owner_->inspectCUDAExpertDirectory(layer);
@@ -281,9 +293,9 @@ public:
                     if (!e.valid() || e.codebook_id != kMXFP4 || e.arithmeticPolicyCodebookId() != kMXFP4) { allMX = false; break; }
                 verify(allMX, "mega requires uniform MXFP4 routed experts");
                 TransferEngine::instance().initializeWorkspaceMetadata(*descLease, std::as_bytes(std::span{entries}), stream);
-                return std::make_shared<PublishedDir>(PublishedDir{descSpan.data(), allMX});
+                return std::make_shared<PublishedDSparkExpertDirectory>(PublishedDSparkExpertDirectory{descSpan.data(), allMX});
             });
-            const auto dir = pub ? std::static_pointer_cast<const PublishedDir>(pub.publication) : nullptr;
+            const auto dir = pub ? std::static_pointer_cast<const PublishedDSparkExpertDirectory>(pub.publication) : nullptr;
             verify(dir && dir->ptr == descSpan.data() && dir->uniformMXFP4, "mega foreign expert directory");
 
             b.layers[layer] = cuda::CUDADSparkMegaLayerBinding{
@@ -428,11 +440,63 @@ public:
         b.liveTileExtent = liveTiles.last(1u);
         b.partialIds = bank<std::int32_t>("dspark_markov_partial_ids", partials);
         b.partialValues = bank<float>("dspark_markov_partial_values", partials);
-        b.deviceLayerBank = bank<std::byte>(std::string(kMegaLayersBuf) + "_" + std::to_string(serving_.requests),
+        const std::string layerBankName = std::string(kMegaLayersBuf) + "_" + std::to_string(serving_.requests);
+        b.deviceLayerBank = bank<std::byte>(layerBankName,
             cuda::CUDADSparkMegakernelProgram::deviceLayerBankBytes(m.stages()));
 
+        // Guard dspark_mega_layers_<req> against silent MegaArgs overwrite across distinct retained graphs.
+        std::uint64_t sigLo = 1469598103934665603ULL;
+        std::uint64_t sigHi = 0x9e3779b97f4a7c15ULL;
+        const auto mixKey = [&](std::uint64_t v) {
+            sigLo = (sigLo ^ v) * 1099511628211ULL;
+            sigHi ^= v + 0x9e3779b97f4a7c15ULL + (sigHi << 6u) + (sigHi >> 2u);
+        };
+        const auto mixPtr = [&](const void *p) { mixKey(reinterpret_cast<std::uintptr_t>(p)); };
+        mixKey(static_cast<std::uint64_t>(serving_.requests));
+        mixKey(static_cast<std::uint64_t>(proposals_));
+        mixKey(static_cast<std::uint64_t>(supportStride_));
+        mixKey(static_cast<std::uint64_t>(b.headIsQ6K ? 1u : 0u));
+        mixPtr(serving_.frontier);
+        mixPtr(serving_.anchor);
+        mixPtr(serving_.seat);
+        mixPtr(serving_.proposals);
+        mixPtr(serving_.window);
+        for (const auto *ring : serving_.rings) mixPtr(ring);
+        for (const auto &r : roots_) mixPtr(r->gpu_data_ptr());
+        mixPtr(b.embeddingSource);
+        if (b.headIsQ6K) { mixPtr(b.headQ6.payload); mixPtr(b.headQ6.scales); mixPtr(b.headQ6.mins); }
+        else { mixPtr(b.headPlane.codes); mixPtr(b.headPlane.scales); mixPtr(b.headActStorage.data()); }
+        mixPtr(b.markovW1);
+        mixPtr(b.markovW2Plane.codes);
+        mixPtr(b.markovW2Plane.scales);
+        mixPtr(b.confidenceWeight);
+        for (const auto &l : leases_) mixPtr(l->data());
+
         generation_ = workspace_->id();
-        program_.emplace(cuda::CUDADSparkMegakernelProgram::prepare(device(), b, generation_, stream));
+        struct PublishedMegaProgram
+        {
+            const void *bankPtr;
+            std::uint64_t sigLo;
+            std::uint64_t sigHi;
+            cuda::CUDADSparkMegakernelProgram program;
+        };
+        const PersistentWorkspacePublicationKey progKey{
+            .word0 = generation_,
+            .word1 = reinterpret_cast<std::uintptr_t>(owner_.get()),
+            .word2 = sigLo,
+            .word3 = sigHi};
+        const auto progPub = workspace_->getOrCreatePersistentPublication(layerBankName, progKey, 1,
+            [&](std::size_t slot) -> std::shared_ptr<void> {
+                verify(slot == 0u, "mega deviceLayerBank slot changed");
+                auto prepared = cuda::CUDADSparkMegakernelProgram::prepare(device(), b, generation_, stream);
+                return std::make_shared<PublishedMegaProgram>(
+                    PublishedMegaProgram{b.deviceLayerBank.data(), sigLo, sigHi, std::move(prepared)});
+            });
+        const auto pubProg = progPub ? std::static_pointer_cast<const PublishedMegaProgram>(progPub.publication) : nullptr;
+        verify(pubProg && pubProg->bankPtr == b.deviceLayerBank.data() &&
+            pubProg->sigLo == sigLo && pubProg->sigHi == sigHi,
+            "workspace already publishes a distinct retained DSpark megakernel binding for this request count");
+        program_.emplace(pubProg->program);
         stream_ = stream;
         return true;
     }
@@ -658,10 +722,20 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
     // Track 113: Single-launch persistent cooperative DSpark drafter for admitted single-GPU serving graphs.
     if (serving && !halves && !splitExperts && canAdmitSingleKernelManifest(m))
     {
+        const auto isAligned16 = [](const void *p) noexcept -> bool {
+            return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+        };
+        const auto &hwMap = ::llaminar2::cudaHardwareMetadata();
+        bool megaAdmitted = device.ordinal >= 0 &&
+            static_cast<std::size_t>(device.ordinal) < hwMap.size() &&
+            hwMap.at(device.ordinal).sm_major >= 8 &&
+            isAligned16(owner->global(G::HCHeadFn).tensor->gpu_data_ptr());
+
         const auto &embSource = m.global(G::TargetEmbedding).tensor;
         const auto *embBinding = target.optionalLayerForDevice(-1, embSource.name, device);
-        bool megaAdmitted = embBinding && embBinding->tensor && embBinding->tensor_owner &&
+        megaAdmitted = megaAdmitted && embBinding && embBinding->tensor && embBinding->tensor_owner &&
             embBinding->tensor_owner.get() == embBinding->tensor && embBinding->immutable &&
+            embBinding->identity.model_id == store.modelId() &&
             embBinding->identity.role == WeightRole::Embedding &&
             embBinding->tensor->shape() == embSource.dimensions &&
             embBinding->tensor->native_type() == ggufToTensorType(embSource.type);
@@ -669,21 +743,102 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         if (megaAdmitted && embSource.isQuantized())
         {
             embRef = store.preparedRefForBinding(embBinding->binding_id, device, PreparedWeightKind::PreparedEmbedding);
-            megaAdmitted = embRef.has_value();
+            const auto *h = embRef ? store.embeddingHandle(*embRef) : nullptr;
+            const auto vocab = static_cast<std::size_t>(g.vocab);
+            megaAdmitted = h && h->tensor == embBinding->tensor && h->device_id == device && h->weights &&
+                h->weights->device_id == device && h->weights->device_data &&
+                h->weights->vocab_offset == 0u && h->weights->vocab_size == vocab &&
+                h->weights->total_vocab == vocab && h->weights->d_model == m.hidden() &&
+                h->weights->layout == NativeEmbeddingLayout::forSource(embBinding->tensor->native_type(), vocab, m.hidden());
         }
-        if (megaAdmitted && head->tensor->native_type() == TensorType::Q6_K)
+        else if (megaAdmitted)
         {
-            DeviceNativeQuantisedMatrixDesc hd{};
+            megaAdmitted = embBinding->tensor->current_device() == device && embBinding->tensor->gpu_data_ptr() != nullptr;
+        }
+        if (megaAdmitted)
+        {
             auto *k = store.gemmKernel(*head->prepared);
-            megaAdmitted = k && k->inspectPreparedNativeQuantisedMatrixDesc(hd) && hd.valid() &&
-                hd.codebook_id == 8u && hd.n == g.vocab && hd.k == m.hidden() &&
-                (g.vocab % 256) == 0 && (reinterpret_cast<std::uintptr_t>(hd.payload) & 15u) == 0u;
+            if (head->tensor->native_type() == TensorType::Q6_K)
+            {
+                DeviceNativeQuantisedMatrixDesc hd{};
+                megaAdmitted = k && k->inspectPreparedNativeQuantisedMatrixDesc(hd) && hd.valid() &&
+                    hd.codebook_id == 8u && hd.n == g.vocab && hd.k == m.hidden() &&
+                    (g.vocab % 256) == 0 && isAligned16(hd.payload);
+                if (megaAdmitted)
+                {
+                    const auto d_meta = ::llaminar2::native_quantised_scale::metadataPlanes(hd);
+                    megaAdmitted = d_meta.coded() && d_meta.secondary && d_meta.code_bit_shift == 0u &&
+                        d_meta.superblock_phase == 0u && isAligned16(d_meta.primary) && isAligned16(d_meta.secondary);
+                }
+                if (megaAdmitted)
+                {
+                    try
+                    {
+                        const auto proj = ::llaminar2::cuda::prefill::prepareResidentBK64Projection(
+                            device, hd, static_cast<float *>(arena.getTensor(B::DSPARK_LOGITS)->gpu_data_ptr()));
+                        megaAdmitted = proj.orderedReducer != 0 && proj.serial.count > 0;
+                    }
+                    catch (...)
+                    {
+                        megaAdmitted = false;
+                    }
+                }
+            }
+            else
+            {
+                ContiguousFloatingPointWeightDescriptor hd{};
+                megaAdmitted = k && k->exportContiguousFloatingPointWeights(hd) && hd.valid() &&
+                    hd.type == TensorType::BF16 && hd.n == g.vocab && hd.k == m.hidden();
+            }
+        }
+        if (megaAdmitted)
+        {
+            ContiguousFloatingPointWeightDescriptor w2d{};
+            megaAdmitted = owner->globalGemm(G::MarkovOutput).exportContiguousFloatingPointWeights(w2d) &&
+                w2d.valid() && w2d.type == TensorType::BF16 && w2d.n == g.vocab && w2d.k == m.markovRank();
         }
         if (megaAdmitted)
         {
             constexpr auto kMXFP4 = ::llaminar2::native_quantised_formats::MXFP4.codebook_id;
+            const auto admitQ8 = [&](std::size_t layer, S role, float *dst, int n, int k) -> bool {
+                DeviceNativeQuantisedMatrixDesc d{};
+                if (!(owner->stageGemm(layer, role).inspectPreparedNativeQuantisedMatrixDesc(d) && d.valid() &&
+                    d.codebook_id == 19u && d.arithmeticPolicyCodebookId() == 19u &&
+                    d.n == n && d.k == k && (n % 64) == 0 && d.scales != nullptr &&
+                    isAligned16(d.payload) && isAligned16(d.scales)))
+                    return false;
+                try
+                {
+                    (void)::llaminar2::cuda::prefill::prepareResidentBK64Projection(device, d, dst);
+                    return true;
+                }
+                catch (...)
+                {
+                    return false;
+                }
+            };
+            auto *const qaDst = static_cast<float *>(arena.getTensor(B::DSPARK_QUERY_RANK)->gpu_data_ptr());
+            auto *const kvDst = static_cast<float *>(arena.getTensor(B::DSPARK_KV)->gpu_data_ptr());
+            auto *const qbDst = static_cast<float *>(arena.getTensor(B::DSPARK_QUERY)->gpu_data_ptr());
+            auto *const obDst = static_cast<float *>(arena.getTensor(B::DSPARK_OUT)->gpu_data_ptr());
+            auto *const sgDst = static_cast<float *>(arena.getTensor(B::DSPARK_SHARED_GATE)->gpu_data_ptr());
+            auto *const suDst = static_cast<float *>(arena.getTensor(B::DSPARK_SHARED_UP)->gpu_data_ptr());
+            auto *const sdDst = static_cast<float *>(arena.getTensor(B::DSPARK_SHARED)->gpu_data_ptr());
             for (std::size_t layer = 0; layer < m.stages() && megaAdmitted; ++layer)
             {
+                megaAdmitted = isAligned16(owner->stage(layer, S::AttentionOutputA).tensor->gpu_data_ptr()) &&
+                    isAligned16(owner->stage(layer, S::HCAttnFn).tensor->gpu_data_ptr()) &&
+                    isAligned16(owner->stage(layer, S::HCFFNFn).tensor->gpu_data_ptr()) &&
+                    isAligned16(owner->stage(layer, S::QueryANorm).tensor->gpu_data_ptr()) &&
+                    isAligned16(owner->stage(layer, S::KVNorm).tensor->gpu_data_ptr()) &&
+                    admitQ8(layer, S::QueryA, qaDst, g.queryRank, m.hidden()) &&
+                    admitQ8(layer, S::KV, kvDst, m.kvFormat().headDim, m.hidden()) &&
+                    admitQ8(layer, S::QueryB, qbDst, g.queryWidth, g.queryRank) &&
+                    admitQ8(layer, S::AttentionOutputB, obDst, m.hidden(), g.outputWidth) &&
+                    admitQ8(layer, S::SharedGate, sgDst, g.sharedWidth, m.hidden()) &&
+                    admitQ8(layer, S::SharedUp, suDst, g.sharedWidth, m.hidden()) &&
+                    admitQ8(layer, S::SharedDown, sdDst, m.hidden(), g.sharedWidth);
+                if (!megaAdmitted) break;
                 const auto tables = owner->inspectCUDAExpertDirectory(layer);
                 for (const auto &tbl : tables)
                     for (const auto &e : tbl)
@@ -699,15 +854,21 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
                 roots[i] = arena.getSharedTensor(kMegaBuffers[i]);
                 verify(roots[i] && !roots[i]->is_view() && roots[i]->gpu_data_ptr(), "mega missing activation root");
             }
-            ComputeGraph graph;
-            graph.addNode("dspark.draft.mega",
-                std::make_unique<DSparkMegaStage>(owner,
-                    MegaTargetEmbedding{embBinding->tensor_owner, owner->target_store_, embRef},
-                    MegaTargetHead{head->tensor_owner, owner->target_store_, *head->prepared},
-                    std::move(roots), proposals, static_cast<int>(stride), *serving),
-                device);
-            graph.setTerminalNode("dspark.draft.mega");
-            return graph;
+            if (!isAligned16(roots[M_Trunk]->gpu_data_ptr()) || !isAligned16(roots[M_Query]->gpu_data_ptr()) ||
+                !isAligned16(roots[M_KV]->gpu_data_ptr()) || !isAligned16(roots[M_Attn]->gpu_data_ptr()))
+                megaAdmitted = false;
+            if (megaAdmitted)
+            {
+                ComputeGraph graph;
+                graph.addNode("dspark.draft.mega",
+                    std::make_unique<DSparkMegaStage>(owner,
+                        MegaTargetEmbedding{embBinding->tensor_owner, owner->target_store_, embRef},
+                        MegaTargetHead{head->tensor_owner, owner->target_store_, *head->prepared},
+                        std::move(roots), proposals, static_cast<int>(stride), *serving),
+                    device);
+                graph.setTerminalNode("dspark.draft.mega");
+                return graph;
+            }
         }
     }
 #endif

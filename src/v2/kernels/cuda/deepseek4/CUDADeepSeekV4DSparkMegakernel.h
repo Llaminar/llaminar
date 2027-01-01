@@ -14,7 +14,6 @@
 #include "CUDADeepSeekV4DraftHead.h"
 #include "backends/DeviceId.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
-#include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/common/NativeEmbeddingLayout.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
@@ -112,7 +111,6 @@ struct CUDADSparkMegaBinding
     const void *embeddingSource = nullptr;
     TensorType embeddingType = TensorType::FP32;
     NativeEmbeddingLayout embeddingLayout{};
-    NativeEmbeddingIQTables embeddingTables{};
 
     // Per-layer descriptors (entries [0 .. stages-1] valid).
     CUDADSparkMegaLayerBinding layers[kDSparkMegaMaxStages]{};

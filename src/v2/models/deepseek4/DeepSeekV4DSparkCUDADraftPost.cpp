@@ -271,7 +271,6 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
     const auto desc = bank<DeviceNativeQuantisedMatrixDesc>(metadata, 3u*s.experts);
     const PersistentWorkspacePublicationKey key{.word0 = workspace_->id(),
         .word1 = reinterpret_cast<std::uintptr_t>(owner_.get()), .word2 = layer_, .word3 = s.experts};
-    struct PublishedDraftExperts { const void *ptr; bool uniformMXFP4; };
     const auto published = workspace_->getOrCreatePersistentPublication(metadata, key, 1, [&](std::size_t slot) -> std::shared_ptr<void> {
         require(slot == 0, "immutable expert descriptor slot changed");
         std::vector<DeviceNativeQuantisedMatrixDesc> entries;
@@ -296,9 +295,9 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
             }
         }
         TransferEngine::instance().initializeWorkspaceMetadata(*leases_.back(), std::as_bytes(std::span{entries}), stream);
-        return std::make_shared<PublishedDraftExperts>(PublishedDraftExperts{desc.data(), allMXFP4});
+        return std::make_shared<PublishedDSparkExpertDirectory>(PublishedDSparkExpertDirectory{desc.data(), allMXFP4});
     });
-    const auto pubDir = published ? std::static_pointer_cast<const PublishedDraftExperts>(published.publication) : nullptr;
+    const auto pubDir = published ? std::static_pointer_cast<const PublishedDSparkExpertDirectory>(published.publication) : nullptr;
     require(pubDir && pubDir->ptr == desc.data(),
         "workspace already publishes a foreign expert directory");
     const auto codes = s.dense ? bank<std::int8_t>(kDenseCodes, s.dense) : std::span<std::int8_t>{};

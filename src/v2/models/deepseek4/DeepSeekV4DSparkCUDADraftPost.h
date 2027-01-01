@@ -22,6 +22,13 @@ namespace llaminar2::deepseek4
 class DeepSeekV4DrafterManifest;
 class DeepSeekV4PreparedDrafter;
 
+/** @brief Shared persistent publication record for `"dspark_post_expert_triplets_<layer>"`. */
+struct PublishedDSparkExpertDirectory
+{
+    const void *ptr = nullptr;
+    bool uniformMXFP4 = false;
+};
+
 /** @brief Cold declarations and one exact native fixed-block post producer. */
 class DSparkCUDADraftPost final
 {
