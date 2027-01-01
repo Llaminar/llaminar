@@ -19,6 +19,7 @@
  */
 
 #include "backends/GPUDeviceProcessLifetime.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "utils/MPISessionOwner.h"
 #include <gtest/gtest.h>
 
@@ -183,7 +184,7 @@ namespace llaminar2
         TEST_F(Test__OrchestrationWiring, HeterogeneousStrategy_ProducesValidPlacement)
         {
             PlacementInput input;
-            input.architecture = "qwen2";
+            input.architecture = llaminar2::test::syntheticQwen2Arch();
             input.n_layers = 28;
             input.world_size = 1;
             input.preferred_strategy = "heterogeneous";
@@ -258,7 +259,7 @@ namespace llaminar2
         {
             // Test that CPU-only strategy produces CPUOnly plan
             PlacementInput input;
-            input.architecture = "qwen2";
+            input.architecture = llaminar2::test::syntheticQwen2Arch();
             input.n_layers = 28;
             input.world_size = 1;
             input.preferred_strategy = "cpu_only";

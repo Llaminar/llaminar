@@ -14,6 +14,7 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/ResolvedRankOrchestration.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/AutomaticOrchestrationCandidates.h"
 #include "execution/global/GlobalStageTPValidation.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
@@ -1237,10 +1238,10 @@ TEST(ResolvedRankOrchestration, MoEGlobalPipelineTPValidationUsesStageOwnersBefo
                     (stage == 0 ? "0-0" : "1-3")});
         }
         const auto requested = parse(args);
-        const auto model = test::MockModelContextBuilder().setArchitecture("qwen35").setBlockCount(4)
+        const auto model = test::MockModelContextBuilder().setArchitecture(llaminar2::test::syntheticDenseArch()).setBlockCount(4)
             .setEmbeddingLength(512).setHeadCount(32).setHeadCountKV(2)
             .setFeedForwardLength(1536).setVocabSize(320).build();
-        const auto invalid_model = test::MockModelContextBuilder().setArchitecture("qwen35").setBlockCount(4)
+        const auto invalid_model = test::MockModelContextBuilder().setArchitecture(llaminar2::test::syntheticDenseArch()).setBlockCount(4)
             .setEmbeddingLength(512).setHeadCount(32).setHeadCountKV(2)
             .setFeedForwardLength(0).setVocabSize(320).build();
         for (int rank = 0; rank != 2; ++rank)
@@ -1514,13 +1515,13 @@ TEST(ResolvedRankOrchestration, CPUPipelineStageRejectsForeignRankNUMAAndDuplica
 /** @test The actual global-stage validator authenticates every original CPU member before native birth. */
 TEST(ResolvedRankOrchestration, CPUPipelineStageOriginalTPValidationUsesDeclaredRanksAndModelGeometry)
 {
-    const auto model=test::MockModelContextBuilder().setArchitecture("qwen35").setBlockCount(4)
+    const auto model=test::MockModelContextBuilder().setArchitecture(llaminar2::test::syntheticDenseArch()).setBlockCount(4)
         .setEmbeddingLength(1920).setHeadCount(120).setHeadCountKV(120)
         .setFeedForwardLength(5760).setVocabSize(320).build();
-    const auto absent_ffn=test::MockModelContextBuilder().setArchitecture("qwen35").setBlockCount(4)
+    const auto absent_ffn=test::MockModelContextBuilder().setArchitecture(llaminar2::test::syntheticDenseArch()).setBlockCount(4)
         .setEmbeddingLength(1920).setHeadCount(120).setHeadCountKV(120)
         .setFeedForwardLength(0).setVocabSize(320).build();
-    const auto incompatible_heads=test::MockModelContextBuilder().setArchitecture("qwen35").setBlockCount(4)
+    const auto incompatible_heads=test::MockModelContextBuilder().setArchitecture(llaminar2::test::syntheticDenseArch()).setBlockCount(4)
         .setEmbeddingLength(1936).setHeadCount(121).setHeadCountKV(121)
         .setFeedForwardLength(5808).setVocabSize(320).build();
     for(const int count:{2,3,5,6,10,12}) {

@@ -554,8 +554,14 @@ TEST(OrchestrationCandidateAdmission, SingleGPUCUDAQwen4ExpServingAdmitsPagedPoo
  */
 TEST(OrchestrationCandidateAdmission, SingleCPUServingAdmitsPackedCPUPagedPool)
 {
-    test::PlanningGGUFFixture file(true, true);
+    test::Qwen4ExpPlanningGGUFFixture file(/*with_predictor=*/true);
     PlanningModelSource source(file.path());
+
+    auto observed = inventory(DeviceType::CPU);
+    observed.ranks[0].cpu.memory_bytes = 512ull << 30;
+    observed.ranks[0].cpu.free_memory_bytes = 480ull << 30;
+    observed.ranks[0].cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    observed.buildNodeAggregations();
 
     OrchestrationConfig request;
     request.model_path = source.path();
@@ -568,12 +574,13 @@ TEST(OrchestrationCandidateAdmission, SingleCPUServingAdmitsPackedCPUPagedPool)
     request.mtp.depth_policy.mode = MTPDepthPolicyMode::Dynamic;
     request.mtp.depth_policy.max_depth = 15;
     request.prefix_cache.enabled = true;
-    request.prefix_cache.ram_budget_bytes = 4ull << 30;
+    request.prefix_cache.ram_budget_bytes = 16ull << 30;
+    request.ngram_table_policy.storage = ImmutableRowStoragePreference::MemoryMapped;
     request.automatic_planning.only_backends = std::vector{DeviceType::CPU};
     request.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::SingleDevice};
 
     std::optional<AutomaticOrchestrationCandidate> proposal;
-    visitAutomaticOrchestrationCandidates(request, source.metadata(), inventory(DeviceType::CPU), [&](auto value) {
+    visitAutomaticOrchestrationCandidates(request, source.metadata(), observed, [&](auto value) {
         proposal = std::move(value);
     });
     ASSERT_TRUE(proposal.has_value());

@@ -11,7 +11,6 @@
 #include "ModelCapabilities.h"
 #include "../loaders/IModelLoader.h"
 #include "../utils/Tokenizer.h"
-#include "qwen/qwen35/Qwen35ChatTemplate.generated.h"
 #include <array>
 #include <cctype>
 #include <string_view>
@@ -23,8 +22,7 @@ namespace llaminar2
         /** @brief Distinct published generation laws, independent of weight layout. */
         enum class QwenGenerationProfile
         {
-            Instruct25Small, Instruct25, Qwen3, Qwen35Small, Qwen35,
-            Qwen36Dense, Qwen36MoE, Qwen38Dense, Qwen38FlashNext,
+            Qwen38FlashNext,
         };
 
         /** @brief Exact post-trained identity and its required GGUF architecture. */
@@ -36,34 +34,8 @@ namespace llaminar2
         };
 
         // Pinned primary-source references and independent numeric expectations
-        // live in Test__ModelGenerationPolicy. This inventory deliberately excludes
-        // Base, Coder, Math, 2507 and other separately trained revisions.
+        // live in Test__ModelGenerationPolicy.
         constexpr auto identities = std::to_array<ProfileIdentity>({
-            {"qwen2.5-0.5b-instruct", "qwen2", QwenGenerationProfile::Instruct25Small},
-            {"qwen2.5-1.5b-instruct", "qwen2", QwenGenerationProfile::Instruct25Small},
-            {"qwen2.5-3b-instruct", "qwen2", QwenGenerationProfile::Instruct25},
-            {"qwen2.5-7b-instruct", "qwen2", QwenGenerationProfile::Instruct25},
-            {"qwen2.5-14b-instruct", "qwen2", QwenGenerationProfile::Instruct25},
-            {"qwen2.5-32b-instruct", "qwen2", QwenGenerationProfile::Instruct25},
-            {"qwen2.5-72b-instruct", "qwen2", QwenGenerationProfile::Instruct25},
-            {"qwen3-0.6b", "qwen3", QwenGenerationProfile::Qwen3},
-            {"qwen3-1.7b", "qwen3", QwenGenerationProfile::Qwen3},
-            {"qwen3-4b", "qwen3", QwenGenerationProfile::Qwen3},
-            {"qwen3-8b", "qwen3", QwenGenerationProfile::Qwen3},
-            {"qwen3-14b", "qwen3", QwenGenerationProfile::Qwen3},
-            {"qwen3-32b", "qwen3", QwenGenerationProfile::Qwen3},
-            {"qwen3-30b-a3b", "qwen3moe", QwenGenerationProfile::Qwen3},
-            {"qwen3-235b-a22b", "qwen3moe", QwenGenerationProfile::Qwen3},
-            {"qwen3.5-0.8b", "qwen35", QwenGenerationProfile::Qwen35Small},
-            {"qwen3.5-2b", "qwen35", QwenGenerationProfile::Qwen35Small},
-            {"qwen3.5-4b", "qwen35", QwenGenerationProfile::Qwen35},
-            {"qwen3.5-9b", "qwen35", QwenGenerationProfile::Qwen35},
-            {"qwen3.5-27b", "qwen35", QwenGenerationProfile::Qwen35},
-            {"qwen3.5-35b-a3b", "qwen35moe", QwenGenerationProfile::Qwen35},
-            {"qwen3.5-122b-a10b", "qwen35moe", QwenGenerationProfile::Qwen35},
-            {"qwen3.6-27b", "qwen35", QwenGenerationProfile::Qwen36Dense},
-            {"qwen3.6-35b-a3b", "qwen35moe", QwenGenerationProfile::Qwen36MoE},
-            {"qwen3.8-27b", "qwen35", QwenGenerationProfile::Qwen38Dense},
             {"qwen3.8-flash-next", "qwen4exp", QwenGenerationProfile::Qwen38FlashNext},
             {"qwen4-35b-a3b", "qwen4exp", QwenGenerationProfile::Qwen38FlashNext},
         });
@@ -167,39 +139,8 @@ namespace llaminar2
             for (const auto &entry : identities)
             {
                 if (entry.architecture != architecture || entry.model != identity) continue;
-                // These exact revisions retain the maintained template's
-                // continuation fixes. Qwen3.8 owns new reasoning defaults in
-                // its GGUF template despite sharing the qwen35 graph layout.
-                if (entry.profile == QwenGenerationProfile::Qwen35Small ||
-                    entry.profile == QwenGenerationProfile::Qwen35 ||
-                    entry.profile == QwenGenerationProfile::Qwen36Dense ||
-                    entry.profile == QwenGenerationProfile::Qwen36MoE)
-                    result.template_source_ = TemplateSource::Qwen35Maintained;
                 switch (entry.profile)
                 {
-                case QwenGenerationProfile::Instruct25Small:
-                case QwenGenerationProfile::Instruct25:
-                    result.default_thinking_mode_ = ThinkingMode::Disabled;
-                    result.thinking_ = result.non_thinking_ = recommendation(
-                        0.7f, 0.8f, 0.0f,
-                        entry.profile == QwenGenerationProfile::Instruct25Small ? 1.1f : 1.05f);
-                    break;
-                case QwenGenerationProfile::Qwen3:
-                    result.thinking_ = recommendation(0.6f, 0.95f, 0.0f);
-                    result.non_thinking_ = recommendation(0.7f, 0.8f, 0.0f);
-                    break;
-                case QwenGenerationProfile::Qwen35Small:
-                    result.default_thinking_mode_ = ThinkingMode::Disabled;
-                    result.thinking_ = recommendation(1.0f, 0.95f, 1.5f);
-                    result.non_thinking_ = recommendation(1.0f, 1.0f, 2.0f);
-                    break;
-                case QwenGenerationProfile::Qwen35:
-                case QwenGenerationProfile::Qwen36MoE:
-                    result.thinking_ = recommendation(1.0f, 0.95f, 1.5f);
-                    result.non_thinking_ = recommendation(0.7f, 0.8f, 1.5f);
-                    break;
-                case QwenGenerationProfile::Qwen36Dense:
-                case QwenGenerationProfile::Qwen38Dense:
                 case QwenGenerationProfile::Qwen38FlashNext:
                     result.thinking_ = recommendation(1.0f, 0.95f, 0.0f);
                     result.non_thinking_ = recommendation(0.7f, 0.8f, 1.5f);
@@ -212,10 +153,7 @@ namespace llaminar2
     }
     void ModelGenerationPolicy::applyChatTemplate(ITokenizer &tokenizer) const
     {
-        if (template_source_ == TemplateSource::Qwen35Maintained)
-            tokenizer.setChatTemplate(ChatTemplate::create(
-                std::string(qwen35::kCommunityChatTemplate), "", ""));
-        else if (template_source_ == TemplateSource::DeepSeekV4Native)
+        if (template_source_ == TemplateSource::DeepSeekV4Native)
             tokenizer.setChatTemplate(ChatTemplate::create(ChatTemplateType::DEEPSEEK_V4));
         else if (template_source_ == TemplateSource::MistralV15Native)
             tokenizer.setChatTemplate(ChatTemplate::create(ChatTemplateType::MISTRAL_V15));

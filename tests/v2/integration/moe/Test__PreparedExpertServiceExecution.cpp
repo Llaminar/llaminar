@@ -13,6 +13,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceContextPool.h"
@@ -567,7 +568,7 @@ namespace llaminar2::test
                 .memory_bytes=total,.free_memory_bytes=free,
                 .compute_units=int(original->provenance().originalBirthKey()->compute_units)});
             ModelMemoryProfile profile;
-            profile.architecture="qwen35moe";profile.n_layers=1;profile.d_model=kWidth;
+            profile.architecture=llaminar2::test::syntheticMoEArch();profile.n_layers=1;profile.d_model=kWidth;
             profile.d_ff=kWidth;profile.n_heads=4;profile.n_kv_heads=2;profile.head_dim=64;
             profile.vocab_size=kWidth;profile.max_seq_len=8;
             profile.expert_count=kExperts;profile.expert_used_count=1;profile.expert_feed_forward_length=kWidth;

@@ -11,6 +11,7 @@
  * from the two boundary leaders and never priced on sender-only stages.
  */
 #include "../../fixtures/planning/RecordedHostServicePlanning.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
 #include "planning/RankMemoryPlanInputs.h"
@@ -70,7 +71,7 @@ namespace
             : ranks(stages.size()), configs(stages.size()), executions(stages.size()),
               policies(stages.size()), families(stages.size())
         {
-            model.architecture = "qwen35moe";
+            model.architecture = llaminar2::test::syntheticMoEArch();
             model.n_layers = std::accumulate(stages.begin(), stages.end(), 0,
                 [](int sum, const auto &stage) { return sum + stage.layers; });
             model.d_model = model.expert_feed_forward_length = 256;

@@ -41,7 +41,7 @@
 #include "execution/moe/MoEOverlayResidencyAuthority.h"
 #include "execution/moe/MoERebalanceController.h"
 #include "interfaces/IWorkspaceConsumer.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "models/qwen35/Qwen35Graph.h"
 #include "execution/prefix_cache/DiskPrefixStorageBackend.h"
 #include "execution/prefix_cache/RamPrefixStorageBackend.h"

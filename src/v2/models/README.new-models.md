@@ -143,7 +143,7 @@ StageSpec{
 };
 ```
 
-**If your architecture is very similar to an existing one**, reuse its buffer names and buffer specs. For example, Qwen3Schema.h imports `Qwen2Schema.h` to reuse `BufferNames::*`:
+**If your architecture is very similar to an existing one**, reuse its buffer names and buffer specs. For example, `Qwen35Schema.h` imports `Qwen2Schema.h` to reuse `BufferNames::*`:
 
 ```cpp
 #include "../qwen/Qwen2Schema.h" // Reuse Qwen2 buffer names
@@ -430,7 +430,7 @@ Create `tests/v2/integration/parity/<arch>/<Arch>ParityTestBase.h`:
 
 ```cpp
 #pragma once
-#include "../qwen2/Qwen2ParityTestBase.h"
+#include "../ConfigDrivenParityTestBase.h"
 #include "models/<arch>/<Arch>Schema.h"
 
 namespace llaminar2::test::parity::<arch> {

@@ -164,20 +164,26 @@ std::map<std::string, std::size_t> resolvedBufferBytes(const GraphSchema &schema
 TEST(ModelGraphDecouplingBaseline, RegistriesResolveAllBuiltinModels)
 {
     registerBuiltinModels();
-    for (const char *arch : {"qwen2", "Qwen2", "qwen3", "Qwen3", "qwen35", "Qwen35",
-                             "qwen35moe", "Qwen35Moe", "qwen4exp", "deepseek4", "nemochonk"})
+    for (const char *arch : {"qwen4exp", "Qwen4Exp", "deepseek4", "DeepSeek4", "nemochonk", "NemoChonk"})
     {
         auto cfg_builder = createGraphConfigBuilder(arch);
         ASSERT_NE(cfg_builder, nullptr) << "Missing config builder for " << arch;
     }
     EXPECT_EQ(createGraphConfigBuilder("unknown_architecture"), nullptr);
 
-    for (const char *arch : {"qwen2", "qwen3", "qwen35", "qwen35moe", "qwen4exp", "deepseek4", "nemochonk"})
+    for (const char *arch : {"qwen4exp", "deepseek4", "nemochonk"})
     {
         EXPECT_TRUE(GraphBuilderRegistry::isSupported(arch)) << "Missing GraphBuilder for " << arch;
         EXPECT_TRUE(SchemaFactoryRegistry::isSupported(arch)) << "Missing SchemaFactory for " << arch;
         auto factory = SchemaFactoryRegistry::getFactory(arch);
         ASSERT_NE(factory, nullptr) << "SchemaFactory getFactory failed for " << arch;
+    }
+
+    for (const char *retired : {"qwen2", "qwen3", "qwen35", "qwen35moe"})
+    {
+        EXPECT_EQ(createGraphConfigBuilder(retired), nullptr) << "Retired config builder still registered: " << retired;
+        EXPECT_FALSE(GraphBuilderRegistry::isSupported(retired)) << "Retired GraphBuilder still registered: " << retired;
+        EXPECT_FALSE(SchemaFactoryRegistry::isSupported(retired)) << "Retired SchemaFactory still registered: " << retired;
     }
 }
 

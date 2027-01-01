@@ -7,6 +7,7 @@
  * fields must not become a usable catalog. No test here opens a device.
  */
 #include "../../utils/ScopedGDNProjectionArithmetic.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/PlanningKernelServiceCatalog.h"
 #include "planning/RankHardwareOwnership.h"
 #include "planning/PlanningWeightServiceModel.h"
@@ -2439,7 +2440,7 @@ TEST(PlanningWeightServiceModel, GDNHalfOperandsKeepSeparateServiceFamilies)
     PlanningGGUFFixture file(false, false, GGUFTensorType::F16, 256, GGUFTensorType::F16);
     PlanningModelSource source(file.path());
     auto profile = source.metadata().memoryProfile();
-    profile.architecture = "qwen35moe";
+    profile.architecture = "qwen4exp";
     struct Restore {
         GDNProjectionArithmetic previous = debugEnv().gemm.gdn_projection_arithmetic;
         ~Restore() { mutableDebugEnv().gemm.gdn_projection_arithmetic = previous; }
@@ -3736,18 +3737,35 @@ TEST(PlanningRequestCostModel, Track86MultiTierTensorShardedAndReplicatedSkewedP
  */
 TEST(PlanningRequestCostModel, BatchedServingCostModelAmortizesWeightsScalesPerSeatStateAndOptimalDynamicMTP)
 {
-    const auto cluster = requestInventory(false);
+    auto cluster = requestInventory(false);
+    for (auto &rank : cluster.ranks)
+    {
+        rank.cpu_memory_bytes = rank.cpu.memory_bytes = rank.cpu.free_memory_bytes = 1ull << 40;
+        for (auto &socket : rank.cpu_socket_info)
+            socket.memory_bytes = socket.available_memory_bytes = 1ull << 40;
+        for (auto &gpu : rank.gpus)
+        {
+            gpu.memory_bytes = gpu.free_memory_bytes = 1ull << 40;
+            if (gpu.type == DeviceType::CUDA)
+            {
+                gpu.compute_capability_major = 8;
+                gpu.compute_capability_minor = 9;
+                gpu.native_isa = "sm_89";
+            }
+        }
+    }
+    cluster.buildNodeAggregations();
     const OrchestrationCandidateMemoryPolicy mem_policy{
         .prefill_bucket_rows = {64},
         .minimum_prefill_sequence_rows = 1,
         .maximum_cached_prefill_buckets = 8,
+        .retained_host_services = planningHostServiceBudgets(cluster.world_size),
         .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform(),
     };
 
     // Part A: Single-GPU CUDA paged serving (seats=8) vs non-serving serial (seats=1).
     {
-        PlanningGGUFFixture file(true, false, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
-            PlanningGGUFFixture::Geometry::FullAttentionGraph, 2, 8);
+        Qwen4ExpPlanningGGUFFixture file(/*with_predictor=*/false);
         PlanningModelSource source(file.path());
         const PlanningRequestCostModel costs(source.metadata(), cluster,
             requestWeights(source, cluster), requestArithmetic(cluster),
@@ -3815,8 +3833,7 @@ TEST(PlanningRequestCostModel, BatchedServingCostModelAmortizesWeightsScalesPerS
 
     // Part B: Packed CPU serving with MTP + Track 112 optimal batched dynamic MTP (including k=0 gating).
     {
-        PlanningGGUFFixture file(true, true, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
-            PlanningGGUFFixture::Geometry::FullAttentionGraph, 2, 8);
+        Qwen4ExpPlanningGGUFFixture file(/*with_predictor=*/true);
         PlanningModelSource source(file.path());
         const PlanningRequestCostModel costs(source.metadata(), cluster,
             requestWeights(source, cluster), requestArithmetic(cluster),
@@ -3831,7 +3848,7 @@ TEST(PlanningRequestCostModel, BatchedServingCostModelAmortizesWeightsScalesPerS
             cfg.parallel = 8;
             cfg.batch_size = 8;
             cfg.prefix_cache.enabled = true;
-            cfg.prefix_cache.ram_budget_bytes = 4ull << 30;
+            cfg.prefix_cache.ram_budget_bytes = 32ull << 30;
             cfg.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
             cfg.mtp.enabled = true;
             cfg.mtp.graph_capacity_draft_tokens = 7;

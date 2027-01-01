@@ -38,7 +38,7 @@ Missing GPU tuning records are not missing hardware support: NativeQuantised dis
 
 ### Persistent Megakernel Architecture (Prefill and Decode)
 
-**Persistent cooperative per-layer megakernels are Llaminar's general kernel architecture for both prefill and decode.** All new kernel development must use this architecture rather than introducing new fragmented per-op kernel chains. Legacy fragmented paths will be migrated to persistent megakernels as able and retired completely once their replacement clears correctness and economy gates.
+**Persistent cooperative per-layer megakernels are Llaminar's sole production GPU kernel architecture for both prefill and decode.** All new kernel development must use this architecture rather than introducing fragmented per-op kernel chains. Legacy non-megakernel model registrations (`qwen2`, `qwen3`, `qwen35`, `qwen35moe`), dead legacy orchestrators, and fragmented GPU compute-node exemptions (`LegacyFragmentedModelCeiling1024`) are retired; every GPU model graph unconditionally enforces the Layer-2 persistent megakernel per-layer compute-node budget.
 
 Each layer collapses participant-local compute between mandatory graph boundaries (cross-device collectives, standalone attention/KV-cache stages, or declared heterogeneous boundaries) into resident cooperative launches sharing an arena-owned overlaid scratch bank to eliminate inter-op launch overhead and intermediate global-memory round-trips:
 

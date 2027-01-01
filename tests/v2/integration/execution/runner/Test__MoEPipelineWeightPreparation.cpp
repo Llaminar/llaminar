@@ -31,7 +31,6 @@
  */
 #include "../../../utils/PlanningGGUFFixture.h"
 #include "../../../utils/ObservedISAPipelinePlacement.h"
-#include "../../parity/qwen35moe/Qwen35MoEParityEconomics.h"
 #include "../../../utils/ServingGGUFFixturePayload.h"
 #include "PipelineGenerationTestSupport.h"
 #include "../../../fixtures/backends/PreparedNativeLookupFixture.h"
@@ -376,7 +375,30 @@ namespace
             config.planning_mode = OrchestrationPlanningMode::Apply;
             config.execution_rank_selection = execution.selection;
             config.routed_expert_owner_order = test.owner_order;
-            config.moe_rebalance = parity::qwen35moe::qwen35MoEDynamicParityEconomics();
+            config.moe_rebalance = []() {
+                MoERebalanceRuntimeConfig rebalance;
+                rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
+                rebalance.window_size = 1;
+                rebalance.max_window_size = 1;
+                rebalance.window_growth_factor = 1.0f;
+                rebalance.dynamic_imbalance_threshold_per_mille = 1000;
+                rebalance.dynamic_min_improvement_per_mille = 0;
+                rebalance.dynamic_max_swaps_per_layer = 20;
+                rebalance.dynamic_max_plan_entries_per_wave = 20;
+                rebalance.dynamic_min_window_activations = 0;
+                rebalance.device_min_load_spread_improvement = 0;
+                rebalance.device_min_load_spread_improvement_divisor = 0;
+                rebalance.device_min_wave_spread_improvement_per_payload_slot = 0;
+                rebalance.device_min_foreign_rows_per_critical_path_payload_slot = 0;
+                rebalance.device_min_router_spread_improvement_per_payload_slot = 0;
+                rebalance.device_max_post_wave_load_spread_per_mille = 1000;
+                rebalance.device_maintenance_slack_tokens = 0;
+                rebalance.device_min_maintenance_period_tokens = 1;
+                rebalance.device_initial_maintenance_period_tokens = 1;
+                rebalance.migration_payoff_horizon_tokens = 65'536;
+                rebalance.release_raw_expert_weights = false;
+                return rebalance;
+            }();
             config.moe_rebalance.mode = test.movement;
             // Preserve a complete depth3 predictor+verifier between recurring
             // maintenance boundaries, including the fixed1 retained3 control.

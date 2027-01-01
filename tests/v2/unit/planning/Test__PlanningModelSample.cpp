@@ -524,7 +524,7 @@ TEST(PlanningModelSample, GDNOperandArithmeticIsSealedInSampleIdentity)
     const auto original = PlanningMatrixSamplePlan::resolve(source,
         {"blk.0.ssm_alpha.weight", PlanningMatrixRows{3, 8}});
     auto wire = nlohmann::json::parse(original.serialize());
-    wire["architecture"] = "qwen35moe";
+    wire["architecture"] = "qwen4exp";
     const auto decode = [](const auto &value) {
         const auto text = value.dump();
         return PlanningMatrixSamplePlan::deserialize(std::vector<uint8_t>(text.begin(), text.end()));
@@ -552,7 +552,7 @@ TEST(PlanningModelSample, GDNOperandArithmeticIsSealedInSampleIdentity)
     PlanningModelSource controls_source(controls.path());
     auto selective_wire = nlohmann::json::parse(PlanningMatrixSamplePlan::resolve(controls_source,
         {"blk.0.ssm_alpha.weight", PlanningMatrixRows{3, 8}}).serialize());
-    selective_wire["architecture"] = "qwen35moe";
+    selective_wire["architecture"] = "qwen4exp";
     selective_wire["gdn_arithmetic"] = "fp16_alpha_beta";
     const auto selective = decode(selective_wire);
     EXPECT_EQ(selective.executionType(), TensorType::FP16);
@@ -567,10 +567,8 @@ TEST(PlanningModelSample, GDNOperandArithmeticIsSealedInSampleIdentity)
     EXPECT_NE(moe_only.serialize(), selective.serialize());
     EXPECT_EQ(decode(nlohmann::json::parse(moe_only.serialize())).serialize(), moe_only.serialize());
     selective_wire["architecture"] = "qwen35";
-    const auto dense_native = decode(selective_wire);
-    EXPECT_EQ(dense_native.executionType(), TensorType::FP32);
-    EXPECT_EQ(dense_native.operandPrecision(), FloatingActivationOperandPrecision::Native);
-    selective_wire["architecture"] = "qwen35moe";
+    EXPECT_THROW(decode(selective_wire), std::invalid_argument);
+    selective_wire["architecture"] = "qwen4exp";
     selective_wire["matrix"]["name"] = "blk.0.attn_qkv.weight";
     const auto wide = decode(selective_wire);
     EXPECT_EQ(wide.executionType(), TensorType::FP32);
@@ -593,7 +591,7 @@ TEST(PlanningModelSample, QFNRouterDefaultIsResolvedBeforeWirePublication)
     test::PlanningGGUFFixture other_fixture(true);
     PlanningModelSource qfn(qfn_fixture.path()), other(other_fixture.path());
     ASSERT_EQ(qfn.metadata().memoryProfile().architecture, "qwen4exp");
-    ASSERT_EQ(other.metadata().memoryProfile().architecture, "qwen35moe");
+    ASSERT_EQ(other.metadata().memoryProfile().architecture, test::kTestSyntheticMoEArch);
     const PlanningModelSampleRequest request{"blk.0.ffn_gate_inp.weight", PlanningWholeMatrix{}};
     mutableDebugEnv().gemm.moe_router_arithmetic = MoERouterArithmetic::ModelDefault;
     const auto default_qfn = PlanningMatrixSamplePlan::resolve(qfn, request);

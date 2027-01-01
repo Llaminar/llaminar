@@ -1,4 +1,5 @@
 #include "../../utils/ScopedGDNProjectionArithmetic.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include <cstddef>
 #include <gtest/gtest.h>
 #include "planning/WeightMemoryEstimator.h"
@@ -43,7 +44,7 @@ namespace
     ModelMemoryProfile createSimpleProfile()
     {
         ModelMemoryProfile p;
-        p.architecture = "qwen2";
+        p.architecture = llaminar2::test::syntheticQwen2Arch();
         p.n_layers = 2;
         p.d_model = 896;
         p.d_ff = 4864;
@@ -107,7 +108,7 @@ namespace
     ModelMemoryProfile createMoEResidencyProfile()
     {
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35moe";
+        profile.architecture = llaminar2::test::syntheticMoEArch();
         profile.n_layers = 2;
         profile.d_model = 32;
         profile.d_ff = 64;
@@ -280,7 +281,7 @@ namespace
 TEST(Test__WeightMemoryEstimator, ExactInputAndOutputAxesAllFormatsTP1Through8)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 1;
     profile.n_heads = 16;
     profile.n_kv_heads = 8;
@@ -351,7 +352,7 @@ TEST(Test__WeightMemoryEstimator, ExactInputAndOutputAxesAllFormatsTP1Through8)
 TEST(Test__WeightMemoryEstimator, ShardGeometryMatchesProductionSlicerGQAAndUnevenAssignments)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_heads = 14;
     profile.n_kv_heads = 2;
     profile.head_dim = 64;
@@ -383,7 +384,7 @@ TEST(Test__WeightMemoryEstimator, ShardGeometryMatchesProductionSlicerGQAAndUnev
 TEST(Test__WeightMemoryEstimator, ShardGeometryMatchesProductionFusedGDN)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_heads = 16;
     profile.n_kv_heads = 8;
     profile.head_dim = 64;
@@ -512,7 +513,7 @@ TEST(MoEExpertProjectionOwnership, AllFormatsRetainExactIndependentProjectionGeo
 {
     using Ownership = llaminar2::MoEExpertProjectionOwnership;
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.n_layers = 1;
     profile.d_model = 2048;
     profile.expert_feed_forward_length = 512;
@@ -609,7 +610,7 @@ TEST(Test__WeightMemoryEstimator, ShardGeometryRejectsInvalidIdentityAndPreserve
 {
     auto profile = createSimpleProfile();
     TensorSizeInfo vector{"blk.0.ssm_dt.bias", 64, "F32", 16, 16, 0};
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_heads = 16;
     const auto slice = WeightShardGeometryResolver(profile, DeviceId::cpu(), 1, 2).resolve(vector);
     EXPECT_EQ(slice.elements(), 8);
@@ -635,7 +636,7 @@ TEST(Test__WeightMemoryEstimator, ShardGeometryRejectsInvalidIdentityAndPreserve
 TEST(Test__WeightMemoryEstimator, ShardGeometryUsesOverflowSafeAxisCoordinates)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_heads = 8;
     const size_t rows = std::numeric_limits<size_t>::max() / 32;
     const TensorSizeInfo tensor{"blk.0.attn_q.weight", 0, "F32", rows * 32, 32, 0};
@@ -737,7 +738,7 @@ TEST(Test__WeightMemoryEstimator, GPUPackedBytesPerWeight_UsesNativeQuantisedFor
 TEST(Test__WeightMemoryEstimator, SingleDevice_IQProfileUsesCompactGPUPacking)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen3";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 1;
 
     auto addTensor = [&](const std::string &name, const std::string &quant_type,
@@ -863,7 +864,7 @@ TEST(Test__WeightMemoryEstimator, CUDANeverAdmitsMoreThanTheGGUFStoresForAnyForm
         {
             SCOPED_TRACE(format.quant_type + " " + shape.name);
             ModelMemoryProfile profile;
-            profile.architecture = "qwen35moe";
+            profile.architecture = llaminar2::test::syntheticMoEArch();
             profile.n_layers = 1;
             profile.d_model = 4096;
             profile.expert_count = static_cast<int>(shape.instances);
@@ -905,7 +906,7 @@ TEST(Test__WeightMemoryEstimator, CodedInputSliceCoversAShiftedSuperblockOrigin)
     ASSERT_GT(shifted, aligned) << "a phase-1 slice spans one more superblock per row";
 
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 1;
     profile.d_model = 4096;
     profile.d_ff = 1024;
@@ -920,7 +921,7 @@ TEST(Test__WeightMemoryEstimator, CodedInputSliceCoversAShiftedSuperblockOrigin)
 TEST(Test__WeightMemoryEstimator, SingleDevice_Q4KUsesCompactGPUPacking)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen3";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 1;
 
     TensorSizeInfo q4k_tensor;
@@ -949,7 +950,7 @@ TEST(Test__WeightMemoryEstimator, SingleDevice_Q4KUsesCompactGPUPacking)
 TEST(Test__WeightMemoryEstimator, QuantizedEmbeddingUsesOriginalNativeBytes)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 1;
     profile.d_model = 64;
 
@@ -989,7 +990,7 @@ TEST(Test__WeightMemoryEstimator, QuantizedEmbeddingUsesOriginalNativeBytes)
 TEST(Test__WeightMemoryEstimator, ExplicitLMHeadPreventsSyntheticTiedCopy)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 1;
     profile.d_model = 64;
 
@@ -1033,7 +1034,7 @@ TEST(Test__WeightMemoryEstimator, NativeEmbeddingComponentsCoverEveryVocabularyS
         for (const DeviceType backend : {DeviceType::CUDA, DeviceType::ROCm})
         {
             ModelMemoryProfile profile;
-            profile.architecture = "qwen35";
+            profile.architecture = llaminar2::test::syntheticDenseArch();
             profile.n_layers = 1;
             profile.d_model = 64;
             profile.vocab_size = 1003;
@@ -1077,7 +1078,7 @@ TEST(Test__WeightMemoryEstimator,
      TensorParallelVocabularyViewsAreExactThroughDegreeEight)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 1;
     profile.d_model = 64;
     profile.vocab_size = 248323;
@@ -1179,7 +1180,7 @@ TEST(Test__WeightMemoryEstimator,
 {
     const test::ScopedGDNProjectionArithmetic arithmetic(GDNProjectionArithmetic::Native);
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 1;
     profile.d_model = 64;
     profile.d_ff = 256;
@@ -1269,7 +1270,7 @@ TEST(Test__WeightMemoryEstimator,
 {
     const test::ScopedGDNProjectionArithmetic arithmetic(GDNProjectionArithmetic::Native);
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 1;
     profile.d_model = 1024;
     profile.d_ff = 1792;
@@ -1334,7 +1335,7 @@ TEST(Test__WeightMemoryEstimator,
         ASSERT_TRUE(source);
 
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35moe";
+        profile.architecture = llaminar2::test::syntheticMoEArch();
         profile.n_layers = 1;
         TensorSizeInfo tensor;
         tensor.name = "blk.0.ffn_gate_inp_shexp.weight";
@@ -1373,7 +1374,7 @@ TEST(Test__WeightMemoryEstimator,
      RankLocalTPAssignmentPricesReplicatedGQAKVHeads)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 1;
     profile.d_model = 896;
     profile.d_ff = 4864;

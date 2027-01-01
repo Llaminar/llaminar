@@ -12,16 +12,6 @@
 
 #include "ModelRegistrations.h"
 #include "GraphConfigBuilderRegistry.h"
-#include "qwen/QwenStandardGraph.h"
-#include "qwen/QwenStandardGraphConfigBuilder.h"
-#include "qwen/Qwen2Schema.h"
-#include "qwen3/Qwen3Schema.h"
-#include "qwen35/Qwen35Graph.h"
-#include "qwen35/Qwen35GraphConfigBuilder.h"
-#include "qwen35/Qwen35Schema.h"
-#include "qwen35moe/Qwen35MoEGraph.h"
-#include "qwen35moe/Qwen35MoEGraphConfigBuilder.h"
-#include "qwen35moe/Qwen35MoESchema.h"
 #include "qwen4exp/Qwen4ExpGraph.h"
 #include "qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "qwen4exp/Qwen4ExpSchema.h"
@@ -45,8 +35,6 @@ namespace llaminar2
         // =================================================================
         // DeepSeek-V4 (Sinkhorn hyper-connections + compressed sparse MQA + sqrt-softplus MoE)
         // =================================================================
-        // Routed MoE layers lower through the inherited Qwen35MoEGraph FFN
-        // builder, so CUDA admission prices the same arrival declaration.
         GraphBuilderRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
                                               [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
                                               {
@@ -60,67 +48,8 @@ namespace llaminar2
                                                     { return std::make_unique<DeepSeekV4GraphConfigBuilder>(); });
 
         // =================================================================
-        // Qwen2 (also serves Qwen3 which reuses QwenStandardGraph)
+        // Qwen4Exp / Flash Next (persistent GDN + QSA + PLE + routed MoE megakernels)
         // =================================================================
-        GraphBuilderRegistry::registerFactory("qwen2",
-                                              [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
-                                              {
-                                                  return std::make_shared<QwenStandardGraph>(cfg, std::move(mpi));
-                                              });
-
-        GraphBuilderRegistry::registerFactory("qwen3",
-                                              [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
-                                              {
-                                                  return std::make_shared<QwenStandardGraph>(cfg, std::move(mpi));
-                                              });
-
-        SchemaFactoryRegistry::registerFactory("qwen2",
-                                               []()
-                                               { return std::make_unique<Qwen2SchemaFactory>(); });
-
-        SchemaFactoryRegistry::registerFactory("qwen3",
-                                               []()
-                                               { return std::make_unique<Qwen3SchemaFactory>(); });
-
-        GraphConfigBuilderRegistry::registerFactory("qwen2",
-                                                    []()
-                                                    { return std::make_unique<QwenStandardGraphConfigBuilder>(); });
-        GraphConfigBuilderRegistry::registerFactory("qwen3",
-                                                    []()
-                                                    { return std::make_unique<QwenStandardGraphConfigBuilder>(); });
-
-        // =================================================================
-        // Qwen3.5 Dense (hybrid GDN + Full Attention)
-        // =================================================================
-        GraphBuilderRegistry::registerFactory("qwen35",
-                                              [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
-                                              {
-                                                  return std::make_shared<Qwen35Graph>(cfg, std::move(mpi));
-                                              });
-
-        SchemaFactoryRegistry::registerFactory("qwen35",
-                                               []()
-                                               { return std::make_unique<Qwen35SchemaFactory>(); });
-        GraphConfigBuilderRegistry::registerFactory("qwen35",
-                                                    []()
-                                                    { return std::make_unique<Qwen35GraphConfigBuilder>(); });
-
-        // =================================================================
-        // Qwen3.5 MoE (hybrid GDN + Full Attention + Mixture of Experts)
-        // =================================================================
-        GraphBuilderRegistry::registerFactory("qwen35moe",
-                                              [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
-                                              {
-                                                  return std::make_shared<Qwen35MoEGraph>(cfg, std::move(mpi));
-                                              }, &DeviceMoEArrivalForwardDeclaration::declare);
-
-        SchemaFactoryRegistry::registerFactory("qwen35moe",
-                                               []()
-                                               { return std::make_unique<Qwen35MoESchemaFactory>(); });
-        GraphConfigBuilderRegistry::registerFactory("qwen35moe",
-                                                    []()
-                                                    { return std::make_unique<Qwen35MoEGraphConfigBuilder>(); });
-
         GraphBuilderRegistry::registerFactory("qwen4exp",
             [](const GraphConfig &config,std::shared_ptr<IMPIContext> mpi)
             { return std::make_shared<Qwen4ExpGraph>(config,std::move(mpi)); },

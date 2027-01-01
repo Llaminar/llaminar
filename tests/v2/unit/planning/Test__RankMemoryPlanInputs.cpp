@@ -12,6 +12,7 @@
  * projection aggregates their storage into the single rank-local host allocator.
  */
 #include "planning/RankMemoryPlanInputs.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "planning/MemoryPlanner.h"
 #include "execution/global_pp/GlobalPPTopology.h"
@@ -73,7 +74,7 @@ namespace
         /** @brief Construct realistic GQA geometry without allocating its weights. */
         Fixture(DeviceType backend, int degree)
         {
-            model.architecture = "qwen2";
+            model.architecture = llaminar2::test::syntheticQwen2Arch();
             model.n_layers = 4;
             model.d_model = 512;
             model.d_ff = 1536;

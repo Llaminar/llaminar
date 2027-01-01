@@ -25,7 +25,7 @@
 #include "tensors/TensorVerification.h"
 #include "utils/DebugEnv.h"
 #include "utils/OpenMPUtils.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "tensors/Tensors.h"

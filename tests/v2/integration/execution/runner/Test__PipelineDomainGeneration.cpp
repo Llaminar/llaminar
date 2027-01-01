@@ -31,6 +31,7 @@
  * by this captured cross-vendor fixture.
  */
 #include "PipelineGenerationTestSupport.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "../../../utils/ObservedISAPipelinePlacement.h"
 #include "backends/NativeContextPreparation.h"
 #include "execution/mtp/DeviceGenerationExecutionPolicy.h"
@@ -311,7 +312,7 @@ protected:
             }
         }
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35";
+        profile.architecture = llaminar2::test::syntheticDenseArch();
         profile.n_layers = test.stage_count + (test.usesMTP() ? 1 : 0);
         profile.mtp_layer_count = test.usesMTP() ? 1 : 0;
         profile.d_model = profile.head_dim = profile.vocab_size = 32;
@@ -450,7 +451,7 @@ protected:
         global.mpi_ctx = mpi.get();
         global.original_mpi_ctx = mpi;
         global.vocab_size = global.d_model = 32;
-        global.architecture_name = "qwen35";
+        global.architecture_name = llaminar2::test::syntheticDenseArch();
         const auto local_plan = GlobalPPRankPlanBuilder::build(global.topology, mpi->rank());
         const auto local_actions = local_plan.executeStages();
         ASSERT_EQ(local_actions.size(), local_domains.size());

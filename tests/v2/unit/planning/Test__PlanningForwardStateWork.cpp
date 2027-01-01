@@ -8,6 +8,7 @@
  * TP, hybrid layer mapping and expert-only roles keep their distinct semantics.
  */
 #include "planning/PlanningForwardStateWork.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/MemoryPlanner.h"
 #include "utils/CPUFeatures.h"
@@ -23,7 +24,7 @@ namespace
     PlanningModelMetadata model(bool hybrid = false)
     {
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35";
+        profile.architecture = llaminar2::test::syntheticDenseArch();
         profile.n_layers = 5;
         profile.mtp_layer_count = 1;
         profile.n_heads = 32;
@@ -280,7 +281,7 @@ TEST(PlanningForwardStateWork, SparseAttentionLayersBoundPairsAndKVReadsBySelect
     };
 
     ModelMemoryProfile dense_profile = make_base_profile();
-    dense_profile.architecture = "qwen35";
+    dense_profile.architecture = llaminar2::test::syntheticDenseArch();
     dense_profile.full_attention_interval = 2; // Layers 0, 2 are GDN; layers 1, 3 are dense attention.
     const PlanningModelMetadata dense_meta(std::move(dense_profile), 4);
 

@@ -19,6 +19,7 @@
 #include "planning/PhysicalMemoryCapacityExhausted.h"
 #include "config/OrchestrationConfigDocument.h"
 #include "../../utils/PlanningGGUFFixture.h"
+#include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -1338,9 +1339,13 @@ TEST(AutomaticOrchestrationPlanner, Track87NoiseRobustFrontierInvarianceAndZeroJ
  */
 TEST(AutomaticOrchestrationPlanner, StartupSearchPropagatesServingConcurrencyToWorkload)
 {
-    test::PlanningGGUFFixture file;
+    test::Qwen4ExpPlanningGGUFFixture file;
     PlanningModelSource source(file.path());
-    const auto observed = inventory(DeviceType::CUDA);
+    auto observed = inventory(DeviceType::CUDA);
+    observed.ranks[0].cpu.memory_bytes = observed.ranks[0].cpu.free_memory_bytes = 256ull << 30;
+    observed.ranks[0].gpus[0].memory_bytes = observed.ranks[0].gpus[0].free_memory_bytes = 256ull << 30;
+    observed.ranks[0].gpus[1].memory_bytes = observed.ranks[0].gpus[1].free_memory_bytes = 192ull << 30;
+    observed.buildNodeAggregations();
 
     const auto runWith = [&](OrchestrationConfig config, int expected_concurrency) {
         int seen_prep_concurrency = 0;
@@ -1369,6 +1374,7 @@ TEST(AutomaticOrchestrationPlanner, StartupSearchPropagatesServingConcurrencyToW
     serve_cfg.batch_size = 4;
     serve_cfg.max_seq_len = 256;
     serve_cfg.prefill_max_bucket_size = 64;
+    serve_cfg.ngram_table_policy.storage = ImmutableRowStoragePreference::MemoryMapped;
     runWith(serve_cfg, 4);
 
     serve_cfg.automatic_planning.workload = OrchestrationPlanningWorkload(64, 32);
@@ -1378,5 +1384,6 @@ TEST(AutomaticOrchestrationPlanner, StartupSearchPropagatesServingConcurrencyToW
     auto run_cfg = request(source, DeviceType::CUDA);
     run_cfg.max_seq_len = 256;
     run_cfg.prefill_max_bucket_size = 64;
+    run_cfg.ngram_table_policy.storage = ImmutableRowStoragePreference::MemoryMapped;
     runWith(run_cfg, 1);
 }

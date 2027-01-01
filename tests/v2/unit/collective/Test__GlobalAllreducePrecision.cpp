@@ -16,7 +16,7 @@
 
 #include "collective/AllreducePrecisionPolicy.h"
 #include "models/GraphTypes.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "models/qwen35/Qwen35Graph.h"
 #include "models/qwen35moe/Qwen35MoEGraph.h"
 #include "utils/DebugEnv.h"

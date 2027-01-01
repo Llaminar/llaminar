@@ -7,7 +7,7 @@
  * metadata distinguishes header capacity from a numerical reference oracle;
  * original declared input tokens retain their own authority.
  */
-#include "integration/parity/qwen2/Qwen2ParityTestBase.h"
+#include "integration/parity/ConfigDrivenParityTestBase.h"
 #include "integration/parity/qwen4exp/Qwen4ExpProductionParityCases.h"
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>

@@ -10,6 +10,7 @@
  * archive restart, proving that each stage restores its own physical format.
  */
 #include <gtest/gtest.h>
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include <algorithm>
 #include <array>
 #include "backends/BackendManager.h"
@@ -161,7 +162,7 @@ TEST_P(PipelinePrefixState, FullVocabularyPublicationArchivesEveryTPShard)
             config.prefix_cache.device_budget_bytes = config.prefix_cache.disk_budget_bytes = 0;
             config.prefix_cache.block_size = 4;
             ModelMemoryProfile profile;
-            profile.architecture = "qwen35";
+            profile.architecture = llaminar2::test::syntheticDenseArch();
             profile.n_layers = 1;
             profile.d_model = profile.gdn_inner_size = config.d_model;
             profile.d_ff = config.d_ff;
@@ -289,7 +290,7 @@ TEST_P(PipelinePrefixState, PrefixPreparationMatchesStageOwnership)
                     config.prefix_cache.ram_budget_bytes = 1024 * 1024;
                     config.prefix_cache.block_size = 4;
                     ModelMemoryProfile profile;
-                    profile.architecture = "qwen35";
+                    profile.architecture = llaminar2::test::syntheticDenseArch();
                     profile.n_layers = 4;
                     profile.mtp_layer_count = 1;
                     profile.d_model = profile.head_dim = profile.d_ff = 64;
@@ -522,7 +523,7 @@ TEST_P(PipelinePrefixState, OffsetHybridSlicesUseGlobalLayerIdentity)
                 config.prefix_cache.ram_budget_bytes = 1024 * 1024;
                 config.prefix_cache.block_size = 4;
                 ModelMemoryProfile profile;
-                profile.architecture = "qwen35";
+                profile.architecture = llaminar2::test::syntheticDenseArch();
                 profile.n_layers = 8;
                 profile.d_model = profile.head_dim = profile.d_ff = 64;
                 profile.vocab_size = 32;
@@ -682,7 +683,7 @@ struct MixedPrefixPair final
         prefix.disk_dir = directory.directory.string();
         prefix.block_size = 4;
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35";
+        profile.architecture = llaminar2::test::syntheticDenseArch();
         profile.n_layers = 2;
         profile.d_model = profile.head_dim = profile.d_ff = Width;
         profile.vocab_size = 32;
