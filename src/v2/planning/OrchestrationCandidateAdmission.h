@@ -46,6 +46,8 @@ namespace llaminar2
         /** Original-rank keys; production startup requires complete selected GPU coverage. */
         PlanningNativeContextBudgets native_context_budgets;
         bool require_native_context_budgets=false;
+        /** Probe host OS exact-node NUMA binding capability in production startup; offline tests stay pure. */
+        bool probe_local_ram_node_placement = false;
         /** Discovery-rank owner graph-adapter evidence for admissions without
          * native declarations (recorded fixtures); production planning prices
          * from native_context_budgets. */

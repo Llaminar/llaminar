@@ -57,6 +57,7 @@ enum class ProbeRole : std::uint8_t
     Target1,        ///< P=1, k=0 -> T_target(1)
     Target2,        ///< P=2, k=0 -> T_target(2) (exact row match for Draft1)
     Draft1,         ///< P=1, k=1 -> T_target(2) + T_draft(1)
+    TargetD,        ///< P=D_hi, k=0 -> T_target(D_hi) (same-seat baseline for DraftBatchD)
     TargetBatch2D,  ///< P=2*D_hi, k=0 -> T_target(2*D_hi) (exact row match for DraftBatchD)
     DraftBatchD,    ///< P=D_hi, k=1 -> T_target(2*D_hi) + T_draft(D_hi)
     DraftBatch2,    ///< P=2, k=1 (used only when D_hi==1 && seats>=2 && w_draft>=2 && B>=4)
@@ -224,17 +225,25 @@ namespace detail
                 const std::uint32_t k_batch = std::min(k_hi, B / D_hi - 1u);
                 if (k_batch >= 2u) (void)add(ProbeRole::TargetHigh, D_hi, k_batch);
             }
-            else if (cap0 > 2u * D_hi && B > 2u * D_hi)
+            else
             {
-                const std::uint32_t P_hi = std::min({cap0, B, 16u});
-                if (P_hi > 2u * D_hi) (void)add(ProbeRole::TargetPureHigh, P_hi, 0u);
+                // For inline MTP on sparse MoE models, cross-seat (2*P, 0) vs (P, 1) comparisons
+                // can under-estimate draft cost because distinct seats activate more experts than
+                // same-seat speculative rows. Measure TargetD(D_hi, 0) so both P=1 (Draft1 - Target1)
+                // and P=D_hi (DraftBatchD - TargetD) compare matched k=1 same-seat hops.
+                (void)add(ProbeRole::TargetD, D_hi, 0u);
+                if (cap0 > 2u * D_hi && B > 2u * D_hi)
+                {
+                    const std::uint32_t P_hi = std::min({cap0, B, 16u});
+                    if (P_hi > 2u * D_hi) (void)add(ProbeRole::TargetPureHigh, P_hi, 0u);
+                }
             }
             return probes;
         }
     }
 
     // D_hi == 1 (either unbatched drafter w_draft == 1, or 2 <= P_cap <= 3).
-    if (g.block_drafts && k_hi >= 2u)
+    if (k_hi >= 2u)
         (void)add(ProbeRole::TargetHigh, 1u, k_hi);
     if (cap0 >= 4u)
         (void)add(ProbeRole::TargetPureHigh, std::min({cap0, B, 8u}), 0u);
@@ -261,6 +270,7 @@ namespace detail
     if (!t1 || !d1) return {};
 
     const auto *t2 = find(ProbeRole::Target2);
+    const auto *td = find(ProbeRole::TargetD);
     const auto *t2d = find(ProbeRole::TargetBatch2D);
     const auto *dd = find(ProbeRole::DraftBatchD);
     const auto *d2 = find(ProbeRole::DraftBatch2);
@@ -353,6 +363,8 @@ namespace detail
     // Collect pure target (R, T_target(R)) points across the decode wave range.
     std::vector<std::pair<double, double>> target_pts;
     target_pts.emplace_back(1.0, t1->step_us);
+    if (td && td->probe.seats >= 2u)
+        target_pts.emplace_back(static_cast<double>(td->probe.seats), td->step_us);
     if (t2d)
         target_pts.emplace_back(static_cast<double>(t2d->probe.seats), t2d->step_us);
     if (thi && g.block_drafts)
@@ -382,7 +394,36 @@ namespace detail
     fitTarget(target_pts, base_us, row_us);
 
     // Fit drafter affine parameters (start_us, per_us) over D in [1 .. w_draft].
-    if (t2d && dd && dd->probe.seats >= 2u)
+    if (!g.block_drafts && ((td && dd && dd->probe.seats >= 2u && td->probe.seats == dd->probe.seats) ||
+                            (d2 && maxDraftBatch(g) >= 2u)))
+    {
+        // Inline MTP same-seat matched k=1 hop-slope estimator:
+        //   hop(P) = T(P, 1) - T(P, 0) = draft_start + P * (row_verify + draft_per)
+        // Matching k=1 on both P=1 and P=D eliminates cross-seat sparse-MoE expert fan-out bias
+        // AND avoids sublinear k=1 vs k=k_hi MoE expert-union skew, while remaining exact when
+        // row_verify == row_seat.
+        const double hop_1 = d1->step_us - t1->step_us;
+        const bool has_td_dd = td && dd && dd->probe.seats >= 2u && td->probe.seats == dd->probe.seats;
+        const double D = has_td_dd ? static_cast<double>(dd->probe.seats) : 2.0;
+        const double hop_D = has_td_dd ? (dd->step_us - td->step_us) : (d2->step_us - t2->step_us);
+        const double slope_hop = (hop_D - hop_1) / (D - 1.0);
+        if (slope_hop <= 0.0)
+        {
+            per_us = 0.0;
+            start_us = std::max(1.0, hop_1);
+        }
+        else if (hop_1 >= slope_hop)
+        {
+            start_us = hop_1 - slope_hop;
+            per_us = std::max(0.0, slope_hop - row_us);
+        }
+        else
+        {
+            start_us = 0.0;
+            per_us = std::max(1.0, hop_D / D - row_us);
+        }
+    }
+    else if (t2d && dd && dd->probe.seats >= 2u)
     {
         const double D = static_cast<double>(dd->probe.seats);
         const double draft_D = std::max(draft_1, dd->step_us - t2d->step_us);

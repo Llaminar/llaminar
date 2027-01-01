@@ -29,7 +29,7 @@ struct KeptPage
     std::uint32_t next;        ///< In the bucket.
     std::uint32_t depth;       ///< Number of the page in its prompts.
     std::uint32_t checkpoint;  ///< Slot + 1 of the recurrent state after this page, or zero.
-    std::uint32_t reserved;
+    std::uint32_t checkpoint_sparse; ///< 0: prompt tail; 1: speculative sparse frontier; 2: proven-shared sparse frontier.
     std::uint64_t restored;    ///< Clock when the checkpoint was saved or last used. Longer prefixes pass by without using it.
 };
 struct PrefixIndex
@@ -134,23 +134,61 @@ SERVING_PAGE_RULE bool reclaim(PagePool &p, PrefixIndex &x, std::uint32_t frames
     }
     return p.free_count >= frames;
 }
-/**
- * @brief Take a slot for the state after a kept page.
- * @return Slot + 1, or zero if the page has a checkpoint already or no slot exists. The one used longest ago is given up.
- */
-SERVING_PAGE_RULE std::uint32_t takeCheckpoint(PrefixIndex &x, std::uint32_t entry)
+/** @brief Record that an existing checkpoint was reused, promoting a sparse frontier to proven-shared and demoting shallower ancestors on the same chain. */
+SERVING_PAGE_RULE void noteCheckpointReuse(PrefixIndex &x, std::uint32_t entry)
 {
     KeptPage &page = x.page[entry - 1u];
-    if (page.checkpoint || !x.slots) return 0u;
-    std::uint32_t best = 0u;
+    page.restored = x.clock;
+    if (!page.checkpoint_sparse) return;
+    page.checkpoint_sparse = 2u;
+    for (std::uint32_t anc = page.parent; anc; anc = x.page[anc - 1u].parent)
+        if (x.page[anc - 1u].checkpoint_sparse == 2u) x.page[anc - 1u].checkpoint_sparse = 1u;
+}
+/**
+ * @brief Take a slot for the state after a kept page.
+ * @param p Page pool whose holder counts distinguish active request pages from idle cached pages.
+ * @param x Prefix index owning the checkpoint slots.
+ * @param entry Kept page entry (frame + 1) to checkpoint.
+ * @param sparse True for an intermediate prefix frontier (e.g. 512/1024/2048); false for a prompt tail.
+ * @return Slot + 1, or zero if the page already has a checkpoint, no slot exists, or a sparse frontier would have to evict an active prompt tail or proven-shared frontier.
+ */
+SERVING_PAGE_RULE std::uint32_t takeCheckpoint(const PagePool &p, PrefixIndex &x, std::uint32_t entry, bool sparse = false)
+{
+    KeptPage &page = x.page[entry - 1u];
+    if (!x.slots) return 0u;
+    if (page.checkpoint)
+    {
+        ++x.clock;
+        if (!sparse) { page.checkpoint_sparse = 0u; page.restored = x.clock; }
+        else noteCheckpointReuse(x, entry);
+        return 0u;
+    }
+    std::uint32_t best = x.slots, best_rank = 4u;
     for (std::uint32_t slot = 0; slot < x.slots; ++slot)
     {
-        if (!x.slot[slot]) { best = slot; break; }
-        if (x.page[x.slot[slot] - 1u].restored < x.page[x.slot[best] - 1u].restored) best = slot;
+        const std::uint32_t cur = x.slot[slot];
+        if (!cur) { best = slot; best_rank = 0u; break; }
+        const std::uint32_t holders = p.frames[cur - 1u].holders;
+        const std::uint32_t kind = x.page[cur - 1u].checkpoint_sparse;
+        // Eviction priority: idle (0) -> active speculative sparse (1) -> active prompt tail (2)
+        // -> active proven-shared sparse frontier (3), breaking ties by oldest restored timestamp.
+        const std::uint32_t r = holders <= 1u ? 0u : (kind == 1u ? 1u : (kind == 0u ? 2u : 3u));
+        if (best == x.slots || r < best_rank ||
+            (r == best_rank && x.page[cur - 1u].restored < x.page[x.slot[best] - 1u].restored))
+        {
+            best = slot;
+            best_rank = r;
+        }
     }
-    if (x.slot[best]) x.page[x.slot[best] - 1u].checkpoint = 0u;
+    if (best == x.slots || (sparse && best_rank >= 2u && x.slot[best])) return 0u;
+    if (x.slot[best])
+    {
+        x.page[x.slot[best] - 1u].checkpoint = 0u;
+        x.page[x.slot[best] - 1u].checkpoint_sparse = 0u;
+    }
     x.slot[best] = entry;
-    page.restored = x.clock;
+    page.checkpoint_sparse = sparse ? 1u : 0u;
+    page.restored = ++x.clock;
     return page.checkpoint = best + 1u;
 }
 /** @brief Mark a page as used and hold it for a request that starts with it. The first page comes first. */

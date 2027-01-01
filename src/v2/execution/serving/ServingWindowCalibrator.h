@@ -17,6 +17,7 @@
 #include "utils/Logger.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -181,6 +182,15 @@ template <class Window>
 
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
+    std::string probe_summary;
+    for (std::size_t i = 0u; i < samples.size(); ++i)
+    {
+        if (i) probe_summary += ", ";
+        probe_summary += "(" + std::to_string(samples[i].probe.seats) + ","
+            + std::to_string(samples[i].probe.draft_depth) + ")->"
+            + std::to_string(static_cast<std::uint64_t>(std::llround(samples[i].step_us))) + "us";
+    }
+    LOG_INFO("[Serving] Calibration probes (P,k->median): " << probe_summary);
     LOG_INFO("[Serving] Calibrated runtime step cost ledger on " << g.cards << " CUDA card"
              << (g.cards > 1u ? "s" : "") << " in " << elapsed_ms << " ms: "
              << "target_base=" << ledger.target_base_us << " us, "

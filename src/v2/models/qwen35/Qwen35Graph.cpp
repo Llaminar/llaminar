@@ -1262,7 +1262,9 @@ namespace llaminar2
         {
             // A captured body finds the seats of its rows on the device.
             const auto *body = forward_input_construction_->paged_body;
-            if (!body || sequence_lengths_device || body->binding().rows != total_tokens)
+            const bool counted_piece = body && !body->binding().decode && body->binding().piece != nullptr &&
+                batch_size == 1 && sequence_lengths_device == reinterpret_cast<const int32_t *>(&body->binding().piece->rows);
+            if (!body || (sequence_lengths_device && !counted_piece) || body->binding().rows != total_tokens)
                 throw std::invalid_argument("A recurrent bank on a GPU serves exact rows of a serving body");
             body_seats = body->binding().seats;
             body_drafts = body->binding().decode && body->binding().width > 1;

@@ -7,6 +7,7 @@
  * immutable inputs. Device token/position owners exclude diagnostic host views.
  */
 #pragma once
+#include "kernels/common/PagedBodyRecorder.h"
 #include "models/GraphTypes.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 
@@ -40,8 +41,15 @@ inline ForwardInput mtpForwardConstructionInput(const MTPForwardInput &input)
          (input.pooled_kv ? input.pooled_kv_group || input.batch_size != 1
                           : input.pooled_kv_group->size() != static_cast<std::size_t>(input.batch_size))))
         throw std::invalid_argument("Pooled MTP needs one CPU seat per request and no ring cache");
-    if (input.paged_body && (!input.device.is_gpu() || input.kv_cache || input.pooled_kv || input.pooled_kv_group || input.sequence_lengths_device))
-        throw std::invalid_argument("A predictor body on a GPU has the page pool as the only owner of its KV");
+    if (input.paged_body)
+    {
+        const auto &b = input.paged_body->binding();
+        const bool counted_piece = !b.decode && b.piece != nullptr && input.batch_size == 1 &&
+            input.sequence_lengths_device == reinterpret_cast<const std::int32_t *>(&b.piece->rows);
+        if (!input.device.is_gpu() || input.kv_cache || input.pooled_kv || input.pooled_kv_group ||
+            (input.sequence_lengths_device && !counted_piece))
+            throw std::invalid_argument("A predictor body on a GPU has the page pool as the only owner of its KV");
+    }
     ForwardInput result;
     result.paged_body = input.paged_body;
     result.pooled_kv = input.pooled_kv;

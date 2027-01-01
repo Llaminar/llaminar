@@ -387,6 +387,7 @@ namespace llaminar2
             !config_.compute_row_indexed_logits &&
             !config_.live_mtp_request_batch_condition &&
             !config_.mtp.enabled &&
+            !input.paged_body &&
             !input.shifted_mtp_prefill.has_value() &&
             !input.mtp_main_terminal_hidden.has_value() &&
             !input.mtp_main_terminal_logits.has_value() &&
@@ -1301,7 +1302,9 @@ namespace llaminar2
         const auto &b = body.binding();
         if (!device.is_gpu() || kv_cache || forward_input_construction_->pooled_kv || forward_input_construction_->pooled_kv_group)
             throw std::invalid_argument("A serving body on a GPU has the page pool as the only owner of its KV");
-        if (sequence_lengths_device || b.rows != seq_len * batch_size || (b.decode ? seq_len != b.width : batch_size != 1))
+        const bool counted_piece = !b.decode && b.piece != nullptr && batch_size == 1 &&
+            sequence_lengths_device == reinterpret_cast<const int32_t *>(&b.piece->rows);
+        if ((sequence_lengths_device && !counted_piece) || b.rows != seq_len * batch_size || (b.decode ? seq_len != b.width : batch_size != 1))
             throw std::invalid_argument("A serving body has exact rows: the same number of each request, or some of one request");
     }
 
