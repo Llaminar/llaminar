@@ -157,6 +157,10 @@ Only prefill is over the limit. Kernels per layer in the largest prefill graph:
 - **Decode shows the way.** It already does the hand-over in 4 kernels on the first GPU and 1 on the second, for
   example `materializeAndAcknowledgeSingleRow...`, `mappedHostCopyBatchPublish` and `publishSingleRowSparseRoute`.
   Prefill needs the same for many rows.
+- **Planned cuts:** take the CPU results inside the fold kernel (first GPU, 5 to 2), merge the route publication (second
+  GPU, 4 to 2), and publish all work for the CPU from one kernel (first GPU, 9 to 1). That gives 8 and 7 per layer.
+- **Too much is sent today:** the local ticket copies the whole hidden buffer, 64 MiB per layer at 4,096 rows, however many
+  rows are live. The new kernel copies live rows only.
 - **Hard part:** the kernels to fuse have different grids (1, 24, 32, 256 and 4,096 blocks), and the grid must follow
   the live rows.
 - **Do not bring the exception back.** #162 removed it on purpose, and the project rules forbid fallbacks. Measurements
@@ -197,8 +201,8 @@ speed. Registered in `ProductionTestPreflight`.
   has less time per token to pay off. No separate factor for the number of requests.
 - Add replay tests for 1, 4 and 8 requests: same domain converges, mixed domains do not swap back and forth.
 - **The end-to-end test is blocked by fact 3.** Serving DeepSeek-V4 with CPU experts through the paged session is its
-  own project: the kernel exists (`postAttentionHostedRowsFlowKernel`), but the session, planning and CPU hand-over
-  are not connected. It is issue #172 and gets its own PR after step 1a, because both change the CPU hand-over.
+  own project: the existing hosted kernel (`postAttentionHostedRowsFlowKernel`) is for one GPU with whole experts, and the
+  serving loop on the GPU refuses CPU work. It is issue #172 and gets its own PR after step 1a, because both change the CPU hand-over.
 
 ### Step 5: layer quotas that follow demand
 
