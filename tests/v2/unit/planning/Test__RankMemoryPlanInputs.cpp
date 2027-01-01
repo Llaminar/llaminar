@@ -12,8 +12,10 @@
  * projection aggregates their storage into the single rank-local host allocator.
  */
 #include "planning/RankMemoryPlanInputs.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "planning/MemoryPlanner.h"
+#include "execution/serving/GPUServingGeometry.h"
 #include "execution/global_pp/GlobalPPTopology.h"
 #include "app/modes/ServingResponseLeasePool.h"
 #include "utils/ServingCapacityTestIssuer.h"
@@ -73,7 +75,7 @@ namespace
         /** @brief Construct realistic GQA geometry without allocating its weights. */
         Fixture(DeviceType backend, int degree)
         {
-            model.architecture = "qwen2";
+            model.architecture = llaminar2::test::syntheticQwen2Arch();
             model.n_layers = 4;
             model.d_model = 512;
             model.d_ff = 1536;
@@ -1976,6 +1978,11 @@ TEST(RankMemoryPlanInputs, SingleGPUCUDAPersistentMegakernelBOMForQwen4Exp)
     const std::size_t srv_base_graph = findCuda(serving_plan_base).captured_graph_bytes();
     EXPECT_LT(srv_mk_graph, srv_base_graph);
     EXPECT_GT(srv_base_graph - srv_mk_graph, 1ull << 30);
+    // Counted-piece prefill (floor 32) plus tighter decode/predictor child-graph accounting
+    // keeps P=8, drafts=5, chunk=512 graph reservation compact (530 MiB instead of 746 MiB).
+    EXPECT_EQ(serving_plan_mk.gpuServing()->counted_pieces, 32u);
+    EXPECT_LE(srv_mk_graph, 550ull << 20);
+    EXPECT_GE(srv_mk_graph, 480ull << 20);
     // Ensure output.weight is Q8_0 (matching real Qwen4-35B-A3B) and verify LMHeadShadowAdmission admits CertifiedQ4_0L2Opt.
     auto shadow_model = cuda1.model;
     bool has_output = false;

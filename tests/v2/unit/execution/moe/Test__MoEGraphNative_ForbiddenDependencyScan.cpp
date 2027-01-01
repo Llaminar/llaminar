@@ -4042,55 +4042,22 @@ namespace llaminar2::test
         const fs::path root = findRepoRoot();
         const fs::path parity_dir =
             root / "tests/v2/integration/parity/qwen35moe";
-        const fs::path canonical_path =
-            parity_dir /
-            "Test__Qwen35MoE_NodeExpertOverlay_Parity.cpp";
-        const fs::path definitions_path =
-            parity_dir / "Qwen35MoEModelParityDefinitions.h";
         const fs::path cmake_path = root / "tests/v2/CMakeLists.txt";
-        ASSERT_TRUE(fs::exists(canonical_path)) << canonical_path;
-        ASSERT_TRUE(fs::exists(definitions_path)) << definitions_path;
         ASSERT_TRUE(fs::exists(cmake_path)) << cmake_path;
 
         for (const char *obsolete : {
                  "Test__Qwen35MoE_ExpertOverlay_Parity.cpp",
                  "Test__Qwen35MoE_GraphNative_RocmHotCpuCold_Parity.cpp",
                  "Test__Qwen35MoE_GraphNative_CudaHotRocmWarm_Parity.cpp",
+                 "Test__Qwen35MoE_NodeExpertOverlay_Parity.cpp",
              })
         {
             EXPECT_FALSE(fs::exists(parity_dir / obsolete))
-                << "Superseded ExpertOverlay parity fixture returned: " << obsolete;
+                << "Retired Qwen35MoE ExpertOverlay parity fixture returned: " << obsolete;
         }
 
-        const std::string canonical = readNodeOverlayFixture(canonical_path);
-        const std::string definitions = readFile(definitions_path);
         const std::string cmake = readFile(cmake_path);
-        ASSERT_FALSE(canonical.empty()) << canonical_path;
-        ASSERT_FALSE(definitions.empty()) << definitions_path;
         ASSERT_FALSE(cmake.empty()) << cmake_path;
-        EXPECT_EQ(canonical.find("TopologySmoke"), std::string::npos)
-            << "Production ExpertOverlay parity must not admit plan-only topology tests";
-        EXPECT_EQ(canonical.find("ProfilerCpuFallbackRows"), std::string::npos)
-            << "Sparse transport evidence belongs in the real parity forward";
-        EXPECT_NE(
-            canonical.find("assertSparseTransportPerfStatsEvidence();"),
-            std::string::npos)
-            << "Every production cell must prove compact tier traffic through PerfStats";
-        EXPECT_NE(
-            canonical.find("qwen35MoE35BOverlayTopologySpecs()"),
-            std::string::npos)
-            << "The fixture must expand the central typed 35B topology declarations";
-        for (const char *topology_id : {
-                 "CUDA1_ROCm1_CPU2_2xMPI_NodeExpertOverlay",
-                 "CUDA1_CPU2_2xMPI_NodeExpertOverlay",
-                 "ROCm1_CPU2_2xMPI_NodeExpertOverlay",
-                 "CUDA1_ROCm1_2xMPI_NodeExpertOverlay",
-             })
-        {
-            EXPECT_NE(definitions.find(topology_id), std::string::npos)
-                << "Missing typed 35B topology: " << topology_id;
-        }
-
         for (const char *obsolete_target : {
                  "v2_integration_parity_qwen35moe_expert_overlay",
                  "v2_integration_parity_qwen35moe_graphnative_rocm_hot_cpu_cold",
@@ -4103,10 +4070,10 @@ namespace llaminar2::test
         }
         EXPECT_NE(
             cmake.find(
-                "PRODUCTION_PERF_STATS_FILTER \"forward_graph,tp_allreduce,transfer,moe_placement,moe_overlay,"),
+                "PRODUCTION_PERF_STATS_FILTER \"forward_graph,mtp,prefix_cache,moe_rebalance,moe_overlay_controller,moe_overlay_residency,moe_placement,moe_overlay,"),
             std::string::npos)
-            << "The real campaign must retain canonical TP reduction, physical "
-               "placement, and sparse transport evidence";
+            << "The real campaign must retain canonical forward-graph, physical "
+               "placement, and sparse overlay transport evidence";
     }
 
     TEST(Test__MoEGraphNative_ForbiddenDependencyScan, ParityCellsRequireExplicitDynamicMode)
@@ -4151,19 +4118,13 @@ namespace llaminar2::test
             root / "tests/v2/integration/parity/ParityTestBase.h";
         const fs::path lifecycle_path =
             root / "tests/v2/integration/parity/ParityCellLifecycle.h";
-        const fs::path qwen122_path =
-            root / "tests/v2/integration/parity/qwen35moe/"
-                   "Test__Qwen35MoE_NodeExpertOverlay_Parity.cpp";
         ASSERT_TRUE(fs::exists(base_path)) << base_path;
         ASSERT_TRUE(fs::exists(lifecycle_path)) << lifecycle_path;
-        ASSERT_TRUE(fs::exists(qwen122_path)) << qwen122_path;
 
         const std::string base = readFile(base_path);
         const std::string lifecycle = readFile(lifecycle_path);
-        const std::string qwen122 = readNodeOverlayFixture(qwen122_path);
         ASSERT_FALSE(base.empty());
         ASSERT_FALSE(lifecycle.empty());
-        ASSERT_FALSE(qwen122.empty());
 
         for (const char *contract : {
                  "class ParityCellMPIChannel final",
@@ -4277,48 +4238,6 @@ namespace llaminar2::test
                 << retired_api;
         }
 
-        // Out-of-line definitions no longer have a meaningful contiguous
-        // evidence-to-members region. Audit every fixture method instead;
-        // only pre-cell rank admission/retirement and fatal process abort own
-        // world scope. These all preceded the old contiguous evidence region.
-        const std::regex fixture_method(
-            R"(auto Qwen35MoENodeExpertOverlayParityTest::([A-Za-z0-9_]+)\()");
-        size_t audited_methods = 0u;
-        for (auto it = std::sregex_iterator(
-                 qwen122.begin(), qwen122.end(), fixture_method);
-             it != std::sregex_iterator(); ++it)
-        {
-            const std::string method = (*it)[1].str();
-            if (method == "TearDownTestSuite" ||
-                method == "SetUp" ||
-                method == "retireIncompatibleQwen122OverlayRunner" ||
-                method == "abortGraphNativeWorld" ||
-                method == "abortAfterRootThrow")
-                continue;
-            const auto body = braceBalancedDeclarationRegion(
-                qwen122, it->str());
-            ASSERT_FALSE(body.empty()) << method;
-            EXPECT_EQ(body.find("MPI_COMM_WORLD"), std::string::npos)
-                << "Cell evidence must use cell control: " << method;
-            ++audited_methods;
-        }
-        ASSERT_GT(audited_methods, 0u);
-        const auto production_region = braceBalancedDeclarationRegion(
-            qwen122,
-            "Qwen35MoENodeExpertOverlayParityTest::runGraphNativeProductionParityBody()");
-        ASSERT_FALSE(production_region.empty());
-        EXPECT_EQ(production_region.find("MPI_COMM_WORLD"), std::string::npos)
-            << "The test-side worker-loop rendezvous belongs to cell control.";
-
-        EXPECT_EQ(
-            qwen122.find("enterParityCellLifecycle"),
-            std::string::npos)
-            << "A model/topology fixture must not own the common cell lifecycle.";
-        EXPECT_EQ(
-            qwen122.find("retireParityCellLifecycle"),
-            std::string::npos)
-            << "A model/topology fixture must not own the common cell lifecycle.";
-
         const fs::path runner_path =
             root / "src/v2/execution/runner/OrchestrationRunner.cpp";
         ASSERT_TRUE(fs::exists(runner_path)) << runner_path;
@@ -4328,13 +4247,6 @@ namespace llaminar2::test
             std::string::npos)
             << "A weights-only ExpertOverlay participant is a complete model "
                "retention owner.";
-        EXPECT_NE(
-            qwen122.find(
-                "contract.reuse_authority->state() !=\n"
-                "            ModelContextReuseAuthority::State::Reusable"),
-            std::string::npos)
-            << "The cache must authenticate lifecycle state before rank-wide "
-               "fresh-versus-reuse admission.";
     }
 
     /**
@@ -4503,7 +4415,7 @@ namespace llaminar2::test
         const fs::path parity_path =
             root / "tests/v2/integration/parity/ParityTestBase.h";
         const fs::path qwen_base_path =
-            root / "tests/v2/integration/parity/qwen2/Qwen2ParityTestBase.h";
+            root / "tests/v2/integration/parity/ConfigDrivenParityTestBase.h";
         ASSERT_TRUE(fs::exists(parity_path)) << parity_path;
         ASSERT_TRUE(fs::exists(qwen_base_path)) << qwen_base_path;
 
@@ -4645,12 +4557,8 @@ namespace llaminar2::test
         const fs::path benchmark_runner_path = root / "src/v2/utils/BenchmarkRunner.cpp";
         const fs::path adapter_path = root / "src/v2/app/InferenceRunnerAdapter.cpp";
         const fs::path adapter_header_path = root / "src/v2/app/InferenceRunnerAdapter.h";
-        const fs::path qwen36_parity_path =
-            root / "tests/v2/integration/parity/qwen36/Qwen36MoEParityTestBase.h";
         const fs::path generic_parity_path =
             root / "tests/v2/integration/parity/ParityTestBase.h";
-        const fs::path expert_overlay_parity_path =
-            root / "tests/v2/integration/parity/qwen36/Test__Qwen36MoE_ExpertOverlay_Parity.cpp";
         const fs::path model_parity_definition_path =
             root / "tests/v2/integration/parity/ModelParityDefinition.h";
         const fs::path server_e2e_path =
@@ -4672,9 +4580,7 @@ namespace llaminar2::test
         ASSERT_TRUE(fs::exists(benchmark_runner_path)) << benchmark_runner_path;
         ASSERT_TRUE(fs::exists(adapter_path)) << adapter_path;
         ASSERT_TRUE(fs::exists(adapter_header_path)) << adapter_header_path;
-        ASSERT_TRUE(fs::exists(qwen36_parity_path)) << qwen36_parity_path;
         ASSERT_TRUE(fs::exists(generic_parity_path)) << generic_parity_path;
-        ASSERT_TRUE(fs::exists(expert_overlay_parity_path)) << expert_overlay_parity_path;
         ASSERT_TRUE(fs::exists(model_parity_definition_path))
             << model_parity_definition_path;
         ASSERT_TRUE(fs::exists(server_e2e_path)) << server_e2e_path;
@@ -4696,9 +4602,7 @@ namespace llaminar2::test
         const std::string benchmark_runner = readFile(benchmark_runner_path);
         const std::string adapter = readFile(adapter_path);
         const std::string adapter_header = readFile(adapter_header_path);
-        const std::string qwen36_parity = readFile(qwen36_parity_path);
         const std::string generic_parity = readFile(generic_parity_path);
-        const std::string expert_overlay_parity = readFile(expert_overlay_parity_path);
         const std::string model_parity_definition =
             readFile(model_parity_definition_path);
         const std::string server_e2e = readFile(server_e2e_path);
@@ -4735,9 +4639,7 @@ namespace llaminar2::test
             << "HTTP startup must use the same production-readiness lifecycle as benchmark";
         ASSERT_FALSE(adapter.empty()) << adapter_path;
         ASSERT_FALSE(adapter_header.empty()) << adapter_header_path;
-        ASSERT_FALSE(qwen36_parity.empty()) << qwen36_parity_path;
         ASSERT_FALSE(generic_parity.empty()) << generic_parity_path;
-        ASSERT_FALSE(expert_overlay_parity.empty()) << expert_overlay_parity_path;
         ASSERT_FALSE(model_parity_definition.empty())
             << model_parity_definition_path;
         ASSERT_FALSE(server_e2e.empty()) << server_e2e_path;
@@ -5005,91 +4907,6 @@ namespace llaminar2::test
         EXPECT_NE(benchmark_runner.find("runner_->drainCompletedDecodeBoundaryMaintenanceDiagnostics()"),
                   std::string::npos)
             << "Benchmark JSON/perfstats export should include the final measured maintenance wave.";
-        const size_t greedy_mtp_parity_start =
-            qwen36_parity.find("inline void runMoEMTPParity(");
-        ASSERT_NE(greedy_mtp_parity_start, std::string::npos);
-        const size_t greedy_mtp_first_drain =
-            qwen36_parity.find(
-                "mtp->drainCompletedDecodeBoundaryMaintenanceDiagnostics();",
-                greedy_mtp_parity_start);
-        const size_t greedy_mtp_first_snapshot =
-            qwen36_parity.find(
-                "const auto first_records = PerfStatsCollector::snapshot(",
-                greedy_mtp_parity_start);
-        ASSERT_NE(greedy_mtp_first_drain, std::string::npos);
-        ASSERT_NE(greedy_mtp_first_snapshot, std::string::npos);
-        EXPECT_LT(greedy_mtp_first_drain, greedy_mtp_first_snapshot)
-            << "Greedy MTP parity must export completed plan/payload maintenance "
-               "diagnostics before certifying request-local movement counters.";
-        const size_t stochastic_mtp_parity_start =
-            qwen36_parity.find("inline void runMoEStochasticMTPVerifierParity(");
-        ASSERT_NE(stochastic_mtp_parity_start, std::string::npos);
-        const size_t stochastic_mtp_first_drain =
-            qwen36_parity.find(
-                "mtp->drainCompletedDecodeBoundaryMaintenanceDiagnostics();",
-                stochastic_mtp_parity_start);
-        const size_t stochastic_mtp_first_snapshot =
-            qwen36_parity.find(
-                "const auto first_mtp_records = PerfStatsCollector::snapshot(",
-                stochastic_mtp_parity_start);
-        ASSERT_NE(stochastic_mtp_first_drain, std::string::npos);
-        ASSERT_NE(stochastic_mtp_first_snapshot, std::string::npos);
-        EXPECT_LT(stochastic_mtp_first_drain, stochastic_mtp_first_snapshot)
-            << "Stochastic MTP parity must use the same completed-maintenance "
-               "diagnostic epilogue before its request-local PerfStats snapshot.";
-
-        const size_t verifier_factory_start =
-            qwen36_parity.find(
-                "inline MoEVerifierProofRunner createMoEVerifierProofRunner(");
-        const size_t verifier_factory_end =
-            qwen36_parity.find(
-                "inline std::shared_ptr<MoERoutedExpertPlacementPlan>",
-                verifier_factory_start);
-        ASSERT_NE(verifier_factory_start, std::string::npos);
-        ASSERT_NE(verifier_factory_end, std::string::npos);
-        const std::string verifier_factory =
-            qwen36_parity.substr(
-                verifier_factory_start,
-                verifier_factory_end - verifier_factory_start);
-        EXPECT_NE(
-            verifier_factory.find(
-                "effective_config.moe_rebalance = *test_case.moe_rebalance"),
-            std::string::npos)
-            << "Focused grouped-verifier proofs must inherit the fixture's "
-               "declared Dynamic/LLEP policy instead of silently running the "
-               "InferenceRunnerConfig default.";
-        EXPECT_NE(
-            verifier_factory.find(
-                "effective_config.tp_allreduce_precision_override ="),
-            std::string::npos)
-            << "Focused verifier proofs must preserve the fixture's collective "
-               "precision when proving byte-equivalent grouped execution.";
-
-        for (const char *helper : {
-                 "inline void runMoEMainVerifierAllPositionRowsMatchSerialDecode(",
-                 "inline void runMoEMainVerifierDecodeEquivalentRowsMatchSerialDecode(",
-                 "inline void runMoEMainVerifierGroupedRowsMatchSerialDecode("})
-        {
-            const size_t helper_start = qwen36_parity.find(helper);
-            ASSERT_NE(helper_start, std::string::npos) << helper;
-            const size_t helper_body = qwen36_parity.find('{', helper_start);
-            ASSERT_NE(helper_body, std::string::npos) << helper;
-            const size_t next_helper =
-                qwen36_parity.find("\n    inline void ", helper_body + 1);
-            const std::string region =
-                qwen36_parity.substr(
-                    helper_body,
-                    next_helper == std::string::npos
-                        ? std::string::npos
-                        : next_helper - helper_body);
-            EXPECT_NE(
-                region.find(
-                    "ScopedMoEPrefixCaseEnvironment case_env(test_case.env_overrides)"),
-                std::string::npos)
-                << helper
-                << " must apply backend-specific cache, routed-assignment, and graph "
-                   "environment policy for the full proof-runner lifetime.";
-        }
         const size_t generic_drain_helper =
             generic_parity.find(
                 "void activeDrainCompletedDecodeBoundaryMaintenanceDiagnostics()");
@@ -5175,12 +4992,6 @@ namespace llaminar2::test
             std::string::npos)
             << "Per-wave planner status is not a stable request-level movement "
                "certificate; a final economical no-op may follow an applied wave.";
-        EXPECT_EQ(
-            expert_overlay_parity.find(
-                "std::string qwen36MoELongNeedleParityPrompt()"),
-            std::string::npos)
-            << "The math parity file must not retain a private copy of the "
-               "shared long-ledger builder.";
         EXPECT_NE(
             model_parity_definition.find(
                 "Prefix restore is deliberately not a matrix axis"),
@@ -5191,24 +5002,6 @@ namespace llaminar2::test
                 "assertProductionParityPartialPrefixRestore()"),
             std::string::npos)
             << "The generic production campaign must execute the partial restore proof.";
-        EXPECT_EQ(
-            expert_overlay_parity.find("getOrCreateOverlayModelContext"),
-            std::string::npos)
-            << "ExpertOverlay parity must not retain a test-owned model-loader cache.";
-        EXPECT_NE(
-            expert_overlay_parity.find(
-                "expandModelParityDefinition(definition)"),
-            std::string::npos)
-            << "ExpertOverlay parity must use the canonical typed expansion.";
-        EXPECT_NE(
-            expert_overlay_parity.find(
-                "runProductionParityCampaign();"),
-            std::string::npos)
-            << "Every typed ExpertOverlay cell must enter the shared production runner surface.";
-        EXPECT_EQ(
-            expert_overlay_parity.find("ModelContext::create("),
-            std::string::npos)
-            << "The parity fixture must not bypass production model loading.";
         const size_t generic_assert_helper =
             generic_parity.find(
                 "void assertParityMoERebalanceExercise(",
@@ -5958,14 +5751,6 @@ namespace llaminar2::test
             << "Request reset cannot own a second durable placement publisher.";
         EXPECT_NE(runner.find("resetUnderlyingRunnerRequestState"), std::string::npos)
             << "Request-owned data still needs an explicit non-placement reset contract.";
-        EXPECT_NE(
-            qwen36_parity.find("applyMoEOverlayMaintenanceIfNeeded"),
-            std::string::npos)
-            << "Production parity loops must invoke the universal authority boundary.";
-        EXPECT_EQ(qwen36_parity.find("applyHostMoERebalanceIfNeeded"),
-                  std::string::npos);
-        EXPECT_EQ(qwen36_parity.find("runner->maybeApplyMoERebalance()"), std::string::npos)
-            << "Qwen3.6 parity loops should not bypass the device-side maintenance gate.";
         EXPECT_NE(server_e2e.find("prefix-cache-rebalance-clear-probe"), std::string::npos)
             << "HTTP prefix-cache + MoE rebalance needs a dedicated server regression.";
         EXPECT_NE(server_e2e.find("run_prefix_cache_rebalance_clear_probe"), std::string::npos);
@@ -8292,8 +8077,6 @@ namespace llaminar2::test
             root / "src/v2/kernels/rocm/moe/ROCmMoEKernels.hip";
         const fs::path e2e_path =
             root / "tests/v2/e2e/server/test_server_e2e.sh";
-        const fs::path parity_base_path =
-            root / "tests/v2/integration/parity/qwen36/Qwen36MoEParityTestBase.h";
         ASSERT_TRUE(fs::exists(assignment_path)) << assignment_path;
         ASSERT_TRUE(fs::exists(controller_path)) << controller_path;
         ASSERT_TRUE(fs::exists(runtime_path)) << runtime_path;
@@ -8309,7 +8092,6 @@ namespace llaminar2::test
         ASSERT_TRUE(fs::exists(cuda_path)) << cuda_path;
         ASSERT_TRUE(fs::exists(rocm_path)) << rocm_path;
         ASSERT_TRUE(fs::exists(e2e_path)) << e2e_path;
-        ASSERT_TRUE(fs::exists(parity_base_path)) << parity_base_path;
 
         const std::string assignment = readFile(assignment_path);
         const std::string controller = readFile(controller_path);
@@ -8326,7 +8108,6 @@ namespace llaminar2::test
         const std::string cuda = readFile(cuda_path);
         const std::string rocm = readFile(rocm_path);
         const std::string e2e = readFile(e2e_path);
-        const std::string parity_base = readFile(parity_base_path);
 
         EXPECT_NE(controller.find(
                       "uint32_t prefill_current_batch_movement_layers = 0;"),
@@ -8441,18 +8222,6 @@ namespace llaminar2::test
                       "resident_row_assignment = record_value_sum("),
                   std::string::npos)
             << "The canonical E2E gate must recognize applied resident-row redistribution";
-        EXPECT_NE(parity_base.find(
-                      "expectLLEPPrefillWorkRedistributionPositive(records, context)"),
-                  std::string::npos)
-            << "Focused Qwen 3.6 parity must consume the same durable redistribution proof as E2E";
-        EXPECT_NE(parity_base.find(
-                      "\"device_rebalance_prefill_current_batch_movement_layers\""),
-                  std::string::npos)
-            << "Parity movement proof must inspect current-batch device history";
-        EXPECT_NE(parity_base.find(
-                      "\"device_rebalance_prefill_current_batch_non_owner_assignment_layers\""),
-                  std::string::npos)
-            << "Parity must accept applied resident-row work without inventing a payload transfer";
         EXPECT_NE(current_batch_stage.find(
                       "params_.config.min_wave_spread_improvement_per_payload_slot"),
                   std::string::npos)
@@ -8462,13 +8231,6 @@ namespace llaminar2::test
                       "                                    .device_rebalance_min_wave_spread_improvement_per_payload_slot"),
                   std::string::npos)
             << "Current-batch planning must not reread process-global economy defaults";
-        EXPECT_EQ(parity_base.find(
-                      "expectPerfCounterPositive(\n"
-                      "                records,\n"
-                      "                \"moe_rebalance\",\n"
-                      "                \"device_rebalance_llep_weight_transfer_count\""),
-                  std::string::npos)
-            << "A transient per-layer planner count must not masquerade as request-final movement evidence";
 
         for (const auto &[backend, source] :
              std::array<std::pair<const char *, const std::string *>, 2>{
@@ -11604,92 +11366,6 @@ namespace llaminar2::test
          PerfStatsNeverOwnsOptimizationLifecycleProgress)
     {
         const fs::path root = findRepoRoot();
-        const fs::path exact_parity_path =
-            root /
-            "tests/v2/integration/parity/qwen35moe/Test__Qwen35MoE_NodeExpertOverlay_Parity.cpp";
-        const fs::path node_tp_parity_path =
-            root /
-            "tests/v2/integration/parity/qwen35moe/Test__Qwen35MoE_NodeTP_Parity.cpp";
-        ASSERT_TRUE(fs::exists(exact_parity_path)) << exact_parity_path;
-        ASSERT_TRUE(fs::exists(node_tp_parity_path)) << node_tp_parity_path;
-
-        const std::string exact_parity = readNodeOverlayFixture(exact_parity_path);
-        const std::string node_tp_parity = readFile(node_tp_parity_path);
-        ASSERT_FALSE(exact_parity.empty());
-        ASSERT_FALSE(node_tp_parity.empty());
-
-        const std::array<std::string, 3> lifecycle_drivers{
-            braceBalancedDeclarationRegion(
-                exact_parity,
-                "Qwen35MoENodeExpertOverlayParityTest::certifyDynamicResidencyEconomy()"),
-            braceBalancedDeclarationRegion(
-                exact_parity,
-                "Qwen35MoENodeExpertOverlayParityTest::driveDynamicResidencyToDistributedMigration()"),
-            braceBalancedDeclarationRegion(
-                node_tp_parity,
-                "bool driveDynamicEconomyAndMovement()"),
-        };
-        for (const auto &driver : lifecycle_drivers)
-        {
-            ASSERT_FALSE(driver.empty());
-            EXPECT_EQ(
-                driver.find("localResidencyCounter"),
-                std::string::npos);
-            EXPECT_EQ(driver.find("residencyCounter("), std::string::npos);
-            EXPECT_EQ(driver.find("controllerCounter("), std::string::npos);
-            EXPECT_EQ(
-                driver.find("movementDirectionCount("),
-                std::string::npos)
-                << "PerfStats may be rendered after failure, but counter "
-                   "interpretation cannot control lifecycle progress";
-            EXPECT_NE(driver.find("optimizationStatus()"), std::string::npos)
-                << "Lifecycle progress must come from the typed production owner";
-        }
-
-        const std::string promotion_attribution =
-            braceBalancedDeclarationRegion(
-                exact_parity,
-                "Qwen35MoENodeExpertOverlayParityTest::cacheCommittedPromotionEvidence()");
-        ASSERT_FALSE(promotion_attribution.empty());
-        EXPECT_NE(
-            promotion_attribution.find(
-                "moeOptimizationMovementLedger()"),
-            std::string::npos)
-            << "Numerical moved-expert witnesses must come from the typed "
-               "movement authority";
-        EXPECT_EQ(
-            promotion_attribution.find("PerfStatsCollector"),
-            std::string::npos)
-            << "Telemetry tags cannot select which expert receives a "
-               "numerical correctness check";
-
-        const std::string movement_csv = braceBalancedDeclarationRegion(
-            exact_parity,
-            "Qwen35MoENodeExpertOverlayParityTest::writeCommittedMovementEvidenceCsv() const");
-        ASSERT_FALSE(movement_csv.empty());
-        EXPECT_NE(
-            movement_csv.find("moeOptimizationMovementLedger()"),
-            std::string::npos);
-        EXPECT_EQ(
-            movement_csv.find("PerfStatsCollector::snapshot"),
-            std::string::npos)
-            << "The canonical movement CSV must serialize typed authority "
-               "state, not parse optional telemetry";
-
-        const std::string production_setup =
-            braceBalancedDeclarationRegion(
-                exact_parity, "Qwen35MoENodeExpertOverlayParityTest::setupPipeline()");
-        ASSERT_FALSE(production_setup.empty());
-        EXPECT_NE(
-            production_setup.find("modelContextReuseStatus()"),
-            std::string::npos)
-            << "Prepared-model reuse validity needs a typed lifecycle proof";
-        EXPECT_EQ(
-            production_setup.find(
-                "preloaded_prepared_weight_store_reuses"),
-            std::string::npos)
-            << "A PerfStats counter cannot certify prepared-weight reuse";
-
         const fs::path benchmark_path =
             root / "src/v2/utils/BenchmarkRunner.cpp";
         const fs::path adapter_path =

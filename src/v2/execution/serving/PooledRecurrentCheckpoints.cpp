@@ -15,7 +15,7 @@ namespace llaminar2
 {
     namespace
     {
-        constexpr std::int64_t kFirstSparseFrontier = 4096;
+        constexpr std::int64_t kFirstSparseFrontier = 512;
 
         /** @brief First sparse frontier, rounded up to a complete page. */
         std::int64_t firstFrontier(int page)

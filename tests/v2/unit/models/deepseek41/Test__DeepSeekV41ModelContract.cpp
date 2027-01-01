@@ -9,6 +9,7 @@
 #include "loaders/WeightIdentity.h"
 #include "models/GraphTypes.h"
 #include "models/ModelCapabilities.h"
+#include "models/common/RoutedExpertActivation.h"
 #include "models/deepseek41/DeepSeekV41Config.h"
 #include "models/deepseek41/DeepSeekV41GraphConfigBuilder.h"
 #include "models/deepseek41/DeepSeekV41Schema.h"
@@ -132,6 +133,15 @@ TEST(DeepSeekV41ModelContract, ConfigBuilderPublishesTheDirectory)
 }
 
 /** @brief Automatic storage means RAM for this model; a file-backed table must be asked for. */
+/** @brief A runner that holds only the file asks the registered model for the operand limit; a model without one gets plain SwiGLU. */
+TEST(DeepSeekV41ModelContract, RegistryNamesTheOperandLimitOfTheExperts)
+{
+    auto model = deepSeekV41MetadataFixture();
+    EXPECT_EQ(routedExpertSwiGLU(model, 3).operandLimit(), 10.f);
+    model.architecture = "another";
+    EXPECT_EQ(routedExpertSwiGLU(model, 3).operandLimit(), ExpertSwiGLUActivationPolicy{}.operandLimit());
+}
+
 TEST(DeepSeekV41ModelContract, EngramTableStaysInRAMUnlessAMappingIsRequested)
 {
     const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture()), 10);
@@ -157,7 +167,7 @@ TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherReques
     static_assert(!caps.dspark.any() && !caps.nextn.any() && !caps.prompt_images.any());
     static_assert(!caps.packed_cpu_kv && !caps.paged_gpu_kv && !caps.paged_gpu_group && !caps.paged_gpu_predictor);
     static_assert(modelCapabilitiesOf("qwen4exp").routed_expert_ssd_storage && !modelCapabilitiesOf("qwen4exp").row_table_whole_on_host);
-    static_assert(modelCapabilitiesOf("qwen35moe").participants == ModelParticipants::Any && modelCapabilitiesOf(kDeepSeekV4Architecture).participants == ModelParticipants::Any);
+    static_assert(modelCapabilitiesOf("qwen4exp").participants == ModelParticipants::Any && modelCapabilitiesOf(kDeepSeekV4Architecture).participants == ModelParticipants::Any);
     const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture()), 10);
     ExecutionPlanBuilder builder;
     const auto verdict = [&](std::vector<std::string> arguments, bool cards = true) {

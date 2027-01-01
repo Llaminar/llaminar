@@ -186,6 +186,7 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
     predictor.draft_token_ids_device = input.token_ids_device;
     predictor.terminal_hidden = state_.prefix_terminal_hidden.get();
     predictor.position_ids_device = input.position_ids_device;
+    predictor.sequence_lengths_device = input.sequence_lengths_device;
     predictor.batch_size = input.batch_size;
     predictor.seq_len = input.seq_len;
     predictor.paged_body = input.paged_body;
@@ -333,6 +334,13 @@ ForwardInput DeviceGraphOrchestrator::servingBodyInput(const ServingBodyRequest 
     input.device = state_.device_id;
     input.paged_body = request.pages;
     input.gdn_live_state = gpu_serving_recurrent_bank_.get();
+    if (request.piece && gpu_serving_->counted_pieces && request.pages &&
+        request.pages->binding().piece && !request.pages->binding().model)
+    {
+        static_assert(sizeof(int) == sizeof(std::int32_t) && alignof(int) == alignof(std::int32_t));
+        input.sequence_lengths_device = reinterpret_cast<const std::int32_t *>(&request.pages->binding().piece->rows);
+        input.bucket_seq_len = request.rows;
+    }
     return input;
 }
 

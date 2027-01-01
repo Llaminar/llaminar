@@ -1156,10 +1156,91 @@ TEST(Test__ServingStepRulesReplay, RecurrentStateIsReusedOnlyWhereItWasSaved)
     EXPECT_EQ(play(shorter), 0u) << "two slots: the state used longest ago is gone, its pages are not enough";
 }
 
+TEST(Test__ServingStepRulesReplay, SparseFrontiersNeverEvictActivePromptTailsOrThrashSlotZero)
+{
+    using namespace llaminar2::serving_pages;
+    constexpr std::uint32_t kFrames = 8u, kSlots = 2u;
+    std::vector<FrameRecord> frames(kFrames);
+    for (auto &f : frames) { f.kept = 1u; f.holders = 2u; } // Active pages held by running seats + index.
+    PagePool pool{};
+    pool.frames = frames.data();
+    pool.frame_count = kFrames;
+    std::vector<KeptPage> pages(kFrames);
+    std::vector<std::uint32_t> slots(kSlots, kNoEntry);
+    PrefixIndex index{};
+    index.page = pages.data();
+    index.slot = slots.data();
+    index.slots = kSlots;
+    index.clock = 10u;
+
+    // 1. Two active prompt tails occupy both checkpoint slots with strictly increasing clocks.
+    const std::uint32_t s1 = takeCheckpoint(pool, index, 1u, /*sparse=*/false);
+    const std::uint32_t s2 = takeCheckpoint(pool, index, 2u, /*sparse=*/false);
+    EXPECT_EQ(s1, 1u);
+    EXPECT_EQ(s2, 2u);
+    EXPECT_GT(pages[1].restored, pages[0].restored) << "consecutive saves must advance clock to avoid slot-0 thrashing";
+
+    // 2. An optional sparse frontier must NOT evict either active prompt tail.
+    EXPECT_EQ(takeCheckpoint(pool, index, 3u, /*sparse=*/true), 0u);
+    EXPECT_EQ(pages[0].checkpoint, 1u);
+    EXPECT_EQ(pages[1].checkpoint, 2u);
+
+    // 3. Another active prompt tail DOES take the oldest active tail (LRU, not fixed slot 0).
+    EXPECT_EQ(takeCheckpoint(pool, index, 3u, /*sparse=*/false), 1u); // Evicts entry 1 (older).
+    EXPECT_EQ(pages[0].checkpoint, 0u);
+    EXPECT_EQ(pages[1].checkpoint, 2u);
+    EXPECT_EQ(pages[2].checkpoint, 1u);
+    EXPECT_EQ(takeCheckpoint(pool, index, 4u, /*sparse=*/false), 2u); // Evicts entry 2 (now older than 3).
+    EXPECT_EQ(pages[1].checkpoint, 0u);
+    EXPECT_EQ(pages[2].checkpoint, 1u);
+    EXPECT_EQ(pages[3].checkpoint, 2u);
+
+    // 4. Once entry 3 becomes idle (holders == 1), a sparse frontier takes the idle slot cleanly,
+    //    and an active unshared sparse slot yields before an active shared sparse slot or active tail.
+    frames[2].holders = 1u;
+    EXPECT_EQ(takeCheckpoint(pool, index, 5u, /*sparse=*/true), 1u); // Takes idle slot 1; entry 4 (active tail) stays.
+    EXPECT_EQ(pages[3].checkpoint, 2u);
+    EXPECT_EQ(pages[4].checkpoint, 1u);
+    EXPECT_EQ(pages[4].checkpoint_sparse, 1u);
+
+    // Entry 5 is active unshared sparse (holders == 2); entry 6 (sparse) evicts it without touching active tail entry 4.
+    EXPECT_EQ(takeCheckpoint(pool, index, 6u, /*sparse=*/true), 1u);
+    EXPECT_EQ(pages[3].checkpoint, 2u);
+    EXPECT_EQ(pages[5].checkpoint, 1u);
+    EXPECT_EQ(pages[4].checkpoint, 0u);
+    EXPECT_EQ(pages[4].checkpoint_sparse, 0u);
+
+    // 5. Proven-shared sparse frontier (reused via noteCheckpointReuse / second hit) outlives active prompt tails
+    //    while active, demotes shallower proven-shared ancestors on the same chain, and ages out cleanly once idle.
+    frames[5].holders = 2u;
+    pages[5].parent = 5u; // Chain: entry 5 (shallower) -> entry 6 (deeper).
+    pages[5].checkpoint_sparse = 1u;
+    EXPECT_EQ(takeCheckpoint(pool, index, 6u, /*sparse=*/true), 0u); // Second seat hits entry 6 -> promoted to 2u.
+    EXPECT_EQ(pages[5].checkpoint_sparse, 2u);
+    // Entry 7 (active prompt tail) evicts older active prompt tail entry 4 (slot 2), NOT proven-shared entry 6 (slot 1)!
+    EXPECT_EQ(takeCheckpoint(pool, index, 7u, /*sparse=*/false), 2u);
+    EXPECT_EQ(pages[5].checkpoint, 1u);
+    EXPECT_EQ(pages[6].checkpoint, 2u);
+    EXPECT_EQ(pages[3].checkpoint, 0u);
+    // Once entry 6 becomes idle (holders == 1), it yields normally to LRU so it never leaks across workloads.
+    frames[5].holders = 1u;
+    EXPECT_EQ(takeCheckpoint(pool, index, 8u, /*sparse=*/false), 1u);
+    EXPECT_EQ(pages[5].checkpoint, 0u);
+    EXPECT_EQ(pages[7].checkpoint, 1u);
+
+    // Promoting an existing sparse checkpoint to a prompt tail updates its kind and clock in place without copying.
+    pages[7].checkpoint_sparse = 1u;
+    const std::uint64_t before_clock = pages[7].restored;
+    EXPECT_EQ(takeCheckpoint(pool, index, 8u, /*sparse=*/false), 0u);
+    EXPECT_EQ(pages[7].checkpoint, 1u);
+    EXPECT_EQ(pages[7].checkpoint_sparse, 0u);
+    EXPECT_GT(pages[7].restored, before_clock);
+}
+
 TEST(Test__ServingStepRulesReplay, StatesAreSavedWhereTheCPUPoolSavesThem)
 {
     for (const int page : {16, 48, 64, 256})
-        for (const int prompt : {1, 16, 17, 100, 4096, 4097, 5000, 8192, 8193, 40000, 65537})
+        for (const int prompt : {1, 16, 17, 100, 512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 5000, 8192, 8193, 40000, 65537})
         {
             State s{};
             Seat seat{};

@@ -8,6 +8,7 @@
  * obligations. A typed alias changes only duplicate persistent creator bytes.
  */
 #include <gtest/gtest.h>
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "loaders/PreparedWeightIdentityContract.h"
 #include "loaders/PreparedWeightStore.h"
 #include "planning/PreparedWeightPhysicalUses.h"
@@ -64,7 +65,7 @@ namespace
     ModelMemoryProfile profile()
     {
         ModelMemoryProfile p;
-        p.architecture = "qwen2";
+        p.architecture = llaminar2::test::syntheticQwen2Arch();
         p.n_layers = 3; p.mtp_layer_count = 1;
         p.d_model = 32; p.d_ff = 64; p.n_heads = 4; p.n_kv_heads = 2;
         p.head_dim = 8; p.vocab_size = 64; p.max_seq_len = 64;

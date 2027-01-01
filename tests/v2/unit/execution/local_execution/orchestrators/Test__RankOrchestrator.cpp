@@ -29,7 +29,7 @@
 #include "execution/local_execution/orchestrators/RankOrchestrator.h"
 #include "execution/debug/TPSnapshot.h"
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "execution/config/KVHeadConsumerGeometry.h"
 #include "execution/moe/MoEOverlayInferenceTransactionService.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
@@ -10742,7 +10742,7 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_PhaseSplitDecodeTreatsDenseOutputsAsRe
     runners.push_back(std::move(runner1));
 
     auto model_ctx = llaminar2::test::MockModelContext::createMinimal();
-    model_ctx->setArchitecture("qwen35moe");
+    model_ctx->setArchitecture("qwen4exp");
 
     auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
     plan->enabled = true;
@@ -10822,11 +10822,11 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_PhaseSplitAttentionUsesTypedMainPhase)
             config.weights.push_back(1.0f / degree);
         }
         auto model = llaminar2::test::MockModelContext::createMinimal();
-        model->setArchitecture("qwen35moe");
+        model->setArchitecture("qwen4exp");
         model->setHeadCountKV(4); // No independent replicated-GQA override at TP2/4.
-        model->mockLoader().setIntParam("qwen35moe.ssm.group_count", 4);
-        model->mockLoader().setIntParam("qwen35moe.ssm.time_step_rank", 8);
-        model->mockLoader().setIntParam("qwen35moe.ssm.state_size", 2);
+        model->mockLoader().setIntParam("qwen4exp.ssm.group_count", 4);
+        model->mockLoader().setIntParam("qwen4exp.ssm.time_step_rank", 8);
+        model->mockLoader().setIntParam("qwen4exp.ssm.state_size", 2);
         auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
         plan->enabled = true;
         plan->topology = RoutedExpertPlacementTopology::TieredOverlay;
@@ -11120,10 +11120,10 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_ResidentMainConditionPublishesDecodePh
         }
         auto model=llaminar2::test::MockModelContext::createMinimal();
         model->setVocabSize(8);
-        model->setArchitecture("qwen35moe");model->setHeadCountKV(4);
-        model->mockLoader().setIntParam("qwen35moe.ssm.group_count",4);
-        model->mockLoader().setIntParam("qwen35moe.ssm.time_step_rank",8);
-        model->mockLoader().setIntParam("qwen35moe.ssm.state_size",2);
+        model->setArchitecture("qwen4exp");model->setHeadCountKV(4);
+        model->mockLoader().setIntParam("qwen4exp.ssm.group_count",4);
+        model->mockLoader().setIntParam("qwen4exp.ssm.time_step_rank",8);
+        model->mockLoader().setIntParam("qwen4exp.ssm.state_size",2);
         auto plan=std::make_shared<MoERoutedExpertPlacementPlan>();
         plan->enabled=true;plan->topology=RoutedExpertPlacementTopology::TieredOverlay;
         plan->continuation_domain_spec.dense_tp_enabled=true;
@@ -11304,7 +11304,7 @@ TEST_F(
     }
 
     auto model_ctx = llaminar2::test::MockModelContext::createMinimal();
-    model_ctx->setArchitecture("qwen35moe");
+    model_ctx->setArchitecture("qwen4exp");
     model_ctx->setHeadCountKV(2);
 
     RankOrchestrator::Config rank_config;
@@ -11409,7 +11409,7 @@ TEST_F(
     }
 
     auto model_ctx = llaminar2::test::MockModelContext::createMinimal();
-    model_ctx->setArchitecture("qwen35moe");
+    model_ctx->setArchitecture("qwen4exp");
     model_ctx->setHeadCountKV(2);
 
     RankOrchestrator::Config rank_config;
@@ -11511,7 +11511,7 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_CompletePublicationOwnsAssembly)
             runners.push_back(std::move(runner));
         }
         auto model = llaminar2::test::MockModelContext::createMinimal();
-        model->setArchitecture("qwen35moe");
+        model->setArchitecture("qwen4exp");
         MockLocalTPContext::Config tp;
         tp.devices = config.devices;
         tp.weights = config.weights;
@@ -11575,7 +11575,7 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_ExplicitColumnPartitionsOwnAssembly)
             offset += local_columns;
         }
         auto model = llaminar2::test::MockModelContext::createMinimal();
-        model->setArchitecture("qwen35moe");
+        model->setArchitecture("qwen4exp");
         MockLocalTPContext::Config tp;
         tp.devices = config.devices;
         tp.weights = config.weights;
@@ -11618,7 +11618,7 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_PhaseSplitDecodeKeepsMoECombinedOutput
     runners.push_back(std::move(runner1));
 
     auto model_ctx = llaminar2::test::MockModelContext::createMinimal();
-    model_ctx->setArchitecture("qwen35moe");
+    model_ctx->setArchitecture("qwen4exp");
 
     auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
     plan->enabled = true;
@@ -12002,7 +12002,7 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_PhaseSplitEmbeddingUsesTypedMainNamesp
             config.weights.push_back(1.0f / degree);
         }
         auto model = llaminar2::test::MockModelContext::createMinimal();
-        model->setArchitecture("qwen35moe");
+        model->setArchitecture("qwen4exp");
         model->setHeadCountKV(4);
         auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
         plan->enabled = true;
@@ -12142,7 +12142,7 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_RetainedPrefillHeadNeverUsesCurrentGat
         }
         auto model = llaminar2::test::MockModelContextBuilder()
             .usePreset(llaminar2::test::ModelPreset::MINIMAL).setVocabSize(4).build();
-        model->setArchitecture("qwen35moe");
+        model->setArchitecture("qwen4exp");
         auto config = makeRankConfigForRunnerCount(degree);
         config.mtp.terminal_head_policy = policy;
         auto rank = RankOrchestrator::createForTest(std::move(model), std::move(runners),
@@ -12275,7 +12275,7 @@ QueryKVSnapshotRank makeQueryKVSnapshotRank(int degree, int first_layer = 0, int
         result.owners.push_back(owner.get()); runners.push_back(std::move(owner));
     }
     auto model = llaminar2::test::MockModelContext::createMinimal();
-    model->setArchitecture("qwen35moe"); model->setHeadCountKV(2);
+    model->setArchitecture("qwen4exp"); model->setHeadCountKV(2);
     MockLocalTPContext::Config context; context.devices = rank_config.devices; context.weights = rank_config.weights;
     result.rank = RankOrchestrator::createForTest(model, std::move(runners), std::make_unique<MockLocalTPContext>(context), rank_config);
     return result;

@@ -15,6 +15,7 @@ using serving_drafts::TracedState;
 __global__ void pairKernel(const serving_step::Window *window, DraftBinding d, PairSource source)
 {
     const std::uint32_t row = blockIdx.x;
+    if (row >= window->rows) return;
     const float *from;
     if (source == PairSource::Seats) from = (window->turn ? d.drafted : d.pending) + static_cast<std::uint64_t>(window->owner[row]) * d.width;
     else if (row % window->width) from = d.hidden + static_cast<std::uint64_t>(row - 1u) * d.width;

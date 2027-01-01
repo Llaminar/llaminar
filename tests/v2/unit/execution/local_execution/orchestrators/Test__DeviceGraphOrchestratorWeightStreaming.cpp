@@ -18,7 +18,7 @@
 #include <gmock/gmock.h>
 
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "loaders/IWeightStreamer.h"
 #include "execution/mpi_orchestration/PlacementStrategy.h"
 #include "backends/DeviceId.h"

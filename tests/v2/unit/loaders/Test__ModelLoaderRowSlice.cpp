@@ -1018,7 +1018,7 @@ namespace llaminar2
             };
             materialize("deepseek41",{1,2,3},keeps_its_path);
             materialize("deepseek4",{0,2,4},keeps_its_path);
-            materialize("qwen35moe",{0,2,4},keeps_its_path);
+            materialize("qwen4exp",{0,2,4},keeps_its_path);
         }
 
         /** @test Full partition participates in stable binding identity, even with identical local bytes. */
@@ -1561,7 +1561,7 @@ namespace llaminar2
         }
 
         INSTANTIATE_TEST_SUITE_P(QwenHybrids, ModelLoaderFusedTensorsOfArchitectureTest,
-                                 ::testing::Values("qwen4exp", "qwen35", "qwen35moe"),
+                                 ::testing::Values("qwen4exp"),
                                  [](const auto &info) { return std::string(info.param); });
 
         TEST(ModelLoaderFusedTensorsTest, RejectsInvalidFusedTensorGeometryAndCollisionsFailClosed)
@@ -1584,8 +1584,6 @@ namespace llaminar2
                 SyntheticFusedGGUFSpec s;
                 s.include_metadata = false;
                 expectReject("missing_metadata", s);
-                s.architecture = "qwen35";
-                expectReject("missing_metadata_qwen35", s);
             }
             {
                 SyntheticFusedGGUFSpec s;

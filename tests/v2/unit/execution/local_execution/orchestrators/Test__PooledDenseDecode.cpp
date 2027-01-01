@@ -9,7 +9,7 @@
 #include <memory>
 #include <vector>
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "planning/PagedKVInstance.h"
 #include "utils/CPUForwardSamplingTestFixture.h"
 #include "utils/CPUOrchestratorTestAdmission.h"

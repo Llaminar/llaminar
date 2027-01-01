@@ -11,7 +11,7 @@ Load the relevant skill before executing operational, build, testing, or tuning 
 | Adding or certifying a new model architecture (ROCm/CUDA/CPU prefill & decode megakernels, blessed topologies `4×MI50`/`2×CUDA`/`2×CUDA+2×CPU`/`4×ROCm+2×CPU`, Unsloth quant & 2K→64K roofline tuning, PyTorch/HF KLD panel, 10-stage OpenCode signoff) | `.agents/new-model-onboarding/SKILL.md` |
 | Configuring/compiling (`Debug`/`Release`/`Integration`/CPU/ARM64), Ninja, GPU spill guard, ROCm/CUDA SDKs, RCCL/NCCL/HIP graph runtime closures, or `corpora/` submodule | `.agents/llaminar-build/SKILL.md` |
 | Running `llaminar2` (`plan`, `serve`, `oneshot`, `benchmark`), auto vs explicit TP/PP/ExpertOverlay placement, dynamic MoE residency, MPI clusters, MTP/KV defaults, HTTP `/stats`, or Release benchmarks | `.agents/llaminar-run-and-configure/SKILL.md` |
-| Benchmarking or validating continuous-batched serving (vLLM-standard TTFT/ITL/TPOT/throughput scaling, `>=384`-token exact token-ID MTP/no-MTP parity, late mid-batch admission, early client dropout & seat reclamation) across any model or backend | `.agents/batched-serving-validation/SKILL.md` |
+| Benchmarking or validating continuous-batched serving (vLLM-equivalent TTFT/ITL/TPOT/E2EL/goodput scaling & vLLM comparison, `>=384`-token exact token-ID MTP/no-MTP parity, late mid-batch admission, early client dropout, multi-seat tool-calling & prefix-cache efficiency including merged tool steps, and live multi-session OpenCode coding-agent stress) across any model or backend | `.agents/batched-serving-validation/SKILL.md` |
 | Unit/host PR checks, `ProductionTestPreflight`, release certification gates, PyTorch/HF frozen-history KLD accuracy panels, OpenCode stress, branch/PR/release workflow, `ctest`, or parity/`StageDumper` diagnostics | `.agents/llaminar-testing/SKILL.md` |
 | CPU profiling (`perf`), AVX2/AVX-512 dispatch, physical-core/NUMA/OpenMP scaling | `.agents/cpu-tuning/SKILL.md` |
 | CUDA profiling (`ncu`/`nsys`), CUDA kernel harnesses, parity-preserving CUDA tuning | `.agents/cuda-tuning/SKILL.md` |
@@ -38,7 +38,7 @@ Missing GPU tuning records are not missing hardware support: NativeQuantised dis
 
 ### Persistent Megakernel Architecture (Prefill and Decode)
 
-**Persistent cooperative per-layer megakernels are Llaminar's general kernel architecture for both prefill and decode.** All new kernel development must use this architecture rather than introducing new fragmented per-op kernel chains. Legacy fragmented paths will be migrated to persistent megakernels as able and retired completely once their replacement clears correctness and economy gates.
+**Persistent cooperative per-layer megakernels are Llaminar's sole production GPU kernel architecture for both prefill and decode.** All new kernel development must use this architecture rather than introducing fragmented per-op kernel chains. Legacy non-megakernel model registrations (`qwen2`, `qwen3`, `qwen35`, `qwen35moe`), dead legacy orchestrators, and fragmented GPU compute-node exemptions (`LegacyFragmentedModelCeiling1024`) are retired; every GPU model graph unconditionally enforces the Layer-2 persistent megakernel per-layer compute-node budget.
 
 Each layer collapses participant-local compute between mandatory graph boundaries (cross-device collectives, standalone attention/KV-cache stages, or declared heterogeneous boundaries) into resident cooperative launches sharing an arena-owned overlaid scratch bank to eliminate inter-op launch overhead and intermediate global-memory round-trips:
 

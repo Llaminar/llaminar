@@ -11,7 +11,7 @@ namespace {
 ModelMemoryProfile exactCPUProfile(std::string name,std::string type,size_t n,size_t k,size_t experts=1)
 {
     ModelMemoryProfile profile;
-    profile.architecture=experts==1?"qwen2":"qwen35moe";
+    profile.architecture=experts==1?llaminar2::test::syntheticQwen2Arch():llaminar2::test::syntheticMoEArch();
     profile.n_layers=1;profile.d_model=int(k);profile.d_ff=int(n);
     profile.expert_count=experts==1?0:int(experts);profile.expert_feed_forward_length=int(n);
     const auto parsed=tensorTypeFromName(type);
@@ -77,7 +77,7 @@ TEST(CPUExactWeightFootprintContract, NativeResidentAndTiedLookupKeepActualFinal
         EXPECT_EQ(WeightMemoryEstimator::estimate(tied,DeviceId::cpu()).device_bytes,
             type=="F32"?placement.physicalBytes<float>(elements):placement.physicalBytes<uint16_t>(elements));
     }
-    ModelMemoryProfile scalar;scalar.architecture="qwen2";scalar.n_layers=1;
+    ModelMemoryProfile scalar;scalar.architecture=llaminar2::test::syntheticQwen2Arch();scalar.n_layers=1;
     scalar.tensors={{"output_norm.weight",12,"F32",3,0,-1}};
     EXPECT_EQ(WeightMemoryEstimator::estimate(scalar,DeviceId::cpu()).device_bytes,placement.physicalBytes<float>(3));
 }

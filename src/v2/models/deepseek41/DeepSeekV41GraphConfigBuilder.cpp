@@ -66,6 +66,11 @@ void DeepSeekV41GraphConfigBuilder::admitTensorFormats(IModelContext &ctx, Devic
     admitGridFormats(directory, DeepSeekV41Config(directory));
 }
 
+ExpertSwiGLUActivationPolicy DeepSeekV41GraphConfigBuilder::routedExpertSwiGLU(const GGUFModel &model, int layer) const
+{
+    return DeepSeekV41Config(model).layer(layer).routedSwiGLU;
+}
+
 void DeepSeekV41GraphConfigBuilder::populateFromDirectory(const GGUFModel &model, GraphConfig &config)
 {
     auto exact = std::make_shared<const DeepSeekV41Config>(model);

@@ -728,8 +728,21 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
         throw std::invalid_argument("Fixed head lookup requires actual homogeneous full-main native rank-local GPU TP degree2/4/8");
     return p;
 }
-/** @return BodyLimits::counted_pieces for this model. The prompt kernels of DeepSeek-V4 read their number of rows; the smallest has one tile of them. */
-std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile) { return profile.deepseek_v4 ? deepseek4::SharedFP8Geometry::tileRows : 0u; }
+/**
+ * @return BodyLimits::counted_pieces for this model.
+ *
+ * DeepSeek-V4 prompt kernels read their live row count directly (minimum tileRows = 16).
+ * Single- and multi-GPU CUDA QFN persistent prefill megakernels (RetainedCUDAPrefillGDN/QSA/HCFFN)
+ * and paged KV/QSA/PLE stages also consume piece->rows dynamically, so a 32-row floor lets any
+ * 1..512-token prompt chunk run in one single prefill launch without power-of-2 tail fragmentation
+ * and eliminates unused 2/4/8/16 piece graph captures.
+ */
+std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
+{
+    if (profile.deepseek_v4) return deepseek4::SharedFP8Geometry::tileRows;
+    if (profile.flash_next && cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels) return 32u;
+    return 0u;
+}
 /** @return Decode rows that the GPU kernels of the model take in one launch. */
 std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
 {
@@ -1180,14 +1193,23 @@ PagedKVInstancePlan MemoryPlanner::planGPUServingLowerTier(const ModelMemoryProf
     const std::size_t seats = session.seats, records = seats + limits.idle_prefixes;
     const bool terminal = cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On;
     const std::size_t terminal_rows = terminal ? std::min(records, seats + budget / 64 / logits) : 0u;
-    // As in the CPU pool, saved states take a quarter of the budget. Requests that are suspended or start need two for each seat.
+    const auto root = [&](std::size_t floats) { return floats ? CPUStorageRoot<float>(floats, PhysicalMemoryOwner::PrefixHostTier, resource.device).physicalBytes() : 0u; };
+    // Hybrid recurrent states (e.g. GDN) can be tens of MiB each while KV pages stay compact.
+    // Allow recurrent checkpoint images up to half the lower-tier RAM budget (while still preserving
+    // room for terminal logits and at least one full-context request of KV pages) so concurrent
+    // multi-turn seats and sparse prefix frontiers do not thrash a 2*seats+1 minimum image pool.
     std::size_t images = 0;
     if (state_bytes)
     {
         const PooledCheckpointPolicy policy{request.geometry.page_tokens, terminal, false};
-        images = std::max(2 * seats + 1, std::min(records * policy.imagesPerRecord(context), budget / 4 / state_bytes));
+        const std::size_t terminal_bytes = root(terminal_rows * profile.vocab_size);
+        const std::size_t one_request_kv = static_cast<std::size_t>(session.pagesPerRequest()) * session.joinedPages().frame_bytes;
+        const std::size_t kv_floor = one_request_kv + one_request_kv / 8 + (std::size_t(1) << 20);
+        const std::size_t state_budget = budget > terminal_bytes + kv_floor
+            ? std::min(budget / 2, budget - terminal_bytes - kv_floor)
+            : budget / 4;
+        images = std::max(2 * seats + 1, std::min(records * policy.imagesPerRecord(context), state_budget / state_bytes));
     }
-    const auto root = [&](std::size_t floats) { return floats ? CPUStorageRoot<float>(floats, PhysicalMemoryOwner::PrefixHostTier, resource.device).physicalBytes() : 0u; };
     const std::size_t kept = root(terminal_rows * profile.vocab_size) + root(images * (state_bytes / sizeof(float)));
     if (kept >= budget)
         throw PhysicalMemoryCapacityExhausted("The RAM of the prefix cache (" + std::to_string(budget >> 20) + " MiB) cannot hold the recurrent states and logits of " +
@@ -1817,7 +1839,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts) ? static_cast<std::uint32_t>(request.drafts) : 0u;
                 const std::uint32_t is_dspark_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
                 return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
-                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile), block_drafts, is_dspark_block, is_dspark_block},
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile, cfg), block_drafts, is_dspark_block, is_dspark_block},
                     static_cast<std::uint32_t>(request.drafts));
             };
             const std::size_t executable_count = cfg.gpu_serving_request
@@ -1858,46 +1880,55 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 .model_graph_identity_count = executable_count,
                 .model_graph_topology_variant_count = 1u,
                 .auxiliary_executable_count =
-                    (cfg.captured_serving_graphs.ordinary_generation
-                        ? OrdinaryGenerationGraphPlan::additionalExecutableCount(
-                            cfg.device,
-                            cfg.captured_serving_graphs.mtp_graph_owners.retainsGraphCapacity(),
-                            generation_execution,
-                            cfg.captured_serving_graphs.generation_parent_role,
-                            cfg.captured_serving_graphs.sparse_query_program_count) +
-                            OrdinaryGenerationGraphPlan::pipelineForwardOnlyExecutableCount(
-                                cfg.captured_serving_graphs.sparse_query_program_count,
-                                cfg.pipeline_forward_only_graph_owner)
-                        : 0u) +
-                    graph_owners.generalAuxiliaryExecutableSlotCount(),
+                    cfg.gpu_serving_request
+                        ? 2u
+                        : ((cfg.captured_serving_graphs.ordinary_generation
+                            ? OrdinaryGenerationGraphPlan::additionalExecutableCount(
+                                cfg.device,
+                                cfg.captured_serving_graphs.mtp_graph_owners.retainsGraphCapacity(),
+                                generation_execution,
+                                cfg.captured_serving_graphs.generation_parent_role,
+                                cfg.captured_serving_graphs.sparse_query_program_count) +
+                                OrdinaryGenerationGraphPlan::pipelineForwardOnlyExecutableCount(
+                                    cfg.captured_serving_graphs.sparse_query_program_count,
+                                    cfg.pipeline_forward_only_graph_owner)
+                            : 0u) +
+                           graph_owners.generalAuxiliaryExecutableSlotCount()),
                 .bounded_helper_executable_count =
                     graph_owners.boundedHelperExecutableSlotCount(),
                 .cuda_arrival_owners = std::move(arrival),
             };
+            bool priced_qfn_serving_helpers = false;
             if (cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels &&
                 profile.flash_next.has_value() && cfg.total_shards == 1)
             {
                 if (cfg.gpu_serving_request)
                 {
-                    // Single-GPU CUDA QFN paged serving executes decode and small prompt
-                    // bodies (<= servingKernelRows) in persistent megakernels
-                    // (BoundedMegakernel, 4 MiB/slot) and 1L MTP predictor bodies as
-                    // BoundedFlatHelper (2 MiB/slot). Large chunked-prefill piece bodies
-                    // (> servingKernelRows, source + window copy) and the serving window
-                    // parent/auxiliary slots remain General (22 MiB/slot).
+                    // Single-GPU CUDA QFN paged serving executes decode bodies (<= servingKernelRows,
+                    // 157-170 captured nodes << 448) as one BoundedMegakernel source (4 MiB) plus one
+                    // window child-graph import (BoundedFlatHelper, 2 MiB), and 1L MTP predictor bodies
+                    // (11-27 captured nodes <= 64) within one BoundedFlatHelper unit (2 MiB) across
+                    // source + child import. Large chunked-prefill piece bodies (> servingKernelRows,
+                    // source + window copy) and the serving window parent/capture slots remain General
+                    // (22 MiB/slot).
+                    const std::size_t unique_model_bodies = executable_count / 2u;
+                    const std::size_t unique_predictor_bodies = predictor_executables / 2u;
                     std::size_t large_prefill_pieces = 0u;
                     const std::uint32_t kernel_rows = servingKernelRows(profile);
-                    const std::uint32_t min_piece = std::max<std::uint32_t>(2u, servingCountedPieces(profile));
+                    const std::uint32_t min_piece = std::max<std::uint32_t>(2u, servingCountedPieces(profile, cfg));
                     for (std::uint32_t rows = min_piece;
                          rows <= static_cast<std::uint32_t>(cfg.gpu_serving_request->geometry.chunk_tokens);
                          rows *= 2u)
                     {
                         if (rows > kernel_rows) ++large_prefill_pieces;
                     }
-                    const std::size_t general_model_slots =
-                        std::min(exec_inventory.model_graph_identity_count, 2u * large_prefill_pieces);
-                    exec_inventory.bounded_megakernel_executable_count =
-                        exec_inventory.model_graph_identity_count - general_model_slots;
+                    const std::size_t decode_model_bodies =
+                        unique_model_bodies > large_prefill_pieces ? (unique_model_bodies - large_prefill_pieces) : 0u;
+                    exec_inventory.model_graph_identity_count =
+                        2u * large_prefill_pieces + decode_model_bodies;
+                    exec_inventory.bounded_megakernel_executable_count = decode_model_bodies;
+                    exec_inventory.bounded_helper_executable_count += decode_model_bodies + unique_predictor_bodies;
+                    priced_qfn_serving_helpers = true;
                 }
                 else
                 {
@@ -1918,7 +1949,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         exec_inventory.auxiliary_executable_count;
                 }
             }
-            exec_inventory.bounded_helper_executable_count += predictor_executables;
+            if (!priced_qfn_serving_helpers)
+                exec_inventory.bounded_helper_executable_count += predictor_executables;
             captured_graph_bytes =
                 estimateCapturedGraphExecutableBytes(
                     cfg.device,
@@ -3858,6 +3890,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.most_drafts = static_cast<std::uint32_t>(request.drafts);
         session.hidden_width = request.drafts ? static_cast<std::uint32_t>(profile.flash_next ? profile.flash_next->residual_width : profile.d_model) : 0u;
         session.state_spans += request.drafts != 0;
+        session.counted_pieces = servingCountedPieces(profile, cfg);
         if (gpu_serving_own_state)
         {
             session.state_spans = static_cast<std::uint32_t>(gpu_serving_own_state->regions.size());
@@ -3871,7 +3904,6 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             session.confidence_scheduled = is_dspark_block;
             // Leave session.cost_*_us at 0 so the serving window calibrates the affine step cost
             // ledger once at runtime startup on the live GPU(s), model weights, and quantization.
-            session.counted_pieces = servingCountedPieces(profile);
             if (profile.deepseek_v4->image_bank_rows)
             {
                 session.image_token = deepseek4::kImageSentinelBase;
@@ -4234,7 +4266,7 @@ ResidentGraphMemoryPlan MemoryPlanner::planLargestFittingResidentGraphRows(
                 const auto &geom = config.gpu_serving_request->geometry;
                 const int serving_min_rows = std::max(
                     geom.page_tokens,
-                    static_cast<int>(servingCountedPieces(profile)));
+                    static_cast<int>(servingCountedPieces(profile, config)));
                 // GPU serving bodies only capture power-of-two prompt chunks <= chunk_tokens,
                 // and serving workspace preflight declares capacity at chunk_tokens while
                 // ForwardExecutionEngine sizes against activation_seq_len. Keep both equal at

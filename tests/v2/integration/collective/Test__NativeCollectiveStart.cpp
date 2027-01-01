@@ -40,7 +40,7 @@ struct TinyModelFile
         char pattern[] = "/tmp/llaminar-collective-XXXXXX";
         if (!::mkdtemp(pattern)) throw std::runtime_error("mkdtemp failed");
         directory = pattern;
-        writeTinyQwen35MoE(path());
+        writeTinyDeepSeekV4(path());
     }
     ~TinyModelFile() { std::filesystem::remove_all(directory); }
     std::string path() const { return directory + "/model.gguf"; }

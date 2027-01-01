@@ -12,6 +12,7 @@
  */
 
 #include "collective/NativeCollectiveQualifiedLimits.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
 #include "execution/local_execution/engine/ForwardGraphTypes.h"
@@ -100,7 +101,7 @@ private:std::shared_ptr<NativeContextPreparation> source_;std::vector<DeviceId> 
     ModelMemoryProfile createTestProfile()
     {
         ModelMemoryProfile p;
-        p.architecture = "qwen2";
+        p.architecture = llaminar2::test::syntheticQwen2Arch();
         p.n_layers = 24;
         p.d_model = 896;
         p.d_ff = 4864;
@@ -154,7 +155,7 @@ private:std::shared_ptr<NativeContextPreparation> source_;std::vector<DeviceId> 
     ModelMemoryProfile createQwen36DenseLikeProfile(size_t device_weight_bytes)
     {
         ModelMemoryProfile p;
-        p.architecture = "qwen35";
+        p.architecture = llaminar2::test::syntheticDenseArch();
         p.n_layers = 65;
         p.d_model = 5120;
         p.d_ff = 27648;
@@ -180,7 +181,7 @@ private:std::shared_ptr<NativeContextPreparation> source_;std::vector<DeviceId> 
     ModelMemoryProfile createQwen36HybridMTPStateProfile()
     {
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35";
+        profile.architecture = llaminar2::test::syntheticDenseArch();
         profile.n_layers = 65;
         profile.mtp_layer_count = 1;
         profile.d_model = 5120;
@@ -214,7 +215,7 @@ private:std::shared_ptr<NativeContextPreparation> source_;std::vector<DeviceId> 
     ModelMemoryProfile createMoEOverlayProfile()
     {
         ModelMemoryProfile profile;
-        profile.architecture = "qwen35moe";
+        profile.architecture = llaminar2::test::syntheticMoEArch();
         profile.n_layers = 2;
         profile.d_model = 32;
         profile.d_ff = 64;
@@ -396,7 +397,8 @@ TEST(Test__MemoryPlanner, DistributedTPDoesNotInventLocalCollective)
 /** @test One CPU cache owner line replaces exactly the ring quote at the same useful context. */
 TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
 {
-    const auto profile = createTestProfile();
+    auto profile = createTestProfile();
+    profile.architecture = "qwen4exp";
     const auto cpu = DeviceId::cpu();
     PagedKVTierLimits tiers;
     tiers.pool_cap_bytes = std::size_t{1} << 30;
@@ -487,7 +489,8 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
  * too small or too large refuses. */
 TEST(Test__MemoryPlanner, PackedCPUServingDefaultRamBudgetAdapts)
 {
-    const auto profile = createTestProfile();
+    auto profile = createTestProfile();
+    profile.architecture = "qwen4exp";
     const auto cpu = DeviceId::cpu();
     DevicePlanConfig cfg;
     cfg.world_rank = 0;
@@ -554,6 +557,7 @@ TEST(Test__MemoryPlanner, PackedCPUServingDefaultRamBudgetAdapts)
 TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudget)
 {
     auto profile = createQwen36HybridMTPStateProfile();
+    profile.architecture = "qwen4exp";
     profile.n_layers = 64; // The same main model without its MTP block.
     profile.mtp_layer_count = 0;
     profile.tensors.pop_back();
@@ -579,13 +583,13 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     ASSERT_TRUE(on.fits());
     ASSERT_TRUE(on.packedCPUServingKV());
     const auto &pool = *on.packedCPUServingKV();
-    EXPECT_EQ(pool.recurrent_checkpoint_images, 6u) << "two records of inherited, tail and prompt end";
+    EXPECT_EQ(pool.recurrent_checkpoint_images, 12u) << "two records of inherited, tail, prompt end and 512/1024/2048 sparse frontiers";
     const auto *bom = on.physicalPlan().find({0, cpu});
     const auto live = bom->bytes(PhysicalMemoryOwner::RecurrentLiveState);
     ASSERT_GT(live, 0u);
     const auto host = bom->bytes(PhysicalMemoryOwner::PrefixHostTier);
     EXPECT_EQ(host, CPUStorageRoot<float>(2ull * profile.vocab_size, PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes() +
-        CPUStorageRoot<float>(3 * live / sizeof(float), PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes());
+        CPUStorageRoot<float>(6 * live / sizeof(float), PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes());
     EXPECT_LE(host + pool.total_bytes, limits.pool_cap_bytes);
     EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), pool.total_bytes);
     ASSERT_TRUE(pool.disk);
@@ -600,7 +604,7 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     EXPECT_EQ(indexed.packedCPUServingKV()->idle_prefixes, 256u);
     EXPECT_EQ(indexed.packedCPUServingKV()->table_geometry.bank_count, pool.table_geometry.bank_count + 256);
     EXPECT_EQ(indexed.packedCPUServingKV()->terminal_rows, 258u);
-    EXPECT_GT(indexed.packedCPUServingKV()->recurrent_checkpoint_images, 6u);
+    EXPECT_GT(indexed.packedCPUServingKV()->recurrent_checkpoint_images, 12u);
     EXPECT_LE(indexed.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier) +
         indexed.packedCPUServingKV()->total_bytes, limits.pool_cap_bytes);
 
@@ -668,7 +672,8 @@ TEST(Test__MemoryPlanner, PackedCPUSparseAttentionKeepsItsIndexInPages)
  * state that waits for the next token. Everything stays inside the authored budget. */
 TEST(Test__MemoryPlanner, PackedCPUMTPPricesBothHistoriesAndTheirPromptEnds)
 {
-    const auto profile = createQwen36HybridMTPStateProfile();
+    auto profile = createQwen36HybridMTPStateProfile();
+    profile.architecture = "qwen4exp";
     const auto cpu = DeviceId::cpu();
     DevicePlanConfig cfg;
     cfg.world_rank = 0;
@@ -715,7 +720,8 @@ TEST(Test__MemoryPlanner, PackedCPUMTPPricesBothHistoriesAndTheirPromptEnds)
 /** @test Native Q16_1 uses one KV owner with or without a disk route. */
 TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
 {
-    const auto profile = createTestProfile();
+    auto profile = createTestProfile();
+    profile.architecture = "qwen4exp";
     const auto cpu = DeviceId::cpu();
     for (const int seats : {1, 3})
     {
@@ -1403,7 +1409,7 @@ TEST(Test__MemoryPlanner,
 TEST(Test__MemoryPlanner, TerminalParticipantOwnsTrailingMTPWeights)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = 3;
     profile.mtp_layer_count = 1;
     profile.d_model = 32;
@@ -3997,7 +4003,7 @@ TEST(Test__MemoryPlanner, CPUOverlayContinuationAdmitsCompactProjectionWorkspace
         formats.emplace_back(format.label, format.tensor_type);
 
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.n_layers = 1;
     profile.d_model = 2048;
     profile.d_ff = profile.expert_feed_forward_length = 512;
@@ -4598,7 +4604,7 @@ TEST(Test__MemoryPlanner, FP16PrefillSchemaAndCodecReachWorkspaceAdmission)
         SCOPED_TRACE(::testing::Message() << device.toString() << " MoE=" << moe
             << " replicated=" << replicated << " windowed_schema=" << windowed_schema);
         auto profile = moe ? createMoEOverlayProfile() : createTestProfile();
-        profile.architecture = windowed_schema ? "unit_attention_admission_window" : (moe ? "qwen35moe" : "qwen35");
+        profile.architecture = windowed_schema ? "unit_attention_admission_window" : (moe ? llaminar2::test::syntheticMoEArch() : llaminar2::test::syntheticDenseArch());
         profile.n_layers = 2;
         profile.n_heads = moe ? 16 : 24;
         profile.n_kv_heads = moe ? 2 : 4;

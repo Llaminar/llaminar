@@ -10,6 +10,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IGPUGraphCapture.h"
 #include "backends/IWorkerGPUContext.h"
@@ -95,7 +96,7 @@ TEST(GPUPrefixCacheAccounting, NativeLayoutMatchesAdmittedSlab)
             << " precision=" << activationPrecisionToString(precision)
             << " width=" << width << " heads=" << local_heads);
         ModelMemoryProfile profile;
-        profile.architecture = hybrid_model ? "qwen35" : "qwen2";
+        profile.architecture = hybrid_model ? llaminar2::test::syntheticDenseArch() : llaminar2::test::syntheticQwen2Arch();
         profile.n_layers = 4;
         profile.n_heads = profile.n_kv_heads = 2;
         profile.head_dim = width;
@@ -659,7 +660,7 @@ TEST_P(GPUEffectiveKVSnapshotTest, ColdCaptureAndRequestResetKeepCompleteManifes
     // Reference-style projection/output bytes do not include full-context K/V
     // banks. The typed diagnostic inventory must supply that separate bound.
     ModelMemoryProfile profile;
-    profile.architecture = "qwen2";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = profile.n_heads = profile.n_kv_heads = 1;
     profile.d_model = profile.head_dim = width;
     profile.d_ff = width * 4;

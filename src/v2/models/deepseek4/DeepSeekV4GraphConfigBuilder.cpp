@@ -44,6 +44,11 @@ bool DeepSeekV4GraphConfigBuilder::populateFromModelContext(IModelContext &ctx, 
     return true;
 }
 
+ExpertSwiGLUActivationPolicy DeepSeekV4GraphConfigBuilder::routedExpertSwiGLU(const GGUFModel &model, int layer) const
+{
+    return deepSeekV4RoutedSwiGLU(model, layer);
+}
+
 void DeepSeekV4GraphConfigBuilder::populateFromDirectory(const GGUFModel &model, GraphConfig &config)
 {
     auto exact = std::make_shared<const DeepSeekV4Config>(model);

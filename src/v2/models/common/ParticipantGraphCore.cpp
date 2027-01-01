@@ -9,6 +9,7 @@
 #include "../../execution/config/RuntimeConfig.h"
 #include "../../execution/mtp/MTPTerminalGatherGeometry.h"
 #include "../../kernels/IHybridKVCache.h"
+#include "../../kernels/common/PagedBodyRecorder.h"
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../memory/BufferId.h"
 #include "../../tensors/NativeQuantisedFormatInfo.h"
@@ -718,7 +719,11 @@ namespace llaminar2
         if (capacity != input.seq_len * input.batch_size)
             throw std::invalid_argument("Model primitive rows do not match their complete forward invocation");
         if (serving)
+        {
+            if (device.is_gpu() && input.paged_body && input.paged_body->binding().piece && input.sequence_lengths_device)
+                rows.liveRows = NativeIntInput{device, input.sequence_lengths_device, 1};
             return rows;
+        }
         const int32_t *count = nullptr;
         if (device.is_gpu())
         {
@@ -742,9 +747,14 @@ namespace llaminar2
     DeviceRowRange ParticipantGraphCore::singleRequestProjectionQueryRows(int capacity, DeviceId device) const
     {
         const auto &input = modelForwardInput();
-        // Every row of a serving step is live; a grouped one has one row per request.
+        // Every row of a serving step is live except a counted prompt piece whose live row count is device-resident.
         if (!input.servingSeats().empty() || input.paged_body != nullptr)
-            return DeviceRowRange::fullyActive(modelExtensionRows(input.seq_len * input.batch_size, device).capacity);
+        {
+            const int rows = modelExtensionRows(input.seq_len * input.batch_size, device).capacity;
+            if (device.is_gpu() && input.paged_body && input.paged_body->binding().piece && input.sequence_lengths_device)
+                return DeviceRowRange::deviceCounted(rows, input.sequence_lengths_device);
+            return DeviceRowRange::fullyActive(rows);
+        }
         if (capacity <= 0 || input.seq_len != capacity || input.batch_size != 1 || input.device != device ||
             (input.execution_phase != ForwardExecutionPhase::Prefill && input.execution_phase != ForwardExecutionPhase::Decode) ||
             (input.execution_role != ForwardExecutionRole::MainInference &&

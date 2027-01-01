@@ -9,6 +9,7 @@
  */
 #pragma once
 #include "PipelineGenerationTestSupport.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "OriginalNativePipelineReplayAdmission.h"
 #include "../../../utils/PipelineForwardOnlyFaultProbe.h"
 
@@ -51,7 +52,7 @@ TEST_P(PipelineForwardOnlyFailure, ForwardedTerminalEnqueueErrorRetiresBeforeRet
         fault_point == "second" ? 2u : size_t(3 * participant_count + 2);
     SCOPED_TRACE(::testing::Message() << "participants=" << participant_count << " copy=" << failure_copy);
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = participant_count;
     profile.d_model = profile.head_dim = profile.vocab_size = 32;
     profile.d_ff = 64;

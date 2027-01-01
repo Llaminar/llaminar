@@ -9,6 +9,7 @@
  * registry injection, keeping compute-H expert output separate from HC residuals.
  */
 #include "execution/moe/MoEProjectionArenaGeometry.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "execution/local_execution/graph/GraphResolver.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
@@ -136,7 +137,7 @@ namespace
     ModelMemoryProfile profileFor(const std::string &format)
     {
         ModelMemoryProfile p;
-        p.architecture = "qwen35moe";
+        p.architecture = llaminar2::test::syntheticMoEArch();
         p.n_layers = 3; p.mtp_layer_count = 1;
         p.d_model = 2048; p.d_ff = 1024;
         p.n_heads = 16; p.n_kv_heads = 2; p.head_dim = 128; p.vocab_size = 128;
@@ -284,20 +285,21 @@ TEST(MoEProjectionArenaGeometry, RejectsInvalidInputsWithoutInventingCapacity)
     EXPECT_THROW(layout.bytes(std::numeric_limits<std::size_t>::max()), std::overflow_error);
 }
 
-/** @test The real registry constructs a declaration before injecting model metadata. */
+/** @test The pre-contraction MoE graph builder waits for source injection before resolving schema. */
 TEST(MoEProjectionArenaGeometry, RegisteredBuilderWaitsForSourceInjectionBeforeResolvingSchema)
 {
+    EXPECT_FALSE(GraphBuilderRegistry::isSupported("qwen35moe"));
     GraphConfig config;
     config.moe.routed_compute_policy = RoutedExpertComputePolicy::GateUpOwnedDownColumns;
     std::shared_ptr<IGraphBuilder> builder;
-    ASSERT_NO_THROW(builder = GraphBuilderRegistry::create("qwen35moe", config, nullptr));
+    ASSERT_NO_THROW(builder = std::make_shared<Qwen35MoEGraph>(config, nullptr));
     ASSERT_NE(builder, nullptr);
     EXPECT_THROW(builder->getSchema(), std::logic_error);
     EXPECT_THROW(builder->setModelContext(nullptr), std::invalid_argument);
     // Failed injection still cannot fall back to the whole-expert schema.
     EXPECT_THROW(builder->getSchema(), std::logic_error);
     config.moe.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
-    ASSERT_NO_THROW(builder = GraphBuilderRegistry::create("qwen35moe", config, nullptr));
+    ASSERT_NO_THROW(builder = std::make_shared<Qwen35MoEGraph>(config, nullptr));
     EXPECT_NO_THROW(builder->getSchema());
 }
 

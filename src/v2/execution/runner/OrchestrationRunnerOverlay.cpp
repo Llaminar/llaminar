@@ -9,6 +9,7 @@
 #include "execution/serving/ModelServingState.h"
 #include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
 #include "OrchestrationRunnerInternal.h"
+#include "memory/NUMAAllocator.h"
 #include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include <deque>
@@ -601,7 +602,12 @@ namespace llaminar2
                         const auto table_result = capacity_phase(
                             {static_cast<std::uint32_t>(candidate_rows), "overlay-candidate.fixed-head-complete-bom"}, [&]
                         {
-                            const auto requests = gatherOverlayImmutableTableRequests(*local_frame, overlay_world, profile);
+                            auto requests = gatherOverlayImmutableTableRequests(*local_frame, overlay_world, profile);
+                            for (auto &req : requests)
+                                if (req.input.host().world_rank == plan_.rank)
+                                    if (const auto node = req.input.hostPlacement().numaNode())
+                                        req.input = req.input.withRAMNodePlacementSupported(
+                                            NUMAAllocator::instance().canBindExternalRangeOnNode(*node));
                             auto finalized = finalizeMoEOverlayRowCandidate(
                                 plan_.runtime.ngram_table_policy, [&]
                             {
@@ -718,6 +724,11 @@ namespace llaminar2
                                     peers.push_back({rank.rank,rank.cpu.numa_node});
                             request.input=request.input.withHostPeers(std::move(peers));
                         }
+                        for (auto &req : complete_requests)
+                            if (req.input.host().world_rank == plan_.rank)
+                                if (const auto node = req.input.hostPlacement().numaNode())
+                                    req.input = req.input.withRAMNodePlacementSupported(
+                                        NUMAAllocator::instance().canBindExternalRangeOnNode(*node));
                         const auto shadow_req = selected_shadow_req.has_value()
                             ? *selected_shadow_req
                             : buildLMHeadShadowAdmissionRequest(profile,selected_local_capacity->device_inputs);

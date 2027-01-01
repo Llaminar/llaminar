@@ -168,6 +168,18 @@ public:
     {
         return cpu_routed_experts_streaming_from_ssd_;
     }
+    /** @brief Record whether OS/container memory-policy permissions allow exact-node RAM binding. */
+    ImmutableRowTablePlacementInput withRAMNodePlacementSupported(bool supported) const
+    {
+        auto copy = *this;
+        copy.ram_node_placement_supported_ = supported;
+        return copy;
+    }
+    /** @return True when exact-node RAM placement is permitted by the current host OS/container. */
+    [[nodiscard]] bool ramNodePlacementSupported() const noexcept
+    {
+        return ram_node_placement_supported_;
+    }
 private:
     /**
      * @brief Only the checked factory binds source and observed resources.
@@ -191,6 +203,7 @@ private:
     std::vector<PhysicalMemoryResource> gpu_resources_; ///< Source participants never become graph consumers.
     NativeGraphObjectGeometry graph_objects_; ///< Owner evidence; never this binary's ABI for a remote GPU.
     bool cpu_routed_experts_streaming_from_ssd_ = false; ///< Explicit policy flag; never inferred from ExpertOverlay PMA owners.
+    bool ram_node_placement_supported_ = true; ///< Host OS mempolicy capability for exact-node RAM binding; pure tests keep true.
 };
 /**
  * @brief Exact incremental mode costs, excluding table storage itself.

@@ -23,6 +23,7 @@
 #include "../execution/local_execution/device/LayerDevicePlacement.h"
 #include "../execution/mpi_orchestration/IExecutionPlanBuilder.h" // For ModelConfig
 #include "../loaders/IWeightManager.h"                            // For IWeightManager interface
+#include "../kernels/common/ExpertSwiGLUActivationPolicy.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -36,6 +37,7 @@ namespace llaminar2
     class IModelContext;
     class IKVCache;
     class TensorBase;
+    struct GGUFModel;
     /**
      * @brief Result of building graph configuration
      *
@@ -156,6 +158,18 @@ namespace llaminar2
         {
             (void)ctx;
             (void)device;
+        }
+
+        /**
+         * @brief Operand limit of the routed experts of a layer, for a runner that holds only the file of the model.
+         * @return The policy that the model's own graph uses; the default is ordinary SwiGLU.
+         * @throws std::invalid_argument when the metadata of the model is invalid.
+         */
+        [[nodiscard]] virtual ExpertSwiGLUActivationPolicy routedExpertSwiGLU(const GGUFModel &model, int layer) const
+        {
+            (void)model;
+            (void)layer;
+            return {};
         }
 
         /**

@@ -30,7 +30,7 @@
 #include "loaders/PreparedWeightStore.h"
 #include "execution/runner/IOrchestrationRunnerFactory.h"
 #include "loaders/ModelLoader.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "models/qwen35/Qwen35Graph.h"
 #include "loaders/WeightPlan.h"
 #include "transfer/TransferEngine.h"

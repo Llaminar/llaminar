@@ -920,11 +920,11 @@ SERVING_PAGE_RULE std::uint32_t attachPrefix(State &s, std::uint32_t seat)
         to.kept_entry = entry;
         to.cached_tokens = ++to.kept_pages * s.pages.page_rows;
     }
-    if (checkpoint) s.prefixes.page[to.kept_entry - 1u].restored = s.prefixes.clock;
+    if (checkpoint) serving_pages::noteCheckpointReuse(s.prefixes, to.kept_entry);
     return checkpoint;
 }
 /** First boundary inside a long prompt at which recurrent state is saved; the others follow at doubling distance. */
-inline constexpr std::uint32_t kFirstFrontier = 4096;
+inline constexpr std::uint32_t kFirstFrontier = 512;
 /**
  * @return The first place after @p done rows at which the state of a prompt is saved, or zero.
  *
@@ -1273,7 +1273,7 @@ SERVING_PAGE_RULE void commit(State &s, Step &step, const Decoded &decoded, std:
         }
         // The seat has the state behind copied rows only after the last of them.
         if ((!step.loads || rows == to.loadable) && nextCheckpoint(s, seat, rows - 1u) == rows && to.kept_pages * s.pages.page_rows == rows)
-            step.save = serving_pages::takeCheckpoint(s.prefixes, to.kept_entry);
+            step.save = serving_pages::takeCheckpoint(s.pages, s.prefixes, to.kept_entry, nextCheckpoint(s, seat, rows) != 0u);
     }
     finishDecodes(s, step, decoded);
     if (step.prompt_ends) addOutput(s, step.prompt.seat, first_output);

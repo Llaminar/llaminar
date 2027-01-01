@@ -7,6 +7,7 @@
  * descriptors and price GPU metadata without opening a device or model.
  */
 #include "planning/QwenSparseSnapshotMemory.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include <gtest/gtest.h>
 #include <limits>
 #include <array>
@@ -287,7 +288,7 @@ TEST(QwenSparseSnapshotState, ActualDescriptorsAndPlannerShareStateCapacityAndOn
 /** @test Existing ordinary metadata keeps its declared bytes; unpaired source selections fail explicitly. */
 TEST(QwenSparseSnapshotState, OrdinaryProfileAndEmptySelectionKeepExistingAdmission)
 {
-    ModelMemoryProfile profile;profile.architecture="qwen2";profile.n_layers=1;
+    ModelMemoryProfile profile;profile.architecture=llaminar2::test::syntheticQwen2Arch();profile.n_layers=1;
     profile.d_model=64;profile.d_ff=128;profile.n_heads=profile.n_kv_heads=1;
     profile.head_dim=64;profile.vocab_size=256;profile.max_seq_len=4096;
     DevicePlanConfig cfg;cfg.world_rank=0;cfg.device=DeviceId::cuda(0);cfg.device_compute_units=60;

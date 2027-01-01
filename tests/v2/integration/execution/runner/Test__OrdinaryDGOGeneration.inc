@@ -32,7 +32,7 @@ TEST_P(PipelineMTPStateOwnership, OrdinaryPipelineHasOneTailResponseOwner)
     // and one rank-wide ledger. No independent collective allocator may
     // materialize fence words outside admission.
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = participant_count;
     profile.d_model = profile.head_dim = profile.vocab_size = 32;
     profile.d_ff = 64;
@@ -594,7 +594,7 @@ TEST_P(PipelineMTPStateOwnership, OrdinaryPipelineForwardOnlyPreservesPendingTea
     // and one rank-wide ledger. No independent collective allocator may
     // materialize fence words outside admission.
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = llaminar2::test::syntheticDenseArch();
     profile.n_layers = participant_count;
     profile.d_model = profile.head_dim = profile.vocab_size = 32;
     profile.d_ff = 64;

@@ -30,6 +30,8 @@ public:
 
     /** @brief Authenticate exact metadata and populate the participant's model contract. */
     bool populateFromModelContext(IModelContext &ctx, GraphConfig &config) override;
+    /** @brief Operand limit of the routed experts from the metadata of the file. */
+    ExpertSwiGLUActivationPolicy routedExpertSwiGLU(const GGUFModel &model, int layer) const override;
     /** @brief Apply an exact directory to an existing local layer range. */
     static void populateFromDirectory(const GGUFModel &model, GraphConfig &config);
     /** @brief Bind ordinary MoE roles plus the DeepSeek-V4 extension roles. */

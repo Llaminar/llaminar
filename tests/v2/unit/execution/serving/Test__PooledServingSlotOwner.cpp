@@ -1830,6 +1830,96 @@ TEST(PooledServingSlotOwner, MultiTurnSharedCheckpointsEvictCleanlyUnderImagePre
     }
 }
 
+/** @test A prompt-end checkpoint whose only earlier checkpoint is more than one page behind
+ * (for example when a GPU whole-page checkpoint was evicted before archival) must NOT be treated
+ * as cheaply disposable when another prompt tries to save its own prompt-end. */
+TEST(PooledServingSlotOwner, PromptEndWithoutAdjacentBoundaryIsNotTreatedAsDisposable)
+{
+    constexpr int kSeats = 2;
+    constexpr int kGPUPage = 16;
+    constexpr std::size_t kStateBytes = 256;
+    constexpr std::size_t kImages = 4;
+    const auto cpu = DeviceId::cpu();
+    const PagedKVInstancePolicy policy{kGPUPage, 4 * kSeats + 4 + 32, 4, 3 * kSeats + 2,
+        PagedKVForwardWorkspacePlan{kSeats, 64, 1, kDim}};
+    const PagedKVPoolBudget budget{.remaining_budget_bytes = 1u << 20,
+        .page = test::kvPage(kGPUPage, 1, kDim, KVStorageFormat::FP32, kLayers),
+        .request_records = policy.request_records, .max_pages_per_request = 40};
+    auto plan = planPagedKVInstance({}, budget, policy, cpu);
+    plan->pool_geometry.frames = 128;
+    plan->table_geometry.frame_capacity = 260;
+    const auto local = CPUStoragePlacement::local();
+    plan->total_bytes = PhysicalPagePool::physicalBytes(plan->pool_geometry, cpu) +
+        CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, cpu) +
+        plan->forward_workspaces->physicalBytes(plan->pool_geometry.page, plan->table_geometry, cpu, local);
+    auto instance = std::move(*PagedKVInstance::create(admit(PhysicalMemoryOwner::KVCache, plan->total_bytes), *plan, cpu));
+    GPUServingPages pages = GPUServingPages::of(
+        {.family = KVCacheFamily::Hybrid, .format = KVStorageFormat::FP32, .layers = kLayers, .query_heads = 1, .kv_heads = 1, .head_dim = kDim},
+        kGPUPage, DeviceId::cuda(0));
+    GPUServingPooledTier tier(instance, pages, kGPUPage, kSeats, 32, testClock);
+    tier.bindRecurrent(kStateBytes, {1u}, kImages, admit(PhysicalMemoryOwner::PrefixHostTier, kImages * kStateBytes));
+    std::vector<std::uint8_t> page_bytes(pages.frame_bytes * 40, 0x3Au);
+    std::vector<std::uint8_t> state_bytes(kStateBytes, 0x5Bu);
+    std::vector<float> logits(kVocab, 1.0f);
+    const ServingPageBuffer buf{page_bytes, pages.frame_bytes, state_bytes, logits, 0u};
+
+    std::string error;
+    IServingLowerTier::Found found{};
+    // 1. Oldest idle entry (clock=100): saves only whole=16 (img 1).
+    clock_seconds = 100;
+    {
+        ServingBatchRequest req; req.id = 1; req.prompt = prompt(20, 99);
+        ASSERT_EQ(tier.open(0, req, found, error), IServingLowerTier::Opening::Ready) << error;
+        ASSERT_TRUE(tier.write(0, 0, 16, buf, error));
+        tier.writeState(0, state_bytes);
+        tier.publish(0);
+    }
+    // 2. Turn 1 (clock=200): saves whole=16 (img 2).
+    clock_seconds = 200;
+    const Tokens turn1 = prompt(20, 10);
+    {
+        ServingBatchRequest req; req.id = 2; req.prompt = turn1;
+        ASSERT_EQ(tier.open(0, req, found, error), IServingLowerTier::Opening::Ready) << error;
+        ASSERT_TRUE(tier.write(0, 0, 16, buf, error));
+        tier.writeState(0, state_bytes);
+        tier.publish(0);
+    }
+    // 3. Turn 2 (clock=300, NEWEST!): extends turn1 to 84 tokens. Inherits @16 (img 2), skips whole=80
+    //    (simulating GPU whole-page eviction), and writes ONLY prompt_end=84 (img 3, gap 68 > page 16).
+    clock_seconds = 300;
+    Tokens turn2 = turn1;
+    for (int i = 0; i < 64; ++i) turn2.push_back(40000 + i);
+    {
+        ServingBatchRequest req; req.id = 3; req.prompt = turn2;
+        ASSERT_EQ(tier.open(0, req, found, error), IServingLowerTier::Opening::Ready) << error;
+        EXPECT_EQ(found.rows, 16u);
+        ASSERT_TRUE(tier.write(0, 16, 68, buf, error));
+        tier.writeState(0, state_bytes);
+        tier.publish(0);
+    }
+    // 4. New prompt B (clock=400) fills img 4 (@16) and then needs 1 eviction for @20.
+    //    With the adjacent-boundary guard, turn2@84 is NOT misclassified as a disposable prompt-end,
+    //    so LRU evicts the oldest entry (clock=100) and turn2@84 survives intact.
+    clock_seconds = 400;
+    {
+        ServingBatchRequest req; req.id = 4; req.prompt = prompt(20, 77);
+        ASSERT_EQ(tier.open(1, req, found, error), IServingLowerTier::Opening::Ready) << error;
+        ASSERT_TRUE(tier.write(1, 0, 16, buf, error));
+        tier.writeState(1, state_bytes);
+        ASSERT_TRUE(tier.write(1, 16, 4, buf, error));
+        tier.writeState(1, state_bytes);
+        tier.publish(1);
+    }
+    // 5. Turn 3 extending turn2 MUST still hit 84 (not truncated back to 16!).
+    clock_seconds = 500;
+    Tokens turn3 = turn2;
+    for (int i = 0; i < 16; ++i) turn3.push_back(50000 + i);
+    ServingBatchRequest req; req.id = 5; req.prompt = turn3;
+    ASSERT_EQ(tier.open(0, req, found, error), IServingLowerTier::Opening::Ready) << error;
+    EXPECT_EQ(found.rows, 84u) << "newest prompt_end@84 had no adjacent whole-page boundary and must not be dropped ahead of older LRU entries";
+    tier.close(0);
+}
+
 /** @test Boundary policy: page-aligned tail, sparse frontiers, prompt end. */
 TEST(PooledServingSlotOwner, HybridCheckpointBoundariesFollowThePromptNotTheChunk)
 {
@@ -1840,7 +1930,11 @@ TEST(PooledServingSlotOwner, HybridCheckpointBoundariesFollowThePromptNotTheChun
     EXPECT_TRUE(on.boundaries(150, 150).empty());
     EXPECT_EQ(on.boundaries(128, 0), std::vector<int>({64, 128}));
     EXPECT_EQ(on.boundaries(40, 0), std::vector<int>({40}));
+    EXPECT_EQ(on.boundaries(1800, 0), std::vector<int>({512, 1024, 1792, 1800}));
     EXPECT_EQ(on.boundaries(20000, 5000), std::vector<int>({8192, 16384, 19968, 20000}));
+    EXPECT_TRUE(on.sparseFrontier(512));
+    EXPECT_TRUE(on.sparseFrontier(1024));
+    EXPECT_TRUE(on.sparseFrontier(2048));
     EXPECT_TRUE(on.sparseFrontier(8192));
     EXPECT_FALSE(on.sparseFrontier(12288));
     const PooledCheckpointPolicy mtp{64, true, true};
@@ -1848,17 +1942,18 @@ TEST(PooledServingSlotOwner, HybridCheckpointBoundariesFollowThePromptNotTheChun
     EXPECT_EQ(mtp.boundaries(150, 127), std::vector<int>({150}));
     EXPECT_EQ(mtp.boundaries(40, 0), std::vector<int>({40}));
     EXPECT_EQ(mtp.boundaries(20000, 5000), std::vector<int>({8191, 16383, 19967, 20000}));
+    EXPECT_TRUE(mtp.sparseFrontier(511));
     EXPECT_TRUE(mtp.sparseFrontier(8191));
     EXPECT_FALSE(mtp.sparseFrontier(8192));
     // No boundary divides a range that one step computes as a whole.
     const std::vector<std::pair<int, int>> images{{100, 162}, {4000, 4200}};
     EXPECT_EQ(on.boundaries(170, 0, images), std::vector<int>({64, 170}));
     EXPECT_EQ(on.boundaries(230, 0, images), std::vector<int>({192, 230}));
-    EXPECT_EQ(on.boundaries(9000, 0, images), std::vector<int>({8192, 8960, 9000})) << "4096 lies in the second image";
+    EXPECT_EQ(on.boundaries(9000, 0, images), std::vector<int>({512, 1024, 2048, 8192, 8960, 9000})) << "4096 lies in the second image";
     EXPECT_EQ(mtp.boundaries(170, 0, images), std::vector<int>({63, 170}));
     EXPECT_EQ(on.boundaries(60, 0, std::vector<std::pair<int, int>>{{0, 60}}), std::vector<int>({60}));
-    EXPECT_EQ(on.imagesPerRecord(4096), 3u);
-    EXPECT_EQ(off.imagesPerRecord(20000), 5u);
+    EXPECT_EQ(on.imagesPerRecord(4096), 6u);
+    EXPECT_EQ(off.imagesPerRecord(20000), 8u);
 }
 
 // ===========================================================================

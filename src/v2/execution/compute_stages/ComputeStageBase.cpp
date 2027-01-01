@@ -190,16 +190,12 @@ namespace llaminar2
             return "NATIVE_REDUCE_SCATTER";
         case ComputeStageType::MOE_PROJECTION_PHASE:
             return "MOE_PROJECTION_PHASE";
-        case ComputeStageType::ALLGATHER_V:
-            return "ALLGATHER_V";
         case ComputeStageType::SEND_ACTIVATIONS:
             return "SEND_ACTIVATIONS";
         case ComputeStageType::RECV_ACTIVATIONS:
             return "RECV_ACTIVATIONS";
         case ComputeStageType::LOCAL_PP_TRANSFER:
             return "LOCAL_PP_TRANSFER";
-        case ComputeStageType::GLOBAL_PP_TRANSFER:
-            return "GLOBAL_PP_TRANSFER";
         case ComputeStageType::COPY:
             return "COPY";
         case ComputeStageType::ROW_SELECT:
@@ -218,8 +214,6 @@ namespace llaminar2
             return "QK_NORM";
         case ComputeStageType::FUSED_RESIDUAL_NORM:
             return "FUSED_RESIDUAL_NORM";
-        case ComputeStageType::FUSED_ADD_ALLREDUCE:
-            return "FUSED_ADD_ALLREDUCE";
         case ComputeStageType::KV_CACHE_APPEND:
             return "KV_CACHE_APPEND";
         case ComputeStageType::KV_CACHE_GATHER:

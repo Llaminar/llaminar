@@ -26,7 +26,7 @@
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/qwen4exp/ImmutableResidentLookupKernels.h"
 #include "kernels/qwen4exp/ImmutableLookupKernels.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "tensors/TensorFactory.h"
 #include "transfer/TransferEngine.h"
 #include "execution/qwen4exp/ImmutableLookupExecutionBoundary.h"

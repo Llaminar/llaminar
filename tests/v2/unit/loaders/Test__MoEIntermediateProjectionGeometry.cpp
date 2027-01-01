@@ -11,6 +11,7 @@
  * model, or kernel submission is needed.
  */
 #include "execution/moe/MoEExpertProjectionOwnership.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "execution/moe/MoEExpertShardCohort.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "execution/moe/ExpertPreparedMemoryGeometry.h"
@@ -306,7 +307,7 @@ TEST(MoEIntermediateProjectionGeometry, CompactViewsPreserveEveryNativeFormatWit
 TEST(MoEIntermediateProjectionGeometry, SizingAndWorkUseExactLocalNKAndFullExpertInventory)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35moe";
+    profile.architecture = llaminar2::test::syntheticMoEArch();
     profile.n_layers = 1;
     profile.expert_count = 512;
     profile.d_model = 2560;
