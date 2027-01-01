@@ -595,10 +595,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     constexpr int kDead = INT_MIN, kForward = INT_MIN + 1;
     __device__ __forceinline__ bool ofForward(int id) { return unsigned(id - kForward) < kWideMaxRows; }
     /** @param r Row that reads (or block width when Block && !Seats). @param before Rows of its request in front of it (or first row of its block when Block). @param position Its position. */
-    template <bool Selected, bool Block>
+    template <bool Selected, bool Block, bool Wide = false>
     __device__ __forceinline__ void fetchRowSlots(const sparse::StripPlan &strip, unsigned r, unsigned before, int position, int first, int count, const flow::Packet *shortlist, unsigned tag, int *slots)
     {
-        const int t = threadIdx.x, index = first + t;
+        const int t = Wide ? int(flow::again(threadIdx.x)) : int(threadIdx.x), index = first + t;
         if (t < count)
         {
             int slot = kDead;
@@ -651,7 +651,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     template <bool Seats, bool Block, bool Wide, class Rows>
     __device__ __forceinline__ void stageKeys(const SparseAttentionArgs &a, const Forward<Wide> &all, unsigned r, int slot, Rows &rows)
     {
-        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, offset = 8 * (lane & 7), d = 64 * warp + offset;
+        const int tid = Wide ? int(flow::again(threadIdx.x)) : int(threadIdx.x), lane = tid & 31, warp = tid >> 5, offset = 8 * (lane & 7), d = 64 * warp + offset;
         const bool exact = warp == 7;
         int id[4];
         unsigned w[4][4];
@@ -695,23 +695,150 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         s.qk = unsigned(s.tiles * s.groups);
         s.pv = unsigned(8 * p.chunks * s.groups);
     }
-    /** @brief stageValues() with the rows of this forward. */
+    /** @brief Write one forward raw key row into bank.keys[warp][slotRow] (for non-sliding pos<128 last-tile seat reuse). */
+    template <bool Wide>
+    __device__ __forceinline__ void appendForwardKey(const Forward<Wide> &all, unsigned r, int slotRow, cuda_detail::SparsePartitionScratch &bank)
+    {
+        __syncthreads();
+        const int tid = int(flow::again(threadIdx.x)), lane = tid & 31, warp = tid >> 5;
+        if (lane < 8)
+        {
+            const int offset = 8 * lane, d = 64 * warp + offset;
+            const float *const row = all[r].normal[1];
+            *reinterpret_cast<uint4 *>(bank.keys[warp][slotRow] + offset) =
+                make_uint4(exactPair(row, d), exactPair(row, d + 2), exactPair(row, d + 4), exactPair(row, d + 6));
+        }
+        __syncthreads();
+    }
+    /** @brief Write one forward raw key row into ValueBank::key[tileIdx][slotRow] (for non-sliding pos<128 last-tile seat reuse). */
+    template <bool Wide>
+    __device__ __forceinline__ void appendForwardValue(const Forward<Wide> &all, unsigned r, int slice, int tileIdx, int slotRow, ValueBank &s)
+    {
+        __syncthreads();
+        if (const int tid = int(flow::again(threadIdx.x)); tid < 16)
+        {
+            const int d = slice * 64 + 4 * tid;
+            const float *const row = all[r].normal[1];
+            *reinterpret_cast<uint2 *>(s.key[tileIdx][slotRow] + ((4 * tid) ^ ((slotRow & 7) * 8))) =
+                make_uint2(exactPair(row, d), exactPair(row, d + 2));
+        }
+        __syncthreads();
+    }
+    /** @brief Shift staged 16-key SMEM tile left by 1 row and load only the 1 new key into row 15 (16x less HBM traffic on pos>=127). */
+    template <bool Seats, bool Wide>
+    __device__ __forceinline__ void shiftKeysByOne(const SparseAttentionArgs &a, const Forward<Wide> &all, unsigned r, int slot15, cuda_detail::SparsePartitionScratch &bank)
+    {
+        __syncthreads();
+        {
+            const int tid = int(flow::again(threadIdx.x)), lane = tid & 31, warp = tid >> 5;
+#pragma unroll 1
+            for (int k = 0; k < 15; ++k)
+            {
+                const unsigned v = reinterpret_cast<const unsigned *>(bank.keys[warp][k + 1])[lane];
+                __syncwarp();
+                reinterpret_cast<unsigned *>(bank.keys[warp][k])[lane] = v;
+                __syncwarp();
+            }
+        }
+        {
+            const int tid = int(flow::again(threadIdx.x)), lane = tid & 31, warp = tid >> 5;
+            if (lane < 8)
+            {
+                const int offset = 8 * lane, d = 64 * warp + offset;
+                const bool exact = warp == 7;
+                const std::uint8_t *const e = entryOf<Seats, false>(a, all, r, slot15);
+                const std::uint8_t *const codes = e + (exact ? 448 + 2 * offset : d);
+                const unsigned w0 = issueWord(codes);
+                const unsigned w1 = issueWord(codes + 4);
+                const unsigned w2 = issueWord(exact ? codes + 8 : e + 576 + (warp & 4));
+                const unsigned w3 = exact ? issueWord(codes + 12) : 0u;
+                uint4 v = make_uint4(w0, w1, w2, w3);
+                if (!exact)
+                {
+                    const float scale = __uint_as_float(((w2 >> (8 * (warp & 3))) & 255u) << 23);
+                    v = make_uint4(sparse::packedKVPair(w0, scale), sparse::packedKVPair(w0 >> 16, scale),
+                                   sparse::packedKVPair(w1, scale), sparse::packedKVPair(w1 >> 16, scale));
+                }
+                if (slot15 == kDead) v = {};
+                else if (ofForward(slot15))
+                {
+                    const float *const row = all[unsigned(slot15 - kForward)].normal[1];
+                    v = make_uint4(exactPair(row, d), exactPair(row, d + 2), exactPair(row, d + 4), exactPair(row, d + 6));
+                }
+                *reinterpret_cast<uint4 *>(bank.keys[warp][15] + offset) = v;
+            }
+        }
+        __syncthreads();
+    }
+
+    /** @brief Shift nRawTiles raw tiles in ValueBank::key left by 1 row and load only the 1 new raw key into [nRawTiles-1][15]. */
+    template <bool Seats, bool Wide>
+    __device__ __forceinline__ void shiftValueRawByOne(const SparseAttentionArgs &a, const Forward<Wide> &all, unsigned r, int slice, int nRawTiles, int lastSlot, ValueBank &s)
+    {
+        {
+            const int tid = int(flow::again(threadIdx.x)), i = tid >> 4, j = tid & 15;
+            const int dstCol = (4 * j) ^ ((i & 7) * 8);
+            const int srcI = (i + 1) & 15;
+            const int srcCol = (4 * j) ^ ((srcI & 7) * 8);
+#pragma unroll 1
+            for (int t = 0; t < nRawTiles; ++t)
+            {
+                const int srcT = t + (i == 15 ? 1 : 0);
+                uint2 val = make_uint2(0u, 0u);
+                if (srcT < nRawTiles) val = *reinterpret_cast<const uint2 *>(s.key[srcT][srcI] + srcCol);
+                __syncthreads();
+                if (srcT < nRawTiles) *reinterpret_cast<uint2 *>(s.key[t][i] + dstCol) = val;
+                __syncthreads();
+            }
+        }
+        {
+            const int tid = int(flow::again(threadIdx.x)), i = tid >> 4, j = tid & 15;
+            if (i == 15)
+            {
+                const int d = slice * 64 + 4 * j;
+                const std::uint8_t *const e = entryOf<Seats, false>(a, all, r, lastSlot);
+                unsigned lo = issueWord(e + (slice == 7 ? 448 + j * 8 : d));
+                unsigned hi = issueWord(e + (slice == 7 ? 452 + j * 8 : 576 + (slice & 4)));
+                if (slice != 7)
+                {
+                    const float scale = __uint_as_float(((hi >> (8 * (slice & 3))) & 255u) << 23);
+                    hi = sparse::packedKVPair(lo >> 16, scale);
+                    lo = sparse::packedKVPair(lo, scale);
+                }
+                if (lastSlot == kDead) lo = hi = 0u;
+                else if (ofForward(lastSlot))
+                {
+                    const float *const row = all[unsigned(lastSlot - kForward)].normal[1];
+                    lo = exactPair(row, d);
+                    hi = exactPair(row, d + 2);
+                }
+                *reinterpret_cast<uint2 *>(s.key[nRawTiles - 1][15] + ((4 * j) ^ 56)) = make_uint2(lo, hi);
+            }
+        }
+        __syncthreads();
+    }
+
+    /** @brief stageValueRows() for tile sub-range [startTile, endTile) of a chunk (allows reusing identical prefix/compressed tiles). */
     template <bool Selected, bool Block, bool Seats, bool Wide>
-    __device__ __forceinline__ void stageValueRows(const SparseAttentionArgs &a, const Forward<Wide> &all, unsigned r, unsigned before, const AttentionPlan &p, unsigned task, int base, ValueBank &s)
+    __device__ __forceinline__ void stageValueRowsRange(const SparseAttentionArgs &a, const Forward<Wide> &all, unsigned r, unsigned before,
+        const AttentionPlan &p, unsigned task, int base, int startTile, int endTile, ValueBank &s)
     {
         const int slice = task & 7, chunk = task / (8 * p.strip.groups);
         const int first = chunk * p.strip.per + base, count = min(10, min(p.strip.per - base, p.strip.tiles - first));
-        const int i = threadIdx.x / 16, j = threadIdx.x & 15, d = slice * 64 + 4 * j;
-        fetchRowSlots<Selected, Block>(p.strip, Block ? (Seats ? rowWidthOf(all, r) : all.rows) : r, Block ? (Seats ? r - before : 0u) : before, p.position, first * 16, count * 16, all.banks[r].shortlist, all.tag(r), s.slot[0]);
+        const int loT = startTile, hiT = min(count, endTile);
+        if (loT >= hiT) return;
+        fetchRowSlots<Selected, Block, Wide>(p.strip, Block ? (Seats ? rowWidthOf(all, r) : all.rows) : r, Block ? (Seats ? r - before : 0u) : before,
+            p.position, (first + loT) * 16, (hiT - loT) * 16, all.banks[r].shortlist, all.tag(r), s.slot[loT]);
+        const int tid = Wide ? int(flow::again(threadIdx.x)) : int(threadIdx.x), i = tid / 16, j = tid & 15, d = slice * 64 + 4 * j;
 #pragma unroll 1
-        for (int from = 0; from < count; from += 5)
+        for (int from = loT; from < hiT; from += 4)
         {
-            int id[5];
-            unsigned word[5][2];
+            int id[4];
+            unsigned word[4][2];
 #pragma unroll
-            for (int k = 0; k < 5; ++k)
+            for (int k = 0; k < 4; ++k)
             {
-                if (from + k < count)
+                if (from + k < hiT)
                 {
                     id[k] = s.slot[from + k][i];
                     const std::uint8_t *const e = entryOf<Seats, Block>(a, all, r, id[k]);
@@ -725,8 +852,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
             }
 #pragma unroll
-            for (int k = 0; k < 5; ++k)
-                if (from + k < count)
+            for (int k = 0; k < 4; ++k)
+                if (from + k < hiT)
                 {
                     unsigned lo = word[k][0], hi = word[k][1];
                     if (slice != 7)
@@ -745,6 +872,13 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     *reinterpret_cast<uint2 *>(s.key[from + k][i] + ((4 * j) ^ ((i & 7) * 8))) = make_uint2(lo, hi);
                 }
         }
+    }
+
+    /** @brief stageValues() with the rows of this forward. */
+    template <bool Selected, bool Block, bool Seats, bool Wide>
+    __device__ __forceinline__ void stageValueRows(const SparseAttentionArgs &a, const Forward<Wide> &all, unsigned r, unsigned before, const AttentionPlan &p, unsigned task, int base, ValueBank &s)
+    {
+        stageValueRowsRange<Selected, Block, Seats, Wide>(a, all, r, before, p, task, base, 0, 10, s);
     }
 
     /**
@@ -901,22 +1035,28 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto scoring = [&] { return Selected && parked(frame.scoring) != 0u; };
         const auto busyScorers = [&](unsigned visible) { return min(roles().early - 1u, (visible + kKeysPerTask - 1u) / kKeysPerTask); };
 
-        // ---- residual streams, 32 blocks per row (1-wave batched on Wide to read mixer weights ONCE)
+        // ---- residual streams, 32 blocks per row (1-wave batched on Wide to read mixer weights ONCE; borrows lentBlocks on CSA !scoring!)
         const auto stateBlocks = [&] { return RowsSchedule::stateBlocks(roles(), scoring()).count; };
         const auto holder = [&] { return b() >= roles().early + Schedule::kRowBlocks ? roles().holder(b()) : ~0u; };
+        const auto lentUnit = [&] {
+            const unsigned lent = RowsSchedule::lentBlocks(roles(), scoring());
+            return holder() != ~0u ? holder() : (b() >= 1u && b() <= lent ? roles().query + (b() - 1u) : ~0u);
+        };
+        const auto lentTotal = [&] { return roles().query + RowsSchedule::lentBlocks(roles(), scoring()); };
         {
             if constexpr (Wide)
             {
-                const unsigned numGroups = max(1u, roles().query / residual::kWorkers);
+                const unsigned numGroups = max(1u, lentTotal() / residual::kWorkers);
                 const unsigned resBatch = (rows + numGroups - 1u) / numGroups;
                 const unsigned resGroups = (rows + resBatch - 1u) / resBatch;
                 const unsigned activeBlocks = resGroups * residual::kWorkers;
-                if (holder() < activeBlocks)
+                const unsigned ru = lentUnit();
+                if (ru < activeBlocks)
                 {
                     auto &bank = *reinterpret_cast<residual::BatchedScratch *>(storage);
                     static_assert(sizeof(residual::BatchedScratch) <= decode_flow::kSharedBytes);
                     const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
-                    const unsigned group = holder() / residual::kWorkers, worker = holder() % residual::kWorkers;
+                    const unsigned group = ru / residual::kWorkers, worker = ru % residual::kWorkers;
                     const unsigned rBase = group * resBatch, count = min(resBatch, rows - rBase);
 #pragma unroll 1
                     for (unsigned rr = 0u; rr < count; ++rr)
@@ -939,7 +1079,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         residual::collapseBatch(readOf(args, all[row]), banks[row].residual, all.tag(row), worker, rr, bank);
                         all.phase(row).arrive(Hidden);
                     }
-                    if (!holder() && !threadIdx.x) banks[0].discarded[241] = preNowNs();
+                    if (!ru && !threadIdx.x) banks[0].discarded[241] = preNowNs();
                 }
                 else if (holder() != ~0u && RowsSchedule::stateUnit(roles(), scoring(), b()) == RowsSchedule::kNone)
                     all.common().await(Streams, residual::kWorkers * rows);
@@ -1060,6 +1200,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
                         [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
                         [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
+                    if (!RowsSchedule::stateUnit(roles(), false, b()) && !threadIdx.x) banks[0].discarded[247] = preNowNs();
                 }
             }
         }
@@ -1082,6 +1223,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
                     [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
                     [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
+                if constexpr (Wide)
+                    if (!RowsSchedule::stateUnit(roles(), scoring(), b()) && !threadIdx.x) banks[0].discarded[247] = preNowNs();
             }
         }
         // ---- query B and the index query. The scores need the index query first. Without scores nobody reads it, and it is not computed.
@@ -1159,26 +1302,79 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 __syncthreads();
                 const auto maxChunks = [&] { return parked(frame.waves); };
                 const auto shardRows = [&] { return maxChunks() <= scorers(); };
-                const auto totalTasks = [&] { return shardRows() ? rows * maxChunks() : rows * ((maxChunks() - 1u) / scorers() + 1u); };
-                const auto stepTasks = [&] { return shardRows() ? scorers() : 1u; };
-#pragma unroll 1
-                for (unsigned t = shardRows() ? (b() - 1u) : 0u; t < totalTasks(); t += stepTasks())
+                // b < early never uses frame.inverse when scoring() == true; park loop state for 0 B spills & single scoreWide site.
+                unsigned *const sAux = reinterpret_cast<unsigned *>(frame.inverse);
+                const bool seatMode = Seats && !table.reqFirst && !table.reqWidth && table.width > 1u && shardRows() &&
+                                      (rows / table.width) * maxChunks() >= scorers();
+                if (!threadIdx.x)
                 {
-                    const unsigned r = shardRows() ? (t / maxChunks()) : (t % rows);
-                    const unsigned firstKey = shardRows() ? ((t % maxChunks()) * kKeysPerTask) : (own() + (t / rows) * stride());
-                    const unsigned visible = visibleKeys(r);
-                    if (firstKey >= visible) continue;
-                    if constexpr (Seats)
+                    sAux[0] = (seatMode || shardRows()) ? (b() - 1u) : 0u;
+                    sAux[1] = seatMode ? 1u : 0u;
+                }
+                __syncthreads();
+#pragma unroll 1
+                for (;;)
+                {
+                    const unsigned tNow = parked(sAux[0]);
+                    const bool sm = parked(sAux[1]) != 0u;
+                    const unsigned mc = maxChunks();
+                    const unsigned total = sm ? (rows / table.width) * mc
+                        : (shardRows() ? rows * mc : rows * ((mc - 1u) / scorers() + 1u));
+                    if (tNow >= total) break;
+                    if (sm)
                     {
-                        if (shardRows() || r == first(r) || firstKey + kKeysPerTask > at(first(r)) / 4u) stageOwn(r, firstKey);
+                        const unsigned rw = table.width, r0 = (tNow / mc) * rw, fk = (tNow % mc) * kKeysPerTask;
+                        if (fk < visibleKeys(r0 + rw - 1u)) stageOwn(r0 + rw - 1u, fk);
                     }
-                    else if (shardRows() || !r)
+                    if (!threadIdx.x) sAux[2] = 0u;
+                    __syncthreads();
+#pragma unroll 1
+                    for (;;)
                     {
-                        if (shardRows() || firstKey != own() || !early) stage(firstKey);
+                        {
+                            const unsigned dr = parked(sAux[2]);
+                            const bool sm2 = parked(sAux[1]) != 0u;
+                            if (dr >= (sm2 ? table.width : 1u)) break;
+                            const unsigned tCur = parked(sAux[0]), mcCur = maxChunks();
+                            const unsigned r = sm2 ? ((tCur / mcCur) * table.width + dr)
+                                : (shardRows() ? (tCur / mcCur) : (tCur % rows));
+                            const unsigned firstKey = sm2 ? ((tCur % mcCur) * kKeysPerTask)
+                                : (shardRows() ? ((tCur % mcCur) * kKeysPerTask) : (own() + (tCur / rows) * stride()));
+                            const unsigned visible = visibleKeys(r);
+                            if (!threadIdx.x)
+                            {
+                                sAux[3] = firstKey < visible ? (r + 1u) : 0u;
+                                sAux[4] = firstKey;
+                                sAux[5] = visible;
+                                sAux[6] = (sm2 || shardRows() || firstKey + stride() >= visible) ? 1u : 0u;
+                            }
+                            __syncthreads();
+                            if (firstKey < visible)
+                            {
+                                if (!sm2)
+                                {
+                                    if constexpr (Seats)
+                                    {
+                                        if (shardRows() || r == first(r) || firstKey + kKeysPerTask > at(first(r)) / 4u) stageOwn(r, firstKey);
+                                    }
+                                    else if (shardRows() || !r)
+                                    {
+                                        if (shardRows() || firstKey != own() || !early) stage(firstKey);
+                                    }
+                                }
+                                if (sm2 || shardRows() || firstKey == own()) all.phase(r).await(IndexHeads, indexHeads);
+                            }
+                        }
+                        if (const unsigned r1 = parked(sAux[3]); r1)
+                        {
+                            scoreWide(indexerOf(indexer, all[r1 - 1u]), all[r1 - 1u].partial, parked(sAux[5]), parked(sAux[4]), bank);
+                            if (parked(sAux[6])) all.phase(parked(sAux[3]) - 1u).arrive(Scores);
+                        }
+                        if (!threadIdx.x) sAux[2] = parked(sAux[2]) + 1u;
+                        __syncthreads();
                     }
-                    if (shardRows() || firstKey == own()) all.phase(r).await(IndexHeads, indexHeads);
-                    scoreWide(indexerOf(indexer, all[r]), all[r].partial, visible, firstKey, bank);
-                    if (shardRows() || firstKey + stride() >= visible) all.phase(r).arrive(Scores);
+                    if (!threadIdx.x) sAux[0] = parked(sAux[0]) + ((parked(sAux[1]) || shardRows()) ? scorers() : 1u);
+                    __syncthreads();
                 }
                 if (b() == 1u && !threadIdx.x) banks[0].discarded[254] = preNowNs();
             }
@@ -1201,11 +1397,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
             }
         }
-        if (holder() < heads * rows)
+        if ((Wide ? lentUnit() : holder()) < heads * rows)
         {
+            const unsigned hu = Wide ? lentUnit() : holder(), hStride = Wide ? lentTotal() : roles().query;
             all.common().await(QueryB, Schedule::kQueryPanels);
 #pragma unroll 1
-            for (unsigned htask = holder(); htask < heads * rows; htask += roles().query)
+            for (unsigned htask = hu; htask < heads * rows; htask += hStride)
             {
                 const unsigned row = htask / heads, task = htask % heads;
                 const auto head = fixedHead<512, true, ActivationQuant::None>(headOf(args.queryFinish, all[row], all[row].query));
@@ -1215,7 +1412,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 all.phase(row).arrive(Heads);
             }
             if constexpr (Wide)
-                if (!holder() && !threadIdx.x) banks[0].discarded[245] = preNowNs();
+                if (!hu && !threadIdx.x) banks[0].discarded[245] = preNowNs();
         }
         // ---- Wide CSA (scoring) compressor state projections (CompKV + CompScore, 2048 cols) shared across all row + non-reserved holder blocks
         const auto compBlocks = [&] { return (Wide && Selected && scoring()) ? (flow::again(parked(frame.grid)) - roles().early - Jobs::kReserved) : stateBlocks(); };
@@ -1407,6 +1604,19 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 if constexpr (Block) planBlock(p, Seats ? at(first(now())) : start(), Seats ? rowWidth(now()) : rows);
                 return p;
             };
+            const auto planAt = [&](unsigned r) { return AttentionPlan(sparseArgs.attention, int(at(r)), sparseArgs.groups); };
+            const auto seatShareable = [&](unsigned r0, unsigned rw) {
+                if constexpr (!Wide || Block || !Seats) return false;
+                else
+                {
+                    if (rw <= 1u || (Selected && scoring())) return false;
+                    const unsigned rLast = r0 + rw - 1u;
+                    if (at(r0) < 127u && at(rLast) >= 128u) return false;
+                    const AttentionPlan p0 = planAt(r0), pLast = planAt(rLast);
+                    return p0.strip.tiles == pLast.strip.tiles && p0.strip.per == pLast.strip.per &&
+                           p0.chunks == pLast.chunks && p0.waves() == pLast.waves();
+                }
+            };
             // Jobs are dealt out over all attention blocks in this order: for every wave the key tasks of all rows, then their value tasks; the merges come last.
             // A job waits for earlier ones only, so blocks that take their jobs in this order never wait for each other in a circle.
             const auto blocks = [&] { return RowsSchedule::workers(roles(), busy()); };
@@ -1485,6 +1695,14 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
                 else if constexpr (Wide && !Block)
                 {
+                    // frame.inverse[0..39] is dead after state projections; park ALL QK/PV loop state here for 0 B spills.
+                    unsigned *const aux = reinterpret_cast<unsigned *>(frame.inverse);
+                    const auto scoredAt = [&](const AttentionPlan &p) {
+                        unsigned n = p.tasks(0);
+#pragma unroll 1
+                        for (int w = 1; w <= wave(); ++w) n += p.tasks(10 * w);
+                        return n;
+                    };
                     if constexpr (!Selected)
                     {
                         put(frame.row, flow::again(rows) - 1u);
@@ -1500,63 +1718,406 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     for (put(frame.wave, 0u); parked(frame.wave) < (Selected ? 1u : parked(frame.waves)); put(frame.wave, parked(frame.wave) + 1u))
                     {
 #pragma unroll 1
-                        for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
+                        for (put(frame.row, 0u); now() < rows; put(frame.row, now() + (Seats ? rowWidth(now()) : 1u)))
                         {
-                            if ((Selected && (plan().position >= sparseArgs.admittedContext || plan().waves() != 1)) || plan().strip.pv > kValueBlocks) cuda_detail::invalidDeviceState();
-                            if (wave() >= plan().waves()) continue;
-                            auto &bank = *reinterpret_cast<cuda_detail::SparsePartitionScratch *>(storage);
-                            int *const slots = reinterpret_cast<int *>(storage + decode_flow::kSharedBytes) - 16;
-                            static_assert(sizeof(bank) <= kKeptAt);
-                            const unsigned gs = unsigned(plan().strip.groups), tileJobs = plan().tasks(10 * wave()) / gs;
-#pragma unroll 1
-                            for (unsigned tjob = turn(parked(frame.dealt)); tjob < tileJobs; tjob += blocks())
+                            if (!threadIdx.x)
                             {
-                                const unsigned job0 = tjob * gs, task0 = plan().task(job0, 10 * wave());
-                                const int tile = int(task0 / gs);
-                                awaitRows(plan(), now(), tile * 16, 16);
-                                fetchRowSlots<Selected, false>(plan().strip, now(), before(now()), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
-                                if (Selected && __syncthreads_or(slots[threadIdx.x & 15u] >= int((Seats ? at(first(now())) : start()) / 4u))) awaitEntries(now());
-                                stageKeys<Seats, false>(sparseArgs.attention, all, now(), slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
-                                __syncthreads();
-                                if (!wave()) all.phase(now()).await(Heads, heads);
-                                else all.phase(now()).await(Values, unsigned(wave()) * (plan().strip.pv / gs));
-#pragma unroll 1
-                                for (unsigned g = 0; g < gs; ++g)
-                                {
-                                    if (g) __syncthreads();
-                                    multiplyKeys(operands(), plan().strip, task0 + g, bank, scores(), job0 + g, Results{banks[now()].discarded, true});
-                                }
-                                all.phase(now()).arrive(Logits);
+                                aux[0] = seatShareable(now(), Seats ? rowWidth(now()) : 1u) ? 1u : 0u;
+                                aux[1] = 0u;
                             }
-                            put(frame.dealt, (parked(frame.dealt) + tileJobs) % blocks());
+                            __syncthreads();
+#pragma unroll 1
+                            for (; parked(aux[1]) < (parked(aux[0]) ? 1u : (Seats ? rowWidth(now()) : 1u)); )
+                            {
+                                {
+                                    const bool shared = parked(aux[0]) != 0u;
+                                    const unsigned rRef = shared ? (now() + rowWidth(now()) - 1u) : (now() + parked(aux[1]));
+                                    const AttentionPlan pRef = planAt(rRef);
+                                    if ((Selected && (pRef.position >= sparseArgs.admittedContext || pRef.waves() != 1)) || pRef.strip.pv > kValueBlocks)
+                                        cuda_detail::invalidDeviceState();
+                                    if (wave() >= pRef.waves())
+                                    {
+                                        __syncthreads();
+                                        if (!threadIdx.x) aux[1] = parked(aux[1]) + 1u;
+                                        __syncthreads();
+                                        continue;
+                                    }
+                                    // Seat-shared QK deals 1 head-group per block (4x parallelism, 3 multiplyKeys/blk); unshared deals 1 tile (gs groups).
+                                    if (!threadIdx.x)
+                                    {
+                                        aux[2] = shared ? pRef.tasks(10 * wave()) : (pRef.tasks(10 * wave()) / unsigned(pRef.strip.groups));
+                                        aux[3] = turn(parked(frame.dealt));
+                                    }
+                                    __syncthreads();
+                                }
+                                auto &bank = *reinterpret_cast<cuda_detail::SparsePartitionScratch *>(storage);
+                                int *const slots = reinterpret_cast<int *>(storage + decode_flow::kSharedBytes) - 16;
+                                static_assert(sizeof(bank) <= kKeptAt);
+#pragma unroll 1
+                                for (; parked(aux[3]) < parked(aux[2]); )
+                                {
+                                    {
+                                        unsigned stageKind = 2u; // 0=sameTile, 1=shiftTile, 2=perRow, 3=appendLastRaw
+                                        if (parked(aux[0]))
+                                        {
+                                            const unsigned r0 = now(), rw = rowWidth(r0), rLast = r0 + rw - 1u;
+                                            const AttentionPlan p0 = planAt(r0), pLast = planAt(rLast);
+                                            const unsigned gs = unsigned(pLast.strip.groups);
+                                            const int tile = int(pLast.task(parked(aux[3]), 10 * wave()) / gs);
+                                            if (at(r0) >= 127u)
+                                            {
+                                                if (tile < 8) stageKind = 1u;
+                                                else if (p0.strip.live == pLast.strip.live || (tile + 1) * 16 <= p0.strip.live) stageKind = 0u;
+                                            }
+                                            else if (!Selected && pLast.strip.live == pLast.strip.raw)
+                                            {
+                                                stageKind = ((tile + 1) * 16 <= p0.strip.raw) ? 0u : 3u;
+                                            }
+                                            else if (Selected && (tile + 1) * 16 <= p0.strip.raw)
+                                            {
+                                                stageKind = 0u;
+                                            }
+                                        }
+                                        __syncthreads();
+                                        if (!threadIdx.x)
+                                        {
+                                            aux[4] = stageKind;
+                                            aux[5] = 0u;
+                                        }
+                                        __syncthreads();
+                                    }
+                                    if (parked(aux[4]) != 2u)
+                                    {
+                                        const unsigned r0 = now(), rLast = r0 + rowWidth(r0) - 1u;
+                                        const unsigned sk = parked(aux[4]);
+                                        const unsigned rStage = (sk == 0u && at(r0) >= 127u) ? rLast : r0;
+                                        const AttentionPlan pStage = planAt(rStage);
+                                        const unsigned gs = unsigned(pStage.strip.groups);
+                                        const int tile = int(pStage.task(parked(aux[3]), 10 * wave()) / gs);
+                                        const unsigned rAw = sk == 1u ? rLast : rStage;
+                                        awaitRows(planAt(rAw), rAw, tile * 16, 16);
+                                        fetchRowSlots<Selected, false, true>(pStage.strip, rStage, before(rStage), pStage.position, tile * 16, 16, banks[rStage].shortlist, all.tag(rStage), slots);
+                                        if (Selected && sk == 0u && at(r0) >= 127u && __syncthreads_or(slots[threadIdx.x & 15u] >= int(at(r0) / 4u))) awaitEntries(rLast);
+                                        stageKeys<Seats, false>(sparseArgs.attention, all, rStage, slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
+                                        __syncthreads();
+                                    }
+#pragma unroll 1
+                                    for (; parked(aux[5]) < (parked(aux[0]) ? rowWidth(now()) : 1u); )
+                                    {
+                                        {
+                                            const bool shared = parked(aux[0]) != 0u;
+                                            const unsigned dr = parked(aux[5]);
+                                            const unsigned r = shared ? (now() + dr) : (now() + parked(aux[1]));
+                                            const unsigned sk = parked(aux[4]);
+                                            if (sk == 1u && dr)
+                                            {
+                                                const AttentionPlan pr = planAt(r);
+                                                const unsigned gs = unsigned(pr.strip.groups);
+                                                const int tile = int(pr.task(parked(aux[3]), 10 * wave()) / gs);
+                                                const int back = 127 - (tile * 16 + 15);
+                                                const int slot15 = back <= int(dr) ? (kForward + int(r) - back) : ~((int(at(r)) - back) & 127);
+                                                shiftKeysByOne<Seats, Wide>(sparseArgs.attention, all, r, slot15, bank);
+                                            }
+                                            else if (sk == 3u && dr)
+                                            {
+                                                all.phase(r).await(RawReady, 1u);
+                                                appendForwardKey<Wide>(all, r, int(at(r) & 15u), bank);
+                                            }
+                                            else if (sk == 2u)
+                                            {
+                                                if (dr) __syncthreads();
+                                                const AttentionPlan pr = planAt(r);
+                                                const unsigned gs = unsigned(pr.strip.groups);
+                                                const unsigned jobBase = shared ? parked(aux[3]) : (parked(aux[3]) * gs);
+                                                const int tile = int(pr.task(jobBase, 10 * wave()) / gs);
+                                                awaitRows(pr, r, tile * 16, 16);
+                                                fetchRowSlots<Selected, false, true>(pr.strip, r, before(r), pr.position, tile * 16, 16, banks[r].shortlist, all.tag(r), slots);
+                                                if (Selected && __syncthreads_or(slots[threadIdx.x & 15u] >= int((Seats ? at(first(r)) : start()) / 4u))) awaitEntries(r);
+                                                stageKeys<Seats, false>(sparseArgs.attention, all, r, slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
+                                                __syncthreads();
+                                            }
+                                            else if (dr) __syncthreads();
+                                            {
+                                                const AttentionPlan pr = planAt(r);
+                                                const unsigned gs = unsigned(pr.strip.groups);
+                                                if (!wave()) all.phase(r).await(Heads, heads);
+                                                else all.phase(r).await(Values, unsigned(wave()) * (pr.strip.pv / gs));
+                                            }
+                                            if (!threadIdx.x) aux[6] = 0u;
+                                            __syncthreads();
+                                        }
+#pragma unroll 1
+                                        for (; parked(aux[6]) < (parked(aux[0]) ? 1u : unsigned(sparseArgs.groups)); )
+                                        {
+                                            const bool shared = parked(aux[0]) != 0u;
+                                            const unsigned g = parked(aux[6]);
+                                            const unsigned rr = shared ? (now() + parked(aux[5])) : (now() + parked(aux[1]));
+                                            const AttentionPlan pr = planAt(rr);
+                                            const unsigned gs = unsigned(pr.strip.groups);
+                                            const unsigned jobIdx = shared ? parked(aux[3]) : (parked(aux[3]) * gs + g);
+                                            const unsigned taskIdx = pr.task(jobIdx, 10 * wave());
+                                            multiplyKeys(attentionOf(sparseArgs.attention, all[rr]), pr.strip, taskIdx, bank,
+                                                sparse::QKWave{all[rr].attention, all[rr].low, heads}, jobIdx, Results{banks[rr].discarded, true});
+                                            if (!shared)
+                                            {
+                                                __syncthreads();
+                                                if (!threadIdx.x) aux[6] = g + 1u;
+                                                __syncthreads();
+                                            }
+                                            else break;
+                                        }
+                                        all.phase(parked(aux[0]) ? (now() + parked(aux[5])) : (now() + parked(aux[1]))).arrive(Logits);
+                                        if (!parked(aux[0])) break;
+                                        __syncthreads();
+                                        if (!threadIdx.x) aux[5] = parked(aux[5]) + 1u;
+                                        __syncthreads();
+                                    }
+                                    __syncthreads();
+                                    if (!threadIdx.x) aux[3] = parked(aux[3]) + blocks();
+                                    __syncthreads();
+                                }
+                                __syncthreads();
+                                if (!threadIdx.x)
+                                {
+                                    frame.dealt = (parked(frame.dealt) + parked(aux[2])) % blocks();
+                                    aux[1] = parked(aux[1]) + 1u;
+                                }
+                                __syncthreads();
+                            }
                         }
                         if (!worker() && !threadIdx.x) banks[0].discarded[248] = preNowNs();
                         if (!wave()) put(frame.kept, parked(frame.dealt));
                         put(frame.values, parked(frame.kept));
 #pragma unroll 1
-                        for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
+                        for (put(frame.row, 0u); now() < rows; put(frame.row, now() + (Seats ? rowWidth(now()) : 1u)))
                         {
-                            const unsigned gs = unsigned(plan().strip.groups), pvSlices = plan().strip.pv / gs;
-                            const unsigned stask = turn(parked(frame.values));
-                            put(frame.values, (parked(frame.values) + pvSlices) % blocks());
-                            if (stask >= pvSlices || wave() >= plan().waves()) continue;
-                            auto &bank = *reinterpret_cast<ValueBank *>(storage);
-                            const unsigned task0 = (stask & 7u) + 8u * gs * (stask >> 3);
-                            awaitRows(plan(), now(), 0, plan().strip.live);
-                            if (Selected) awaitEntries(now());
-                            stageValueRows<Selected, false, Seats>(sparseArgs.attention, all, now(), before(now()), plan(), task0, 10 * wave(), bank);
-                            all.phase(now()).await(Logits, scored() / gs);
-#pragma unroll 1
-                            for (unsigned g = 0; g < gs; ++g)
+                            if (!threadIdx.x)
                             {
-                                if (g) __syncthreads();
-                                const unsigned gtask = task0 + 8u * g;
-                                float m = 0.f, l = 0.f, o[4] = {};
-                                if (!Selected && wave()) reinterpret_cast<KeptValues *>(table.scratch[now()].extraKept[gtask])->load(m, l, o);
-                                multiplyValues(operands(), plan(), gtask, 10 * wave(), bank, scores(), m, l, o, Results{banks[now()].discarded, true});
-                                if (!Selected && wave() + 1 < plan().waves()) reinterpret_cast<KeptValues *>(table.scratch[now()].extraKept[gtask])->store(m, l, o);
+                                aux[0] = seatShareable(now(), Seats ? rowWidth(now()) : 1u) ? 1u : 0u;
+                                aux[1] = 0u;
                             }
-                            all.phase(now()).arrive(Values);
+                            __syncthreads();
+#pragma unroll 1
+                            for (; parked(aux[1]) < (parked(aux[0]) ? 1u : (Seats ? rowWidth(now()) : 1u)); )
+                            {
+                                {
+                                    const bool shared = parked(aux[0]) != 0u;
+                                    const unsigned rRef = shared ? (now() + rowWidth(now()) - 1u) : (now() + parked(aux[1]));
+                                    const AttentionPlan pRef = planAt(rRef);
+                                    const unsigned gs = unsigned(pRef.strip.groups), pvSlices = pRef.strip.pv / gs;
+                                    const unsigned stask = turn(parked(frame.values));
+                                    __syncthreads();
+                                    if (!threadIdx.x)
+                                    {
+                                        frame.values = (parked(frame.values) + pvSlices) % blocks();
+                                        aux[2] = stask;
+                                    }
+                                    __syncthreads();
+                                    if (stask >= pvSlices || wave() >= pRef.waves())
+                                    {
+                                        if (!threadIdx.x) aux[1] = parked(aux[1]) + 1u;
+                                        __syncthreads();
+                                        continue;
+                                    }
+                                }
+                                auto &bank = *reinterpret_cast<ValueBank *>(storage);
+                                {
+                                    unsigned pvMode = 3u; // 0=allAligned(+appendRaw), 1=shiftRaw(+comp), 2=prefixReuse, 3=perRow, 4=compTail
+                                    if (parked(aux[0]))
+                                    {
+                                        const unsigned r0 = now(), rw = rowWidth(r0), rLast = r0 + rw - 1u;
+                                        const AttentionPlan p0 = planAt(r0), pLast = planAt(rLast);
+                                        const int firstT = int(parked(aux[2]) >> 3) * pLast.strip.per + 10 * wave();
+                                        const int count = min(10, min(pLast.strip.per - 10 * wave(), pLast.strip.tiles - firstT));
+                                        if (at(r0) >= 127u)
+                                        {
+                                            if (firstT < 8) pvMode = 1u;
+                                            else if (p0.strip.live == pLast.strip.live || (firstT + count) * 16 <= p0.strip.live) pvMode = 0u;
+                                            else pvMode = 4u;
+                                        }
+                                        else if (!Selected && pLast.strip.live == pLast.strip.raw)
+                                            pvMode = 0u;
+                                        else
+                                            pvMode = 2u;
+                                    }
+                                    if (!threadIdx.x)
+                                    {
+                                        aux[4] = pvMode;
+                                        aux[5] = 0u;
+                                    }
+                                    __syncthreads();
+                                }
+                                if (parked(aux[4]) <= 1u)
+                                {
+                                    if (parked(aux[4]) == 0u)
+                                    {
+                                        const unsigned r0 = now(), rLast = r0 + rowWidth(r0) - 1u;
+                                        const bool sliding = at(r0) >= 127u;
+                                        const unsigned rSt = sliding ? rLast : r0;
+                                        const AttentionPlan pSt = planAt(rSt);
+                                        const unsigned gs = unsigned(pSt.strip.groups), st = parked(aux[2]);
+                                        const unsigned task0 = (st & 7u) + 8u * gs * (st >> 3);
+                                        const int firstT = int(st >> 3) * pSt.strip.per + 10 * wave();
+                                        const int count = min(10, min(pSt.strip.per - 10 * wave(), pSt.strip.tiles - firstT));
+                                        awaitRows(pSt, rSt, firstT * 16, min(count * 16, pSt.strip.live - firstT * 16));
+                                        if (Selected && sliding) awaitEntries(rLast);
+                                        stageValueRows<Selected, false, Seats>(sparseArgs.attention, all, rSt, before(rSt), pSt, task0, 10 * wave(), bank);
+                                    }
+                                    else
+                                    {
+                                        {
+                                            const unsigned r0 = now(), rLast = r0 + rowWidth(r0) - 1u;
+                                            const AttentionPlan p0 = planAt(r0), pLast = planAt(rLast);
+                                            const unsigned gs = unsigned(pLast.strip.groups), st = parked(aux[2]);
+                                            const unsigned task0 = (st & 7u) + 8u * gs * (st >> 3);
+                                            const int firstT = int(st >> 3) * pLast.strip.per + 10 * wave();
+                                            const int count = min(10, min(pLast.strip.per - 10 * wave(), pLast.strip.tiles - firstT));
+                                            const int nRaw = min(count, 8 - firstT);
+                                            awaitRows(pLast, rLast, firstT * 16, min(count * 16, pLast.strip.live - firstT * 16));
+                                            stageValueRowsRange<Selected, false, Seats>(sparseArgs.attention, all, r0, before(r0), p0, task0, 10 * wave(), 0, nRaw, bank);
+                                        }
+                                        {
+                                            const unsigned r0 = now(), rLast = r0 + rowWidth(r0) - 1u;
+                                            const AttentionPlan p0 = planAt(r0), pLast = planAt(rLast);
+                                            const unsigned gs = unsigned(pLast.strip.groups), st = parked(aux[2]);
+                                            const unsigned task0 = (st & 7u) + 8u * gs * (st >> 3);
+                                            const int firstT = int(st >> 3) * pLast.strip.per + 10 * wave();
+                                            const int count = min(10, min(pLast.strip.per - 10 * wave(), pLast.strip.tiles - firstT));
+                                            const int nRaw = min(count, 8 - firstT);
+                                            if (nRaw < count)
+                                            {
+                                                const bool compSame = (p0.strip.live == pLast.strip.live) || ((firstT + count) * 16 <= p0.strip.live);
+                                                const unsigned rC = compSame ? rLast : r0;
+                                                if (Selected)
+                                                {
+                                                    if (!compSame) all.phase(rC).await(Picking, 1u);
+                                                    awaitEntries(rC);
+                                                }
+                                                stageValueRowsRange<Selected, false, Seats>(sparseArgs.attention, all, rC, before(rC), planAt(rC), task0, 10 * wave(), nRaw, count, bank);
+                                            }
+                                        }
+                                    }
+                                }
+#pragma unroll 1
+                                for (; parked(aux[5]) < (parked(aux[0]) ? rowWidth(now()) : 1u); )
+                                {
+                                    {
+                                        const bool shared = parked(aux[0]) != 0u;
+                                        const unsigned dr = parked(aux[5]);
+                                        const unsigned r = shared ? (now() + dr) : (now() + parked(aux[1]));
+                                        const unsigned pm = parked(aux[4]);
+                                        const unsigned gs = unsigned(sparseArgs.groups), st = parked(aux[2]);
+                                        const unsigned task0 = (st & 7u) + 8u * gs * (st >> 3);
+                                        if (pm == 0u && dr && at(now()) < 127u)
+                                        {
+                                            const AttentionPlan pr = planAt(r);
+                                            const int firstT = int(st >> 3) * pr.strip.per + 10 * wave();
+                                            const int count = min(10, min(pr.strip.per - 10 * wave(), pr.strip.tiles - firstT));
+                                            if (firstT + count == pr.strip.tiles)
+                                            {
+                                                all.phase(r).await(RawReady, 1u);
+                                                appendForwardValue<Wide>(all, r, int(task0 & 7u), count - 1, int(at(r) & 15u), bank);
+                                            }
+                                            else __syncthreads();
+                                        }
+                                        else if (pm == 1u && dr)
+                                        {
+                                            __syncthreads();
+                                            {
+                                                const AttentionPlan p0 = planAt(now());
+                                                const int firstT = int(st >> 3) * p0.strip.per + 10 * wave();
+                                                const int count = min(10, min(p0.strip.per - 10 * wave(), p0.strip.tiles - firstT));
+                                                const int nRaw = min(count, 8 - firstT);
+                                                const int back = 127 - ((firstT + nRaw) * 16 - 1);
+                                                const int lastSlot = back <= int(dr) ? (kForward + int(r) - back) : ~((int(at(r)) - back) & 127);
+                                                shiftValueRawByOne<Seats, Wide>(sparseArgs.attention, all, r, int(task0 & 7u), nRaw, lastSlot, bank);
+                                            }
+                                            {
+                                                const unsigned rr = now() + parked(aux[5]);
+                                                const unsigned st2 = parked(aux[2]);
+                                                const AttentionPlan p0 = planAt(now()), pLast = planAt(now() + rowWidth(now()) - 1u);
+                                                const int firstT = int(st2 >> 3) * p0.strip.per + 10 * wave();
+                                                const int count = min(10, min(p0.strip.per - 10 * wave(), p0.strip.tiles - firstT));
+                                                const int nRaw = min(count, 8 - firstT);
+                                                if (nRaw < count && p0.strip.live != pLast.strip.live && (firstT + count) * 16 > p0.strip.live)
+                                                {
+                                                    const AttentionPlan pr = planAt(rr);
+                                                    const unsigned task2 = (st2 & 7u) + 8u * unsigned(pr.strip.groups) * (st2 >> 3);
+                                                    if (Selected)
+                                                    {
+                                                        all.phase(rr).await(Picking, 1u);
+                                                        awaitEntries(rr);
+                                                    }
+                                                    stageValueRowsRange<Selected, false, Seats>(sparseArgs.attention, all, rr, before(rr), pr, task2, 10 * wave(), count - 1, count, bank);
+                                                }
+                                            }
+                                        }
+                                        else if (pm >= 2u)
+                                        {
+                                            if (dr) __syncthreads();
+                                            const AttentionPlan pr = planAt(r);
+                                            const int firstT = int(st >> 3) * pr.strip.per + 10 * wave();
+                                            const int count = min(10, min(pr.strip.per - 10 * wave(), pr.strip.tiles - firstT));
+                                            const int startT = (pm == 2u && dr) ? max(0, min(count, (planAt(now()).strip.raw / 16) - firstT))
+                                                : ((pm == 4u && dr) ? (count - 1) : 0);
+                                            if (startT < count)
+                                            {
+                                                awaitRows(pr, r, (firstT + startT) * 16, min((count - startT) * 16, pr.strip.live - (firstT + startT) * 16));
+                                                if (Selected && (firstT + count) * 16 > pr.strip.raw) awaitEntries(r);
+                                                stageValueRowsRange<Selected, false, Seats>(sparseArgs.attention, all, r, before(r), pr, task0, 10 * wave(), startT, count, bank);
+                                            }
+                                        }
+                                        else if (dr) __syncthreads();
+                                        {
+                                            const AttentionPlan pr = planAt(r);
+                                            all.phase(r).await(Logits, shared ? scoredAt(pr) : (scoredAt(pr) / gs));
+                                        }
+                                        if (!threadIdx.x) aux[6] = 0u;
+                                        __syncthreads();
+                                    }
+#pragma unroll 1
+                                    for (; parked(aux[6]) < unsigned(sparseArgs.groups); )
+                                    {
+                                        float m = 0.f, l = 0.f, o[4] = {};
+                                        if constexpr (!Selected)
+                                            if (wave())
+                                            {
+                                                const unsigned rr = parked(aux[0]) ? (now() + parked(aux[5])) : (now() + parked(aux[1]));
+                                                const unsigned stNow = parked(aux[2]), gs = unsigned(sparseArgs.groups);
+                                                const unsigned gtask = (stNow & 7u) + 8u * gs * (stNow >> 3) + 8u * parked(aux[6]);
+                                                reinterpret_cast<KeptValues *>(table.scratch[rr].extraKept[gtask])->load(m, l, o);
+                                            }
+                                        {
+                                            const unsigned rr = parked(aux[0]) ? (now() + parked(aux[5])) : (now() + parked(aux[1]));
+                                            const unsigned stNow = parked(aux[2]), gs = unsigned(sparseArgs.groups);
+                                            const unsigned gtask = (stNow & 7u) + 8u * gs * (stNow >> 3) + 8u * parked(aux[6]);
+                                            multiplyValues(attentionOf(sparseArgs.attention, all[rr]), planAt(rr), gtask, 10 * wave(), bank,
+                                                sparse::QKWave{all[rr].attention, all[rr].low, heads}, m, l, o, Results{banks[rr].discarded, true});
+                                        }
+                                        if constexpr (!Selected)
+                                        {
+                                            const unsigned rr = parked(aux[0]) ? (now() + parked(aux[5])) : (now() + parked(aux[1]));
+                                            if (wave() + 1 < planAt(rr).waves())
+                                            {
+                                                const unsigned stNow = parked(aux[2]), gs = unsigned(sparseArgs.groups);
+                                                const unsigned gtask = (stNow & 7u) + 8u * gs * (stNow >> 3) + 8u * parked(aux[6]);
+                                                reinterpret_cast<KeptValues *>(table.scratch[rr].extraKept[gtask])->store(m, l, o);
+                                            }
+                                        }
+                                        __syncthreads();
+                                        if (!threadIdx.x) aux[6] = parked(aux[6]) + 1u;
+                                        __syncthreads();
+                                    }
+                                    all.phase(parked(aux[0]) ? (now() + parked(aux[5])) : (now() + parked(aux[1]))).arrive(Values);
+                                    if (!parked(aux[0])) break;
+                                    __syncthreads();
+                                    if (!threadIdx.x) aux[5] = parked(aux[5]) + 1u;
+                                    __syncthreads();
+                                }
+                                __syncthreads();
+                                if (!threadIdx.x) aux[1] = parked(aux[1]) + 1u;
+                                __syncthreads();
+                            }
                         }
                     }
                     if (!worker() && !threadIdx.x) banks[0].discarded[249] = preNowNs();

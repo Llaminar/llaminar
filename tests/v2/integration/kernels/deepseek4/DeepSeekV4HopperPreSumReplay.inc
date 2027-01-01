@@ -1692,6 +1692,401 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
     }
 }
 
+/** @test Wide (rows > 8) Seats pre-attention megakernel equals serial 1-row PreAttentionFlow at 0-ULP across Win/HCA/CSA and all seat-sharing boundaries. */
+TEST_F(DeepSeekV4CUDAKernels, WideSeatsPreAttentionEqualsSerialRows)
+{
+    namespace backend = llaminar2::deepseek4::cuda;
+    namespace projection = llaminar2::cuda;
+    using Bank = decode_flow::PreAttentionBank;
+    using Half = projection::FloatingDecodeProjection;
+    constexpr unsigned kCap = 32u;
+    constexpr int groups = int(decode_flow::PreAttentionSchedule::kGroups), rank = 1024, hidden = 4096, hc = 4, mixWidth = (2 + hc) * hc, dim = 512,
+        heads = groups * 8, reduction = groups * rank, idxHeads = 64, idxDim = 128, wide = 2 * dim, window = 128, topK = 512, context = 32768;
+    constexpr std::uint64_t generation = 77;
+    constexpr float poison = -797.f, unwritten = -911.125f;
+    static constexpr RowExtent one{1, nullptr};
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    cudaDeviceProp hardware{};
+    CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
+    if (hardware.major != 9 || hardware.minor != 0) GTEST_SKIP() << "Requires Hopper";
+    if (!decode_flow::PreAttentionSchedule::of(decode_flow::kResidents * unsigned(hardware.multiProcessorCount), 64u).admits(32u))
+        GTEST_SKIP() << "The dataflow needs more SMs than this device has";
+    llaminar2::initializeCUDAHardwareMetadata();
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
+    ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
+
+    struct Exact
+    {
+        DeviceBuffer<std::uint16_t> wide;
+        DeviceBuffer<std::uint8_t> plane;
+        std::size_t cells;
+        Exact(unsigned rows, unsigned width, unsigned seed) : wide(std::size_t(rows) * width), plane(SharedFP8Geometry::weightPlane(rows, width).bytes()), cells(wide.count)
+        {
+            using Encoding = SharedFP8WeightEncoding;
+            std::mt19937 random(seed);
+            std::vector<std::uint8_t> exponents(plane.count - cells), packed(plane.count);
+            for (auto &e : exponents) e = static_cast<std::uint8_t>(113u + random() % 5u);
+            std::vector<std::uint16_t> values(cells);
+            for (std::size_t i = 0; i < cells; ++i)
+            {
+                auto code = static_cast<std::uint8_t>(random());
+                if ((code & 127u) == 127u) --code;
+                values[i] = static_cast<std::uint16_t>(qat::bitsOf(Encoding::decode(code, exponents[i / width / 128u * (width / 128u) + i % width / 128u])) >> 16);
+            }
+            Encoding::packLosslessly(values, rows, width, std::span(packed).first(cells), std::span(packed).subspan(cells));
+            if (cudaMemcpy(wide.data, values.data(), cells * sizeof(std::uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(plane.data, packed.data(), packed.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+                throw std::runtime_error("exact FP8 fixture upload failed");
+        }
+        decode_flow::ExactMatrix operand() const { return {plane.data, plane.data + cells}; }
+    };
+    Exact queryA{1024u, 4096u, 4101u}, rawKV{512u, 4096u, 4102u}, queryB{16384u, 1024u, 4103u}, indexQuery{8192u, 1024u, 4104u}, outputA{4096u, 4096u, 4105u}, outputB{4096u, 4096u, 4106u};
+    DeviceBuffer<float> matrix(mixWidth * hc * hidden), scale(3), base(mixWidth), gain(hidden), queryGain(rank), rawGain(dim), sinks(heads);
+    DeviceBuffer<std::uint16_t> halfMatrix(std::size_t(wide) * hidden);
+    upload(matrix, randomVector(matrix.count, 4942, 0.02f));
+    {
+        std::vector<std::uint16_t> half(halfMatrix.count);
+        const auto reference = randomVector(half.size(), 4921, 0.03f);
+        for (std::size_t word = 0; word < half.size(); ++word) half[word] = static_cast<std::uint16_t>(qat::bitsOf(reference[word]) >> 16);
+        upload(halfMatrix, half);
+    }
+    upload(scale, std::vector<float>{0.25f, 0.50f, 0.375f});
+    upload(base, randomVector(base.count, 4934, 0.05f));
+    {
+        std::vector<float> columnGain(gain.count);
+        for (std::size_t c = 0; c < columnGain.size(); ++c) columnGain[c] = 0.875f + float(c % 127u) / 2048.f;
+        upload(gain, columnGain);
+    }
+    upload(queryGain, std::vector<float>(queryGain.count, 1.125f));
+    upload(rawGain, std::vector<float>(rawGain.count, 0.93125f));
+    upload(sinks, randomVector(heads, 4907, 0.1f));
+    const auto positiveRope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const RopePolicy bottleneckRope{.ropeDim = 0};
+    const PackedKVEntryFormat fmt{dim, 64};
+    const PackedIndexerKeyFormat keyFmt{idxDim, IndexerStorage::HopperE4M3};
+
+    enum Region { Mixes, Normalized, Post, Comb, QueryA, QueryB, RawKV, CompKV, CompScore, IndexKV, IndexScore, IndexWeights, IndexQuery, RegionCount };
+    const std::array<int, RegionCount> widths{mixWidth, hidden, hc, hc * hc, rank, heads * dim, dim, wide, wide, 2 * idxDim, 2 * idxDim, idxHeads, idxHeads * idxDim};
+    struct RowBuffers
+    {
+        std::array<std::unique_ptr<DeviceBuffer<float>>, RegionCount> regions;
+        DeviceBuffer<float> trunk, prior, attention, partial, low, sum, scores;
+        DeviceBuffer<std::int32_t> ids;
+        RowBuffers(const std::array<int, RegionCount> &w, int pitch)
+            : trunk(hc * hidden), prior(hidden), attention(heads * dim), partial(deepSeekV4SparseAttentionPartialElements(heads, dim)), low(reduction), sum(hidden), scores(pitch), ids(topK)
+        {
+            for (unsigned i = 0; i < RegionCount; ++i) regions[i] = std::make_unique<DeviceBuffer<float>>(w[i]);
+        }
+    };
+    DeviceBuffer<std::int32_t> positions(kCap);
+    DeviceBuffer<std::uint8_t> banksBuf(kCap * sizeof(Bank));
+    DeviceBuffer<std::uint8_t> arrivalsBuf(kCap * sizeof(decode_flow::PreAttentionRowArrivals));
+    DeviceBuffer<std::uint8_t> scratchBuf(kCap * sizeof(decode_flow::PreAttentionRowScratch));
+    DeviceBuffer<std::uint8_t> wideTableBuf(kCap * backend::NativeAttentionRowsGrid::kWideTableRowBytes);
+    const decode_flow::PreAttentionRowMemory rowMem{
+        reinterpret_cast<decode_flow::PreAttentionRowArrivals *>(arrivalsBuf.data),
+        reinterpret_cast<decode_flow::PreAttentionRowScratch *>(scratchBuf.data)};
+    DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes());
+
+    for (const int ratio : {0, 128, 4})
+    {
+        SCOPED_TRACE(::testing::Message() << "ratio=" << ratio);
+        const int pitch = ratio ? context / ratio : 1;
+        std::vector<std::unique_ptr<RowBuffers>> rows;
+        for (unsigned r = 0; r < kCap; ++r) rows.push_back(std::make_unique<RowBuffers>(widths, pitch));
+        struct Carry
+        {
+            CompressorGeometry geometry;
+            DeviceBuffer<float> kv, score, bias;
+            DeviceBuffer<std::uint8_t> pool;
+            explicit Carry(CompressorGeometry g) : geometry(g), kv(g.stateRows() * g.projectionWidth()), score(kv.count), bias(g.ratio * g.projectionWidth()), pool(g.poolRows * g.entryBytes()) {}
+            backend::IngressCompactStateBinding bind(const std::int32_t *position, const backend::DecodeCompressorInputs &input, const float *g, RopePolicy rope) const
+            {
+                return {{one, geometry, position, input.kv.output, input.score.output, bias.data, kv.data, score.data, g, 1e-6f, rope, pool.data}, kv.data, score.data};
+            }
+        };
+        std::optional<Carry> attentionCarry, indexerCarry;
+        if (ratio) attentionCarry.emplace(CompressorGeometry{ratio, dim, context / ratio, CompressedStream::Attention, 64});
+        if (ratio == 4) indexerCarry.emplace(CompressorGeometry{4, idxDim, context / ratio, CompressedStream::Indexer, 0, IndexerStorage::HopperE4M3});
+        const std::array carries{attentionCarry ? &*attentionCarry : nullptr, indexerCarry ? &*indexerCarry : nullptr};
+        for (auto *carry : carries)
+            if (carry) upload(carry->bias, randomVector(carry->bias.count, 5115, 0.125f));
+        const auto makePool = [&](int size, bool idx) {
+            const int stride = idx ? keyFmt.entryBytes() : fmt.entryBytes();
+            std::vector<std::uint8_t> pool(std::size_t(size) * stride);
+            const auto seed = randomVector(1024 * dim, idx ? 5943 : 5967, 0.25f);
+            for (int i = 0; i < size; ++i)
+            {
+                auto *dst = pool.data() + std::size_t(i) * stride;
+                if (i >= 1024) std::memcpy(dst, dst - 1024 * stride, stride);
+                else if (idx) qat::packIndexerKey(keyFmt, seed.data() + i * dim, dst);
+                else qat::packKVEntry(fmt, seed.data() + i * dim, dst);
+            }
+            return pool;
+        };
+        const auto ringSeed = makePool(window, false);
+        std::array<std::vector<std::uint8_t>, 2> poolSeeds;
+        for (int i = 0; i < 2; ++i)
+            if (carries[i]) poolSeeds[i] = makePool(pitch, i == 1);
+
+        std::vector<backend::NativeAttentionProgram> programs;
+        std::vector<std::unique_ptr<llaminar2::CUDAGraphCapture>> serial;
+        for (unsigned r = 0; r < kCap; ++r)
+        {
+            auto &row = *rows[r];
+            const std::int32_t *const position = positions.data + r;
+            const auto ptr = [&](Region region) { return row.regions[region]->data; };
+            const auto bf16 = [&](Region region, const std::uint16_t *w, int width) {
+                return backend::DecodeProjectionOutput{Half{Half::Encoding::BF16, w, widths[region], width}, ptr(region), widths[region]};
+            };
+            backend::DecodeIngressBinding inv{
+                .mixes = {Half{Half::Encoding::FP32, matrix.data, mixWidth, hc * hidden}, ptr(Mixes), mixWidth},
+                .read = {.extent = one, .hc = hc, .hidden = hidden, .trunk = row.trunk.data, .mixes = ptr(Mixes), .scale = scale.data, .base = base.data,
+                         .gain = gain.data, .output = ptr(Normalized), .post = ptr(Post), .comb = ptr(Comb)},
+                .queryA = bf16(QueryA, queryA.wide.data, hidden),
+                .queryBottleneck = {one, 1, rank, true, 1e-6f, queryGain.data, bottleneckRope, false, ActivationQuant::None, position, ptr(QueryA)},
+                .queryB = bf16(QueryB, queryB.wide.data, rank),
+                .queryFinish = {one, heads, dim, true, 1e-6f, nullptr, positiveRope, false, ActivationQuant::None, position, ptr(QueryB)},
+                .rawKV = bf16(RawKV, rawKV.wide.data, hidden),
+                .rawFinish = {one, 1, dim, true, 1e-6f, rawGain.data, positiveRope, false, ActivationQuant::FP8NopeBF16Rope, position, ptr(RawKV)},
+                .codes = {}, .scales = {}};
+            if (ratio)
+            {
+                auto a = bf16(CompKV, halfMatrix.data, hidden), b = bf16(CompScore, halfMatrix.data, hidden);
+                if (ratio == 128) { a.columns = b.columns = dim; std::get<Half>(a.weights).columns = dim; std::get<Half>(b.weights).columns = dim; }
+                inv.compressor = backend::DecodeCompressorInputs{a, b};
+                inv.compressor->state = attentionCarry->bind(position, *inv.compressor, rawGain.data, positiveRope);
+                inv.priorFFN = backend::IngressFFN{{one, hc, hidden, row.prior.data, ptr(Post), ptr(Comb), row.trunk.data, row.trunk.data}, nullptr};
+            }
+            if (ratio == 4)
+            {
+                inv.indexer = backend::DecodeIndexerInputs{{bf16(IndexKV, halfMatrix.data, hidden), bf16(IndexScore, halfMatrix.data, hidden)},
+                    bf16(IndexWeights, halfMatrix.data, hidden), bf16(IndexQuery, indexQuery.wide.data, rank),
+                    {one, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false, ActivationQuant::HadamardE4M3, position, ptr(IndexQuery)}};
+                inv.indexer->compressor.state = indexerCarry->bind(position, inv.indexer->compressor, rawGain.data, positiveRope);
+            }
+            const auto access = ratio == 4 ? CompressedAccess::Selected : ratio ? CompressedAccess::All : CompressedAccess::None;
+            backend::NativeAttentionBinding sparse{llaminar2::DeviceRowRange::fullyActive(1),
+                {one, heads, fmt, window, ratio, topK, access, 1.f / std::sqrt(float(dim)), positiveRope, position, ptr(QueryB), ptr(RawKV), ring.data,
+                 ratio ? attentionCarry->pool.data : nullptr, ratio == 4 ? row.ids.data : nullptr, sinks.data, row.attention.data, row.partial.data,
+                 kDeepSeekV4SparseAttentionChunks},
+                {one, fmt, window, position, ptr(RawKV), ring.data},
+                std::nullopt, backend::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw};
+            if (ratio == 4)
+            {
+                sparse.indexer = IndexerTopKArgs{one, idxHeads, keyFmt, ratio, topK, pitch, 1, position, ptr(IndexQuery), ptr(IndexWeights), 1.f / 64.f,
+                                                 indexerCarry->pool.data, row.scores.data, row.ids.data};
+                sparse.admittedContext = context;
+            }
+            sparse.flow = reinterpret_cast<Bank *>(banksBuf.data) + r;
+            sparse.exact = {queryA.operand(), rawKV.operand(), queryB.operand(), indexQuery.operand(), outputA.operand(), outputB.operand()};
+            const backend::AttentionOutputPartialBinding output{
+                {one, groups, rank, hidden, WeightFormat::BF16, outputA.wide.data, row.attention.data, row.low.data},
+                Half{Half::Encoding::BF16, outputB.wide.data, hidden, reduction}, {row.sum.data, hidden}, hidden, {}, {}, sparse.raw};
+            programs.push_back(backend::NativeAttentionProgram::preparePreSum(device, inv, sparse, output, generation,
+                llaminar2::NativeCoResidencyReservation::none(), DecodeAttentionLayout::HopperFlow));
+            auto cap = std::make_unique<llaminar2::CUDAGraphCapture>(stream_, ordinal);
+            ASSERT_TRUE(cap->beginCapture());
+            programs.back().record(stream_, generation);
+            ASSERT_TRUE(cap->endCapture());
+            ASSERT_TRUE(cap->instantiate());
+            serial.push_back(std::move(cap));
+        }
+
+        constexpr unsigned seats = 8, pageTokens = 256, pagesPerRequest = 32; // 8192 tokens
+        const std::array<std::size_t, 2> entryBytes{std::size_t(fmt.entryBytes()), std::size_t(keyFmt.entryBytes())};
+        const unsigned perPage = ratio ? pageTokens / unsigned(ratio) : 0u;
+        const std::array<std::size_t, 2> sectionAt{0u, (perPage * entryBytes[0] + 255u) / 256u * 256u};
+        const std::size_t frameBytes = sectionAt[1] + (ratio == 4 ? (perPage * entryBytes[1] + 255u) / 256u * 256u : 0u) + 256u;
+        using llaminar2::serving_pages::PageEntry;
+        using llaminar2::serving_pages::PagePlace;
+        const std::size_t frameCount = std::size_t(seats) * pagesPerRequest;
+        DeviceBuffer<std::uint8_t> seatRings(seats * ring.count), frames(frameCount * frameBytes);
+        DeviceBuffer<PageEntry> pageTable(frameCount);
+        DeviceBuffer<std::uint32_t> seatOfRow(seats);
+        std::vector<PageEntry> tableImage(frameCount);
+        for (std::size_t i = 0; i < frameCount; ++i) tableImage[i] = PageEntry::make(PagePlace::Resident, static_cast<std::uint32_t>((i * 1009u + 17u) % frameCount));
+        upload(pageTable, tableImage);
+        backend::PreAttentionSeats state{.seat = seatOfRow.data, .ring = seatRings.data};
+        std::array<std::unique_ptr<DeviceBuffer<float>>, 2> seatKV, seatScore;
+        for (int i = 0; i < 2; ++i)
+            if (carries[i])
+            {
+                seatKV[i] = std::make_unique<DeviceBuffer<float>>(seats * carries[i]->kv.count);
+                seatScore[i] = std::make_unique<DeviceBuffer<float>>(seats * carries[i]->kv.count);
+                (i ? state.indexer : state.attention) = backend::PreAttentionSeats::Compressor{seatKV[i]->data, seatScore[i]->data,
+                    PagedEntries::of(frames.data, sectionAt[i], frameBytes, pageTable.data, pagesPerRequest, std::uint32_t(entryBytes[i]), pageTokens, unsigned(ratio))};
+            }
+        const auto placeOf = [&](int i, unsigned seat, unsigned entry) {
+            return std::size_t(tableImage[seat * pagesPerRequest + entry / perPage].index()) * frameBytes + sectionAt[i] + entry % perPage * entryBytes[i];
+        };
+        struct Request { std::vector<std::uint8_t> ring; std::array<std::vector<float>, 2> kv, score; std::array<std::vector<std::uint8_t>, 2> pool; };
+        std::vector<Request> before(seats);
+        for (unsigned seat = 0; seat < seats; ++seat)
+        {
+            auto &q = before[seat];
+            q.ring = ringSeed;
+            std::rotate(q.ring.begin(), q.ring.begin() + std::ptrdiff_t(seat * 17u * entryBytes[0]), q.ring.end());
+            for (int i = 0; i < 2; ++i)
+                if (carries[i])
+                {
+                    q.kv[i] = randomVector(carries[i]->kv.count, 6116 + int(seat), 0.125f);
+                    q.score[i] = randomVector(carries[i]->score.count, 6217 + int(seat), 0.125f);
+                    const std::size_t entries = std::size_t(pagesPerRequest) * perPage;
+                    q.pool[i].resize(entries * entryBytes[i]);
+                    for (std::size_t e = 0; e < entries; ++e)
+                        std::memcpy(q.pool[i].data() + e * entryBytes[i], poolSeeds[i].data() + (e + seat * 131u) % 1024u % std::size_t(pitch) * entryBytes[i], entryBytes[i]);
+                }
+        }
+        const auto rowMemoryAt = [&](unsigned r, int position) {
+            auto &row = *rows[r];
+            for (int j = 0; j < RegionCount; ++j)
+                upload(*row.regions[j], std::vector<float>(row.regions[j]->count, ratio && (j == Post || j == Comb) ? 0.25f : unwritten));
+            for (auto *b : {&row.attention, &row.partial, &row.low, &row.sum, &row.scores}) upload(*b, std::vector<float>(b->count, poison));
+            upload(row.ids, std::vector<std::int32_t>(row.ids.count, 117527));
+            upload(row.trunk, randomVector(row.trunk.count, 7349 + position + 7 * int(r), 0.23f));
+            upload(row.prior, randomVector(row.prior.count, 7449 + position + 7 * int(r), 0.125f));
+        };
+        const auto resultsOf = [&](unsigned r, bool ranked) {
+            auto &row = *rows[r];
+            std::vector<std::pair<const char *, std::vector<float>>> all;
+            all.emplace_back("streams", download(row.trunk));
+            for (int j = 0; j < RegionCount; ++j)
+                if ((j != IndexQuery && j != IndexWeights) || ratio != 4 || ranked) all.emplace_back("projection", download(*row.regions[j]));
+            all.emplace_back("attention", download(row.attention));
+            all.emplace_back("low-rank row", download(row.low));
+            all.emplace_back("output", download(row.sum));
+            if (ratio == 4)
+            {
+                const auto ids = download(row.ids);
+                all.emplace_back("shortlist", std::vector<float>(ids.begin(), ids.end()));
+            }
+            return all;
+        };
+        const auto sameFloats = [](const std::vector<float> &x, const std::vector<float> &y) {
+            return x.size() == y.size() && !std::memcmp(x.data(), y.data(), x.size() * sizeof(float));
+        };
+        const auto patch = [](auto &image, std::size_t offset, const auto *from, std::size_t count) {
+            std::copy_n(from, count, image.begin() + std::ptrdiff_t(offset));
+        };
+
+        struct Shape { unsigned count, width; };
+        for (const auto [count, width] : std::array<Shape, 3>{{{16u, 2u}, {24u, 3u}, {32u, 4u}}})
+        {
+            SCOPED_TRACE(::testing::Message() << "count=" << count << " width=" << width);
+            CUDA_OK(cudaMemset(banksBuf.data, 0, banksBuf.count));
+            CUDA_OK(cudaMemset(arrivalsBuf.data, 0, arrivalsBuf.count));
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto body = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMem, generation,
+                llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, width,
+                wideTableBuf.data, wideTableBuf.count, stream_);
+            llaminar2::CUDAGraphCapture served(stream_, ordinal);
+            ASSERT_TRUE(served.beginCapture());
+            body.record(stream_, generation);
+            ASSERT_TRUE(served.endCapture());
+            ASSERT_EQ(served.computeNodeCount(), 1u);
+            ASSERT_TRUE(served.instantiate());
+
+            const std::vector<std::array<int, seats>> seatStartCases = {
+                {100, 100, 100, 100, 100, 100, 100, 100},          // Non-sliding raw + CSA !scoring prefix reuse
+                {140, 140, 140, 140, 140, 140, 140, 140},          // Sliding raw shift + aligned compressed
+                {3, 100, 124, 126, 127, 134, 254, 700},            // Mixed non-scoring boundaries (127/128 straddle, mod-4, mod-128!)
+                {100, 126, 127, 134, 254, 2046, 2500, 5500},       // Mixed scoring boundaries + seatMode scoreWide
+            };
+            const std::array<std::uint32_t, seats> chosenSeats{3, 0, 7, 1, 6, 2, 5, 4};
+            for (const auto &starts : seatStartCases)
+            {
+                SCOPED_TRACE(::testing::Message() << "starts[0]=" << starts[0] << " starts[7]=" << starts[7]);
+                std::vector<std::int32_t> at(kCap, 0);
+                for (unsigned r = 0; r < count; ++r) at[r] = starts[r / width] + int(r % width);
+                bool ranked = false;
+                for (unsigned r = 0; r < count; ++r) ranked |= (at[r] + 1) / 4 > topK;
+
+                std::vector<decltype(resultsOf(0u, true))> expected;
+                std::vector<Request> after = before;
+                for (unsigned r = 0; r < count; ++r)
+                {
+                    auto &q = after[chosenSeats[r / width]];
+                    upload(ring, q.ring);
+                    for (int i = 0; i < 2; ++i)
+                        if (auto *carry = carries[i])
+                        {
+                            upload(carry->kv, q.kv[i]);
+                            upload(carry->score, q.score[i]);
+                            CUDA_OK(cudaMemcpy(carry->pool.data, q.pool[i].data(), std::min(q.pool[i].size(), carry->pool.count), cudaMemcpyHostToDevice));
+                        }
+                    upload(positions, at);
+                    rowMemoryAt(r, at[r]);
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    ASSERT_TRUE(serial[r]->launch());
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    expected.push_back(resultsOf(r, ranked));
+                    q.ring = download(ring);
+                    for (int i = 0; i < 2; ++i)
+                        if (auto *carry = carries[i])
+                        {
+                            q.kv[i] = download(carry->kv);
+                            q.score[i] = download(carry->score);
+                            CUDA_OK(cudaMemcpy(q.pool[i].data(), carry->pool.data, std::min(q.pool[i].size(), carry->pool.count), cudaMemcpyDeviceToHost));
+                        }
+                }
+                const auto sessionOf = [&](const std::vector<Request> &all) {
+                    std::tuple<std::vector<std::uint8_t>, std::array<std::vector<float>, 4>, std::vector<std::uint8_t>> m;
+                    std::get<0>(m).resize(seatRings.count);
+                    std::get<2>(m).assign(frames.count, 0xa5u);
+                    for (unsigned seat = 0; seat < seats; ++seat)
+                    {
+                        patch(std::get<0>(m), seat * ring.count, all[seat].ring.data(), ring.count);
+                        for (int i = 0; i < 2; ++i)
+                            if (carries[i])
+                            {
+                                const std::size_t cells = carries[i]->kv.count;
+                                for (auto *v : {&std::get<1>(m)[2 * i], &std::get<1>(m)[2 * i + 1]}) v->resize(seats * cells);
+                                patch(std::get<1>(m)[2 * i], seat * cells, all[seat].kv[i].data(), cells);
+                                patch(std::get<1>(m)[2 * i + 1], seat * cells, all[seat].score[i].data(), cells);
+                                for (unsigned e = 0; e < pagesPerRequest * perPage; ++e)
+                                    patch(std::get<2>(m), placeOf(i, seat, e), all[seat].pool[i].data() + e * entryBytes[i], entryBytes[i]);
+                            }
+                    }
+                    return m;
+                };
+                const auto [rings0, carries0, frames0] = sessionOf(before);
+                upload(seatRings, rings0);
+                upload(frames, frames0);
+                for (int i = 0; i < 2; ++i)
+                    if (carries[i]) { upload(*seatKV[i], carries0[2 * i]); upload(*seatScore[i], carries0[2 * i + 1]); }
+                upload(seatOfRow, std::vector<std::uint32_t>(chosenSeats.begin(), chosenSeats.end()));
+                upload(positions, at);
+                for (unsigned r = 0; r < count; ++r) rowMemoryAt(r, at[r]);
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                ASSERT_TRUE(served.launch());
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                for (unsigned r = 0; r < count; ++r)
+                {
+                    const auto actual = resultsOf(r, ranked);
+                    ASSERT_EQ(actual.size(), expected[r].size());
+                    for (std::size_t k = 0; k < actual.size(); ++k)
+                        ASSERT_TRUE(sameFloats(actual[k].second, expected[r][k].second))
+                            << "Wide Seats ratio=" << ratio << " count=" << count << " width=" << width
+                            << " row=" << r << " at=" << at[r] << ": " << actual[k].first << " " << k << " differs from serial";
+                }
+                const auto [rings1, carries1, frames1] = sessionOf(after);
+                ASSERT_TRUE(download(seatRings) == rings1) << "raw windows";
+                ASSERT_TRUE(download(frames) == frames1) << "pages";
+                for (int i = 0; i < 2; ++i)
+                    if (carries[i])
+                    {
+                        ASSERT_TRUE(sameFloats(download(*seatKV[i]), carries1[2 * i])) << "carried values of compressor " << i;
+                        ASSERT_TRUE(sameFloats(download(*seatScore[i]), carries1[2 * i + 1])) << "carried scores of compressor " << i;
+                    }
+            }
+        }
+    }
+    std::printf("WIDE_SEATS_PRE_ATTENTION 0-ULP PASS (ratio=0,128,4; rows=16,24,32; all boundary regimes)\n");
+}
+
 TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
 {
     namespace backend = llaminar2::deepseek4::cuda;
