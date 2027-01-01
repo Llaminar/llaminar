@@ -29,6 +29,7 @@ namespace llaminar2::deepseek4::decode_flow
      */
     inline constexpr unsigned kMaxServingBodyRows = 32u;
     inline constexpr unsigned kMaxDraftBodyRows = 40u;
+    inline constexpr unsigned kGroupedPostSharedBytes = 55296u; ///< 54 KB dynamic SMEM: 4 * 54 KB = 216 KB <= 227 KB (4 CTAs/SM on H100).
     inline constexpr std::size_t kPostRowHidden = 4096, kPostRowMiddle = 6u * 1024u, kPostRowShared = 1024;
     inline constexpr std::size_t kPostRowScratchBytes = kPostRowHidden + kPostRowMiddle +
         (kPostRowHidden / 32u + kPostRowMiddle / 32u + 2u * kPostRowShared) * sizeof(float);

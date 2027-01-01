@@ -45,7 +45,7 @@ namespace
         using Rows = decode_flow::PostAttentionRowsSchedule;
         constexpr unsigned kGroupedResidents = 4u;
         constexpr unsigned kGroupedMaxGrid = 528u;
-        constexpr unsigned kGroupedSharedBytes = 48128u; // <= 47 KB static SMEM: 4 * 47 KB = 188 KB << 228 KB on H100
+        constexpr unsigned kGroupedSharedBytes = decode_flow::kGroupedPostSharedBytes; // 54 KB dynamic SMEM: 4 * 54 KB = 216 KB <= 227 KB on H100
 
         /** @brief Compact 28 KB 5-row batched residual scratch (reuses 12 KB double-buffered mixer weights across up to 5 rows!). */
         struct ResidualGroupedScratch
@@ -68,19 +68,20 @@ namespace
         constexpr unsigned FoldDealt  = EventCount + 6u; ///< Atomic counter for Final Fold jobs.
         static_assert(FoldDealt < flow::Signals::kEvents);
 
-        /** @brief 4-row batched FP8 WGMMA (MMA_64x32x32) activation & partial bank (12,800 B). */
-        struct alignas(128) SharedActivation4
+        /** @brief 8-row batched FP8 WGMMA (MMA_64x64x32) activation & partial bank (21,248 B). */
+        struct alignas(128) SharedActivation8
         {
-            unsigned char bytes[32 * 128];
+            unsigned char bytes[64 * 128];
         };
-        struct SharedPartials4
+        struct SharedPartials8
         {
-            SharedActivation4 bank[2]; // 8,192 B (one 32x128 bank per warpgroup)
-            float raw[4][32][8];       // 4,096 B
-            float factor[4][32];       //   512 B
+            SharedActivation8 bank[2]; // 16,384 B (one 64x128 bank per warpgroup)
+            float raw[8][16][8];       //  4,096 B (16 panels per pass)
+            float factor[8][16];       //    512 B
+            float partialSum[8][8];    //    256 B (carries pass-0 K=0..2047 FMA sum into pass-1)
         };
 
-        /** @brief Compact <= 47 KB block scratch so 4 CTAs/SM fit cleanly in standard static SMEM on Hopper. */
+        /** @brief Compact <= 54 KB block scratch (dynamic SMEM) so 4 CTAs/SM (528 blocks) stay resident on Hopper. */
         struct GroupedScratch
         {
             union
@@ -93,14 +94,14 @@ namespace
                         unsigned char gateUp[8][4096 + kRowSkew];
                         unsigned char sharedDown[16][1024 + kRowSkew];
                     };
-                    SharedPartials4 panel;
+                    SharedPartials8 panel;
                 } shared;
                 struct
                 {
                     unsigned char weights[kRowsPerRouter][8192];
                     float chains[256];
                     float gain[4096];
-                    float row[32];
+                    float row[WideGroupScratch::kMaxRows];
                 } router;
                 struct
                 {
@@ -151,6 +152,7 @@ namespace
             unsigned job;       ///< Parked current job index.
             unsigned lastChunk; ///< Cached chunk index whose activations are resident in SMEM.
             unsigned done;      ///< Parked completed job count for one-shot release publication.
+            unsigned long long tableAddr; ///< Parked table pointer (splits cross-phase live range cleanly).
         };
         static_assert(sizeof(GroupedScratch) <= kGroupedSharedBytes, "GroupedScratch must fit 4 CTAs/SM on H100");
 
@@ -159,6 +161,13 @@ namespace
             unsigned v;
             asm volatile("ld.shared.u32 %0,[%1];" : "=r"(v) : "r"(static_cast<unsigned>(__cvta_generic_to_shared(&word))) : "memory");
             return v;
+        }
+
+        __device__ __forceinline__ const PackedDecodePostArguments *parkedTable(const GroupedScratch &gs)
+        {
+            unsigned long long v;
+            asm volatile("ld.shared.u64 %0,[%1];" : "=l"(v) : "r"(static_cast<unsigned>(__cvta_generic_to_shared(&gs.tableAddr))) : "memory");
+            return reinterpret_cast<const PackedDecodePostArguments *>(v);
         }
 
         /** @brief Coalesced 8-step cp.async preload (6 KB) into double-buffer slot (chunk & 1) by all 256 threads. */
@@ -341,15 +350,15 @@ namespace
             held_columns::closeGroup();
         }
 
-        /** @brief 2-row batched exact router scoring: reads held BF16 weights & gain ONCE per 2 rows (0 spills, 0-ULP). */
-        __device__ __forceinline__ void scoreRowsGrouped2(const PackedDecodePostArguments *table, unsigned first, Bank *banks,
+        /** @brief 2-row batched exact router scoring: reads held BF16 weights & gain ONCE per 2 rows using precomputed warp-parallel inverseRMS (0 spills, 0-ULP). */
+        __device__ __forceinline__ void scoreRowsGrouped2(unsigned first, Bank *banks,
             unsigned r0, unsigned stride, unsigned totalRows, unsigned tag, GroupedScratch &gs)
         {
             const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
             const unsigned r1 = r0 + stride;
             const bool has1 = r1 < totalRows;
-            const float inv0 = residual::inverseRMS(table[r0].read, banks[r0].residual.square[t], gs.router.chains);
-            const float inv1 = has1 ? residual::inverseRMS(table[r1].read, banks[r1].residual.square[t], gs.router.chains) : 0.f;
+            const float inv0 = gs.router.row[r0];
+            const float inv1 = has1 ? gs.router.row[r1] : 0.f;
             float s0[kRowsPerRouter] = {}, s1[kRowsPerRouter] = {};
 #pragma unroll 2
             for (unsigned j = 0; j < 16; ++j)
@@ -399,34 +408,35 @@ namespace
             __syncthreads();
         }
 
-        __device__ __forceinline__ void packHiddenGrouped(const PackedDecodePostArguments &a, Bank &memory, const float (&gain)[4], unsigned packer, GroupedScratch &gs)
+        __device__ __forceinline__ void packHiddenGrouped(const PackedDecodePostArguments &a, Bank &memory, const float (&gain)[4], unsigned packer)
         {
             const unsigned lane = threadIdx.x & 31u, group = packer * 8u + (threadIdx.x >> 5);
             const float *const collapsed = memory.residual.collapsed;
-            float value[4], x[4], peak = 1e-4f;
+            float value[4];
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i) value[i] = collapsed[group * 128u + lane + i * 32u];
-            const float inverse = residual::inverseRMS(a.read, memory.residual.square[threadIdx.x], gs.pack.chains);
+            const float sq = __shfl_sync(0xffffffffu, residual::foldRow(memory.residual.square), 0);
+            const float inverse = cuda_detail::originalRMSInverse(sq, 4096, a.read.outputEps);
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i) value[i] = value[i] * inverse * gain[i];
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
-            {
-                gs.pack.fold[i][threadIdx.x] = value[i];
-                x[i] = __bfloat162float(__float2bfloat16_rn(value[i]));
-                peak = fmaxf(peak, fabsf(x[i]));
-            }
-#pragma unroll 1
+                ::llaminar2::cuda::moe::publishExpertK32(value[i], a.experts.hiddenCodes + group * 128u + i * 32u, a.experts.hiddenScales + group * 4u + i, lane);
+            float peak = 1e-4f;
+#pragma unroll
             for (unsigned i = 0; i < 4; ++i)
-                ::llaminar2::cuda::moe::publishExpertK32(gs.pack.fold[i][threadIdx.x], a.experts.hiddenCodes + group * 128u + i * 32u, a.experts.hiddenScales + group * 4u + i, lane);
-            if (__any_sync(0xffffffffu, !isfinite(x[0]) || !isfinite(x[1]) || !isfinite(x[2]) || !isfinite(x[3]))) __trap();
+            {
+                value[i] = __bfloat162float(__float2bfloat16_rn(value[i]));
+                peak = fmaxf(peak, fabsf(value[i]));
+            }
+            if (__any_sync(0xffffffffu, !isfinite(value[0]) || !isfinite(value[1]) || !isfinite(value[2]) || !isfinite(value[3]))) __trap();
             for (unsigned step = 16; step != 0; step /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
             const auto bits = __float_as_uint(__fdiv_rn(peak, 448.f));
             const float scale = __uint_as_float((bits + 0x7fffffu) & 0x7f800000u);
             if (!lane) memory.hiddenFactors[group] = scale;
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
-                memory.hiddenCodes[group * 128u + lane + i * 32u] = __nv_cvt_float_to_fp8(fminf(448.f, fmaxf(-448.f, __fdiv_rn(x[i], scale))), __NV_SATFINITE, __NV_E4M3);
+                memory.hiddenCodes[group * 128u + lane + i * 32u] = __nv_cvt_float_to_fp8(fminf(448.f, fmaxf(-448.f, __fdiv_rn(value[i], scale))), __NV_SATFINITE, __NV_E4M3);
         }
 
         __device__ __forceinline__ unsigned blockExclScan256(unsigned val, unsigned (&warpSum)[8], unsigned &totalOut)
@@ -474,111 +484,165 @@ namespace
             return {usable ? w0 : 0ull, usable ? w1 : 0ull};
         }
 
-        /** @brief 4-row batched Shared FFN WGMMA (MMA_64x32x32): 0-ULP bit-exact to 1-row projectHeld, 4x fewer barriers/SMEM reads. */
+        /** @brief 8-row batched Shared FFN WGMMA (MMA_64x64x32): 0-ULP bit-exact to 1-row projectHeld, 8x fewer barriers/SMEM reads, 0 spills. */
         template <unsigned K>
-        __device__ __forceinline__ void projectHeldGrouped4(GroupedScratch &gs, const PackedDecodePostArguments *table, Bank *banks,
-            unsigned rBase, unsigned count, const unsigned char (*weights)[K + kRowSkew])
+        __device__ __forceinline__ void projectHeldGrouped8(GroupedScratch &gs, Bank *banks)
         {
             using namespace cute;
             using E = float_e4m3_t;
-            using Op = SM90::GMMA::MMA_64x32x32_F32E4M3E4M3_RS_TN<>;
-            using Layout = decltype(tile_to_shape(SM90::GMMA::Layout_K_SW128_Atom<E>{}, Shape<_32, _128>{}));
+            using Op = SM90::GMMA::MMA_64x64x32_F32E4M3E4M3_RS_TN<>;
+            using Layout = decltype(tile_to_shape(SM90::GMMA::Layout_K_SW128_Atom<E>{}, Shape<_64, _128>{}));
             static_assert(K == 4096 || K == 1024);
-            constexpr unsigned panels = K / 128u, passes = K == 4096u ? 2u : 1u;
-            const unsigned lane = threadIdx.x % 128u, group = threadIdx.x / 128u, rowBase = K == 1024u ? group * 8u : 0u;
-            auto &s = gs.shared.panel;
-            auto thr = make_tiled_mma(Op{}).get_slice(lane);
-            auto ac = thr.partition_A(make_identity_tensor(Shape<_64, _32>{}));
-            auto cc = thr.partition_C(make_identity_tensor(Shape<_64, _32>{}));
-            const auto *const rows = weights + rowBase;
+            constexpr unsigned passes = K == 4096u ? 2u : 1u;
+            if (!threadIdx.x) gs.job = 0u;
+            __syncthreads();
 #pragma unroll 1
-            for (unsigned pass = 0; pass < passes; ++pass)
+            for (;;)
             {
-                const unsigned slot = group + pass * 2u, p = K == 4096u ? slot * 8u : 0u;
-                auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[group].bytes)), Layout{});
-                const unsigned pCol = lane / 16u, off = (lane % 16u) * 8u;
-                const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
-                const auto w0 = post_attention_rows::waveOf(table[0], banks[0]);
-                const unsigned char *const exponents = (K == 4096u)
-                    ? (w0.gateUpExponents + (stripeNow * 8u / 64u) * 32u)
-                    : (w0.downExponents + (stripeNow * 16u / 128u) * 8u);
-                const float expScale = lane < 8u ? __uint_as_float(unsigned(exponents[p + lane]) << 23u) : 0.f;
+                const unsigned curPass = parkedU32(gs.job);
+                if (curPass >= passes) break;
+                {
+                    const unsigned tid = flow::again(threadIdx.x), lane = tid & 127u, group = tid >> 7;
+                    const unsigned p = K == 4096u ? (group + curPass * 2u) * 8u : 0u;
+                    const unsigned rBase = parkedU32(gs.done);
+                    const unsigned count = min(8u, parkedU32(gs.ticket[3]) - rBase);
+                    const auto *const tbl = parkedTable(gs);
+                    auto &s = gs.shared.panel;
+                    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[group].bytes)), Layout{});
+                    const unsigned pCol = lane >> 4, off = (lane & 15u) * 8u;
+                    const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
+                    const auto w0 = post_attention_rows::waveOf(tbl[0], banks[0]);
+                    const unsigned char *const exponents = (K == 4096u)
+                        ? (w0.gateUpExponents + (stripeNow * 8u / 64u) * 32u)
+                        : (w0.downExponents + (stripeNow * 16u / 128u) * 8u);
+                    const float expScale = lane < 8u ? __uint_as_float(unsigned(exponents[p + lane]) << 23u) : 0.f;
 #pragma unroll 1
-                for (unsigned r = 0; r < count; ++r)
-                {
-                    const auto wave = post_attention_rows::waveOf(table[rBase + r], banks[rBase + r]);
-                    const unsigned char *codes;
-                    const float *scales;
-                    if constexpr (K == 4096u)
+                    for (unsigned r = 0; r < count; ++r)
                     {
-                        codes = wave.activationCodes;
-                        scales = wave.activationScales;
+                        const auto wave = post_attention_rows::waveOf(tbl[rBase + r], banks[rBase + r]);
+                        const unsigned char *codes;
+                        const float *scales;
+                        if constexpr (K == 4096u)
+                        {
+                            codes = wave.activationCodes;
+                            scales = wave.activationScales;
+                        }
+                        else
+                        {
+                            const shared_fp8::SharedDownInput live(wave.gate);
+                            codes = live.codes;
+                            scales = live.scales;
+                        }
+                        *reinterpret_cast<uint2 *>(&b(r * 8u + pCol, off)) = *reinterpret_cast<const uint2 *>(codes + p * 128u + lane * 8u);
+                        if (lane < 8u) s.factor[r][group * 8u + lane] = scales[p + lane] * expScale;
                     }
-                    else
-                    {
-                        const shared_fp8::SharedDownInput live(wave.gate);
-                        codes = live.codes;
-                        scales = live.scales;
-                    }
-                    *reinterpret_cast<uint2 *>(&b(r * 8u + pCol, off)) = *reinterpret_cast<const uint2 *>(codes + p * 128u + lane * 8u);
-                    if (lane < 8u) s.factor[r][rowBase + p + lane] = scales[p + lane] * expScale;
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
                 }
-                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
-                auto fb = thr.make_fragment_B(thr.partition_B(b));
-                float part[16] = {};
+                {
+                    const unsigned tid = flow::again(threadIdx.x), lane = tid & 127u, group = tid >> 7;
+                    const unsigned pNow = K == 4096u ? (group + parkedU32(gs.job) * 2u) * 8u : 0u;
+                    const unsigned char (*rows)[K + kRowSkew];
+                    if constexpr (K == 4096u) rows = gs.shared.gateUp;
+                    else rows = gs.shared.sharedDown + group * 8u;
+                    auto &s = gs.shared.panel;
+                    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[group].bytes)), Layout{});
+                    auto thr = make_tiled_mma(Op{}).get_slice(lane);
+                    auto ac = thr.partition_A(make_identity_tensor(Shape<_64, _32>{}));
+                    float part[32] = {};
 #pragma unroll
-                for (auto &v : part) warpgroup_fence_operand(v);
-                warpgroup_arrive();
+                    for (auto &v : part) warpgroup_fence_operand(v);
 #pragma unroll 1
-                for (int j = 0; j < 4; ++j)
-                {
-                    unsigned w[4];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 4; ++j)
                     {
-                        auto [row, inner] = ac(i * 4);
-                        const auto *line = rows[int(row) % 8] + (p + unsigned(int(row)) / 8u) * 128u + int(inner);
-                        w[i] = *reinterpret_cast<const unsigned *>(line + j * 32);
+                        unsigned w[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            auto [row, inner] = ac(i * 4);
+                            const auto *line = rows[int(row) & 7] + (pNow + (unsigned(int(row)) >> 3)) * 128u + int(inner);
+                            w[i] = *reinterpret_cast<const unsigned *>(line + j * 32);
+                        }
+                        auto fb = thr.make_fragment_B(thr.partition_B(b));
+                        warpgroup_arrive();
+                        Op::fma(w[0], w[1], w[2], w[3], fb(0, 0, j),
+                            part[0], part[1], part[2], part[3], part[4], part[5], part[6], part[7],
+                            part[8], part[9], part[10], part[11], part[12], part[13], part[14], part[15],
+                            part[16], part[17], part[18], part[19], part[20], part[21], part[22], part[23],
+                            part[24], part[25], part[26], part[27], part[28], part[29], part[30], part[31]);
+                        warpgroup_commit_batch();
+                        warpgroup_wait<0>();
                     }
-                    Op::fma(w[0], w[1], w[2], w[3], fb(0, 0, j),
-                        part[0], part[1], part[2], part[3], part[4], part[5], part[6], part[7],
-                        part[8], part[9], part[10], part[11], part[12], part[13], part[14], part[15]);
+#pragma unroll
+                    for (auto &v : part) warpgroup_fence_operand(v);
+                    auto cc = thr.partition_C(make_identity_tensor(Shape<_64, _64>{}));
+                    const unsigned localBase = (flow::again(threadIdx.x) >> 7) * 8u;
+                    const unsigned count = min(8u, parkedU32(gs.ticket[3]) - parkedU32(gs.done));
+#pragma unroll
+                    for (int i = 0; i < 32; ++i)
+                    {
+                        auto [row, c] = cc(i);
+                        const unsigned rBatch = unsigned(int(c)) >> 3, pIn = unsigned(int(c)) & 7u;
+                        if ((unsigned(int(row)) >> 3) == pIn && rBatch < count)
+                            s.raw[rBatch][localBase + pIn][unsigned(int(row)) & 7u] = part[i];
+                    }
                 }
-                warpgroup_commit_batch();
-                warpgroup_wait<0>();
-#pragma unroll
-                for (auto &v : part) warpgroup_fence_operand(v);
-#pragma unroll
-                for (int i = 0; i < 16; ++i)
+                if constexpr (K == 4096u)
                 {
-                    auto [row, c] = cc(i);
-                    const unsigned rBatch = unsigned(int(c)) >> 3, pIn = unsigned(int(c)) & 7u;
-                    if (unsigned(int(row)) / 8u == pIn && rBatch < count)
-                        s.raw[rBatch][rowBase + p + pIn][unsigned(int(row)) & 7u] = part[i];
+                    __syncthreads();
+                    const unsigned tid = flow::again(threadIdx.x);
+                    if (tid < 64u)
+                    {
+                        const unsigned rBase = parkedU32(gs.done);
+                        const unsigned count = min(8u, parkedU32(gs.ticket[3]) - rBase);
+                        const unsigned passNow = parkedU32(gs.job);
+                        const unsigned rBatch = tid >> 3, cOut = tid & 7u;
+                        if (rBatch < count)
+                        {
+                            auto &s = gs.shared.panel;
+                            float sum = passNow ? s.partialSum[rBatch][cOut] : 0.f;
+#pragma unroll
+                            for (unsigned q = 0; q < 16u; ++q) sum = __fmaf_rn(s.raw[rBatch][q][cOut], s.factor[rBatch][q], sum);
+                            if (passNow == 0u) s.partialSum[rBatch][cOut] = sum;
+                            else
+                            {
+                                const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
+                                const auto wave = post_attention_rows::waveOf(parkedTable(gs)[rBase + rBatch], banks[rBase + rBatch]);
+                                float *const dst = ((stripeNow * 8u) & 64u ? wave.up : wave.gate) + (stripeNow * 8u / 128u) * 64u + (stripeNow * 8u) % 64u;
+                                dst[cOut] = __bfloat162float(__float2bfloat16_rn(sum));
+                            }
+                        }
+                    }
+                    __syncthreads();
                 }
                 if constexpr (passes > 1u)
-                    if (pass + 1u < passes) asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
-            }
-            if constexpr (K == 1024) asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
-            else __syncthreads();
-            if ((K == 1024 ? lane : threadIdx.x) < 32u)
-            {
-                const unsigned rBatch = lane >> 3, cOut = lane & 7u;
-                if (rBatch < count)
                 {
-                    float sum = 0.f;
-#pragma unroll
-                    for (unsigned p = 0; p < panels; ++p) sum = __fmaf_rn(s.raw[rBatch][rowBase + p][cOut], s.factor[rBatch][rowBase + p], sum);
-                    const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
-                    const auto wave = post_attention_rows::waveOf(table[rBase + rBatch], banks[rBase + rBatch]);
-                    float *const dst = (K == 4096u)
-                        ? (((stripeNow * 8u) & 64u ? wave.up : wave.gate) + (stripeNow * 8u / 128u) * 64u + (stripeNow * 8u) % 64u)
-                        : (table[rBase + rBatch].sharedFloating.output + stripeNow * 16u);
-                    dst[rowBase + cOut] = __bfloat162float(__float2bfloat16_rn(sum));
+                    if (!threadIdx.x) gs.job = parkedU32(gs.job) + 1u;
+                    __syncthreads();
                 }
+                else break;
             }
-            __syncthreads();
+            if constexpr (K == 1024u)
+            {
+                const unsigned tid = flow::again(threadIdx.x), lane = tid & 127u, group = tid >> 7, rowBase = group * 8u;
+                asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
+                if (lane < 64u)
+                {
+                    const unsigned rBase = parkedU32(gs.done);
+                    const unsigned count = min(8u, parkedU32(gs.ticket[3]) - rBase);
+                    const unsigned rBatch = lane >> 3, cOut = lane & 7u;
+                    if (rBatch < count)
+                    {
+                        auto &s = gs.shared.panel;
+                        float sum = 0.f;
+#pragma unroll
+                        for (unsigned q = 0; q < 8u; ++q) sum = __fmaf_rn(s.raw[rBatch][rowBase + q][cOut], s.factor[rBatch][rowBase + q], sum);
+                        const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
+                        parkedTable(gs)[rBase + rBatch].sharedFloating.output[stripeNow * 16u + rowBase + cOut] = __bfloat162float(__float2bfloat16_rn(sum));
+                    }
+                }
+                __syncthreads();
+            }
         }
 
         /** @brief Build LPT (m_e-descending) unique-expert chunks (R=1..8 rows/chunk) and look up each unique expert's MXFP4 pointers once. */
@@ -618,6 +682,7 @@ namespace
             if (!t)
             {
                 unsigned rank = 0u;
+#pragma unroll 1
                 for (int b = int(WideGroupScratch::kMaxRows); b >= 1; --b)
                 {
                     gs.plan.bucketOff[b] = rank;
@@ -688,12 +753,10 @@ namespace
             }
         }
 
-        /** @brief Release-publish @p delta completed jobs in one atomic (avoids per-job MEMBAR.GL). */
+        /** @brief Release-publish @p delta completed jobs in one reduction (no return register or per-job MEMBAR.GL). */
         __device__ __forceinline__ void addReleaseN(std::uint32_t *p, unsigned delta)
         {
-            unsigned old;
-            asm volatile("atom.add.release.gpu.u32 %0,[%1],%2;" : "=r"(old) : "l"(p), "r"(delta) : "memory");
-            (void)old;
+            asm volatile("red.release.gpu.global.add.u32 [%0],%1;" :: "l"(p), "r"(delta) : "memory");
         }
 
         /** @brief Streaming 128-bit weight packet load (512 B/warp in 1 LDG.E.128, evict-first for L2 activations). */
@@ -750,7 +813,7 @@ namespace
         }
 
         /** @brief Interleaved software-pipelined c==1 32-col Gate+Up+SwiGLU with prefetched payloads & exponents (0-ULP). */
-        __device__ __forceinline__ void gateAndUpSwiGLU1(const PackedDecodePostArguments *table, const WideGroupScratch *plan, GroupedScratch &gs)
+        __device__ __forceinline__ void gateAndUpSwiGLU1(const WideGroupScratch *plan, GroupedScratch &gs)
         {
             const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
             const unsigned cj0 = parkedU32(gs.job);
@@ -810,7 +873,7 @@ namespace
                 }
                 const unsigned cj = parkedU32(gs.job);
                 const unsigned pair = plan->chunkPairs[cj >> 5][0];
-                const auto &ro = table[pair >> 3].experts.routed;
+                const auto &ro = parkedTable(gs)[pair >> 3].experts.routed;
                 const std::size_t off = std::size_t(pair & 7u) * 1024u + (cj & 31u) * 32u;
                 rank_experts::publishExpertDecodeSwiGLUK32(vG, vU, ro.codes + off, ro.scales + off / 32u, int(t), ro.operandLimit);
             }
@@ -1024,8 +1087,10 @@ namespace
             const unsigned t = threadIdx.x;
             if (!blockIdx.x && !t) plan->prof[0] = nowNs();
             flow::require([&] {
+                const PackedDecodePostArguments *tReq = table;
+                asm volatile("" : "+l"(tReq));
                 return rows >= 1u && rows <= WideGroupScratch::kMaxRows && gridDim.x >= Rows::kGrid &&
-                    admitsPostAttentionArguments(table[0], Rows::kGrid) && (Experts::kPlaced || !table[0].routes.selection.hashTable);
+                    admitsPostAttentionArguments(tReq[0], Rows::kGrid) && (Experts::kPlaced || !tReq[0].routes.selection.hashTable);
             });
             constexpr unsigned kRouter2Start = Rows::kFirstSingle + Rows::kKinds * Rows::kMaxRows; // 391
             constexpr unsigned kRouter2End = kRouter2Start + kRouters;                             // 477
@@ -1033,6 +1098,8 @@ namespace
             constexpr unsigned kExtraRankCount = 16u;                                              // 8 + 16 = 24 parallel rankers
             constexpr unsigned kExtraSwiGLUStart = kExtraRankStart + kExtraRankCount;              // 493
             constexpr unsigned kExtraSwiGLUCount = 16u;                                            // 8 + 16 = 24 parallel SwiGLUs
+            constexpr unsigned kExtraPackStart = kExtraSwiGLUStart;                                // 493..524 = 32 extra packers (64 total)
+            constexpr unsigned kExtraPackCount = 32u;                                              // 4 quarters x 8 extra rows (525 < 528)
             {
                 const unsigned b = blockIdx.x, G = gridDim.x;
                 const unsigned tag = flow::launchTag(banks[0].signals);
@@ -1043,6 +1110,7 @@ namespace
                     gs.ticket[1] = tag;
                     gs.ticket[2] = rows;
                     gs.ticket[3] = rows;
+                    gs.tableAddr = reinterpret_cast<unsigned long long>(table);
                 }
                 __syncthreads();
                 phase.arrive(Opened);
@@ -1056,13 +1124,14 @@ namespace
                 const bool streamBlock = stripeBlock && stripe < residual::kWorkers * resGroups;
 
                 // ---- Preload shared weights / router rows + gain (both 86-block router teams preload in parallel!)
-                if (stripeBlock && !streamBlock) holdSharedGateUpGrouped(table[0], stripe, gs);
+                const auto *const tbl0 = parkedTable(gs);
+                if (stripeBlock && !streamBlock) holdSharedGateUpGrouped(tbl0[0], stripe, gs);
                 else if (router0 || router1)
                 {
                     const unsigned rIdx = router0 ? (b - Rows::kFirstRouter) : (b - kRouter2Start);
-                    holdRouterRowsGrouped(table[0].routerGate, rIdx * kRowsPerRouter, gs);
+                    holdRouterRowsGrouped(tbl0[0].routerGate, rIdx * kRowsPerRouter, gs);
 #pragma unroll
-                    for (unsigned j = 0; j < 16; ++j) gs.router.gain[t + 256u * j] = table[0].read.gain[t + 256u * j];
+                    for (unsigned j = 0; j < 16; ++j) gs.router.gain[t + 256u * j] = tbl0[0].read.gain[t + 256u * j];
                 }
 
                 // ---- Adaptive Single-Wave Batched Residual (1..3 rows/group across up to 256 blocks, 0-ULP!)
@@ -1070,11 +1139,11 @@ namespace
                 {
                     const unsigned group = stripe / residual::kWorkers, worker = stripe % residual::kWorkers;
                     const unsigned rBase = group * resBatch, count = min(resBatch, rows - rBase);
-                    const float *const mixW = static_cast<const float *>(table[0].mix.floatingWeights);
+                    const float *const mixW = static_cast<const float *>(tbl0[0].mix.floatingWeights);
 #pragma unroll 1
                     for (unsigned rr = 0u; rr < count; ++rr)
                     {
-                        const auto &a = table[rBase + rr];
+                        const auto &a = tbl0[rBase + rr];
                         residualUpdateGroupedSlot(a.output.hc, mixW, worker, rr, rr == 0u, gs.residual,
                             residual::Arriving{a.output.sum, a.output.hc.block});
                     }
@@ -1082,14 +1151,14 @@ namespace
 #pragma unroll 1
                     for (unsigned rr = 0u; rr < count; ++rr)
                     {
-                        residualCollapseGrouped(table[rBase + rr].read, banks[rBase + rr].residual, tag, worker, rr, gs.residual);
+                        residualCollapseGrouped(tbl0[rBase + rr].read, banks[rBase + rr].residual, tag, worker, rr, gs.residual);
                         phase.arrive(Hidden);
                     }
-                    holdSharedGateUpGrouped(table[0], parkedU32(gs.ticket[0]) - Rows::kFirstStripe, gs);
+                    holdSharedGateUpGrouped(parkedTable(gs)[0], parkedU32(gs.ticket[0]) - Rows::kFirstStripe, gs);
                 }
             }
 
-            // ---- Dual-team Router scoring (172 blocks = 2x86 teams splitting even/odd rows, high-ILP 1-row scoreRowGrouped!)
+            // ---- Dual-team Router scoring (172 blocks = 2x86 teams splitting even/odd rows, warp-parallel inverseRMS!)
             if (const unsigned bb = parkedU32(gs.ticket[0]);
                 (bb >= Rows::kFirstRouter && bb < Rows::kFirstSingle) || (gridDim.x > kRouter2End && bb >= kRouter2Start && bb < kRouter2End))
             {
@@ -1103,12 +1172,25 @@ namespace
                 const unsigned stride = hasTeam2 ? 2u : 1u;
                 const unsigned firstExp = (team ? (bb - kRouter2Start) : (bb - Rows::kFirstRouter)) * kRowsPerRouter;
                 p.await(Hidden, residual::kWorkers * totalRows);
+                {
+                    const unsigned warp = t >> 5, lane = t & 31u;
+                    const unsigned r = warp;
+                    const auto *const tbl = parkedTable(gs);
+                    (void)r;
+#pragma unroll 1
+                    for (unsigned rr = warp; rr < totalRows; rr += 8u)
+                    {
+                        const float sq = residual::foldRow(banks[rr].residual.square);
+                        if (!lane) gs.router.row[rr] = cuda_detail::originalRMSInverse(sq, 4096, tbl[rr].read.outputEps);
+                    }
+                    __syncthreads();
+                }
 #pragma unroll 1
                 for (unsigned r = team; r < totalRows; r += stride * 2u)
-                    scoreRowsGrouped2(table, firstExp, banks, r, stride, totalRows, curTag, gs);
+                    scoreRowsGrouped2(firstExp, banks, r, stride, totalRows, curTag, gs);
             }
 
-            // ---- Rankers (24 parallel blocks on H100: 6 base + 18 extra -> 1 block per row at rows=24!)
+            // ---- Rankers (24 parallel blocks on H100: 8 base + 16 extra -> 1 block per row at rows=24!)
             {
                 const unsigned bb = parkedU32(gs.ticket[0]);
                 const bool hasExtraRank = gridDim.x > kExtraRankStart + kExtraRankCount;
@@ -1116,117 +1198,149 @@ namespace
                 const bool extraRanker = hasExtraRank && bb >= kExtraRankStart && bb < kExtraRankStart + kExtraRankCount;
                 if (baseRanker || extraRanker)
                 {
-                    const unsigned rankSlot = baseRanker ? (bb - Rows::kFirstSingle) : (Rows::kMaxRows + (bb - kExtraRankStart));
-                    const unsigned rankStride = hasExtraRank ? (Rows::kMaxRows + kExtraRankCount) : Rows::kMaxRows;
-#pragma unroll 1
-                    for (unsigned row = rankSlot; row < parkedU32(gs.ticket[3]); row += rankStride)
+                    if (!threadIdx.x)
                     {
-                        const auto &a = table[row];
+                        gs.done = baseRanker ? (bb - Rows::kFirstSingle) : (Rows::kMaxRows + (bb - kExtraRankStart));
+                        gs.lastChunk = hasExtraRank ? (Rows::kMaxRows + kExtraRankCount) : Rows::kMaxRows;
+                        gs.job = gs.done;
+                    }
+                    __syncthreads();
+#pragma unroll 1
+                    for (;;)
+                    {
+                        const unsigned row = parkedU32(gs.job);
+                        if (row >= parkedU32(gs.ticket[3])) break;
+                        const unsigned tid = flow::again(threadIdx.x);
+                        const auto *const tbl = parkedTable(gs);
+                        const auto &a = tbl[row];
                         if (!Experts::kPlaced || !a.routes.selection.hashTable)
                         {
                             const float bias = expertBias(a.routes);
                             float x[1];
-                            flow::collect(x, parkedU32(gs.ticket[1]), [&](unsigned) { return banks[row].logit + t; });
+                            flow::collect(x, parkedU32(gs.ticket[1]), [&](unsigned) { return banks[row].logit + tid; });
                             selectTeam(a.routes, gs.rank.team, bias, x[0], [] {});
                         }
                         else
                         {
                             float x[1];
-                            flow::collect(x, parkedU32(gs.ticket[1]), [&](unsigned) { return banks[row].logit + t; });
-                            a.routes.logits[t] = x[0];
+                            flow::collect(x, parkedU32(gs.ticket[1]), [&](unsigned) { return banks[row].logit + tid; });
+                            a.routes.logits[tid] = x[0];
                             __syncthreads();
                             pa::routing::transformScoredRouterRow<pa::routing::ScoredRouterRanking::WarpTournament>(a.routes.logits, 0, a.routes.selection, gs.rank.routing.scored);
                             __syncthreads();
                             pa::routing::publishOriginalRouterTopKRow(a.routes.logits, a.routes.selection.experts, a.routes.selection.topK, true, gs.rank.routing.selected,
                                 [&](int k, int expert, float probability) {
-                                    a.routes.ids[k] = static_cast<float>(expert);
-                                    a.routes.weights[k] = a.routes.routeScale == 1.f ? probability : __fmul_rn(probability, a.routes.routeScale);
+                                    const auto &dst = parkedTable(gs)[parkedU32(gs.job)].routes;
+                                    dst.ids[k] = static_cast<float>(expert);
+                                    dst.weights[k] = dst.routeScale == 1.f ? probability : __fmul_rn(probability, dst.routeScale);
                                 });
                         }
                         flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(Ranked);
+                        if (!tid) gs.job = row + parkedU32(gs.lastChunk);
+                        __syncthreads();
                     }
                     if constexpr (Experts::kPlaced)
                     {
                         flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(Ranked, parkedU32(gs.ticket[3]));
+                        if (!threadIdx.x) gs.job = parkedU32(gs.done);
+                        __syncthreads();
 #pragma unroll 1
-                        for (unsigned row = rankSlot; row < parkedU32(gs.ticket[3]); row += rankStride)
+                        for (;;)
                         {
-                            const auto &a = table[row];
+                            const unsigned row = parkedU32(gs.job);
+                            if (row >= parkedU32(gs.ticket[3])) break;
+                            const auto &a = parkedTable(gs)[row];
                             const auto held = rank_experts::plan_body::acquire(a.experts.routes);
                             rank_experts::plan_body::publishWarps(a.experts.routes, held, gs.rank.selected, [](int, const void *, const auto &) {});
+                            if (!threadIdx.x) gs.job = row + parkedU32(gs.lastChunk);
+                            __syncthreads();
                         }
                     }
                 }
             }
 
-            // ---- Packers, Coefficients, and 24-way Parallel Shared SwiGLU
-            if (const unsigned bb = parkedU32(gs.ticket[0]);
-                bb >= Rows::kFirstSingle + Rows::kMaxRows && bb < Rows::kFirstSingle + Rows::kKinds * Rows::kMaxRows)
+            // ---- Unified 64-way Parallel Packers (32 base + 32 extra)
             {
-                const unsigned single = bb - Rows::kFirstSingle, kind = single / Rows::kMaxRows, baseRow = single % Rows::kMaxRows;
-                if (kind < Rows::kCoefficients)
+                const unsigned bb = parkedU32(gs.ticket[0]);
+                const bool hasExtraPack = gridDim.x > kExtraPackStart + kExtraPackCount;
+                const bool isBasePack = bb >= Rows::kFirstSingle + Rows::kMaxRows && bb < Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows;
+                const bool isExtraPack = hasExtraPack && bb >= kExtraPackStart && bb < kExtraPackStart + kExtraPackCount;
+                if (isBasePack || isExtraPack)
                 {
-                    const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
-                    const unsigned packer = kind - Rows::kFirstPacker;
+                    const unsigned idx = isBasePack ? (bb - (Rows::kFirstSingle + Rows::kMaxRows)) : (bb - kExtraPackStart);
+                    const unsigned packer = idx / Rows::kMaxRows;
+                    const unsigned baseRow = (isBasePack ? 0u : Rows::kMaxRows) + (idx % Rows::kMaxRows);
                     const unsigned totalRows = parkedU32(gs.ticket[3]);
-                    p.await(Hidden, residual::kWorkers * totalRows);
-#pragma unroll 1
-                    for (unsigned row = baseRow; row < totalRows; row += Rows::kMaxRows)
+                    const unsigned packStride = hasExtraPack ? (Rows::kMaxRows * 2u) : Rows::kMaxRows;
+                    if (baseRow < totalRows)
                     {
-                        const auto &a = table[row];
+                        const auto *const tbl = parkedTable(gs);
                         float gain[4];
 #pragma unroll
-                        for (unsigned i = 0; i < 4; ++i) gain[i] = a.read.gain[(packer * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
-                        packHiddenGrouped(a, banks[row], gain, packer, gs);
-                        p.arrive(Packed);
+                        for (unsigned i = 0; i < 4; ++i)
+                            gain[i] = tbl[0].read.gain[(packer * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
+                        const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
+                        p.await(Hidden, residual::kWorkers * totalRows);
+#pragma unroll 1
+                        for (unsigned row = baseRow; row < totalRows; row += packStride)
+                        {
+                            packHiddenGrouped(tbl[row], banks[row], gain, packer);
+                            p.arrive(Packed);
+                        }
                     }
-                    if (kind == Rows::kSwiGLU)
+                }
+            }
+
+            // ---- Unified 24-way Parallel Shared SwiGLU (8 base packer-0 blocks + 16 extra blocks)
+            {
+                const unsigned bb = parkedU32(gs.ticket[0]);
+                const bool hasExtraSwi = gridDim.x > kExtraSwiGLUStart + kExtraSwiGLUCount;
+                const bool isBaseSwi = bb >= Rows::kFirstSingle + Rows::kSwiGLU * Rows::kMaxRows &&
+                                       bb < Rows::kFirstSingle + (Rows::kSwiGLU + 1u) * Rows::kMaxRows;
+                const bool isExtraSwi = hasExtraSwi && bb >= kExtraSwiGLUStart && bb < kExtraSwiGLUStart + kExtraSwiGLUCount;
+                if (isBaseSwi || isExtraSwi)
+                {
+                    const unsigned swiSlot = isBaseSwi
+                        ? (bb - (Rows::kFirstSingle + Rows::kSwiGLU * Rows::kMaxRows))
+                        : (Rows::kMaxRows + (bb - kExtraSwiGLUStart));
+                    const unsigned swiStride = hasExtraSwi ? (Rows::kMaxRows + kExtraSwiGLUCount) : Rows::kMaxRows;
+                    const unsigned totalRows = parkedU32(gs.ticket[3]);
+                    if (swiSlot < totalRows)
                     {
-                        const bool hasExtraSwi = gridDim.x > kExtraSwiGLUStart + kExtraSwiGLUCount;
-                        const unsigned swiStride = hasExtraSwi ? (Rows::kMaxRows + kExtraSwiGLUCount) : Rows::kMaxRows;
+                        const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
+                        const auto *const tbl = parkedTable(gs);
                         p.await(SharedGates, kStripes);
 #pragma unroll 1
-                        for (unsigned row = baseRow; row < totalRows; row += swiStride)
+                        for (unsigned row = swiSlot; row < totalRows; row += swiStride)
                         {
-                            const auto waveCtx = post_attention_rows::waveOf(table[row], banks[row]);
+                            const auto waveCtx = post_attention_rows::waveOf(tbl[row], banks[row]);
                             const shared_fp8::SharedDownInput live(waveCtx.gate);
                             packSharedRow(waveCtx, live);
                             p.arrive(SharedRow);
                         }
                     }
                 }
-                else if (kind == Rows::kCoefficients)
-                {
-                    const unsigned curTag = parkedU32(gs.ticket[1]);
-                    const flow::Phase p{banks[0].signals, curTag};
-                    const unsigned totalRows = parkedU32(gs.ticket[3]);
-#pragma unroll 1
-                    for (unsigned row = baseRow; row < totalRows; row += Rows::kMaxRows)
-                    {
-                        const auto &a = table[row];
-                        residual::finish(a.read, banks[row].residual, curTag, a.mix.output, gs.pack.fold);
-                        if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
-                        p.arrive(Coefficients);
-                        p.await(Hidden, residual::kWorkers * totalRows);
-                        publishHiddenGrouped(a.read, banks[row].residual, gs.pack.fold[0]);
-                    }
-                }
             }
-            else if (gridDim.x > kExtraSwiGLUStart + kExtraSwiGLUCount &&
-                     parkedU32(gs.ticket[0]) >= kExtraSwiGLUStart &&
-                     parkedU32(gs.ticket[0]) < kExtraSwiGLUStart + kExtraSwiGLUCount)
+
+            // ---- Coefficients & Hidden Publication (8 blocks)
+            if (const unsigned bb = parkedU32(gs.ticket[0]);
+                bb >= Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows &&
+                bb < Rows::kFirstSingle + Rows::kKinds * Rows::kMaxRows)
             {
-                const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
-                const unsigned swiSlot = Rows::kMaxRows + (parkedU32(gs.ticket[0]) - kExtraSwiGLUStart);
+                const unsigned baseRow = bb - (Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows);
+                const unsigned curTag = parkedU32(gs.ticket[1]);
+                const flow::Phase p{banks[0].signals, curTag};
                 const unsigned totalRows = parkedU32(gs.ticket[3]);
-                p.await(SharedGates, kStripes);
+                const auto *const tbl = parkedTable(gs);
 #pragma unroll 1
-                for (unsigned row = swiSlot; row < totalRows; row += Rows::kMaxRows + kExtraSwiGLUCount)
+                for (unsigned row = baseRow; row < totalRows; row += Rows::kMaxRows)
                 {
-                    const auto waveCtx = post_attention_rows::waveOf(table[row], banks[row]);
-                    const shared_fp8::SharedDownInput live(waveCtx.gate);
-                    packSharedRow(waveCtx, live);
-                    p.arrive(SharedRow);
+                    const auto &a = tbl[row];
+                    residual::finish(a.read, banks[row].residual, curTag, a.mix.output, gs.pack.fold);
+                    if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
+                    p.arrive(Coefficients);
+                    p.await(Hidden, residual::kWorkers * totalRows);
+                    publishHiddenGrouped(a.read, banks[row].residual, gs.pack.fold[0]);
                 }
             }
 
@@ -1234,48 +1348,62 @@ namespace
             if (parkedU32(gs.ticket[0]) == gridDim.x - 1u)
             {
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
-                p.await(Ranked, rows);
-                if (!t) plan->prof[1] = nowNs();
-                buildGroupPlan<Experts>(table, rows, plan, gs);
-                if (!t) plan->prof[2] = nowNs();
+                const unsigned totalRows = parkedU32(gs.ticket[3]);
+                p.await(Ranked, totalRows);
+                if (!threadIdx.x) plan->prof[1] = nowNs();
+                buildGroupPlan<Experts>(parkedTable(gs), totalRows, plan, gs);
+                if (!threadIdx.x) plan->prof[2] = nowNs();
                 p.arrive(Grouped);
                 p.await(Opened, gridDim.x);
                 p.close();
             }
 
-            // ---- Shared Gate/Up + Shared Down on stripe blocks (4-row batched MMA_64x32x32, CTA-uniform blockIdx.x!)
+            // ---- Shared Gate/Up + Shared Down on stripe blocks (8-row batched MMA_64x64x32, CTA-uniform blockIdx.x!)
             if (blockIdx.x >= Rows::kFirstStripe && blockIdx.x < Rows::kFirstRouter)
             {
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(Packed, kPackers * rows);
-                if (blockIdx.x == Rows::kFirstStripe && !t) plan->prof[3] = nowNs();
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(Packed, kPackers * parkedU32(gs.ticket[3]));
+                if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[3] = nowNs();
                 held_columns::awaitAllBut<0>();
-                __syncthreads();
-#pragma unroll 1
-                for (unsigned rBase = 0; rBase < rows; rBase += 4u)
-                    projectHeldGrouped4<4096>(gs, table, banks, rBase, min(4u, rows - rBase), gs.shared.gateUp);
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedGates);
-                if (blockIdx.x == Rows::kFirstStripe && !t) plan->prof[4] = nowNs();
-                holdSharedDownGrouped(table[0], blockIdx.x - Rows::kFirstStripe, gs);
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(SharedRow, rows);
-                held_columns::awaitAllBut<0>();
-                __syncthreads();
-#pragma unroll 1
-                for (unsigned rBase = 0; rBase < rows; rBase += 4u)
-                    projectHeldGrouped4<1024>(gs, table, banks, rBase, min(4u, rows - rBase), gs.shared.sharedDown);
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedOut);
-                if (blockIdx.x == Rows::kFirstStripe && !t) plan->prof[5] = nowNs();
-            }
-
-            // ---- Phase 1: Fine-grained 32-col Fused Routed Gate+Up across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
-            {
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.awaitBoth(Grouped, 1u, Packed, kPackers * rows);
-                if (!parkedU32(gs.ticket[0]) && !t) plan->prof[6] = nowNs();
-                if (!t) { gs.lastChunk = ~0u; gs.done = 0u; }
+                if (!threadIdx.x) gs.done = 0u;
                 __syncthreads();
 #pragma unroll 1
                 for (;;)
                 {
-                    if (!t) gs.job = atomicAdd(flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.counter(Dealt), 1u);
+                    if (parkedU32(gs.done) >= parkedU32(gs.ticket[3])) break;
+                    projectHeldGrouped8<4096>(gs, banks);
+                    if (!threadIdx.x) gs.done = parkedU32(gs.done) + 8u;
+                    __syncthreads();
+                }
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedGates);
+                if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[4] = nowNs();
+                holdSharedDownGrouped(parkedTable(gs)[0], blockIdx.x - Rows::kFirstStripe, gs);
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(SharedRow, parkedU32(gs.ticket[3]));
+                held_columns::awaitAllBut<0>();
+                if (!threadIdx.x) gs.done = 0u;
+                __syncthreads();
+#pragma unroll 1
+                for (;;)
+                {
+                    if (parkedU32(gs.done) >= parkedU32(gs.ticket[3])) break;
+                    projectHeldGrouped8<1024>(gs, banks);
+                    if (!threadIdx.x) gs.done = parkedU32(gs.done) + 8u;
+                    __syncthreads();
+                }
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedOut);
+                if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[5] = nowNs();
+            }
+
+            // ---- Phase 1: Fine-grained 32-col Fused Routed Gate+Up across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
+            {
+                const unsigned tid = flow::again(threadIdx.x);
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.awaitBoth(Grouped, 1u, Packed, kPackers * parkedU32(gs.ticket[3]));
+                if (!parkedU32(gs.ticket[0]) && !tid) plan->prof[6] = nowNs();
+                if (!tid) { gs.lastChunk = ~0u; gs.done = 0u; }
+                __syncthreads();
+#pragma unroll 1
+                for (;;)
+                {
+                    if (!tid) gs.job = atomicAdd(flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.counter(Dealt), 1u);
                     __syncthreads();
                     const unsigned j = parkedU32(gs.job);
                     if (j >= plan->numChunks * 32u) break;
@@ -1287,17 +1415,17 @@ namespace
                         for (unsigned r = 0u; r < cLoad; ++r)
                         {
                             const unsigned rowIdx = plan->chunkPairs[chunk][r] >> 3;
-                            const HiddenPart h = requestHidden(table[rowIdx]);
-                            *reinterpret_cast<int4 *>(gs.gu.input[t >> 1][t & 1u][r]) = h.half;
-                            if (t < 128u) gs.gu.scale[t][r] = h.scale;
+                            const HiddenPart h = requestHidden(parkedTable(gs)[rowIdx]);
+                            *reinterpret_cast<int4 *>(gs.gu.input[tid >> 1][tid & 1u][r]) = h.half;
+                            if (tid < 128u) gs.gu.scale[tid][r] = h.scale;
                         }
-                        if (!t) gs.lastChunk = chunk;
+                        if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
                     {
                         if (plan->chunkCount[parkedU32(gs.job) >> 5] == 1u)
                         {
-                            gateAndUpSwiGLU1(table, plan, gs);
+                            gateAndUpSwiGLU1(plan, gs);
                         }
                         else
                         {
@@ -1310,90 +1438,94 @@ namespace
                                 const unsigned u = plan->chunkExpert[parkedU32(gs.job) >> 5];
                                 gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]}, c, gs, gs.gu.up);
                             }
-                            if (const unsigned rw = t >> 5, lane = t & 31u; rw < c)
+                            if (const unsigned rw = tid >> 5, lane = tid & 31u; rw < c)
                             {
                                 const unsigned cj = parkedU32(gs.job);
                                 const unsigned pair = plan->chunkPairs[cj >> 5][rw];
-                                const auto &ro = table[pair >> 3].experts.routed;
+                                const auto &ro = parkedTable(gs)[pair >> 3].experts.routed;
                                 const std::size_t off = std::size_t(pair & 7u) * 1024u + (cj & 31u) * 32u;
                                 rank_experts::publishExpertDecodeSwiGLUK32(gs.gu.gate[rw][lane], gs.gu.up[rw][lane],
                                     ro.codes + off, ro.scales + off / 32u, int(lane), ro.operandLimit);
                             }
                         }
                         __syncthreads();
-                        if (!t) addReleaseN(&plan->chunkGuDone[parkedU32(gs.job) >> 5], 1u);
+                        if (!tid) addReleaseN(&plan->chunkGuDone[parkedU32(gs.job) >> 5], 1u);
                     }
                 }
             }
 
             // ---- Phase 2: Barrier-Free Per-Chunk 128-col Routed Down across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
             {
-                if (!parkedU32(gs.ticket[0]) && !t) plan->prof[7] = nowNs();
-                if (!t) { gs.lastChunk = ~0u; gs.done = 0u; }
+                const unsigned tid = flow::again(threadIdx.x);
+                if (!parkedU32(gs.ticket[0]) && !tid) plan->prof[7] = nowNs();
+                if (!tid) { gs.lastChunk = ~0u; gs.done = 0u; }
                 __syncthreads();
 #pragma unroll 1
                 for (;;)
                 {
-                    if (!t) gs.job = atomicAdd(flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.counter(DownDealt), 1u);
+                    if (!tid) gs.job = atomicAdd(flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.counter(DownDealt), 1u);
                     __syncthreads();
                     const unsigned j = parkedU32(gs.job);
                     if (j >= plan->numChunks * 32u) break;
                     const unsigned chunk = j >> 5;
                     if (parkedU32(gs.lastChunk) != chunk)
                     {
-                        if (!t)
+                        if (!tid)
                         {
                             for (unsigned polls = 0; flow::loadAcquire(&plan->chunkGuDone[chunk]) < 32u; ++polls)
                                 if (polls > flow::kPollLimit) __trap();
                         }
                         __syncthreads();
                         const unsigned cLoad = plan->chunkCount[chunk];
-                        const unsigned lt = t & 63u;
+                        const unsigned lt = tid & 63u;
 #pragma unroll 1
                         for (unsigned rBase = 0u; rBase < cLoad; rBase += 4u)
                         {
-                            const unsigned rIdx = rBase + (t >> 6);
+                            const unsigned rIdx = rBase + (tid >> 6);
                             if (rIdx < cLoad)
                             {
                                 const unsigned pair = plan->chunkPairs[chunk][rIdx];
-                                const auto &ro = table[pair >> 3].experts.routed;
+                                const auto &ro = parkedTable(gs)[pair >> 3].experts.routed;
                                 const unsigned slot = pair & 7u;
                                 const int4 half = load16(reinterpret_cast<const int4 *>(ro.codes + std::size_t(slot) * 1024u) + lt);
                                 *reinterpret_cast<int4 *>(gs.dn.input[lt >> 1][lt & 1u][rIdx]) = half;
                                 if (lt < 32u) gs.dn.scale[lt][rIdx] = ro.scales[slot * 32u + lt];
                             }
                         }
-                        if (!t) gs.lastChunk = chunk;
+                        if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
                     {
                         const unsigned cj = parkedU32(gs.job), ch = cj >> 5, u = plan->chunkExpert[ch], c = plan->chunkCount[ch];
                         const Plane w = plane(Pointers{plan->uniquePayload[u][2], plan->uniqueExponent[u][2]});
                         executeDownJobGrouped(w, c, plan, gs);
-                        if (!t) ++gs.done;
+                        if (!tid) ++gs.done;
                         __syncthreads();
                     }
                 }
-                if (!t && gs.done)
+                if (!tid && gs.done)
                     addReleaseN(flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.counter(DownDone), gs.done);
             }
 
             // ---- Phase 3: Exact router-rank fold + shared add + inline P2P send (L2-resident, 256 cols/job)
             {
+                const unsigned tid = flow::again(threadIdx.x);
+                const auto *const tbl = parkedTable(gs);
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
+                const unsigned totalRows = parkedU32(gs.ticket[3]);
                 p.await(DownDone, plan->numChunks * 32u);
-                if (!parkedU32(gs.ticket[0]) && !t) plan->prof[8] = nowNs();
-                p.awaitBoth(SharedOut, kStripes, Coefficients, rows);
-                const unsigned totalFold = rows * 16u;
+                if (!parkedU32(gs.ticket[0]) && !tid) plan->prof[8] = nowNs();
+                p.awaitBoth(SharedOut, kStripes, Coefficients, totalRows);
+                const unsigned totalFold = totalRows * 16u;
 #pragma unroll 1
                 for (;;)
                 {
-                    if (!t) gs.job = atomicAdd(p.counter(FoldDealt), 1u);
+                    if (!tid) gs.job = atomicAdd(p.counter(FoldDealt), 1u);
                     __syncthreads();
                     const unsigned j = parkedU32(gs.job);
                     if (j >= totalFold) break;
-                    const unsigned row = j >> 4, colBlock = j & 15u, col = colBlock * 256u + t;
-                    const auto &a = table[row];
+                    const unsigned row = j >> 4, colBlock = j & 15u, col = colBlock * 256u + tid;
+                    const auto &a = tbl[row];
                     float routed = 0.f;
 #pragma unroll
                     for (unsigned r = 0; r < kRoutes; ++r)
@@ -1410,7 +1542,7 @@ namespace
                     }
                     __syncthreads();
                 }
-                if (!parkedU32(gs.ticket[0]) && !t) plan->prof[9] = nowNs();
+                if (!parkedU32(gs.ticket[0]) && !tid) plan->prof[9] = nowNs();
             }
         }
     } // namespace post_attention_grouped
@@ -1419,8 +1551,13 @@ namespace
     __global__ __launch_bounds__(decode_flow::kThreads, post_attention_grouped::kGroupedResidents) void postAttentionGroupedRowsFlowKernel(
         const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, WideGroupScratch *plan, unsigned rows)
     {
-        visitGrid<GridRegion::Post>(table[0].visit, rows);
-        __shared__ post_attention_grouped::GroupedScratch scratch;
+        {
+            const PackedDecodePostArguments *tVisit = table;
+            asm volatile("" : "+l"(tVisit));
+            visitGrid<GridRegion::Post>(tVisit[0].visit, rows);
+        }
+        extern __shared__ __align__(128) std::uint8_t storage[];
+        auto &scratch = *reinterpret_cast<post_attention_grouped::GroupedScratch *>(storage);
         post_attention_grouped::execute<post_attention_flow::PlacedExperts>(table, banks, plan, rows, scratch);
     }
 
@@ -1428,8 +1565,13 @@ namespace
     __global__ __launch_bounds__(decode_flow::kThreads, post_attention_grouped::kGroupedResidents) void postAttentionGroupedDraftRowsFlowKernel(
         const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, WideGroupScratch *plan, unsigned rows)
     {
-        visitGrid<GridRegion::Post>(table[0].visit, rows);
-        __shared__ post_attention_grouped::GroupedScratch scratch;
+        {
+            const PackedDecodePostArguments *tVisit = table;
+            asm volatile("" : "+l"(tVisit));
+            visitGrid<GridRegion::Post>(tVisit[0].visit, rows);
+        }
+        extern __shared__ __align__(128) std::uint8_t storage[];
+        auto &scratch = *reinterpret_cast<post_attention_grouped::GroupedScratch *>(storage);
         post_attention_grouped::execute<post_attention_flow::StaticExpertTable>(table, banks, plan, rows, scratch);
     }
 }
