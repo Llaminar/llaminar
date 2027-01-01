@@ -769,10 +769,14 @@ namespace llaminar2
                 << " devices=" << prepared_devices.size());
             return std::nullopt;
         }
+        const auto residency = moe_expert_overlay_residency_authority_ ? moe_expert_overlay_residency_authority_->snapshot() : nullptr;
         for (const DeviceId device : prepared_devices)
         {
             if (weight_manager->preparedRecordCountForDevice(device) == 0u)
             {
+                if (residency && residency->valid() && residency->placement_plan &&
+                    overlayDeviceNeedsNoPreparedWeights(*residency->placement_plan, residency->originalOwnerMap(), plan_.rank, device))
+                    continue;
                 LOG_DEBUG(
                     "[ModelContextReuseContract] unavailable: no prepared "
                     "records for "

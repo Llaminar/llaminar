@@ -11647,6 +11647,12 @@ if(HAVE_CUDA)
         DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf" DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf"
         DEEPSEEK41_TINY_MODEL_CLAMPED="${DSV41_TINY_MODEL}-clamped.gguf")
     target_link_libraries(v2_integration_cuda_deepseek41_placements llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41RankWithoutExperts
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=CUDADeepSeekV41RankWithoutExperts.*
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;CPU;DeepSeekV41;ExpertOverlay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 2 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41RankWithoutExperts)
     foreach(encoding BF16 Q8_0 Clamped)
         foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "OneCardHalfOnTwoCPUs;1;2" "OneCardFiveOnTwoCPUs;1;2"
                      "OneCardOneOnTwoCPUs;1;2" "OneCardUnevenCPU0;1;1" "OneCardUnevenCPU1;1;2" "OneCardUnevenTwoCPUs;1;2" "TwoCards;2;1" "TwoCardsOtherOwners;2;1"

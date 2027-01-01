@@ -10,6 +10,7 @@
 #include "backends/BackendManager.h"
 #include "config/OrchestrationConfigParser.h"
 #include "execution/runner/IOrchestrationRunner.h"
+#include "tools/ModelKLDQFNOwner.h"
 #include "utils/DebugEnv.h"
 #include "utils/NUMATopology.h"
 #include "utils/TestOrchestrationHelper.h"
@@ -80,35 +81,34 @@ const char *modelFile(const std::string &encoding)
     return encoding == "BF16" ? DEEPSEEK41_TINY_MODEL_BF16 : encoding == "Q8_0" ? DEEPSEEK41_TINY_MODEL_Q8_0 : DEEPSEEK41_TINY_MODEL_CLAMPED;
 }
 
+/** @return The configuration that the command line of a placement gives. */
+OrchestrationConfig configOf(const Placement &p, const std::string &encoding)
+{
+    std::vector<std::string> arguments{"llaminar2", "-m", modelFile(encoding),
+                                       "-c", std::to_string(kContext), "--no-prefix-cache", "--moe-residency-maintenance", "off"};
+    if (p.cards == 1 && !*p.cpus) arguments.insert(arguments.end(), {"--device", "cuda:0"});
+    else
+    {
+        std::string cards = "cards=cuda:0";
+        for (int card = 1; card < p.cards; ++card) cards += ",cuda:" + std::to_string(card);
+        cards += ";priority=0";
+        if (p.cardExperts >= 0) cards += ";max-experts-per-layer=" + std::to_string(p.cardExperts);
+        arguments.insert(arguments.end(), {"--expert-tier", cards, "--moe-routed-expert-owner-order", p.owners});
+        if (*p.cpus) arguments.insert(arguments.end(), {"--expert-tier", std::string("memory=") + p.cpus + ";priority=10"});
+    }
+    std::vector<char *> argv;
+    for (auto &argument : arguments) argv.push_back(argument.data());
+    auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+    if (p.uneven)
+        for (const int cards : kUneven)
+        {
+            config.moe_routed_expert_plan->routed_tiers[0].resolved_live_experts_per_layer.push_back(cards);
+            config.moe_routed_expert_plan->routed_tiers[1].resolved_live_experts_per_layer.push_back(kExperts - cards);
+        }
+    return config;
+}
 class CUDADeepSeekV41Placement : public ::testing::TestWithParam<std::tuple<Placement, const char *>>
 {
-protected:
-    OrchestrationConfig config() const
-    {
-        const auto &[p, encoding] = GetParam();
-        std::vector<std::string> arguments{"llaminar2", "-m", modelFile(encoding),
-                                           "-c", std::to_string(kContext), "--no-prefix-cache", "--moe-residency-maintenance", "off"};
-        if (p.cards == 1 && !*p.cpus) arguments.insert(arguments.end(), {"--device", "cuda:0"});
-        else
-        {
-            std::string cards = "cards=cuda:0";
-            for (int card = 1; card < p.cards; ++card) cards += ",cuda:" + std::to_string(card);
-            cards += ";priority=0";
-            if (p.cardExperts >= 0) cards += ";max-experts-per-layer=" + std::to_string(p.cardExperts);
-            arguments.insert(arguments.end(), {"--expert-tier", cards, "--moe-routed-expert-owner-order", p.owners});
-            if (*p.cpus) arguments.insert(arguments.end(), {"--expert-tier", std::string("memory=") + p.cpus + ";priority=10"});
-        }
-        std::vector<char *> argv;
-        for (auto &argument : arguments) argv.push_back(argument.data());
-        auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
-        if (p.uneven)
-            for (const int cards : kUneven)
-            {
-                config.moe_routed_expert_plan->routed_tiers[0].resolved_live_experts_per_layer.push_back(cards);
-                config.moe_routed_expert_plan->routed_tiers[1].resolved_live_experts_per_layer.push_back(kExperts - cards);
-            }
-        return config;
-    }
 };
 
 /** @brief Logits behind every prompt and every forced token: prompts of one and of several chunks, a short one behind a long one, and a repeat. */
@@ -146,7 +146,7 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
     const auto numa = NUMATopology::detectLocalNUMANode();
     if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
     DeepSeekV41LaunchTrace trace(8, DeepSeekV41LaunchTrace::Keep::Gains);
-    auto runner = TestOrchestrationHelper::create(config());
+    auto runner = TestOrchestrationHelper::create(configOf(placement, encoding));
     ASSERT_NE(runner, nullptr);
     if (placement.cards > 1 && std::string(encoding) == "Q8_0")
     {
@@ -219,6 +219,23 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
             ADD_FAILURE() << "request " << row / 10 << ", row " << row % 10 << " of it: largest difference " << most;
             if (++differ == 8) break;
         }
+}
+
+/** @brief A rank whose CPU holds no expert at all has prepared no weights. Whoever takes over its prepared model, such as the accuracy tool, must still get it. */
+TEST(CUDADeepSeekV41RankWithoutExperts, HandsOnItsModel)
+{
+    ASSERT_EQ(world(MPI_Comm_size), 2);
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    auto runner = TestOrchestrationHelper::create(configOf(*std::ranges::find(kPlacements, std::string_view("OneCardOneOnTwoCPUs"), &Placement::name), "BF16"));
+    ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
+    std::vector<float> values;
+    bool followed = false;
+    auto &borrowed = *runner;
+    EXPECT_NO_THROW(accuracy::observeQFNCoordinatedWithFinalOwner(runner, world(MPI_Comm_rank) == runner->coordinatedRootRank(),
+        [&](const auto &) { values = logits(borrowed); }, [&](const auto &) { followed = true; }));
+    EXPECT_NE(values.empty(), !followed) << "every rank either asks for logits or serves the other one";
 }
 
 INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41Placement, ::testing::Combine(::testing::ValuesIn(kPlacements), ::testing::Values("BF16", "Q8_0", "Clamped")),

@@ -72,6 +72,22 @@ namespace llaminar2
         return result;
     }
 
+    bool overlayDeviceNeedsNoPreparedWeights(
+        const MoERoutedExpertPlacementPlan& plan, const MoEExpertOwnerMap& owners, int world_rank, DeviceId device)
+    {
+        bool member = false;
+        for (const auto& participant : owners.participants())
+        {
+            if (!participant.world_rank_known || participant.world_rank != world_rank || participant.device != device) continue;
+            if (participant.domain_name == plan.continuation_domain || participant.domain_name == plan.shared_expert_domain) return false;
+            member = true;
+        }
+        return member && std::none_of(owners.owners().begin(), owners.owners().end(), [&](const MoEExpertOwner& owner) {
+            // The members of a shard cohort are not named here, so its experts may lie on any device.
+            return owner.shard_cohort || !owner.owner_world_rank_known || (owner.owner_world_rank == world_rank && owner.device == device);
+        });
+    }
+
     bool retainedMTPWeightAuthorityMatches(const MTPRuntimeConfig &retained, const MTPRuntimeConfig &requested)
     {
         return resolveMTPRetainedDraftCapacity(retained) == resolveMTPRetainedDraftCapacity(requested) &&
