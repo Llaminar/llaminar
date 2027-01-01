@@ -1260,6 +1260,19 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         held::awaitAllBut<0>();
                         if (!RowsSchedule::stateUnit(roles(), false, b()) && !threadIdx.x) banks[0].discarded[247] = preNowNs();
                     }
+                    // Project IndexKV + IndexScore (512 cols) right here on b=22..139 (idle for ~110 us before Merge, hidden behind QK/PV!).
+                    if (const auto rng = indexStateRange(); rng.count && flow::again(b()) >= rng.first && flow::again(b()) < rng.first + rng.count)
+                    {
+                        __syncthreads();
+                        const IndexOnlyMatrices matrices{args};
+                        held::planTeams(matrices, teams, flow::again(b()) - rng.first, rng.count);
+                        held::preloadTeams<8>(matrices, teams);
+                        projectTeamsRows<1, 2u, 4u>(matrices, teams, rows,
+                            [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
+                            [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
+                            [&](unsigned r, unsigned) { all.phase(r).arrive(IndexState); });
+                        held::awaitAllBut<0>();
+                    }
                 }
             }
         }
@@ -2306,36 +2319,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
             }
         }
-        // Wide CSA !scoring: project IndexKV + IndexScore (512 cols, 1 group) on non-OutputA stateBlocks right after Merge, overlapped with OutputA!
-        if constexpr (Wide && Selected)
-        {
-            if (!scoring())
-            {
-                const auto runIdx = [&] {
-                    const auto rng = indexStateRange();
-                    return rng.count && flow::again(b()) >= rng.first && flow::again(b()) < rng.first + rng.count;
-                };
-                if (runIdx())
-                {
-                    __syncthreads();
-                    std::uint8_t *idxStorage = storage;
-                    asm volatile("" : "+l"(idxStorage));
-                    auto &idxTeams = *reinterpret_cast<held::TeamScratch *>(idxStorage);
-                    {
-                        const auto rng = indexStateRange();
-                        const IndexOnlyMatrices matrices{args};
-                        held::planTeams(matrices, idxTeams, flow::again(b()) - rng.first, rng.count);
-                        held::preloadTeams<8>(matrices, idxTeams);
-                    }
-                    const IndexOnlyMatrices matrices{args};
-                    projectTeamsRows<1, 2u, 4u>(matrices, idxTeams, rows,
-                        [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
-                        [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
-                        [&](unsigned r, unsigned) { all.phase(r).arrive(IndexState); });
-                    held::awaitAllBut<0>();
-                }
-            }
-        }
         if (b() >= roles().attention)
         {
             __syncthreads();
@@ -2343,31 +2326,67 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             // Sixteen columns each. The number is computed anew at every use: over the product no register is free for it.
             const auto number = [&] { return b() - roles().attention; };
             const auto block = [&] { return RowInputs::kOutputA + number() / RowsSchedule::kHolders; };
-            rows_panel::holdWide<2>(exact.outputA.codes + std::size_t(number()) * held_panel::kBytes, held_panel::kRows, panel);
             if constexpr (Wide)
             {
-                if (const unsigned r0 = number() % RowsSchedule::kHolders; r0 < rows)
-                {
-                    const unsigned exponent = held_panel::factor<4096>(exact.outputA, 16u * number());
+                rows_panel::holdWideAsync(exact.outputA.codes + std::size_t(number()) * held_panel::kBytes, held_panel::kRows, panel);
+                constexpr unsigned kBlock = Forward<Wide>::kCap;
+                if (threadIdx.x == kBlock) panel.peak[kBlock] = block();
+                float (&part)[2][8][8][16] = *reinterpret_cast<float (*)[2][8][8][16]>(panel.input);
+                const unsigned r0 = number() % RowsSchedule::kHolders;
+                const unsigned exponent = held_panel::factor<4096>(exact.outputA, 16u * number());
 #pragma unroll 1
-                    for (unsigned r = r0; r < rows; r += RowsSchedule::kHolders)
+                for (unsigned first = 0u; first < rows; first += 8u)
+                {
+                    if (first + r0 < rows)
                     {
+                        const unsigned r = first + r0;
                         all.phase(r).await(Merged, heads);
                         publishStoredInputs(all[r].attention + (number() >> 6) * 4096u, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel);
                     }
+                    if (!first) held::awaitAllBut<0>();
+                    const unsigned rem = min(8u, rows - first);
+                    if (const unsigned dr = threadIdx.x; dr < rem)
+                        (void)awaitArrival(all, first + dr, block(), &panel.peak[8u + dr]);
+                    __syncthreads();
+                    const unsigned buf = (first >> 3) & 1u;
+                    {
+                        float c0[4], c1[4];
+                        rows_panel::multiplyWide8([&](unsigned r, unsigned at) {
+                            const unsigned offset = r * unsigned(sizeof(RowScratch)) + unsigned(offsetof(RowScratch, limbs)) + parked(panel.peak[kBlock]) * RowInputs::kBytes + at;
+                            return reinterpret_cast<const std::uint8_t *>(all.table.scratch) + std::size_t(offset);
+                        }, first, rem, panel, c0, c1);
+                        float *const to0 = part[buf][threadIdx.x >> 5][threadIdx.x & 3u] + (threadIdx.x >> 2 & 7u);
+                        to0[0] = c0[0] + c0[1];
+                        to0[8] = c0[2] + c0[3];
+                        float *const to1 = part[buf][threadIdx.x >> 5][4u + (threadIdx.x & 3u)] + (threadIdx.x >> 2 & 7u);
+                        to1[0] = c1[0] + c1[1];
+                        to1[8] = c1[2] + c1[3];
+                    }
+                    __syncthreads();
+                    if (const unsigned row = threadIdx.x >> 4, column = threadIdx.x & 15u; row < rem)
+                    {
+                        float q[4];
+#pragma unroll
+                        for (unsigned j = 0; j < 4; ++j) q[j] = part[buf][2u * j][row][column] + part[buf][2u * j + 1u][row][column];
+                        all[first + row].low[16u * number() + column] = ((q[0] + q[1]) + (q[2] + q[3])) * __uint_as_float(parked(panel.peak[8u + row]));
+                    }
+                    all.phase(first >> 3).arrive(LowRank);
                 }
-            }
-            else if (number() % RowsSchedule::kHolders < rows)
-            {
-                const unsigned exponent = held_panel::factor<4096>(exact.outputA, 16u * number()), r = number() % RowsSchedule::kHolders;
-                all.phase(r).await(Merged, halves);
-                publishStoredInputs(all[r].attention + (number() >> 6) * 4096u, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel); // the eight heads of this group
-            }
-            projectRows(all, block(), [](unsigned, const RowInputs::Arrival &) {},
-                [&](unsigned r, unsigned column, float y) { all[r].low[16u * number() + column] = y; }, panel);
-            all.common().arrive(LowRank);
-            if constexpr (Wide)
                 if (!number() && !threadIdx.x) banks[0].discarded[251] = preNowNs();
+            }
+            else
+            {
+                rows_panel::holdWide<2>(exact.outputA.codes + std::size_t(number()) * held_panel::kBytes, held_panel::kRows, panel);
+                if (number() % RowsSchedule::kHolders < rows)
+                {
+                    const unsigned exponent = held_panel::factor<4096>(exact.outputA, 16u * number()), r = number() % RowsSchedule::kHolders;
+                    all.phase(r).await(Merged, halves);
+                    publishStoredInputs(all[r].attention + (number() >> 6) * 4096u, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel); // the eight heads of this group
+                }
+                projectRows(all, block(), [](unsigned, const RowInputs::Arrival &) {},
+                    [&](unsigned r, unsigned column, float y) { all[r].low[16u * number() + column] = y; }, panel);
+                all.common().arrive(LowRank);
+            }
         }
         // ---- the ring, behind its last reader: every row is merged before LowRank
         if (!Block && RowsSchedule::ringRow(roles(), b()) < (Wide ? kMaxRows : rows))
@@ -2375,7 +2394,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             const unsigned r0 = RowsSchedule::ringRow(roles(), b());
             if (r0 < rows)
             {
-                all.common().await(LowRank, kOutputBlocks);
+                all.phase(Wide ? ((rows - 1u) >> 3) : 0u).await(LowRank, kOutputBlocks);
                 const auto packRing = [&](unsigned r) {
                     RawStoreArgs raw = after.raw;
                     raw.positions = all[r].position;
@@ -2461,42 +2480,85 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             __syncthreads();
             if constexpr (Wide)
                 if (!b() && !threadIdx.x) banks[0].discarded[252] = preNowNs();
-            {
-                const auto *const codes = exact.outputB.codes + std::size_t(own().first) * 4096u;
-                if (b() < roles().attention) rows_panel::holdWide<4>(codes, 64u, panel);
-                else rows_panel::holdWide<8>(codes, 32u, panel);
-            }
             const auto block = [&] { return RowInputs::kOutputB + own().first / 128u; };
             if constexpr (Wide)
             {
-                const unsigned blockStart = own().first & ~127u, halvesAt = 16u * roles().attention;
-                const unsigned fullInBlock = halvesAt <= blockStart ? 0u : min(128u, halvesAt - blockStart) / 16u;
-                const unsigned producers = fullInBlock + (128u - fullInBlock * 16u) / 8u;
-                if (const unsigned r0 = RowsSchedule::outputProducer(roles(), b()); r0 < producers && r0 < rows)
-                {
-                    const unsigned exponent = held_panel::factor<4096>(exact.outputB, own().first);
-                    all.common().await(LowRank, kOutputBlocks);
+                rows_panel::holdWideAsync(exact.outputB.codes + std::size_t(own().first) * 4096u, b() < roles().attention ? 64u : 32u, panel);
+                constexpr unsigned kBlock = Forward<Wide>::kCap;
+                if (threadIdx.x == kBlock) panel.peak[kBlock] = block();
+                float (&part)[2][8][8][16] = *reinterpret_cast<float (*)[2][8][8][16]>(panel.input);
+                const unsigned r0 = RowsSchedule::outputProducer(roles(), b());
+                const unsigned exponent = held_panel::factor<4096>(exact.outputB, own().first);
 #pragma unroll 1
-                    for (unsigned r = r0; r < rows; r += producers)
-                        publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel);
-                }
-            }
-            else if (RowsSchedule::outputProducer(roles(), b()) < rows)
-            {
-                const unsigned exponent = held_panel::factor<4096>(exact.outputB, own().first), r = RowsSchedule::outputProducer(roles(), b());
-                all.common().await(LowRank, kOutputBlocks);
-                publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel);
-            }
-            projectRows(all, block(), [](unsigned, const RowInputs::Arrival &) {}, [&](unsigned r, unsigned number, float y) {
-                const auto mine = own();
-                if (number < mine.count) // Half a panel leaves the other half of the product unused.
+                for (unsigned first = 0u; first < rows; first += 8u)
                 {
-                    const unsigned column = mine.first + number;
-                    const auto &to = all[r].outputSum;
-                    all[r].output[column] = y;
-                    if (to.endpoints) ::llaminar2::cuda::inline_rank_sum::send(to, column, y, ::llaminar2::cuda::inline_rank_sum::epochOf(to, column));
+                    if (r0 < RowsSchedule::kHolders && first + r0 < rows)
+                    {
+                        const unsigned r = first + r0;
+                        all.phase(first >> 3).await(LowRank, kOutputBlocks);
+                        publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel);
+                    }
+                    if (!first) held::awaitAllBut<0>();
+                    const unsigned rem = min(8u, rows - first);
+                    if (const unsigned dr = threadIdx.x; dr < rem)
+                        (void)awaitArrival(all, first + dr, block(), &panel.peak[8u + dr]);
+                    __syncthreads();
+                    const unsigned buf = (first >> 3) & 1u;
+                    {
+                        float c0[4], c1[4];
+                        rows_panel::multiplyWide8([&](unsigned r, unsigned at) {
+                            const unsigned offset = r * unsigned(sizeof(RowScratch)) + unsigned(offsetof(RowScratch, limbs)) + parked(panel.peak[kBlock]) * RowInputs::kBytes + at;
+                            return reinterpret_cast<const std::uint8_t *>(all.table.scratch) + std::size_t(offset);
+                        }, first, rem, panel, c0, c1);
+                        float *const to0 = part[buf][threadIdx.x >> 5][threadIdx.x & 3u] + (threadIdx.x >> 2 & 7u);
+                        to0[0] = c0[0] + c0[1];
+                        to0[8] = c0[2] + c0[3];
+                        float *const to1 = part[buf][threadIdx.x >> 5][4u + (threadIdx.x & 3u)] + (threadIdx.x >> 2 & 7u);
+                        to1[0] = c1[0] + c1[1];
+                        to1[8] = c1[2] + c1[3];
+                    }
+                    __syncthreads();
+                    if (const unsigned row = threadIdx.x >> 4, number = threadIdx.x & 15u; row < rem)
+                    {
+                        float q[4];
+#pragma unroll
+                        for (unsigned j = 0; j < 4; ++j) q[j] = part[buf][2u * j][row][number] + part[buf][2u * j + 1u][row][number];
+                        const auto mine = own();
+                        if (number < mine.count)
+                        {
+                            const unsigned column = mine.first + number;
+                            const float y = ((q[0] + q[1]) + (q[2] + q[3])) * __uint_as_float(parked(panel.peak[8u + row]));
+                            const auto &to = all[first + row].outputSum;
+                            all[first + row].output[column] = y;
+                            if (to.endpoints) ::llaminar2::cuda::inline_rank_sum::send(to, column, y, ::llaminar2::cuda::inline_rank_sum::epochOf(to, column));
+                        }
+                    }
                 }
-            }, panel);
+            }
+            else
+            {
+                {
+                    const auto *const codes = exact.outputB.codes + std::size_t(own().first) * 4096u;
+                    if (b() < roles().attention) rows_panel::holdWide<4>(codes, 64u, panel);
+                    else rows_panel::holdWide<8>(codes, 32u, panel);
+                }
+                if (RowsSchedule::outputProducer(roles(), b()) < rows)
+                {
+                    const unsigned exponent = held_panel::factor<4096>(exact.outputB, own().first), r = RowsSchedule::outputProducer(roles(), b());
+                    all.common().await(LowRank, kOutputBlocks);
+                    publishStoredInputs(all[r].low, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel);
+                }
+                projectRows(all, block(), [](unsigned, const RowInputs::Arrival &) {}, [&](unsigned r, unsigned number, float y) {
+                    const auto mine = own();
+                    if (number < mine.count) // Half a panel leaves the other half of the product unused.
+                    {
+                        const unsigned column = mine.first + number;
+                        const auto &to = all[r].outputSum;
+                        all[r].output[column] = y;
+                        if (to.endpoints) ::llaminar2::cuda::inline_rank_sum::send(to, column, y, ::llaminar2::cuda::inline_rank_sum::epochOf(to, column));
+                    }
+                }, panel);
+            }
             __syncthreads();
         }
         if (!b())

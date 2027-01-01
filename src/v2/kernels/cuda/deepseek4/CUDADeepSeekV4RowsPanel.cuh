@@ -36,6 +36,15 @@ namespace llaminar2::deepseek4::cuda::rows_panel
             held_panel::awaitAllBut<InFlight - 1u>();
         }
     }
+    /** @brief Non-blocking panel preload for projectWide(): issues all cp.async rows in 1 group with zero in-loop stalls. */
+    __device__ __forceinline__ void holdWideAsync(const std::uint8_t *codes, unsigned rows, Panel &s)
+    {
+        const unsigned piece = thread() & 63u;
+#pragma unroll 1
+        for (unsigned row = thread() >> 6; row < rows; row += 4u)
+            held_panel::copy16(s.code[0] + placeWide(row, piece), codes + std::size_t(row) * kRowBytes + piece * 16u);
+        held_panel::closeGroup();
+    }
 
     /**
      * @brief Store the limbs of inputs 16t .. 16t + 15 where the warps of projectWide() read them.
