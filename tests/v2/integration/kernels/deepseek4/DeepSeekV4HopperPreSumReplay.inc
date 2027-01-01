@@ -1540,15 +1540,21 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                             }
                         }
                         vector(v);
-                        if (const char *name = j == QueryA ? "query A" : j == QueryB ? "query B" : j == RawKV ? "raw row" : j == IndexQuery && live ? "index query" : nullptr)
-                            roundedSince(name, image.size() - v.size() * sizeof(float), guard * sizeof(float), guard * sizeof(float), j == RawKV ? 0.03 : 0.002);
+                        if (const char *name = j == QueryA ? "query A" : j == QueryB ? "query B" : j == RawKV ? "raw row" : j == IndexQuery && live ? "index query"
+                                             : (j == CompKV || j == CompScore || j == IndexWeights || j == IndexKV || j == IndexScore) && live ? "state projection" : nullptr)
+                            roundedSince(name, image.size() - v.size() * sizeof(float), guard * sizeof(float), guard * sizeof(float),
+                                         j == RawKV ? 0.03 : (j >= CompKV && j <= IndexScore) ? 5e-4 : 0.002);
                     }
                     const int visible = ratio ? (pos + 1) / ratio : 0;
                     for (int i = 0; i < 2; ++i)
                         if (auto *carry = carries[i])
                         {
-                            vector(download(carry->kv));
-                            vector(download(carry->score));
+                            const auto ckv = download(carry->kv);
+                            vector(ckv);
+                            roundedSince(i ? "index carry kv" : "comp carry kv", image.size() - ckv.size() * sizeof(float), 0, 0, 5e-4);
+                            const auto csc = download(carry->score);
+                            vector(csc);
+                            roundedSince(i ? "index carry score" : "comp carry score", image.size() - csc.size() * sizeof(float), 0, 0, 5e-4);
                             const auto data = downloadPool(carry->pool);
                             const int stride = i ? keyFmt.entryBytes() : fmt.entryBytes();
                             int completed = (pos + 1) % ratio == 0;
@@ -1561,7 +1567,11 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                                                       data.size() - k - completed * stride),
                                           0);
                             }
-                            if (visible) save(data.data() + 16 + (visible - 1) * stride, stride);
+                            if (visible)
+                            {
+                                save(data.data() + 16 + (visible - 1) * stride, stride);
+                                roundedSince(i ? "index pool" : "comp pool", image.size() - std::size_t(stride), 0, 0, 0.005, Rounded::Kind::Bytes);
+                            }
                             ASSERT_EQ(data.front(), 0xd5);
                             ASSERT_EQ(data.back(), 0xd5);
                         }

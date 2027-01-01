@@ -1086,11 +1086,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 __syncthreads();
                 held::planTeams(matrices, teams, unit, Schedule::kRowBlocks);
                 held::preloadTeams<8>(matrices, teams); // The panel is done and nothing short runs in this block: the whole ring travels at once.
-                float2 x[16];
-                held::readTeamInput(memory.residual.collapsed, args.read.gain, inverse, x);
                 static_assert(IndexState == IndexWeights + 1 && States == IndexWeights + 2);
-                held::projectTeams<3>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, x, teams,
-                                      [&](unsigned group) { phase.arrive(IndexWeights + group); });
+                held::projectTeamsTC<3>(matrices, teams, 1u, [&](unsigned) { return memory.residual.collapsed; }, args.read.gain,
+                                        [&](unsigned) { return inverse; },
+                                        [&](unsigned, unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; },
+                                        [&](unsigned, unsigned group) { phase.arrive(IndexWeights + group); });
+                held::awaitAllBut<0>();
             }
         }
         else if (b < roles.early)
@@ -1272,10 +1273,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             const float inverse = residual::inverseRMS(args.read, memory.residual.square[threadIdx.x], panel.sum); // The hidden row is long complete.
             held::planTeams(matrices, teams, unit, Schedule::kStateBlocks);
             held::preloadTeams<8>(matrices, teams);
-            float2 x[16];
-            held::readTeamInput(memory.residual.collapsed, args.read.gain, inverse, x);
-            held::projectTeams<3>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, x, teams,
-                                  [&](unsigned group) { if (group == 2u) phase.arrive(States); });
+            held::projectTeamsTC<3>(matrices, teams, 1u, [&](unsigned) { return memory.residual.collapsed; }, args.read.gain,
+                                    [&](unsigned) { return inverse; },
+                                    [&](unsigned, unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; },
+                                    [&](unsigned, unsigned group) { if (group == 2u) phase.arrive(States); });
+            held::awaitAllBut<0>();
             __syncthreads();
         };
         // ---- low-rank output projection
