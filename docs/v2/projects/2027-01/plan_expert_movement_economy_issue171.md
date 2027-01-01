@@ -1,0 +1,157 @@
+# Plan: make expert movement pay for itself (issue #171)
+
+- **Issue:** [#171](https://github.com/Llaminar/llaminar/issues/171)
+- **Baseline:** `master` at `de96817e7`, 2027-01-01
+- **Branch:** `perf/moe-movement-economy`
+- **Status:** plan, no engine code changed
+
+## 1. Goal
+
+On DeepSeek-V4 with two H100 and two CPU sockets, a run with moving experts is faster than the same run with
+fixed experts, in every registered pair, counting everything from the first request to process exit.
+Output tokens stay identical.
+
+**Out of scope:** DSpark, DeepSeek-V4.1 (another session), the SSD tier (#76), other model families.
+Shared code changes still cover CPU, CUDA and ROCm.
+
+## 2. What is true today
+
+Checked in the code. Rows marked *run* were also run on the two H100 with an existing Release build of
+`b21fb0d78` (Dec 31). That build is older than the baseline, so step 0 repeats them.
+
+| # | Fact | Consequence |
+|---|---|---|
+| 1 | *Run:* `serve` refuses DeepSeek-V4 with experts on CPUs, after loading the whole model (`ServerMode.cpp:947`) | The HTTP test of PR #101 cannot be repeated on `master` |
+| 2 | *Run:* `benchmark` accepts the same placement with `--moe-residency-maintenance dynamic` | Measuring can start now, one request at a time |
+| 3 | The sessions for several requests exclude expert-tier plans (`OrchestrationRunner.cpp:3230`, `:3304`) or need one tier that holds every expert (`ResolvedRankOrchestration.cpp:919`) | Movement with several requests cannot be tested end to end |
+| 4 | Transfers already use the lowest stream priority (`TransferEngine.cpp:1799`, `MappedTransferProgressEpoch.cpp:77`) | That proposal of the issue is done. It does not control the copy engines |
+| 5 | Calibration runs without inference beside it. The slowdown is then assumed to be transfer time / 12, plus 3.5 ms per publication (`MoEOverlayAsyncContentionPolicy.h`) | The price of a move is a guess, tuned on RTX 3090 and MI50 |
+| 6 | The time per token comes from expert service costs, at least 1 ms, not from observed speed (`MoEOverlayEconomyCertificationController.cpp:804`) | At that 1 ms minimum and the default horizon of 256 tokens, a move that takes 256 ms or more is always rejected |
+| 7 | Demand is already recorded separately for prefill, decode and grouped verification (`ExpertHistogramSource.h`) | No new tagging is needed |
+| 8 | Layer quotas are fixed before the routing prior is read. The prior only picks which experts fill them (`MoERoutedExpertStartupSeeding.cpp`) | Quotas that follow demand need the prior earlier |
+
+### The old losses point at the test host first
+
+PR #101 measured 48 pairs (`docs/v2/projects/2026-12/DEEPSEEK_V4.md`, "Expert movement on mixed placement").
+
+- **HTTP time: 3 losses** (-394.6 s, -13.8 s, -5.2 s). In all three, other builds were running on the host.
+- **First request to exit: 6 losses.** Those three, and three more that won on HTTP time. These come from campaigns
+  that wrote a statistics file before exit: 2.5 to 5.2 s in dynamic runs, at most 1.5 s in fixed ones. That explains
+  part of these losses, not all of them.
+- **Typical gain:** median 1.4 to 10.5 s per workload, on runs of 94 to 121 s.
+- **Blind spot:** at most 16 output tokens per request, so decode was hardly tested.
+
+This does not prove that movement itself is free. It means pacing (issue part 2) needs evidence before code.
+
+## 3. Steps
+
+### Step 0: a test that can be trusted
+
+No engine change.
+
+- Build the baseline in Release and repeat facts 1 and 2.
+- Drive `benchmark --benchmark-campaign` in fresh processes, order A B B A, same prompts and starting placement.
+  First confirm that placement carries over between the requests of one campaign.
+- Three workloads: **stable** (one domain, long prompts), **changing** (code, prose, Japanese), and
+  **decode-heavy** (short prompts, long answers).
+- Both GPUs under the lease. Record host load and compiler processes throughout.
+- No statistics file in timed runs. Counters come from separate proof runs.
+- **Rule fixed in advance:** if a compiler ran during either half of a pair, both halves are repeated. Nothing else
+  may be replaced.
+
+**Done when** two fixed-placement runs of the same workload agree closely enough to see a 2% difference.
+
+### Step 1: find out where the time goes
+
+Three arms per workload, three runs each, using flags that already exist:
+
+| Arm | Placement | Movement |
+|---|---|---|
+| A | Even start | off |
+| B | Even start | dynamic |
+| C | Start from a routing prior exported from the same workload | off |
+
+- **A - C** estimates what better placement can gain. C has one fixed placement, so on the changing workload it is a
+  reference, not an upper limit.
+- **B - C** estimates what movement loses by starting late and by its own cost.
+
+Separate proof runs then record, per wave: start, transfer, publication, retirement, and the decode or prefill
+steps that overlapped it. This splits the cost into slower GPU steps, CPU contention, waiting at publication, and
+moves that were not worth it.
+
+**Decision:**
+
+| Result | Next |
+|---|---|
+| A - C is below 2% on a workload | Stop there. Make no speed claim for it |
+| B loses mainly because moves start late or are wrongly rejected | Step 2 |
+| Steps that overlap a transfer are measurably slower | Step 2, then step 3 |
+
+### Step 2: price moves with measurements
+
+- Replace "transfer / 12" with the slowdown seen on real steps that overlap a transfer.
+  `MoEOverlayInferenceInterferenceProbe` was built for this, with a baseline and a concurrent mode, but I found no
+  production code that arms it.
+- Replace the derived time per token with the observed one: elapsed time divided by all routed tokens completed, per
+  phase.
+- Use one shared calculation for the host and device authorities, and delete the replaced constants.
+- Before enough samples exist, use the calibrated transfer cost and say so in the status output.
+
+**Tests:** replay of recorded windows through the production policy, covering accept, reject, reset, and a change of
+speed. Registered in `ProductionTestPreflight`.
+
+**Done when** B is no worse than before on every workload and the predicted cost matches the measured cost.
+
+### Step 3: pacing, only if step 1 asks for it
+
+- Limit the bytes of a wave so that it slows an overlapping step by at most 2% (proposed limit).
+- Build on the existing limit of cycles per wave. No second scheduler.
+- If step 1 finds no measurable slowdown, record that in the issue and close this part without code.
+
+### Step 4: several requests
+
+- The observed time per token from step 2 already covers this: with more requests, tokens arrive faster, so a move
+  has less time per token to pay off. No separate factor for the number of requests.
+- Add replay tests for 1, 4 and 8 requests: same domain converges, mixed domains do not swap back and forth.
+- **The end-to-end test is blocked by fact 3.** Serving DeepSeek-V4 with CPU experts through the paged session is its
+  own project: the kernel exists (`postAttentionHostedRowsFlowKernel`), but the session, planning and CPU hand-over
+  are not connected. It should be a separate issue.
+
+### Step 5: layer quotas that follow demand
+
+- **Estimate first, without a GPU:** use the DeepSeek-V4 prior from step 1 and the same GPU bytes. Compare the
+  expected hit rate of even quotas with quotas filled by the most-used experts across all layers. Judge it on texts
+  that were not used for the prior.
+- **Go** only if the hit rate on those texts rises by at least 2 points.
+- Then read the prior before quotas are resolved and pass plain per-layer demand to `MoEOverlayCapacityResolver`.
+  No model names in `execution/moe/`.
+- **Wait for the V4.1 branch and PR #148.** Both change the capacity resolver. This step should also replace the fixed
+  2:1 split of the V4.1 branch, agreed with that session.
+
+### Step 6: final proof
+
+- Six pairs for each of the three workloads, with the rules of step 0 and the final binary.
+- **Pass:** all six pairs positive, for each workload we claim. Report the others as not claimed.
+- Identical output tokens in every pair, and byte-identical logits after reset and replay.
+- Two-GPU runs without CPU experts are unchanged.
+- Unit tests, `ProductionTestPreflight`, zero spills if a kernel changed, and a ROCm build in CI.
+
+## 4. Pull requests
+
+| PR | Content | Shared files with open work |
+|---|---|---|
+| 1 | Steps 0 and 1: campaign driver, wave timeline, results | None expected |
+| 2 | Steps 2 and 4: measured prices, replay tests | `MoEOverlayResidencyAuthorityInternal.h` with #148, if touched |
+| 3 | Step 3, only if needed | None expected |
+| 4 | Step 5 | Capacity resolver, with V4.1 and #148 |
+
+## 5. Cost and risks
+
+- **GPU time:** in PR #101 one fixed-placement run took about 3 to 4.5 minutes with startup. At that rate step 1
+  (27 runs) needs about 1.5 to 2 hours of both H100 and step 6 (36 runs) about 2 to 2.5 hours, without repeats. The
+  V4.1 session uses the same cards through the same lease.
+- **A quiet host is the main risk.** Other sessions compile here. Without quiet windows the repeat rule can make a
+  campaign much longer.
+- **`benchmark` is not `serve`.** The result holds for one request at a time and not for HTTP serving until the
+  separate serving issue is done.
+- **The gain may be small.** Step 1 can end the work early, and that is a valid result.
