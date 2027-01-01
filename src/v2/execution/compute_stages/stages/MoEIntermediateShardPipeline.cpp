@@ -4430,6 +4430,9 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         LOG_DEBUG("[lowerCUDAMappedOverlayReturnFoldGate] reject prefix=" << layer_prefix << " reason=" << reason);
         return false;
     };
+    // Counted prefill has a control node that can await the CPU, so its tickets join the transfer launch.
+    // Fixed decode and verifier widths have none: their ticket ingress stays an outside dependency.
+    const bool inline_tickets = !cohort || cohort_rows.countOwner();
     // A ticket cohort needs an envelope that owns its heterogeneous boundary. On the device timeline the
     // envelope no longer decides: every candidate member is admitted or left outside by its own contracts.
     if (cohort && !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
@@ -4711,8 +4714,7 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         }
         else if (const auto *tc = dynamic_cast<const MoEOverlayTicketConsumeStage *>(n->stage.get()))
         {
-            // The local CPU ticket ingress of a cohort stays an outside dependency of its transfer launch.
-            if (!cohort && tc->params().canonical_route_ticket_storage != nullptr &&
+            if (inline_tickets && tc->params().canonical_route_ticket_storage != nullptr &&
                 canonical_tickets.size() < cuda_return_fold_gate::kMaxInlineCanonicalTickets &&
                 (!tc->params().output || tc->params().output == rr.canonical_route_contributions))
             {
@@ -4720,6 +4722,8 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
                 upstream_members.push_back(cur);
                 for (const auto &d : n->dependencies) worklist.push_back(d);
             }
+            else if (cohort && inline_tickets)
+                return reject("unabsorbed_cohort_ticket"); // Left outside it would add three kernels per layer.
         }
     }
 
@@ -4786,11 +4790,11 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         }
     }
 
-    // The local CPU ticket ingress remains an outside dependency. Only the
-    // remote return materialization and the ordered peer reduction share a
-    // cooperative transfer launch, after the original host-service boundary.
+    // The remote return materialization and the ordered peer reduction share a
+    // cooperative transfer launch behind the original host-service boundary.
+    // In counted prefill that launch also materializes the local CPU rows.
     if (cohort && (!absorbed_return || absorbed_return->lanes.empty() ||
-        graph.getNode(layer_prefix + "moe_overlay_continuation_routes_stage_sparse") || !canonical_tickets.empty() ||
+        graph.getNode(layer_prefix + "moe_overlay_continuation_routes_stage_sparse") ||
         peeked_gate_stage || absorbed_return->model_layer_index != parseLayerIdx(layer_prefix)))
         return reject("expected_ungated_post_ticket_return");
 

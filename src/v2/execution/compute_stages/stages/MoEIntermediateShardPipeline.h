@@ -420,7 +420,8 @@ namespace llaminar2
     bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
 
     /** @brief Reduce raw GPU fragments in the original slots after the CPU ticket.
-     * @param counted_rows Original device count for prefill; null only for fixed decode.
+     * @param rows Device-counted for prefill, which absorbs the local CPU ticket stages into the
+     *             same launch. Fixed for decode and verifier widths, whose ticket stages stay separate.
      * The shared sum stays explicit. The next ingress owns route weights and broadcast.
      */
     void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix,

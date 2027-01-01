@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -279,6 +280,83 @@ namespace
         }
         return kernel_nodes;
     }
+
+#if CUDART_VERSION >= 13000
+    /** @brief Count production kernel nodes including the child graphs that hold a control and its work.
+     * The engine's per-layer budget counts the same nodes, so a separate protocol kernel cannot hide here. */
+    std::size_t countHandoverKernels(cudaGraph_t graph)
+    {
+        std::size_t count = 0, kernels = 0;
+        requireCUDA(cudaGraphGetNodes(graph, nullptr, &count), "hand-over node count");
+        std::vector<cudaGraphNode_t> nodes(count);
+        if (count) requireCUDA(cudaGraphGetNodes(graph, nodes.data(), &count), "hand-over nodes");
+        for (const auto node : nodes)
+        {
+            cudaGraphNodeType type{};
+            requireCUDA(cudaGraphNodeGetType(node, &type), "hand-over node type");
+            kernels += type == cudaGraphNodeTypeKernel;
+            if (type != cudaGraphNodeTypeGraph) continue;
+            cudaGraph_t child{};
+            requireCUDA(cudaGraphChildGraphNodeGetGraph(node, &child), "hand-over child");
+            kernels += countHandoverKernels(child);
+        }
+        return kernels;
+    }
+
+    /**
+     * @brief Replace the work leaf of one recorded control/work pair by a launch-shape probe.
+     * @param graph Capture holding exactly this pair; the production selector and its handle stay intact.
+     * @param shape Six device words receiving the submitted grid and block dimensions.
+     * @return Cooperative residency of the production kernel, two processors being reserved as in production.
+     */
+    unsigned installHandoverGridProbe(cudaGraph_t graph, int ordinal, unsigned *shape)
+    {
+        std::size_t count = 1;
+        cudaGraphNode_t site{}, selector{}, leaf{};
+        requireCUDA(cudaGraphGetNodes(graph, &site, &count), "grid probe site");
+        cudaGraph_t chain{};
+        requireCUDA(cudaGraphChildGraphNodeGetGraph(site, &chain), "grid probe chain");
+        requireCUDA(cudaGraphGetRootNodes(chain, &selector, &count), "grid probe selector");
+        requireCUDA(cudaGraphNodeGetDependentNodes(selector, &leaf, nullptr, &count), "grid probe leaf");
+        cudaKernelNodeParams work{};
+        cudaKernelNodeAttrValue cooperative{};
+        requireCUDA(cudaGraphKernelNodeGetParams(leaf, &work), "grid probe work");
+        requireCUDA(cudaGraphKernelNodeGetAttribute(leaf, cudaKernelNodeAttributeCooperative, &cooperative), "grid probe role");
+        if (count != 1 || !cooperative.cooperative || work.blockDim.x != 256u)
+            throw std::runtime_error("The hand-over work node is not the expected cooperative leaf");
+        int occupancy = 0;
+        requireCUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, work.func, 256, work.sharedMemBytes), "grid probe residency");
+        void *args[]{&shape};
+        work.func = llaminar2::deepseek4::cuda::test_detail::submittedGridProbeEntry();
+        work.kernelParams = args;
+        work.sharedMemBytes = 0;
+        requireCUDA(cudaGraphKernelNodeSetParams(leaf, &work), "install grid probe");
+        const int sms = cudaHardwareMetadata().at(ordinal).sm_count;
+        return static_cast<unsigned>(occupancy * (sms > 4 ? sms - 2 : sms));
+    }
+
+    /** @brief One protocol record that host and GPU share, as the colocated CPU service does in production. */
+    template<class T>
+    struct MappedRecord
+    {
+        T *host = nullptr, *device = nullptr;
+        MappedRecord()
+        {
+            void *memory = nullptr;
+            requireCUDA(cudaHostAlloc(&memory, sizeof(T), cudaHostAllocMapped), "mapped record");
+            host = new (memory) T{};
+            void *alias = nullptr;
+            requireCUDA(cudaHostGetDevicePointer(&alias, memory, 0), "mapped record alias");
+            device = static_cast<T *>(alias);
+        }
+        ~MappedRecord() { (void)cudaFreeHost(host); }
+        MappedRecord(const MappedRecord &) = delete;
+        MappedRecord &operator=(const MappedRecord &) = delete;
+    };
+
+    std::uint64_t loadProtocolWord(std::uint64_t &word) { return std::atomic_ref(word).load(std::memory_order_acquire); }
+    void storeProtocolWord(std::uint64_t &word, std::uint64_t value) { std::atomic_ref(word).store(value, std::memory_order_release); }
+#endif
 
     constexpr float kPrefillFixedScale = 4096.0f;
     constexpr float kPrefillFixedInvScale = 1.0f / 4096.0f;
@@ -3033,3 +3111,184 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, ContinuationCohortPrefoldedAndDi
                           static_cast<std::size_t>(kH) * sizeof(float)), 0)
         << "Serial M=1 vs Grouped M=8 row-0 byte equivalence violated!";
 }
+
+#if CUDART_VERSION >= 13000
+/**
+ * @test The raw cohort return of DeepSeek-V4 prefill takes the local CPU tickets inline.
+ *
+ * One capture replays full, one-row, empty, partial, skewed, CPU-only, GPU-only and aborted batches in
+ * large-to-small order. Every launch is submitted before the CPU publishes, as in a retained parent, so a
+ * control that does not wait would sum stale CPU slots. A private capture replaces only the work leaf and
+ * proves the submitted grid. The control and the work node are the only kernels of the inbound hand-over.
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortInlineTicketReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+    constexpr int kTopK = 6;
+    enum class Cpu { Publish, Abort };
+    struct Step { const char *label; int live; int (*owner)(int slot, int slots); Cpu cpu; };
+
+    // The second shape has one narrow tile per slot, so the CPU rows, not the GPU tiles, set some grids.
+    for (const auto [M, kH] : {std::pair{1, 2560}, std::pair{65, 67}, std::pair{257, 2560}})
+    {
+        SCOPED_TRACE("rows=" + std::to_string(M) + " width=" + std::to_string(kH));
+        const std::size_t slots = std::size_t(M) * kTopK, width = kH;
+        const auto mixed = [](int slot, int) { return slot % 3 == 2 ? -1 : slot & 1; };
+        const auto cpuOnly = [](int, int) { return -1; };
+        const auto gpuOnly = [](int slot, int) { return slot & 1; };
+        const auto lastGpu = [](int slot, int count) { return slot + 1 == count ? 1 : -1; };
+        const Step steps[]{
+            {"full", M, mixed, Cpu::Publish}, {"one row", 1, mixed, Cpu::Publish}, {"empty", 0, mixed, Cpu::Publish},
+            {"partial", std::min(M, 7), mixed, Cpu::Publish}, {"skewed", M, lastGpu, Cpu::Publish},
+            {"CPU only", M, cpuOnly, Cpu::Publish}, {"GPU only", M, gpuOnly, Cpu::Publish},
+            {"aborted", M, mixed, Cpu::Abort}, {"after abort", M, mixed, Cpu::Publish}};
+
+        std::vector<float> root(slots * width), peer(slots * width);
+        for (std::size_t i = 0; i < root.size(); ++i)
+        {
+            root[i] = 0.015625f * static_cast<float>(static_cast<int>(((i * 2654435761u) >> 9) & 127u) - 64);
+            peer[i] = 0.125f * static_cast<float>(1u + i % 7u);
+        }
+        DeviceArray<float> dRoot(root.size()), dPeer(peer.size()), dRows(root.size());
+        DeviceArray<std::int32_t> dOwners(slots), dLive(1), dStatus(1), dOriginal(slots), dCompact(slots);
+        DeviceArray<std::uint64_t> dTags(slots);
+        DeviceArray<MoENodeLocalRoutePeerDeviceBinding> dPeers(1);
+        MappedRecord<MoENodeLocalRouteLaneControl> lane;
+        MappedRecord<MoEOverlayCanonicalRouteTicketControl> payload, completion;
+        dPeer.upload(peer, s.stream);
+        lane.host->producer_participant = 1;
+        lane.host->root_participant = 0;
+        lane.host->route_capacity = static_cast<std::uint32_t>(slots);
+        lane.host->d_model = static_cast<std::uint32_t>(kH);
+        for (auto *ticket : {payload.host, completion.host})
+        {
+            ticket->workspace_generation = 1;
+            ticket->layer_idx = 0;
+            ticket->route_capacity = static_cast<std::int32_t>(slots);
+            ticket->d_model = kH;
+        }
+        dPeers.uploadOne({.control = lane.device, .slot_epochs = dTags.ptr, .route_payload = dPeer.ptr,
+            .mapped_route_payload = dPeer.ptr, .producer_participant = 1,
+            .route_capacity = static_cast<std::uint32_t>(slots), .d_model = static_cast<std::uint32_t>(kH)}, s.stream);
+
+        r2::MappedOverlayReturnFoldGateInvocation inv{};
+        inv.row_capacity = M;
+        inv.top_k = kTopK;
+        inv.d_model = kH;
+        inv.live_rows = dLive.ptr;
+        inv.has_route_fold = true;
+        inv.cohort_slot_sums = dRoot.ptr;
+        inv.route_consume = {.peers = dPeers.ptr, .peer_count = 1, .root_canonical_route_contributions = dRoot.ptr,
+            .domain_assignment = {.participant_ids = dOwners.ptr, .capacity = static_cast<std::uint32_t>(slots)},
+            .external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank,
+            .validation_status = dStatus.ptr, .root_participant = 0, .physical_rows = static_cast<std::uint32_t>(M),
+            .top_k = kTopK, .d_model = static_cast<std::uint32_t>(kH),
+            .ownership = MoENodeLocalRouteOwnership::ContinuationCohort};
+        inv.canonical_ticket_count = 2;
+        inv.canonical_tickets[0] = {.control = completion.device, .route_capacity = slots, .d_model = kH,
+            .payload = MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion};
+        inv.canonical_tickets[1] = {.control = payload.device, .original_route_slots = dOriginal.ptr,
+            .compact_route_slots = dCompact.ptr, .compact_preweighted_contributions_fp32 = dRows.ptr,
+            .canonical_route_contributions_fp32 = dRoot.ptr, .route_capacity = slots, .d_model = kH};
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, 1));
+        // A fixed width has no control to await the CPU, and a ticket may only fill this cohort's own bank.
+        auto refused = inv;
+        refused.live_rows = nullptr;
+        EXPECT_FALSE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, refused, 1));
+        refused = inv;
+        refused.canonical_tickets[1].canonical_route_contributions_fp32 = dPeer.ptr;
+        EXPECT_FALSE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, refused, 1));
+        refused = inv;
+        refused.canonical_tickets[0].route_capacity = slots + 1;
+        EXPECT_FALSE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, refused, 1));
+
+        CUDAGraphCapture transfer(s.stream, ordinal), witness(s.stream, ordinal);
+        for (auto *capture : {&transfer, &witness})
+        {
+            ASSERT_TRUE(capture->beginCapture());
+            ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
+            ASSERT_TRUE(capture->endCapture());
+        }
+        EXPECT_EQ(countHandoverKernels(transfer.graph()), 2u) << "inbound hand-over of one prefill layer";
+        DeviceArray<unsigned> shape(6);
+        const unsigned resident = installHandoverGridProbe(witness.graph(), ordinal, shape.ptr);
+        ASSERT_TRUE(transfer.instantiate());
+        ASSERT_TRUE(witness.instantiate());
+
+        std::uint64_t epoch = 0;
+        for (const auto &step : steps)
+        {
+            SCOPED_TRACE(step.label);
+            ++epoch;
+            const int active = step.live * kTopK;
+            // Stale positive owners beyond the live prefix must stay untouched.
+            std::vector<std::int32_t> owners(slots, 1), original(slots, -1), compact(slots, -1);
+            std::vector<std::uint64_t> tags(slots, 0);
+            std::vector<float> rows(root.size(), 321.5f);
+            auto expected = root;
+            unsigned owned = 0, routes = 0;
+            for (int slot = 0; slot < active; ++slot)
+                routes += (owners[slot] = step.owner(slot, active)) < 0;
+            const unsigned published = step.cpu == Cpu::Publish ? routes : 0u;
+            for (int slot = 0, entry = 0; slot < active; ++slot)
+            {
+                const auto base = std::size_t(slot) * width;
+                if (owners[slot] >= 0)
+                {
+                    ++owned;
+                    tags[slot] = epoch;
+                    for (std::size_t c = 0; c < width; ++c) expected[base + c] = root[base + c] + peer[base + c];
+                    continue;
+                }
+                if (!published) continue; // An aborted ticket leaves the bank as it was.
+                // Reverse the compact order: the ticket names a slot, it does not imply one.
+                const auto source = published - 1u - static_cast<unsigned>(entry);
+                original[entry] = slot;
+                compact[entry++] = static_cast<std::int32_t>(source);
+                for (std::size_t c = 0; c < width; ++c)
+                    expected[base + c] = rows[source * width + c] = -0.25f * static_cast<float>(1u + (slot + c + epoch) % 11u);
+            }
+            dOwners.upload(owners, s.stream);
+            dOriginal.upload(original, s.stream);
+            dCompact.upload(compact, s.stream);
+            dTags.upload(tags, s.stream);
+            dRows.upload(rows, s.stream);
+            dRoot.upload(root, s.stream);
+            dLive.uploadOne(step.live, s.stream);
+            requireCUDA(cudaStreamSynchronize(s.stream), "inputs of one cohort batch");
+            storeProtocolWord(lane.host->produced_epoch, epoch);
+
+            ASSERT_TRUE(transfer.launch());
+            EXPECT_EQ(cudaStreamQuery(s.stream), cudaErrorNotReady) << "the control must wait for the CPU";
+            for (auto *ticket : {completion.host, payload.host})
+            {
+                const bool aborted = step.cpu == Cpu::Abort;
+                ticket->live_entry_count = ticket == payload.host ? published : 0u;
+                ticket->residency_epoch = aborted ? 0u : epoch;
+                ticket->publication_status = static_cast<std::int32_t>(aborted
+                    ? MoEOverlayCanonicalRouteTicketStatus::Aborted : MoEOverlayCanonicalRouteTicketStatus::Success);
+                storeProtocolWord(ticket->published_sequence, epoch);
+            }
+            requireCUDA(cudaStreamSynchronize(s.stream), "cohort return");
+            EXPECT_EQ(loadProtocolWord(payload.host->consumed_sequence), epoch);
+            EXPECT_EQ(loadProtocolWord(completion.host->consumed_sequence), epoch);
+            EXPECT_EQ(loadProtocolWord(lane.host->consumed_epoch), epoch);
+            EXPECT_EQ(dStatus.downloadOne(s.stream), static_cast<int>(MoENodeLocalRouteExchangeCode::Success));
+            const auto actual = dRoot.download(s.stream);
+            ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);
+
+            // Offer the same publication to the private capture, whose work leaf acknowledges nothing.
+            for (auto *ticket : {completion.host, payload.host}) storeProtocolWord(ticket->consumed_sequence, epoch - 1);
+            shape.zero(s.stream);
+            ASSERT_TRUE(witness.launch());
+            requireCUDA(cudaStreamSynchronize(s.stream), "cohort return grid");
+            const unsigned tiles = owned * ((static_cast<unsigned>(kH) + 255u) / 256u);
+            EXPECT_EQ(shape.download(s.stream), (std::vector<unsigned>{
+                std::min(resident, std::max({1u, tiles, published})), 1, 1, 256, 1, 1}));
+            for (auto *ticket : {completion.host, payload.host}) storeProtocolWord(ticket->consumed_sequence, epoch);
+        }
+    }
+}
+#endif
