@@ -3087,7 +3087,14 @@ namespace llaminar2
                     selected_experts.push_back(static_cast<size_t>(expert_id));
                 }
 
-                tensor = loader_.loadTensorExpertSelection(
+                // A selection by use has gaps, and its copy would stay on the heap until the cards have all experts: 85 GiB for two of them.
+                // The load ring then reads the matrices of DeepSeek-V4.1 straight from the file.
+                const bool scattered = std::ranges::adjacent_find(selected_experts, [](size_t a, size_t b) { return b != a + 1; }) != selected_experts.end();
+                if (scattered && loader_.architecture() == "deepseek41" && requirement.target_device.is_gpu() && lookup_device == requirement.target_device &&
+                    weight_precision_ == WeightPrecision::NATIVE)
+                    tensor = BoundedGPUExpertSource::declare(loader_, load_name, projectNativeWeightSource(requirement, loader_.nativeWeightSourceGeometry(load_name)),
+                        requirement.target_device);
+                else tensor = loader_.loadTensorExpertSelection(
                     load_name,
                     selected_experts,
                     lookup_device,
