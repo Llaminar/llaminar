@@ -789,7 +789,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
     for (unsigned row = 0; row < most; ++row) oneRow.push_back(Post::prepare(device, bind(row, reinterpret_cast<Bank *>(single.data), false), generation));
     upload(single, std::vector<std::uint8_t>(single.count, 0u));
 
-    for (const auto [count, isDraft] : std::array<std::pair<unsigned, bool>, 6>{{{4u, false}, {8u, false}, {16u, false}, {24u, false}, {32u, false}, {40u, true}}})
+    for (const auto [count, isDraft] : std::array<std::pair<unsigned, bool>, 6>{{{6u, false}, {8u, false}, {16u, false}, {24u, false}, {32u, false}, {40u, true}}})
     {
         SCOPED_TRACE(count);
         std::vector<backend::PackedDecodePostAttentionBinding> bindings;
