@@ -1086,6 +1086,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto indexStateBlocks = [&] {
             return (Wide && Selected && !scoring() && indexStateRange().count) ? indexStateRange().count : stateBlocks();
         };
+        const auto wideSplitMainState = [&] {
+            return Wide && Selected && Seats && !flow::again(parked(frame.scoring)) && indexStateRange().count >= kMaxRows;
+        };
         const auto holder = [&] { return b() >= roles().early + Schedule::kRowBlocks ? roles().holder(b()) : ~0u; };
         const auto lentUnit = [&] {
             const unsigned lent = RowsSchedule::lentBlocks(roles(), scoring());
@@ -1542,8 +1545,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             else if (job == Jobs::State && compressed())
             {
                 if constexpr (Selected && Seats)
-                    commitSeats<512, CompressedStream::Attention, IndexerStorage::MXFP4>(all, table.seats.attention, at, mainBanks, mainState, completes,
+                {
+                    foldSeats<512, CompressedStream::Attention, IndexerStorage::MXFP4>(all, table.seats.attention, at, mainBanks, completes,
                         [&](unsigned r) { all.phase(r).await(States, compBlocks()); }, [&](unsigned r) { all.phase(r).arrive(EntryReady); }, scratch.compressor);
+                    if (!wideSplitMainState())
+#pragma unroll 1
+                        for (unsigned r = 0u; r < rows; ++r)
+                            carryRow<512, CompressedStream::Attention, IndexerStorage::MXFP4>(0u, int(at(r)), [&](unsigned) { return mainState(r); },
+                                [&](unsigned) { all.phase(r).await(States, compBlocks()); });
+                    __syncthreads();
+                }
                 else if constexpr (Selected)
                     commitRows<512, CompressedStream::Attention, IndexerStorage::MXFP4>(rows, int(start()),
                         [&](unsigned r) { return stateOf(args.compressedAttention, all[r], all[r].compressorKV, all[r].compressorScore); }, completes,
@@ -2376,6 +2387,32 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 {
 #pragma unroll 1
                     for (unsigned r = r0; r < rows; r += kMaxRows) packRing(r);
+                    // Parallel seat-level compressor carry write on post-LowRank blocks with zero OutputB work (hidden behind OutputB!).
+                    if constexpr (Selected && Seats)
+                    {
+                        if (wideSplitMainState())
+                        {
+                            unsigned seatIdx = 0u;
+#pragma unroll 1
+                            for (unsigned base = 0u; base < rows; )
+                            {
+                                const unsigned w = rowWidth(base);
+                                if (seatIdx % kMaxRows == r0)
+                                {
+#pragma unroll 1
+                                    for (unsigned j = 0u; j < w; ++j)
+                                        if (completes(base + j)) all.phase(base + j).await(EntryReady, 1u);
+#pragma unroll 1
+                                    for (unsigned j = 0u; j < w; ++j)
+                                        carryRow<512, CompressedStream::Attention, IndexerStorage::MXFP4>(
+                                            0u, int(at(base + j)), [&](unsigned) { return mainState(base + j); },
+                                            [&](unsigned) { all.phase(base + j).await(States, compBlocks()); });
+                                }
+                                base += w;
+                                ++seatIdx;
+                            }
+                        }
+                    }
                 }
                 else packRing(r0);
                 __syncthreads();

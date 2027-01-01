@@ -128,6 +128,8 @@ namespace
                     unsigned bucketOff[WideGroupScratch::kMaxRows + 1u];
                     unsigned lptExp[kExperts];
                     unsigned bankLo, bankHi, numUnique;
+                    unsigned long long allPayload[kExperts][3];  // 6,144 B (preloaded during 0..50us before Ranked!)
+                    unsigned long long allExponent[kExperts][3]; // 6,144 B
                 } plan;
                 struct
                 {
@@ -682,17 +684,12 @@ namespace
             {
                 unsigned rank = 0u;
 #pragma unroll 1
-                for (int b = int(WideGroupScratch::kMaxRows); b >= 1; --b)
+                for (int b = int(rows); b >= 1; --b)
                 {
                     gs.plan.bucketOff[b] = rank;
                     rank += gs.plan.bucketCnt[b];
                 }
                 plan->numUnique = rank;
-                const unsigned long long bankAddr = Experts::table(table[0]);
-                if constexpr (Experts::kPlaced)
-                    if (reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(table[0].experts.routes).source) != bankAddr) __trap();
-                gs.plan.bankLo = unsigned(bankAddr);
-                gs.plan.bankHi = unsigned(bankAddr >> 32);
                 gs.plan.numUnique = rank;
             }
             __syncthreads();
@@ -728,14 +725,12 @@ namespace
                         plan->chunkPairs[chunkBase + ci][r] = (r < cnt) ? gs.plan.pairTmp[pIdx + r] : 0u;
                 }
             }
-            const unsigned long long bankAddr = static_cast<unsigned long long>(gs.plan.bankLo) | (static_cast<unsigned long long>(gs.plan.bankHi) << 32);
 #pragma unroll 1
             for (unsigned idx = t; idx < numUnique * 3u; idx += 256u)
             {
-                const unsigned u = idx / 3u, m = idx % 3u;
-                const Pointers ep = lookUpMatrixGrouped(bankAddr, gs.plan.lptExp[u], m);
-                plan->uniquePayload[u][m] = ep.payload;
-                plan->uniqueExponent[u][m] = ep.exponent;
+                const unsigned u = idx / 3u, m = idx % 3u, eid = gs.plan.lptExp[u];
+                plan->uniquePayload[u][m] = gs.plan.allPayload[eid][m];
+                plan->uniqueExponent[u][m] = gs.plan.allExponent[eid][m];
             }
         }
 
@@ -895,13 +890,24 @@ namespace
                     const std::uint8_t *epCur = w.exponent + std::size_t(kBase) * kMiddlePitch + colBase;
                     unsigned w0L = loadWeightWordStream(wpCur + g * 4u + j);
                     unsigned w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
+                    unsigned w1L = loadWeightWordStream(wpCur + (g + 16u) * 4u + j);
+                    unsigned w1H = loadWeightWordStream(wpCur + (g + 24u) * 4u + j);
                     unsigned eCur = __ldg(epCur + lane);
 #pragma unroll 1
                     for (unsigned h = 0u; h < 8u; ++h)
                     {
                         const unsigned k = kBase + h;
-                        const unsigned w1L = loadWeightWordStream(wpCur + (g + 16u) * 4u + j);
-                        const unsigned w1H = loadWeightWordStream(wpCur + (g + 24u) * 4u + j);
+                        unsigned n0L = 0u, n0H = 0u, n1L = 0u, n1H = 0u, eNext = 0u;
+                        if (h + 1u < 8u)
+                        {
+                            wpCur += kMiddlePitch * 4u;
+                            epCur += kMiddlePitch;
+                            n0L = loadWeightWordStream(wpCur + g * 4u + j);
+                            n0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
+                            n1L = loadWeightWordStream(wpCur + (g + 16u) * 4u + j);
+                            n1H = loadWeightWordStream(wpCur + (g + 24u) * 4u + j);
+                            eNext = __ldg(epCur + lane);
+                        }
                         const float ws = mxWeightScale(eCur);
                         unsigned a0, a1, a2, a3;
                         int d[4];
@@ -918,14 +924,6 @@ namespace
                             acc0[2] = foldBlockScaled(acc0[2], d[2], s0, ws0H);
                             acc0[3] = foldBlockScaled(acc0[3], d[3], s1, ws0H);
                         }
-                        if (h + 1u < 8u)
-                        {
-                            wpCur += kMiddlePitch * 4u;
-                            epCur += kMiddlePitch;
-                            w0L = loadWeightWordStream(wpCur + g * 4u + j);
-                            w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
-                            eCur = __ldg(epCur + lane);
-                        }
                         ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1L, a0, a2);
                         ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1H, a1, a3);
                         immaM16N8K32(d, a0, a1, a2, a3, gs.gu.input[k][0][g][j], gs.gu.input[k][1][g][j]);
@@ -939,6 +937,7 @@ namespace
                             acc1[2] = foldBlockScaled(acc1[2], d[2], s0, ws1H);
                             acc1[3] = foldBlockScaled(acc1[3], d[3], s1, ws1H);
                         }
+                        w0L = n0L; w0H = n0H; w1L = n1L; w1H = n1H; eCur = eNext;
                     }
                     if (r0 < c)
                     {
@@ -1025,13 +1024,24 @@ namespace
             const std::uint8_t *ep0 = w.exponent + colBase + (lane < 16u ? lane : (4096u + lane - 16u));
             unsigned wL0 = loadWeightWordStream(wp0 + g * 4u + j);
             unsigned wH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
+            unsigned wL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
+            unsigned wH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
             unsigned eCur = __ldg(ep0);
 #pragma unroll 1
             for (unsigned pair = 0u; pair < 16u; ++pair)
             {
                 const unsigned k0 = pair * 2u, k1 = k0 + 1u;
-                const unsigned wL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
-                const unsigned wH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
+                unsigned nL0 = 0u, nH0 = 0u, nL1 = 0u, nH1 = 0u, eNext = 0u;
+                if (pair + 1u < 16u)
+                {
+                    wp0 += 8192u * 4u;
+                    ep0 += 8192u;
+                    nL0 = loadWeightWordStream(wp0 + g * 4u + j);
+                    nH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
+                    nL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
+                    nH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
+                    eNext = __ldg(ep0);
+                }
                 const float ws = mxWeightScale(eCur);
                 unsigned a0, a1, a2, a3;
                 int d[4];
@@ -1048,14 +1058,6 @@ namespace
                     tp[2] = foldBlockScaled(0.f, d[2], s0, wsH0);
                     tp[3] = foldBlockScaled(0.f, d[3], s1, wsH0);
                 }
-                if (pair + 1u < 16u)
-                {
-                    wp0 += 8192u * 4u;
-                    ep0 += 8192u;
-                    wL0 = loadWeightWordStream(wp0 + g * 4u + j);
-                    wH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
-                    eCur = __ldg(ep0);
-                }
                 ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(wL1, a0, a2);
                 ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(wH1, a1, a3);
                 immaM16N8K32(d, a0, a1, a2, a3, gs.dn.input[k1][0][g][j], gs.dn.input[k1][1][g][j]);
@@ -1068,6 +1070,7 @@ namespace
                     acc0[2] = ::moe_accumulate_rn(acc0[2], foldBlockScaled(tp[2], d[2], s0b, wsH1));
                     acc0[3] = ::moe_accumulate_rn(acc0[3], foldBlockScaled(tp[3], d[3], s1b, wsH1));
                 }
+                wL0 = nL0; wH0 = nH0; wL1 = nL1; wH1 = nH1; eCur = eNext;
             }
             if (r0 < c)
             {
@@ -1119,7 +1122,7 @@ namespace
                 {
                     gs.ticket[0] = b;
                     gs.ticket[1] = tag;
-                    gs.ticket[2] = rows;
+                    gs.ticket[2] = G;
                     gs.ticket[3] = rows;
                     gs.tableAddr = reinterpret_cast<unsigned long long>(table);
                 }
@@ -1171,14 +1174,14 @@ namespace
 
             // ---- Dual-team Router scoring (172 blocks = 2x86 teams splitting even/odd rows, warp-parallel inverseRMS!)
             if (const unsigned bb = parkedU32(gs.ticket[0]);
-                (bb >= Rows::kFirstRouter && bb < Rows::kFirstSingle) || (gridDim.x > kRouter2End && bb >= kRouter2Start && bb < kRouter2End))
+                (bb >= Rows::kFirstRouter && bb < Rows::kFirstSingle) || (parkedU32(gs.ticket[2]) > kRouter2End && bb >= kRouter2Start && bb < kRouter2End))
             {
                 held_columns::awaitAllBut<0>();
                 __syncthreads();
                 const unsigned curTag = parkedU32(gs.ticket[1]);
                 const flow::Phase p{banks[0].signals, curTag};
                 const unsigned totalRows = parkedU32(gs.ticket[3]);
-                const bool hasTeam2 = gridDim.x > kRouter2End;
+                const bool hasTeam2 = parkedU32(gs.ticket[2]) > kRouter2End;
                 const unsigned team = bb >= kRouter2Start ? 1u : 0u;
                 const unsigned stride = hasTeam2 ? 2u : 1u;
                 const unsigned firstExp = (team ? (bb - kRouter2Start) : (bb - Rows::kFirstRouter)) * kRowsPerRouter;
@@ -1204,7 +1207,7 @@ namespace
             // ---- Rankers (24 parallel blocks on H100: 8 base + 16 extra -> 1 block per row at rows=24!)
             {
                 const unsigned bb = parkedU32(gs.ticket[0]);
-                const bool hasExtraRank = gridDim.x > kExtraRankStart + kExtraRankCount;
+                const bool hasExtraRank = parkedU32(gs.ticket[2]) > kExtraRankStart + kExtraRankCount;
                 const bool baseRanker = bb >= Rows::kFirstSingle && bb < Rows::kFirstSingle + Rows::kMaxRows;
                 const bool extraRanker = hasExtraRank && bb >= kExtraRankStart && bb < kExtraRankStart + kExtraRankCount;
                 if (baseRanker || extraRanker)
@@ -1273,7 +1276,7 @@ namespace
             // ---- Unified 64-way Parallel Packers (32 base + 32 extra)
             {
                 const unsigned bb = parkedU32(gs.ticket[0]);
-                const bool hasExtraPack = gridDim.x > kExtraPackStart + kExtraPackCount;
+                const bool hasExtraPack = parkedU32(gs.ticket[2]) > kExtraPackStart + kExtraPackCount;
                 const bool isBasePack = bb >= Rows::kFirstSingle + Rows::kMaxRows && bb < Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows;
                 const bool isExtraPack = hasExtraPack && bb >= kExtraPackStart && bb < kExtraPackStart + kExtraPackCount;
                 if (isBasePack || isExtraPack)
@@ -1305,7 +1308,7 @@ namespace
             // ---- Unified 24-way Parallel Shared SwiGLU (8 base packer-0 blocks + 16 extra blocks)
             {
                 const unsigned bb = parkedU32(gs.ticket[0]);
-                const bool hasExtraSwi = gridDim.x > kExtraSwiGLUStart + kExtraSwiGLUCount;
+                const bool hasExtraSwi = parkedU32(gs.ticket[2]) > kExtraSwiGLUStart + kExtraSwiGLUCount;
                 const bool isBaseSwi = bb >= Rows::kFirstSingle + Rows::kSwiGLU * Rows::kMaxRows &&
                                        bb < Rows::kFirstSingle + (Rows::kSwiGLU + 1u) * Rows::kMaxRows;
                 const bool isExtraSwi = hasExtraSwi && bb >= kExtraSwiGLUStart && bb < kExtraSwiGLUStart + kExtraSwiGLUCount;
@@ -1355,17 +1358,33 @@ namespace
                 }
             }
 
-            // ---- Dedicated idle planner block (G - 1) builds unique-expert dedup plan immediately after Ranked
-            if (parkedU32(gs.ticket[0]) == gridDim.x - 1u)
+            // ---- Dedicated idle planner block (G - 1): verifies placement bank + preloads all 256x3 descriptors BEFORE Ranked!
+            if (parkedU32(gs.ticket[0]) == parkedU32(gs.ticket[2]) - 1u)
             {
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
                 const unsigned totalRows = parkedU32(gs.ticket[3]);
+                const unsigned long long bankAddr = Experts::table(parkedTable(gs)[0]);
+                if (!t)
+                {
+                    if constexpr (Experts::kPlaced)
+                        if (reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(parkedTable(gs)[0].experts.routes).source) != bankAddr) __trap();
+                    gs.plan.bankLo = unsigned(bankAddr);
+                    gs.plan.bankHi = unsigned(bankAddr >> 32);
+                }
+#pragma unroll 1
+                for (unsigned idx = t; idx < kExperts * 3u; idx += 256u)
+                {
+                    const unsigned e = idx / 3u, m = idx % 3u;
+                    const Pointers ep = lookUpMatrixGrouped(bankAddr, e, m);
+                    gs.plan.allPayload[e][m] = ep.payload;
+                    gs.plan.allExponent[e][m] = ep.exponent;
+                }
                 p.await(Ranked, totalRows);
                 if (!threadIdx.x) plan->prof[1] = nowNs();
                 buildGroupPlan<Experts>(parkedTable(gs), totalRows, plan, gs);
                 if (!threadIdx.x) plan->prof[2] = nowNs();
                 p.arrive(Grouped);
-                p.await(Opened, gridDim.x);
+                p.await(Opened, parkedU32(gs.ticket[2]));
                 p.close();
             }
 
