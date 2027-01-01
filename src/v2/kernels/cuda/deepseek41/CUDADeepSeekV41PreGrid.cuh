@@ -672,8 +672,8 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
             {
                 const PeerMemory there = awaitPeerRetired(a.peer);
                 clock.lap(GridTimes::kPeerRetired);
-                forRowWarps(queries, kCopyPieces<G::hidden>,
-                            [&](int row, int piece) { copyRowPiece<G::hidden>(atRow(a.output, row, G::hidden), atRow(there.of(a.peer.partial), row, G::hidden), piece); });
+                forRowWarps(queries, kCopyPieces<G::hidden, Chunk>,
+                            [&](int row, int piece) { copyRowPiece<G::hidden, Chunk>(atRow(a.output, row, G::hidden), atRow(there.of(a.peer.partial), row, G::hidden), piece); });
                 releaseToPeer(a.peer, grid);
             }
             break;

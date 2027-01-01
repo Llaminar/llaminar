@@ -128,27 +128,32 @@ template <class G, bool Chunk> __device__ __forceinline__ void dispatchTile(cons
                 ids[r] = static_cast<float>(s.chosen[r]);
                 weights[r] = __fmul_rn(divide(s.score[s.chosen[r]], sum), a.routeScale);
             }
-            // Experts of another participant are not computed here.
-            int own = 0;
-#pragma unroll
-            for (int r = 0; r < G::routes; ++r)
+        }
+        __syncwarp();
+        // A lane looks up one route. Experts of another participant are not computed here.
+        const bool routed = lane < G::routes;
+        const int expert = routed ? s.chosen[lane] : 0;
+        const bool mine = routed && s.held.source->local_compute_mask[expert];
+        if (routed && !mine)
+        {
+            // Somebody must fill the slot, or it would keep the output of an earlier chunk. Experts of CPUs have no owner among the cards.
+            const bool onCard = s.held.source->experts[expert].owner_participant >= 0;
+            if (onCard || !servesCPUs(a) ? !a.peer : !computedByCPU(a, expert)) __trap();
+        }
+        if constexpr (Chunk)
+        {
+            if (mine) atomicOr(atRow(a.expertRows, expert, expertRowWords(a.extents.capacity)) + row / 32, 1u << row % 32);
+        }
+        else
+        {
+            const unsigned all = __ballot_sync(kFullWarp, mine);
+            if (mine)
             {
-                const int expert = s.chosen[r];
-                if (!s.held.source->local_compute_mask[expert])
-                {
-                    // Somebody must fill the slot, or it would keep the output of an earlier chunk. Experts of CPUs have no owner among the cards.
-                    const bool onCard = s.held.source->experts[expert].owner_participant >= 0;
-                    if (onCard || !servesCPUs(a) ? !a.peer : !computedByCPU(a, expert)) __trap();
-                    continue;
-                }
-                if constexpr (Chunk) atomicOr(atRow(a.expertRows, expert, expertRowWords(a.extents.capacity)) + row / 32, 1u << row % 32);
-                else
-                {
-                    a.experts[own] = &residentExpert<G>(s.held, expert);
-                    a.localRoutes[1 + own++] = r;
-                }
+                const int own = __popc(all & ((1u << lane) - 1u));
+                a.experts[own] = &residentExpert<G>(s.held, expert);
+                a.localRoutes[1 + own] = lane;
             }
-            if constexpr (!Chunk) a.localRoutes[0] = own;
+            if (lane == 0) a.localRoutes[0] = __popc(all);
         }
     }
     __syncthreads();
@@ -326,12 +331,12 @@ template <class G, bool Chunk, bool Records> __global__ __launch_bounds__(kThrea
             }, Chunk ? 0 : 1);
             break;
         case PostWave::Send:
-            if (a.hosted) packHostedRowsWave<G>(a, rows);
+            if (a.hosted) packHostedRowsWave<G, Chunk>(a, rows);
             for (int l = static_cast<int>(blockIdx.x * kWarps + (threadIdx.x >> 5)); l < a.laneCount; l += static_cast<int>(gridDim.x * kWarps)) countLaneRowsWarp<G>(a, rows, l);
             grid.sync();
             if (a.hosted && blockIdx.x == 0 && threadIdx.x == 0) releaseHostedRows(a, rows.count);
             if (!a.laneCount) break;
-            packLaneRowsWave<G>(a, rows);
+            packLaneRowsWave<G, Chunk>(a, rows);
             grid.sync();
             for (int l = static_cast<int>(blockIdx.x * kThreads + threadIdx.x); l < a.laneCount; l += static_cast<int>(gridDim.x * kThreads)) releaseLaneRows<G>(a, rows.count, l);
             break;
@@ -366,18 +371,18 @@ template <class G, bool Chunk, bool Records> __global__ __launch_bounds__(kThrea
             const PeerMemory there = awaitPeerRetired(a.peer);
             clock.lap(GridTimes::kPeerRetired);
             const auto &bank = *scratch.experts.held.source;
-            forRowWarps(rows, (G::routes + 1) * kCopyPieces<G::hidden>, [&](int row, int item) {
-                const int route = item / kCopyPieces<G::hidden>, piece = item % kCopyPieces<G::hidden>;
+            forRowWarps(rows, (G::routes + 1) * kCopyPieces<G::hidden, Chunk>, [&](int row, int item) {
+                const int route = item / kCopyPieces<G::hidden, Chunk>, piece = item % kCopyPieces<G::hidden, Chunk>;
                 if (route == G::routes)
                 {
-                    copyRowPiece<G::hidden>(atRow(a.shared, row, G::hidden), atRow(there.of(a.peer.partial), row, G::hidden), piece);
+                    copyRowPiece<G::hidden, Chunk>(atRow(a.shared, row, G::hidden), atRow(there.of(a.peer.partial), row, G::hidden), piece);
                     return;
                 }
                 // The card that serves the CPUs also hands on what they return; no card owns their experts.
                 const int expert = static_cast<int>(atRow(a.routeIds, row, G::routes)[route]);
                 if (!bank.local_compute_mask[expert] && !(servesCPUs(a) && bank.experts[expert].owner_participant < 0)) return;
                 float *const slot = atRow(a.slots, row * G::routes + route, G::hidden);
-                copyRowPiece<G::hidden>(slot, there.of(slot), piece);
+                copyRowPiece<G::hidden, Chunk>(slot, there.of(slot), piece);
             });
             releaseToPeer(a.peer, grid);
             break;

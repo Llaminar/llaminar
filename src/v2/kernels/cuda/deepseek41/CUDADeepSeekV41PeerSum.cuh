@@ -13,17 +13,21 @@
 
 namespace llaminar2::deepseek41::cuda_grid
 {
-/** @brief Columns that one warp copies. */
-inline constexpr int kCopyColumns = 1024;
-template <int Width> inline constexpr int kCopyPieces = (Width + kCopyColumns - 1) / kCopyColumns;
+/**
+ * @brief Columns that one warp copies.
+ * @details In a decode step a warp makes one access per lane, so a row crosses the bus or comes from memory with one wait. The rows of a
+ * chunk keep all warps busy; there larger pieces save the lookups before each of them.
+ */
+template <bool Chunk> inline constexpr int kCopyColumns = Chunk ? 1024 : 128;
+template <int Width, bool Chunk> inline constexpr int kCopyPieces = (Width + kCopyColumns<Chunk> - 1) / kCopyColumns<Chunk>;
 /** @brief Copy piece @p piece of a row of @p Width values; one warp. */
-template <int Width> __device__ __forceinline__ void copyRowPiece(const float *from, float *to, int piece)
+template <int Width, bool Chunk> __device__ __forceinline__ void copyRowPiece(const float *from, float *to, int piece)
 {
     static_assert(Width % 4 == 0);
     const auto *const source = reinterpret_cast<const float4 *>(from);
     auto *const target = reinterpret_cast<float4 *>(to);
 #pragma unroll 1
-    for (int i = piece * (kCopyColumns / 4) + static_cast<int>(threadIdx.x & 31u); i < min((piece + 1) * (kCopyColumns / 4), Width / 4); i += 32) target[i] = source[i];
+    for (int i = piece * (kCopyColumns<Chunk> / 4) + static_cast<int>(threadIdx.x & 31u); i < min((piece + 1) * (kCopyColumns<Chunk> / 4), Width / 4); i += 32) target[i] = source[i];
 }
 
 /** @brief Maps an address inside this card's bank to the same operand on the other card. */
