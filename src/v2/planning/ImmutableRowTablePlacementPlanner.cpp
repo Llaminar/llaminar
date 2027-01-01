@@ -17,6 +17,7 @@
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
 #include <limits>
 #include "planning/PhysicalMemoryCapacityExhausted.h"
+#include "utils/Logger.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -711,6 +712,20 @@ ImmutableRowTablePlacementSelection ImmutableRowTablePlacementPlanner::selectImp
         {
             if (requested.storage != ImmutableRowStoragePreference::Automatic)
                 throw std::invalid_argument("Explicit VRAM ngrams require authenticated original loader geometry with a complete native row fitting its released slot");
+            continue;
+        }
+        if (storage == ImmutableRowStorage::RAM && !input.ramNodePlacementSupported())
+        {
+            const auto node = input.hostPlacement().numaNode();
+            const std::string node_desc = node ? ("NUMA node " + std::to_string(*node)) : "the requested NUMA node";
+            if (requested.storage != ImmutableRowStoragePreference::Automatic)
+                throw std::runtime_error(
+                    "Explicit RAM n-gram storage cannot bind memory on " + node_desc +
+                    " under current OS/container memory-policy permissions (e.g. seccomp EPERM on get_mempolicy/set_mempolicy); "
+                    "pass --ngram-storage mmap or allow NUMA memory-policy syscalls");
+            LOG_WARN("[ImmutableRowTablePlacement] Exact-node RAM n-gram placement on " << node_desc
+                     << " is blocked by OS/container memory-policy permissions; selecting MemoryMapped under --ngram-storage auto "
+                     << "(pass --ngram-storage mmap to silence, or grant mempolicy syscalls for RAM residency)");
             continue;
         }
         const auto concrete = ImmutableRowTableStoragePolicy::forStorage(storage, requested.window_bytes, requested.window_count);

@@ -381,14 +381,19 @@ bool PooledPrefixCache::dropImage(bool clean, bool for_prompt_end)
     {
         const auto *entry = idle[i];
         const auto prompt_tokens = entry->content.tokens.size();
-        const bool has_earlier_boundary = entry->content.checkpoints.size() > 1;
-        for (const auto &checkpoint : entry->content.checkpoints)
+        const auto &checkpoints = entry->content.checkpoints;
+        for (std::size_t c = 0; c < checkpoints.size(); ++c)
         {
+            const auto &checkpoint = checkpoints[c];
             if (!checkpoint.image) continue;
             // After truncate() shrinks an entry to its last surviving page boundary, that
             // boundary equals prompt_tokens; only treat it as a disposable prompt-end when
-            // an earlier boundary exists to preserve the entry's reuse.
-            const bool is_prompt_end = has_earlier_boundary && static_cast<std::size_t>(checkpoint.tokens) == prompt_tokens;
+            // an immediately preceding checkpoint within one page preserves the entry's reuse.
+            const bool has_adjacent_earlier = c > 0 &&
+                (checkpoints[c - 1].image || checkpoints[c - 1].stored) &&
+                checkpoint.tokens >= checkpoints[c - 1].tokens &&
+                static_cast<std::size_t>(checkpoint.tokens - checkpoints[c - 1].tokens) <= page_tokens_;
+            const bool is_prompt_end = has_adjacent_earlier && static_cast<std::size_t>(checkpoint.tokens) == prompt_tokens;
             auto &info = holders[checkpoint.image.get()];
             ++info.idle_refs;
             if (checkpoint.stored) ++info.clean_refs;

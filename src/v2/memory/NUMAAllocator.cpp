@@ -505,6 +505,44 @@ namespace llaminar2
         return firstTouchPageRangeOnNode(ptr, page_bytes, numa_node);
     }
 
+    bool NUMAAllocator::canBindExternalRangeOnNode(int numa_node) const
+    {
+        if (numa_node < 0)
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(stats_mutex_);
+            if (const auto it = external_bind_probe_cache_.find(numa_node);
+                it != external_bind_probe_cache_.end())
+                return it->second;
+        }
+        bool supported = false;
+        if (!numa_available_)
+        {
+            supported = nonNUMAKernelSingleNode(numa_node);
+        }
+        else if (numa_node < num_numa_nodes_)
+        {
+            // Probe mempolicy syscall permission quietly before running full first-touch
+            // certification so seccomp-restricted containers do not emit spurious ERROR logs
+            // when --ngram-storage auto probes host capability.
+            int mode = MPOL_DEFAULT;
+            if (get_mempolicy(&mode, nullptr, 0, nullptr, 0) == 0)
+            {
+                const size_t page_bytes = hostPageBytes();
+                void *page = ::mmap(nullptr, page_bytes, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (page != MAP_FAILED)
+                {
+                    supported = prepareExternalReceiveRangeOnNode(page, page_bytes, numa_node);
+                    (void)::munmap(page, page_bytes);
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        external_bind_probe_cache_[numa_node] = supported;
+        return supported;
+    }
+
     bool NUMAAllocator::firstTouchPageRangeOnNode(
         void *ptr, size_t page_bytes, int numa_node) const
     {

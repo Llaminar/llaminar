@@ -226,7 +226,7 @@ namespace
                 const int total_threads = num_ctas * 256;
                 for (int ch = cta_id * 256 + tid; ch < n_qkv; ch += total_threads)
                 {
-                    float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                    float *cs = inv.convStatePtr() + static_cast<std::size_t>(ch) * 3u;
                     cs[0] = inv.qkv_out[static_cast<std::size_t>(live_rows - 3) * n_qkv + ch];
                     cs[1] = inv.qkv_out[static_cast<std::size_t>(live_rows - 2) * n_qkv + ch];
                     cs[2] = inv.qkv_out[static_cast<std::size_t>(live_rows - 1) * n_qkv + ch];

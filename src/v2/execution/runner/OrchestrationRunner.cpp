@@ -57,6 +57,7 @@
 #include "planning/ServingPoolAgreement.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/serving/GPUServingPooledTier.h" // Completes a type that the runner owns.
+#include "memory/NUMAAllocator.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
@@ -3584,12 +3585,15 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         {
             const std::vector<std::vector<DevicePlanConfig>> groups{device_configs};
             const auto upload=MemoryPlanner::immutableRowTableUploadBindings(profile,groups);
-            const auto request=MemoryPlanner::immutableRowTableAdmissionRequest(profile,
+            auto request=MemoryPlanner::immutableRowTableAdmissionRequest(profile,
                 plan_.runtime.ngram_table_policy,groups,upload,ImmutableRowTableHostPlacement::fromObservedNUMANode(plan_.numa_node));
             if(request)
             {
                 if(imported_model_context_reuse_authority_)
                     throw std::invalid_argument("Retained model context has no exact complete ngram placement");
+                if(const auto node=request->input.hostPlacement().numaNode())
+                    request->input=request->input.withRAMNodePlacementSupported(
+                        NUMAAllocator::instance().canBindExternalRangeOnNode(*node));
                 auto selected=ImmutableRowTablePlacementPlanner::select(*request,final_plan);
                 plan_.runtime.ngram_table_placement=std::move(selected.placement);
                 final_plan=std::move(selected.physical_plan);

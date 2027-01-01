@@ -579,13 +579,13 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     ASSERT_TRUE(on.fits());
     ASSERT_TRUE(on.packedCPUServingKV());
     const auto &pool = *on.packedCPUServingKV();
-    EXPECT_EQ(pool.recurrent_checkpoint_images, 6u) << "two records of inherited, tail and prompt end";
+    EXPECT_EQ(pool.recurrent_checkpoint_images, 12u) << "two records of inherited, tail, prompt end and 512/1024/2048 sparse frontiers";
     const auto *bom = on.physicalPlan().find({0, cpu});
     const auto live = bom->bytes(PhysicalMemoryOwner::RecurrentLiveState);
     ASSERT_GT(live, 0u);
     const auto host = bom->bytes(PhysicalMemoryOwner::PrefixHostTier);
     EXPECT_EQ(host, CPUStorageRoot<float>(2ull * profile.vocab_size, PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes() +
-        CPUStorageRoot<float>(3 * live / sizeof(float), PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes());
+        CPUStorageRoot<float>(6 * live / sizeof(float), PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes());
     EXPECT_LE(host + pool.total_bytes, limits.pool_cap_bytes);
     EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), pool.total_bytes);
     ASSERT_TRUE(pool.disk);
@@ -600,7 +600,7 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     EXPECT_EQ(indexed.packedCPUServingKV()->idle_prefixes, 256u);
     EXPECT_EQ(indexed.packedCPUServingKV()->table_geometry.bank_count, pool.table_geometry.bank_count + 256);
     EXPECT_EQ(indexed.packedCPUServingKV()->terminal_rows, 258u);
-    EXPECT_GT(indexed.packedCPUServingKV()->recurrent_checkpoint_images, 6u);
+    EXPECT_GT(indexed.packedCPUServingKV()->recurrent_checkpoint_images, 12u);
     EXPECT_LE(indexed.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier) +
         indexed.packedCPUServingKV()->total_bytes, limits.pool_cap_bytes);
 

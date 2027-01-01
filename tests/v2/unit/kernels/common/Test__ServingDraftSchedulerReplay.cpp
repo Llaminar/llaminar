@@ -418,6 +418,37 @@ TEST(Test__ServingDraftSchedulerReplay, StartupCalibrationRecoversExactAffineLed
         EXPECT_EQ(active.draft_start_us, 0u); // Zero must not fall back to default 1200u
         EXPECT_EQ(active.draft_per_us, 3500u);
     }
+
+    // 8) Sparse-MoE inline MTP where cross-seat decode rows (row_seat) activate more distinct experts
+    //    than same-seat speculative verification rows (row_verify < row_seat), so T(1,1) < T(2,0).
+    //    The same-seat hop-slope estimator must still recover the true draft_start_us instead of
+    //    clamping to 1 us.
+    {
+        const CalibrationGeometry g{8u, 16u, 5u, 0u, 0u, 0u, 8192u, 128u, 64u};
+        const auto probes = planCalibrationProbes(g);
+        ASSERT_FALSE(probes.empty());
+        const double base = 14000.0;
+        const double row_seat = 3300.0;
+        const double row_verify = 1800.0;
+        const double draft_start = 1200.0;
+        const double draft_per = 200.0;
+        std::vector<CalibrationSample> samples;
+        samples.reserve(probes.size());
+        for (const auto &p : probes)
+        {
+            const double P = static_cast<double>(p.seats);
+            const double k = static_cast<double>(p.draft_depth);
+            // Cross-seat decode pays row_seat per seat; speculative hops pay row_verify + draft_per per seat + draft_start.
+            const double t = base + row_seat * P + k * (draft_start + P * (row_verify + draft_per));
+            samples.push_back({p, t});
+        }
+        const auto fit = fitStepCostLedger(g, samples);
+        EXPECT_TRUE(fit.valid());
+        EXPECT_EQ(fit.target_base_us, 14000u);
+        EXPECT_EQ(fit.target_row_us, 3300u);
+        EXPECT_EQ(fit.draft_start_us, 1200u);
+        EXPECT_EQ(fit.draft_per_us, 0u);
+    }
 }
 
 } // namespace
