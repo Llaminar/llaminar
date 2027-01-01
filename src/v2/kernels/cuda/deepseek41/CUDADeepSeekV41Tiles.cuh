@@ -383,6 +383,40 @@ private:
 };
 /** @} */
 
+/**
+ * @brief The steps of a HeadVector for 32 of its channels, one warp each.
+ * @details The single row of a decode step has more warps than such pieces. One warp that holds a whole vector takes its channel blocks one
+ * after the other.
+ */
+template <int Dim> struct HeadPiece
+{
+    float v;
+    int b; ///< Channels [32 b, + 32).
+    template <int RopeDim> __device__ __forceinline__ void rotate(const float *frequencies, int position, bool inverse)
+    {
+        if (b < (Dim - RopeDim) / 32) return;
+        const int lane = static_cast<int>(freshThread() & 31u), channel = 32 * b + lane - (Dim - RopeDim);
+        const float other = __shfl_xor_sync(kFullWarp, v, 1);
+        if (channel < 0) return;
+        const float2 turn = cosineSine(__fmul_rn(static_cast<float>(position), frequencies[channel / 2]));
+        const float c = turn.x, s = inverse ? -turn.y : turn.y;
+        v = channel % 2 ? __fmaf_rn(other, s, __fmul_rn(v, c)) : __fmaf_rn(v, c, -__fmul_rn(other, s));
+    }
+    __device__ __forceinline__ void roundWindow(std::uint8_t *record)
+    {
+        static_assert(WindowKVFormat::kBlock == 32);
+        float top = fabsf(v);
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) top = fmaxf(top, __shfl_xor_sync(kFullWarp, top, mask));
+        const int k = v4qat::fp8ScaleExponent(top), lane = static_cast<int>(freshThread() & 31u);
+        const std::uint8_t code = v4qat::encodeE4M3(v4qat::mulRn(v, v4qat::exp2i(-k)));
+        v = v4qat::mulRn(v4qat::decodeE4M3(code), v4qat::exp2i(k));
+        if (!record) return;
+        record[32 * b + lane] = code;
+        if (lane == 0) record[WindowKVFormat{Dim}.scaleOffset() + b] = static_cast<std::uint8_t>(k + 127);
+    }
+};
+
 /** @brief Order of an online write: `post * added + sum over j of comb[j][k] * streams[j]`, every product rounded. */
 template <int Hidden>
 __device__ __forceinline__ void writeStreams(float *trunk, int channel, float added, const float (&post)[kStreams], const float (&comb)[kStreams * kStreams])

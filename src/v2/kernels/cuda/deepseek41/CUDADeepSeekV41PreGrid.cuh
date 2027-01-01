@@ -66,6 +66,7 @@ template <class G, bool Chunk> struct PreScratch
         } mix;
         std::conditional_t<Chunk, char, MixRowScratch> mixRow;
         std::conditional_t<Chunk, char, RowNormScratch<G::queryRank>> rankNorm;
+        std::conditional_t<Chunk, char, RowNormScratch<G::headDim>> kvNorm;
         std::conditional_t<Chunk, char, ScoreRowScratch<G>> scoreRow;
         double engram[3][kWarps];
         std::conditional_t<Chunk, WideScratch<(G::heads + 63) / 64 * 64>, DeepHeadScratch> heads;
@@ -250,20 +251,46 @@ template <class G> __device__ __forceinline__ void queryRankTile(const PreGridAr
     __syncthreads();
 }
 /**
- * @brief Normalize, rotate and round the window KV of one row; one warp.
+ * @brief Normalize, rotate and round the window KV of one row of a chunk; one warp.
  * @details As on the CPU the record is made from the rounded values. When a block's largest value was rounded down to a power-of-two
  * step, its scale halves; the values are the same, the bytes only this way.
  */
-template <class G, bool Chunk> __device__ __forceinline__ void windowWarp(const PreGridArguments &a, int position, float *row)
+template <class G> __device__ __forceinline__ void windowWarp(const PreGridArguments &a, int position, float *row)
 {
     HeadVector<G::headDim> kv;
     kv.load(row);
     kv.normalize(a.normEps, a.kvGain);
     kv.template rotate<G::ropeDim>(a.frequencies, position, false);
     kv.roundWindow(nullptr);
-    // In decode the slot of this row held the row that just left the window. A chunk still reads the rows before it.
-    if constexpr (!Chunk) kv.roundWindow(a.ring + static_cast<std::size_t>(position % G::window) * WindowKVFormat{G::headDim}.bytes());
-    kv.store(row);
+    kv.store(row); // Its record follows in FinishHeads, because the chunk still reads the rows that the ring holds.
+}
+
+/** @brief windowWarp() for the single row of a decode step, with a warp for every 32 channels; one block. */
+template <class G> __device__ __forceinline__ void windowTile(const PreGridArguments &a, RowNormScratch<G::headDim> &scratch)
+{
+    const int lane = static_cast<int>(freshThread() & 31u), warp = static_cast<int>(freshThread() >> 5), position = *a.extents.position;
+#pragma unroll 1
+    for (int c = static_cast<int>(freshThread()); c < G::headDim; c += static_cast<int>(kThreads)) scratch.values[c] = a.kv[c];
+    __syncthreads();
+    if (warp == 0)
+    {
+        double sum = 0;
+#pragma unroll 8
+        for (int c = lane; c < G::headDim; c += 32) sum += square(scratch.values[c]);
+        sum = foldWarp(sum);
+        if (lane == 0) scratch.inverse = inverseRms(sum, G::headDim, a.normEps);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int b = warp; b < G::headDim / 32; b += static_cast<int>(kWarps))
+    {
+        HeadPiece<G::headDim> x{__fmul_rn(__fmul_rn(scratch.values[32 * b + lane], scratch.inverse), a.kvGain[32 * b + lane]), b};
+        x.template rotate<G::ropeDim>(a.frequencies, position, false);
+        x.roundWindow(nullptr);
+        x.roundWindow(a.ring + static_cast<std::size_t>(position % G::window) * WindowKVFormat{G::headDim}.bytes());
+        a.kv[32 * b + lane] = x.v;
+    }
+    __syncthreads();
 }
 
 /** @brief Decode the received table rows; the whole grid takes part. The table rows of one token are whole encoded blocks and form one array. */
@@ -556,7 +583,8 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
             {
                 if constexpr (Chunk) forRowWarps(queries, 1, [&](int row, int) { queryRankWarp<G>(a, atRow(a.queryLow, row, G::queryRank)); });
                 else if (blockIdx.x == 0) queryRankTile<G>(a, a.queryLow, scratch.rankNorm);
-                forRowWarps(inputs, 1, [&](int row, int) { windowWarp<G, Chunk>(a, span.first + row, atRow(a.kv, row, G::headDim)); }, Chunk ? 0 : 1);
+                if constexpr (Chunk) forRowWarps(inputs, 1, [&](int row, int) { windowWarp<G>(a, span.first + row, atRow(a.kv, row, G::headDim)); });
+                else if (blockFrom(1) == 0) windowTile<G>(a, scratch.kvNorm);
                 if constexpr (kOwns)
                 {
                     const GroupSpan groups(a, span);
@@ -648,7 +676,15 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
         case PreWave::FinishHeads:
             if constexpr (!kHead)
             {
-                forRowWarps(queries, freshArgument(a.heads), [&](int row, int head) {
+                if constexpr (!Chunk)
+                    forRowWarps(queries, freshArgument(a.heads) * (G::headDim / 32), [&](int, int item) {
+                        float *const value = a.attended + 32 * item + static_cast<int>(freshThread() & 31u);
+                        HeadPiece<G::headDim> x{*value, item % (G::headDim / 32)};
+                        x.template rotate<G::ropeDim>(a.frequencies, *a.extents.position, true);
+                        x.roundWindow(nullptr);
+                        *value = x.v;
+                    });
+                else forRowWarps(queries, freshArgument(a.heads), [&](int row, int head) {
                     float *const values = atRow(a.attended, row, freshArgument(a.heads) * G::headDim) + head * G::headDim;
                     HeadVector<G::headDim> x;
                     x.load(values);
