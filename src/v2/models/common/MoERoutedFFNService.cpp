@@ -2504,7 +2504,7 @@ namespace llaminar2
                         *core_.config().moe.routed_expert_plan,
                         owners,
                         *core_.config().moe.overlay_mpi_ctx);
-                if (host_service.hasHostBoundary())
+                if (host_service.hasHostBoundary() && !policy_.grid_counts_routes)
                     return false;
                 const int root_participant = std::max(
                     0,

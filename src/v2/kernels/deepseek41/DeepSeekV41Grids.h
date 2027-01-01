@@ -300,7 +300,7 @@ struct PostGridArguments
 {
     LiveExtents extents;
     GridTimes times;                             ///< As in PreGridArguments.
-    std::uint32_t *routeCounts = nullptr;        ///< [experts] rows that took each expert, added up under the same switch; null otherwise.
+    bool countsRoutes = false;                   ///< Count the rows that take each expert in the placement table; on one card only, and without code when it is off.
     float *trunk = nullptr;                      ///< [rows, 4, hidden].
     const float *attention = nullptr;            ///< [rows, hidden] complete attention output.
     const float *attentionPost = nullptr, *attentionComb = nullptr; ///< [rows, 4], [rows, 4, 4].

@@ -106,11 +106,17 @@ namespace llaminar2
                 config.moe_routed_expert_plan = std::move(plan);
             }
         }
-        // Without a tier there is no other place for an expert, and the default of dynamic maintenance has nothing to do.
-        if (!caps.moving_routed_experts && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
+        if (!caps.moving_routed_experts)
         {
-            if (config.moe_routed_expert_plan && config.moe_routed_expert_plan->enabled) throw std::invalid_argument(std::string(caps.moving_routed_experts_message));
-            config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+            auto &mode = config.moe_rebalance.mode;
+            const bool tiers = config.moe_routed_expert_plan && config.moe_routed_expert_plan->enabled;
+            if (mode == MoERebalanceRuntimeMode::Observe && !tiers) throw std::invalid_argument(std::string(caps.observed_routes_message));
+            if (mode == MoERebalanceRuntimeMode::Dynamic)
+            {
+                if (tiers) throw std::invalid_argument(std::string(caps.moving_routed_experts_message));
+                // Without a tier there is no other place for an expert, and the default of dynamic maintenance has nothing to do.
+                mode = MoERebalanceRuntimeMode::Off;
+            }
         }
     }
 

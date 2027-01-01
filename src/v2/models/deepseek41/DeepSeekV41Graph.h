@@ -127,6 +127,8 @@ private:
     bool hasCPUExperts() const;
     /** @return Whether this card exchanges the rows of CPU experts for all cards. */
     bool servesExperts() const;
+    /** @return Whether the grids of this card count the routes for the whole model. All cards choose the same routes, so the one that serves the experts does. */
+    bool countsRoutes() const;
     /** @brief Give the grid of a card that serves no CPU the capture units of the card that does. */
     static void followTickets(const ComputeGraph &declared, ComputeGraph &graph, const std::string &grid);
     /** @return Whether the declared FFN of a card sends rows to a CPU. */

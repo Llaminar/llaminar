@@ -11666,6 +11666,36 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41GridRecords)
+    # Each route is counted once, and the exported counts place the experts of the next start.
+    foreach(case "OneCardHalfOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "TwoCards;2;1" "TwoCardsHalfOnTwoCPUs;2;2")
+        list(GET case 0 name)
+        list(GET case 1 cards)
+        list(GET case 2 ranks)
+        foreach(part "Counts;ExportsEveryRouteOnce" "Prior;ItsPriorPlacesTheMostUsedExperts")
+            list(GET part 0 what)
+            list(GET part 1 filter)
+            set(test V2_Integration_CUDA_DeepSeekV41RouteObservation_${what}_${name})
+            if(what STREQUAL Prior AND name STREQUAL TwoCards)
+                continue() # Cards that hold every expert have nothing to choose.
+            endif()
+            add_v2_test(${test}
+                COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Tiny/CUDADeepSeekV41RouteObservation.${filter}/${name}
+                LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;ByteExact;Regression"
+                ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+                MPI_PROCS ${ranks} NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 180)
+            if(NOT TEST ${test})
+                continue()
+            endif()
+            if(cards GREATER 1)
+                set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+            endif()
+            if(what STREQUAL Counts)
+                set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED DeepSeekV41Logits${cards}BF16 FIXTURES_SETUP DeepSeekV41Prior${name})
+            else()
+                set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED "DeepSeekV41Logits${cards}BF16;DeepSeekV41Prior${name}")
+            endif()
+        endforeach()
+    endforeach()
     # The other rank fails or is killed in the middle of a request. Every rank then ends with an error, so the exit code says nothing.
     foreach(how Failed Killed)
         set(test V2_Integration_CUDA_DeepSeekV41StoppedRank_${how})

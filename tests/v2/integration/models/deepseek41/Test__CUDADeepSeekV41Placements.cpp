@@ -10,6 +10,7 @@
 #include "backends/BackendManager.h"
 #include "config/OrchestrationConfigParser.h"
 #include "execution/moe/MoEOverlayParticipantGraphRunnerInternal.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "execution/runner/IOrchestrationRunner.h"
 #include "tools/ModelKLDQFNOwner.h"
 #include "utils/DebugEnv.h"
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -105,11 +107,12 @@ const char *modelFile(const std::string &encoding)
     return encoding == "BF16" ? DEEPSEEK41_TINY_MODEL_BF16 : encoding == "Q8_0" ? DEEPSEEK41_TINY_MODEL_Q8_0 : DEEPSEEK41_TINY_MODEL_CLAMPED;
 }
 
-/** @return The configuration that the command line of a placement gives. */
-OrchestrationConfig configOf(const Placement &p, const std::string &encoding)
+/** @return The configuration that the command line of a placement gives, with @p more at its end. */
+OrchestrationConfig configOf(const Placement &p, const std::string &encoding, const std::vector<std::string> &more = {"--moe-residency-maintenance", "off"})
 {
     std::vector<std::string> arguments{"llaminar2", "-m", modelFile(encoding),
-                                       "-c", std::to_string(kContext), "--no-prefix-cache", "--moe-residency-maintenance", "off"};
+                                       "-c", std::to_string(kContext), "--no-prefix-cache"};
+    arguments.insert(arguments.end(), more.begin(), more.end());
     if (p.cards == 1 && !*p.cpus) arguments.insert(arguments.end(), {"--device", "cuda:0"});
     else
     {
@@ -131,9 +134,31 @@ OrchestrationConfig configOf(const Placement &p, const std::string &encoding)
         }
     return config;
 }
+const Placement &placementOf(std::string_view name) { return *std::ranges::find(kPlacements, name, &Placement::name); }
 class CUDADeepSeekV41Placement : public ::testing::TestWithParam<std::tuple<Placement, const char *>>
 {
 };
+
+/** @return File with the logits of a model on @p cards cards that hold every expert. */
+std::string logitsFile(const std::string &encoding, int cards) { return std::string(DEEPSEEK41_PLACEMENT_LOGITS) + "-" + encoding + "-" + std::to_string(cards); }
+/** @brief Compare the rows of logits() with that file, byte by byte. */
+void expectTheLogitsOfTheCards(const std::vector<float> &values, const std::string &encoding, int cards)
+{
+    std::ifstream file(logitsFile(encoding, cards), std::ios::binary);
+    const std::string bytes{std::istreambuf_iterator<char>(file), {}};
+    ASSERT_EQ(bytes.size(), values.size() * sizeof(float)) << "run the placement with every expert on the cards first";
+    std::vector<float> reference(values.size());
+    std::memcpy(reference.data(), bytes.data(), bytes.size());
+    int differ = 0;
+    for (std::size_t row = 0; row < values.size() / kVocab; ++row)
+        if (std::memcmp(&values[row * kVocab], &reference[row * kVocab], kVocab * sizeof(float)) != 0)
+        {
+            float most = 0;
+            for (std::size_t i = row * kVocab; i < (row + 1) * kVocab; ++i) most = std::max(most, std::abs(values[i] - reference[i]));
+            ADD_FAILURE() << "request " << row / 10 << ", row " << row % 10 << " of it: largest difference " << most;
+            if (++differ == 8) break;
+        }
+}
 
 /** @brief Logits behind every prompt and every forced token: prompts of one and of several chunks, a short one behind a long one, and a repeat. */
 std::vector<float> logits(IOrchestrationRunner &runner, const std::function<void(const float *)> &onRow = {})
@@ -229,26 +254,12 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
         }
     }
 
-    const std::string stem = std::string(DEEPSEEK41_PLACEMENT_LOGITS) + "-" + encoding + "-" + std::to_string(placement.cards);
     if (placement.cardExperts < 0 && !*placement.cpus && std::string(placement.owners) == "ordinal")
     {
-        std::ofstream(stem, std::ios::binary).write(reinterpret_cast<const char *>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
+        std::ofstream(logitsFile(encoding, placement.cards), std::ios::binary).write(reinterpret_cast<const char *>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
         return;
     }
-    std::ifstream file(stem, std::ios::binary);
-    const std::string bytes{std::istreambuf_iterator<char>(file), {}};
-    ASSERT_EQ(bytes.size(), values.size() * sizeof(float)) << "run the placement with every expert on the cards first";
-    std::vector<float> reference(values.size());
-    std::memcpy(reference.data(), bytes.data(), bytes.size());
-    int differ = 0;
-    for (std::size_t row = 0; row < values.size() / kVocab; ++row)
-        if (std::memcmp(&values[row * kVocab], &reference[row * kVocab], kVocab * sizeof(float)) != 0)
-        {
-            float most = 0;
-            for (std::size_t i = row * kVocab; i < (row + 1) * kVocab; ++i) most = std::max(most, std::abs(values[i] - reference[i]));
-            ADD_FAILURE() << "request " << row / 10 << ", row " << row % 10 << " of it: largest difference " << most;
-            if (++differ == 8) break;
-        }
+    expectTheLogitsOfTheCards(values, encoding, placement.cards);
 }
 
 /**
@@ -391,8 +402,8 @@ TEST(CUDADeepSeekV41PlacementGraphs, HoldTwoGridsPerLayer)
     EXPECT_GE(decode, 2);
 }
 
-/** @brief Under LLAMINAR_DEEPSEEK41_GRID_RECORDS the grids count every route once and time every decode step, without another launch. */
-TEST(CUDADeepSeekV41GridRecords, CountEveryRouteAndDecodeStep)
+/** @brief Under LLAMINAR_DEEPSEEK41_GRID_RECORDS the grids time every decode step, without another launch. */
+TEST(CUDADeepSeekV41GridRecords, TimeEveryDecodeStep)
 {
     ASSERT_EQ(world(MPI_Comm_size), 1);
     mutableDebugEnv().runtime_debug.deepseek41_grid_records = true;
@@ -403,28 +414,115 @@ TEST(CUDADeepSeekV41GridRecords, CountEveryRouteAndDecodeStep)
     ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
     using State = DeviceGraphOrchestratorModelStateTestAccess;
     using Times = deepseek41::GridTimes;
-    (void)State::takeGridRecords(*runner, 0, kExperts); // Graphs may have run while they were made.
+    (void)State::takeGridRecords(*runner, 0); // Graphs may have run while they were made.
     (void)logits(*runner);
-    const auto records = State::takeGridRecords(*runner, 0, kExperts);
-    ASSERT_EQ(records.times.size(), 17u);
-    for (std::size_t grid = 0; grid < records.times.size(); ++grid)
+    const auto records = State::takeGridRecords(*runner, 0);
+    ASSERT_EQ(records.size(), 17u);
+    for (std::size_t grid = 0; grid < records.size(); ++grid)
     {
-        const auto &record = records.times[grid];
-        EXPECT_EQ(record[Times::kForwards], records.times[0][Times::kForwards]) << "grid " << grid;
+        const auto &record = records[grid];
+        EXPECT_EQ(record[Times::kForwards], records[0][Times::kForwards]) << "grid " << grid;
         EXPECT_GT(std::accumulate(record.begin() + Times::kWaves, record.end(), std::uint64_t{0}), 0u) << "grid " << grid;
     }
-    const auto steps = records.times[0][Times::kForwards];
-    EXPECT_GE(steps, 5u * 8u);
-    constexpr int kRoutes = 2, kPromptRows = 21 + 8 + 45 + 1 + 21, kLastSource = 4;
-    const auto rows = [&](int layer) { return std::accumulate(records.routes.begin() + layer * kExperts, records.routes.begin() + (layer + 1) * kExperts, 0u) / static_cast<unsigned>(kRoutes); };
+    EXPECT_GE(records[0][Times::kForwards], 5u * 8u);
+    EXPECT_GT(records[1][Times::kWaves + 4], 0u) << "the first post grid sent nothing to the CPU";
+}
+
+/**
+ * @brief `--moe-residency-maintenance observe` counts each route once, wherever its expert lies and however many cards choose it, and the prior that it
+ * writes places the experts that the model used most. A host copy of the route ids behind every grid is the reference.
+ */
+class CUDADeepSeekV41RouteObservation : public ::testing::TestWithParam<Placement>
+{
+public:
+    static std::string priorFile(const Placement &p) { return std::string(DEEPSEEK41_PLACEMENT_LOGITS) + "-prior-" + p.name + ".json"; }
+    static std::vector<std::string> observing(const Placement &p)
+    {
+        return {"--moe-residency-maintenance", "observe", "--moe-routing-prior-export", priorFile(p), "--moe-routing-prior-domain", "tiny", "--moe-routing-prior-domain-weight", "2.5"};
+    }
+};
+TEST_P(CUDADeepSeekV41RouteObservation, ExportsEveryRouteOnce)
+{
+    const auto &placement = GetParam();
+    ASSERT_EQ(world(MPI_Comm_size), placement.ranks);
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    if (world(MPI_Comm_rank) == 0) std::filesystem::remove(priorFile(placement));
+    DeepSeekV41LaunchTrace trace(8, DeepSeekV41LaunchTrace::Keep::Routes);
+    auto runner = TestOrchestrationHelper::create(configOf(placement, "BF16", observing(placement)));
+    ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
+    if (placement.ranks > 1) runner->setMPICoordinatedMode(true);
+    if (world(MPI_Comm_rank) != runner->coordinatedRootRank()) return runner->runMPIWorkerLoop();
+    using Access = OrchestrationRunnerResolvedAdmissionTestAccess;
+    // No request has come yet, but graphs may have run while they were made.
+    const auto before = Access::takeRoutes(*runner);
+    for (const auto &phase : before)
+        for (const auto &layer : phase) EXPECT_EQ(std::accumulate(layer.begin(), layer.end(), std::uint64_t{0}), 0u) << "routes without a request";
+    (void)logits(*runner); // The trace does not know the first content of its buffers.
+    (void)Access::takeRoutes(*runner);
+    for (int card = 0; card < placement.cards; ++card) (void)trace.takeRoutes(card, kExperts);
+    const auto values = logits(*runner);
+    const auto counted = Access::takeRoutes(*runner);
+    for (int card = 0; card < placement.cards; ++card) EXPECT_EQ(counted, trace.takeRoutes(card, kExperts)) << "routes of card " << card;
+    expectTheLogitsOfTheCards(values, "BF16", placement.cards);
+
+    constexpr std::uint64_t kRoutes = 2, kPromptRows = 21 + 8 + 45 + 1 + 21, kLastSource = 4;
+    for (std::size_t layer = 0; layer < 8; ++layer)
+    {
+        const auto rows = [&](bool prefill) { return std::accumulate(counted[prefill][layer].begin(), counted[prefill][layer].end(), std::uint64_t{0}) / kRoutes; };
+        EXPECT_GE(rows(false), 5u * 8u) << "decode, layer " << layer;
+        EXPECT_EQ(rows(false), std::accumulate(counted[0][0].begin(), counted[0][0].end(), std::uint64_t{0}) / kRoutes) << "decode, layer " << layer;
+        if (layer < kLastSource) EXPECT_EQ(rows(true), kPromptRows) << "prefill, layer " << layer;
+        else EXPECT_LE(rows(true), kPromptRows) << "prefill, layer " << layer;
+    }
+
+    // The same requests once more, now for the file.
+    (void)logits(*runner);
+    runner->shutdown();
+    const auto prior = loadMoERoutedExpertRoutingPrior(priorFile(placement));
+    ASSERT_EQ(prior.domains.size(), 1u);
+    EXPECT_EQ(prior.domains[0].name, "tiny");
+    EXPECT_EQ(prior.domains[0].weight, 2.5);
+    ASSERT_EQ(prior.domains[0].layer_expert_scores.size(), 8u * kExperts);
+    for (std::size_t layer = 0; layer < 8; ++layer)
+        for (std::size_t e = 0; e < kExperts; ++e)
+            EXPECT_EQ(prior.domains[0].layer_expert_scores[layer * kExperts + e], static_cast<double>(counted[0][layer][e] + counted[1][layer][e])) << "layer " << layer << ", expert " << e;
+}
+TEST_P(CUDADeepSeekV41RouteObservation, ItsPriorPlacesTheMostUsedExperts)
+{
+    const auto &placement = GetParam();
+    ASSERT_EQ(world(MPI_Comm_size), placement.ranks);
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    DeepSeekV41LaunchTrace trace(8, DeepSeekV41LaunchTrace::Keep::Gains);
+    auto runner = TestOrchestrationHelper::create(configOf(placement, "BF16",
+        {"--moe-residency-maintenance", "off", "--moe-routing-prior", priorFile(placement), "--moe-startup-seeding", "pooled-weighted-mixture"}));
+    ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
+    if (placement.ranks > 1) runner->setMPICoordinatedMode(true);
+    if (world(MPI_Comm_rank) != runner->coordinatedRootRank()) return runner->runMPIWorkerLoop();
+    const auto values = logits(*runner);
+    const auto prior = loadMoERoutedExpertRoutingPrior(priorFile(placement));
     for (int layer = 0; layer < 8; ++layer)
     {
-        EXPECT_EQ(rows(layer), steps) << "decode, layer " << layer;
-        if (layer < kLastSource) EXPECT_EQ(rows(8 + layer), static_cast<unsigned>(kPromptRows)) << "prefill, layer " << layer;
-        else EXPECT_LE(rows(8 + layer), static_cast<unsigned>(kPromptRows)) << "prefill, layer " << layer;
+        const auto *const scores = prior.domains.at(0).layer_expert_scores.data() + layer * kExperts;
+        std::vector<int> wanted(kExperts), cards;
+        std::iota(wanted.begin(), wanted.end(), 0);
+        std::ranges::stable_sort(wanted, [&](int a, int b) { return scores[a] > scores[b]; });
+        wanted.resize(static_cast<std::size_t>(placement.cardExperts));
+        for (int card = 0; card < placement.cards; ++card)
+            for (const int e : trace.expertsOn(card, layer)) cards.push_back(e);
+        std::ranges::sort(wanted);
+        std::ranges::sort(cards);
+        EXPECT_EQ(cards, wanted) << "layer " << layer;
     }
-    EXPECT_GT(records.times[1][Times::kWaves + 4], 0u) << "the first post grid sent nothing to the CPU";
+    expectTheLogitsOfTheCards(values, "BF16", placement.cards);
+    runner->shutdown();
 }
+INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41RouteObservation,
+                         ::testing::Values(placementOf("OneCardHalfOnCPU0"), placementOf("OneCardHalfOnCPU1"), placementOf("TwoCards"), placementOf("TwoCardsHalfOnTwoCPUs")),
+                         [](const auto &info) { return std::string(info.param.name); });
 
 INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41Placement, ::testing::Combine(::testing::ValuesIn(kPlacements), ::testing::Values("BF16", "Q8_0", "Clamped")),
                          [](const auto &info) { return std::string(std::get<0>(info.param).name) + std::get<1>(info.param); });

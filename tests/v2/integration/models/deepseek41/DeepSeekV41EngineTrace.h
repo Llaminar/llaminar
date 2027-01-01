@@ -11,6 +11,7 @@
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "execution/local_execution/orchestrators/RankOrchestrator.h"
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
+#include "execution/moe/DecodeExpertHistogram.h"
 #include "execution/moe/MoERuntimeTable.h"
 #include "execution/runner/OrchestrationRunner.h"
 #include "kernels/IKVCache.h"
@@ -35,9 +36,25 @@
 
 namespace llaminar2
 {
+/** @brief Rows that took each expert, by [decode, prefill][layer][expert]. */
+using DeepSeekV41RouteCounts = std::array<std::vector<std::vector<std::uint64_t>>, 2>;
+
 class OrchestrationRunnerResolvedAdmissionTestAccess
 {
 public:
+    /** @brief Take the routes that `--moe-residency-maintenance observe` has counted since the last call. Empty when nothing observes. */
+    static DeepSeekV41RouteCounts takeRoutes(IOrchestrationRunner &runner)
+    {
+        DeepSeekV41RouteCounts counts;
+        const auto &histogram = dynamic_cast<OrchestrationRunner &>(runner).moe_expert_overlay_decode_histogram_;
+        if (!histogram) return counts;
+        if (!histogram->syncRuntimeHistograms()) throw std::runtime_error("the counted routes cannot be read");
+        for (const auto phase : {ExpertHistogramSource::DecodeToken, ExpertHistogramSource::PrefillChunk})
+            for (int layer = 0; layer < histogram->config().num_layers; ++layer)
+                counts[phase == ExpertHistogramSource::PrefillChunk].push_back(histogram->layerHistogram(phase, layer));
+        histogram->resetWindow();
+        return counts;
+    }
     static IInferenceRunner &inference(IOrchestrationRunner &runner) { return *dynamic_cast<OrchestrationRunner &>(runner).runner_; }
     static std::shared_ptr<PhysicalMemoryAuthority> memory(IOrchestrationRunner &runner) { return dynamic_cast<OrchestrationRunner &>(runner).physicalMemoryAuthority(); }
     /** @return Parts of the n-gram table that @p rank maps from the memory of other ranks, minus those that it lends. */
@@ -103,13 +120,10 @@ struct DeviceGraphOrchestratorModelStateTestAccess
         check(cudaMemcpy(words.data(), tensor.gpu_data_ptr(), words.size() * 4, cudaMemcpyDeviceToHost));
         return {words.begin() + DeepSeekV41ChunkWords::kBlocks, words.begin() + DeepSeekV41ChunkWords::kWords};
     }
-    struct GridRecords
-    {
-        std::vector<std::array<std::uint64_t, deepseek41::GridTimes::kWords>> times; ///< deepseek41::GridTimes in the order of the grids.
-        std::vector<std::uint32_t> routes;                                         ///< [decode or prefill, layers, experts].
-    };
-    /** @brief Take what the grids of a card recorded under LLAMINAR_DEEPSEEK41_GRID_RECORDS, and clear it. Empty for a card that does not exist. */
-    static GridRecords takeGridRecords(IOrchestrationRunner &runner, int card, std::size_t experts)
+    /** @brief deepseek41::GridTimes in the order of the grids. */
+    using GridRecords = std::vector<std::array<std::uint64_t, deepseek41::GridTimes::kWords>>;
+    /** @brief Take the times that the grids of a card recorded under LLAMINAR_DEEPSEEK41_GRID_RECORDS, and clear them. Empty for a card that does not exist. */
+    static GridRecords takeGridRecords(IOrchestrationRunner &runner, int card)
     {
         auto &inference = OrchestrationRunnerResolvedAdmissionTestAccess::inference(runner);
         auto *const rank = dynamic_cast<RankOrchestrator *>(&inference);
@@ -119,14 +133,10 @@ struct DeviceGraphOrchestratorModelStateTestAccess
         auto *const device = static_cast<std::int32_t *>(tensor.gpu_data_ptr()) + DeepSeekV41ChunkWords::kWords;
         const auto bytes = (tensor.numel() - DeepSeekV41ChunkWords::kWords) * 4;
         std::size_t layers = 1;
-        while (DeepSeekV41ChunkWords::rootWords(layers, experts, true) < tensor.numel()) ++layers;
-        if (tensor.numel() != DeepSeekV41ChunkWords::rootWords(layers, experts, true)) throw std::logic_error("the records have another geometry");
-        GridRecords records;
-        records.times.resize(2 * layers + 1);
-        records.routes.resize(2 * layers * experts);
-        const auto times = records.times.size() * sizeof(records.times[0]);
-        check(cudaMemcpy(records.times.data(), device, times, cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(records.routes.data(), reinterpret_cast<std::byte *>(device) + times, records.routes.size() * 4, cudaMemcpyDeviceToHost));
+        while (DeepSeekV41ChunkWords::rootWords(layers, true) < tensor.numel()) ++layers;
+        if (tensor.numel() != DeepSeekV41ChunkWords::rootWords(layers, true)) throw std::logic_error("the records have another geometry");
+        GridRecords records(2 * layers + 1);
+        check(cudaMemcpy(records.data(), device, bytes, cudaMemcpyDeviceToHost));
         const std::vector<std::uint8_t> zero(bytes);
         check(cudaMemcpy(device, zero.data(), bytes, cudaMemcpyHostToDevice));
         return records;
@@ -163,8 +173,11 @@ class DeepSeekV41LaunchTrace
 {
 public:
     struct Value { std::size_t rows, columns; bool written; std::vector<float> host; void *device = nullptr; };
-    /** @brief What is recorded: the value of every operand, only the addresses of the gains, or the time at which every stage has ended. */
-    enum class Keep { Values, Gains, Times };
+    /**
+     * @brief What is recorded: the value of every operand, only the addresses of the gains, the time at which every stage has ended, or how
+     * many rows took each expert. The last one reads the route ids behind every run of every post grid and then marks them as read.
+     */
+    enum class Keep { Values, Gains, Times, Routes };
     explicit DeepSeekV41LaunchTrace(int modelLayers, Keep keep = Keep::Values) : layers(modelLayers)
     {
         DeepSeekV41LaunchObserver::observer_ = [this, keep](const DeepSeekV41LaunchObservation &o) {
@@ -189,6 +202,20 @@ public:
                 return;
             }
             if (keep == Keep::Gains) return;
+            if (keep == Keep::Routes)
+            {
+                if (std::string_view(o.operand) != "route_ids" || !o.written) return;
+                auto &probe = probes.emplace_back();
+                probe.owner = this;
+                probe.size = o.rows * o.columns;
+                probe.target = {static_cast<std::size_t>(o.device.ordinal), o.rows > 1, static_cast<std::size_t>(std::stoi(o.stage.substr(o.stage.rfind('L') + 1)))};
+                const auto stream = static_cast<cudaStream_t>(o.stream);
+                // Rows outside the live part of a chunk keep the mark, which is no number.
+                if (cudaMallocHost(&probe.ids, probe.size * 4) != cudaSuccess || cudaMemcpyAsync(probe.ids, o.address, probe.size * 4, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                    cudaLaunchHostFunc(stream, [](void *data) { static_cast<RouteProbe *>(data)->count(); }, &probe) != cudaSuccess ||
+                    cudaMemsetAsync(const_cast<void *>(o.address), 0xff, probe.size * 4, stream) != cudaSuccess) throw std::runtime_error("trace routes");
+                return;
+            }
             if (keep == Keep::Times)
             {
                 // One host node behind every stage of a captured graph. It costs some microseconds, so the sum is not the time without it.
@@ -228,6 +255,39 @@ public:
     const Value &of(const std::string &key, bool chunk) const { return chunk ? values.at(key).rbegin()->second : values.at(key).begin()->second; }
     struct Gain { const float *address; std::size_t elements; };
     struct Mark { DeepSeekV41LaunchTrace *trace; std::string stage; };
+    /** @brief Host copy of the route ids of one captured post grid. */
+    struct RouteProbe
+    {
+        DeepSeekV41LaunchTrace *owner = nullptr;
+        float *ids = nullptr;
+        std::size_t size = 0;
+        struct { std::size_t card; bool prefill; std::size_t layer; } target{};
+        void count() const
+        {
+            const std::lock_guard lock(owner->mutex);
+            auto &layers = owner->routes[target.card][target.prefill];
+            if (layers.size() <= target.layer) layers.resize(target.layer + 1);
+            for (std::size_t i = 0; i < size; ++i)
+            {
+                if (!(ids[i] >= 0)) continue;
+                const auto expert = static_cast<std::size_t>(ids[i]);
+                if (layers[target.layer].size() <= expert) layers[target.layer].resize(expert + 1);
+                ++layers[target.layer][expert];
+            }
+        }
+    };
+    /** @brief Take the routes that the grids of @p card chose since the last call, filled up to @p experts. The caller has waited for the card. */
+    DeepSeekV41RouteCounts takeRoutes(int card, std::size_t experts)
+    {
+        const std::lock_guard lock(mutex);
+        auto counts = std::exchange(routes[static_cast<std::size_t>(card)], {});
+        for (auto &phase : counts)
+        {
+            phase.resize(static_cast<std::size_t>(layers));
+            for (auto &layer : phase) layer.resize(experts);
+        }
+        return counts;
+    }
     /** @return Experts that card @p card computes in @p layer, from the placement table on that card. */
     std::vector<int> expertsOn(int card, int layer)
     {
@@ -255,6 +315,8 @@ public:
     std::map<std::string, const void *> borrowed; ///< Values of other owners by "stage/name", such as "expert placement".
     std::map<std::string, std::set<const void *>> records; ///< The same by name alone, of every graph; the graphs of a layer have tickets of their own.
     std::deque<Mark> marks;
+    std::deque<RouteProbe> probes;
+    std::array<DeepSeekV41RouteCounts, 2> routes; ///< By card.
     std::map<void *, std::string> last;
     std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> times; ///< Ends of stages, in the order in which they ran.
     std::map<std::string, std::vector<Gain>> gains; ///< FP32 weights by stage, in the order of their declaration.

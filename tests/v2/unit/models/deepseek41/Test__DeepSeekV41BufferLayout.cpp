@@ -168,7 +168,7 @@ TEST(DeepSeekV41BufferLayout, OnlyAGPUArenaHoldsTheExchange)
     EXPECT_EQ(resolver.custom_formulas.at("dsv41_engram_lookup_words") * 4, 64u);
 }
 
-/** @brief Times and route counts of the grids take memory only while LLAMINAR_DEEPSEEK41_GRID_RECORDS asks for them. */
+/** @brief Times of the grids take memory only while LLAMINAR_DEEPSEEK41_GRID_RECORDS asks for them. */
 TEST(DeepSeekV41BufferLayout, GridRecordsCostNothingWhenTheyAreOff)
 {
     struct Restore
@@ -184,7 +184,7 @@ TEST(DeepSeekV41BufferLayout, GridRecordsCostNothingWhenTheyAreOff)
         return resolver.custom_formulas.at("dsv41_chunk_word_count");
     };
     EXPECT_EQ(words(false), DeepSeekV41ChunkWords::kWords);
-    EXPECT_EQ(words(true), DeepSeekV41ChunkWords::routeCounts(40, 384, true, 40));
+    EXPECT_EQ(words(true), DeepSeekV41ChunkWords::times(81));
 }
 
 TEST(DeepSeekV41BufferLayout, SchemaDeclaresEveryRootOnce)

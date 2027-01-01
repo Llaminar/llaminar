@@ -175,10 +175,13 @@ struct ModelCapabilities
     bool routed_expert_ssd_storage = true;
     /** @brief Admission diagnostic for SSD-backed routed experts. */
     std::string_view routed_expert_storage_message{};
-    /** @brief Whether a routed expert may be cut into shards, and whether experts may move between participants while the model serves. */
+    /**
+     * @brief Whether a routed expert may be cut into shards, and whether experts may move between participants while the model serves.
+     * @details Observing the routes moves nothing, so a model without movement still admits `--moe-residency-maintenance observe` beside `off`.
+     */
     bool sharded_routed_experts = true, moving_routed_experts = true;
-    /** @brief Admission diagnostics for the two. */
-    std::string_view sharded_routed_experts_message{}, moving_routed_experts_message{};
+    /** @brief Admission diagnostics for the two, and for observing routes without a tier that places the experts. */
+    std::string_view sharded_routed_experts_message{}, moving_routed_experts_message{}, observed_routes_message{};
     /** @brief One resident grid per layer on the logical root card exchanges the rows of every CPU expert, for all cards; no other stage carries them. */
     bool root_grid_serves_cpu_experts = false;
     /** @brief CUDA objects this binary must contain for a given device capability. */
@@ -307,7 +310,8 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.sharded_routed_experts_message = "DeepSeek V4.1: every routed expert stays whole; remove tensor-sharded expert computation";
         caps.moving_routed_experts = false;
         caps.root_grid_serves_cpu_experts = true;
-        caps.moving_routed_experts_message = "DeepSeek V4.1: routed experts stay where they were loaded; add --moe-residency-maintenance off";
+        caps.moving_routed_experts_message = "DeepSeek V4.1: routed experts stay where they were loaded; add --moe-residency-maintenance off, or observe to count their routes";
+        caps.observed_routes_message = "DeepSeek V4.1: routes are counted for a later placement of the experts; --moe-residency-maintenance observe needs an --expert-tier";
         caps.several_requests = false;
         caps.single_request_message = "DeepSeek V4.1: one request at a time; --parallel above 1 is not implemented";
         caps.pipeline_parallel = false;

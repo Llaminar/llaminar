@@ -21,7 +21,7 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | The CUDA decode grids compute the CPU's rows | Tiny model, each of 61 rows from the CPU's own state, BF16 and Q8_0 dense weights: 59 and 60 rows agree in every stage to 1.2e-6; in the others one value falls to the other side of a rounding boundary. Release shapes: records, index scores, shortlists, mixer products, stream writes and routed experts have the CPU's bytes |
 | The grids are right on the real weights, first 10 layers | One decoded row behind 17 and 1,600 prompt tokens, every stage from the card's own input: within 2.3e-7 of FP64, no other route or shortlist entry, 2 of 655,360 attention values on another rounding step. KL to seeded runs of the reference is close to that of the CPU engine |
 | First decode step, not tuned | H100 NVL, 10 layers and head: 4.7 ms at a few hundred tokens, 5.5 ms at 1,500. Reading the 6.2 GB of weights once takes 1.6 ms |
-| The place of an expert changes no byte | One card with `cpu:0`, `cpu:1` or both: tiny model with BF16, Q8_0 and acting SwiGLU limits, 1 or 3 of 6 experts on the card; real weights, first 10 layers, 200 or 20 of 384 on the card with both sockets. Logits equal the all-on-card run. Two cards with both CPUs, 383, 200 or 20 experts per layer on the cards: real weights, first 10 layers, same result. Layers with none or all of their experts on the cards beside other layers: tiny model only. Needs `--moe-residency-maintenance off` |
+| The place of an expert changes no byte | One card with `cpu:0`, `cpu:1` or both: tiny model with BF16, Q8_0 and acting SwiGLU limits, 1 or 3 of 6 experts on the card; real weights, first 10 layers, 200 or 20 of 384 on the card with both sockets. Logits equal the all-on-card run. Two cards with both CPUs, 383, 200 or 20 experts per layer on the cards: real weights, first 10 layers, same result. Layers with none or all of their experts on the cards beside other layers: tiny model only. Needs `--moe-residency-maintenance off` or `observe` |
 | Two cards compute what one computes | Real weights, first 10 layers, all experts on the cards: every stage of 26 traced rows from the cards' own inputs within 6e-7 of FP64, no other route or shortlist entry. Everything but the partial sums has the same bytes on both cards, and another assignment of experts to cards gives the same logits. Seeded noise of 1e-7 in the engine moves the KL to the reference equally for one and two cards |
 | The complete model computes what the oracle computes | 38 rows behind prompts of 17, 2,700 and 2,880 tokens, 216 of 384 experts per layer on the cards, n-gram table mapped from the file or spread over the RAM of both nodes, with equal logits: top token equal in 35, mean KL of decoded rows 2e-3 to 6e-3. The largest KL, 0.17 in one row with a flat distribution, lies inside the spread of oracle runs with seeded noise of 1e-7. Five prompts were answered sensibly and ended by themselves |
 | Each rank holds what its plan says | Complete model, chunks of 2,048 rows: 262.7 GiB in the reading rank against 261.7 planned, 61.5 in the other one against 61.7, while loading too. The rest is the code of CUDA and NCCL for two cards. First 10 layers, 512 rows: 0.8 GiB above the plan. The 8 GiB that earlier runs held beyond it were heap copies of the dense weights; cards now read BF16 matrices and scattered experts straight from the file |
@@ -71,6 +71,21 @@ H100 NVL it is 224 with chunks of 2,048 rows and 230 to 232 with 512. A smaller 
 `--moe-routing-prior docs/v2/projects/2026-12/deepseek-v4.1-flash-1214.moe-routing-prior.json`. This file holds the mean share of every expert over 25
 texts (prose, documentation, chat and maths, 8 natural and 8 programming languages). `--moe-startup-seeding off` or leaving the file out restores
 the order by number. No placement changes a byte of the logits.
+
+**A prior from real requests.** `--moe-residency-maintenance observe` counts which experts the requests use; experts still never move, so `dynamic` is
+refused. `--moe-routing-prior-export FILE --moe-routing-prior-domain NAME` writes the counts when the process ends, and with
+`--moe-routing-prior-export-interval-seconds N` also between requests. Exports under other names add up in one file, and the next start takes it with
+`--moe-routing-prior FILE`. With `--moe-startup-seeding pooled-weighted-mixture` the order is the weighted mean of the shares in all of them.
+
+- The card that serves the experts counts in its placement table, inside the post grid. Nobody reads the counts while a request runs, and
+  the tickets to the CPUs do not count again. The other card chooses the same routes and counts nothing.
+- Prompt rows count like decoded ones, as for V4, but only rows that a layer computes: behind layer 20 these are the last rows of a prompt.
+  Counts of different layers therefore have different sums; the order inside a layer does not depend on that.
+- Without `observe` the grids have the same instructions as before. With it, a decode step on the first 10 layers takes 0.1% longer, which is
+  less than two runs differ. The counters of the card exist in both modes; each rank keeps 5 MB of sums in host memory, outside the plan.
+- First 10 layers, 3 texts, one and two cards with both CPUs: every exported count equals the number of rows whose grid chose that expert. A
+  start with the exported file ranks the experts by exactly these shares. The tool behind the shipped file rounds shares to 1e-5; its
+  file swaps 2 of 2,240 experts of nearly equal use.
 
 | Complete model, chunks of 2,048 rows, ms | By number, even | Prior, even | Prior, 298 / 150 | Prior, 384 / 64 |
 |---|---:|---:|---:|---:|
@@ -224,7 +239,7 @@ Not planned here: DSpark, image prompts, several requests per graph, ROCm. All f
 ## Open
 
 - Decode, serving card, ms per token behind 300 tokens (17.4 with the records on): pre grids 6.2, post grids 5.8, waiting for the CPU of its rank 2.8, then for
-  the other rank 1.2, for the other card 0.5, start of the forward with the vocabulary head 0.9. `LLAMINAR_DEEPSEEK41_GRID_RECORDS=1` makes the grids record
-  this and the routes of every expert; the timing test prints them. The dense products of the grids read their weights at about 2 TB/s, the n-gram
+  the other rank 1.2, for the other card 0.5, start of the forward with the vocabulary head 0.9. `LLAMINAR_DEEPSEEK41_GRID_RECORDS=1` makes the decode
+  grids record this; the timing test prints it. The dense products of the grids read their weights at about 2 TB/s, the n-gram
   projection at 2.7.
 - The CPU's bare memory bandwidth and the n-gram gather rate for a chunk of 2,048 rows are unmeasured.

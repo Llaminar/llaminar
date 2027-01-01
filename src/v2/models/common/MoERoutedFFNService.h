@@ -181,6 +181,12 @@ namespace llaminar2
          */
         bool packets_in_every_layer = false;
 
+        /**
+         * True when the grid of the card that serves a layer counts its routes under `--moe-residency-maintenance observe`. The counts stay in
+         * the placement table of that card until they are read between requests, and no ticket counts the same routes again.
+         */
+        bool grid_counts_routes = false;
+
         /// True when a shared expert branch may execute without `shared_expert_gate_inp` (e.g., DeepSeek-V4).
         bool allow_ungated_shared_expert = false;
 

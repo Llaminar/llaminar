@@ -11,6 +11,7 @@
 #include "../../../../tensors/Tensors.h"
 #include "../../../../transfer/TransferEngine.h"
 #include "../../../local_execution/graph/GraphCaptureGuard.h"
+#include "../../../moe/MoERuntimeTable.h"
 #include "../../../../utils/DebugEnv.h"
 
 #include <algorithm>
@@ -429,9 +430,6 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     const int limit = layer < m.lastKVSource() ? 0 : m.suffixInputs(layer + 1, m.contextLength);
     bindExtents(a.extents, limit, limit);
     bindTimes(a.times, 2 * layer + 1);
-    if (debugEnv().runtime_debug.deepseek41_grid_records)
-        bind(a.routeCounts, BufferId::DSV41_CHUNK_WORDS, kINT32, 1, count(m.experts), Access::ReadWrite, "route_counts",
-             DeepSeekV41ChunkWords::routeCounts(static_cast<std::size_t>(m.layers), static_cast<std::size_t>(m.experts), params_.chunk != nullptr, static_cast<std::size_t>(layer)));
     a.normEps = m.normEps;
     a.hcEps = m.hcEps;
     a.sinkhornIters = m.sinkhornIters;
@@ -451,6 +449,7 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     bind(a.routeWeights, BufferId::DSV41_FFN_OUTPUT, kFP32, rows_, count(m.expertsUsed), Access::Write, "route_weights", ffn_.routeWeights);
     borrow(operation.runtime, "expert placement");
     a.runtime = operation.runtime;
+    identify(static_cast<std::uint64_t>(a.countsRoutes = operation.countedRoutes != nullptr));
     if (params_.chunk)
     {
         bind(a.expertRows, BufferId::DSV41_SCRATCH, kFP32, count(m.experts), count(deepseek41::expertRowWords(static_cast<int>(rows_))), Access::Private, "expert_rows", scratch_.expertRows);
@@ -508,6 +507,8 @@ void DeepSeekV41GridStage::bindHostedExperts(const HostedTickets &tickets)
 
 bool DeepSeekV41GridStage::prepareGraphLaunch(IDeviceContext *context, void *stream)
 {
+    // Whoever reads the counts between two requests orders the read behind this stream.
+    if (const auto *const post = std::get_if<PostAttention>(&params_.operation); post && post->countedRoutes) post->countedRoutes->prepareDecodeHistogramProducerStream(stream);
     return (!outbound_ || outbound_->prepareGraphLaunch(context, stream)) && DeepSeekV41DeviceStage::prepareGraphLaunch(context, stream);
 }
 

@@ -417,22 +417,15 @@ TEST(CUDADeepSeekV41Slice, HoldsThePlannedHostMemory)
     if (root) runner->shutdownMPIWorkers();
 }
 
-/**
- * @brief Take the records of LLAMINAR_DEEPSEEK41_GRID_RECORDS, and with @p what print the times: the sums over a decode step and, by layer, the waits.
- * @return Rows by [decode or prefill, layer, expert]; all cards route the same rows, so these are those of the first one.
- */
-std::vector<std::uint32_t> reportGridRecords(IOrchestrationRunner &runner, const char *what)
+/** @brief Take the times of LLAMINAR_DEEPSEEK41_GRID_RECORDS, and with @p what print them: the sums over a decode step and, by layer, the waits. */
+void reportGridRecords(IOrchestrationRunner &runner, const char *what)
 {
     using Times = deepseek41::GridTimes;
     static constexpr const char *kPre[]{"streams", "n-gram project", "n-gram write", "read", "project read", "normalize", "project query", "rotate", "score", "select", "logits", "softmax", "values", "finish heads", "output down", "output up", "send"},
         *kPost[]{"write attention", "read", "route", "dispatch", "send to CPUs", "order", "gate up", "down", "collect from CPUs", "send"};
-    std::vector<std::uint32_t> routes;
     for (int card = 0; card < 2; ++card)
     {
-        auto all = DeviceGraphOrchestratorModelStateTestAccess::takeGridRecords(runner, card, deepseek41::ReleaseGeometry::experts);
-        const auto &records = all.times;
-        if (!card) routes = std::move(all.routes);
-        else if (!records.empty() && all.routes != routes) throw std::runtime_error("the cards chose different routes");
+        const auto records = DeviceGraphOrchestratorModelStateTestAccess::takeGridRecords(runner, card);
         if (!what || records.empty()) continue;
         const auto forwards = static_cast<double>(records[0][Times::kForwards]);
         if (forwards == 0) throw std::runtime_error("no timed decode grid has run");
@@ -467,7 +460,93 @@ std::vector<std::uint32_t> reportGridRecords(IOrchestrationRunner &runner, const
         }
         std::cout << std::endl;
     }
-    return routes;
+}
+
+/** @brief Texts by name from DEEPSEEK41_TEXTS; with DEEPSEEK41_TEXT only the named one. */
+std::map<std::string, std::vector<std::int32_t>> namedTexts()
+{
+    std::map<std::string, std::vector<std::int32_t>> texts;
+    const char *const file = std::getenv("DEEPSEEK41_TEXTS"), *const only = std::getenv("DEEPSEEK41_TEXT");
+    if (!file) return texts;
+    nlohmann::json all;
+    std::ifstream(file) >> all;
+    for (const auto &[name, ids] : all.items())
+        if (!only || name == only) texts[name] = ids.get<std::vector<std::int32_t>>();
+    return texts;
+}
+/** @brief Compute a text, three quarters as a prompt and the rest, at most 400 tokens, as decoded ones. */
+void computeText(IOrchestrationRunner &runner, const std::vector<std::int32_t> &tokens, int vocab)
+{
+    const auto split = tokens.begin() + static_cast<std::ptrdiff_t>(tokens.size() - std::min<std::size_t>(tokens.size() / 4, 400));
+    prefill(runner, {tokens.begin(), split});
+    for (auto token = split; token != tokens.end(); ++token) feed(runner, *token);
+    (void)logitsOf(runner, vocab);
+}
+/** @brief Routes of a text as tools/mk_prior.py reads them. */
+nlohmann::json routesAsJson(const DeepSeekV41RouteCounts &counts) { return {{"decode", counts[0]}, {"prefill", counts[1]}}; }
+
+/**
+ * @brief The routes that `--moe-residency-maintenance observe` counts are those that the grids chose, for the texts of DEEPSEEK41_TEXTS.
+ * @details Writes the chosen routes to routing.json, from the trace and not from the counters, the logits behind every text to texts.f32, and the
+ * experts of every card to placement.txt. With --moe-routing-prior-export in DEEPSEEK41_PLACEMENT the runner writes its prior at the end.
+ */
+TEST(CUDADeepSeekV41Slice, DISABLED_CountsItsRoutes)
+{
+    const Workload work;
+    if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
+    constexpr std::size_t kExperts = deepseek41::ReleaseGeometry::experts;
+    DeepSeekV41LaunchTrace trace(work.layers, DeepSeekV41LaunchTrace::Keep::Routes);
+    const auto runner = makeRunner(work.model, 8704, prefillGraphBucketSizes(work.chunk));
+    if (servedOtherRank(*runner)) return;
+    const auto texts = namedTexts();
+    ASSERT_FALSE(texts.empty());
+    nlohmann::json routing;
+    std::ofstream logits(work.directory / "texts.f32", std::ios::binary);
+    bool observes = false;
+    for (const auto &[name, tokens] : texts)
+    {
+        // The trace does not know the first content of a buffer, so every text runs twice.
+        computeText(*runner, tokens, work.vocab);
+        (void)Access::takeRoutes(*runner);
+        for (const int card : {0, 1}) (void)trace.takeRoutes(card, kExperts);
+        computeText(*runner, tokens, work.vocab);
+        append(logits, logitsOf(*runner, work.vocab));
+        const auto counted = Access::takeRoutes(*runner), chosen = trace.takeRoutes(0, kExperts);
+        observes |= !counted[0].empty();
+        if (observes) EXPECT_EQ(counted, chosen) << name;
+        std::uint64_t rows = 0;
+        for (const auto count : chosen[1][0]) rows += count;
+        std::cout << name << ": " << tokens.size() << " tokens, " << rows / 6 << " prompt rows in layer 0, " << (observes ? "counted" : "not counted") << std::endl;
+        routing[name] = routesAsJson(chosen);
+    }
+    std::ofstream(work.directory / "routing.json") << routing;
+    if (observes)
+    {
+        // For the prior of this run: each text once.
+        for (const auto &[name, tokens] : texts) computeText(*runner, tokens, work.vocab);
+    }
+    runner->shutdown();
+}
+/** @brief Write which experts every card holds, by layer, for a comparison of two priors. */
+TEST(CUDADeepSeekV41Slice, DISABLED_WritesItsPlacement)
+{
+    const Workload work;
+    if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
+    DeepSeekV41LaunchTrace trace(work.layers, DeepSeekV41LaunchTrace::Keep::Gains);
+    const auto runner = makeRunner(work.model, 2048, prefillGraphBucketSizes(work.chunk));
+    if (servedOtherRank(*runner)) return;
+    prefill(*runner, work.longPrompt(300));
+    std::ofstream logits(work.directory / "placement.f32", std::ios::binary);
+    append(logits, logitsOf(*runner, work.vocab));
+    std::ofstream out(work.directory / "placement.txt");
+    for (int layer = 0; layer < work.layers; ++layer)
+        for (const int card : {0, 1})
+        {
+            out << "layer " << layer << " card " << card << ":";
+            for (const int expert : trace.expertsOn(card, layer)) out << " " << expert;
+            out << "\n";
+        }
+    runner->shutdown();
 }
 
 /** @brief Wall time without any observer: prompts by length, and decode steps behind them. */
@@ -490,16 +569,6 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
     (void)logitsOf(*runner, work.vocab);
     const auto decoded = work.longPrompt(static_cast<std::size_t>(decodes));
     const bool records = debugEnv().runtime_debug.deepseek41_grid_records;
-    nlohmann::json routing;
-    const auto keepRoutes = [&](const std::string &name, const char *phase, const std::vector<std::uint32_t> &counts) {
-        constexpr std::size_t kExperts = deepseek41::ReleaseGeometry::experts;
-        const auto layers = counts.size() / 2 / kExperts;
-        for (std::size_t layer = 0; layer < layers; ++layer)
-        {
-            const auto from = counts.begin() + static_cast<std::ptrdiff_t>(((phase[0] == 'p' ? layers : 0) + layer) * kExperts);
-            routing[name][phase].push_back(std::vector<std::uint32_t>(from, from + kExperts));
-        }
-    };
     const auto measure = [&](const std::string &name, const std::vector<std::int32_t> &tokens, int repeats) {
         std::vector<double> times;
         for (int repeat = 0; repeat < repeats; ++repeat)
@@ -530,26 +599,15 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
     };
     for (const std::size_t rows : {16u, 300u, 1399u, 1600u, 8000u, 32000u})
         if (rows <= limit) measure(std::to_string(rows), work.longPrompt(rows), rows > 8000 ? 3 : 7);
-    // Other texts: one prompt that mixes them, and with records the routes of each, three quarters as a prompt and the rest as decoded tokens.
-    if (const char *const file = std::getenv("DEEPSEEK41_TEXTS"))
+    // Other texts: one prompt that mixes them, and under `--moe-residency-maintenance observe` the routes of each.
+    nlohmann::json routing;
+    for (const auto &[name, tokens] : namedTexts())
     {
-        nlohmann::json texts;
-        std::ifstream(file) >> texts;
-        for (const auto &[name, ids] : texts.items())
-        {
-            const auto tokens = ids.get<std::vector<std::int32_t>>();
-            if (name.starts_with("varied")) measure(name, tokens, 7);
-            if (!records || name.starts_with("varied")) continue;
-            reportGridRecords(*runner, nullptr);
-            const auto split = tokens.begin() + static_cast<std::ptrdiff_t>(tokens.size() - std::min<std::size_t>(tokens.size() / 4, 400));
-            prefill(*runner, {tokens.begin(), split});
-            (void)logitsOf(*runner, work.vocab);
-            keepRoutes(name, "prefill", reportGridRecords(*runner, nullptr));
-            for (auto token = split; token != tokens.end(); ++token) feed(*runner, *token);
-            (void)logitsOf(*runner, work.vocab);
-            keepRoutes(name, "decode", reportGridRecords(*runner, nullptr));
-        }
-        if (records) std::ofstream(work.directory / "routing.json") << routing;
+        if (name.starts_with("varied")) { measure(name, tokens, 7); continue; }
+        if (Access::takeRoutes(*runner)[0].empty()) continue;
+        computeText(*runner, tokens, work.vocab);
+        routing[name] = routesAsJson(Access::takeRoutes(*runner));
     }
+    if (!routing.empty()) std::ofstream(work.directory / "routing.json") << routing;
     runner->shutdownMPIWorkers();
 }

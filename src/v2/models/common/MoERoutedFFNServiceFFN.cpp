@@ -756,7 +756,9 @@ namespace llaminar2
                       ? MoERuntimeHistogramWorkload::GroupedMainVerifier
                       : MoERuntimeHistogramWorkload::NonDecode;
         const MoERuntimeHistogramProducerRole runtime_histogram_producer_role =
-            selectMoERuntimeHistogramProducerRole(
+            policy_.grid_counts_routes && register_runtime_histogram_for_decode
+                ? MoERuntimeHistogramProducerRole::ProductionDecode // Its prompt grids count into the same table.
+                : selectMoERuntimeHistogramProducerRole(
                 runtime_histogram_workload,
                 register_runtime_histogram_for_decode);
         const auto has_static_full_local_expert_ownership = [&]()

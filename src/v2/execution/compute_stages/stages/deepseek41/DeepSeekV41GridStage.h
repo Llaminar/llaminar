@@ -27,6 +27,7 @@ namespace llaminar2
 {
 class CapturedDeviceStorageLease;
 class ILocalTPContext;
+class IMoERuntimeTable;
 
 /** @brief What the stages of one prompt chunk graph share: the device words that describe the chunk, and the sizes of their launches. */
 class DeepSeekV41ChunkGraph
@@ -145,6 +146,7 @@ public:
         DeepSeekV41PreparedMatrix router, sharedGate, sharedUp, sharedDown;
         const TensorBase *routerBias = nullptr;
         DeviceMoELayerRuntime *runtime = nullptr; ///< Placement table of the layer; it names the matrices on this card.
+        IMoERuntimeTable *countedRoutes = nullptr; ///< Owner of this table when the grid counts its routes there, else null.
         std::optional<HostedTickets> hosted;      ///< Set when a CPU of this rank holds experts of the layer.
         std::vector<ExpertLane> lanes;            ///< One for every other rank whose CPU holds experts.
     };

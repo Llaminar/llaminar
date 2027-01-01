@@ -210,6 +210,11 @@ TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherReques
     };
     EXPECT_EQ(tiers("cuda:0", "cpu:0", still), "");
     EXPECT_EQ(tiers("cuda:0", "cpu:0", {}), caps.moving_routed_experts_message);
+    EXPECT_EQ(tiers("cuda:0", "cpu:0", {"--moe-residency-maintenance", "dynamic"}), caps.moving_routed_experts_message);
+    const std::vector<std::string> observe{"--moe-residency-maintenance", "observe"};
+    EXPECT_EQ(tiers("cuda:0", "cpu:0", observe), "") << "observing routes moves no expert";
+    EXPECT_EQ(tiers("cuda:0,cuda:1", "cpu:0", observe), "");
+    EXPECT_EQ(verdict({"--device", "cuda:0", "--moe-residency-maintenance", "observe"}), caps.observed_routes_message);
     EXPECT_EQ(tiers("cuda:0", "cpu:0;expert_compute=tensor-sharded", still), caps.sharded_routed_experts_message);
     EXPECT_EQ(tiers("cuda:0,cuda:1", "cpu:0", still), "");
     EXPECT_EQ(verdict({"--expert-tier", "cards=cuda:0,cuda:1;priority=0", "--moe-residency-maintenance", "off"}), "");

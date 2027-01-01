@@ -677,7 +677,7 @@ namespace llaminar2
                         core_.config().moe.expert_overlay_residency_authority;
                     dispatch_params.cpu_current_batch_llep_state =
                         cpu_llep_state;
-                    if (dispatch_ticket_storage && core_.config().moe.decode_histogram &&
+                    if (dispatch_ticket_storage && core_.config().moe.decode_histogram && !policy_.grid_counts_routes &&
                         (!mapped_intermediate_shards ||
                          core_.config().moe.rebalance_config.mode != MoERebalanceRuntimeMode::Off))
                     {

@@ -161,6 +161,7 @@ MoERoutedModelPolicy DeepSeekV41Graph::makeMoEPolicy()
     policy.hosted_dispatch_topology_for_forward = [this](DeviceId device) { return declaresWorkspaceOnly() ? std::nullopt : hostedExperts(device); };
     policy.allow_ungated_shared_expert = true;
     policy.packets_in_every_layer = true;
+    policy.grid_counts_routes = true;
     policy.configure_router = [this](MoERoutingStage::Params &route, int, const LayerWeights &layer) {
         route.scoring_function = MoERouterScoringPolicy::Function::SqrtSoftplus;
         route.scoring_route_scale = core_.config().deepseek_v41->routeScale;
@@ -269,6 +270,12 @@ bool DeepSeekV41Graph::servesExperts() const
 {
     const auto &c = core_.config();
     return !denseShare() || c.tp_device_idx == std::max(0, c.moe.routed_expert_plan->continuation_domain_spec.logical_root_participant);
+}
+
+bool DeepSeekV41Graph::countsRoutes() const
+{
+    const auto &moe = core_.config().moe;
+    return moe.rebalance_config.mode == MoERebalanceRuntimeMode::Observe && moe.decode_histogram && servesExperts();
 }
 
 void DeepSeekV41Graph::followTickets(const ComputeGraph &declared, ComputeGraph &graph, const std::string &grid)
@@ -463,17 +470,18 @@ ComputeGraph DeepSeekV41Graph::buildFFNGraph(const LayerWeights &layer, Activati
     {
         // The shared service publishes the layer's placement table and its tickets with other participants; the grid replaces its GPU stages.
         auto declared = moe_.buildFFNGraph(layer, buffers, layer_idx, seq_len, batch_size, device, stream, sequence_lengths_device, positions_device);
-        DeviceMoELayerRuntime *placement = nullptr;
+        IMoERuntimeTable *table = nullptr;
         for (const auto &node : declared.getExecutionOrder())
             if (const auto *experts = dynamic_cast<const MoEExpertComputeStage *>(declared.getNode(node)->stage.get()); experts && experts->declaration().moe_runtime_table)
-                placement = experts->declaration().moe_runtime_table->deviceLayerState(layer_idx);
+                table = experts->declaration().moe_runtime_table;
+        auto *const placement = table ? table->deviceLayerState(layer_idx) : nullptr;
         if (!placement) throw std::invalid_argument("DeepSeek-V4.1 layer " + std::to_string(layer_idx) + " has no expert placement table on its card");
         const auto bindings = core_.layerWeightBindingsForGraph(layer_idx);
         DeepSeekV41GridStage::PostAttention post{
             .layer = layer_idx, .norm = layer.ffn_norm, .mixer = preparedWeights(core_, layer_idx, device).hc_ffn,
             .router = preparedMatrix(core_, bindings.moe_gate, device), .sharedGate = preparedMatrix(core_, bindings.shared_expert_gate, device),
             .sharedUp = preparedMatrix(core_, bindings.shared_expert_up, device), .sharedDown = preparedMatrix(core_, bindings.shared_expert_down, device),
-            .routerBias = layer.deepseek_v41.router_bias, .runtime = placement};
+            .routerBias = layer.deepseek_v41.router_bias, .runtime = placement, .countedRoutes = countsRoutes() ? table : nullptr};
         ComputeGraph graph;
         if (!declaresWorkspaceOnly() && servesCPUs(declared) && servesExperts()) graph = contractServedLayer(std::move(declared), std::move(post), device);
         else

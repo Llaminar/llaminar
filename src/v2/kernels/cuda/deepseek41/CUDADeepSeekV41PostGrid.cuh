@@ -259,14 +259,29 @@ __device__ __forceinline__ void noteLaneArrival(const PostGridArguments &a)
     record[GridTimes::kCollectFrom] = settled ? 0 : from;
 }
 
+/**
+ * @brief What a post grid notes beside its work.
+ * @details Without anything it has the code of a build without notes. Routes: how many rows took each expert. Times: the clock of a decode
+ * grid, and the routes too when they are asked for.
+ */
+enum class PostNotes { None, Routes, Times };
+/** @brief Count the route of this thread, one of the first G::routes of the block that has selected the routes of @p row. Decode and prefill are counted apart. */
+template <class G, bool Chunk> __device__ __forceinline__ void countRoute(const PostGridArguments &a, int row)
+{
+    auto &table = *reinterpret_cast<DeviceMoELayerRuntimeView *>(a.runtime);
+    if (threadIdx.x >= static_cast<unsigned>(G::routes) || !runtime_histogram_admits_rows(table)) return;
+    auto *const counts = runtime_selected_histogram(table, static_cast<std::uint32_t>(Chunk ? moe_runtime_abi::HistogramSource::Prefill : moe_runtime_abi::HistogramSource::Decode));
+    atomicAdd(reinterpret_cast<unsigned long long *>(counts + static_cast<int>(atRow(a.routeIds, row, G::routes)[threadIdx.x])), 1ull);
+}
+
 /** @brief Tiles that one row has for itself in the widest wave of a post grid. */
 template <class G> inline constexpr int kPostRowTiles = G::routes * G::expertWidth / 32 > G::routes * G::hidden / 32 ? G::routes * G::expertWidth / 32 : G::routes * G::hidden / 32;
-template <class G, bool Chunk, bool Records> __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PostGrid(const __grid_constant__ PostGridImage image)
+template <class G, bool Chunk, PostNotes Notes> __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PostGrid(const __grid_constant__ PostGridImage image)
 {
     const PostGridArguments &a = image.a;
     auto &scratch = gridScratch<PostScratch<G, Chunk>>();
     auto grid = cooperative_groups::this_grid();
-    constexpr bool Timed = Records && !Chunk;
+    constexpr bool Timed = Notes == PostNotes::Times;
     const GridClock<Timed> clock{a.times};
     clock.begin();
     // The CPU serves the tickets of all layers in order, so one block sends and collects an empty one for a layer that computes nothing.
@@ -320,8 +335,9 @@ template <class G, bool Chunk, bool Records> __global__ __launch_bounds__(kThrea
         case PostWave::Dispatch:
             forRowTiles(rows, 1, [&](int row, int) {
                 dispatchTile<G, Chunk>(a, row, scratch);
-                if constexpr (Records)
-                    if (threadIdx.x < static_cast<unsigned>(G::routes)) atomicAdd(a.routeCounts + static_cast<int>(atRow(a.routeIds, row, G::routes)[threadIdx.x]), 1u);
+                if constexpr (Notes == PostNotes::Routes) countRoute<G, Chunk>(a, row);
+                if constexpr (Timed)
+                    if (a.countsRoutes) countRoute<G, Chunk>(a, row);
             });
             forRowTiles(rows, (a.sharedWidth + static_cast<int>(kThreads) - 1) / static_cast<int>(kThreads), [&](int row, int tile) {
                 const int c = tile * static_cast<int>(kThreads) + static_cast<int>(freshThread());
