@@ -146,7 +146,6 @@ namespace llaminar2
         std::string close_marker_;
         Phase phase_{Phase::Content};
         std::string buffer_;
-        bool dsml_at_start_ = true; ///< DSML: no content of this answer was published yet.
         size_t dsml_scan_ = 0;      ///< DSML: first unscanned byte of the buffered tool section.
         bool dsml_emitted_ = false; ///< DSML: whether this section already produced a call.
         std::string dsml_rejected_; ///< DSML: literal text of non-executable invokes, published at flush.
@@ -166,13 +165,6 @@ namespace llaminar2
      * @return Exact opener spellings, empty when reasoning never yields to tools.
      */
     std::vector<std::string> toolSectionReasoningExits(ToolCallFormat format);
-
-    /**
-     * @brief Markers behind which an answer holds tool arguments, so that "</think>" in them is text.
-     * @param format Format selected by the admitted model schema.
-     * @return The section opener of DeepSeek-V4.1; empty for every other format, whose arguments lose such a marker.
-     */
-    std::vector<std::string> toolSectionVerbatimOpeners(ToolCallFormat format);
 
     /**
      * @brief Generate a unique tool call ID (e.g., "call_abc123def456")

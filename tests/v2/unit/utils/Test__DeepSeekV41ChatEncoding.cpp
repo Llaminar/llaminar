@@ -200,8 +200,7 @@ TEST(Test__DeepSeekV41ChatEncoding, QuotedTagsAreContent)
         const auto text = lead + kOpen + invoke("rm", param("path", "/", "true")) + kClose + "\n```";
         EXPECT_EQ(summary(parse(text)), "content: " + text);
     }
-    // Without a preceding byte the reasoning splitter may have removed the blank line.
-    EXPECT_EQ(summary(parse(kOpen + invoke("f") + kClose)), "content: \ncall: [] f {}");
+    EXPECT_EQ(summary(parse(kOpen + invoke("f") + kClose)), "content: " + kOpen + invoke("f") + kClose);
 }
 
 /** @test The section ends the turn: what follows is neither content nor a call. */

@@ -829,9 +829,8 @@ namespace llaminar2
     // V4.1 grammar (encoding/encoding.py of the model repository, parse_tool_calls): a space precedes every
     // tag name, "<｜DSML｜ calls>", "<｜DSML｜ invoke name=..>", "<｜DSML｜ parameter name=.. string=..>".
     //
-    // - The section opens at "\n\n<｜DSML｜ calls>". Only as the first bytes of an answer it may come without the
-    //   blank line, because the reasoning splitter removes blank text behind "</think>". Anywhere else, for
-    //   example in a code fence, the tags are text that the model quotes.
+    // - The section opens at "\n\n<｜DSML｜ calls>". Without the blank line, for example in a code fence, the tags are
+    //   text that the model quotes.
     // - Parameters are read one after the other, so a value may contain every tag but the one that closes it.
     // - A missing string attribute, a repeated name, text between parameters, a value that is not JSON where
     //   string="false" says so, and a missing close tag reject the invoke, as the official parser does.
@@ -858,7 +857,6 @@ namespace llaminar2
             std::string invoke_prefix; ///< Up to the function name.
             std::string invoke_end, section_end, param_start, param_close;
             std::vector<std::string> openers;         ///< Section openers; those with the separator start earlier and so win ties.
-            std::vector<std::string> leading_openers; ///< Openers that count as the first bytes of an answer only.
             std::vector<std::string> reasoning_exits; ///< Openers that end an unclosed reasoning.
         };
 
@@ -871,7 +869,7 @@ namespace llaminar2
                     .section_end = "</" + kDsml + section + ">",
                     .param_start = "<" + kDsml + parameter,
                     .param_close = "</" + kDsml + parameter + ">",
-                    .openers = {}, .leading_openers = {}, .reasoning_exits = {}};
+                    .openers = {}, .reasoning_exits = {}};
         }
 
         const DsmlDialect kDsmlV4 = [] {
@@ -889,7 +887,6 @@ namespace llaminar2
         const DsmlDialect kDsmlV41 = [] {
             auto d = dsmlDialect(DsmlGrammar::Official, " calls", " invoke", " parameter");
             d.openers = {"\n\n<" + kDsml + " calls>"};
-            d.leading_openers = {"<" + kDsml + " calls>"};
             return d;
         }();
 
@@ -901,26 +898,19 @@ namespace llaminar2
                                                                  : nullptr;
         }
 
-        /** @param at_start Whether @p text begins with the first byte of the answer. */
-        size_t findDsmlSection(const DsmlDialect &dialect, const std::string &text, bool at_start)
+        size_t findDsmlSection(const DsmlDialect &dialect, const std::string &text)
         {
             size_t best = std::string::npos;
             for (const auto &opener : dialect.openers)
                 best = std::min(best, text.find(opener));
-            if (at_start)
-                for (const auto &opener : dialect.leading_openers)
-                    if (text.starts_with(opener)) best = 0;
             return best;
         }
 
-        size_t dsmlPartialOpenerLength(const DsmlDialect &dialect, const std::string &text, bool at_start)
+        size_t dsmlPartialOpenerLength(const DsmlDialect &dialect, const std::string &text)
         {
             size_t held = 0;
             for (const auto &opener : dialect.openers)
                 held = std::max(held, partialMarkerSuffixLength(text, opener));
-            if (at_start)
-                for (const auto &opener : dialect.leading_openers)
-                    if (opener.starts_with(text)) held = text.size();
             return held;
         }
 
@@ -1168,13 +1158,12 @@ namespace llaminar2
         std::vector<Event> events;
         if (phase_ == Phase::Content)
         {
-            const size_t section = findDsmlSection(dialect, buffer_, dsml_at_start_);
+            const size_t section = findDsmlSection(dialect, buffer_);
             if (section == std::string::npos)
             {
-                const size_t held = terminal ? 0u : dsmlPartialOpenerLength(dialect, buffer_, dsml_at_start_);
+                const size_t held = terminal ? 0u : dsmlPartialOpenerLength(dialect, buffer_);
                 if (buffer_.size() > held)
                 {
-                    dsml_at_start_ = false;
                     events.push_back(Event::contentEvent(buffer_.substr(0, buffer_.size() - held)));
                     buffer_.erase(0, buffer_.size() - held);
                 }
@@ -1816,11 +1805,6 @@ namespace llaminar2
             return {"[TOOL_CALLS]"};
         const auto *dialect = dsmlDialectOf(format);
         return dialect ? dialect->reasoning_exits : std::vector<std::string>{};
-    }
-
-    std::vector<std::string> toolSectionVerbatimOpeners(ToolCallFormat format)
-    {
-        return format == ToolCallFormat::DEEPSEEK_V41_DSML ? kDsmlV41.leading_openers : std::vector<std::string>{};
     }
 
     std::string generateToolCallId()

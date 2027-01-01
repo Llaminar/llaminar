@@ -186,8 +186,11 @@ Authority: `encoding/encoding.py` of the model repository. Golden texts: `script
   arguments that are no JSON object make it fail. The encoder also tells the tokenizer which control tokens it wrote, so `</think>` or
   `<｜DSML｜` in a file or a tool result stays text. 64 golden prompts have the official bytes and, with the real vocabulary, the official token IDs.
 - **Tool calls** are read by the DSML state machine of V4 with another dialect: tag names begin with a space, the section is `<｜DSML｜ calls>`, and the
-  grammar is as strict as the official parser. A section opens behind a blank line or at the start of the answer only. A rejected call
-  goes back to the model with the error, at most twice, before the client sees anything.
+  grammar is as strict as the official parser. A section opens behind a blank line only. A rejected call goes back to the model with the
+  error, at most twice, before the client sees anything.
+- **Only the token `</think>` ends the reasoning.** The model writes the same spelling with ordinary tokens when it quotes a file, and the
+  server then keeps it as text. The tags of a tool call are still recognized by their text: a section that the model only repeats
+  behind a blank line is taken for a call.
 - `reasoning_effort` takes the OpenAI names or a number from 1 to 100. `minimal` and `low` mean 50, `medium`, `high` and `xhigh` 75, `max` 100, `none` turns
   thinking off.
 - `developer` counts as `system`, its older name. Tools may have a `namespace`; the response then carries it beside `function`.

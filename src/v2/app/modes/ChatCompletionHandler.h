@@ -218,16 +218,21 @@ namespace llaminar2
          *        (e.g. Mistral V15 "[THINK]"). When non-empty, reasoning starts
          *        only if the response begins with @p start_tag; otherwise output
          *        goes directly to content without buffering into reasoning.
-         * @param verbatim_openers Markers in the answer behind which no closing marker is
-         *        structure: a tool argument may hold "</think>" as text (DeepSeek-V4.1).
          */
         explicit StreamingThinkSplitter(const std::string &end_tag,
                                         std::vector<std::string> reasoning_exits = {},
-                                        std::string start_tag = {},
-                                        std::vector<std::string> verbatim_openers = {});
+                                        std::string start_tag = {});
 
         /// Construct a no-op splitter (no thinking support)
         StreamingThinkSplitter();
+
+        /**
+         * @brief Start the reasoning phase of a model whose closing marker is known by its token.
+         * @details Such a model writes the same spelling as ordinary text when it quotes it, for example from a file. Only
+         * closeReasoning() ends the reasoning, and no byte of either field is removed.
+         * @param end_tag Spelling of the closing token.
+         */
+        static StreamingThinkSplitter closedByToken(const std::string &end_tag);
 
         /// Process a token's text. Returns the field name ("reasoning_content" or "content")
         /// and the text to emit. May return empty text if buffering a partial tag match.
@@ -238,6 +243,9 @@ namespace llaminar2
         };
         /** @brief Consume one tokenizer piece, retaining a possible partial marker. */
         SplitResult process(const std::string &token_text);
+
+        /** @brief Consume the closing token. Behind the reasoning it is text. Only for closedByToken(). */
+        SplitResult closeReasoning();
 
         /// Flush any buffered partial tag match (call at end of generation)
         SplitResult flush();
@@ -254,7 +262,6 @@ namespace llaminar2
             Reasoning,      ///< Before the first complete close marker.
             AwaitingAnswer, ///< Closed reasoning, but no visible answer yet.
             Content,        ///< Answer text has begun (or reasoning is disabled).
-            Verbatim,       ///< A verbatim opener has passed; every byte is answer text.
         };
 
         /**
@@ -267,7 +274,7 @@ namespace llaminar2
         std::string start_tag_;
         std::string end_tag_;
         std::vector<std::string> reasoning_exits_; ///< Content-opening markers accepted while reasoning.
-        std::vector<std::string> verbatim_openers_; ///< Answer markers behind which nothing is structure.
+        bool closed_by_token_ = false; ///< The spelling of end_tag_ has no meaning.
         Phase phase_{Phase::Reasoning}; ///< Single authority for output transitions.
         std::string buffer_;     ///< Buffer for partial end-tag matches
     };

@@ -495,6 +495,21 @@ namespace llaminar2
             return prefix.enabled && !prefix.bypassed ? prefix.matched_tokens : 0;
         }
 
+        /**
+         * @brief The token that closes the reasoning, for a model that tells it from its spelling.
+         * @return Nothing for a model whose closing marker is recognized in the text.
+         * @throws std::runtime_error When the vocabulary spells the marker with several tokens.
+         */
+        std::optional<int32_t> reasoningCloseToken(const ITokenizer &tokenizer, const ChatTemplate &chat_template)
+        {
+            if (chat_template.type() != ChatTemplateType::DEEPSEEK_V41)
+                return std::nullopt;
+            const auto tokens = tokenizer.encode(chat_template.thinkingEndTag(), /*add_bos=*/false, /*add_eos=*/false);
+            if (tokens.size() != 1)
+                throw std::runtime_error("The vocabulary has no token " + chat_template.thinkingEndTag() + ", which closes the reasoning of this model");
+            return tokens.front();
+        }
+
         /** @brief Whether this request may turn native markers into executable calls. */
         bool toolCallParsingEnabled(const ChatCompletionRequest &request)
         {
@@ -537,12 +552,10 @@ namespace llaminar2
 
     StreamingThinkSplitter::StreamingThinkSplitter(const std::string &end_tag,
                                                    std::vector<std::string> reasoning_exits,
-                                                   std::string start_tag,
-                                                   std::vector<std::string> verbatim_openers)
+                                                   std::string start_tag)
         : start_tag_(std::move(start_tag)),
           end_tag_(end_tag),
           reasoning_exits_(std::move(reasoning_exits)),
-          verbatim_openers_(std::move(verbatim_openers)),
           phase_(end_tag.empty() ? Phase::Content : (start_tag_.empty() ? Phase::Reasoning : Phase::PreThink))
     {
     }
@@ -552,10 +565,27 @@ namespace llaminar2
     {
     }
 
+    StreamingThinkSplitter StreamingThinkSplitter::closedByToken(const std::string &end_tag)
+    {
+        StreamingThinkSplitter splitter(end_tag);
+        splitter.closed_by_token_ = true;
+        return splitter;
+    }
+
+    StreamingThinkSplitter::SplitResult StreamingThinkSplitter::closeReasoning()
+    {
+        if (phase_ != Phase::Reasoning)
+            return {"content", end_tag_};
+        phase_ = Phase::Content;
+        return {"content", ""};
+    }
+
     StreamingThinkSplitter::SplitResult StreamingThinkSplitter::process(const std::string &token_text)
     {
         if (end_tag_.empty())
             return {"content", token_text};
+        if (closed_by_token_)
+            return {inThinking() ? "reasoning_content" : "content", token_text};
         buffer_ += token_text;
         if (phase_ == Phase::PreThink)
         {
@@ -628,24 +658,12 @@ namespace llaminar2
         size_t cursor = 0;
         while (cursor < buffer_.size())
         {
-            if (phase_ == Phase::Verbatim)
-            {
-                content.append(buffer_, cursor);
-                cursor = buffer_.size();
-                break;
-            }
             if (phase_ == Phase::AwaitingAnswer)
             {
                 const size_t first = buffer_.find_first_not_of(" \t\n\r", cursor);
                 cursor = first == std::string::npos ? buffer_.size() : first;
             }
             const size_t marker = buffer_.find(end_tag_, cursor);
-            if (std::any_of(verbatim_openers_.begin(), verbatim_openers_.end(),
-                            [&](const auto &opener) { return buffer_.find(opener, cursor) < marker; }))
-            {
-                phase_ = Phase::Verbatim;
-                continue;
-            }
             if (marker != std::string::npos)
             {
                 if (marker > cursor)
@@ -659,11 +677,8 @@ namespace llaminar2
 
             // Retain only a possible delimiter prefix across tokenizer pieces.
             // End-of-input flush preserves an incomplete literal fragment.
-            size_t held = terminal ? 0u : partialMarkerSuffixLength(buffer_, end_tag_);
-            if (!terminal)
-                for (const auto &opener : verbatim_openers_)
-                    held = std::max(held, partialMarkerSuffixLength(buffer_, opener));
-            held = std::min(held, buffer_.size() - cursor);
+            const size_t held = terminal ? 0u : std::min(
+                buffer_.size() - cursor, partialMarkerSuffixLength(buffer_, end_tag_));
             const size_t end = buffer_.size() - held;
             if (end > cursor)
             {
@@ -1817,12 +1832,14 @@ namespace llaminar2
 
         std::string thinking_start_tag;
         std::string thinking_end_tag;
+        std::optional<int32_t> close_token;
         if (thinkingEnabled(request) && tokenizer_.hasChatTemplate())
         {
             const auto &chat_template = tokenizer_.getChatTemplate();
             if (chat_template.isThinkingModel())
             {
                 thinking_end_tag = chat_template.thinkingEndTag();
+                close_token = reasoningCloseToken(tokenizer_, chat_template);
                 if (chat_template.type() == ChatTemplateType::MISTRAL_V15)
                     thinking_start_tag = chat_template.thinkingStartTag();
             }
@@ -1885,11 +1902,10 @@ namespace llaminar2
             attempt_completion_tokens = 0;
             finish_reason = "length";
 
-            StreamingThinkSplitter splitter(
+            auto splitter = close_token ? StreamingThinkSplitter::closedByToken(thinking_end_tag) : StreamingThinkSplitter(
                 thinking_end_tag,
                 tools_enabled ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
-                thinking_start_tag,
-                tools_enabled ? toolSectionVerbatimOpeners(tool_format) : std::vector<std::string>{});
+                thinking_start_tag);
             const auto append_output = [&](const StreamingThinkSplitter::SplitResult &part)
             {
                 (part.field == "reasoning_content" ? reasoning_content : content) += part.text;
@@ -2041,8 +2057,7 @@ namespace llaminar2
 
                     attempt_completion_tokens++;
                     total_completion_tokens++;
-                    const auto part = splitter.process(token_text);
-                    append_output(part);
+                    append_output(next_token == close_token ? splitter.closeReasoning() : splitter.process(token_text));
                     if (thinking_budget_active && !thinking_end_tag.empty() &&
                         !splitter.inThinking())
                     {
@@ -2315,12 +2330,14 @@ namespace llaminar2
         bool use_think_split = thinkingEnabled(request) && tokenizer_.hasChatTemplate();
         std::string thinking_start_tag;
         std::string thinking_end_tag;
+        std::optional<int32_t> close_token;
         if (use_think_split)
         {
             const auto &chat_template = tokenizer_.getChatTemplate();
             if (chat_template.isThinkingModel())
             {
                 thinking_end_tag = chat_template.thinkingEndTag();
+                close_token = reasoningCloseToken(tokenizer_, chat_template);
                 if (chat_template.type() == ChatTemplateType::MISTRAL_V15)
                     thinking_start_tag = chat_template.thinkingStartTag();
             }
@@ -2388,11 +2405,10 @@ namespace llaminar2
             StreamingThinkSplitter splitter;
             if (use_think_split)
             {
-                splitter = StreamingThinkSplitter(
+                splitter = close_token ? StreamingThinkSplitter::closedByToken(thinking_end_tag) : StreamingThinkSplitter(
                     thinking_end_tag,
                     has_tools ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
-                    thinking_start_tag,
-                    has_tools ? toolSectionVerbatimOpeners(tool_format) : std::vector<std::string>{});
+                    thinking_start_tag);
             }
             StreamingToolCallSplitter tool_splitter(tool_format, admitted_tools);
             StreamingUtf8Text utf8_text;
@@ -2632,7 +2648,7 @@ namespace llaminar2
 
                     if (use_think_split)
                     {
-                        auto split = splitter.process(token_text);
+                        auto split = next_token == close_token ? splitter.closeReasoning() : splitter.process(token_text);
                         // Interpret closure before counting budget work. Forced
                         // control tokens are not sampled reasoning, including the
                         // last injected piece that has already ended injection.
