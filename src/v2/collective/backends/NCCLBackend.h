@@ -350,6 +350,8 @@ namespace llaminar2
         std::vector<RankOrderedNativeResources> rankOrderedResources() const override;
         /** @copydoc ICollectiveBackend::hasRankOrderedPeerPush */
         bool hasRankOrderedPeerPush() const noexcept override;
+        /** @copydoc ICollectiveBackend::inlinePeerPushChannels */
+        std::size_t inlinePeerPushChannels() const noexcept override;
         /** @copydoc ICollectiveBackend::prepareRankOrderedResources */
         bool prepareRankOrderedResources(const std::shared_ptr<PhysicalMemoryAuthority> &memory) override;
         /** @copydoc ICollectiveBackend::rankOrderedFP32OnStream */

@@ -121,7 +121,7 @@ namespace llaminar2::deepseek4::cuda::residual
      * @param arrived Called by one thread when its first requests have come back from memory.
      */
     template <class Arrived = NoHint>
-    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Arriving &block, const Arrived &arrived = {})
+    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Arriving &block, const Arrived &arrived = {}, bool doPreload = true)
     {
         const unsigned t = threadIdx.x, q = t >> 3, j = t & 7u, column = 256u * q + kChains * worker + j;
         float x[4], coefficient = 0.f;
@@ -135,7 +135,7 @@ namespace llaminar2::deepseek4::cuda::residual
             for (unsigned k = 0; k < 4; ++k) x[k] = a.trunk[k * 4096u + column];
             request = block.request(column);
         }
-        else preloadByUpperHalf(weights, worker, s);
+        else if (doPreload) preloadByUpperHalf(weights, worker, s);
         const float *const post = s.fold[0], *const comb = s.fold[0] + 4;
         if (t < 20u) s.fold[0][t] = coefficient;
         if (t < 128u)
@@ -279,5 +279,169 @@ namespace llaminar2::deepseek4::cuda::residual
         if (!t) a.comb[0] = rs;
         __syncthreads();
         cuda_detail::finishFour(a);
+    }
+
+    /** @brief Compact 28 KB 5-row batched residual scratch: reuses 12 KB double-buffered mixer weights across up to 5 rows in 1 wave. */
+    struct BatchedScratch
+    {
+        static constexpr unsigned kMaxBatch = 5u;
+        float weight[2][8][kMixers][kChains];
+        float stream[kMaxBatch][kSteps][kChains];
+        float hidden[16][kChains];
+        float fold[5][256];
+        float coefficient[8];
+    };
+
+    __device__ __forceinline__ void preloadMixChunk8(const float *weights, unsigned worker, unsigned chunk, BatchedScratch &s)
+    {
+        const unsigned step = threadIdx.x >> 5, sub = threadIdx.x & 31u, half = sub & 1u, mBase = (sub >> 1);
+        const unsigned slot = chunk & 1u;
+        const float *const from = weights + (chunk * 8u + step) * 256u + worker * kChains + half * 4u;
+        held_columns::copy16(s.weight[slot][step][mBase] + half * 4u, from + std::size_t(mBase) * 16384u);
+        if (mBase < 8u)
+            held_columns::copy16(s.weight[slot][step][mBase + 16u] + half * 4u, from + std::size_t(mBase + 16u) * 16384u);
+        held_columns::closeGroup();
+    }
+
+    __device__ __forceinline__ void preloadMixChunk0Upper(const float *weights, unsigned worker, BatchedScratch &s)
+    {
+        const unsigned u = threadIdx.x - 128u, step = u >> 4, half = u & 1u, mBase = ((u >> 1) & 7u) * 3u;
+        const float *const from = weights + std::size_t(mBase) * 16384u + step * 256u + worker * kChains + half * 4u;
+        float *const to = s.weight[0][step][mBase] + half * 4u;
+#pragma unroll
+        for (unsigned k = 0; k < 3u; ++k)
+            held_columns::copy16(to + k * kChains, from + std::size_t(k) * 16384u);
+        held_columns::closeGroup();
+    }
+
+    template <class Arrived = NoHint>
+    __device__ __forceinline__ void updateBatchSlot(const HCWriteArgs &a, const float *weights, unsigned worker,
+        unsigned slot, bool preloadChunk0, BatchedScratch &s, const Arriving &block, const Arrived &arrived = {})
+    {
+        const unsigned t = threadIdx.x, q = t >> 3, j = t & 7u, column = 256u * q + kChains * worker + j;
+        float x[4], coefficient = 0.f;
+        Arriving::Request request;
+        if (t < 20u) coefficient = t < 4u ? a.post[t] : a.comb[t - 4u];
+        if (t < 128u)
+        {
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) x[k] = a.trunk[k * 4096u + column];
+            request = block.request(column);
+        }
+        else if (preloadChunk0) preloadMixChunk0Upper(weights, worker, s);
+        const float *const post = s.fold[0], *const comb = s.fold[0] + 4;
+        if (t < 20u) s.fold[0][t] = coefficient;
+        if (t < 128u)
+        {
+            asm volatile("bar.sync 1,128;" ::: "memory");
+            const float value = block.receive(column, request);
+            float y[4];
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k)
+            {
+                y[k] = post[k] * value;
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) y[k] = fmaf(comb[4u * i + k], x[i], y[k]);
+                s.stream[slot][16u * k + q][j] = y[k];
+            }
+            if (!t) arrived();
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) a.output[k * 4096u + column] = y[k];
+        }
+        __syncthreads();
+    }
+
+    template <class Arrived = NoHint>
+    __device__ __forceinline__ void loadStreamsBatchSlot(const float *trunk, const float *weights, unsigned worker,
+        unsigned slot, bool preloadChunk0, BatchedScratch &s, const Arrived &arrived = {})
+    {
+        const unsigned t = threadIdx.x, step = (t >> 3) & 31u, j = t & 7u;
+        if (preloadChunk0) preloadMixChunk8(weights, worker, 0u, s);
+#pragma unroll
+        for (unsigned h = 0; h < 2; ++h) s.stream[slot][step + 32u * h][j] = trunk[(step + 32u * h) * 256u + kChains * worker + j];
+        if (!t) arrived();
+        __syncthreads();
+    }
+
+    template <unsigned kBatchCap, class PacketsOf, class TagOf>
+    __device__ __forceinline__ void mixBatch(const float *weights, unsigned count, unsigned worker,
+        BatchedScratch &s, const PacketsOf &packetsOf, const TagOf &tagOf)
+    {
+        const unsigned c = threadIdx.x >> 3, j = threadIdx.x & 7u;
+        float acc[kBatchCap] = {};
+        preloadMixChunk8(weights, worker, 1u, s);
+#pragma unroll 1
+        for (unsigned chunk = 0; chunk < 8u; ++chunk)
+        {
+            if (chunk + 1u < 8u) held_columns::awaitAllBut<1>();
+            else held_columns::awaitAllBut<0>();
+            __syncthreads();
+            if (c <= kNorm)
+            {
+                const unsigned slot = chunk & 1u, base = chunk * 8u;
+#pragma unroll 4
+                for (unsigned step = 0; step < 8u; ++step)
+                {
+                    const float w = c < kMixers ? s.weight[slot][step][c][j] : 0.f;
+#pragma unroll
+                    for (unsigned rr = 0u; rr < kBatchCap; ++rr)
+                    {
+                        if (rr < count)
+                        {
+                            const float x = s.stream[rr][base + step][j];
+                            acc[rr] = fmaf(x, c < kMixers ? w : x, acc[rr]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (chunk + 2u < 8u) preloadMixChunk8(weights, worker, chunk + 2u, s);
+        }
+        if (c <= kNorm)
+        {
+#pragma unroll
+            for (unsigned rr = 0u; rr < kBatchCap; ++rr)
+                if (rr < count) send(packetsOf(rr).partial[c] + kChains * worker + j, tagOf(rr), acc[rr]);
+        }
+    }
+
+    __device__ __forceinline__ void collapseBatch(const HCReadArgs &a, Packets &packets, unsigned tag,
+        unsigned worker, unsigned slot, BatchedScratch &s)
+    {
+        const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+        float v[5];
+        collect(v, tag, [&](unsigned n) { return packets.partial[n < 4u ? n : kNorm] + t; });
+#pragma unroll
+        for (unsigned n = 0; n < 5; ++n) s.fold[n][t] = v[n];
+        __syncthreads();
+        if (warp < 5u)
+        {
+            const float sum = foldRow(s.fold[warp]);
+            if (!lane) s.coefficient[warp] = sum;
+        }
+        __syncthreads();
+        if (t < 4u)
+        {
+            const float rs = cuda_detail::originalRMSInverse(s.coefficient[4], 16384, a.normEps);
+            s.fold[0][t] = math::sigmoid(s.coefficient[t] * rs * a.scale[0] + a.base[t]) + a.hcEps;
+        }
+        __syncthreads();
+        if (t < 128u)
+        {
+            const unsigned q = t >> 3, j = t & 7u;
+            float z = 0.f;
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) z = fmaf(s.fold[0][k], s.stream[slot][16u * k + q][j], z);
+            packets.collapsed[256u * q + kChains * worker + j] = s.hidden[q][j] = z;
+        }
+        __syncthreads();
+        if (t < kChains)
+        {
+            float sq = 0.f;
+#pragma unroll
+            for (unsigned q = 0; q < 16; ++q) { const float z = s.hidden[q][t]; sq = fmaf(z, z, sq); }
+            packets.square[kChains * worker + t] = sq;
+        }
+        __syncthreads();
     }
 }

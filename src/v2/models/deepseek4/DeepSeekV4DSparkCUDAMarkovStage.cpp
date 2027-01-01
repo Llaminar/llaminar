@@ -9,6 +9,7 @@
 #include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4InlineSum.h"
+#include "kernels/common/ServingStepRules.h"
 #include <algorithm>
 #include <stdexcept>
 #ifdef HAVE_CUDA
@@ -419,7 +420,8 @@ std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::make(std::shared_ptr<const
     const auto stride = arena.getCols(B::DSPARK_SUPPORT);
     verify(stride > 0 && stride <= static_cast<std::size_t>(m.block().vocab), "invalid compact stride");
     const int requests = serving ? serving->requests : 1;
-    verify(requests > 0 && requests <= 8, "invalid serving request count");
+    verify(requests > 0 && requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(m.blockSize()))),
+        "invalid serving request count");
     const int vocabParticipants = (serving && shared) ? shared->sum.participants() : 1;
     const auto declared = declareActivations(m, owner->device(), static_cast<int>(stride), requests, vocabParticipants,
         (serving && shared) ? proposals : m.blockSize());

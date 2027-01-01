@@ -35,7 +35,7 @@ namespace llaminar2
 
         /** Columns of one sum that two adjacent kernels transport inline, and how many such sums may be open at once (rows of a grouped forward). */
         static constexpr std::size_t inline_channel_columns = 4096;
-        static constexpr std::size_t inline_channels = 6;
+        static constexpr std::size_t inline_channels = 64;
 
         std::size_t bank_elements = 0; ///< Whole fixed-block bank extent, never the transfer extent.
         std::size_t blocks = 0; ///< Retained progress lanes; launch only the selected row geometry.
@@ -76,11 +76,16 @@ namespace llaminar2
         /** @return Exact device pointer-table bytes for the original membership. */
         [[nodiscard]] std::size_t endpointBytes() const noexcept
         { return std::size_t(participants) * sizeof(PeerPushEndpoint); }
-        /** @return Inline channels that fit into one inbox slot, at least one. An inline column is one 8-byte packet. */
-        [[nodiscard]] std::size_t inlineChannels() const noexcept
+        /** @return Inline channels that fit into one inbox slot of @p bank_elements, at least one. An inline column is one 8-byte packet. */
+        [[nodiscard]] static constexpr std::size_t inlineChannelsFor(std::size_t bank_elements) noexcept
         {
             const auto fit = bank_elements / 2u / inline_channel_columns;
             return fit < 1u ? 1u : fit < inline_channels ? fit : inline_channels;
+        }
+        /** @return Inline channels that fit into one inbox slot, at least one. An inline column is one 8-byte packet. */
+        [[nodiscard]] std::size_t inlineChannels() const noexcept
+        {
+            return inlineChannelsFor(bank_elements);
         }
         /** @return Device bytes of one pointer table per inline channel. The first table is the original directory. */
         [[nodiscard]] std::size_t channelTableBytes() const noexcept

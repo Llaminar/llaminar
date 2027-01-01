@@ -361,6 +361,8 @@ namespace llaminar2
         virtual std::vector<RankOrderedNativeResources> rankOrderedResources() const { return {}; }
         /** @return Whether the bound communicator owns a native direct-push quote, without copying its BOM. */
         virtual bool hasRankOrderedPeerPush() const noexcept { return false; }
+        /** @return Live inline PeerPush channel capacity admitted by the bound communicator (0 when inactive). */
+        virtual std::size_t inlinePeerPushChannels() const noexcept { return 0u; }
 
         /** @brief Publish the canonical ascending-rank FP32 sum in one native operation.
          * @param send Original local contribution, possibly identical to output.

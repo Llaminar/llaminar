@@ -19,6 +19,7 @@ class BufferArena;
 class ComputeGraph;
 class FrozenModelWeightSet;
 class IKVCache;
+namespace serving_step { struct Window; }
 }
 
 namespace llaminar2::deepseek4
@@ -50,7 +51,12 @@ public:
         std::int32_t *proposals = nullptr;
         std::vector<std::uint8_t *> rings;
         int requests = 1;
+        const serving_step::Window *window = nullptr; ///< Optional device window for dynamic per-request depth trimming.
     };
+
+    /** @brief Quote additional serial workspace required by the single-launch DSpark megakernel (Track 113). */
+    [[nodiscard]] static WorkspaceRequirements quoteMegaWorkspace(
+        const DeepSeekV4DrafterManifest &manifest, int maxRequests = 1);
 
     /**
      * @brief Build the retained greedy draft topology, without materialization or replay.

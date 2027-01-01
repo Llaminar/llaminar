@@ -524,6 +524,7 @@ if(HAVE_CUDA)
         kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttentionProgram.cu # Prefill post-attention & partial projection programs
         kernels/cuda/deepseek4/CUDADeepSeekV4ServingPostAttention.cu # Slim-SMEM multi-row serving exact post-attention
         kernels/cuda/deepseek4/CUDADeepSeekV4DraftPostAttention.cu # Static DSpark draft post-attention
+        kernels/cuda/deepseek4/CUDADeepSeekV4DSparkMegakernel.cu # Single-launch persistent cooperative DSpark drafter (Track 113)
         kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.cu # Decode post-attention & multi-row post host binder
         kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input
         kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence

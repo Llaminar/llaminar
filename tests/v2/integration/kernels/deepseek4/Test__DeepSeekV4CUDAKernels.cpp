@@ -26,6 +26,7 @@
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.h"
 #include "kernels/HybridKVCacheConfig.h"
 #include "kernels/IKVCache.h"

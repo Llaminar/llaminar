@@ -296,6 +296,8 @@ namespace llaminar2
         std::vector<RankOrderedNativeResources> rankOrderedResources() const override;
         /** @copydoc ILocalTPContext::hasRankOrderedPeerPush */
         bool hasRankOrderedPeerPush() const noexcept override;
+        /** @copydoc ILocalTPContext::inlinePeerPushChannels */
+        std::size_t inlinePeerPushChannels() const noexcept override;
         /** @copydoc ICollectiveBackend::rankOrderedFP32OnStream */
         bool rankOrderedFP32OnStream(const void *send, void *banks, void *output,
             const NativeCollectiveRows &rows, int participant, void *stream, const std::string &stage_name) override;

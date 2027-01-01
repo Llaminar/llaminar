@@ -20,20 +20,22 @@ namespace llaminar2::deepseek4::cuda
 /** @brief Device-resident group plan and L2-resident Down route partials shared serially across layers. */
 struct WideGroupScratch
 {
-    static constexpr unsigned kMaxRows = 40u;
+    static constexpr unsigned kMaxRows = decode_flow::kMaxWideBodyRows;
     static constexpr unsigned kRoutes = decode_flow::PostAttentionSchedule::kRoutes;
-    static constexpr unsigned kMaxPairs = kMaxRows * kRoutes; // 240
+    static constexpr unsigned kMaxPairs = kMaxRows * kRoutes; // 384
     static constexpr unsigned kMaxChunks = kMaxPairs;
-    static constexpr unsigned kChunkRows = 4u;
+    static constexpr unsigned kChunkRows = 8u;
     unsigned numUnique;
     unsigned numChunks;
     unsigned chunkExpert[kMaxChunks];
     unsigned chunkCount[kMaxChunks];
     unsigned chunkPairs[kMaxChunks][kChunkRows];
+    unsigned chunkGuDone[kMaxChunks];
     unsigned long long uniquePayload[kMaxPairs][3];
     unsigned long long uniqueExponent[kMaxPairs][3];
-    float downRoutes[kMaxRows][kRoutes][4096];
+    alignas(16) float downRoutes[kMaxRows][kRoutes][4096];
 };
+static_assert(offsetof(WideGroupScratch, downRoutes) <= 49152u, "WideGroupScratch header must fit groupedScratchBytes() overhead");
 
 namespace
 {
@@ -43,13 +45,14 @@ namespace
         using Rows = decode_flow::PostAttentionRowsSchedule;
         constexpr unsigned kGroupedResidents = 4u;
         constexpr unsigned kGroupedMaxGrid = 528u;
-        constexpr unsigned kGroupedSharedBytes = 48128u; // <= 47 KB static SMEM: 4 * 47 KB = 188 KB << 228 KB on H100
+        constexpr unsigned kGroupedSharedBytes = decode_flow::kGroupedPostSharedBytes; // 54 KB dynamic SMEM: 4 * 54 KB = 216 KB <= 227 KB on H100
 
-        /** @brief Compact 20 KB residual scratch (double-buffered 2x8-step coalesced cp.async chunks). */
+        /** @brief Compact 28 KB 5-row batched residual scratch (reuses 12 KB double-buffered mixer weights across up to 5 rows!). */
         struct ResidualGroupedScratch
         {
+            static constexpr unsigned kMaxBatch = 5u; // 8 groups x 32 workers = 256 stripes -> up to 40 rows in 1 single wave!
             float weight[2][8][residual::kMixers][residual::kChains];
-            float stream[residual::kSteps][residual::kChains];
+            float stream[kMaxBatch][residual::kSteps][residual::kChains];
             float hidden[16][residual::kChains];
             float fold[5][256];
             float coefficient[8];
@@ -59,14 +62,26 @@ namespace
         constexpr unsigned SharedOut  = EventCount + 0u; ///< 256 stripes finished Shared Down.
         constexpr unsigned Grouped    = EventCount + 1u; ///< Planner block finished building WideGroupScratch.
         constexpr unsigned Dealt      = EventCount + 2u; ///< Atomic counter for warp-K-outer Gate+Up jobs.
-        constexpr unsigned GateUpDone = EventCount + 3u; ///< All gridDim.x blocks finished Gate+Up.
+        constexpr unsigned GateUpDone = EventCount + 3u; ///< Unused legacy slot (per-chunk chunkGuDone replaces grid barrier).
         constexpr unsigned DownDealt  = EventCount + 4u; ///< Atomic counter for warp-K-outer Down jobs.
         constexpr unsigned DownDone   = EventCount + 5u; ///< All gridDim.x blocks finished Down.
-        constexpr unsigned FoldDealt   = EventCount + 6u; ///< Atomic counter for Final Fold jobs.
-        constexpr unsigned HiddenWave1 = EventCount + 7u; ///< Exact arrival for wave-1 residual rows (0..streamParallelRows-1).
-        static_assert(HiddenWave1 < flow::Signals::kEvents);
+        constexpr unsigned FoldDealt  = EventCount + 6u; ///< Atomic counter for Final Fold jobs.
+        static_assert(FoldDealt < flow::Signals::kEvents);
 
-        /** @brief Compact <= 46 KB block scratch so 4 CTAs/SM fit cleanly in standard static SMEM on Hopper. */
+        /** @brief 8-row batched FP8 WGMMA (MMA_64x64x32) activation & partial bank (21,248 B). */
+        struct alignas(128) SharedActivation8
+        {
+            unsigned char bytes[64 * 128];
+        };
+        struct SharedPartials8
+        {
+            SharedActivation8 bank[2]; // 16,384 B (one 64x128 bank per warpgroup)
+            float raw[8][16][8];       //  4,096 B (16 panels per pass)
+            float factor[8][16];       //    512 B
+            float partialSum[8][8];    //    256 B (carries pass-0 K=0..2047 FMA sum into pass-1)
+        };
+
+        /** @brief Compact <= 54 KB block scratch (dynamic SMEM) so 4 CTAs/SM (528 blocks) stay resident on Hopper. */
         struct GroupedScratch
         {
             union
@@ -79,14 +94,14 @@ namespace
                         unsigned char gateUp[8][4096 + kRowSkew];
                         unsigned char sharedDown[16][1024 + kRowSkew];
                     };
-                    shared_fp8::diagonal::Partials panel;
+                    SharedPartials8 panel;
                 } shared;
                 struct
                 {
                     unsigned char weights[kRowsPerRouter][8192];
                     float chains[256];
                     float gain[4096];
-                    float row[32];
+                    float row[WideGroupScratch::kMaxRows];
                 } router;
                 struct
                 {
@@ -113,28 +128,32 @@ namespace
                     unsigned bucketOff[WideGroupScratch::kMaxRows + 1u];
                     unsigned lptExp[kExperts];
                     unsigned bankLo, bankHi, numUnique;
+                    unsigned long long allPayload[kExperts][3];  // 6,144 B (preloaded during 0..50us before Ranked!)
+                    unsigned long long allExponent[kExperts][3]; // 6,144 B
                 } plan;
                 struct
                 {
-                    unsigned input[WideGroupScratch::kChunkRows][128][8]; // 32,768 B
-                    float scale[WideGroupScratch::kChunkRows][128];       //  4,096 B
+                    unsigned input[128][2][WideGroupScratch::kChunkRows][4]; // 32,768 B (linear IMMA B, 0-way bank conflict)
+                    float scale[128][WideGroupScratch::kChunkRows];          //  4,096 B
                     union
                     {
-                        float part[WideGroupScratch::kChunkRows][8][32];  //  8,192 B (8 warps x 32 cols x 8 rows)
-                        float part1[16][32];                              //  2,048 B (c == 1 fast 32-col path)
+                        float part[WideGroupScratch::kChunkRows][16][32];    // 16,384 B (8 rows x 16 K-parts x 32 cols: 1 sync/matrix!)
+                        float part1[2][16][32];                              //  4,096 B (c == 1 fused Gate+Up fast path)
                     };
-                    float gate[WideGroupScratch::kChunkRows][32];         //  1,024 B
-                    float up[WideGroupScratch::kChunkRows][32];           //  1,024 B
+                    float gate[WideGroupScratch::kChunkRows][32];            //  1,024 B (reduced Gate[0..31]; Up publishes straight to SwiGLU)
                 } gu;
                 struct
                 {
-                    unsigned input[WideGroupScratch::kChunkRows][32][8];  //  8,192 B
-                    float scale[WideGroupScratch::kChunkRows][32];        //  1,024 B
+                    unsigned input[32][2][WideGroupScratch::kChunkRows][4];  //  8,192 B (linear IMMA B)
+                    float scale[32][WideGroupScratch::kChunkRows];           //  1,024 B
+                    float part1[16][128];                                    //  8,192 B (c==1 128-col pair-split buffer)
                 } dn;
             };
-            unsigned ticket[2]; ///< Parked [blockIdx, tag].
+            unsigned ticket[4]; ///< Parked [blockIdx, tag, wave1, rows].
             unsigned job;       ///< Parked current job index.
             unsigned lastChunk; ///< Cached chunk index whose activations are resident in SMEM.
+            unsigned done;      ///< Parked completed job count for one-shot release publication.
+            unsigned long long tableAddr; ///< Parked table pointer (splits cross-phase live range cleanly).
         };
         static_assert(sizeof(GroupedScratch) <= kGroupedSharedBytes, "GroupedScratch must fit 4 CTAs/SM on H100");
 
@@ -143,6 +162,13 @@ namespace
             unsigned v;
             asm volatile("ld.shared.u32 %0,[%1];" : "=r"(v) : "r"(static_cast<unsigned>(__cvta_generic_to_shared(&word))) : "memory");
             return v;
+        }
+
+        __device__ __forceinline__ const PackedDecodePostArguments *parkedTable(const GroupedScratch &gs)
+        {
+            unsigned long long v;
+            asm volatile("ld.shared.u64 %0,[%1];" : "=l"(v) : "r"(static_cast<unsigned>(__cvta_generic_to_shared(&gs.tableAddr))) : "memory");
+            return reinterpret_cast<const PackedDecodePostArguments *>(v);
         }
 
         /** @brief Coalesced 8-step cp.async preload (6 KB) into double-buffer slot (chunk & 1) by all 256 threads. */
@@ -170,8 +196,9 @@ namespace
             held_columns::closeGroup();
         }
 
-        /** @brief Compact exact residual::update overlapping coalesced 6 KB mixer chunk-0 preload on upper half. */
-        __device__ __forceinline__ void residualUpdateGrouped(const HCWriteArgs &a, const float *weights, unsigned worker, ResidualGroupedScratch &s, const residual::Arriving &block)
+        /** @brief Compact exact residual::update for one row inside a 4-row group, optionally overlapping chunk-0 preload. */
+        __device__ __forceinline__ void residualUpdateGroupedSlot(const HCWriteArgs &a, const float *weights, unsigned worker,
+            unsigned slot, bool preloadChunk0, ResidualGroupedScratch &s, const residual::Arriving &block)
         {
             const unsigned t = threadIdx.x, q = t >> 3, j = t & 7u, column = 256u * q + residual::kChains * worker + j;
             float x[4], coefficient = 0.f;
@@ -183,7 +210,7 @@ namespace
                 for (unsigned k = 0; k < 4; ++k) x[k] = a.trunk[k * 4096u + column];
                 request = block.request(column);
             }
-            else preloadMixChunk0Upper(weights, worker, s);
+            else if (preloadChunk0) preloadMixChunk0Upper(weights, worker, s);
             const float *const post = s.fold[0], *const comb = s.fold[0] + 4;
             if (t < 20u) s.fold[0][t] = coefficient;
             if (t < 128u)
@@ -197,7 +224,7 @@ namespace
                     y[k] = post[k] * value;
 #pragma unroll
                     for (unsigned i = 0; i < 4; ++i) y[k] = fmaf(comb[4u * i + k], x[i], y[k]);
-                    s.stream[16u * k + q][j] = y[k];
+                    s.stream[slot][16u * k + q][j] = y[k];
                 }
 #pragma unroll
                 for (unsigned k = 0; k < 4; ++k) a.output[k * 4096u + column] = y[k];
@@ -205,11 +232,13 @@ namespace
             __syncthreads();
         }
 
-        /** @brief Double-buffered 8x8-step SMEM residual::mix (overlaps next cp.async chunk with current FMA). */
-        __device__ __forceinline__ void residualMixGrouped(const float *weights, residual::Packets &packets, unsigned tag, unsigned worker, ResidualGroupedScratch &s)
+        /** @brief Up to kBatchCap-row batched double-buffered SMEM residual::mix: reads 1.57 MB mixer weights ONCE per group (0-ULP). */
+        template <unsigned kBatchCap>
+        __device__ __forceinline__ void residualMixGroupedBatch(const float *weights, Bank *banks, unsigned rBase, unsigned count,
+            unsigned tag, unsigned worker, ResidualGroupedScratch &s)
         {
             const unsigned c = threadIdx.x >> 3, j = threadIdx.x & 7u;
-            float acc = 0.f;
+            float acc[kBatchCap] = {};
             preloadMixChunk8(weights, worker, 1u, s);
 #pragma unroll 1
             for (unsigned chunk = 0; chunk < 8u; ++chunk)
@@ -223,18 +252,32 @@ namespace
 #pragma unroll 4
                     for (unsigned step = 0; step < 8u; ++step)
                     {
-                        const float x = s.stream[base + step][j];
-                        acc = fmaf(x, c < residual::kMixers ? s.weight[slot][step][c][j] : x, acc);
+                        const float w = c < residual::kMixers ? s.weight[slot][step][c][j] : 0.f;
+#pragma unroll
+                        for (unsigned rr = 0u; rr < kBatchCap; ++rr)
+                        {
+                            if (rr < count)
+                            {
+                                const float x = s.stream[rr][base + step][j];
+                                acc[rr] = fmaf(x, c < residual::kMixers ? w : x, acc[rr]);
+                            }
+                        }
                     }
                 }
                 __syncthreads();
                 if (chunk + 2u < 8u) preloadMixChunk8(weights, worker, chunk + 2u, s);
             }
-            if (c <= residual::kNorm) flow::send(packets.partial[c] + residual::kChains * worker + j, tag, acc);
+            if (c <= residual::kNorm)
+            {
+#pragma unroll
+                for (unsigned rr = 0u; rr < kBatchCap; ++rr)
+                    if (rr < count) flow::send(banks[rBase + rr].residual.partial[c] + residual::kChains * worker + j, tag, acc[rr]);
+            }
         }
 
-        /** @brief Compact exact residual::collapse using ResidualGroupedScratch. */
-        __device__ __forceinline__ void residualCollapseGrouped(const HCReadArgs &a, residual::Packets &packets, unsigned tag, unsigned worker, ResidualGroupedScratch &s)
+        /** @brief Compact exact residual::collapse using stream slot @p slot in ResidualGroupedScratch. */
+        __device__ __forceinline__ void residualCollapseGrouped(const HCReadArgs &a, residual::Packets &packets, unsigned tag,
+            unsigned worker, unsigned slot, ResidualGroupedScratch &s)
         {
             const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
             float v[5];
@@ -259,7 +302,7 @@ namespace
                 const unsigned q = t >> 3, j = t & 7u;
                 float z = 0.f;
 #pragma unroll
-                for (unsigned k = 0; k < 4; ++k) z = fmaf(s.fold[0][k], s.stream[16u * k + q][j], z);
+                for (unsigned k = 0; k < 4; ++k) z = fmaf(s.fold[0][k], s.stream[slot][16u * k + q][j], z);
                 packets.collapsed[256u * q + residual::kChains * worker + j] = s.hidden[q][j] = z;
             }
             __syncthreads();
@@ -278,17 +321,9 @@ namespace
             const unsigned t = threadIdx.x;
             const unsigned char *const gateUp = a.sharedFP8.gate.codes;
 #pragma unroll
-            for (unsigned part = 0; part < 4; ++part)
-            {
-#pragma unroll
-                for (unsigned k = 0; k < 2; ++k)
-                {
-                    const unsigned row = 2u * part + k;
-                    held_columns::copy16(gs.shared.gateUp[row] + t * 16u, gateUp + (std::size_t(stripe) * 8u + row) * 4096u + t * 16u);
-                }
-                held_columns::closeGroup();
-                held_columns::awaitAllBut<0>();
-            }
+            for (unsigned row = 0; row < 8u; ++row)
+                held_columns::copy16(gs.shared.gateUp[row] + t * 16u, gateUp + (std::size_t(stripe) * 8u + row) * 4096u + t * 16u);
+            held_columns::closeGroup();
         }
 
         __device__ __forceinline__ void holdSharedDownGrouped(const PackedDecodePostArguments &a, unsigned stripe, GroupedScratch &gs)
@@ -312,79 +347,107 @@ namespace
                     for (unsigned k = 0; k < 2; ++k)
                         held_columns::copy16(gs.router.weights[r] + (threadIdx.x + 256u * k) * 16u,
                             reinterpret_cast<const char *>(gate) + std::size_t(first + r) * 8192u + (threadIdx.x + 256u * k) * 16u);
-                held_columns::closeGroup();
-                if (r + 1u < kRowsPerRouter) held_columns::awaitAllBut<0>();
             }
+            held_columns::closeGroup();
         }
 
-        /** @brief Low-register exact router scoring: reads gain from SMEM and streams x one scalar at a time. */
-        __device__ __forceinline__ void scoreRowsGrouped(const HCReadArgs &h, unsigned first, Bank &memory, unsigned tag, GroupedScratch &gs)
+        /** @brief 4-row batched exact router scoring: reads held BF16 weights & gain ONCE per 4 rows (0 spills, 0-ULP). */
+        __device__ __forceinline__ void scoreRowsGrouped4(unsigned first, Bank *banks,
+            unsigned r0, unsigned stride, unsigned totalRows, unsigned tag, GroupedScratch &gs)
         {
             const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-            const float inverse = residual::inverseRMS(h, memory.residual.square[t], gs.router.chains);
-            held_columns::awaitAllBut<0>();
-            __syncthreads();
-            float sum[kRowsPerRouter] = {};
+            const unsigned r1 = r0 + stride, r2 = r0 + 2u * stride, r3 = r0 + 3u * stride;
+            const bool h1 = r1 < totalRows, h2 = r2 < totalRows, h3 = r3 < totalRows;
+            const float inv0 = gs.router.row[r0];
+            const float inv1 = h1 ? gs.router.row[r1] : 0.f;
+            const float inv2 = h2 ? gs.router.row[r2] : 0.f;
+            const float inv3 = h3 ? gs.router.row[r3] : 0.f;
+            float s0[kRowsPerRouter] = {}, s1[kRowsPerRouter] = {}, s2[kRowsPerRouter] = {}, s3[kRowsPerRouter] = {};
 #pragma unroll 4
             for (unsigned j = 0; j < 16; ++j)
             {
                 const unsigned idx = t + 256u * j;
-                const float x = __ldg(memory.residual.collapsed + idx) * inverse * gs.router.gain[idx];
+                const float g = gs.router.gain[idx];
+                const float x0 = __ldg(banks[r0].residual.collapsed + idx) * inv0 * g;
+                const float x1 = h1 ? (__ldg(banks[r1].residual.collapsed + idx) * inv1 * g) : 0.f;
+                const float x2 = h2 ? (__ldg(banks[r2].residual.collapsed + idx) * inv2 * g) : 0.f;
+                const float x3 = h3 ? (__ldg(banks[r3].residual.collapsed + idx) * inv3 * g) : 0.f;
 #pragma unroll
                 for (unsigned r = 0; r < kRowsPerRouter; ++r)
                 {
-                    const auto *w = reinterpret_cast<const __nv_bfloat16 *>(gs.router.weights[r]);
-                    sum[r] += x * __bfloat162float(w[idx]);
+                    const float w = __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(gs.router.weights[r])[idx]);
+                    s0[r] += x0 * w;
+                    s1[r] += x1 * w;
+                    s2[r] += x2 * w;
+                    s3[r] += x3 * w;
                 }
             }
-            const auto fold = [](float v) {
-#pragma unroll
-                for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
-                return v;
-            };
 #pragma unroll
             for (unsigned r = 0; r < kRowsPerRouter; ++r)
             {
-                const float ws = fold(sum[r]);
-                if (!lane) gs.router.row[r * 8u + warp] = ws;
+                float v0 = s0[r], v1 = s1[r], v2 = s2[r], v3 = s3[r];
+#pragma unroll
+                for (int d = 16; d; d >>= 1)
+                {
+                    v0 += __shfl_down_sync(0xffffffffu, v0, d);
+                    v1 += __shfl_down_sync(0xffffffffu, v1, d);
+                    v2 += __shfl_down_sync(0xffffffffu, v2, d);
+                    v3 += __shfl_down_sync(0xffffffffu, v3, d);
+                }
+                if (!lane)
+                {
+                    gs.router.chains[r * 8u + warp] = v0;
+                    gs.router.chains[(kRowsPerRouter + r) * 8u + warp] = v1;
+                    gs.router.chains[(2u * kRowsPerRouter + r) * 8u + warp] = v2;
+                    gs.router.chains[(3u * kRowsPerRouter + r) * 8u + warp] = v3;
+                }
             }
             __syncthreads();
-            if (warp < kRowsPerRouter && first + warp < kExperts)
+            if (t < 128u)
             {
-                const float logit = fold(lane < 8u ? gs.router.row[warp * 8u + lane] : 0.f);
-                if (!lane) flow::send(memory.logit + first + warp, tag, logit);
+                const unsigned slot = t >> 3, sub = t & 7u;
+                const bool valid = slot < 4u * kRowsPerRouter;
+                const unsigned q = slot / kRowsPerRouter, r = slot - q * kRowsPerRouter;
+                float v = valid ? gs.router.chains[slot * 8u + sub] : 0.f;
+                v += __shfl_down_sync(0xffffffffu, v, 4, 8);
+                v += __shfl_down_sync(0xffffffffu, v, 2, 8);
+                v += __shfl_down_sync(0xffffffffu, v, 1, 8);
+                const unsigned rowTarget = r0 + q * stride;
+                if (!sub && valid && rowTarget < totalRows && first + r < kExperts)
+                    flow::send(banks[rowTarget].logit + first + r, tag, v);
             }
             __syncthreads();
         }
 
-        __device__ __forceinline__ void packHiddenGrouped(const PackedDecodePostArguments &a, Bank &memory, const float (&gain)[4], unsigned packer, GroupedScratch &gs)
+        __device__ __forceinline__ void packHiddenGrouped(const PackedDecodePostArguments &a, Bank &memory, const float (&gain)[4], unsigned packer)
         {
             const unsigned lane = threadIdx.x & 31u, group = packer * 8u + (threadIdx.x >> 5);
             const float *const collapsed = memory.residual.collapsed;
-            float value[4], x[4], peak = 1e-4f;
+            float value[4];
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i) value[i] = collapsed[group * 128u + lane + i * 32u];
-            const float inverse = residual::inverseRMS(a.read, memory.residual.square[threadIdx.x], gs.pack.chains);
+            const float sq = __shfl_sync(0xffffffffu, residual::foldRow(memory.residual.square), 0);
+            const float inverse = cuda_detail::originalRMSInverse(sq, 4096, a.read.outputEps);
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i) value[i] = value[i] * inverse * gain[i];
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
-            {
-                gs.pack.fold[i][threadIdx.x] = value[i];
-                x[i] = __bfloat162float(__float2bfloat16_rn(value[i]));
-                peak = fmaxf(peak, fabsf(x[i]));
-            }
-#pragma unroll 1
+                ::llaminar2::cuda::moe::publishExpertK32(value[i], a.experts.hiddenCodes + group * 128u + i * 32u, a.experts.hiddenScales + group * 4u + i, lane);
+            float peak = 1e-4f;
+#pragma unroll
             for (unsigned i = 0; i < 4; ++i)
-                ::llaminar2::cuda::moe::publishExpertK32(gs.pack.fold[i][threadIdx.x], a.experts.hiddenCodes + group * 128u + i * 32u, a.experts.hiddenScales + group * 4u + i, lane);
-            if (__any_sync(0xffffffffu, !isfinite(x[0]) || !isfinite(x[1]) || !isfinite(x[2]) || !isfinite(x[3]))) __trap();
+            {
+                value[i] = __bfloat162float(__float2bfloat16_rn(value[i]));
+                peak = fmaxf(peak, fabsf(value[i]));
+            }
+            if (__any_sync(0xffffffffu, !isfinite(value[0]) || !isfinite(value[1]) || !isfinite(value[2]) || !isfinite(value[3]))) __trap();
             for (unsigned step = 16; step != 0; step /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
             const auto bits = __float_as_uint(__fdiv_rn(peak, 448.f));
             const float scale = __uint_as_float((bits + 0x7fffffu) & 0x7f800000u);
             if (!lane) memory.hiddenFactors[group] = scale;
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
-                memory.hiddenCodes[group * 128u + lane + i * 32u] = __nv_cvt_float_to_fp8(fminf(448.f, fmaxf(-448.f, __fdiv_rn(x[i], scale))), __NV_SATFINITE, __NV_E4M3);
+                memory.hiddenCodes[group * 128u + lane + i * 32u] = __nv_cvt_float_to_fp8(fminf(448.f, fmaxf(-448.f, __fdiv_rn(value[i], scale))), __NV_SATFINITE, __NV_E4M3);
         }
 
         __device__ __forceinline__ unsigned blockExclScan256(unsigned val, unsigned (&warpSum)[8], unsigned &totalOut)
@@ -432,77 +495,176 @@ namespace
             return {usable ? w0 : 0ull, usable ? w1 : 0ull};
         }
 
-        /** @brief Low-register projectHeld<K>: loads 4 words per wgmma step instead of 16, freeing 12 regs for 4 CTAs/SM. */
+        /** @brief 8-row batched Shared FFN WGMMA (MMA_64x64x32): 0-ULP bit-exact to 1-row projectHeld, 8x fewer barriers/SMEM reads, 0 spills. */
         template <unsigned K>
-        __device__ __forceinline__ void projectHeldGrouped(shared_fp8::diagonal::Partials &s, const HeldInput<K> &input,
-            const unsigned char (*weights)[K + kRowSkew], float *out)
+        __device__ __forceinline__ void projectHeldGrouped8(GroupedScratch &gs, Bank *banks)
         {
             using namespace cute;
             using E = float_e4m3_t;
-            using Op = SM90::GMMA::MMA_64x8x32_F32E4M3E4M3_RS_TN<>;
-            using Layout = decltype(tile_to_shape(SM90::GMMA::Layout_K_SW128_Atom<E>{}, Shape<_8, _128>{}));
+            using Op = SM90::GMMA::MMA_64x64x32_F32E4M3E4M3_RS_TN<>;
+            using Layout = decltype(tile_to_shape(SM90::GMMA::Layout_K_SW128_Atom<E>{}, Shape<_64, _128>{}));
             static_assert(K == 4096 || K == 1024);
-            constexpr unsigned panels = K / 128u, passes = K == 4096u ? 2u : 1u;
-            const unsigned lane = threadIdx.x % 128u, group = threadIdx.x / 128u, rowBase = K == 1024u ? group * 8u : 0u;
-            auto thr = make_tiled_mma(Op{}).get_slice(lane);
-            auto ac = thr.partition_A(make_identity_tensor(Shape<_64, _32>{}));
-            auto cc = thr.partition_C(make_identity_tensor(Shape<_64, _8>{}));
-            const auto *const rows = weights + rowBase;
-#pragma unroll
-            for (unsigned pass = 0; pass < passes; ++pass)
-            {
-                const unsigned slot = group + pass * 2u, p = K == 4096u ? slot * 8u : 0u;
-                auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[slot].bytes)), Layout{});
-                const unsigned col = lane / 16u, off = (lane % 16u) * 8u;
-                *reinterpret_cast<uint2 *>(&b(col, off)) = input.codes[pass];
-                if (lane < 8u) s.factor[rowBase + p + lane] = input.factor[pass];
-            }
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
+            constexpr unsigned passes = K == 4096u ? 2u : 1u;
+            if (!threadIdx.x) gs.job = 0u;
+            __syncthreads();
 #pragma unroll 1
-            for (unsigned pass = 0; pass < passes; ++pass)
+            for (;;)
             {
-                const unsigned slot = group + pass * 2u, p = K == 4096u ? slot * 8u : 0u;
-                auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[slot].bytes)), Layout{});
-                auto fb = thr.make_fragment_B(thr.partition_B(b));
-                float part[4] = {};
-                warpgroup_arrive();
-#pragma unroll 1
-                for (int j = 0; j < 4; ++j)
+                const unsigned curPass = parkedU32(gs.job);
+                if (curPass >= passes) break;
                 {
-                    unsigned w[4];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i)
+                    const unsigned tid = flow::again(threadIdx.x), lane = tid & 127u, group = tid >> 7;
+                    const unsigned p = K == 4096u ? (group + curPass * 2u) * 8u : 0u;
+                    const unsigned rBase = parkedU32(gs.done);
+                    const unsigned count = min(8u, parkedU32(gs.ticket[3]) - rBase);
+                    const auto *const tbl = parkedTable(gs);
+                    auto &s = gs.shared.panel;
+                    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[K == 1024u ? 0u : group].bytes)), Layout{});
+                    const unsigned pCol = lane >> 4, off = (lane & 15u) * 8u;
+                    const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
+                    const auto w0 = post_attention_rows::waveOf(tbl[0], banks[0]);
+                    const unsigned char *const exponents = (K == 4096u)
+                        ? (w0.gateUpExponents + (stripeNow * 8u / 64u) * 32u)
+                        : (w0.downExponents + (stripeNow * 16u / 128u) * 8u);
+                    const float expScale = lane < 8u ? __uint_as_float(unsigned(exponents[p + lane]) << 23u) : 0.f;
+#pragma unroll 1
+                    for (unsigned r = (K == 1024u ? group : 0u); r < count; r += (K == 1024u ? 2u : 1u))
                     {
-                        auto [row, inner] = ac(i * 4);
-                        const auto *line = rows[int(row) % 8] + (p + unsigned(int(row)) / 8u) * 128u + int(inner);
-                        w[i] = *reinterpret_cast<const unsigned *>(line + j * 32);
+                        const auto wave = post_attention_rows::waveOf(tbl[rBase + r], banks[rBase + r]);
+                        const unsigned char *codes;
+                        const float *scales;
+                        if constexpr (K == 4096u)
+                        {
+                            codes = wave.activationCodes;
+                            scales = wave.activationScales;
+                        }
+                        else
+                        {
+                            const shared_fp8::SharedDownInput live(wave.gate);
+                            codes = live.codes;
+                            scales = live.scales;
+                        }
+                        const unsigned dstAddr = static_cast<unsigned>(__cvta_generic_to_shared(&b(r * 8u + pCol, off)));
+                        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(dstAddr), "l"(codes + p * 128u + lane * 8u) : "memory");
+                        if (lane < 8u)
+                        {
+                            if constexpr (K == 1024u)
+                            {
+                                const float sc = scales[lane] * expScale;
+                                s.factor[r][lane] = sc;
+                                s.factor[r][8u + lane] = sc;
+                            }
+                            else s.factor[r][group * 8u + lane] = scales[p + lane] * expScale;
+                        }
+                    }
+                    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\nfence.proxy.async.shared::cta;" ::: "memory");
+                    if constexpr (K == 1024u) __syncthreads();
+                    else asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
+                }
+                {
+                    const unsigned tid = flow::again(threadIdx.x), lane = tid & 127u, group = tid >> 7;
+                    const unsigned pNow = K == 4096u ? (group + parkedU32(gs.job) * 2u) * 8u : 0u;
+                    const unsigned char (*rows)[K + kRowSkew];
+                    if constexpr (K == 4096u) rows = gs.shared.gateUp;
+                    else rows = gs.shared.sharedDown + group * 8u;
+                    auto &s = gs.shared.panel;
+                    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[K == 1024u ? 0u : group].bytes)), Layout{});
+                    auto thr = make_tiled_mma(Op{}).get_slice(lane);
+                    auto ac = thr.partition_A(make_identity_tensor(Shape<_64, _32>{}));
+                    float part[32] = {};
+#pragma unroll
+                    for (auto &v : part) warpgroup_fence_operand(v);
+#pragma unroll 1
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        unsigned w[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            auto [row, inner] = ac(i * 4);
+                            const auto *line = rows[int(row) & 7] + (pNow + (unsigned(int(row)) >> 3)) * 128u + int(inner);
+                            w[i] = *reinterpret_cast<const unsigned *>(line + j * 32);
+                        }
+                        auto fb = thr.make_fragment_B(thr.partition_B(b));
+                        warpgroup_arrive();
+                        Op::fma(w[0], w[1], w[2], w[3], fb(0, 0, j),
+                            part[0], part[1], part[2], part[3], part[4], part[5], part[6], part[7],
+                            part[8], part[9], part[10], part[11], part[12], part[13], part[14], part[15],
+                            part[16], part[17], part[18], part[19], part[20], part[21], part[22], part[23],
+                            part[24], part[25], part[26], part[27], part[28], part[29], part[30], part[31]);
+                        warpgroup_commit_batch();
+                        warpgroup_wait<0>();
                     }
 #pragma unroll
                     for (auto &v : part) warpgroup_fence_operand(v);
-                    Op::fma(w[0], w[1], w[2], w[3], fb(0, 0, j), part[0], part[1], part[2], part[3]);
+                    auto cc = thr.partition_C(make_identity_tensor(Shape<_64, _64>{}));
+                    const unsigned localBase = (flow::again(threadIdx.x) >> 7) * 8u;
+                    const unsigned count = min(8u, parkedU32(gs.ticket[3]) - parkedU32(gs.done));
+#pragma unroll
+                    for (int i = 0; i < 32; ++i)
+                    {
+                        auto [row, c] = cc(i);
+                        const unsigned rBatch = unsigned(int(c)) >> 3, pIn = unsigned(int(c)) & 7u;
+                        if ((unsigned(int(row)) >> 3) == pIn && rBatch < count)
+                            s.raw[rBatch][localBase + pIn][unsigned(int(row)) & 7u] = part[i];
+                    }
                 }
-                warpgroup_commit_batch();
-                warpgroup_wait<0>();
-#pragma unroll
-                for (auto &v : part) warpgroup_fence_operand(v);
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
+                if constexpr (K == 4096u)
                 {
-                    auto [row, c] = cc(i);
-                    if (int(row) / 8 == int(c)) s.raw[rowBase + p + int(c)][int(row) % 8] = part[i];
-                }
-            }
-            if constexpr (K == 1024) asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
-            else __syncthreads();
-            if ((K == 1024 ? lane : threadIdx.x) < 8u)
-            {
-                float sum = 0;
+                    __syncthreads();
+                    const unsigned tid = flow::again(threadIdx.x);
+                    if (tid < 64u)
+                    {
+                        const unsigned rBase = parkedU32(gs.done);
+                        const unsigned count = min(8u, parkedU32(gs.ticket[3]) - rBase);
+                        const unsigned passNow = parkedU32(gs.job);
+                        const unsigned rBatch = tid >> 3, cOut = tid & 7u;
+                        if (rBatch < count)
+                        {
+                            auto &s = gs.shared.panel;
+                            float sum = passNow ? s.partialSum[rBatch][cOut] : 0.f;
 #pragma unroll
-                for (unsigned p = 0; p < panels; ++p) sum = __fmaf_rn(s.raw[rowBase + p][lane], s.factor[rowBase + p], sum);
-                out[rowBase + lane] = __bfloat162float(__float2bfloat16_rn(sum));
+                            for (unsigned q = 0; q < 16u; ++q) sum = __fmaf_rn(s.raw[rBatch][q][cOut], s.factor[rBatch][q], sum);
+                            if (passNow == 0u) s.partialSum[rBatch][cOut] = sum;
+                            else
+                            {
+                                const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
+                                const auto wave = post_attention_rows::waveOf(parkedTable(gs)[rBase + rBatch], banks[rBase + rBatch]);
+                                float *const dst = ((stripeNow * 8u) & 64u ? wave.up : wave.gate) + (stripeNow * 8u / 128u) * 64u + (stripeNow * 8u) % 64u;
+                                dst[cOut] = __bfloat162float(__float2bfloat16_rn(sum));
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+                if constexpr (passes > 1u)
+                {
+                    if (!threadIdx.x) gs.job = parkedU32(gs.job) + 1u;
+                    __syncthreads();
+                }
+                else break;
             }
-            __syncthreads();
+            if constexpr (K == 1024u)
+            {
+                const unsigned tid = flow::again(threadIdx.x), lane = tid & 127u, group = tid >> 7, rowBase = group * 8u;
+                asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
+                if (lane < 64u)
+                {
+                    const unsigned rBase = parkedU32(gs.done);
+                    const unsigned count = min(8u, parkedU32(gs.ticket[3]) - rBase);
+                    const unsigned rBatch = lane >> 3, cOut = lane & 7u;
+                    if (rBatch < count)
+                    {
+                        auto &s = gs.shared.panel;
+                        float sum = 0.f;
+#pragma unroll
+                        for (unsigned q = 0; q < 8u; ++q) sum = __fmaf_rn(s.raw[rBatch][rowBase + q][cOut], s.factor[rBatch][rowBase + q], sum);
+                        const unsigned stripeNow = blockIdx.x - Rows::kFirstStripe;
+                        parkedTable(gs)[rBase + rBatch].sharedFloating.output[stripeNow * 16u + rowBase + cOut] = __bfloat162float(__float2bfloat16_rn(sum));
+                    }
+                }
+                __syncthreads();
+            }
         }
 
         /** @brief Build LPT (m_e-descending) unique-expert chunks (R=1..8 rows/chunk) and look up each unique expert's MXFP4 pointers once. */
@@ -511,18 +673,21 @@ namespace
         {
             const unsigned t = threadIdx.x;
             const unsigned S = rows * kRoutes;
-            if (t < S)
+            static_assert(WideGroupScratch::kMaxPairs <= 512u, "buildGroupPlan assumes S <= 512");
+#pragma unroll 1
+            for (unsigned idx = t; idx < S; idx += 256u)
             {
-                const unsigned row = t / kRoutes, slot = t % kRoutes;
+                const unsigned row = idx / kRoutes, slot = idx % kRoutes;
                 const unsigned eid = static_cast<unsigned>(table[row].routes.ids[slot]);
                 if (eid >= kExperts) __trap();
-                gs.plan.slotExp[t] = eid;
+                gs.plan.slotExp[idx] = eid;
             }
             gs.plan.cnt[t] = 0u;
             if (t <= WideGroupScratch::kMaxRows) gs.plan.bucketCnt[t] = 0u;
             __syncthreads();
-            unsigned posInExp = 0u;
-            if (t < S) posInExp = atomicAdd(&gs.plan.cnt[gs.plan.slotExp[t]], 1u);
+            unsigned posInExp0 = 0u, posInExp1 = 0u;
+            if (t < S) posInExp0 = atomicAdd(&gs.plan.cnt[gs.plan.slotExp[t]], 1u);
+            if (t + 256u < S) posInExp1 = atomicAdd(&gs.plan.cnt[gs.plan.slotExp[t + 256u]], 1u);
             __syncthreads();
             const unsigned c = gs.plan.cnt[t];
             if (c)
@@ -531,32 +696,34 @@ namespace
                 atomicAdd(&gs.plan.bucketCnt[clamped], 1u);
             }
             unsigned totalPairs = 0u;
-            const unsigned pairBase = blockExclScan256(c, gs.plan.warpSum, totalPairs);
+            const unsigned pairBase = blockExclScan256(gs.plan.cnt[t], gs.plan.warpSum, totalPairs);
             gs.plan.off[t] = pairBase;
             __syncthreads();
             if (t < S)
             {
                 const unsigned row = t / kRoutes, slot = t % kRoutes;
-                gs.plan.pairTmp[gs.plan.off[gs.plan.slotExp[t]] + posInExp] = (row << 3) | slot;
+                gs.plan.pairTmp[gs.plan.off[gs.plan.slotExp[t]] + posInExp0] = (row << 3) | slot;
+            }
+            if (t + 256u < S)
+            {
+                const unsigned idx = t + 256u;
+                const unsigned row = idx / kRoutes, slot = idx % kRoutes;
+                gs.plan.pairTmp[gs.plan.off[gs.plan.slotExp[idx]] + posInExp1] = (row << 3) | slot;
             }
             if (!t)
             {
                 unsigned rank = 0u;
-                for (int b = int(WideGroupScratch::kMaxRows); b >= 1; --b)
+#pragma unroll 1
+                for (int b = int(rows); b >= 1; --b)
                 {
                     gs.plan.bucketOff[b] = rank;
                     rank += gs.plan.bucketCnt[b];
                 }
                 plan->numUnique = rank;
-                const unsigned long long bankAddr = Experts::table(table[0]);
-                if constexpr (Experts::kPlaced)
-                    if (reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(table[0].experts.routes).source) != bankAddr) __trap();
-                gs.plan.bankLo = unsigned(bankAddr);
-                gs.plan.bankHi = unsigned(bankAddr >> 32);
                 gs.plan.numUnique = rank;
             }
             __syncthreads();
-            if (c)
+            if (const unsigned c = gs.plan.cnt[t]; c)
             {
                 const unsigned clamped = c <= WideGroupScratch::kMaxRows ? c : WideGroupScratch::kMaxRows;
                 const unsigned pos = atomicAdd(&gs.plan.bucketOff[clamped], 1u);
@@ -564,34 +731,37 @@ namespace
             }
             __syncthreads();
             const unsigned numUnique = gs.plan.numUnique;
-            const unsigned long long bankAddr = static_cast<unsigned long long>(gs.plan.bankLo) | (static_cast<unsigned long long>(gs.plan.bankHi) << 32);
+            const unsigned chunkShift = (rows <= 12u && numUnique <= 8u) ? 2u : 3u;
+            const unsigned chunkCap = 1u << chunkShift;
             const unsigned lptCnt = t < numUnique ? gs.plan.cnt[gs.plan.lptExp[t]] : 0u;
-            const unsigned nChunks = (lptCnt + WideGroupScratch::kChunkRows - 1u) / WideGroupScratch::kChunkRows;
+            const unsigned nChunks = (lptCnt + chunkCap - 1u) >> chunkShift;
             unsigned numChunks = 0u;
             const unsigned chunkBase = blockExclScan256(nChunks, gs.plan.warpSum, numChunks);
             if (!t) plan->numChunks = numChunks;
+#pragma unroll 1
+            for (unsigned ci = t; ci < numChunks; ci += 256u) plan->chunkGuDone[ci] = 0u;
             if (t < numUnique)
             {
                 const unsigned eid = gs.plan.lptExp[t];
                 const unsigned pBase = gs.plan.off[eid];
-#pragma unroll 1
-                for (unsigned m = 0; m < 3u; ++m)
-                {
-                    const Pointers ep = lookUpMatrixGrouped(bankAddr, eid, m);
-                    plan->uniquePayload[t][m] = ep.payload;
-                    plan->uniqueExponent[t][m] = ep.exponent;
-                }
                 for (unsigned ci = 0; ci < nChunks; ++ci)
                 {
-                    const unsigned pIdx = pBase + ci * WideGroupScratch::kChunkRows;
-                    const unsigned rem = lptCnt - ci * WideGroupScratch::kChunkRows;
-                    const unsigned cnt = rem < WideGroupScratch::kChunkRows ? rem : WideGroupScratch::kChunkRows;
+                    const unsigned pIdx = pBase + ci * chunkCap;
+                    const unsigned rem = lptCnt - ci * chunkCap;
+                    const unsigned cnt = rem < chunkCap ? rem : chunkCap;
                     plan->chunkExpert[chunkBase + ci] = t;
                     plan->chunkCount[chunkBase + ci] = cnt;
 #pragma unroll
                     for (unsigned r = 0; r < WideGroupScratch::kChunkRows; ++r)
                         plan->chunkPairs[chunkBase + ci][r] = (r < cnt) ? gs.plan.pairTmp[pIdx + r] : 0u;
                 }
+            }
+#pragma unroll 1
+            for (unsigned idx = t; idx < numUnique * 3u; idx += 256u)
+            {
+                const unsigned u = idx / 3u, m = idx % 3u, eid = gs.plan.lptExp[u];
+                plan->uniquePayload[u][m] = gs.plan.allPayload[eid][m];
+                plan->uniqueExponent[u][m] = gs.plan.allExponent[eid][m];
             }
         }
 
@@ -608,29 +778,13 @@ namespace
             }
         }
 
-        /** @brief Low-register exact K32 contribution for 1 row (streams SMEM input 1 word at a time). */
-        __device__ __forceinline__ float contrib1(const unsigned (&in0)[8], float s0, int4 packed, unsigned exponent)
+        /** @brief Release-publish @p delta completed jobs in one reduction (no return register or per-job MEMBAR.GL). */
+        __device__ __forceinline__ void addReleaseN(std::uint32_t *p, unsigned delta)
         {
-            constexpr unsigned lo = 0x03020100u, hi = 0x0c080604u;
-            const unsigned data[4] = {unsigned(packed.x), unsigned(packed.y), unsigned(packed.z), unsigned(packed.w)};
-            int pos0 = 0, neg0 = 0;
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                const unsigned idx = data[j >> 1] >> ((j & 1) * 16);
-                unsigned pos, neg;
-                asm("prmt.b32 %0,%1,%2,%3;" : "=r"(pos) : "r"(lo), "r"(hi), "r"(idx));
-                asm("prmt.b32 %0,%1,%2,%3;" : "=r"(neg) : "r"(lo), "r"(hi), "r"(idx ^ 0x8888u));
-                const int a0 = static_cast<int>(in0[j]);
-                pos0 = __dp4a(a0, int(pos), pos0);
-                neg0 = __dp4a(a0, int(neg), neg0);
-            }
-            return ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kMX>(
-                pos0 - neg0, 0, s0, ::llaminar2::mxfp4::powerOfTwoBF16Word(static_cast<std::uint8_t>(exponent)),
-                0, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
+            asm volatile("red.release.gpu.global.add.u32 [%0],%1;" :: "l"(p), "r"(delta) : "memory");
         }
 
-        /** @brief Streaming load of a single-use MXFP4 weight packet (evicts first from L1/L2 to preserve activations in H100's 50 MB L2). */
+        /** @brief Streaming 128-bit weight packet load (512 B/warp in 1 LDG.E.128, evict-first for L2 activations). */
         __device__ __forceinline__ int4 loadWeightStream16(const int4 *p)
         {
             int4 v;
@@ -638,421 +792,715 @@ namespace
             return v;
         }
 
-        /** @brief Fine-grained 32-col Gate or Up tile: UNROLL=4 streaming MLP, zero SMEM weight bounce, 1x weight load for c<=8 rows. */
-
-        /** @brief Low-register exact K32 contribution for up to 4 rows sharing one decoded MXFP4 weight packet (2-row inner pair avoids spilling). */
-        template <unsigned KBlocks>
-        __device__ __forceinline__ void accum4(const unsigned (&input)[WideGroupScratch::kChunkRows][KBlocks][8],
-            const float (&scale)[WideGroupScratch::kChunkRows][KBlocks], unsigned rb, unsigned c, unsigned k,
-            int4 packed, unsigned exponent, float &a0, float &a1, float &a2, float &a3)
+        /** @brief Streaming 32-bit weight word load for coalesced 128B warp reads into IMMA A fragments. */
+        __device__ __forceinline__ unsigned loadWeightWordStream(const unsigned *p)
         {
-            constexpr unsigned lo = 0x03020100u, hi = 0x0c080604u;
-            const auto ew = ::llaminar2::mxfp4::powerOfTwoBF16Word(static_cast<std::uint8_t>(exponent));
-            const unsigned d0 = unsigned(packed.x), d1 = unsigned(packed.y), d2 = unsigned(packed.z), d3 = unsigned(packed.w);
-            const auto pair = [&](unsigned r0, float &acc0, float &acc1) {
-                const unsigned r1 = r0 + 1u;
-                if (r0 >= c) return;
-                const bool has1 = r1 < c;
-                int p0 = 0, n0 = 0, p1 = 0, n1 = 0;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                {
-                    const unsigned word = (j < 4) ? ((j < 2) ? d0 : d1) : ((j < 6) ? d2 : d3);
-                    const unsigned idx = word >> ((j & 1) * 16);
-                    unsigned pos, neg;
-                    asm("prmt.b32 %0,%1,%2,%3;" : "=r"(pos) : "r"(lo), "r"(hi), "r"(idx));
-                    asm("prmt.b32 %0,%1,%2,%3;" : "=r"(neg) : "r"(lo), "r"(hi), "r"(idx ^ 0x8888u));
-                    const int x0 = int(input[r0][k][j]);
-                    p0 = __dp4a(x0, int(pos), p0);
-                    n0 = __dp4a(x0, int(neg), n0);
-                    if (has1)
-                    {
-                        const int x1 = int(input[r1][k][j]);
-                        p1 = __dp4a(x1, int(pos), p1);
-                        n1 = __dp4a(x1, int(neg), n1);
-                    }
-                }
-                acc0 = __fadd_rn(acc0, ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kMX>(p0 - n0, 0, scale[r0][k], ew, 0, 0u, 0, 0, 0, 0u, 0, 0, 0, 0));
-                if (has1)
-                    acc1 = __fadd_rn(acc1, ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kMX>(p1 - n1, 0, scale[r1][k], ew, 0, 0u, 0, 0, 0, 0u, 0, 0, 0, 0));
-            };
-            pair(rb + 0u, a0, a1);
-            pair(rb + 2u, a2, a3);
+            unsigned v;
+            asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+            return v;
         }
 
-        /** @brief Fine-grained 32-col Gate or Up tile: UNROLL=4 streaming MLP, zero SMEM weight bounce, 1x weight load for c<=8 rows. */
-        __device__ __forceinline__ void gateOrUpTileGrouped(const Pointers &mat, unsigned c, GroupedScratch &gs,
-            float (&outBuf)[WideGroupScratch::kChunkRows][32])
+        /** @brief Exact signed K32 INT8 Tensor-Core dot: A = 16 weight cols x 32, B = 32 x 8 rows (col-major). */
+        __device__ __forceinline__ void immaM16N8K32(int (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1)
         {
-            const Plane w = plane(mat);
-            const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
-            const unsigned col = (parkedU32(gs.job) & 31u) * 32u + lane;
-            if (c == 1u)
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+        }
+
+        /** @brief Convert MXFP4 E8M0 exponent byte once per column for shared reuse across row pairs. */
+        __device__ __forceinline__ float mxWeightScale(unsigned exponent)
+        {
+            return ::llaminar2::native_quantised_scale::stagedNativeScale(
+                ::llaminar2::mxfp4::powerOfTwoBF16Word(static_cast<std::uint8_t>(exponent)));
+        }
+
+        /** @brief Exact canonical MXFP4 K32 block fold into FP32 accumulator (0-ULP bitwise equal to serial decode). */
+        __device__ __forceinline__ float foldBlockScaled(float acc, int dot, float actScale, float weightScale)
+        {
+            return __fadd_rn(acc, ::llaminar2::device_native_quantised_contract::singleScaleBlock(dot, weightScale, actScale));
+        }
+
+        /** @brief Low-register exact K32 contribution for 1 row using linear SMEM layout (8 DP4As, zero stagePacket). */
+        __device__ __forceinline__ float contrib1Linear(const unsigned (&inLo)[4], const unsigned (&inHi)[4], float s0, int4 packed, unsigned exponent)
+        {
+            const unsigned data[4] = {unsigned(packed.x), unsigned(packed.y), unsigned(packed.z), unsigned(packed.w)};
+            int dot = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
             {
+                unsigned wLo, wHi;
+                ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(data[j], wLo, wHi);
+                dot = __dp4a(int(inLo[j]), int(wLo), dot);
+                dot = __dp4a(int(inHi[j]), int(wHi), dot);
+            }
+            return ::llaminar2::device_native_quantised_contract::singleScaleBlock(dot, mxWeightScale(exponent), s0);
+        }
+
+        /** @brief Continuous 2x-MLP software-pipelined c==1 32-col Gate+Up+SwiGLU across half=0->half=1 (zero cold stalls, 0-ULP). */
+        __device__ __forceinline__ void gateAndUpSwiGLU1(const WideGroupScratch *plan, GroupedScratch &gs)
+        {
+            const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+            const unsigned cj0 = parkedU32(gs.job);
+            const unsigned u = plan->chunkExpert[cj0 >> 5];
+            const unsigned col = (cj0 & 31u) * 32u + lane;
+            const Plane wG = plane(Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]});
+            const Plane wU = plane(Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]});
+            const auto stepOff = [&](unsigned s) -> std::size_t {
+                return std::size_t((warp + (s >> 3) * 8u) * 8u + (s & 7u)) * kMiddlePitch + col;
+            };
+            std::size_t off0 = stepOff(0u);
+            int4 pG = loadWeightStream16(wG.payload + off0);
+            int4 pU = loadWeightStream16(wU.payload + off0);
+            unsigned eG = __ldg(wG.exponent + off0);
+            unsigned eU = __ldg(wU.exponent + off0);
+            float psG = 0.f, psU = 0.f;
 #pragma unroll 1
-                for (unsigned half = 0u; half < 2u; ++half)
+            for (unsigned step = 0u; step < 16u; ++step)
+            {
+                const unsigned half = step >> 3, h = step & 7u;
+                const unsigned part = warp + half * 8u, k = part * 8u + h;
+                unsigned inLo[4], inHi[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
                 {
-                    const unsigned part = warp + half * 8u, kBase = part * 8u;
-                    float ps = 0.f;
-#pragma unroll 1
-                    for (unsigned h = 0u; h < 2u; ++h)
-                    {
-                        const unsigned k = kBase + h * 4u;
-                        const std::size_t off = std::size_t(k) * kMiddlePitch + col;
-                        const int4 p0 = loadWeightStream16(w.payload + off);
-                        const int4 p1 = loadWeightStream16(w.payload + off + kMiddlePitch);
-                        const int4 p2 = loadWeightStream16(w.payload + off + 2u * kMiddlePitch);
-                        const unsigned e0 = __ldg(w.exponent + off);
-                        const unsigned e1 = __ldg(w.exponent + off + kMiddlePitch);
-                        const unsigned e2 = __ldg(w.exponent + off + 2u * kMiddlePitch);
-                        ps = __fadd_rn(ps, contrib1(gs.gu.input[0][k], gs.gu.scale[0][k], p0, e0));
-                        const int4 p3 = loadWeightStream16(w.payload + off + 3u * kMiddlePitch);
-                        const unsigned e3 = __ldg(w.exponent + off + 3u * kMiddlePitch);
-                        ps = __fadd_rn(ps, contrib1(gs.gu.input[0][k + 1u], gs.gu.scale[0][k + 1u], p1, e1));
-                        ps = __fadd_rn(ps, contrib1(gs.gu.input[0][k + 2u], gs.gu.scale[0][k + 2u], p2, e2));
-                        ps = __fadd_rn(ps, contrib1(gs.gu.input[0][k + 3u], gs.gu.scale[0][k + 3u], p3, e3));
-                    }
-                    gs.gu.part1[part][lane] = ps;
+                    inLo[j] = gs.gu.input[k][0][0][j];
+                    inHi[j] = gs.gu.input[k][1][0][j];
                 }
-                __syncthreads();
-                if (t < 32u)
+                const float s0 = gs.gu.scale[k][0];
+                const std::size_t nextOff = (step + 1u < 16u) ? stepOff(step + 1u) : 0u;
+                int4 nG = {};
+                unsigned neG = 0u;
+                if (step + 1u < 16u)
+                {
+                    nG = loadWeightStream16(wG.payload + nextOff);
+                    neG = __ldg(wG.exponent + nextOff);
+                }
+                psG = __fadd_rn(psG, contrib1Linear(inLo, inHi, s0, pG, eG));
+                pG = nG; eG = neG;
+                int4 nU = {};
+                unsigned neU = 0u;
+                if (step + 1u < 16u)
+                {
+                    nU = loadWeightStream16(wU.payload + nextOff);
+                    neU = __ldg(wU.exponent + nextOff);
+                }
+                psU = __fadd_rn(psU, contrib1Linear(inLo, inHi, s0, pU, eU));
+                pU = nU; eU = neU;
+                if (h == 7u)
+                {
+                    gs.gu.part1[0][part][lane] = psG;
+                    gs.gu.part1[1][part][lane] = psU;
+                    psG = 0.f;
+                    psU = 0.f;
+                }
+            }
+            __syncthreads();
+            if (t < 32u)
+            {
+                float vG = 0.f, vU = 0.f;
+#pragma unroll
+                for (int part = 0; part < 16; ++part)
+                {
+                    vG = ::moe_accumulate_rn(vG, gs.gu.part1[0][part][t]);
+                    vU = ::moe_accumulate_rn(vU, gs.gu.part1[1][part][t]);
+                }
+                const unsigned cj = parkedU32(gs.job);
+                const unsigned pair = plan->chunkPairs[cj >> 5][0];
+                const auto &ro = parkedTable(gs)[pair >> 3].experts.routed;
+                const std::size_t off = std::size_t(pair & 7u) * 1024u + (cj & 31u) * 32u;
+                rank_experts::publishExpertDecodeSwiGLUK32(vG, vU, ro.codes + off, ro.scales + off / 32u, int(t), ro.operandLimit);
+            }
+        }
+
+        /**
+         * @brief Contiguous 32-col Gate or Up IMMA tile for c=2..8 with continuous 2-step-ahead prefetch across half=0->half=1
+         *        (1024 B/warp in flight = 2x HBM3 MLP, zero half=0->half=1 cold stall, 1x warp-coalesced exp, 0 B spills, 0-ULP).
+         */
+        __device__ __forceinline__ void gateOrUpTileGrouped(const Pointers &mat, unsigned c, GroupedScratch &gs, bool storeGate)
+        {
+            {
+                const Plane w = plane(mat);
+                const unsigned t = flow::again(threadIdx.x), warp = t >> 5, lane = t & 31u;
+                const unsigned colBase = (parkedU32(gs.job) & 31u) * 32u;
+                const unsigned g = lane >> 2, j = lane & 3u, r0 = 2u * j, r1 = r0 + 1u;
+                const unsigned *wpBase = reinterpret_cast<const unsigned *>(w.payload + std::size_t(warp * 8u) * kMiddlePitch + colBase);
+                const std::uint8_t *epBase = w.exponent + std::size_t(warp * 8u) * kMiddlePitch + colBase;
+                const auto stepOff = [](unsigned s) -> std::size_t {
+                    return std::size_t((s >> 3) * 64u + (s & 7u)) * kMiddlePitch;
+                };
+                // Prime 2 steps ahead (step 0 and step 1 -> 1024 B/warp in flight from HBM3!)
+                unsigned w0L = loadWeightWordStream(wpBase + g * 4u + j);
+                unsigned w0H = loadWeightWordStream(wpBase + (g + 8u) * 4u + j);
+                unsigned w1L = loadWeightWordStream(wpBase + (g + 16u) * 4u + j);
+                unsigned w1H = loadWeightWordStream(wpBase + (g + 24u) * 4u + j);
+                unsigned e0 = __ldg(epBase + lane);
+                const unsigned *wp1 = wpBase + std::size_t(kMiddlePitch) * 4u;
+                const std::uint8_t *ep1 = epBase + kMiddlePitch;
+                unsigned m0L = loadWeightWordStream(wp1 + g * 4u + j);
+                unsigned m0H = loadWeightWordStream(wp1 + (g + 8u) * 4u + j);
+                unsigned m1L = loadWeightWordStream(wp1 + (g + 16u) * 4u + j);
+                unsigned m1H = loadWeightWordStream(wp1 + (g + 24u) * 4u + j);
+                unsigned e1 = __ldg(ep1 + lane);
+                float acc0[4] = {}, acc1[4] = {};
+#pragma unroll 1
+                for (unsigned step = 0u; step < 16u; ++step)
+                {
+                    const unsigned half = step >> 3, h = step & 7u;
+                    const unsigned part = warp + half * 8u, k = part * 8u + h;
+                    unsigned n0L = 0u, n0H = 0u, n1L = 0u, n1H = 0u, e2 = 0u;
+                    if (step + 2u < 16u)
+                    {
+                        const std::size_t off2 = stepOff(step + 2u);
+                        const unsigned *wp2 = wpBase + off2 * 4u;
+                        n0L = loadWeightWordStream(wp2 + g * 4u + j);
+                        n0H = loadWeightWordStream(wp2 + (g + 8u) * 4u + j);
+                        n1L = loadWeightWordStream(wp2 + (g + 16u) * 4u + j);
+                        n1H = loadWeightWordStream(wp2 + (g + 24u) * 4u + j);
+                        e2 = __ldg(epBase + off2 + lane);
+                    }
+                    const unsigned in0 = gs.gu.input[k][0][g][j], in1 = gs.gu.input[k][1][g][j];
+                    const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
+                    const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
+                    const float ws = mxWeightScale(e0);
+                    unsigned a0, a1, a2, a3;
+                    int d[4];
+                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0L, a0, a2);
+                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0H, a1, a3);
+                    immaM16N8K32(d, a0, a1, a2, a3, in0, in1);
+                    {
+                        const float ws0L = __shfl_sync(0xffffffffu, ws, g);
+                        acc0[0] = foldBlockScaled(acc0[0], d[0], s0, ws0L);
+                        acc0[1] = foldBlockScaled(acc0[1], d[1], s1, ws0L);
+                        const float ws0H = __shfl_sync(0xffffffffu, ws, g + 8u);
+                        acc0[2] = foldBlockScaled(acc0[2], d[2], s0, ws0H);
+                        acc0[3] = foldBlockScaled(acc0[3], d[3], s1, ws0H);
+                    }
+                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1L, a0, a2);
+                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1H, a1, a3);
+                    immaM16N8K32(d, a0, a1, a2, a3, in0, in1);
+                    {
+                        const float ws1L = __shfl_sync(0xffffffffu, ws, g + 16u);
+                        acc1[0] = foldBlockScaled(acc1[0], d[0], s0, ws1L);
+                        acc1[1] = foldBlockScaled(acc1[1], d[1], s1, ws1L);
+                        const float ws1H = __shfl_sync(0xffffffffu, ws, g + 24u);
+                        acc1[2] = foldBlockScaled(acc1[2], d[2], s0, ws1H);
+                        acc1[3] = foldBlockScaled(acc1[3], d[3], s1, ws1H);
+                    }
+                    w0L = m0L; w0H = m0H; w1L = m1L; w1H = m1H; e0 = e1;
+                    m0L = n0L; m0H = n0H; m1L = n1L; m1H = n1H; e1 = e2;
+                    if (h == 7u)
+                    {
+                        if (r0 < c)
+                        {
+                            gs.gu.part[r0][part][g] = acc0[0];
+                            gs.gu.part[r0][part][g + 8u] = acc0[2];
+                            gs.gu.part[r0][part][g + 16u] = acc1[0];
+                            gs.gu.part[r0][part][g + 24u] = acc1[2];
+                        }
+                        if (r1 < c)
+                        {
+                            gs.gu.part[r1][part][g] = acc0[1];
+                            gs.gu.part[r1][part][g + 8u] = acc0[3];
+                            gs.gu.part[r1][part][g + 16u] = acc1[1];
+                            gs.gu.part[r1][part][g + 24u] = acc1[3];
+                        }
+                        acc0[0] = acc0[1] = acc0[2] = acc0[3] = 0.f;
+                        acc1[0] = acc1[1] = acc1[2] = acc1[3] = 0.f;
+                    }
+                }
+            }
+            __syncthreads();
+            if (storeGate)
+            {
+                const unsigned t = flow::again(threadIdx.x), warp = t >> 5, lane = t & 31u;
+                if (warp < c)
                 {
                     float v = 0.f;
 #pragma unroll
-                    for (int part = 0; part < 16; ++part) v = ::moe_accumulate_rn(v, gs.gu.part1[part][t]);
-                    outBuf[0][t] = v;
-                }
-                __syncthreads();
-                return;
-            }
-#pragma unroll 1
-            for (unsigned half = 0u; half < 2u; ++half)
-            {
-                const unsigned part = warp + half * 8u, kBase = part * 8u;
-                float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-#pragma unroll 1
-                for (unsigned h = 0u; h < 2u; ++h)
-                {
-                    const unsigned k = kBase + h * 4u;
-                    const std::size_t off = std::size_t(k) * kMiddlePitch + col;
-                    const int4 p0 = loadWeightStream16(w.payload + off);
-                    const int4 p1 = loadWeightStream16(w.payload + off + kMiddlePitch);
-                    const unsigned e0 = __ldg(w.exponent + off);
-                    const unsigned e1 = __ldg(w.exponent + off + kMiddlePitch);
-                    accum4<128>(gs.gu.input, gs.gu.scale, 0u, c, k, p0, e0, a0, a1, a2, a3);
-                    const int4 p2 = loadWeightStream16(w.payload + off + 2u * kMiddlePitch);
-                    const unsigned e2 = __ldg(w.exponent + off + 2u * kMiddlePitch);
-                    accum4<128>(gs.gu.input, gs.gu.scale, 0u, c, k + 1u, p1, e1, a0, a1, a2, a3);
-                    const int4 p3 = loadWeightStream16(w.payload + off + 3u * kMiddlePitch);
-                    const unsigned e3 = __ldg(w.exponent + off + 3u * kMiddlePitch);
-                    accum4<128>(gs.gu.input, gs.gu.scale, 0u, c, k + 2u, p2, e2, a0, a1, a2, a3);
-                    accum4<128>(gs.gu.input, gs.gu.scale, 0u, c, k + 3u, p3, e3, a0, a1, a2, a3);
-                }
-                if (0u < c) gs.gu.part[0u][warp][lane] = a0;
-                if (1u < c) gs.gu.part[1u][warp][lane] = a1;
-                if (2u < c) gs.gu.part[2u][warp][lane] = a2;
-                if (3u < c) gs.gu.part[3u][warp][lane] = a3;
-                __syncthreads();
-                if (const unsigned rw = t >> 5; rw < c)
-                {
-                    float v = half ? outBuf[rw][lane] : 0.f;
-#pragma unroll
-                    for (unsigned p = 0u; p < 8u; ++p) v = ::moe_accumulate_rn(v, gs.gu.part[rw][p][lane]);
-                    outBuf[rw][lane] = v;
+                    for (unsigned p = 0u; p < 16u; ++p) v = ::moe_accumulate_rn(v, gs.gu.part[warp][p][lane]);
+                    gs.gu.gate[warp][lane] = v;
                 }
                 __syncthreads();
             }
         }
 
-        /** @brief Warp-K-outer Down sweep (256 cols/job): UNROLL=4 streaming MLP, zero SMEM weight bounce, 1x weight load for c<=8 rows. */
+        /** @brief Fine-grained 128-col Warp-K-outer Down sweep (32 jobs/chunk): 2-ahead pipelined DP4A (c==1) + 2x-MLP IMMA (c=2..8). */
         __device__ __forceinline__ void executeDownJobGrouped(const Plane &w, unsigned c,
             WideGroupScratch *plan, GroupedScratch &gs)
         {
             const unsigned t = threadIdx.x;
             const unsigned cj = parkedU32(gs.job);
-            const unsigned col = (cj & 15u) * 256u + t;
-            const unsigned chNow = cj >> 4;
+            const unsigned chNow = cj >> 5;
+            const unsigned colBlock = cj & 31u;
             if (c == 1u)
             {
-                float acc = 0.f;
+                const unsigned half = t >> 7, colOff = t & 127u, col = colBlock * 128u + colOff;
+                const unsigned pair0 = half * 8u;
+                std::size_t off = std::size_t(pair0 * 2u) * 4096u + col;
+                int4 p0 = loadWeightStream16(w.payload + off);
+                unsigned e0 = __ldg(w.exponent + off);
+                int4 p1 = loadWeightStream16(w.payload + off + 4096u);
+                unsigned e1 = __ldg(w.exponent + off + 4096u);
 #pragma unroll 1
-                for (unsigned pair = 0u; pair < 8u; ++pair)
+                for (unsigned q = 0u; q < 8u; ++q)
                 {
-                    const unsigned k = pair * 4u;
-                    const std::size_t off = std::size_t(k) * 4096u + col;
-                    const int4 p0 = loadWeightStream16(w.payload + off);
-                    const int4 p1 = loadWeightStream16(w.payload + off + 4096u);
-                    const int4 p2 = loadWeightStream16(w.payload + off + 8192u);
-                    const unsigned e0 = __ldg(w.exponent + off);
-                    const unsigned e1 = __ldg(w.exponent + off + 4096u);
-                    const unsigned e2 = __ldg(w.exponent + off + 8192u);
-                    const float a0 = __fadd_rn(0.f, contrib1(gs.dn.input[0][k], gs.dn.scale[0][k], p0, e0));
-                    const int4 p3 = loadWeightStream16(w.payload + off + 12288u);
-                    const unsigned e3 = __ldg(w.exponent + off + 12288u);
-                    acc = ::moe_accumulate_rn(acc, __fadd_rn(a0, contrib1(gs.dn.input[0][k + 1u], gs.dn.scale[0][k + 1u], p1, e1)));
-                    const float a2 = __fadd_rn(0.f, contrib1(gs.dn.input[0][k + 2u], gs.dn.scale[0][k + 2u], p2, e2));
-                    acc = ::moe_accumulate_rn(acc, __fadd_rn(a2, contrib1(gs.dn.input[0][k + 3u], gs.dn.scale[0][k + 3u], p3, e3)));
+                    const unsigned pair = pair0 + q, k = pair * 2u;
+                    const float a0 = __fadd_rn(0.f, contrib1Linear(gs.dn.input[k][0][0], gs.dn.input[k][1][0], gs.dn.scale[k][0], p0, e0));
+                    if (q + 1u < 8u)
+                    {
+                        off += 8192u;
+                        p0 = loadWeightStream16(w.payload + off);
+                        e0 = __ldg(w.exponent + off);
+                    }
+                    const float a1 = __fadd_rn(a0, contrib1Linear(gs.dn.input[k + 1u][0][0], gs.dn.input[k + 1u][1][0], gs.dn.scale[k + 1u][0], p1, e1));
+                    if (q + 1u < 8u)
+                    {
+                        p1 = loadWeightStream16(w.payload + off + 4096u);
+                        e1 = __ldg(w.exponent + off + 4096u);
+                    }
+                    gs.dn.part1[pair][colOff] = a1;
                 }
-                const unsigned pair = plan->chunkPairs[chNow][0];
-                plan->downRoutes[pair >> 3][pair & 7u][col] = acc;
+                __syncthreads();
+                if (t < 128u)
+                {
+                    float acc = 0.f;
+#pragma unroll
+                    for (unsigned pair = 0u; pair < 16u; ++pair) acc = ::moe_accumulate_rn(acc, gs.dn.part1[pair][t]);
+                    const unsigned p = plan->chunkPairs[chNow][0];
+                    plan->downRoutes[p >> 3][p & 7u][colBlock * 128u + t] = acc;
+                }
                 return;
             }
-            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            const unsigned warp = t >> 5, lane = t & 31u, g = lane >> 2, j = lane & 3u, r0 = 2u * j, r1 = r0 + 1u;
+            const unsigned colBase = colBlock * 128u + warp * 16u;
+            float acc0[4] = {};
+            const unsigned *wp0 = reinterpret_cast<const unsigned *>(w.payload + colBase);
+            const std::uint8_t *ep0 = w.exponent + colBase + (lane < 16u ? lane : (4096u + lane - 16u));
+            unsigned wL0 = loadWeightWordStream(wp0 + g * 4u + j);
+            unsigned wH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
+            unsigned wL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
+            unsigned wH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
+            unsigned eCur = __ldg(ep0);
+            wp0 += 8192u * 4u;
+            ep0 += 8192u;
+            unsigned mL0 = loadWeightWordStream(wp0 + g * 4u + j);
+            unsigned mH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
+            unsigned mL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
+            unsigned mH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
+            unsigned eMid = __ldg(ep0);
 #pragma unroll 1
-            for (unsigned h = 0u; h < 8u; ++h)
+            for (unsigned pair = 0u; pair < 16u; ++pair)
             {
-                const unsigned k = h * 4u;
-                const std::size_t off = std::size_t(k) * 4096u + col;
-                const int4 p0 = loadWeightStream16(w.payload + off);
-                const int4 p1 = loadWeightStream16(w.payload + off + 4096u);
-                const unsigned e0 = __ldg(w.exponent + off);
-                const unsigned e1 = __ldg(w.exponent + off + 4096u);
-                float t0 = 0.f, t1 = 0.f, t2 = 0.f, t3 = 0.f;
-                accum4<32>(gs.dn.input, gs.dn.scale, 0u, c, k, p0, e0, t0, t1, t2, t3);
-                const int4 p2 = loadWeightStream16(w.payload + off + 8192u);
-                const unsigned e2 = __ldg(w.exponent + off + 8192u);
-                accum4<32>(gs.dn.input, gs.dn.scale, 0u, c, k + 1u, p1, e1, t0, t1, t2, t3);
-                a0 = ::moe_accumulate_rn(a0, t0); a1 = ::moe_accumulate_rn(a1, t1); a2 = ::moe_accumulate_rn(a2, t2); a3 = ::moe_accumulate_rn(a3, t3);
-                const int4 p3 = loadWeightStream16(w.payload + off + 12288u);
-                const unsigned e3 = __ldg(w.exponent + off + 12288u);
-                t0 = 0.f; t1 = 0.f; t2 = 0.f; t3 = 0.f;
-                accum4<32>(gs.dn.input, gs.dn.scale, 0u, c, k + 2u, p2, e2, t0, t1, t2, t3);
-                accum4<32>(gs.dn.input, gs.dn.scale, 0u, c, k + 3u, p3, e3, t0, t1, t2, t3);
-                a0 = ::moe_accumulate_rn(a0, t0); a1 = ::moe_accumulate_rn(a1, t1); a2 = ::moe_accumulate_rn(a2, t2); a3 = ::moe_accumulate_rn(a3, t3);
+                const unsigned k0 = pair * 2u, k1 = k0 + 1u;
+                unsigned nL0 = 0u, nH0 = 0u, nL1 = 0u, nH1 = 0u, eNext = 0u;
+                if (pair + 2u < 16u)
+                {
+                    wp0 += 8192u * 4u;
+                    ep0 += 8192u;
+                    nL0 = loadWeightWordStream(wp0 + g * 4u + j);
+                    nH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
+                    nL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
+                    nH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
+                    eNext = __ldg(ep0);
+                }
+                const float ws = mxWeightScale(eCur);
+                unsigned a0, a1, a2, a3;
+                int d[4];
+                float tp[4] = {};
+                ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(wL0, a0, a2);
+                ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(wH0, a1, a3);
+                immaM16N8K32(d, a0, a1, a2, a3, gs.dn.input[k0][0][g][j], gs.dn.input[k0][1][g][j]);
+                {
+                    const float s0 = (r0 < c) ? gs.dn.scale[k0][r0] : 0.f, s1 = (r1 < c) ? gs.dn.scale[k0][r1] : 0.f;
+                    const float wsL0 = __shfl_sync(0xffffffffu, ws, g);
+                    tp[0] = foldBlockScaled(0.f, d[0], s0, wsL0);
+                    tp[1] = foldBlockScaled(0.f, d[1], s1, wsL0);
+                    const float wsH0 = __shfl_sync(0xffffffffu, ws, g + 8u);
+                    tp[2] = foldBlockScaled(0.f, d[2], s0, wsH0);
+                    tp[3] = foldBlockScaled(0.f, d[3], s1, wsH0);
+                }
+                ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(wL1, a0, a2);
+                ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(wH1, a1, a3);
+                immaM16N8K32(d, a0, a1, a2, a3, gs.dn.input[k1][0][g][j], gs.dn.input[k1][1][g][j]);
+                {
+                    const float s0b = (r0 < c) ? gs.dn.scale[k1][r0] : 0.f, s1b = (r1 < c) ? gs.dn.scale[k1][r1] : 0.f;
+                    const float wsL1 = __shfl_sync(0xffffffffu, ws, g + 16u);
+                    acc0[0] = ::moe_accumulate_rn(acc0[0], foldBlockScaled(tp[0], d[0], s0b, wsL1));
+                    acc0[1] = ::moe_accumulate_rn(acc0[1], foldBlockScaled(tp[1], d[1], s1b, wsL1));
+                    const float wsH1 = __shfl_sync(0xffffffffu, ws, g + 24u);
+                    acc0[2] = ::moe_accumulate_rn(acc0[2], foldBlockScaled(tp[2], d[2], s0b, wsH1));
+                    acc0[3] = ::moe_accumulate_rn(acc0[3], foldBlockScaled(tp[3], d[3], s1b, wsH1));
+                }
+                wL0 = mL0; wH0 = mH0; wL1 = mL1; wH1 = mH1; eCur = eMid;
+                mL0 = nL0; mH0 = nH0; mL1 = nL1; mH1 = nH1; eMid = eNext;
             }
-            if (0u < c) { const unsigned p = plan->chunkPairs[chNow][0u]; plan->downRoutes[p >> 3][p & 7u][col] = a0; }
-            if (1u < c) { const unsigned p = plan->chunkPairs[chNow][1u]; plan->downRoutes[p >> 3][p & 7u][col] = a1; }
-            if (2u < c) { const unsigned p = plan->chunkPairs[chNow][2u]; plan->downRoutes[p >> 3][p & 7u][col] = a2; }
-            if (3u < c) { const unsigned p = plan->chunkPairs[chNow][3u]; plan->downRoutes[p >> 3][p & 7u][col] = a3; }
+            if (r0 < c)
+            {
+                const unsigned p = plan->chunkPairs[chNow][r0];
+                float *dst = plan->downRoutes[p >> 3][p & 7u] + colBase;
+                dst[g] = acc0[0];
+                dst[g + 8u] = acc0[2];
+            }
+            if (r1 < c)
+            {
+                const unsigned p = plan->chunkPairs[chNow][r1];
+                float *dst = plan->downRoutes[p >> 3][p & 7u] + colBase;
+                dst[g] = acc0[1];
+                dst[g + 8u] = acc0[3];
+            }
         }
 
         template <class Experts>
         __device__ __forceinline__ void execute(const PackedDecodePostArguments *table, Bank *banks, WideGroupScratch *plan, unsigned rows, GroupedScratch &gs)
         {
-            const unsigned t = threadIdx.x, b = blockIdx.x, G = gridDim.x;
+            const unsigned t = threadIdx.x;
             flow::require([&] {
-                return rows >= 1u && rows <= WideGroupScratch::kMaxRows && G >= Rows::kGrid &&
-                    admitsPostAttentionArguments(table[0], Rows::kGrid) && (Experts::kPlaced || !table[0].routes.selection.hashTable);
+                const PackedDecodePostArguments *tReq = table;
+                asm volatile("" : "+l"(tReq));
+                return rows >= 1u && rows <= WideGroupScratch::kMaxRows && gridDim.x >= Rows::kGrid &&
+                    admitsPostAttentionArguments(tReq[0], Rows::kGrid) && (Experts::kPlaced || !tReq[0].routes.selection.hashTable);
             });
-            const unsigned tag = flow::launchTag(banks[0].signals);
-            const flow::Phase phase{banks[0].signals, tag};
-            if (!t)
+            constexpr unsigned kRouter2Start = Rows::kFirstSingle + Rows::kKinds * Rows::kMaxRows; // 391
+            constexpr unsigned kRouter2End = kRouter2Start + kRouters;                             // 477
+            constexpr unsigned kExtraRankStart = kRouter2End;                                      // 477
+            constexpr unsigned kExtraRankCount = 16u;                                              // 8 + 16 = 24 parallel rankers
+            constexpr unsigned kExtraSwiGLUStart = kExtraRankStart + kExtraRankCount;              // 493
+            constexpr unsigned kExtraSwiGLUCount = 16u;                                            // 8 + 16 = 24 parallel SwiGLUs
+            constexpr unsigned kExtraPackStart = kExtraSwiGLUStart;                                // 493..524 = 32 extra packers (64 total)
+            constexpr unsigned kExtraPackCount = 32u;                                              // 4 quarters x 8 extra rows (525 < 528)
             {
-                gs.ticket[0] = b;
-                gs.ticket[1] = tag;
-            }
-            phase.arrive(Opened);
+                const unsigned b = blockIdx.x, G = gridDim.x;
+                const unsigned tag = flow::launchTag(banks[0].signals);
+                const flow::Phase phase{banks[0].signals, tag};
+                if (!t)
+                {
+                    gs.ticket[0] = b;
+                    gs.ticket[1] = tag;
+                    gs.ticket[2] = G;
+                    gs.ticket[3] = rows;
+                    gs.tableAddr = reinterpret_cast<unsigned long long>(table);
+                }
+                __syncthreads();
+                phase.arrive(Opened);
+                const bool stripeBlock = b >= Rows::kFirstStripe && b < Rows::kFirstRouter;
+                const bool router0 = b >= Rows::kFirstRouter && b < Rows::kFirstSingle;
+                const bool router1 = G > kRouter2End && b >= kRouter2Start && b < kRouter2End;
+                const unsigned stripe = b - Rows::kFirstStripe;
+                // Expand residual pool across idle non-Coefficients/non-Router0/non-Planner blocks on Hopper (G >= 528 -> 13 groups = 416 blocks!):
+                // cuts residual rounds at rows=24 from 3->2 (-33%), rows=32 from 4->3 (-25%), and Draft rows=40 from 5->4 (-20%)!
+                constexpr unsigned kCoeffStart = Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows; // 383
+                const unsigned maxResGroups = (G >= 528u) ? 13u : (kStripes / residual::kWorkers);
+                unsigned resId = ~0u;
+                if (stripeBlock) resId = stripe;                                                                             // 0..255   (256 blocks)
+                else if (G >= 528u)
+                {
+                    if (b == 0u) resId = kStripes;                                                                           // 256      (  1 block )
+                    else if (b >= Rows::kFirstSingle && b < kCoeffStart) resId = kStripes + 1u + (b - Rows::kFirstSingle);   // 257..296 ( 40 blocks)
+                    else if (b >= kExtraRankStart && b < G - 1u) resId = kStripes + 41u + (b - kExtraRankStart);             // 297..346 ( 50 blocks)
+                    else if (router1) resId = kStripes + 91u + (b - kRouter2Start);                                          // 347..432 ( 86 blocks)
+                }
+                const unsigned resBatch = (rows + maxResGroups - 1u) / maxResGroups;
+                const unsigned resGroups = (rows + resBatch - 1u) / resBatch;
+                const bool streamBlock = resId < residual::kWorkers * resGroups;
 
-            const bool stripeBlock = b >= Rows::kFirstStripe && b < Rows::kFirstRouter;
-            const bool routerBlock = b >= Rows::kFirstRouter && b < Rows::kFirstSingle;
-            const bool singleBlock = b >= Rows::kFirstSingle && b < Rows::kFirstSingle + Rows::kKinds * Rows::kMaxRows;
-            constexpr unsigned kExtraStreamStart = Rows::kFirstSingle + Rows::kKinds * Rows::kMaxRows;
-            const unsigned extraStreamRows = (G > kExtraStreamStart + 1u) ? min(4u, (G - 1u - kExtraStreamStart) / residual::kWorkers) : 0u;
-            const unsigned streamParallelRows = Rows::kMaxRows + extraStreamRows; // 12 rows in parallel on H100 (528 blocks)!
-            const unsigned stripe = b - Rows::kFirstStripe;
-            const bool extraStreamBlock = extraStreamRows > 0u && b >= kExtraStreamStart && b < kExtraStreamStart + extraStreamRows * residual::kWorkers;
-            const unsigned streamSlot = stripeBlock ? stripe : (extraStreamBlock ? (Rows::kMaxRows * residual::kWorkers + (b - kExtraStreamStart)) : ~0u);
-            const bool streamBlock = streamSlot < residual::kWorkers * min(rows, streamParallelRows);
-
-            // ---- Preload shared weights / router rows + gain
-            if (stripeBlock && !streamBlock) holdSharedGateUpGrouped(table[0], stripe, gs);
-            else if (routerBlock)
-            {
-                holdRouterRowsGrouped(table[0].routerGate, (b - Rows::kFirstRouter) * kRowsPerRouter, gs);
+                // ---- Preload shared weights / router rows + gain for blocks not currently in residual!
+                const auto *const tbl0 = parkedTable(gs);
+                if (stripeBlock && !streamBlock) holdSharedGateUpGrouped(tbl0[0], stripe, gs);
+                else if ((router0 || router1) && !streamBlock)
+                {
+                    const unsigned rIdx = router0 ? (b - Rows::kFirstRouter) : (b - kRouter2Start);
+                    holdRouterRowsGrouped(tbl0[0].routerGate, rIdx * kRowsPerRouter, gs);
+                    const float4 *const gSrc = reinterpret_cast<const float4 *>(tbl0[0].read.gain);
+                    float4 *const gDst = reinterpret_cast<float4 *>(gs.router.gain);
 #pragma unroll
-                for (unsigned j = 0; j < 16; ++j) gs.router.gain[t + 256u * j] = table[0].read.gain[t + 256u * j];
-            }
-
-            // ---- Residual stream updates (wave-looped over up to 12 rows in parallel!)
-            if (streamBlock)
-            {
-#pragma unroll 1
-                for (unsigned row = streamSlot / residual::kWorkers; row < rows; row += streamParallelRows)
-                {
-                    const unsigned bb = parkedU32(gs.ticket[0]);
-                    const unsigned ss = (bb < Rows::kFirstRouter) ? (bb - Rows::kFirstStripe) : (Rows::kMaxRows * residual::kWorkers + (bb - kExtraStreamStart));
-                    const unsigned worker = ss % residual::kWorkers;
-                    const auto &a = table[row];
-                    residualUpdateGrouped(a.output.hc, static_cast<const float *>(a.mix.floatingWeights), worker, gs.residual, residual::Arriving{a.output.sum, a.output.hc.block});
-                    residualMixGrouped(static_cast<const float *>(a.mix.floatingWeights), banks[row].residual, tag, worker, gs.residual);
-                    residualCollapseGrouped(a.read, banks[row].residual, tag, worker, gs.residual);
-                    if (row < streamParallelRows) phase.arrive(HiddenWave1);
-                    phase.arrive(Hidden);
+                    for (unsigned j = 0; j < 4; ++j) gDst[t + 256u * j] = __ldg(gSrc + t + 256u * j);
                 }
-                if (stripeBlock) holdSharedGateUpGrouped(table[0], parkedU32(gs.ticket[0]) - Rows::kFirstStripe, gs);
-            }
 
-            // ---- Router scoring (overlaps wave-1 scoring with residual wave 2!)
-            if (routerBlock)
-            {
-                const unsigned wave1 = min(rows, streamParallelRows);
-                phase.await(HiddenWave1, residual::kWorkers * wave1);
-#pragma unroll 1
-                for (unsigned row = 0; row < wave1; ++row)
-                    scoreRowsGrouped(table[row].read, (parkedU32(gs.ticket[0]) - Rows::kFirstRouter) * kRowsPerRouter, banks[row], tag, gs);
-                if (wave1 < rows)
+                // ---- Adaptive Batched Residual (chunked at kResCap so rows up to 64 keep REG<=64 STACK=0, 0-ULP!)
+                if (streamBlock)
                 {
-                    phase.await(Hidden, residual::kWorkers * rows);
+                    constexpr unsigned kResCap = Experts::kPlaced ? 4u : ResidualGroupedScratch::kMaxBatch;
+                    const unsigned group = resId / residual::kWorkers, worker = resId % residual::kWorkers;
+                    const unsigned rBase = group * resBatch, groupCount = min(resBatch, rows - rBase);
+                    const float *const mixW = static_cast<const float *>(tbl0[0].mix.floatingWeights);
 #pragma unroll 1
-                    for (unsigned row = wave1; row < rows; ++row)
-                        scoreRowsGrouped(table[row].read, (parkedU32(gs.ticket[0]) - Rows::kFirstRouter) * kRowsPerRouter, banks[row], tag, gs);
-                }
-            }
-
-            // ---- Single-block roles (Ranker, Packers, Coefficients, SwiGLU)
-            if (singleBlock)
-            {
-                const unsigned single = b - Rows::kFirstSingle, kind = single / Rows::kMaxRows, baseRow = single % Rows::kMaxRows;
-                if (kind == Rows::kRanker)
-                {
-#pragma unroll 1
-                    for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows)
+                    for (unsigned sub = 0u; sub < groupCount; sub += kResCap)
                     {
-                        const auto &a = table[row];
+                        const unsigned subBase = rBase + sub;
+                        const unsigned count = min(kResCap, groupCount - sub);
+#pragma unroll 1
+                        for (unsigned rr = 0u; rr < count; ++rr)
+                        {
+                            const auto &a = tbl0[subBase + rr];
+                            residualUpdateGroupedSlot(a.output.hc, mixW, worker, rr, rr == 0u, gs.residual,
+                                residual::Arriving{a.output.sum, a.output.hc.block});
+                        }
+                        residualMixGroupedBatch<kResCap>(mixW, banks, subBase, count, tag, worker, gs.residual);
+#pragma unroll 1
+                        for (unsigned rr = 0u; rr < count; ++rr)
+                        {
+                            residualCollapseGrouped(tbl0[subBase + rr].read, banks[subBase + rr].residual, tag, worker, rr, gs.residual);
+                            phase.arrive(Hidden);
+                        }
+                    }
+                    if (stripeBlock) holdSharedGateUpGrouped(parkedTable(gs)[0], parkedU32(gs.ticket[0]) - Rows::kFirstStripe, gs);
+                    else if (router1)
+                    {
+                        // router0 already cached the 2 MB routerGate + 16 KB gain in L2!
+                        __syncthreads();
+                        const auto *const tR = parkedTable(gs);
+                        holdRouterRowsGrouped(tR[0].routerGate, (parkedU32(gs.ticket[0]) - kRouter2Start) * kRowsPerRouter, gs);
+                        const float4 *const gSrc = reinterpret_cast<const float4 *>(tR[0].read.gain);
+                        float4 *const gDst = reinterpret_cast<float4 *>(gs.router.gain);
+#pragma unroll
+                        for (unsigned j = 0; j < 4; ++j) gDst[t + 256u * j] = __ldg(gSrc + t + 256u * j);
+                    }
+                }
+            }
+
+            // ---- Dual-team Router scoring (172 blocks = 2x86 teams splitting even/odd rows, warp-parallel inverseRMS!)
+            if (const unsigned bb = parkedU32(gs.ticket[0]);
+                (bb >= Rows::kFirstRouter && bb < Rows::kFirstSingle) || (parkedU32(gs.ticket[2]) > kRouter2End && bb >= kRouter2Start && bb < kRouter2End))
+            {
+                held_columns::awaitAllBut<0>();
+                __syncthreads();
+                const unsigned curTag = parkedU32(gs.ticket[1]);
+                const flow::Phase p{banks[0].signals, curTag};
+                const unsigned totalRows = parkedU32(gs.ticket[3]);
+                const bool hasTeam2 = parkedU32(gs.ticket[2]) > kRouter2End;
+                const unsigned team = bb >= kRouter2Start ? 1u : 0u;
+                const unsigned stride = hasTeam2 ? 2u : 1u;
+                const unsigned firstExp = (team ? (bb - kRouter2Start) : (bb - Rows::kFirstRouter)) * kRowsPerRouter;
+                p.await(Hidden, residual::kWorkers * totalRows);
+                {
+                    const unsigned warp = t >> 5, lane = t & 31u;
+                    const unsigned r = warp;
+                    const auto *const tbl = parkedTable(gs);
+                    (void)r;
+#pragma unroll 1
+                    for (unsigned rr = warp; rr < totalRows; rr += 8u)
+                    {
+                        const float sq = residual::foldRow(banks[rr].residual.square);
+                        if (!lane) gs.router.row[rr] = cuda_detail::originalRMSInverse(sq, 4096, tbl[rr].read.outputEps);
+                    }
+                    __syncthreads();
+                }
+#pragma unroll 1
+                for (unsigned r = team; r < totalRows; r += stride * 4u)
+                    scoreRowsGrouped4(firstExp, banks, r, stride, totalRows, curTag, gs);
+            }
+
+            // ---- Rankers (24 parallel blocks on H100: 8 base + 16 extra -> 1 block per row at rows=24!)
+            {
+                const unsigned bb = parkedU32(gs.ticket[0]);
+                const bool hasExtraRank = parkedU32(gs.ticket[2]) > kExtraRankStart + kExtraRankCount;
+                const bool baseRanker = bb >= Rows::kFirstSingle && bb < Rows::kFirstSingle + Rows::kMaxRows;
+                const bool extraRanker = hasExtraRank && bb >= kExtraRankStart && bb < kExtraRankStart + kExtraRankCount;
+                if (baseRanker || extraRanker)
+                {
+                    if (!threadIdx.x)
+                    {
+                        gs.done = baseRanker ? (bb - Rows::kFirstSingle) : (Rows::kMaxRows + (bb - kExtraRankStart));
+                        gs.lastChunk = hasExtraRank ? (Rows::kMaxRows + kExtraRankCount) : Rows::kMaxRows;
+                        gs.job = gs.done;
+                    }
+                    __syncthreads();
+#pragma unroll 1
+                    for (;;)
+                    {
+                        const unsigned row = parkedU32(gs.job);
+                        if (row >= parkedU32(gs.ticket[3])) break;
+                        const unsigned tid = flow::again(threadIdx.x);
+                        const auto *const tbl = parkedTable(gs);
+                        const auto &a = tbl[row];
                         if (!Experts::kPlaced || !a.routes.selection.hashTable)
                         {
                             const float bias = expertBias(a.routes);
                             float x[1];
-                            flow::collect(x, tag, [&](unsigned) { return banks[row].logit + t; });
+                            flow::collect(x, parkedU32(gs.ticket[1]), [&](unsigned) { return banks[row].logit + tid; });
                             selectTeam(a.routes, gs.rank.team, bias, x[0], [] {});
                         }
                         else
                         {
                             float x[1];
-                            flow::collect(x, tag, [&](unsigned) { return banks[row].logit + t; });
-                            a.routes.logits[t] = x[0];
+                            flow::collect(x, parkedU32(gs.ticket[1]), [&](unsigned) { return banks[row].logit + tid; });
+                            a.routes.logits[tid] = x[0];
                             __syncthreads();
                             pa::routing::transformScoredRouterRow<pa::routing::ScoredRouterRanking::WarpTournament>(a.routes.logits, 0, a.routes.selection, gs.rank.routing.scored);
                             __syncthreads();
                             pa::routing::publishOriginalRouterTopKRow(a.routes.logits, a.routes.selection.experts, a.routes.selection.topK, true, gs.rank.routing.selected,
                                 [&](int k, int expert, float probability) {
-                                    a.routes.ids[k] = static_cast<float>(expert);
-                                    a.routes.weights[k] = a.routes.routeScale == 1.f ? probability : __fmul_rn(probability, a.routes.routeScale);
+                                    const auto &dst = parkedTable(gs)[parkedU32(gs.job)].routes;
+                                    dst.ids[k] = static_cast<float>(expert);
+                                    dst.weights[k] = dst.routeScale == 1.f ? probability : __fmul_rn(probability, dst.routeScale);
                                 });
                         }
-                        phase.arrive(Ranked);
+                        flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(Ranked);
+                        if (!tid) gs.job = row + parkedU32(gs.lastChunk);
+                        __syncthreads();
                     }
                     if constexpr (Experts::kPlaced)
                     {
-                        phase.await(Ranked, rows);
+                        flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(Ranked, parkedU32(gs.ticket[3]));
+                        if (!threadIdx.x) gs.job = parkedU32(gs.done);
+                        __syncthreads();
 #pragma unroll 1
-                        for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows)
+                        for (;;)
                         {
-                            const auto &a = table[row];
+                            const unsigned row = parkedU32(gs.job);
+                            if (row >= parkedU32(gs.ticket[3])) break;
+                            const auto &a = parkedTable(gs)[row];
                             const auto held = rank_experts::plan_body::acquire(a.experts.routes);
                             rank_experts::plan_body::publishWarps(a.experts.routes, held, gs.rank.selected, [](int, const void *, const auto &) {});
+                            if (!threadIdx.x) gs.job = row + parkedU32(gs.lastChunk);
+                            __syncthreads();
                         }
                     }
                 }
-                else if (kind < Rows::kCoefficients)
+            }
+
+            // ---- Unified 64-way Parallel Packers (32 base + 32 extra)
+            {
+                const unsigned bb = parkedU32(gs.ticket[0]);
+                const bool hasExtraPack = parkedU32(gs.ticket[2]) > kExtraPackStart + kExtraPackCount;
+                const bool isBasePack = bb >= Rows::kFirstSingle + Rows::kMaxRows && bb < Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows;
+                const bool isExtraPack = hasExtraPack && bb >= kExtraPackStart && bb < kExtraPackStart + kExtraPackCount;
+                if (isBasePack || isExtraPack)
                 {
-                    const unsigned packer = kind - Rows::kFirstPacker;
-                    const unsigned wave1 = min(rows, streamParallelRows);
-                    phase.await(HiddenWave1, residual::kWorkers * wave1);
-#pragma unroll 1
-                    for (unsigned row = baseRow; row < wave1; row += Rows::kMaxRows)
+                    const unsigned idx = isBasePack ? (bb - (Rows::kFirstSingle + Rows::kMaxRows)) : (bb - kExtraPackStart);
+                    const unsigned packer = idx / Rows::kMaxRows;
+                    const unsigned baseRow = (isBasePack ? 0u : Rows::kMaxRows) + (idx % Rows::kMaxRows);
+                    const unsigned totalRows = parkedU32(gs.ticket[3]);
+                    const unsigned packStride = hasExtraPack ? (Rows::kMaxRows * 2u) : Rows::kMaxRows;
+                    if (baseRow < totalRows)
                     {
-                        const auto &a = table[row];
+                        const auto *const tbl = parkedTable(gs);
                         float gain[4];
 #pragma unroll
-                        for (unsigned i = 0; i < 4; ++i) gain[i] = a.read.gain[(packer * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
-                        packHiddenGrouped(a, banks[row], gain, packer, gs);
-                        phase.arrive(Packed);
-                    }
-                    if (wave1 < rows)
-                    {
-                        phase.await(Hidden, residual::kWorkers * rows);
+                        for (unsigned i = 0; i < 4; ++i)
+                            gain[i] = tbl[0].read.gain[(packer * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
+                        const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
+                        p.await(Hidden, residual::kWorkers * totalRows);
 #pragma unroll 1
-                        for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows)
+                        for (unsigned row = baseRow; row < totalRows; row += packStride)
                         {
-                            if (row < wave1) continue;
-                            const auto &a = table[row];
-                            float gain[4];
-#pragma unroll
-                            for (unsigned i = 0; i < 4; ++i) gain[i] = a.read.gain[(packer * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
-                            packHiddenGrouped(a, banks[row], gain, packer, gs);
-                            phase.arrive(Packed);
+                            packHiddenGrouped(tbl[row], banks[row], gain, packer);
+                            p.arrive(Packed);
                         }
                     }
-                    if (kind == Rows::kSwiGLU)
+                }
+            }
+
+            // ---- Unified 24-way Parallel Shared SwiGLU (8 base packer-0 blocks + 16 extra blocks)
+            {
+                const unsigned bb = parkedU32(gs.ticket[0]);
+                const bool hasExtraSwi = parkedU32(gs.ticket[2]) > kExtraSwiGLUStart + kExtraSwiGLUCount;
+                const bool isBaseSwi = bb >= Rows::kFirstSingle + Rows::kSwiGLU * Rows::kMaxRows &&
+                                       bb < Rows::kFirstSingle + (Rows::kSwiGLU + 1u) * Rows::kMaxRows;
+                const bool isExtraSwi = hasExtraSwi && bb >= kExtraSwiGLUStart && bb < kExtraSwiGLUStart + kExtraSwiGLUCount;
+                if (isBaseSwi || isExtraSwi)
+                {
+                    const unsigned swiSlot = isBaseSwi
+                        ? (bb - (Rows::kFirstSingle + Rows::kSwiGLU * Rows::kMaxRows))
+                        : (Rows::kMaxRows + (bb - kExtraSwiGLUStart));
+                    const unsigned swiStride = hasExtraSwi ? (Rows::kMaxRows + kExtraSwiGLUCount) : Rows::kMaxRows;
+                    const unsigned totalRows = parkedU32(gs.ticket[3]);
+                    if (swiSlot < totalRows)
                     {
-                        phase.await(SharedGates, kStripes);
+                        const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
+                        const auto *const tbl = parkedTable(gs);
+                        p.await(SharedGates, kStripes);
 #pragma unroll 1
-                        for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows)
+                        for (unsigned row = swiSlot; row < totalRows; row += swiStride)
                         {
-                            const auto waveCtx = post_attention_rows::waveOf(table[row], banks[row]);
+                            const auto waveCtx = post_attention_rows::waveOf(tbl[row], banks[row]);
                             const shared_fp8::SharedDownInput live(waveCtx.gate);
                             packSharedRow(waveCtx, live);
-                            phase.arrive(SharedRow);
+                            p.arrive(SharedRow);
                         }
                     }
                 }
-                else if (kind == Rows::kCoefficients)
-                {
-#pragma unroll 1
-                    for (unsigned row = baseRow; row < rows; row += Rows::kMaxRows)
-                    {
-                        const auto &a = table[row];
-                        residual::finish(a.read, banks[row].residual, tag, a.mix.output, gs.pack.fold);
-                        if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
-                        phase.arrive(Coefficients);
-                        phase.await(Hidden, residual::kWorkers * rows);
-                        publishHiddenGrouped(a.read, banks[row].residual, gs.pack.fold[0]);
-                    }
-                }
             }
 
-            // ---- Dedicated idle planner block (G - 1) builds unique-expert dedup plan immediately after Ranked
-            if (b == gridDim.x - 1u)
+            // ---- Coefficients & Hidden Publication (8 blocks)
+            if (const unsigned bb = parkedU32(gs.ticket[0]);
+                bb >= Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows &&
+                bb < Rows::kFirstSingle + Rows::kKinds * Rows::kMaxRows)
             {
-                phase.await(Ranked, rows);
-                buildGroupPlan<Experts>(table, rows, plan, gs);
-                phase.arrive(Grouped);
-                phase.await(Opened, G);
-                phase.close();
+                const unsigned baseRow = bb - (Rows::kFirstSingle + Rows::kCoefficients * Rows::kMaxRows);
+                const unsigned curTag = parkedU32(gs.ticket[1]);
+                const flow::Phase p{banks[0].signals, curTag};
+                const unsigned totalRows = parkedU32(gs.ticket[3]);
+                const auto *const tbl = parkedTable(gs);
+#pragma unroll 1
+                for (unsigned row = baseRow; row < totalRows; row += Rows::kMaxRows)
+                {
+                    const auto &a = tbl[row];
+                    residual::finish(a.read, banks[row].residual, curTag, a.mix.output, gs.pack.fold);
+                    if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
+                    p.arrive(Coefficients);
+                    p.await(Hidden, residual::kWorkers * totalRows);
+                    publishHiddenGrouped(a.read, banks[row].residual, gs.pack.fold[0]);
+                }
             }
 
-            // ---- Shared Gate/Up + Shared Down on stripe blocks (non-stripe blocks start Routed Gate+Up concurrently!)
-            if (stripeBlock)
-            {
-                phase.await(Packed, kPackers * rows);
-                held_columns::awaitAllBut<0>();
-                __syncthreads();
-                const unsigned col = (parkedU32(gs.ticket[0]) - Rows::kFirstStripe) * 8u;
-#pragma unroll 1
-                for (unsigned row = 0; row < rows; ++row)
-                {
-                    const auto wave = post_attention_rows::waveOf(table[row], banks[row]);
-                    const auto own = requestHeld<4096>(wave.activationCodes, wave.activationScales, wave.gateUpExponents + (col / 64u) * 32u);
-                    projectHeldGrouped<4096>(gs.shared.panel, own, gs.shared.gateUp, (col & 64u ? wave.up : wave.gate) + (col / 128u) * 64u + col % 64u);
-                }
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedGates);
-                holdSharedDownGrouped(table[0], parkedU32(gs.ticket[0]) - Rows::kFirstStripe, gs);
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(SharedRow, rows);
-                held_columns::awaitAllBut<0>();
-                __syncthreads();
-                const unsigned downCol = (parkedU32(gs.ticket[0]) - Rows::kFirstStripe) * 16u;
-#pragma unroll 1
-                for (unsigned row = 0; row < rows; ++row)
-                {
-                    const auto wave = post_attention_rows::waveOf(table[row], banks[row]);
-                    const shared_fp8::SharedDownInput live(wave.gate);
-                    const auto own = requestHeld<1024>(live.codes, live.scales, wave.downExponents + (downCol / 128u) * 8u);
-                    projectHeldGrouped<1024>(gs.shared.panel, own, gs.shared.sharedDown, table[row].sharedFloating.output + downCol);
-                }
-                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedOut);
-            }
-
-            // ---- Phase 1: Fine-grained 32-col Fused Routed Gate+Up across ALL gridDim.x blocks (32 jobs/chunk, R=1..4)
+            // ---- Dedicated idle planner block (G - 1): verifies placement bank + preloads all 256x3 descriptors BEFORE Ranked!
+            if (parkedU32(gs.ticket[0]) == parkedU32(gs.ticket[2]) - 1u)
             {
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
-                p.awaitBoth(Grouped, 1u, Packed, kPackers * rows);
-                if (!t) gs.lastChunk = ~0u;
+                const unsigned totalRows = parkedU32(gs.ticket[3]);
+                const unsigned long long bankAddr = Experts::table(parkedTable(gs)[0]);
+                if (!t)
+                {
+                    if constexpr (Experts::kPlaced)
+                        if (reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(parkedTable(gs)[0].experts.routes).source) != bankAddr) __trap();
+                    gs.plan.bankLo = unsigned(bankAddr);
+                    gs.plan.bankHi = unsigned(bankAddr >> 32);
+                }
+#pragma unroll 1
+                for (unsigned idx = t; idx < kExperts * 3u; idx += 256u)
+                {
+                    const unsigned e = idx / 3u, m = idx % 3u;
+                    const Pointers ep = lookUpMatrixGrouped(bankAddr, e, m);
+                    gs.plan.allPayload[e][m] = ep.payload;
+                    gs.plan.allExponent[e][m] = ep.exponent;
+                }
+                p.await(Ranked, totalRows);
+                buildGroupPlan<Experts>(parkedTable(gs), totalRows, plan, gs);
+                p.arrive(Grouped);
+                p.await(Opened, parkedU32(gs.ticket[2]));
+                p.close();
+            }
+
+            // ---- Shared Gate/Up on stripe blocks (8-row batched MMA_64x64x32); Shared Down deferred after Phase 1 to eliminate SharedRow spin-wait!
+            if (blockIdx.x >= Rows::kFirstStripe && blockIdx.x < Rows::kFirstRouter)
+            {
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(Packed, kPackers * parkedU32(gs.ticket[3]));
+                held_columns::awaitAllBut<0>();
+                if (!threadIdx.x) gs.done = 0u;
                 __syncthreads();
 #pragma unroll 1
                 for (;;)
                 {
-                    if (!t) gs.job = atomicAdd(p.counter(Dealt), 1u);
+                    if (parkedU32(gs.done) >= parkedU32(gs.ticket[3])) break;
+                    projectHeldGrouped8<4096>(gs, banks);
+                    if (!threadIdx.x) gs.done = parkedU32(gs.done) + 8u;
+                    __syncthreads();
+                }
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedGates);
+            }
+
+            // ---- Phase 1: Fine-grained 32-col Fused Routed Gate+Up across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
+            {
+                const unsigned tid = flow::again(threadIdx.x);
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.awaitBoth(Grouped, 1u, Packed, kPackers * parkedU32(gs.ticket[3]));
+                if (!tid) { gs.lastChunk = ~0u; gs.done = 0u; }
+                __syncthreads();
+#pragma unroll 1
+                for (;;)
+                {
+                    if (!tid) gs.job = atomicAdd(flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.counter(Dealt), 1u);
                     __syncthreads();
                     const unsigned j = parkedU32(gs.job);
                     if (j >= plan->numChunks * 32u) break;
@@ -1064,94 +1512,140 @@ namespace
                         for (unsigned r = 0u; r < cLoad; ++r)
                         {
                             const unsigned rowIdx = plan->chunkPairs[chunk][r] >> 3;
-                            const HiddenPart h = requestHidden(table[rowIdx]);
-                            stagePacket(h.half, t & 1u, gs.gu.input[r][t >> 1]);
-                            if (t < 128u) gs.gu.scale[r][t] = h.scale;
+                            const auto &ex = parkedTable(gs)[rowIdx].experts;
+                            const unsigned dstAddr = static_cast<unsigned>(__cvta_generic_to_shared(gs.gu.input[tid >> 1][tid & 1u][r]));
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstAddr),
+                                "l"(reinterpret_cast<const int4 *>(ex.hiddenCodes) + tid) : "memory");
+                            if (tid < 128u) gs.gu.scale[tid][r] = ex.hiddenScales[tid];
                         }
-                        if (!t) gs.lastChunk = chunk;
+                        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+                        if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
                     {
-                        const unsigned cj = parkedU32(gs.job), ch = cj >> 5, u = plan->chunkExpert[ch], c = plan->chunkCount[ch];
-                        gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]}, c, gs, gs.gu.gate);
-                    }
-                    {
-                        const unsigned cj = parkedU32(gs.job), ch = cj >> 5, u = plan->chunkExpert[ch], c = plan->chunkCount[ch];
-                        gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]}, c, gs, gs.gu.up);
-                        if (const unsigned rw = t >> 5, lane = t & 31u; rw < c)
+                        const unsigned c = plan->chunkCount[parkedU32(gs.job) >> 5];
+                        if (c == 1u) gateAndUpSwiGLU1(plan, gs);
+                        else
                         {
-                            const unsigned pair = plan->chunkPairs[ch][rw];
-                            const auto &ro = table[pair >> 3].experts.routed;
-                            const std::size_t off = std::size_t(pair & 7u) * 1024u + (cj & 31u) * 32u;
-                            rank_experts::publishExpertDecodeSwiGLUK32(gs.gu.gate[rw][lane], gs.gu.up[rw][lane],
-                                ro.codes + off, ro.scales + off / 32u, int(lane), ro.operandLimit);
+                            {
+                                const unsigned u = plan->chunkExpert[parkedU32(gs.job) >> 5];
+                                gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]}, c, gs, true);
+                            }
+                            {
+                                const unsigned u = plan->chunkExpert[parkedU32(gs.job) >> 5];
+                                gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]}, c, gs, false);
+                            }
+                            if (const unsigned rw = tid >> 5, lane = tid & 31u; rw < c)
+                            {
+                                float vUp = 0.f;
+#pragma unroll
+                                for (unsigned p = 0u; p < 16u; ++p) vUp = ::moe_accumulate_rn(vUp, gs.gu.part[rw][p][lane]);
+                                const unsigned cj = parkedU32(gs.job);
+                                const unsigned pair = plan->chunkPairs[cj >> 5][rw];
+                                const auto &ro = parkedTable(gs)[pair >> 3].experts.routed;
+                                const std::size_t off = std::size_t(pair & 7u) * 1024u + (cj & 31u) * 32u;
+                                rank_experts::publishExpertDecodeSwiGLUK32(gs.gu.gate[rw][lane], vUp,
+                                    ro.codes + off, ro.scales + off / 32u, int(lane), ro.operandLimit);
+                            }
                         }
                         __syncthreads();
+                        if (!tid) addReleaseN(&plan->chunkGuDone[parkedU32(gs.job) >> 5], 1u);
                     }
                 }
-                p.arrive(GateUpDone);
             }
 
-            // ---- Phase 2: Warp-K-Outer Routed Down across ALL gridDim.x blocks (256 cols/job, R=1..4)
+            // ---- Shared Down on stripe blocks after Phase 1 (SharedRow already complete -> zero spin-wait; finishes long before Phase 3!)
+            if (blockIdx.x >= Rows::kFirstStripe && blockIdx.x < Rows::kFirstRouter)
             {
-                const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
-                p.await(GateUpDone, G);
-                if (!t) gs.lastChunk = ~0u;
+                __syncthreads();
+                holdSharedDownGrouped(parkedTable(gs)[0], blockIdx.x - Rows::kFirstStripe, gs);
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(SharedRow, parkedU32(gs.ticket[3]));
+                held_columns::awaitAllBut<0>();
+                if (!threadIdx.x) gs.done = 0u;
                 __syncthreads();
 #pragma unroll 1
                 for (;;)
                 {
-                    if (!t) gs.job = atomicAdd(p.counter(DownDealt), 1u);
+                    if (parkedU32(gs.done) >= parkedU32(gs.ticket[3])) break;
+                    projectHeldGrouped8<1024>(gs, banks);
+                    if (!threadIdx.x) gs.done = parkedU32(gs.done) + 8u;
+                    __syncthreads();
+                }
+                flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedOut);
+            }
+
+            // ---- Phase 2: Barrier-Free Per-Chunk 128-col Routed Down across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
+            {
+                const unsigned tid = flow::again(threadIdx.x);
+                if (!tid) { gs.lastChunk = ~0u; gs.done = 0u; }
+                __syncthreads();
+#pragma unroll 1
+                for (;;)
+                {
+                    if (!tid) gs.job = atomicAdd(flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.counter(DownDealt), 1u);
                     __syncthreads();
                     const unsigned j = parkedU32(gs.job);
-                    if (j >= plan->numChunks * 16u) break;
-                    const unsigned chunk = j >> 4;
+                    if (j >= plan->numChunks * 32u) break;
+                    const unsigned chunk = j >> 5;
                     if (parkedU32(gs.lastChunk) != chunk)
                     {
+                        if (!tid)
+                        {
+                            for (unsigned polls = 0; flow::loadAcquire(&plan->chunkGuDone[chunk]) < 32u; ++polls)
+                                if (polls > flow::kPollLimit) __trap();
+                        }
+                        __syncthreads();
                         const unsigned cLoad = plan->chunkCount[chunk];
-                        const unsigned lt = t & 63u;
+                        const unsigned lt = tid & 63u;
 #pragma unroll 1
                         for (unsigned rBase = 0u; rBase < cLoad; rBase += 4u)
                         {
-                            const unsigned rIdx = rBase + (t >> 6);
+                            const unsigned rIdx = rBase + (tid >> 6);
                             if (rIdx < cLoad)
                             {
                                 const unsigned pair = plan->chunkPairs[chunk][rIdx];
-                                const auto &ro = table[pair >> 3].experts.routed;
+                                const auto &ro = parkedTable(gs)[pair >> 3].experts.routed;
                                 const unsigned slot = pair & 7u;
-                                const int4 half = load16(reinterpret_cast<const int4 *>(ro.codes + std::size_t(slot) * 1024u) + lt);
-                                stagePacket(half, lt & 1u, gs.dn.input[rIdx][lt >> 1]);
-                                if (lt < 32u) gs.dn.scale[rIdx][lt] = ro.scales[slot * 32u + lt];
+                                const unsigned dstAddr = static_cast<unsigned>(__cvta_generic_to_shared(gs.dn.input[lt >> 1][lt & 1u][rIdx]));
+                                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstAddr),
+                                    "l"(reinterpret_cast<const int4 *>(ro.codes + std::size_t(slot) * 1024u) + lt) : "memory");
+                                if (lt < 32u) gs.dn.scale[lt][rIdx] = ro.scales[slot * 32u + lt];
                             }
                         }
-                        if (!t) gs.lastChunk = chunk;
+                        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+                        if (!tid) gs.lastChunk = chunk;
                         __syncthreads();
                     }
                     {
-                        const unsigned cj = parkedU32(gs.job), ch = cj >> 4, u = plan->chunkExpert[ch], c = plan->chunkCount[ch];
+                        const unsigned cj = parkedU32(gs.job), ch = cj >> 5, u = plan->chunkExpert[ch], c = plan->chunkCount[ch];
                         const Plane w = plane(Pointers{plan->uniquePayload[u][2], plan->uniqueExponent[u][2]});
                         executeDownJobGrouped(w, c, plan, gs);
+                        if (!tid) ++gs.done;
                         __syncthreads();
                     }
                 }
-                p.arrive(DownDone);
+                if (!tid && gs.done)
+                    addReleaseN(flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.counter(DownDone), gs.done);
             }
 
             // ---- Phase 3: Exact router-rank fold + shared add + inline P2P send (L2-resident, 256 cols/job)
             {
+                const unsigned tid = flow::again(threadIdx.x);
+                const auto *const tbl = parkedTable(gs);
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
-                p.await(DownDone, G);
-                p.awaitBoth(SharedOut, kStripes, Coefficients, rows);
-                const unsigned totalFold = rows * 16u;
+                const unsigned totalRows = parkedU32(gs.ticket[3]);
+                p.await(DownDone, plan->numChunks * 32u);
+                p.awaitBoth(SharedOut, kStripes, Coefficients, totalRows);
+                const unsigned totalFold = totalRows * 16u;
 #pragma unroll 1
                 for (;;)
                 {
-                    if (!t) gs.job = atomicAdd(p.counter(FoldDealt), 1u);
+                    if (!tid) gs.job = atomicAdd(p.counter(FoldDealt), 1u);
                     __syncthreads();
                     const unsigned j = parkedU32(gs.job);
                     if (j >= totalFold) break;
-                    const unsigned row = j >> 4, colBlock = j & 15u, col = colBlock * 256u + t;
-                    const auto &a = table[row];
+                    const unsigned row = j >> 4, colBlock = j & 15u, col = colBlock * 256u + tid;
+                    const auto &a = tbl[row];
                     float routed = 0.f;
 #pragma unroll
                     for (unsigned r = 0; r < kRoutes; ++r)
@@ -1176,8 +1670,13 @@ namespace
     __global__ __launch_bounds__(decode_flow::kThreads, post_attention_grouped::kGroupedResidents) void postAttentionGroupedRowsFlowKernel(
         const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, WideGroupScratch *plan, unsigned rows)
     {
-        visitGrid<GridRegion::Post>(table[0].visit, rows);
-        __shared__ post_attention_grouped::GroupedScratch scratch;
+        {
+            const PackedDecodePostArguments *tVisit = table;
+            asm volatile("" : "+l"(tVisit));
+            visitGrid<GridRegion::Post>(tVisit[0].visit, rows);
+        }
+        extern __shared__ __align__(128) std::uint8_t storage[];
+        auto &scratch = *reinterpret_cast<post_attention_grouped::GroupedScratch *>(storage);
         post_attention_grouped::execute<post_attention_flow::PlacedExperts>(table, banks, plan, rows, scratch);
     }
 
@@ -1185,8 +1684,13 @@ namespace
     __global__ __launch_bounds__(decode_flow::kThreads, post_attention_grouped::kGroupedResidents) void postAttentionGroupedDraftRowsFlowKernel(
         const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, WideGroupScratch *plan, unsigned rows)
     {
-        visitGrid<GridRegion::Post>(table[0].visit, rows);
-        __shared__ post_attention_grouped::GroupedScratch scratch;
+        {
+            const PackedDecodePostArguments *tVisit = table;
+            asm volatile("" : "+l"(tVisit));
+            visitGrid<GridRegion::Post>(tVisit[0].visit, rows);
+        }
+        extern __shared__ __align__(128) std::uint8_t storage[];
+        auto &scratch = *reinterpret_cast<post_attention_grouped::GroupedScratch *>(storage);
         post_attention_grouped::execute<post_attention_flow::StaticExpertTable>(table, banks, plan, rows, scratch);
     }
 }

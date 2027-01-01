@@ -744,90 +744,115 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         }
         if (whole)
         {
-            float x[10];
-#pragma unroll
-            for (int k = 0; k < 10; ++k)
-            {
-                // One base and small offsets. Ten complete addresses would need twenty registers at the tightest place of this kernel.
-                // A tile that does not exist reads the first one; its values are masked below.
-                const unsigned tile = k < count ? unsigned(chunk * width + k) : 0u;
+            // 256-thread warp-parallel softmax (16 heads x 16 keys): 16x parallel expf, 8x parallel splitBF16,
+            // zero s.logits/s.top/s.sum/s.carry SMEM round-trips, 1 barrier total (vs 4), exact 0-ULP tree order!
+            const auto fetchLogit = [&](int kIdx) __attribute__((always_inline)) -> float {
+                const unsigned tile = unsigned(chunk * width + kIdx);
                 const float *const bank = tile < 32u ? wave.attention : wave.lowRank;
-                x[k] = __uint_as_float(issueWord(bank + (((tile & 31u) * wave.heads + (liveHead ? unsigned(group) : 0u) * 16u) * 16u + threadIdx.x)));
-            }
-#pragma unroll
-            for (int k = 0; k < 10; ++k) s.logits[k][i][j] = liveHead ? x[k] : 0.f;
-            if (!j)
+                const float raw = __uint_as_float(issueWord(bank + (((tile & 31u) * wave.heads + (liveHead ? unsigned(group) : 0u) * 16u) * 16u + threadIdx.x)));
+                return liveHead ? raw : 0.f;
+            };
+            float curLogit = count > 0 ? fetchLogit(0) : 0.f;
+#pragma unroll 1
+            for (int k = 0; k < count; ++k)
             {
-                s.carry[0][i] = m;
-                s.carry[1][i] = l;
+                const float nextLogit = (k + 1 < count) ? fetchLogit(k + 1) : 0.f;
+                const int alive = p.strip.live - (first + k) * 16;
+                float top = (j < alive) ? curLogit : -FLT_MAX;
+#pragma unroll
+                for (int stride = 8; stride; stride >>= 1)
+                    top = fmaxf(top, __shfl_down_sync(0xffffffffu, top, stride, 16));
+                top = __shfl_sync(0xffffffffu, top, 0, 16);
+                const float now = fmaxf(m, top);
+                const float eVal = (j < alive) ? expf(curLogit - now) : 0.f;
+                const float eNext = __shfl_down_sync(0xffffffffu, eVal, 1, 16);
+                if (!(j & 1))
+                {
+                    const int target = (i & 7) * 4 + (j & 7) / 2, reg = (i >> 3) + 2 * (j >> 3);
+                    unsigned parts[3];
+                    cuda_detail::splitBF16(eVal, eNext, parts);
+#pragma unroll
+                    for (int z = 0; z < 3; ++z) s.pairs[k][z][target][reg] = parts[z];
+                }
+                float eSum = eVal;
+#pragma unroll
+                for (int stride = 8; stride; stride >>= 1)
+                    eSum += __shfl_down_sync(0xffffffffu, eSum, stride, 16);
+                eSum = __shfl_sync(0xffffffffu, eSum, 0, 16);
+                const float corr = expf(m - now);
+                if (!j) s.corr[k][i] = corr;
+                m = now;
+                l = l * corr + eSum;
+                curLogit = nextLogit;
             }
             __syncthreads();
         }
-        const int tile = threadIdx.x >> 4, head = threadIdx.x & 15, alive = p.strip.live - (first + tile) * 16; // identifiers of this tile below the live count
-        if (tile < count)
+        else
         {
-            float x[16];
-#pragma unroll
-            for (int k = 0; k < 16; ++k) x[k] = k < alive ? s.logits[tile][head][k] : -FLT_MAX;
-#pragma unroll
-            for (int k = 0; k < 8; ++k) x[k] = fmaxf(x[k], x[k + 8]);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) x[k] = fmaxf(x[k], x[k + 4]);
-#pragma unroll
-            for (int k = 0; k < 2; ++k) x[k] = fmaxf(x[k], x[k + 2]);
-#pragma unroll
-            for (int k = 0; k < 1; ++k) x[k] = fmaxf(x[k], x[k + 1]);
-            s.top[tile][head] = x[0];
-        }
-        __syncthreads();
-        if (tile < count)
-        {
-            float before = s.carry[0][head];
-#pragma unroll
-            for (int k = 0; k < 9; ++k)
-                if (k < tile) before = fmaxf(before, s.top[k][head]);
-            const float now = fmaxf(before, s.top[tile][head]);
-            float e[16];
-#pragma unroll
-            for (int k = 0; k < 16; ++k) e[k] = k < alive ? expf(s.logits[tile][head][k] - now) : 0.f;
-#pragma unroll
-            for (int k = 0; k < 16; k += 2)
+            const int tile = threadIdx.x >> 4, head = threadIdx.x & 15, alive = p.strip.live - (first + tile) * 16;
+            if (tile < count)
             {
-                const int target = (head & 7) * 4 + (k & 7) / 2, reg = (head >> 3) + 2 * (k >> 3);
-                unsigned parts[3];
-                cuda_detail::splitBF16(e[k], e[k + 1], parts);
+                float x[16];
 #pragma unroll
-                for (int z = 0; z < 3; ++z) s.pairs[tile][z][target][reg] = parts[z];
+                for (int k = 0; k < 16; ++k) x[k] = k < alive ? s.logits[tile][head][k] : -FLT_MAX;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) x[k] = fmaxf(x[k], x[k + 8]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) x[k] = fmaxf(x[k], x[k + 4]);
+#pragma unroll
+                for (int k = 0; k < 2; ++k) x[k] = fmaxf(x[k], x[k + 2]);
+#pragma unroll
+                for (int k = 0; k < 1; ++k) x[k] = fmaxf(x[k], x[k + 1]);
+                s.top[tile][head] = x[0];
             }
+            __syncthreads();
+            if (tile < count)
+            {
+                float before = s.carry[0][head];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) e[k] += e[k + 8];
+                for (int k = 0; k < 9; ++k)
+                    if (k < tile) before = fmaxf(before, s.top[k][head]);
+                const float now = fmaxf(before, s.top[tile][head]);
+                float e[16];
 #pragma unroll
-            for (int k = 0; k < 4; ++k) e[k] += e[k + 4];
+                for (int k = 0; k < 16; ++k) e[k] = k < alive ? expf(s.logits[tile][head][k] - now) : 0.f;
 #pragma unroll
-            for (int k = 0; k < 2; ++k) e[k] += e[k + 2];
-#pragma unroll
-            for (int k = 0; k < 1; ++k) e[k] += e[k + 1];
-            s.sum[tile][head] = e[0];
-            s.corr[tile][head] = expf(before - now);
-        }
-        __syncthreads();
-        if (threadIdx.x < 16)
-        {
-            float top = s.carry[0][head], denominator = s.carry[1][head];
-#pragma unroll
-            for (int k = 0; k < 10; ++k)
-                if (k < count)
+                for (int k = 0; k < 16; k += 2)
                 {
-                    top = fmaxf(top, s.top[k][head]);
-                    denominator = denominator * s.corr[k][head] + s.sum[k][head];
+                    const int target = (head & 7) * 4 + (k & 7) / 2, reg = (head >> 3) + 2 * (k >> 3);
+                    unsigned parts[3];
+                    cuda_detail::splitBF16(e[k], e[k + 1], parts);
+#pragma unroll
+                    for (int z = 0; z < 3; ++z) s.pairs[tile][z][target][reg] = parts[z];
                 }
-            s.carry[0][head] = top;
-            s.carry[1][head] = denominator;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) e[k] += e[k + 8];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) e[k] += e[k + 4];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) e[k] += e[k + 2];
+#pragma unroll
+                for (int k = 0; k < 1; ++k) e[k] += e[k + 1];
+                s.sum[tile][head] = e[0];
+                s.corr[tile][head] = expf(before - now);
+            }
+            __syncthreads();
+            if (threadIdx.x < 16)
+            {
+                float top = s.carry[0][head], denominator = s.carry[1][head];
+#pragma unroll
+                for (int k = 0; k < 10; ++k)
+                    if (k < count)
+                    {
+                        top = fmaxf(top, s.top[k][head]);
+                        denominator = denominator * s.corr[k][head] + s.sum[k][head];
+                    }
+                s.carry[0][head] = top;
+                s.carry[1][head] = denominator;
+            }
+            __syncthreads();
+            return;
         }
-        __syncthreads();
-        if (!whole) return;
-        m = s.carry[0][i];
-        l = s.carry[1][i];
         const int g = lane / 4, t = lane % 4;
 #pragma unroll 1
         for (int k = 0; k < count; ++k)
@@ -905,6 +930,49 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             value = (d & 1) ? y1 : y0;
         }
         a.output[static_cast<std::size_t>(h) * 512 + d] = value;
+    }
+    /** @brief Full-head merge (512 dims = 2 floats/thread): bit-exact to 2x mergeHalf with half the atomics/expfs/loop overhead. */
+    __device__ __forceinline__ void mergeFullHead(const SparseAttentionArgs &a, int chunks, unsigned h, float2 rotation)
+    {
+        constexpr int stride = 16 * (512 + 2);
+        const int si = int(h & 15u), d0 = threadIdx.x, d1 = 256 + threadIdx.x;
+        const float *base = a.partial + static_cast<std::size_t>(h >> 4) * kDeepSeekV4SparseAttentionChunks * stride;
+        float top[4], weight[4], p0[4], p1[4];
+#pragma unroll
+        for (int c = 0; c < kDeepSeekV4SparseAttentionChunks; ++c)
+        {
+            const float *p = base + (c < chunks ? c : 0) * stride;
+            top[c] = __uint_as_float(issueWord(p + si));
+            weight[c] = __uint_as_float(issueWord(p + 16 + si));
+            p0[c] = __uint_as_float(issueWord(p + 32 + si * 512 + d0));
+            p1[c] = __uint_as_float(issueWord(p + 32 + si * 512 + d1));
+        }
+        float m = -FLT_MAX;
+#pragma unroll
+        for (int c = 0; c < kDeepSeekV4SparseAttentionChunks; ++c)
+            if (c < chunks) m = fmaxf(m, top[c]);
+        float denom = 0.f, v0 = 0.f, v1 = 0.f;
+#pragma unroll
+        for (int c = 0; c < kDeepSeekV4SparseAttentionChunks; ++c)
+            if (c < chunks)
+            {
+                const float e = expf(top[c] - m);
+                denom += weight[c] * e;
+                v0 += p0[c] * e;
+                v1 += p1[c] * e;
+            }
+        v0 /= denom;
+        v1 /= denom;
+        if (d1 >= 448)
+        {
+            const float mate = __shfl_xor_sync(0xffffffffu, v1, 1);
+            const float x0 = (d1 & 1) ? mate : v1, x1 = (d1 & 1) ? v1 : mate;
+            const float y0 = fmaf(x0, rotation.x, -(x1 * rotation.y)), y1 = fmaf(x1, rotation.x, x0 * rotation.y);
+            v1 = (d1 & 1) ? y1 : y0;
+        }
+        float *const out = a.output + static_cast<std::size_t>(h) * 512;
+        out[d0] = v0;
+        out[d1] = v1;
     }
 
     // ---------------------------------------------------------------------------------------------- work beside the critical path
@@ -1018,11 +1086,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 __syncthreads();
                 held::planTeams(matrices, teams, unit, Schedule::kRowBlocks);
                 held::preloadTeams<8>(matrices, teams); // The panel is done and nothing short runs in this block: the whole ring travels at once.
-                float2 x[16];
-                held::readTeamInput(memory.residual.collapsed, args.read.gain, inverse, x);
                 static_assert(IndexState == IndexWeights + 1 && States == IndexWeights + 2);
-                held::projectTeams<3>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, x, teams,
-                                      [&](unsigned group) { phase.arrive(IndexWeights + group); });
+                held::projectTeamsTC<3>(matrices, teams, 1u, [&](unsigned) { return memory.residual.collapsed; }, args.read.gain,
+                                        [&](unsigned) { return inverse; },
+                                        [&](unsigned, unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; },
+                                        [&](unsigned, unsigned group) { phase.arrive(IndexWeights + group); });
+                held::awaitAllBut<0>();
             }
         }
         else if (b < roles.early)
@@ -1204,10 +1273,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             const float inverse = residual::inverseRMS(args.read, memory.residual.square[threadIdx.x], panel.sum); // The hidden row is long complete.
             held::planTeams(matrices, teams, unit, Schedule::kStateBlocks);
             held::preloadTeams<8>(matrices, teams);
-            float2 x[16];
-            held::readTeamInput(memory.residual.collapsed, args.read.gain, inverse, x);
-            held::projectTeams<3>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, x, teams,
-                                  [&](unsigned group) { if (group == 2u) phase.arrive(States); });
+            held::projectTeamsTC<3>(matrices, teams, 1u, [&](unsigned) { return memory.residual.collapsed; }, args.read.gain,
+                                    [&](unsigned) { return inverse; },
+                                    [&](unsigned, unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; },
+                                    [&](unsigned, unsigned group) { if (group == 2u) phase.arrive(States); });
+            held::awaitAllBut<0>();
             __syncthreads();
         };
         // ---- low-rank output projection

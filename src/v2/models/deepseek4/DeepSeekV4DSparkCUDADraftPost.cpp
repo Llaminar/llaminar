@@ -12,6 +12,7 @@
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4InlineSum.h"
 #include "interfaces/IWorkspaceConsumer.h"
+#include "kernels/common/ServingStepRules.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -90,7 +91,9 @@ struct Scratch
 /** @return Serial numerical scratch plus the ordinary IMMA directory geometry. */
 Scratch scratchFor(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool splitExperts = false, int requests = 1)
 {
-    require(layer < m.stages() && requests > 0 && requests <= 8, "foreign draft layer or request count");
+    require(layer < m.stages() && requests > 0 &&
+        requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(m.blockSize()))),
+        "foreign draft layer or request count");
     const auto &g = m.block();
     const std::array reductions{g.outputWidth, m.hidden(), m.hidden(), g.sharedWidth};
     int dense = 0;
@@ -271,7 +274,6 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
     const auto desc = bank<DeviceNativeQuantisedMatrixDesc>(metadata, 3u*s.experts);
     const PersistentWorkspacePublicationKey key{.word0 = workspace_->id(),
         .word1 = reinterpret_cast<std::uintptr_t>(owner_.get()), .word2 = layer_, .word3 = s.experts};
-    struct PublishedDraftExperts { const void *ptr; bool uniformMXFP4; };
     const auto published = workspace_->getOrCreatePersistentPublication(metadata, key, 1, [&](std::size_t slot) -> std::shared_ptr<void> {
         require(slot == 0, "immutable expert descriptor slot changed");
         std::vector<DeviceNativeQuantisedMatrixDesc> entries;
@@ -296,9 +298,9 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
             }
         }
         TransferEngine::instance().initializeWorkspaceMetadata(*leases_.back(), std::as_bytes(std::span{entries}), stream);
-        return std::make_shared<PublishedDraftExperts>(PublishedDraftExperts{desc.data(), allMXFP4});
+        return std::make_shared<PublishedDSparkExpertDirectory>(PublishedDSparkExpertDirectory{desc.data(), allMXFP4});
     });
-    const auto pubDir = published ? std::static_pointer_cast<const PublishedDraftExperts>(published.publication) : nullptr;
+    const auto pubDir = published ? std::static_pointer_cast<const PublishedDSparkExpertDirectory>(published.publication) : nullptr;
     require(pubDir && pubDir->ptr == desc.data(),
         "workspace already publishes a foreign expert directory");
     const auto codes = s.dense ? bank<std::int8_t>(kDenseCodes, s.dense) : std::span<std::int8_t>{};
@@ -379,7 +381,8 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftPost::makeStage(std::shared_ptr<co
     BufferArena &arena, std::size_t layer, std::optional<InlineSum> routedSum, int requests)
 {
 #ifdef HAVE_CUDA
-    require(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 && requests <= 8,
+    require(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 &&
+        requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(owner->manifest().blockSize()))),
         "requires original prepared layer, request count and allocated arena");
     const auto native = owner->target_->nativeContextPreparation();
     require(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "foreign PMA");

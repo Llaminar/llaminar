@@ -994,9 +994,10 @@ namespace llaminar2
                 if (!rank_ordered_resources_.empty())
                 {
                     rank_ordered_push_selected_ = true;
+                    rank_ordered_bank_elements_ = cudaPeerPushBankElements(min_residency);
                     rank_ordered_state_ = RankOrderedPreparationState::Quoted;
                     LOG_INFO("[NCCLCoordinator] Quoted CUDA direct P2P peer-push for "
-                             << num_devices_ << " GPUs (blocks=" << PeerPushLayout::blocksFor(rankOrderedPushMaxElements)
+                             << num_devices_ << " GPUs (blocks=" << PeerPushLayout::blocksFor(rank_ordered_bank_elements_)
                              << ", residency=" << min_residency
                              << ", bytes/gpu=" << rank_ordered_resources_.front().device_bytes << ")");
                 }
@@ -2233,6 +2234,12 @@ namespace llaminar2
         return rank_ordered_resources_;
     }
 
+    std::size_t NCCLCoordinator::inlinePeerPushChannels() const noexcept
+    {
+        if (!hasRankOrderedPeerPush() || !rank_ordered_bank_elements_) return 0u;
+        return PeerPushLayout::inlineChannelsFor(rank_ordered_bank_elements_);
+    }
+
     bool NCCLCoordinator::supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept
     {
 #ifdef HAVE_NCCL
@@ -2394,8 +2401,8 @@ namespace llaminar2
         auto prepare = std::make_shared<std::packaged_task<void()>>([this]
         {
             auto &owned = *rank_ordered_attachment_;
-            const auto layout = PeerPushLayout::create(rankOrderedPushMaxElements, num_devices_,
-                PeerPushLayout::blocksFor(rankOrderedPushMaxElements));
+            const auto layout = PeerPushLayout::create(rank_ordered_bank_elements_, num_devices_,
+                PeerPushLayout::blocksFor(rank_ordered_bank_elements_));
             std::vector<PeerPushEndpoint> endpoints;
             endpoints.reserve(comms_.size());
             for (std::size_t i = 0; i < comms_.size(); ++i)

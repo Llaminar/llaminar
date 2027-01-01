@@ -448,6 +448,163 @@ TEST(Test__ServingDraftSchedulerReplay, StartupCalibrationRecoversExactAffineLed
         EXPECT_EQ(fit.target_row_us, 3300u);
         EXPECT_EQ(fit.draft_start_us, 1200u);
         EXPECT_EQ(fit.draft_per_us, 0u);
+        EXPECT_EQ(fit.target_knee_rows, 0u);
+        EXPECT_EQ(fit.target_row_hi_us, 0u);
+    }
+}
+
+TEST(Test__ServingDraftSchedulerReplay, StartupCalibrationRecoversTwoSegmentConcaveCurveAndKeepsDraftingActive)
+{
+    using namespace llaminar2::serving_cost;
+    using namespace llaminar2::serving_step;
+    using namespace llaminar2::sampling_math;
+
+    const auto simulateConcave = [](const CalibrationGeometry &g,
+                                    double base, double row_lo, double knee, double row_hi,
+                                    double start, double per) {
+        const auto probes = planCalibrationProbes(g);
+        EXPECT_FALSE(probes.empty());
+        std::vector<CalibrationSample> samples;
+        samples.reserve(probes.size());
+        for (const auto &p : probes)
+        {
+            const double R = static_cast<double>(p.seats * (1u + p.draft_depth));
+            double t = base + row_lo * std::min(R, knee) + row_hi * std::max(0.0, R - knee);
+            if (p.draft_depth > 0u)
+            {
+                const double draft_once = start + per * static_cast<double>(p.seats);
+                t += g.block_drafts ? draft_once : static_cast<double>(p.draft_depth) * draft_once;
+            }
+            samples.push_back({p, t});
+        }
+        return fitStepCostLedger(g, samples);
+    };
+
+    // 1) 3-point exact recovery on Issue #163 2x H100 concave curve (P=8, B=48, k=5 -> R in {1, 8, 24}).
+    {
+        const CalibrationGeometry g{8u, 48u, 5u, 5u, 1u, 1u, 4096u, 128u, 64u};
+        const auto fit = simulateConcave(g, 6000.0, 830.0, 8.0, 425.0, 1200.0, 300.0);
+        ASSERT_TRUE(fit.valid());
+        EXPECT_EQ(fit.target_base_us, 6000u);
+        EXPECT_EQ(fit.target_row_us, 830u);
+        EXPECT_EQ(fit.target_knee_rows, 8u);
+        EXPECT_EQ(fit.target_row_hi_us, 425u);
+        EXPECT_EQ(fit.draft_start_us, 1200u);
+        EXPECT_EQ(fit.draft_per_us, 300u);
+    }
+
+    // 2) 4-point OLS recovery on high-concurrency block drafter (P=32, B=64, k=5 -> R in {1, 8, 24, 32}).
+    {
+        const CalibrationGeometry g{32u, 64u, 5u, 5u, 1u, 1u, 4096u, 256u, 64u};
+        const auto fit = simulateConcave(g, 6000.0, 830.0, 8.0, 425.0, 1200.0, 300.0);
+        ASSERT_TRUE(fit.valid());
+        EXPECT_EQ(fit.target_base_us, 6000u);
+        EXPECT_EQ(fit.target_row_us, 830u);
+        EXPECT_EQ(fit.target_knee_rows, 8u);
+        EXPECT_EQ(fit.target_row_hi_us, 425u);
+        EXPECT_EQ(fit.draft_start_us, 1200u);
+        EXPECT_EQ(fit.draft_per_us, 300u);
+    }
+
+    // 3) Inline-MTP (block_drafts == 0) 4-point concave recovery: drafter fitter must subtract
+    //    the 2-segment target increment delta_target(P) = T(2P) - T(P) rather than P * row_lo.
+    {
+        const CalibrationGeometry g{16u, 16u, 3u, 0u, 0u, 0u, 4096u, 256u, 64u};
+        const auto fit = simulateConcave(g, 10000.0, 3000.0, 4.0, 1000.0, 1000.0, 500.0);
+        ASSERT_TRUE(fit.valid());
+        EXPECT_EQ(fit.target_base_us, 10000u);
+        EXPECT_EQ(fit.target_row_us, 3000u);
+        EXPECT_EQ(fit.target_knee_rows, 4u);
+        EXPECT_EQ(fit.target_row_hi_us, 1000u);
+        EXPECT_EQ(fit.draft_start_us, 1000u);
+        EXPECT_EQ(fit.draft_per_us, 500u);
+
+        // Extreme concavity where hop_D < hop_1 (row_lo=3000, row_hi=100) still recovers exact draft params.
+        const auto fit_steep = simulateConcave(g, 10000.0, 3000.0, 4.0, 100.0, 1000.0, 100.0);
+        ASSERT_TRUE(fit_steep.valid());
+        EXPECT_EQ(fit_steep.target_base_us, 10000u);
+        EXPECT_EQ(fit_steep.target_row_us, 3000u);
+        EXPECT_EQ(fit_steep.target_knee_rows, 4u);
+        EXPECT_EQ(fit_steep.target_row_hi_us, 100u);
+        EXPECT_EQ(fit_steep.draft_start_us, 1000u);
+        EXPECT_EQ(fit_steep.draft_per_us, 100u);
+    }
+
+    // 4) Pure affine curve stays affine (target_knee_rows == 0).
+    {
+        const CalibrationGeometry g{8u, 48u, 5u, 5u, 1u, 1u, 4096u, 128u, 64u};
+        const auto fit = simulateConcave(g, 6000.0, 830.0, 8.0, 830.0, 1200.0, 300.0);
+        ASSERT_TRUE(fit.valid());
+        EXPECT_EQ(fit.target_knee_rows, 0u);
+        EXPECT_EQ(fit.target_row_hi_us, 0u);
+        EXPECT_EQ(fit.target_base_us, 6000u);
+        EXPECT_EQ(fit.target_row_us, 830u);
+    }
+
+    // 4) scheduleStepDrafts on P=8, B=48 with concave ledger admits significantly more draft rows
+    //    than an affine model stuck on the steep R=1..8 slope (830 us/row).
+    {
+        constexpr std::uint32_t kSeats = 8u;
+        std::vector<Seat> seats(kSeats);
+        std::vector<std::uint32_t> page_rows(kSeats, 16u);
+        std::vector<std::int32_t> policies(kSeats * kDeviceGenerationControlCount, 0);
+        State s{};
+        s.seats = seats.data();
+        s.pages.rows = page_rows.data();
+        s.seat_count = kSeats;
+        s.context = 256u;
+        s.most_body_rows = 48u;
+        s.most_drafts = 5u;
+        s.block_drafts = 5u;
+        s.batched_block_drafts = 1u;
+        s.mixed_block_verify = 1u;
+        s.confidence_scheduled = 1u;
+        s.depth_policies = policies.data();
+        s.cost_target_base_us = 6000u;
+        s.cost_target_row_us = 830u;
+        s.cost_draft_start_us = 1200u;
+        s.cost_draft_per_us = 300u;
+        for (std::uint32_t i = 0u; i < kSeats; ++i)
+        {
+            seats[i].phase = Phase::Decode;
+            seats[i].drafts = 5u;
+            seats[i].prompt_tokens = 12u;
+            seats[i].tokens = 16u;
+            seats[i].max_output = 64u;
+            seats[i].permitted = 64u;
+            seats[i].rounds = 4u;
+            auto *p = policies.data() + i * kDeviceGenerationControlCount;
+            p[kDeviceGenerationControlDepthPolicyMode] = static_cast<std::int32_t>(DeviceGenerationPolicyMode::Dynamic);
+            p[kDeviceGenerationControlMinimumDraftDepth] = 1;
+            p[kDeviceGenerationControlMaximumDraftDepth] = 5;
+            p[kDeviceGenerationControlCurrentDraftDepth] = 5;
+        }
+        const auto runWith = [&](std::uint32_t knee, std::uint32_t row_hi) {
+            State st = s;
+            st.cost_target_knee_rows = knee;
+            st.cost_target_row_hi_us = row_hi;
+            Window w{};
+            w.step.decode_rows = kSeats;
+            for (std::uint32_t i = 0u; i < kSeats; ++i)
+            {
+                w.step.decode_seat[i] = i;
+                w.step.drafts[i] = 5u;
+                float *logits = w.draft_confidence + i * kMaxDrafts;
+                // Marginal ~[0.75, 0.72, 0.68, 0.62, 0.55] -> cumulative ~[0.75, 0.54, 0.37, 0.23, 0.13]
+                logits[0] = 1.099f;
+                logits[1] = 0.944f;
+                logits[2] = 0.754f;
+                logits[3] = 0.490f;
+                logits[4] = 0.201f;
+            }
+            scheduleStepDrafts(st, w);
+            std::uint32_t total = 0u;
+            for (std::uint32_t i = 0u; i < kSeats; ++i) total += w.step.drafts[i];
+            return total;
+        };
+        const std::uint32_t drafts_aff = runWith(0u, 0u);
+        const std::uint32_t drafts_concave = runWith(8u, 425u);
+        EXPECT_GT(drafts_concave, drafts_aff);
     }
 }
 

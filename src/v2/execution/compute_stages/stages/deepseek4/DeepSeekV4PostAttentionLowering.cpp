@@ -908,7 +908,7 @@ namespace
                         static_cast<std::size_t>(e.rows) * 2048u, 256u, true, WorkspaceExecutionRegime::Any,
                         WorkspaceContentLifetime::SerialGraphFamily});
                     requirements_.buffers.push_back({"dsv4_post_grouped_scratch",
-                        backend::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes, 256u, true,
+                        backend::PackedDecodePostAttentionRowsProgram::groupedScratchBytes(static_cast<unsigned>(e.rows)), 256u, true,
                         WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily});
                 }
             }
@@ -1761,7 +1761,7 @@ namespace
                     wideTable = workspace_->getBuffer(servingWideTableName_);
                     wideTableBytes = m * 2048u;
                     groupedScratch = workspace_->getBuffer("dsv4_post_grouped_scratch");
-                    groupedScratchBytes = backend::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes;
+                    groupedScratchBytes = backend::PackedDecodePostAttentionRowsProgram::groupedScratchBytes(static_cast<unsigned>(m));
                 }
                 program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, sealCoResidentProcessors(),
                     wideTable, wideTableBytes, stream, groupedScratch, groupedScratchBytes);

@@ -175,7 +175,7 @@ namespace
             Slab &s = rs.slab;
             const unsigned t = threadIdx.x, b = decode_flow::logicalBlock(blockIdx.x, Rows::kGrid);
             flow::require([&] {
-                return rows && rows <= (Wide ? 32u : Rows::kMaxRows) && admitsPostAttentionArguments(table[0], gridDim.x) && (Experts::kPlaced || !table[0].routes.selection.hashTable);
+                return rows && rows <= (Wide ? decode_flow::kMaxWideBodyRows : Rows::kMaxRows) && admitsPostAttentionArguments(table[0], gridDim.x) && (Experts::kPlaced || !table[0].routes.selection.hashTable);
             });
             const unsigned tag = flow::launchTag(banks[0].signals);
             const flow::Phase phase{banks[0].signals, tag};
