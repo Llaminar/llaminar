@@ -67,6 +67,7 @@ enum class ModelChatTemplateSource : std::uint8_t
 {
     GGUFOrIdentity,   ///< Embedded GGUF template or a recognized repository identity.
     DeepSeekV4Native, ///< DeepSeek-V4's native encoder; no Jinja template.
+    DeepSeekV41Native, ///< DeepSeek-V4.1's native encoder; the GGUF template is not used.
     MistralV15Native, ///< Mistral InstructTokenizerV15 native encoder (NemoChonk).
 };
 
@@ -314,6 +315,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.pipeline_parallel = false;
         caps.pipeline_parallel_message = "DeepSeek V4.1: pipeline parallelism is not implemented";
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV41;
+        caps.chat_template = ModelChatTemplateSource::DeepSeekV41Native;
         caps.prefix_archive = false;
         caps.prefix_archive_message = "DeepSeek V4.1: the prefix cache is not implemented; add --no-prefix-cache";
         caps.learned_mtp = false;

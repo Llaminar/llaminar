@@ -68,6 +68,13 @@ namespace llaminar2
         TextAndIds,     ///< Non-streaming terminal response includes exact token IDs.
     };
 
+    /** @brief What reasoning_effort may hold; the chat format of the served model decides. */
+    enum class ReasoningEffortValues
+    {
+        Names,         ///< The OpenAI names.
+        NamesOrNumber, ///< Also an integer from 1 to 100 (DeepSeek-V4.1).
+    };
+
     /** @brief Optional completed-request observations; never a live-state probe. */
     enum class CompletionRuntimeOutput
     {
@@ -132,6 +139,7 @@ namespace llaminar2
         std::optional<bool> enable_thinking; ///< Omission selects the loaded model's reasoning default.
         /// Validated OpenAI reasoning_effort ("none", "minimal", "low", "medium",
         /// "high", "xhigh", "max"); "none" disables thinking. Absent: model default.
+        /// A model with ReasoningEffortValues::NamesOrNumber also gets "1" to "100".
         std::optional<std::string> reasoning_effort;
         std::string model;          ///< Model identifier from request (optional)
 
@@ -353,9 +361,14 @@ namespace llaminar2
 
         /// Parse a JSON string into a validated ChatCompletionRequest.
         /// On failure, returns an error ChatCompletionResponse.
+        /// @param efforts Values of reasoning_effort that the served model knows, see reasoningEffortValues().
         static std::optional<ChatCompletionRequest> parseRequest(
             const std::string &json_body,
-            ChatCompletionResponse &error_out);
+            ChatCompletionResponse &error_out,
+            ReasoningEffortValues efforts = ReasoningEffortValues::Names);
+
+        /** @return Values of reasoning_effort that the chat format of the loaded model knows. */
+        ReasoningEffortValues reasoningEffortValues() const;
 
         /// Execute inference for a validated request (non-streaming).
         ChatCompletionResponse handleRequest(const ChatCompletionRequest &request,

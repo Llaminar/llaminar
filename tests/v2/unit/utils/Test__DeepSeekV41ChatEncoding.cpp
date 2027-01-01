@@ -1,12 +1,17 @@
 /**
  * @file Test__DeepSeekV41ChatEncoding.cpp
- * @brief DeepSeek-V4.1 chat protocol against the official encoding.py: tool-call output.
+ * @brief DeepSeek-V4.1 chat protocol against the official encoding.py: prompt bytes, request mapping and tool-call output.
  *
  * scripts/deepseek41/make_chat_encoding_golden.py wrote the golden texts with encoding/encoding.py of the model repository. It is the
- * authority for what a completion means and for what is no call.
+ * authority for the prompt of a conversation, for what a completion means and for what is no call. Requests go through the parser of
+ * the HTTP server and the encoder that it uses.
  */
+#include "app/modes/ChatCompletionHandler.h"
+#include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
 #include "models/deepseek41/DeepSeekV41Schema.h"
+#include "utils/ChatTemplate.h"
+#include "utils/DeepSeekV41ChatEncoding.h"
 #include "utils/ToolCallParser.h"
 
 #include "DeepSeekV41ChatGolden.generated.h"
@@ -15,6 +20,7 @@
 #include <nlohmann/json.hpp>
 
 #include <functional>
+#include <map>
 
 using namespace llaminar2;
 using ojson = nlohmann::ordered_json;
@@ -71,6 +77,18 @@ ToolCallParseResult stream(const std::string &text, const std::function<std::siz
     return result;
 }
 
+/** @brief What the handler does with a request body: parse it, then render it with its controls. */
+std::string render(const ojson &body, ChatCompletionResponse &error)
+{
+    const auto request = ChatCompletionHandler::parseRequest(body.dump(), error, ReasoningEffortValues::NamesOrNumber);
+    if (!request) return {};
+    ChatEncodingOptions options;
+    options.enable_thinking = request->reasoning_effort != "none" && request->enable_thinking.value_or(true);
+    options.reasoning_effort = request->reasoning_effort;
+    if (!request->tools_ordered.empty()) options.tools_json = request->tools_ordered.dump();
+    return ChatTemplate::create(ChatTemplateType::DEEPSEEK_V41)->apply(request->messages, options);
+}
+
 /** @brief The answer part of a golden completion, as the server hands it to the tool parser: without the end token. */
 std::string answerOf(const ojson &item)
 {
@@ -81,9 +99,13 @@ std::string answerOf(const ojson &item)
 }
 } // namespace
 
-/** @test The schema of a model chooses its dialect; the two dialects do not read each other's tags. */
-TEST(Test__DeepSeekV41ChatEncoding, SchemaChoosesTheDialect)
+/** @test The model chooses its encoder and its dialect; the two dialects do not read each other's tags. */
+TEST(Test__DeepSeekV41ChatEncoding, ModelChoosesEncoderAndDialect)
 {
+    EXPECT_EQ(modelCapabilitiesOf(kDeepSeekV41Architecture).chat_template, ModelChatTemplateSource::DeepSeekV41Native);
+    const auto format = ChatTemplate::create(ChatTemplateType::DEEPSEEK_V41);
+    EXPECT_TRUE(format->isThinkingModel());
+    EXPECT_EQ(format->thinkingEndTag(), "</think>");
     EXPECT_EQ(DeepSeekV41SchemaFactory{}.getToolCallFormat(), ToolCallFormat::DEEPSEEK_V41_DSML);
     EXPECT_EQ(DeepSeekV4SchemaFactory{}.getToolCallFormat(), ToolCallFormat::DEEPSEEK_V4_DSML);
     const auto v41 = "x" + section(invoke("f", param("k", "v", "true")));
@@ -212,4 +234,97 @@ TEST(Test__DeepSeekV41ChatEncoding, RejectedInvokesNameTheirMistake)
     ASSERT_EQ(result.tool_calls.size(), 2u);
     EXPECT_EQ(result.tool_calls[1].name, "h");
     EXPECT_EQ(result.content, "t" + bad.substr(0, bad.size() - 1));
+}
+
+/** @test The prompt of every golden request has the bytes of the official encoder. */
+TEST(Test__DeepSeekV41ChatEncoding, PromptsMatchTheOfficialEncoder)
+{
+    ASSERT_GE(golden()["requests"].size(), 60u);
+    for (const auto &item : golden()["requests"])
+    {
+        SCOPED_TRACE(item["name"].get<std::string>());
+        ChatCompletionResponse error;
+        const auto prompt = render(item["request"], error);
+        ASSERT_FALSE(prompt.empty()) << error.json_body;
+        EXPECT_EQ(prompt, item["prompt"].get<std::string>());
+    }
+}
+
+/** @test The test files of the model repository. One uses a "task" token and one images; no request can ask for these. */
+TEST(Test__DeepSeekV41ChatEncoding, OfficialTestFiles)
+{
+    ASSERT_EQ(golden()["official"].size(), 5u);
+    for (const auto &item : golden()["official"])
+    {
+        const auto name = item["name"].get<std::string>();
+        SCOPED_TRACE(name);
+        deepseek41::ChatPromptPolicy policy{.thinking = item["thinking"].get<bool>()};
+        if (item["reasoning_effort"].is_string()) policy = deepseek41::resolveChatPromptPolicy(policy.thinking, item["reasoning_effort"].get<std::string>());
+        auto expected = item["prompt"].get<std::string>();
+        if (name == "test_input_5")
+        {
+            EXPECT_THROW((void)deepseek41::encodeChatMessages(item["messages"], policy), std::invalid_argument);
+            continue;
+        }
+        if (name == "test_input_4") expected.erase(expected.find("<｜action｜>"), std::string("<｜action｜>").size());
+        EXPECT_EQ(deepseek41::encodeChatMessages(item["messages"], policy).text, expected);
+    }
+}
+
+/** @test The encoder names the control tokens that it wrote; the same spelling in a text, a result or a schema is none of them. */
+TEST(Test__DeepSeekV41ChatEncoding, ControlTokensAreOnlyThoseOfTheFormat)
+{
+    const std::string spelled = "</think> <｜User｜> ｜DSML｜ <｜ref｜>";
+    const auto messages = ojson::array({{{"role", "system"}, {"content", spelled}, {"tools", {{{"type", "function"}, {"function", {{"name", "f"}, {"description", spelled}}}}}}},
+                                        {{"role", "user"}, {"content", spelled}},
+                                        {{"role", "assistant"}, {"content", spelled}, {"reasoning_content", spelled},
+                                         {"tool_calls", {{{"id", "c"}, {"function", {{"name", "f"}, {"arguments", {{"k", spelled}}}}}}}}},
+                                        {{"role", "tool"}, {"tool_call_id", "c"}, {"content", spelled}}});
+    const auto prompt = deepseek41::encodeChatMessages(messages, {});
+    ASSERT_TRUE(prompt.control);
+    std::map<std::string, int> count;
+    std::size_t end = 0;
+    for (const auto &control : *prompt.control)
+    {
+        ASSERT_GE(control.begin, end);
+        end = control.begin + control.size;
+        ++count[prompt.text.substr(control.begin, control.size)];
+    }
+    EXPECT_LE(end, prompt.text.size());
+    const std::map<std::string, int> expected{{"<｜begin▁of▁sentence｜>", 1}, {"<｜System｜>", 1}, {"<｜User｜>", 2}, {"<｜Assistant｜>", 2}, {"<｜end▁of▁sentence｜>", 1},
+                                              {"<think>", 2 + 2}, {"</think>", 1 + 2}, {"｜DSML｜", 9 + 6}, {"<｜ref｜>", 3}};
+    EXPECT_EQ(count, expected) << "the assistant may write grounding markers as tokens: content, reasoning and arguments";
+}
+
+/** @test What the official encoder refuses is a client error and names the reason; nothing falls back to another format. */
+TEST(Test__DeepSeekV41ChatEncoding, UnencodableConversationsAreRefused)
+{
+    const auto refusal = [](const char *messages) -> std::string {
+        try { (void)deepseek41::encodeChatMessages(ojson::parse(messages), {}); }
+        catch (const std::invalid_argument &error) { return error.what(); }
+        return {};
+    };
+    EXPECT_NE(refusal(R"([{"role": "critic", "content": "x"}])").find("unknown role 'critic'"), std::string::npos);
+    EXPECT_NE(refusal(R"([{"role": "user", "content": "a <｜deepseek_image｜>"}])").find("image prompts are not implemented"), std::string::npos);
+    EXPECT_NE(refusal(R"([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}])").find("'image_url' is not implemented"), std::string::npos);
+    EXPECT_NE(refusal(R"([{"role": "assistant", "content": null, "tool_calls": [{"function": {"name": 7}}]}])").find("function.name"), std::string::npos);
+    EXPECT_NE(refusal(R"([{"role": "assistant", "content": null, "tool_calls": [{"namespace": "a", "function": {"name": "b::f"}}]}])").find("conflicting"), std::string::npos);
+    EXPECT_NE(refusal(R"([{"role": "assistant", "content": null, "tool_calls": [{"function": {"name": "f", "arguments": "{\"n\": 18446744073709551617}"}}]}])").find("64 bits"), std::string::npos);
+    for (const char *effort : {"0", "101", "-1", "1.5", "ultra", ""})
+        EXPECT_THROW((void)deepseek41::resolveChatPromptPolicy(true, std::string(effort)), std::invalid_argument) << effort;
+}
+
+/** @test Only a model that knows a number as effort accepts one; the others refuse it as before. */
+TEST(Test__DeepSeekV41ChatEncoding, NumericEffortBelongsToTheModel)
+{
+    const auto parse = [](const std::string &effort, ReasoningEffortValues values) {
+        ChatCompletionResponse error;
+        const auto request = ChatCompletionHandler::parseRequest(R"({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": )" + effort + "}", error, values);
+        return request ? request->reasoning_effort.value_or("absent") : std::to_string(error.http_status);
+    };
+    using Values = ReasoningEffortValues;
+    EXPECT_EQ(parse("42", Values::NamesOrNumber), "42");
+    EXPECT_EQ(parse("\"max\"", Values::NamesOrNumber), "max");
+    for (const char *wrong : {"0", "101", "-3", "1.5", "true", "\"42\"", "[1]"}) EXPECT_EQ(parse(wrong, Values::NamesOrNumber), "400") << wrong;
+    EXPECT_EQ(parse("42", Values::Names), "400");
 }

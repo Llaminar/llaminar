@@ -2622,6 +2622,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     utils/ChatTemplate.cpp
     multimodal/ImageIO.cpp
     utils/DeepSeekV4ChatEncoding.cpp
+    utils/DeepSeekV41ChatEncoding.cpp
     utils/PythonJson.cpp
     utils/ChatUI.cpp
     utils/ToolCallParser.cpp

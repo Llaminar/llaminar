@@ -595,8 +595,9 @@ TEST(Test__ChatTemplate, JinjaDictBuildsANewMapping)
 }
 
 /**
- * @brief The template inside the published DeepSeek-V4.1 GGUF renders the text of the official encoder.
- * @details Expected texts: encode_messages() of the model repository's encoding.py for the same messages.
+ * @brief The Jinja engine runs the template inside the published DeepSeek-V4.1 GGUF, which uses more of the language than any other here.
+ * @details Expected texts: encode_messages() of the model repository's encoding.py for the same messages. The server does not use this
+ * template, because it differs from that encoder in other conversations (DeepSeekV41ChatEncoding.h).
  */
 TEST(Test__ChatTemplate, DeepSeekV41TemplateMatchesTheOfficialEncoder)
 {

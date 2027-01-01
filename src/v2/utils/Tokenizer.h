@@ -379,6 +379,12 @@ namespace llaminar2
         void initializeStopTokens();
 
         /**
+         * @brief Tokenize a rendered chat prompt without BOS, which the format writes itself.
+         * @throws std::runtime_error When the vocabulary lacks a control token that the format lists.
+         */
+        std::vector<int> encodePrompt(const RenderedPrompt &prompt) const;
+
+        /**
          * @brief Encode text with special token handling
          *
          * Splits text on special tokens, applies BPE to non-special segments.

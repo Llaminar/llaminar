@@ -4,5 +4,5 @@
   "bytes": 19169,
   "license": "MIT",
   "license_file": "LICENSE.deepseek41.txt",
-  "purpose": "Device-free exact template fixture; production uses the template of the loaded GGUF. Expected texts come from encoding/encoding.py of deepseek-ai/DeepSeek-V4.1-Flash-1214."
+  "purpose": "Device-free fixture for the Jinja engine; the server uses its native DeepSeek-V4.1 encoder. Expected texts come from encoding/encoding.py of deepseek-ai/DeepSeek-V4.1-Flash-1214."
 }

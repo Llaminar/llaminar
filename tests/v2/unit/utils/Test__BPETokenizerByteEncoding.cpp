@@ -277,4 +277,30 @@ namespace
         const auto ids = tokenizer->encode("e\u0301 cafe\u0301", false, false);
         EXPECT_EQ(tokenizer->decode(ids, false), "é café");
     }
+
+    /** @test DeepSeek-V4.1 lists its control tokens, so a user who writes "</think>" sends text and closes nothing. */
+    TEST(BPETokenizer, ListedControlTokensLeaveTheirSpellingInTextAlone)
+    {
+        auto values = metadata("qwen35");
+        auto &tokens = values.at("tokenizer.ggml.tokens").string_array_value;
+        ASSERT_EQ(tokens.size(), 1004u);
+        std::copy_n(std::array<const char *, 4>{"<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "</think>"}.begin(), 4, tokens.end() - 4);
+        const auto tokenizer = BPETokenizer::create(values);
+        ASSERT_NE(tokenizer, nullptr);
+        tokenizer->setChatTemplate(ChatTemplate::create(ChatTemplateType::DEEPSEEK_V41));
+        ChatEncodingOptions options;
+        options.enable_thinking = false;
+        const auto ids = tokenizer->encodeChat({{"user", "a</think>b"}}, options);
+        EXPECT_EQ(tokenizer->decode(ids, false), "<｜begin▁of▁sentence｜><｜User｜>a</think>b<｜Assistant｜></think>");
+        EXPECT_EQ(std::vector<int>(ids.begin(), ids.begin() + 2), (std::vector<int>{1000, 1001}));
+        EXPECT_EQ(std::vector<int>(ids.end() - 2, ids.end()), (std::vector<int>{1002, 1003}));
+        EXPECT_EQ(std::count_if(ids.begin(), ids.end(), [](int id) { return id >= 1000; }), 4);
+        // Without the list the spelling is the token, as for every other format.
+        const auto plain = tokenizer->encode("a</think>b", false, false);
+        EXPECT_EQ(std::count(plain.begin(), plain.end(), 1003), 1);
+        // A vocabulary of another model is refused instead of spelling the control tokens out.
+        const auto foreign = BPETokenizer::create(metadata("qwen35"));
+        foreign->setChatTemplate(ChatTemplate::create(ChatTemplateType::DEEPSEEK_V41));
+        EXPECT_THROW((void)foreign->encodeChat({{"user", "a"}}, options), std::runtime_error);
+    }
 }

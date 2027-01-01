@@ -734,9 +734,16 @@ namespace llaminar2
     // Request parsing (static — no instance state needed)
     // =========================================================================
 
+    ReasoningEffortValues ChatCompletionHandler::reasoningEffortValues() const
+    {
+        return tokenizer_.hasChatTemplate() && tokenizer_.getChatTemplate().type() == ChatTemplateType::DEEPSEEK_V41
+            ? ReasoningEffortValues::NamesOrNumber : ReasoningEffortValues::Names;
+    }
+
     std::optional<ChatCompletionRequest> ChatCompletionHandler::parseRequest(
         const std::string &json_body,
-        ChatCompletionResponse &error_out)
+        ChatCompletionResponse &error_out,
+        ReasoningEffortValues efforts)
     {
         json body;
         // Key order is visible prompt text (tool schemas, tool-call
@@ -960,19 +967,23 @@ namespace llaminar2
             if (!effort) continue;
             static const std::array<const char *, 7> kEfforts = {"none", "minimal", "low", "medium", "high",
                                                                   "xhigh", "max"};
-            const bool known = effort->is_string() &&
+            const bool numbers = efforts == ReasoningEffortValues::NamesOrNumber;
+            const bool number = numbers && effort->is_number_integer() && *effort >= 1 && *effort <= 100;
+            const std::string chosen = number ? effort->dump() : effort->is_string() ? effort->get<std::string>() : std::string{};
+            const bool known = number ||
                 std::any_of(kEfforts.begin(), kEfforts.end(),
-                            [&](const char *value) { return effort->get<std::string>() == value; });
-            if (!known || (request.reasoning_effort && *request.reasoning_effort != effort->get<std::string>()))
+                            [&](const char *value) { return chosen == value; });
+            if (!known || (request.reasoning_effort && *request.reasoning_effort != chosen))
             {
                 error_out.http_status = 400;
                 error_out.json_body = dumpJsonForHttp({{"error", {
-                    {"message", "reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max "
+                    {"message", std::string("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max ") +
+                                (numbers ? "or an integer from 1 to 100 " : "") +
                                 "and agree with chat_template_kwargs.reasoning_effort"},
                     {"type", "invalid_request_error"}, {"param", "reasoning_effort"}}}});
                 return std::nullopt;
             }
-            request.reasoning_effort = effort->get<std::string>();
+            request.reasoning_effort = chosen;
         }
 
         if (body.contains("return_token_ids"))
@@ -1440,8 +1451,7 @@ namespace llaminar2
 
             // Content may be null or missing for assistant messages with tool_calls.
             // Text-part arrays keep their parts for native encoders; templates see
-            // them joined by "\n" (vLLM's string content format). Tool results
-            // are always flattened that way, exactly as vLLM normalizes them.
+            // them joined by "\n" (vLLM's string content format).
             if (msg.contains("content") && msg["content"].is_string())
                 cm.content = msg["content"].get<std::string>();
             else if (msg.contains("content") && msg["content"].is_array())
@@ -1460,8 +1470,6 @@ namespace llaminar2
                 }
                 for (std::size_t i = 0; i < cm.content_parts.size(); ++i)
                     cm.content += (i ? "\n" : "") + cm.content_parts[i];
-                if (cm.role == "tool")
-                    cm.content_parts.clear();
             }
 
             // Coding clients send the separate reasoning channel back with
@@ -2819,7 +2827,7 @@ namespace llaminar2
     try
     {
         ChatCompletionResponse error;
-        auto request = parseRequest(json_body, error);
+        auto request = parseRequest(json_body, error, reasoningEffortValues());
         if (!request)
             return error;
 

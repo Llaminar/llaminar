@@ -672,7 +672,7 @@ namespace llaminar2
             }
             const HttpRequestArrival arrival;
             ChatCompletionResponse parse_error;
-            auto request = ChatCompletionHandler::parseRequest(req.body, parse_error);
+            auto request = ChatCompletionHandler::parseRequest(req.body, parse_error, handler.reasoningEffortValues());
             if (!request)
             {
                 res.status = parse_error.http_status;
