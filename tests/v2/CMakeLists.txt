@@ -11663,6 +11663,25 @@ if(HAVE_CUDA)
     if(TEST V2_Integration_CUDA_DeepSeekV41PlacementGraphs)
         set_tests_properties(V2_Integration_CUDA_DeepSeekV41PlacementGraphs PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
     endif()
+    # The other rank fails or is killed in the middle of a request. Every rank then ends with an error, so the exit code says nothing.
+    foreach(how Failed Killed)
+        set(test V2_Integration_CUDA_DeepSeekV41StoppedRank_${how})
+        add_v2_test(${test}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Rank/CUDADeepSeekV41StoppedRank.EndsTheJob/${how}
+            LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 2 NO_MODELS TIMEOUT 120)
+        add_v2_test(${test}_Rows
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Rank/CUDADeepSeekV41StoppedRank.GaveNoWrongRow/${how}
+            LABELS "V2;Integration;CUDA;DeepSeekV41;ExpertOverlay;ByteExact;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+        if(TEST ${test})
+            set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1" FIXTURES_SETUP DeepSeekV41Stopped${how}
+                PASS_REGULAR_EXPRESSION "STOPPED the second rank" FAIL_REGULAR_EXPRESSION "NOT STOPPED")
+            set_tests_properties(${test}_Rows PROPERTIES FIXTURES_REQUIRED "DeepSeekV41Stopped${how};DeepSeekV41Logits2BF16")
+        endif()
+    endforeach()
     foreach(encoding BF16 Q8_0 Clamped)
         foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "OneCardHalfOnTwoCPUs;1;2" "OneCardFiveOnTwoCPUs;1;2"
                      "OneCardOneOnTwoCPUs;1;2" "OneCardUnevenCPU0;1;1" "OneCardUnevenCPU1;1;2" "OneCardUnevenTwoCPUs;1;2" "TwoCards;2;1" "TwoCardsOtherOwners;2;1"

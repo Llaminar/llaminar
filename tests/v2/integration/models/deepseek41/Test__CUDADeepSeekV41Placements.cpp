@@ -9,6 +9,7 @@
 
 #include "backends/BackendManager.h"
 #include "config/OrchestrationConfigParser.h"
+#include "execution/moe/MoEOverlayParticipantGraphRunnerInternal.h"
 #include "execution/runner/IOrchestrationRunner.h"
 #include "tools/ModelKLDQFNOwner.h"
 #include "utils/DebugEnv.h"
@@ -20,12 +21,32 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
+
+namespace llaminar2::test
+{
+/** @brief Break the CPU service of a follower rank in the middle of a forward. */
+struct MoEOverlayParticipantNativeRetirementReplayAccess
+{
+    static MoEOverlayParticipantGraphRunner::CachedParticipantGraph::MappedCPUFollowerEndpoint &endpoint(IInferenceRunner &runner)
+    {
+        return *dynamic_cast<MoEOverlayParticipantGraphRunner &>(runner).main_graph_->mapped_cpu_endpoints.at(0);
+    }
+    /** @return Forwards that this rank has begun to serve. */
+    static std::uint64_t forwards(IInferenceRunner &runner) { return std::atomic_ref(endpoint(runner).lane_authority->next_epoch_generation).load() - 1; }
+    /** @brief From now on the service finds no expert of @p layer. It has returned the outputs of the layers before it by then. */
+    static void loseLayer(IInferenceRunner &runner, std::size_t layer) { std::atomic_ref(endpoint(runner).layers.at(layer).model_layer_index).store(-1); }
+};
+} // namespace llaminar2::test
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -114,7 +135,7 @@ class CUDADeepSeekV41Placement : public ::testing::TestWithParam<std::tuple<Plac
 };
 
 /** @brief Logits behind every prompt and every forced token: prompts of one and of several chunks, a short one behind a long one, and a repeat. */
-std::vector<float> logits(IOrchestrationRunner &runner)
+std::vector<float> logits(IOrchestrationRunner &runner, const std::function<void(const float *)> &onRow = {})
 {
     std::vector<float> all;
     runner.setSkipLogitsGatherDecode(false);
@@ -123,6 +144,7 @@ std::vector<float> logits(IOrchestrationRunner &runner)
         const float *row = runner.lastLogits();
         if (!row) throw std::runtime_error("no logits: " + runner.lastError());
         all.insert(all.end(), row, row + kVocab);
+        if (onRow) onRow(row);
     };
     for (const int length : {21, 8, 45, 1, 21})
     {
@@ -226,6 +248,67 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
             ADD_FAILURE() << "request " << row / 10 << ", row " << row % 10 << " of it: largest difference " << most;
             if (++differ == 8) break;
         }
+}
+
+/**
+ * @brief The other rank stops in the middle of a request: its service fails in an inner layer, or its process is killed.
+ * @details The job must end, although grids wait for that rank inside a launch, and no logits may come from the slots of an earlier row. Both
+ * ends are fatal for every rank, so the first rank writes each row at once, and StoppedRankGaveNoWrongRow compares what it wrote.
+ */
+class CUDADeepSeekV41StoppedRank : public ::testing::TestWithParam<const char *>
+{
+public:
+    static std::string rowsFile(const std::string &how) { return std::string(DEEPSEEK41_PLACEMENT_LOGITS) + "-stopped-" + how; }
+    static constexpr std::uint64_t kForwards = 17; ///< In the decode steps behind the second prompt.
+};
+TEST_P(CUDADeepSeekV41StoppedRank, EndsTheJob)
+{
+    ASSERT_EQ(world(MPI_Comm_size), 2);
+    const std::string how = GetParam();
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    auto runner = TestOrchestrationHelper::create(configOf(*std::ranges::find(kPlacements, std::string_view("TwoCardsHalfOnTwoCPUs"), &Placement::name), "BF16"));
+    ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
+    runner->setMPICoordinatedMode(true);
+    if (world(MPI_Comm_rank) != runner->coordinatedRootRank())
+    {
+        auto &service = OrchestrationRunnerResolvedAdmissionTestAccess::inference(*runner);
+        const std::jthread saboteur([&] {
+            using Access = MoEOverlayParticipantNativeRetirementReplayAccess;
+            while (Access::forwards(service) < kForwards) std::this_thread::yield();
+            std::cerr << "STOPPED the second rank in forward " << Access::forwards(service) << std::endl;
+            if (how == "Killed") ::kill(::getpid(), SIGKILL);
+            Access::loseLayer(service, 4);
+        });
+        runner->runMPIWorkerLoop();
+        return;
+    }
+    std::ofstream file(rowsFile(how), std::ios::binary);
+    try
+    {
+        (void)logits(*runner, [&](const float *row) { file.write(reinterpret_cast<const char *>(row), kVocab * sizeof(float)).flush(); });
+        std::cerr << "NOT STOPPED: the first rank got every row" << std::endl;
+    }
+    catch (const std::exception &error) { std::cerr << "the first rank reports: " << error.what() << std::endl; }
+    // The launcher ends this rank. Leaving on its own could hide that it would have hung.
+    std::this_thread::sleep_for(std::chrono::seconds(60));
+    std::cerr << "NOT STOPPED: the first rank is still alive" << std::endl;
+}
+INSTANTIATE_TEST_SUITE_P(Rank, CUDADeepSeekV41StoppedRank, ::testing::Values("Failed", "Killed"), [](const auto &info) { return std::string(info.param); });
+
+TEST_P(CUDADeepSeekV41StoppedRank, GaveNoWrongRow)
+{
+    const auto read = [](const std::string &name) {
+        std::ifstream file(name, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(file), {}};
+    };
+    const auto reference = read(std::string(DEEPSEEK41_PLACEMENT_LOGITS) + "-BF16-2"), rows = read(rowsFile(GetParam()));
+    constexpr std::size_t kRow = kVocab * sizeof(float);
+    ASSERT_FALSE(reference.empty()) << "run the placement with every expert on the cards first";
+    EXPECT_GE(rows.size(), 3 * kRow) << "the rank stopped before there was anything to compare";
+    EXPECT_LT(rows.size(), reference.size()) << "the rank did not stop";
+    for (std::size_t at = 0; at + kRow <= rows.size(); at += kRow) EXPECT_EQ(rows.compare(at, kRow, reference, at, kRow), 0) << "row " << at / kRow;
 }
 
 /** @brief A rank whose CPU holds no expert at all has prepared no weights. Whoever takes over its prepared model, such as the accuracy tool, must still get it. */
