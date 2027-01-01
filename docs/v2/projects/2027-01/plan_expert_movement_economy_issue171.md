@@ -43,13 +43,36 @@ PR #101 measured 48 pairs (`docs/v2/projects/2026-12/DEEPSEEK_V4.md`, "Expert mo
 
 This does not prove that movement itself is free. It means pacing (issue part 2) needs evidence before code.
 
+### PR #148 changes what we measure
+
+[PR #148](https://github.com/Llaminar/llaminar/pull/148), checked at `df607e040`, is open and conflicts with `master`
+in three files.
+
+- **It retunes the CPU kernels, including MXFP4, the format of the experts in this test.** Faster CPU experts make a
+  move to the GPU worth less. Results from before #148 may not hold after it.
+- **It does not lift fact 1.** `serve` would still refuse this placement.
+- **It hardly touches the code of step 2.** Pricing, calibration, maintenance and transfer files are unchanged. It
+  changes one scope check in `MoEOverlayResidencyAuthorityInternal.h` and the capacity resolver (step 5).
+
+**Decision: branch from `master`, measure with both.** #148 has about 61,000 added lines, belongs to someone else and can
+still change in review. Building on it would tie this work to its merge date. Steps 0 and 1 only drive a binary, so
+they can test both versions without sharing code.
+
+| When #148 merges | What to do |
+|---|---|
+| Before step 2 | Rebase, and use only the new `master` for decisions |
+| During steps 2 to 4 | Rebase, then repeat arms A, B and C once before continuing |
+| Not before step 6 | Finish on `master`, and repeat step 6 after #148 before claiming a gain for it |
+
 ## 3. Steps
 
 ### Step 0: a test that can be trusted
 
 No engine change.
 
-- Build the baseline in Release and repeat facts 1 and 2.
+- Build `master` and the head of #148 in Release with `LLAMINAR_CPU_ISA=AMX`. The Xeon Gold 6530 here has AMX, and the
+  build used for the facts above only had AVX-512. Slow CPU experts would overstate the gain.
+- Repeat facts 1 and 2 with both builds.
 - Drive `benchmark --benchmark-campaign` in fresh processes, order A B B A, same prompts and starting placement.
   First confirm that placement carries over between the requests of one campaign.
 - Three workloads: **stable** (one domain, long prompts), **changing** (code, prose, Japanese), and
@@ -78,6 +101,9 @@ Three arms per workload, three runs each, using flags that already exist:
 Separate proof runs then record, per wave: start, transfer, publication, retirement, and the decode or prefill
 steps that overlapped it. This splits the cost into slower GPU steps, CPU contention, waiting at publication, and
 moves that were not worth it.
+
+**Pilot first:** arms A and C once per workload on both builds (12 runs). If A - C differs clearly between them, run the
+full step 1 on #148 as well and decide step 2 on those numbers.
 
 **Decision:**
 
@@ -130,7 +156,8 @@ speed. Registered in `ProductionTestPreflight`.
 
 ### Step 6: final proof
 
-- Six pairs for each of the three workloads, with the rules of step 0 and the final binary.
+- Six pairs for each of the three workloads, with the rules of step 0 and the final binary, on a `master` that contains
+  #148 if it has merged.
 - **Pass:** all six pairs positive, for each workload we claim. Report the others as not claimed.
 - Identical output tokens in every pair, and byte-identical logits after reset and replay.
 - Two-GPU runs without CPU experts are unchanged.
@@ -148,7 +175,7 @@ speed. Registered in `ProductionTestPreflight`.
 ## 5. Cost and risks
 
 - **GPU time:** in PR #101 one fixed-placement run took about 3 to 4.5 minutes with startup. At that rate step 1
-  (27 runs) needs about 1.5 to 2 hours of both H100 and step 6 (36 runs) about 2 to 2.5 hours, without repeats. The
+  (27 runs) needs about 1.5 to 2 hours of both H100, its pilot (12 runs) up to one more, and step 6 (36 runs) about 2 to 2.5 hours, without repeats. The
   V4.1 session uses the same cards through the same lease.
 - **A quiet host is the main risk.** Other sessions compile here. Without quiet windows the repeat rule can make a
   campaign much longer.
