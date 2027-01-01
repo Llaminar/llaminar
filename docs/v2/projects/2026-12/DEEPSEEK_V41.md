@@ -86,6 +86,9 @@ refused. `--moe-routing-prior-export FILE --moe-routing-prior-domain NAME` write
 - First 10 layers, 3 texts, one and two cards with both CPUs: every exported count equals the number of rows whose grid chose that expert. A
   start with the exported file ranks the experts by exactly these shares. The tool behind the shipped file rounds shares to 1e-5; its
   file swaps 2 of 2,240 experts of nearly equal use.
+- Complete model, 5 requests, one with 6,797 prompt tokens, n-gram table mapped from the file: the exports between the requests and the last one
+  held exactly the computed rows, 8,487 in layers 0-19 and 1,500 in layer 39. The cards took 84.6% of these routes with the shipped prior;
+  with the exported one they take 96.6% of the same routes. The start with it gave the same answers. Other requests will gain less.
 
 | Complete model, chunks of 2,048 rows, ms | By number, even | Prior, even | Prior, 298 / 150 | Prior, 384 / 64 |
 |---|---:|---:|---:|---:|
@@ -113,6 +116,9 @@ On this node the full 209 GB table would take the root file system that holds `/
 its CPU experts twice: 1.19 GiB too much with chunks of 512 rows, 4.75 GiB with 2,048. The complete model may be refused there although
 it fits; two ranks plan it once. `--no-mmap` is accepted, but the cards then copy their dense weights, 4.6 GiB for 10 layers, and no plan
 contains these copies. Leave mapping on for this model.
+
+**File cache of other models.** Admission counts the free memory of a node, its inactive file cache, and half of the active one. After another
+large model was read, the table may therefore be refused although Linux could reclaim enough. `--ngram-storage mmap` starts then, but is slower.
 
 ## The two grids
 
