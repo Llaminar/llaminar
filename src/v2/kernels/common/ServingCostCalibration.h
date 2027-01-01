@@ -37,17 +37,20 @@ struct CalibrationGeometry
     std::uint32_t page_rows = 0;
 };
 
-/** @brief Fitted affine step cost ledger in microseconds for serving_step::State. */
+/** @brief Fitted affine or 2-segment concave step cost ledger in microseconds for serving_step::State. */
 struct StepCostLedger
 {
     std::uint32_t target_base_us = 0;
     std::uint32_t target_row_us = 0;
     std::uint32_t draft_start_us = 0;
     std::uint32_t draft_per_us = 0;
+    std::uint32_t target_knee_rows = 0; ///< Optional knee row count where grouped MoE amortization lowers slope (0 = single affine slope).
+    std::uint32_t target_row_hi_us = 0; ///< Marginal per-row target cost above target_knee_rows (<= target_row_us when knee > 0).
 
     [[nodiscard]] constexpr bool valid() const noexcept
     {
-        return target_base_us > 0u && target_row_us > 0u;
+        return target_base_us > 0u && target_row_us > 0u &&
+            (!target_knee_rows || (target_row_hi_us > 0u && target_row_hi_us <= target_row_us));
     }
 };
 
@@ -88,7 +91,9 @@ struct CalibrationSample
     const std::uint32_t plain = g.seats < g.most_body_rows ? g.seats : g.most_body_rows;
     if (!g.block_drafts) return plain;
     if (!g.batched_block_drafts) return 1u;
-    return plain < 8u ? plain : 8u;
+    const std::uint32_t fit = 64u / g.block_drafts;
+    const std::uint32_t cap = fit ? fit : 1u;
+    return plain < cap ? plain : cap;
 }
 
 /** @return Median of non-empty finite timing samples (0.0 if empty). */
@@ -379,7 +384,45 @@ namespace detail
         target_pts.emplace_back(2.0, t2->step_us);
 
     std::sort(target_pts.begin(), target_pts.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-    fitTarget(target_pts, base_us, row_us);
+    std::uint32_t knee_rows = 0u;
+    double row_hi_us = 0.0;
+    // Detect genuinely concave grouped-MoE target cost curves across 3+ measured row points:
+    // fit exact 2-segment piecewise-linear curve with knee at the mid point (e.g. R=8) when
+    // high-batch marginal row slope is strictly lower than low-batch slope (< 92%).
+    bool fitted_concave = false;
+    if (target_pts.size() >= 3u)
+    {
+        const auto &p0 = target_pts.front();
+        const auto &pm = target_pts[1];
+        const auto &ph = target_pts.back();
+        const double dx_lo = pm.first - p0.first;
+        const double dx_hi = ph.first - pm.first;
+        if (dx_lo >= 1.0 && dx_hi >= 1.0)
+        {
+            const double slope_lo = (pm.second - p0.second) / dx_lo;
+            const double slope_hi = (ph.second - pm.second) / dx_hi;
+            if (slope_lo >= 2.0 && slope_hi >= 1.0 && slope_hi < 0.92 * slope_lo)
+            {
+                double cand_base = p0.second - slope_lo * p0.first;
+                double cand_lo = slope_lo;
+                if (cand_base < std::max(1.0, 0.05 * t1->step_us))
+                {
+                    cand_base = std::max(1.0, 0.1 * t1->step_us);
+                    cand_lo = std::max(1.0, (pm.second - cand_base) / std::max(1.0, pm.first));
+                }
+                if (slope_hi < 0.92 * cand_lo)
+                {
+                    base_us = cand_base;
+                    row_us = cand_lo;
+                    knee_rows = static_cast<std::uint32_t>(std::round(pm.first));
+                    row_hi_us = slope_hi;
+                    fitted_concave = true;
+                }
+            }
+        }
+    }
+    if (!fitted_concave)
+        fitTarget(target_pts, base_us, row_us);
 
     // Fit drafter affine parameters (start_us, per_us) over D in [1 .. w_draft].
     if (t2d && dd && dd->probe.seats >= 2u)
@@ -436,7 +479,9 @@ namespace detail
         detail::clampUs(base_us, 1u),
         detail::clampUs(row_us, 1u),
         detail::clampUs(start_us, 0u),
-        detail::clampUs(per_us, 0u)
+        detail::clampUs(per_us, 0u),
+        knee_rows,
+        knee_rows ? std::min(detail::clampUs(row_hi_us, 1u), detail::clampUs(row_us, 1u)) : 0u
     };
     if (out.draft_start_us == 0u && out.draft_per_us == 0u)
         out.draft_per_us = 1u;

@@ -20,6 +20,30 @@ std::uint32_t gpuServingKernelRows(const ModelMemoryProfile &profile) noexcept
     return profile.flash_next ? 16u : serving_step::kMaxBodyRows;
 }
 
+std::uint32_t computeServingBodyRows(const ModelMemoryProfile &profile, std::uint32_t seats,
+    std::uint32_t most_drafts, bool mixed_block_verify, std::uint32_t graph_body_budget) noexcept
+{
+    const std::uint32_t kernel_cap = gpuServingKernelRows(profile);
+    const std::uint32_t width = most_drafts + 1u;
+    const std::uint32_t min_rows = width < kernel_cap ? width : kernel_cap;
+    const std::uint64_t demand64 = static_cast<std::uint64_t>(seats ? seats : 1u) * static_cast<std::uint64_t>(width);
+    std::uint32_t rows = demand64 < kernel_cap ? static_cast<std::uint32_t>(demand64) : kernel_cap;
+    if (rows < min_rows) rows = min_rows;
+    if (graph_body_budget)
+    {
+        const auto decodeBodies = [&](std::uint32_t cap) -> std::uint32_t {
+            if (mixed_block_verify)
+                return static_cast<std::uint32_t>(std::min<std::uint64_t>(demand64, cap));
+            std::uint32_t total = seats < cap ? seats : cap;
+            for (std::uint32_t w = 2u; w <= width; ++w)
+                total += seats < cap / w ? seats : cap / w;
+            return total;
+        };
+        while (rows > min_rows && decodeBodies(rows) > graph_body_budget) --rows;
+    }
+    return rows;
+}
+
 ServingGeometry resolveServingGeometry(const ModelMemoryProfile &profile, int block_size,
     std::optional<int> most_chunk_rows)
 {

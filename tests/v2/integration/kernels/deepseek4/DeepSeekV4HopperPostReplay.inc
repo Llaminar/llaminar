@@ -656,7 +656,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
     using Runtime = llaminar2::DeviceMoELayerRuntime;
     using Bank = decode_flow::PostAttentionBank;
     constexpr int width = G::hidden, f = G::intermediate, hc = 4, mix = hc * (2 + hc), experts = 256, topK = 6, matrices = 64;
-    constexpr unsigned most = decode_flow::kMaxDraftBodyRows;
+    constexpr unsigned most = decode_flow::kMaxWideBodyRows;
     constexpr float limit = 10.f, poison = -1799.125f;
     constexpr std::uint64_t generation = 113;
     constexpr RowExtent extent{1, nullptr};
@@ -789,7 +789,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
     for (unsigned row = 0; row < most; ++row) oneRow.push_back(Post::prepare(device, bind(row, reinterpret_cast<Bank *>(single.data), false), generation));
     upload(single, std::vector<std::uint8_t>(single.count, 0u));
 
-    for (const auto [count, isDraft] : std::array<std::pair<unsigned, bool>, 6>{{{6u, false}, {8u, false}, {16u, false}, {24u, false}, {32u, false}, {40u, true}}})
+    for (const auto [count, isDraft] : std::array<std::pair<unsigned, bool>, 7>{{{6u, false}, {8u, false}, {16u, false}, {24u, false}, {32u, false}, {40u, true}, {48u, false}}})
     {
         SCOPED_TRACE(count);
         std::vector<backend::PackedDecodePostAttentionBinding> bindings;
@@ -880,8 +880,8 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
         CUDA_OK(cudaStreamSynchronize(stream_));
         struct ScratchHdr {
             unsigned numUnique, numChunks;
-            unsigned chunkExpert[240], chunkCount[240], chunkPairs[240][8], chunkGuDone[240];
-            unsigned long long uniquePayload[240][3], uniqueExponent[240][3];
+            unsigned chunkExpert[384], chunkCount[384], chunkPairs[384][8], chunkGuDone[384];
+            unsigned long long uniquePayload[384][3], uniqueExponent[384][3];
         };
         ScratchHdr hdr{};
         CUDA_OK(cudaMemcpy(&hdr, groupedScratch.data, sizeof(hdr), cudaMemcpyDeviceToHost));

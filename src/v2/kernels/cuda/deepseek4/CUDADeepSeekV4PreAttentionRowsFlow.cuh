@@ -54,10 +54,10 @@ namespace llaminar2::deepseek4::cuda
         PreAttentionSeats seats;                      ///< Of a serving body only.
         unsigned width = 1;                           ///< Of a serving body: rows of each request, one behind the other.
     };
-    /** @brief Pointer-backed row table for 9..40 wide decode / batched draft rows. */
+    /** @brief Pointer-backed row table for wide decode / batched draft rows (up to kMaxWideBodyRows). */
     struct PreAttentionWideRowTable
     {
-        const PreAttentionRow *row;                   ///< Device array of `rows` entries (up to 40).
+        const PreAttentionRow *row;                   ///< Device array of `rows` entries (up to kMaxWideBodyRows).
         decode_flow::PreAttentionRowArrivals *inputs; ///< One per row (9.7 KB/row, SerialGraphFamily).
         decode_flow::PreAttentionRowScratch *scratch; ///< One per row (~1.02 MB/row incl. extraKept, ParticipantExecution).
         PreAttentionSeats seats;                      ///< Of a serving body or batched draft block.
@@ -65,7 +65,7 @@ namespace llaminar2::deepseek4::cuda
         const std::uint8_t *reqFirst = nullptr;       ///< Optional per-row first index of its request (null = uniform width).
         const std::uint8_t *reqWidth = nullptr;       ///< Optional per-row width of its request (null = uniform width).
     };
-    inline constexpr unsigned kPreAttentionWideMaxRows = decode_flow::kMaxDraftBodyRows;
+    inline constexpr unsigned kPreAttentionWideMaxRows = decode_flow::kMaxWideBodyRows;
     namespace pre_attention_flow
     {
         /** @return Whether a grid with the schedule @p roles computes @p rows rows with these operands. See admitsOperands() for who tests it. */

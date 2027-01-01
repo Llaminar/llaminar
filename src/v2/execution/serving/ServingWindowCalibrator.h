@@ -181,12 +181,24 @@ template <class Window>
 
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
+    std::string probe_summary;
+    for (const auto &s : samples)
+    {
+        if (!probe_summary.empty()) probe_summary += ", ";
+        probe_summary += "P" + std::to_string(s.probe.seats) + "k" + std::to_string(s.probe.draft_depth) +
+            "=" + std::to_string(static_cast<std::uint64_t>(std::round(s.step_us))) + "us";
+    }
     LOG_INFO("[Serving] Calibrated runtime step cost ledger on " << g.cards << " CUDA card"
              << (g.cards > 1u ? "s" : "") << " in " << elapsed_ms << " ms: "
              << "target_base=" << ledger.target_base_us << " us, "
-             << "target_row=" << ledger.target_row_us << " us/row, "
-             << "draft_start=" << ledger.draft_start_us << " us, "
-             << "draft_per=" << ledger.draft_per_us << " us/req");
+             << "target_row=" << ledger.target_row_us << " us/row"
+             << (ledger.target_knee_rows
+                 ? (", knee=" + std::to_string(ledger.target_knee_rows) + " rows, target_row_hi=" +
+                    std::to_string(ledger.target_row_hi_us) + " us/row")
+                 : "")
+             << ", draft_start=" << ledger.draft_start_us << " us, "
+             << "draft_per=" << ledger.draft_per_us << " us/req"
+             << " [" << probe_summary << "]");
     return ledger;
 }
 

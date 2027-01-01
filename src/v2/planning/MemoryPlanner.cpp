@@ -733,13 +733,19 @@ std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
     return gpuServingKernelRows(profile);
 }
 /** @return Rows of the largest body of a GPU serving session for several requests. */
-std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const GPUServingRequest &request)
+std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const GPUServingRequest &request, bool mixed_block_verify = false)
 {
     GPUServingGeometry geometry;
-    geometry.most_body_rows = servingKernelRows(profile);
     geometry.seats = static_cast<std::uint32_t>(request.seats);
     geometry.most_drafts = static_cast<std::uint32_t>(request.drafts);
+    geometry.mixed_block_verify = mixed_block_verify ? 1u : 0u;
+    geometry.most_body_rows = computeServingBodyRows(profile, geometry.seats, geometry.most_drafts, mixed_block_verify);
     return geometry.mostRows();
+}
+bool isDSparkBlockServing(const DevicePlanConfig &cfg) noexcept
+{
+    return cfg.gpu_serving_request && cfg.gpu_serving_request->drafts > 0 && cfg.dspark_cuda &&
+        cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN;
 }
 /** @brief Hidden rows of a pooled MTP server that wait for the token after them. */
 CPUServingMTPGeometry servingMTPState(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
@@ -1798,9 +1804,12 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             // window holds all of them once more, which is as much as each body has.
             const auto serving_bodies = [&](auto count) -> std::size_t {
                 const auto &request = *cfg.gpu_serving_request;
-                const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts) ? static_cast<std::uint32_t>(request.drafts) : 0u;
-                const std::uint32_t is_dspark_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
-                return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
+                const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts)
+                    ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().proposalLimit()) : 0u;
+                const std::uint32_t is_dspark_block = isDSparkBlockServing(cfg) ? 1u : 0u;
+                const std::uint32_t body_rows = computeServingBodyRows(profile,
+                    static_cast<std::uint32_t>(request.seats), static_cast<std::uint32_t>(request.drafts), is_dspark_block != 0u);
+                return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), body_rows,
                     static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile), block_drafts, is_dspark_block, is_dspark_block},
                     static_cast<std::uint32_t>(request.drafts));
             };
@@ -2751,7 +2760,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
             if (cfg.gpu_serving_request && profile.deepseek_v4)
                 activation_bytes = checkedAdd(activation_bytes, deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4,
-                    {.device = cfg.device, .rows = static_cast<int>(servingBodyRows(profile, *cfg.gpu_serving_request)), .context = max_seq,
+                    {.device = cfg.device, .rows = static_cast<int>(servingBodyRows(profile, *cfg.gpu_serving_request, isDSparkBlockServing(cfg))), .context = max_seq,
                         .cards = cfg.total_shards, .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic})->bytes(),
                     "rows of several serving requests");
             if (const auto &paired = cfg.dspark_cuda)
@@ -3286,7 +3295,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             .add(PhysicalMemoryOwner::ActivationArena, checkedAdd(checkedAdd(activation_bytes,
                 immutable_lookup_arena_bytes,"mandatory lookup execution arena"),
                 // The logits of a body for several requests.
-                cfg.gpu_serving_request ? checkedMultiply(checkedMultiply(static_cast<std::size_t>(servingBodyRows(profile, *cfg.gpu_serving_request)),
+                cfg.gpu_serving_request ? checkedMultiply(checkedMultiply(static_cast<std::size_t>(servingBodyRows(profile, *cfg.gpu_serving_request, isDSparkBlockServing(cfg))),
                     static_cast<std::size_t>(profile.vocab_size), "logits of the serving seats"), sizeof(float), "logits of the serving seats") : 0u,
                 "logits of the serving seats"))
             .add(
@@ -3827,7 +3836,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.context = static_cast<std::uint32_t>(context);
         session.page_rows = static_cast<std::uint32_t>(request.geometry.page_tokens);
         session.most_chunk_rows = static_cast<std::uint32_t>(request.geometry.chunk_tokens);
-        session.most_body_rows = servingKernelRows(profile);
+        session.most_body_rows = computeServingBodyRows(profile, session.seats,
+            static_cast<std::uint32_t>(request.drafts), gpu_serving_own_state && isDSparkBlockServing(cfg));
         session.most_steps = static_cast<std::uint32_t>(request.window_steps);
         session.vocabulary = static_cast<std::uint32_t>(profile.vocab_size);
         session.records_logits = request.records_logits;

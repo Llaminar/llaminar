@@ -92,7 +92,7 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
     using S = decode_flow::PostAttentionRowsSchedule;
     using Boundary = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
     const auto count = static_cast<unsigned>(rows.size());
-    const unsigned maxRows = (!rows.empty() && rows[0].staticExperts) ? decode_flow::kMaxDraftBodyRows : decode_flow::kMaxServingBodyRows;
+    const unsigned maxRows = decode_flow::kMaxWideBodyRows;
     if (!count || count > maxRows) throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows or too many rows");
     std::vector<PackedDecodePostAttentionProgram> sealed;
     sealed.reserve(count);
@@ -110,7 +110,7 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
     const bool isHosted = sealed[0].impl_->args.ticket.outbound.valid();
     const bool grouped = !isHosted && count >= kGroupedMinRows && wideTableDevice &&
         wideTableBytes >= static_cast<std::size_t>(count) * sizeof(PackedDecodePostArguments) && stream &&
-        groupedScratchDevice && groupedScratchBytes >= kGroupedScratchBytes;
+        groupedScratchDevice && groupedScratchBytes >= groupedScratchBytes(count);
     if (wide && !grouped && (rows[0].staticExperts || isHosted || !wideTableDevice ||
         wideTableBytes < static_cast<std::size_t>(count) * sizeof(PackedDecodePostArguments) || !stream))
         throw std::invalid_argument("DeepSeek-V4 wide post-attention rows: needs non-hosted placed experts, device table and stream");

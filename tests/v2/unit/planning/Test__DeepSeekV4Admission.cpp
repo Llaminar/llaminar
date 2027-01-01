@@ -290,7 +290,7 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     const auto session = plan.gpuServing();
     ASSERT_TRUE(session);
     EXPECT_EQ(session->cards, 2u);
-    EXPECT_EQ(session->most_body_rows, static_cast<std::uint32_t>(deepseek4::decode_flow::kMaxServingBodyRows)) << "rows that the decode kernels take at once";
+    EXPECT_EQ(session->most_body_rows, 4u) << "dynamically computed from 4 seats x (0 drafts + 1)";
     EXPECT_EQ(session->mostRows(), 4u);
     EXPECT_EQ(session->refusal(), "");
     const auto state = profile.deepseek_v4->withIndexerStorage(deepseek4::indexerStorage(deepseek4::CountedRoutedArithmetic::GroupedBF16)).servingState();
@@ -384,7 +384,7 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
         EXPECT_EQ(rowOf(four, device).bytes(Owner::ActivationArena) - rowOf(two, device).bytes(Owner::ActivationArena),
             rowsFor(device, 4) - rowsFor(device, 2) + 2 * profile.vocab_size * sizeof(float)) << "with the complete logits, which the session owns";
     }
-    EXPECT_THROW((void)rowsFor(devices[0], deepseek4::decode_flow::kMaxServingBodyRows + 1), std::invalid_argument) << "more rows than a launch takes";
+    EXPECT_THROW((void)rowsFor(devices[0], deepseek4::decode_flow::kMaxWideBodyRows + 1), std::invalid_argument) << "more rows than a launch takes";
 
     auto different = cardsWith(64 * GiB, 64 * GiB, false);
     different[1].gpu_serving_request->seats = 3;

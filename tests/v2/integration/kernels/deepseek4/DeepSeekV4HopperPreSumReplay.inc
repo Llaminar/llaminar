@@ -2103,7 +2103,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
     namespace projection = llaminar2::cuda;
     using Bank = decode_flow::PreAttentionBank;
     using Half = projection::FloatingDecodeProjection;
-    constexpr unsigned kCap = decode_flow::kMaxDraftBodyRows; // 40
+    constexpr unsigned kCap = decode_flow::kMaxWideBodyRows; // 64
     constexpr int groups = int(decode_flow::PreAttentionSchedule::kGroups), rank = 1024, hidden = 4096, hc = 4, mixWidth = (2 + hc) * hc, dim = 512,
         heads = groups * 8, reduction = groups * rank, idxHeads = 64, idxDim = 128, wide = 2 * dim, window = 128, topK = 512, context = 65536;
     constexpr std::uint64_t generation = 99;

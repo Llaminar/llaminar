@@ -418,7 +418,8 @@ private:
         if (requests_ > 1)
         {
             const auto widePost = bank<std::byte>(postWideOf(layer_, requests_), s.rows * 2048u);
-            const auto groupedScratch = bank<std::byte>(kPostGroupedScratch, cuda::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes);
+            const auto groupedScratch = bank<std::byte>(kPostGroupedScratch,
+                cuda::PackedDecodePostAttentionRowsProgram::groupedScratchBytes(static_cast<unsigned>(rows.size())));
             post_.emplace(cuda::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, NativeCoResidencyReservation::none(),
                 widePost.data(), widePost.size_bytes(), stream, groupedScratch.data(), groupedScratch.size_bytes()));
         }
@@ -603,7 +604,7 @@ WorkspaceRequirements DSparkCUDADraftLayer::quoteWorkspace(const DeepSeekV4Draft
             add(preWideOf(layer, req), reqRows * cuda::NativeAttentionRowsGrid::kWideTableRowBytes, L::SerialGraphFamily);
             add(postWideOf(layer, req), reqRows * 2048u, L::SerialGraphFamily);
         }
-        add(kPostGroupedScratch, cuda::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes, L::ParticipantExecution);
+        add(kPostGroupedScratch, cuda::PackedDecodePostAttentionRowsProgram::groupedScratchBytes(static_cast<unsigned>(s.rows)), L::ParticipantExecution);
     }
     return out;
 #else

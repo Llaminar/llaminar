@@ -20,8 +20,18 @@ namespace llaminar2
 struct DevicePlanConfig;
 struct ModelMemoryProfile;
 
-/** @return Decode rows that the GPU serving kernels of @p profile take in one launch. */
+/** @return Physical decode row ceiling of the GPU serving kernels of @p profile. */
 std::uint32_t gpuServingKernelRows(const ModelMemoryProfile &profile) noexcept;
+
+/**
+ * @brief Calculate the session's exact decode body row limit from concurrent demand and kernel capacity.
+ *
+ * Derives @c GPUServingGeometry::most_body_rows dynamically as @c clamp(seats * (most_drafts + 1), most_drafts + 1,
+ * gpuServingKernelRows(profile)) — optionally stepping down smoothly to stay within @p graph_body_budget —
+ * eliminating static policy-cap drift across concurrencies and draft depths.
+ */
+std::uint32_t computeServingBodyRows(const ModelMemoryProfile &profile, std::uint32_t seats,
+    std::uint32_t most_drafts, bool mixed_block_verify = false, std::uint32_t graph_body_budget = 0u) noexcept;
 
 /**
  * @brief Compute page/chunk serving geometry aligned to model serving state.

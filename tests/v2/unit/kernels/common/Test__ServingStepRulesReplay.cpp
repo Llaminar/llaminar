@@ -799,7 +799,7 @@ TEST(Test__ServingStepRulesReplay, ManyRequestsShareAStepInSeveralTurns)
     auto requests = randomRequests(random, 40);
     for (auto &r : requests) { r.prompt.resize(1 + r.prompt.size() % 12); r.max_output = 100; r.stop.clear(); } // All decode at the same time.
     // Eight rows are the tile width of DeepSeek-V4's decode megakernel: with two drafts a body has two requests, and larger --parallel values wave across turns.
-    for (const auto &[drafts, body_rows] : {std::pair{0u, kMaxBodyRows}, {2u, kMaxBodyRows}, {0u, 8u}, {2u, 8u}, {0u, 6u}, {2u, 6u}, {0u, 1u}})
+    for (const auto &[drafts, body_rows] : {std::pair{0u, 32u}, {2u, 32u}, {2u, kMaxBodyRows}, {0u, 8u}, {2u, 8u}, {0u, 6u}, {2u, 6u}, {0u, 1u}})
     {
         SCOPED_TRACE(testing::Message() << drafts << " drafts, bodies of " << body_rows);
         ToySession session(40, 400);
@@ -809,7 +809,7 @@ TEST(Test__ServingStepRulesReplay, ManyRequestsShareAStepInSeveralTurns)
         for (std::size_t i = 0; i < requests.size(); ++i) ASSERT_TRUE(session.start(i + 1, requests[i], ~0u));
         std::uint32_t most = 0;
         while (session.run()) most = std::max(most, session.step.decode_rows);
-        EXPECT_GT(most, kMaxBodyRows) << "one step was meant to be too large for a body";
+        EXPECT_GT(most * (drafts + 1u), body_rows) << "one step was meant to be too large for a body";
         EXPECT_EQ(session.most_rows, body_rows / (drafts + 1u) * (drafts + 1u)) << "the largest body is used";
         for (std::uint32_t seat = 0; seat < 40; ++seat) EXPECT_EQ(session.result(seat), alone(requests[seat], true)) << "request " << seat;
     }

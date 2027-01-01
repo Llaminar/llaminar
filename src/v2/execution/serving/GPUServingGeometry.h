@@ -38,9 +38,11 @@ struct GPUServingGeometry
     std::uint32_t mixed_block_verify = 0;   ///< Non-zero when heterogeneous request widths pack into total-row bodies 1..most_body_rows.
     std::uint32_t confidence_scheduled = 0; ///< Non-zero when DSpark confidence logits schedule per-request verified depths after drafting (Issue #135).
     std::uint32_t cost_target_base_us = 0;  ///< Runtime-calibrated target fixed cost (us); 0 triggers startup calibration.
-    std::uint32_t cost_target_row_us = 0;   ///< Runtime-calibrated target per-row cost (us); 0 triggers startup calibration.
+    std::uint32_t cost_target_row_us = 0;   ///< Runtime-calibrated target per-row cost (us) up to knee; 0 triggers startup calibration.
     std::uint32_t cost_draft_start_us = 0;  ///< Runtime-calibrated drafter wave overhead (us); 0 triggers startup calibration.
     std::uint32_t cost_draft_per_us = 0;    ///< Runtime-calibrated drafter marginal cost per request (us); 0 triggers startup calibration.
+    std::uint32_t cost_target_knee_rows = 0; ///< Optional concave target cost knee row count (0 = single affine slope).
+    std::uint32_t cost_target_row_hi_us = 0; ///< Runtime-calibrated target marginal cost per row above knee (us).
     std::uint32_t hidden_width = 0;     ///< Of the rows that the predictor reads.
     std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
 

@@ -13,7 +13,7 @@ namespace llaminar2::deepseek4::cuda
                   sizeof(PreAttentionRowTable) + 32u < 32764u);
     /** Shared memory of one block: the slab of the one-row program and the launch numbers of the rows. */
     inline constexpr unsigned kRowsSharedBytes = decode_flow::kSharedBytes + 256u;
-    inline constexpr unsigned kWideRowsSharedBytes = decode_flow::kSharedBytes + 768u;
+    inline constexpr unsigned kWideRowsSharedBytes = decode_flow::kSharedBytes + 1280u;
     static_assert(sizeof(PreAttentionRow) <= NativeAttentionRowsGrid::kWideTableRowBytes);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
     static_assert(sizeof(pre_attention_rows::Frame<false>) <= kRowsSharedBytes - decode_flow::kSharedBytes);

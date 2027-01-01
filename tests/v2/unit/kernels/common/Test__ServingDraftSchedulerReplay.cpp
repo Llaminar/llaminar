@@ -417,6 +417,46 @@ TEST(Test__ServingDraftSchedulerReplay, StartupCalibrationRecoversExactAffineLed
         EXPECT_EQ(active.target_row_us, 1200u);
         EXPECT_EQ(active.draft_start_us, 0u); // Zero must not fall back to default 1200u
         EXPECT_EQ(active.draft_per_us, 3500u);
+        EXPECT_EQ(active.target_knee_rows, 0u);
+    }
+
+    // 8) Concave grouped-MoE target cost curve fits exact 2-segment piecewise-linear ledger (knee at R=8).
+    {
+        const CalibrationGeometry g{8u, 48u, 5u, 5u, 1u, 1u, 4096u, 128u, 64u};
+        const auto probes = planCalibrationProbes(g);
+        const auto concaveTarget = [](double rows) {
+            const double base = 4600.0, lo = 830.0, hi = 425.0, knee = 8.0;
+            return rows <= knee ? (base + lo * rows) : (base + lo * knee + hi * (rows - knee));
+        };
+        std::vector<CalibrationSample> samples;
+        for (const auto &p : probes)
+        {
+            const double rows = static_cast<double>(p.seats * (1u + p.draft_depth));
+            const double draft = p.draft_depth ? (210.0 + 390.0 * static_cast<double>(p.seats)) : 0.0;
+            samples.push_back({p, concaveTarget(rows) + draft});
+        }
+        const auto fit = fitStepCostLedger(g, samples);
+        ASSERT_TRUE(fit.valid());
+        EXPECT_EQ(fit.target_base_us, 4600u);
+        EXPECT_EQ(fit.target_row_us, 830u);
+        EXPECT_EQ(fit.target_knee_rows, 8u);
+        EXPECT_EQ(fit.target_row_hi_us, 425u);
+        EXPECT_EQ(fit.draft_start_us, 210u);
+        EXPECT_EQ(fit.draft_per_us, 390u);
+
+        llaminar2::serving_step::State s{};
+        s.block_drafts = 5u;
+        s.cost_target_base_us = fit.target_base_us;
+        s.cost_target_row_us = fit.target_row_us;
+        s.cost_draft_start_us = fit.draft_start_us;
+        s.cost_draft_per_us = fit.draft_per_us;
+        s.cost_target_knee_rows = fit.target_knee_rows;
+        s.cost_target_row_hi_us = fit.target_row_hi_us;
+        const auto active = llaminar2::serving_step::activeStepCostLedger(s);
+        EXPECT_EQ(llaminar2::serving_step::targetTotalCostUs(active, 1u, 48u), 5430ull);
+        EXPECT_EQ(llaminar2::serving_step::targetTotalCostUs(active, 8u, 48u), 11240ull);
+        EXPECT_EQ(llaminar2::serving_step::targetTotalCostUs(active, 24u, 48u), 18040ull);
+        EXPECT_EQ(llaminar2::serving_step::targetTotalCostUs(active, 48u, 48u), 28240ull);
     }
 }
 

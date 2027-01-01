@@ -134,9 +134,11 @@ struct State
     std::uint32_t mixed_block_verify;       ///< As in BodyLimits: heterogeneous verification widths packed into total-row bodies 1..most_body_rows.
     std::uint32_t confidence_scheduled;     ///< Non-zero when DSpark confidence logits schedule per-request verified depths after drafting (Issue #135).
     std::uint32_t cost_target_base_us;      ///< Runtime-calibrated target-forward fixed overhead (us); 0 uses synthetic replay default.
-    std::uint32_t cost_target_row_us;       ///< Runtime-calibrated target-forward marginal cost per live row (us).
+    std::uint32_t cost_target_row_us;       ///< Runtime-calibrated target-forward marginal cost per live row (us) up to knee.
     std::uint32_t cost_draft_start_us;      ///< Runtime-calibrated drafter wave launch overhead (us).
     std::uint32_t cost_draft_per_us;        ///< Runtime-calibrated drafter marginal cost per drafted request (us).
+    std::uint32_t cost_target_knee_rows;    ///< Optional concave target cost knee row count (0 = single affine slope).
+    std::uint32_t cost_target_row_hi_us;    ///< Runtime-calibrated target-forward marginal cost per live row above knee (us).
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -372,19 +374,54 @@ SERVING_PAGE_RULE std::int32_t *policyOf(const State &s, std::uint32_t i)
     return s.depth_policies + static_cast<std::uint64_t>(i) * sampling_math::kDeviceGenerationControlCount;
 }
 
-/** @brief Affine serving step cost ledger in microseconds. */
+/** @brief Affine or 2-segment concave serving step cost ledger in microseconds. */
 struct StepCostLedger
 {
     std::uint64_t target_base_us;
     std::uint64_t target_row_us;
     std::uint64_t draft_start_us;
     std::uint64_t draft_per_us;
+    std::uint32_t target_knee_rows = 0u;
+    std::uint64_t target_row_hi_us = 0ull;
 };
 
+/** @return Target forward duration (us) for @p rows live rows within a single wave. */
+SERVING_PAGE_RULE std::uint64_t targetWaveCostUs(const StepCostLedger &l, std::uint32_t rows)
+{
+    if (!rows) return 0ull;
+    if (!l.target_knee_rows || rows <= l.target_knee_rows)
+        return l.target_base_us + l.target_row_us * rows;
+    return l.target_base_us + l.target_row_us * l.target_knee_rows + l.target_row_hi_us * (rows - l.target_knee_rows);
+}
+
+/** @return Total target forward duration (us) for @p total_rows across waves of up to @p wave_cap rows. */
+SERVING_PAGE_RULE std::uint64_t targetTotalCostUs(const StepCostLedger &l, std::uint32_t total_rows, std::uint32_t wave_cap)
+{
+    if (!total_rows || !wave_cap) return 0ull;
+    const std::uint32_t full = total_rows / wave_cap, rem = total_rows % wave_cap;
+    return static_cast<std::uint64_t>(full) * targetWaveCostUs(l, wave_cap) + targetWaveCostUs(l, rem);
+}
+
+/** @return Marginal target per-row cost (us) when adding rows above @p rows_at. */
+SERVING_PAGE_RULE std::uint64_t targetMarginalRowUs(const StepCostLedger &l, std::uint32_t rows_at)
+{
+    return (l.target_knee_rows && rows_at >= l.target_knee_rows) ? l.target_row_hi_us : l.target_row_us;
+}
+
+/** @return Maximum concurrent drafted requests in one drafter wave (mirrors mostDrafting). */
+SERVING_PAGE_RULE std::uint32_t draftWaveWidth(const State &s)
+{
+    if (!s.block_drafts) return s.most_body_rows;
+    if (!s.batched_block_drafts) return 1u;
+    const std::uint32_t fit = 64u / s.block_drafts;
+    const std::uint32_t cap = fit ? fit : 1u;
+    return s.most_body_rows < cap ? s.most_body_rows : cap;
+}
+
 /**
- * @brief Active affine step cost ledger in microseconds.
+ * @brief Active affine / concave step cost ledger in microseconds.
  *
- * Production serving sessions calibrate these four values once at runtime startup on the live
+ * Production serving sessions calibrate these values once at runtime startup on the live
  * GPU(s), model weights, and quantization (setting cost_target_base_us > 0). Using
  * cost_target_base_us != 0 as the single sentinel lets calibrated zero start or zero per-request
  * draft costs stand without falling back to synthetic defaults.
@@ -393,16 +430,21 @@ SERVING_PAGE_RULE StepCostLedger activeStepCostLedger(const State &s)
 {
     if (s.cost_target_base_us != 0u)
     {
+        const std::uint64_t row_lo = s.cost_target_row_us ? s.cost_target_row_us : 1u;
+        const std::uint32_t knee = (s.cost_target_knee_rows && s.cost_target_row_hi_us) ? s.cost_target_knee_rows : 0u;
+        const std::uint64_t row_hi = knee ? (s.cost_target_row_hi_us < row_lo ? s.cost_target_row_hi_us : row_lo) : row_lo;
         return {
             s.cost_target_base_us,
-            s.cost_target_row_us ? s.cost_target_row_us : 1u,
+            row_lo,
             s.cost_draft_start_us,
-            s.cost_draft_per_us
+            s.cost_draft_per_us,
+            knee,
+            row_hi
         };
     }
     return s.block_drafts
-        ? StepCostLedger{6000u, 970u, 1200u, 300u}
-        : StepCostLedger{14000u, 2900u, 1200u, 400u};
+        ? StepCostLedger{6000u, 970u, 1200u, 300u, 0u, 970u}
+        : StepCostLedger{14000u, 2900u, 1200u, 400u, 0u, 2900u};
 }
 
 SERVING_PAGE_RULE std::uint32_t logicalDepth(const State &s, std::uint32_t i, std::uint32_t k)
@@ -524,13 +566,11 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
     if (!dyn) return kClosed;
     const bool due = probeDue(max_clock + 1u);
     const auto B = s.most_body_rows;
-    const auto w = !s.block_drafts ? B : !s.batched_block_drafts ? 1u : B < 8u ? B : 8u;
+    const auto w = draftWaveWidth(s);
     const auto ledger = activeStepCostLedger(s);
-    const std::uint64_t base = ledger.target_base_us;
-    const std::uint64_t row = ledger.target_row_us;
     const std::uint64_t start = ledger.draft_start_us;
     const std::uint64_t per = ledger.draft_per_us;
-    std::uint64_t cost = row * rows;
+    std::uint64_t draft_cost = 0ull;
     std::uint32_t reward = live * kUnit;
     // Price all locked groups once, excluding the movable seats' predictor work.
     if (s.mixed_block_verify)
@@ -549,7 +589,7 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
                 }
             }
             if (j == 1u) locked_draft_active = active;
-            if (!s.block_drafts || j == 1u) cost += start * turns(active, w) + per * active;
+            if (!s.block_drafts || j == 1u) draft_cost += start * turns(active, w) + per * active;
         }
         const std::uint32_t baseReward = reward;
         std::uint32_t best = 0u, bestReward = 0u, probeCap = 0u;
@@ -560,7 +600,6 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
             {
                 for (std::uint32_t i = 0u; i < s.seat_count; ++i)
                     if (s.release[i] == kClosed) reward += advanceSurvival(s, i, k - 1u);
-                cost += row * dyn;
                 if (!s.block_drafts || k == 1u)
                 {
                     std::uint32_t active = locked_draft_active;
@@ -570,10 +609,10 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
                         for (std::uint32_t i = 0u; i < s.seat_count; ++i)
                             if (s.release[i] <= s.most_drafts && s.release[i] >= k) ++active;
                     }
-                    cost += start * (turns(active + dyn, w) - turns(active, w)) + per * dyn;
+                    draft_cost += start * (turns(active + dyn, w) - turns(active, w)) + per * dyn;
                 }
             }
-            const std::uint64_t us = cost + base * turns(rows + k * dyn, B);
+            const std::uint64_t us = draft_cost + targetTotalCostUs(ledger, rows + k * dyn, B);
             if (std::uint64_t(reward) * bestCost > std::uint64_t(bestReward) * us)
             {
                 best = k;
@@ -589,6 +628,7 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
         if (equilibrium && !boundary) *equilibrium = best;
         return due ? probeCap : best;
     }
+    std::uint64_t target_locked_cost = 0ull;
     for (std::uint32_t j = 0u; j <= s.most_drafts; ++j)
     {
         std::uint32_t equal = 0u, active = 0u;
@@ -603,8 +643,8 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
             }
         }
         const auto width = B / (j + 1u);
-        if (width) cost += base * turns(equal, width);
-        if (j && (!s.block_drafts || j == 1u)) cost += start * turns(active, w) + per * active;
+        if (width && equal) target_locked_cost += targetTotalCostUs(ledger, equal * (j + 1u), width * (j + 1u));
+        if (j && (!s.block_drafts || j == 1u)) draft_cost += start * turns(active, w) + per * active;
     }
     const std::uint32_t baseReward = reward;
     std::uint32_t best = 0u, bestReward = 0u, probeCap = 0u;
@@ -621,13 +661,12 @@ SERVING_PAGE_RULE std::uint32_t commonDepth(State &s, std::uint32_t live, std::u
             active += depth <= s.most_drafts && depth >= k;
             if (k && depth == kClosed) reward += advanceSurvival(s, i, k - 1u);
         }
-        if (k)
-        {
-            cost += row * dyn;
-            if (!s.block_drafts || k == 1u)
-                cost += start * (turns(active + dyn, w) - turns(active, w)) + per * dyn;
-        }
-        const std::uint64_t us = cost + base * (turns(equal + dyn, width) - turns(equal, width));
+        if (k && (!s.block_drafts || k == 1u))
+            draft_cost += start * (turns(active + dyn, w) - turns(active, w)) + per * dyn;
+        const std::uint32_t wave_cap = width * (k + 1u);
+        const std::uint64_t bucket_before = equal ? targetTotalCostUs(ledger, equal * (k + 1u), wave_cap) : 0ull;
+        const std::uint64_t bucket_after = targetTotalCostUs(ledger, (equal + dyn) * (k + 1u), wave_cap);
+        const std::uint64_t us = draft_cost + (target_locked_cost - bucket_before) + bucket_after;
         if (std::uint64_t(reward) * bestCost > std::uint64_t(bestReward) * us)
         {
             best = k;
@@ -699,14 +738,13 @@ SERVING_PAGE_RULE std::uint32_t planConfidenceDraftGate(State &s, std::uint32_t 
     }
     if (!dyn) return kClosed;
     const auto B = s.most_body_rows;
-    const auto w = !s.block_drafts ? B : !s.batched_block_drafts ? 1u : B < 8u ? B : 8u;
+    const auto w = draftWaveWidth(s);
     const auto ledger = activeStepCostLedger(s);
-    const std::uint64_t base = ledger.target_base_us;
-    const std::uint64_t row = ledger.target_row_us;
+    const std::uint64_t row = targetMarginalRowUs(ledger, locked_rows);
     const std::uint64_t start = ledger.draft_start_us;
     const std::uint64_t per = ledger.draft_per_us;
     const auto step_cost = [&](std::uint32_t total_rows, std::uint32_t drafters) -> std::uint64_t {
-        const std::uint64_t target = base * turns(total_rows, B) + row * total_rows;
+        const std::uint64_t target = targetTotalCostUs(ledger, total_rows, B);
         const std::uint64_t draft = drafters ? (start * turns(drafters, w) + per * drafters) : 0ull;
         return target + draft;
     };
@@ -1307,8 +1345,8 @@ SERVING_PAGE_RULE bool apply(State &s, const Command &c)
     return false;
 }
 
-/** Rows that no body for several requests exceeds. More would need more kernels than a graph may have. */
-inline constexpr std::uint32_t kMaxBodyRows = 32;
+/** Device wire-table row capacity (matches paged_attention::DecodeWork::kMaxRows and kMaxSeats). Per-session limits live in State::most_body_rows. */
+inline constexpr std::uint32_t kMaxBodyRows = 64;
 /** @brief What decides which bodies a session has. */
 struct BodyLimits
 {
@@ -1364,8 +1402,8 @@ struct Window
     // What the body reads. Row i belongs to seat[i]; a piece has consecutive positions of one seat.
     std::uint32_t rows;
     std::uint32_t seat[kMaxBodyRows], position[kMaxBodyRows];
-    std::uint8_t row_req_first[kMaxBodyRows]; ///< First row of this row's request within a mixed-width body (32 B, 4 B aligned).
-    std::uint8_t row_req_width[kMaxBodyRows]; ///< Width (1 + drafts) of this row's request within a mixed-width body (32 B, 4 B aligned).
+    std::uint8_t row_req_first[kMaxBodyRows]; ///< First row of this row's request within a mixed-width body (64 B, 4 B aligned).
+    std::uint8_t row_req_width[kMaxBodyRows]; ///< Width (1 + drafts) of this row's request within a mixed-width body (64 B, 4 B aligned).
     Step step;
     const float *logits;              ///< Of the last body, by row. Only passed on.
     Decoded decoded;                  ///< Until the step ends.
@@ -1399,13 +1437,15 @@ SERVING_PAGE_RULE std::uint32_t modelBodyCount(const BodyLimits &l, std::uint32_
     for (std::uint32_t width = 2u; width <= drafts + 1u; ++width) count += mostRequests(l, width);
     return count;
 }
-/** @return Requests of the largest body that drafts. */
+/** @return Requests of the largest body that drafts, derived from admitted seats and block draft width within kMaxBodyRows. */
 SERVING_PAGE_RULE std::uint32_t mostDrafting(const BodyLimits &l)
 {
     if (!l.block_drafts) return mostRequests(l, 1u);
     if (!l.batched_block_drafts) return 1u;
     const std::uint32_t r = mostRequests(l, 1u);
-    return r < 8u ? r : 8u; // 8 * 5 = 40 rows; PreAttentionRowScratch (limbs + extraKept) lives in ParticipantExecution.
+    const std::uint32_t fit = kMaxBodyRows / l.block_drafts;
+    const std::uint32_t cap = fit ? fit : 1u;
+    return r < cap ? r : cap;
 }
 /** @return Bodies of a session: those of the model, then the predictor for 1 to mostDrafting() requests, and its KV for the rows of each body of the model. */
 SERVING_PAGE_RULE std::uint32_t bodyCount(const BodyLimits &l, std::uint32_t drafts)
