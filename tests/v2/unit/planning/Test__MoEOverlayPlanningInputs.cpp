@@ -632,19 +632,17 @@ namespace llaminar2
      */
     TEST(MoEOverlayMemoryPlanInputs, CUDAArrivalAdmissionCoversEveryRoutedMoEBuilder)
     {
-        const std::set<std::string> routed_moe{"deepseek4", "qwen35moe", "qwen4exp"};
+        const std::set<std::string> routed_moe{"deepseek4", "deepseek41", "qwen35moe", "qwen4exp"};
         const std::set<std::string> dense{"qwen2", "qwen3", "qwen35"};
         // Routed MoE fused inside resident persistent per-layer megakernels: no
         // ExpertOverlay arrival sites exist, so CUDA overlay admission must refuse it.
         const std::set<std::string> fused_resident_moe{"nemochonk"};
-        // Routed MoE without a CUDA graph: no arrival sites exist, and CUDA overlay admission must refuse it.
-        const std::set<std::string> cpu_only_moe{"deepseek41"};
         for (const auto &architecture : GraphBuilderRegistry::supportedArchitectures())
         {
             if (architecture.rfind("overlay-arrival-declaration-", 0) == 0)
                 continue;
             EXPECT_TRUE(routed_moe.count(architecture) || dense.count(architecture) ||
-                        fused_resident_moe.count(architecture) || cpu_only_moe.count(architecture))
+                        fused_resident_moe.count(architecture))
                 << "Unclassified graph builder '" << architecture << "'";
         }
         for (const auto &architecture : routed_moe)
@@ -656,9 +654,7 @@ namespace llaminar2
             fixture.model.architecture = architecture;
             EXPECT_NO_THROW((void)buildMoEOverlayMemoryPlanInputs(fixture.request(), 64));
         }
-        auto refused = fused_resident_moe;
-        refused.insert(cpu_only_moe.begin(), cpu_only_moe.end());
-        for (const auto &architecture : refused)
+        for (const auto &architecture : fused_resident_moe)
         {
             SCOPED_TRACE(architecture);
             MemoryInputsFixture fixture(DeviceType::CUDA);
