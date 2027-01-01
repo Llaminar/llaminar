@@ -13,11 +13,14 @@
 
 namespace llaminar2
 {
-    /** @return Bank elements admitted for CUDA peer push: 320K (40 inline channels for batched DSpark) when residency supports it, else 256K (32 channels). */
+    /** @return Bank elements admitted for CUDA peer push: 512K (64 inline channels for wide serving/DSpark) when residency supports it, else 320K (40) or 256K (32). */
     [[nodiscard]] constexpr std::size_t cudaPeerPushBankElements(std::size_t residency) noexcept
     {
         constexpr std::size_t kWideInlineElements = 2u * PeerPushLayout::inline_channels * PeerPushLayout::inline_channel_columns;
-        return residency >= PeerPushLayout::blocksFor(kWideInlineElements) ? kWideInlineElements : rankOrderedPushMaxElements;
+        constexpr std::size_t kMidInlineElements = 2u * 40u * PeerPushLayout::inline_channel_columns;
+        if (residency >= PeerPushLayout::blocksFor(kWideInlineElements)) return kWideInlineElements;
+        if (residency >= PeerPushLayout::blocksFor(kMidInlineElements)) return kMidInlineElements;
+        return rankOrderedPushMaxElements;
     }
 
     /** @return Original endpoint obligations, empty when the policy selects ordinary NCCL.

@@ -54,10 +54,10 @@ namespace llaminar2::deepseek4::cuda
         PreAttentionSeats seats;                      ///< Of a serving body only.
         unsigned width = 1;                           ///< Of a serving body: rows of each request, one behind the other.
     };
-    /** @brief Pointer-backed row table for 9..40 wide decode / batched draft rows. */
+    /** @brief Pointer-backed row table for 9..64 wide decode / batched draft rows. */
     struct PreAttentionWideRowTable
     {
-        const PreAttentionRow *row;                   ///< Device array of `rows` entries (up to 40).
+        const PreAttentionRow *row;                   ///< Device array of `rows` entries (up to 64).
         decode_flow::PreAttentionRowArrivals *inputs; ///< One per row (9.7 KB/row, SerialGraphFamily).
         decode_flow::PreAttentionRowScratch *scratch; ///< One per row (~1.02 MB/row incl. extraKept, ParticipantExecution).
         PreAttentionSeats seats;                      ///< Of a serving body or batched draft block.
@@ -65,7 +65,7 @@ namespace llaminar2::deepseek4::cuda
         const std::uint8_t *reqFirst = nullptr;       ///< Optional per-row first index of its request (null = uniform width).
         const std::uint8_t *reqWidth = nullptr;       ///< Optional per-row width of its request (null = uniform width).
     };
-    inline constexpr unsigned kPreAttentionWideMaxRows = decode_flow::kMaxDraftBodyRows;
+    inline constexpr unsigned kPreAttentionWideMaxRows = decode_flow::kMaxWideBodyRows;
     namespace pre_attention_flow
     {
         /** @return Whether a grid with the schedule @p roles computes @p rows rows with these operands. See admitsOperands() for who tests it. */
@@ -1086,27 +1086,34 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     static_assert(sizeof(residual::BatchedScratch) <= decode_flow::kSharedBytes);
                     const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
                     const unsigned group = ru / residual::kWorkers, worker = ru % residual::kWorkers;
-                    const unsigned rBase = group * resBatch, count = min(resBatch, rows - rBase);
+                    const unsigned rBase = group * resBatch, groupCount = min(resBatch, rows - rBase);
 #pragma unroll 1
-                    for (unsigned rr = 0u; rr < count; ++rr)
+                    for (unsigned sub = 0u; sub < groupCount; sub += residual::BatchedScratch::kMaxBatch)
                     {
-                        const auto &own = all[rBase + rr];
-                        if (own.prior)
-                            residual::updateBatchSlot(writeOf(args, own), weights, worker, rr, rr == 0u, bank,
-                                residual::Arriving{own.priorSum, own.prior, own.routed}, [&] { all.common().hint(Streams); });
-                        else
-                            residual::loadStreamsBatchSlot(own.streams, weights, worker, rr, rr == 0u, bank,
-                                [&] { all.common().hint(Streams); });
-                    }
-                    residual::mixBatch<residual::BatchedScratch::kMaxBatch>(weights, count, worker, bank,
-                        [&](unsigned rr) -> residual::Packets & { return banks[rBase + rr].residual; },
-                        [&](unsigned rr) { return all.tag(rBase + rr); });
+                        const unsigned subBase = rBase + sub;
+                        const unsigned count = min(residual::BatchedScratch::kMaxBatch, groupCount - sub);
 #pragma unroll 1
-                    for (unsigned rr = 0u; rr < count; ++rr)
-                    {
-                        const unsigned row = rBase + rr;
-                        residual::collapseBatch(readOf(args, all[row]), banks[row].residual, all.tag(row), worker, rr, bank);
-                        all.phase(row).arrive(Hidden);
+                        for (unsigned rr = 0u; rr < count; ++rr)
+                        {
+                            const auto &own = all[subBase + rr];
+                            if (own.prior)
+                                residual::updateBatchSlot(writeOf(args, own), weights, worker, rr, rr == 0u, bank,
+                                    residual::Arriving{own.priorSum, own.prior, own.routed}, [&] { all.common().hint(Streams); });
+                            else
+                                residual::loadStreamsBatchSlot(own.streams, weights, worker, rr, rr == 0u, bank,
+                                    [&] { all.common().hint(Streams); });
+                        }
+                        residual::mixBatch<residual::BatchedScratch::kMaxBatch>(weights, count, worker, bank,
+                            [&](unsigned rr) -> residual::Packets & { return banks[subBase + rr].residual; },
+                            [&](unsigned rr) { return all.tag(subBase + rr); });
+#pragma unroll 1
+                        for (unsigned rr = 0u; rr < count; ++rr)
+                        {
+                            const unsigned row = subBase + rr;
+                            residual::collapseBatch(readOf(args, all[row]), banks[row].residual, all.tag(row), worker, rr, bank);
+                            all.phase(row).arrive(Hidden);
+                        }
+                        if (sub + residual::BatchedScratch::kMaxBatch < groupCount) __syncthreads();
                     }
                 }
                 else if (holder() != ~0u && RowsSchedule::stateUnit(roles(), scoring(), b()) == RowsSchedule::kNone)

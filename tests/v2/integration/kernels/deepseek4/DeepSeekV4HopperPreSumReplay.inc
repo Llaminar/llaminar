@@ -1709,7 +1709,7 @@ TEST_F(DeepSeekV4CUDAKernels, WideSeatsPreAttentionEqualsSerialRows)
     namespace projection = llaminar2::cuda;
     using Bank = decode_flow::PreAttentionBank;
     using Half = projection::FloatingDecodeProjection;
-    constexpr unsigned kCap = 32u;
+    constexpr unsigned kCap = decode_flow::kMaxWideBodyRows;
     constexpr int groups = int(decode_flow::PreAttentionSchedule::kGroups), rank = 1024, hidden = 4096, hc = 4, mixWidth = (2 + hc) * hc, dim = 512,
         heads = groups * 8, reduction = groups * rank, idxHeads = 64, idxDim = 128, wide = 2 * dim, window = 128, topK = 512, context = 32768;
     constexpr std::uint64_t generation = 77;
@@ -1983,7 +1983,7 @@ TEST_F(DeepSeekV4CUDAKernels, WideSeatsPreAttentionEqualsSerialRows)
         };
 
         struct Shape { unsigned count, width; };
-        for (const auto [count, width] : std::array<Shape, 3>{{{16u, 2u}, {24u, 3u}, {32u, 4u}}})
+        for (const auto [count, width] : std::array<Shape, 5>{{{16u, 2u}, {24u, 3u}, {32u, 4u}, {48u, 6u}, {64u, 8u}}})
         {
             SCOPED_TRACE(::testing::Message() << "count=" << count << " width=" << width);
             CUDA_OK(cudaMemset(banksBuf.data, 0, banksBuf.count));
@@ -2094,7 +2094,7 @@ TEST_F(DeepSeekV4CUDAKernels, WideSeatsPreAttentionEqualsSerialRows)
             }
         }
     }
-    std::printf("WIDE_SEATS_PRE_ATTENTION 0-ULP PASS (ratio=0,128,4; rows=16,24,32; all boundary regimes)\n");
+    std::printf("WIDE_SEATS_PRE_ATTENTION 0-ULP PASS (ratio=0,128,4; rows=16,24,32,48,64; all boundary regimes)\n");
 }
 
 TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
@@ -2103,7 +2103,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
     namespace projection = llaminar2::cuda;
     using Bank = decode_flow::PreAttentionBank;
     using Half = projection::FloatingDecodeProjection;
-    constexpr unsigned kCap = decode_flow::kMaxDraftBodyRows; // 40
+    constexpr unsigned kCap = decode_flow::kMaxWideBodyRows; // 64
     constexpr int groups = int(decode_flow::PreAttentionSchedule::kGroups), rank = 1024, hidden = 4096, hc = 4, mixWidth = (2 + hc) * hc, dim = 512,
         heads = groups * 8, reduction = groups * rank, idxHeads = 64, idxDim = 128, wide = 2 * dim, window = 128, topK = 512, context = 65536;
     constexpr std::uint64_t generation = 99;

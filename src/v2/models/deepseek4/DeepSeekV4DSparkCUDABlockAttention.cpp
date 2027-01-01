@@ -9,6 +9,7 @@
 #include "DeepSeekV4DrafterManifest.h"
 #include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
+#include "kernels/common/ServingStepRules.h"
 #ifdef HAVE_CUDA
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/local_execution/graph/PreparedStorageSeal.h"
@@ -171,7 +172,8 @@ std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_p
     BufferArena &arena, std::size_t layer, const PreAttentionSeats *seats, int requests)
 {
 #ifdef HAVE_CUDA
-    verify(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 && requests <= 8,
+    verify(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() &&
+        requests > 0 && requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(owner->manifest().blockSize()))),
         "expected the admitted sidecar, arena, request count and manifested stage ordinal");
     verify(!seats || (seats->seat && seats->ring), "a serving seat needs its seat word and ring");
     const auto device = owner->device();

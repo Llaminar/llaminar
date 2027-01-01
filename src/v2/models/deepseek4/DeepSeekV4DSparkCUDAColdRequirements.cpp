@@ -20,6 +20,7 @@
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
 #include "kernels/common/SamplingMath.h"
+#include "kernels/common/ServingStepRules.h"
 #include "execution/mtp/MTPGraphOwnerPlan.h"
 #include "loaders/ModelLoader.h"
 #include "planning/MemoryPlanner.h"
@@ -83,7 +84,9 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
         deepSeekV4ArchiveGeometry(model, contextLimit),
         DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, heads, model.headDim(),
             model.indexerTopK(), rows == DeepSeekV4VerifierRows::DecodeRows});
-    const int maxDraftRequests = (!nextn && (splitLayer || members == 1)) ? 8 : 1;
+    const int maxDraftRequests = (!nextn && (splitLayer || members == 1))
+        ? std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(manifest.blockSize())))
+        : 1;
     const int maxDraftProposals = std::clamp(targetRows - 1, 1, manifest.blockSize());
     // In paged GPU serving, DeepSeekV4ServingRows owns the decode verifier workspace & local logits,
     // GPUServingRegionBank owns per-seat drafter rings, and the serving window owns anchor/proposals.

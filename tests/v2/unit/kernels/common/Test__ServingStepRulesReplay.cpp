@@ -798,8 +798,8 @@ TEST(Test__ServingStepRulesReplay, ManyRequestsShareAStepInSeveralTurns)
     std::mt19937 random(5);
     auto requests = randomRequests(random, 40);
     for (auto &r : requests) { r.prompt.resize(1 + r.prompt.size() % 12); r.max_output = 100; r.stop.clear(); } // All decode at the same time.
-    // Eight rows are the tile width of DeepSeek-V4's decode megakernel: with two drafts a body has two requests, and larger --parallel values wave across turns.
-    for (const auto &[drafts, body_rows] : {std::pair{0u, kMaxBodyRows}, {2u, kMaxBodyRows}, {0u, 8u}, {2u, 8u}, {0u, 6u}, {2u, 6u}, {0u, 1u}})
+    // Verify multi-turn wave splitting across both narrow sub-bodies and the full 64-row wire capacity.
+    for (const auto &[drafts, body_rows] : {std::pair{2u, kMaxBodyRows}, {0u, 32u}, {2u, 32u}, {0u, 8u}, {2u, 8u}, {0u, 6u}, {2u, 6u}, {0u, 1u}})
     {
         SCOPED_TRACE(testing::Message() << drafts << " drafts, bodies of " << body_rows);
         ToySession session(40, 400);
@@ -809,7 +809,7 @@ TEST(Test__ServingStepRulesReplay, ManyRequestsShareAStepInSeveralTurns)
         for (std::size_t i = 0; i < requests.size(); ++i) ASSERT_TRUE(session.start(i + 1, requests[i], ~0u));
         std::uint32_t most = 0;
         while (session.run()) most = std::max(most, session.step.decode_rows);
-        EXPECT_GT(most, kMaxBodyRows) << "one step was meant to be too large for a body";
+        EXPECT_GT(most, body_rows / (drafts + 1u)) << "one step was meant to be too large for a body";
         EXPECT_EQ(session.most_rows, body_rows / (drafts + 1u) * (drafts + 1u)) << "the largest body is used";
         for (std::uint32_t seat = 0; seat < 40; ++seat) EXPECT_EQ(session.result(seat), alone(requests[seat], true)) << "request " << seat;
     }
@@ -1845,5 +1845,107 @@ TEST(Test__ServingStepRulesReplay, PlanConfidenceDraftGateRespectsCalibratedH100
     for (std::uint32_t i = 0u; i < 8u; ++i)
         if (s.sched_best[i] > 0u) ++probed;
     EXPECT_LE(probed, 2u); // Must not stampede all 8 seats past wave 1!
+}
+
+/** @test mostDrafting derives uniformly from kMaxBodyRows / block_drafts without a hardcoded 8-request cap (Issue #163). */
+TEST(Test__ServingStepRulesReplay, MostDraftingDerivesFromMaxBodyRows)
+{
+    EXPECT_EQ(mostDrafting(BodyLimits{16u, 48u, 512u, 16u, 5u, 1u, 1u}), 12u); // floor(64 / 5) = 12
+    EXPECT_EQ(mostDrafting(BodyLimits{8u, 48u, 512u, 16u, 5u, 1u, 1u}), 8u);   // bounded by seats
+    EXPECT_EQ(mostDrafting(BodyLimits{16u, 6u, 512u, 16u, 5u, 1u, 1u}), 6u);   // bounded by most_rows
+    EXPECT_EQ(mostDrafting(BodyLimits{16u, 48u, 512u, 16u, 5u, 0u, 0u}), 1u);  // unbatched block drafter
+    EXPECT_EQ(mostDrafting(BodyLimits{16u, 48u, 512u, 16u, 0u, 0u, 0u}), 16u); // inline MTP
+}
+
+/** @test 2-segment concave cost ledger matches affine when knee==0 and prices sublinear MoE curves accurately (Issue #163). */
+TEST(Test__ServingStepRulesReplay, ConcaveCostLedgerPricingAndDraftGate)
+{
+    using namespace llaminar2::sampling_math;
+    const StepCostLedger affine{6000u, 830u, 1200u, 300u, 0u, 0u};
+    EXPECT_EQ(targetBodyRowCostUs(affine, 1u), 830u);
+    EXPECT_EQ(targetBodyRowCostUs(affine, 24u), 24u * 830u);
+    EXPECT_EQ(targetWaveCostUs(affine, 48u, 48u), 6000u + 48u * 830u);
+    EXPECT_EQ(targetWaveCostUs(affine, 50u, 48u), 2u * 6000u + 50u * 830u);
+
+    // Issue #163 2x H100 concave curve: 6000 + 830*min(R,8) + 425*max(0,R-8).
+    const StepCostLedger concave{6000u, 830u, 1200u, 300u, 8u, 425u};
+    EXPECT_EQ(targetBodyRowCostUs(concave, 8u), 8u * 830u);
+    EXPECT_EQ(targetBodyRowCostUs(concave, 24u), 8u * 830u + 16u * 425u);
+    EXPECT_EQ(targetWaveCostUs(concave, 48u, 48u), 6000u + 8u * 830u + 40u * 425u);
+    EXPECT_EQ(targetWaveCostUs(concave, 56u, 48u),
+        (6000u + 8u * 830u + 40u * 425u) + (6000u + 8u * 830u));
+
+    // At P=8, B=48 with moderate acceptance (~0.50/hop -> E_gain ~ 0.875 tok/seat), the 830 us/row
+    // low-R affine slope overestimates the cost of adding draft rows above R=8 and turns drafting off,
+    // whereas the concave 425 us/row high-R slope correctly keeps drafting active in 1 single 48-row wave.
+    DeviceGenerationPolicy policy;
+    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+    policy.minimum_depth = 1;
+    policy.initial_depth = 5;
+    policy.maximum_depth = 5;
+    policy.window_size = 4;
+    policy.minimum_samples = 2;
+    policy.cooldown_steps = 0;
+    policy.promote_consecutive_windows = 1;
+    ToySession session(8, 256);
+    State &s = session.state;
+    s.most_drafts = 5u;
+    s.most_body_rows = 48u;
+    s.block_drafts = 5u;
+    s.batched_block_drafts = 1u;
+    s.mixed_block_verify = 1u;
+    s.confidence_scheduled = 1u;
+    s.cost_target_base_us = 6000u;
+    s.cost_target_row_us = 830u;
+    s.cost_draft_start_us = 1200u;
+    s.cost_draft_per_us = 300u;
+    session.choosesDepth(policy);
+    for (std::uint32_t i = 0u; i < 8u; ++i)
+    {
+        ASSERT_EQ(session.start(i + 1u, {{1, 2}, 120, {}}, ~0u), i);
+        ASSERT_TRUE(grantAppend(s.pages, i, 2));
+        commitAppend(s.pages, i, 2);
+        s.seats[i].phase = Phase::Decode;
+        s.seats[i].tokens = 3;
+        policyOf(s, i)[kDeviceGenerationControlTransactionCount] = 5; // non-probe step
+        // 50% hop-0 acceptance, 0% later hops -> marginal gain 0.50 tok/row.
+        for (int t = 0; t < 20; ++t)
+        {
+            observeHops(s, i, 5u, (t & 1) ? 1u : 0u);
+            ++s.seats[i].rounds;
+            s.seats[i].drafted += 5u;
+            s.seats[i].accepted += (t & 1) ? 1u : 0u;
+        }
+    }
+    // Under pure affine 830 us/row: E(0)/T(0) = 8 / 12640 = 0.633 tok/ms; adding 1 draft/seat
+    // costs +3600 (draft) + 6640 (target) = +10240 us for +4 tok -> 12 / 22880 = 0.524 tok/ms (OFF).
+    s.cost_target_knee_rows = 0u;
+    s.cost_target_row_hi_us = 0u;
+    EXPECT_EQ(planConfidenceDraftGate(s, 8u), 0u);
+
+    // Under 2-segment concave (knee=8, hi=425) with 1200/50 us drafter & higher hop-0 (~0.80):
+    // test a seat regime right between the two slopes (hop0 ~ 0.65 -> wins under hi=425, loses under 830).
+    for (std::uint32_t i = 0u; i < 8u; ++i)
+    {
+        s.seats[i].rounds = s.seats[i].drafted = s.seats[i].accepted = 0u;
+        std::fill_n(policyOf(s, i) + kDeviceGenerationControlMtp2DraftConfQ0, 8, 0);
+        for (int t = 0; t < 20; ++t)
+        {
+            const std::uint32_t acc = (t % 5 == 0) ? 0u : (t % 5 == 4 ? 2u : 1u); // S_0~0.75, S_1~0.18 -> wins at 425 us/row, loses at 830 us/row
+            observeHops(s, i, 5u, acc);
+            ++s.seats[i].rounds;
+            s.seats[i].drafted += 5u;
+            s.seats[i].accepted += acc;
+        }
+    }
+    s.cost_target_knee_rows = 0u;
+    s.cost_target_row_hi_us = 0u;
+    const std::uint32_t gate_aff = planConfidenceDraftGate(s, 8u);
+    s.cost_target_knee_rows = 8u;
+    s.cost_target_row_hi_us = 425u;
+    const std::uint32_t gate_concave = planConfidenceDraftGate(s, 8u);
+    EXPECT_EQ(gate_aff, 0u);
+    EXPECT_GT(gate_concave, 0u);
+    for (std::uint32_t i = 0u; i < 8u; ++i) EXPECT_EQ(s.sched_best[i], 5u);
 }
 } // namespace

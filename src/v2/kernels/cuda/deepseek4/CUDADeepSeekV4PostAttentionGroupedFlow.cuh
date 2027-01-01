@@ -20,9 +20,9 @@ namespace llaminar2::deepseek4::cuda
 /** @brief Device-resident group plan and L2-resident Down route partials shared serially across layers. */
 struct WideGroupScratch
 {
-    static constexpr unsigned kMaxRows = decode_flow::kMaxDraftBodyRows;
+    static constexpr unsigned kMaxRows = decode_flow::kMaxWideBodyRows;
     static constexpr unsigned kRoutes = decode_flow::PostAttentionSchedule::kRoutes;
-    static constexpr unsigned kMaxPairs = kMaxRows * kRoutes; // 240
+    static constexpr unsigned kMaxPairs = kMaxRows * kRoutes; // 384
     static constexpr unsigned kMaxChunks = kMaxPairs;
     static constexpr unsigned kChunkRows = 8u;
     unsigned numUnique;
@@ -35,6 +35,7 @@ struct WideGroupScratch
     unsigned long long uniqueExponent[kMaxPairs][3];
     alignas(16) float downRoutes[kMaxRows][kRoutes][4096];
 };
+static_assert(offsetof(WideGroupScratch, downRoutes) <= 49152u, "WideGroupScratch header must fit groupedScratchBytes() overhead");
 
 namespace
 {
@@ -672,18 +673,21 @@ namespace
         {
             const unsigned t = threadIdx.x;
             const unsigned S = rows * kRoutes;
-            if (t < S)
+            static_assert(WideGroupScratch::kMaxPairs <= 512u, "buildGroupPlan assumes S <= 512");
+#pragma unroll 1
+            for (unsigned idx = t; idx < S; idx += 256u)
             {
-                const unsigned row = t / kRoutes, slot = t % kRoutes;
+                const unsigned row = idx / kRoutes, slot = idx % kRoutes;
                 const unsigned eid = static_cast<unsigned>(table[row].routes.ids[slot]);
                 if (eid >= kExperts) __trap();
-                gs.plan.slotExp[t] = eid;
+                gs.plan.slotExp[idx] = eid;
             }
             gs.plan.cnt[t] = 0u;
             if (t <= WideGroupScratch::kMaxRows) gs.plan.bucketCnt[t] = 0u;
             __syncthreads();
-            unsigned posInExp = 0u;
-            if (t < S) posInExp = atomicAdd(&gs.plan.cnt[gs.plan.slotExp[t]], 1u);
+            unsigned posInExp0 = 0u, posInExp1 = 0u;
+            if (t < S) posInExp0 = atomicAdd(&gs.plan.cnt[gs.plan.slotExp[t]], 1u);
+            if (t + 256u < S) posInExp1 = atomicAdd(&gs.plan.cnt[gs.plan.slotExp[t + 256u]], 1u);
             __syncthreads();
             const unsigned c = gs.plan.cnt[t];
             if (c)
@@ -698,7 +702,13 @@ namespace
             if (t < S)
             {
                 const unsigned row = t / kRoutes, slot = t % kRoutes;
-                gs.plan.pairTmp[gs.plan.off[gs.plan.slotExp[t]] + posInExp] = (row << 3) | slot;
+                gs.plan.pairTmp[gs.plan.off[gs.plan.slotExp[t]] + posInExp0] = (row << 3) | slot;
+            }
+            if (t + 256u < S)
+            {
+                const unsigned idx = t + 256u;
+                const unsigned row = idx / kRoutes, slot = idx % kRoutes;
+                gs.plan.pairTmp[gs.plan.off[gs.plan.slotExp[idx]] + posInExp1] = (row << 3) | slot;
             }
             if (!t)
             {
@@ -728,7 +738,8 @@ namespace
             unsigned numChunks = 0u;
             const unsigned chunkBase = blockExclScan256(nChunks, gs.plan.warpSum, numChunks);
             if (!t) plan->numChunks = numChunks;
-            if (t < numChunks) plan->chunkGuDone[t] = 0u;
+#pragma unroll 1
+            for (unsigned ci = t; ci < numChunks; ci += 256u) plan->chunkGuDone[ci] = 0u;
             if (t < numUnique)
             {
                 const unsigned eid = gs.plan.lptExp[t];
@@ -1206,25 +1217,32 @@ namespace
                     for (unsigned j = 0; j < 4; ++j) gDst[t + 256u * j] = __ldg(gSrc + t + 256u * j);
                 }
 
-                // ---- Adaptive Single-Wave Batched Residual (resBatch=1 for <=27 rows, resBatch=2 for 28..40 rows, 0-ULP!)
+                // ---- Adaptive Batched Residual (chunked at kResCap so rows up to 64 keep REG<=64 STACK=0, 0-ULP!)
                 if (streamBlock)
                 {
+                    constexpr unsigned kResCap = Experts::kPlaced ? 4u : ResidualGroupedScratch::kMaxBatch;
                     const unsigned group = resId / residual::kWorkers, worker = resId % residual::kWorkers;
-                    const unsigned rBase = group * resBatch, count = min(resBatch, rows - rBase);
+                    const unsigned rBase = group * resBatch, groupCount = min(resBatch, rows - rBase);
                     const float *const mixW = static_cast<const float *>(tbl0[0].mix.floatingWeights);
 #pragma unroll 1
-                    for (unsigned rr = 0u; rr < count; ++rr)
+                    for (unsigned sub = 0u; sub < groupCount; sub += kResCap)
                     {
-                        const auto &a = tbl0[rBase + rr];
-                        residualUpdateGroupedSlot(a.output.hc, mixW, worker, rr, rr == 0u, gs.residual,
-                            residual::Arriving{a.output.sum, a.output.hc.block});
-                    }
-                    residualMixGroupedBatch<Experts::kPlaced ? 4u : ResidualGroupedScratch::kMaxBatch>(mixW, banks, rBase, count, tag, worker, gs.residual);
+                        const unsigned subBase = rBase + sub;
+                        const unsigned count = min(kResCap, groupCount - sub);
 #pragma unroll 1
-                    for (unsigned rr = 0u; rr < count; ++rr)
-                    {
-                        residualCollapseGrouped(tbl0[rBase + rr].read, banks[rBase + rr].residual, tag, worker, rr, gs.residual);
-                        phase.arrive(Hidden);
+                        for (unsigned rr = 0u; rr < count; ++rr)
+                        {
+                            const auto &a = tbl0[subBase + rr];
+                            residualUpdateGroupedSlot(a.output.hc, mixW, worker, rr, rr == 0u, gs.residual,
+                                residual::Arriving{a.output.sum, a.output.hc.block});
+                        }
+                        residualMixGroupedBatch<kResCap>(mixW, banks, subBase, count, tag, worker, gs.residual);
+#pragma unroll 1
+                        for (unsigned rr = 0u; rr < count; ++rr)
+                        {
+                            residualCollapseGrouped(tbl0[subBase + rr].read, banks[subBase + rr].residual, tag, worker, rr, gs.residual);
+                            phase.arrive(Hidden);
+                        }
                     }
                     if (stripeBlock) holdSharedGateUpGrouped(parkedTable(gs)[0], parkedU32(gs.ticket[0]) - Rows::kFirstStripe, gs);
                     else if (router1)

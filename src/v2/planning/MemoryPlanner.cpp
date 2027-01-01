@@ -740,18 +740,28 @@ std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile, const Devi
     if (profile.flash_next && cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels) return 32u;
     return 0u;
 }
-/** @return Decode rows that the GPU kernels of the model take in one launch. */
-std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
+/** @return Whether a GPU serving session uses mixed-width DSpark block verification bodies. */
+bool servingMixedBlockVerify(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
-    return gpuServingKernelRows(profile);
+    return profile.deepseek_v4 && cfg.gpu_serving_request && cfg.gpu_serving_request->drafts > 0 &&
+        cfg.dspark_cuda && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN;
+}
+/** @return Dynamically computed decode body row cap for this serving session (Issue #163). */
+std::uint32_t servingMostBodyRows(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
+{
+    const auto &request = *cfg.gpu_serving_request;
+    return computeServingBodyRows(profile, static_cast<std::uint32_t>(std::max(1, request.seats)),
+        static_cast<std::uint32_t>(std::max(0, request.drafts)), servingMixedBlockVerify(profile, cfg));
 }
 /** @return Rows of the largest body of a GPU serving session for several requests. */
-std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const GPUServingRequest &request)
+std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
+    const auto &request = *cfg.gpu_serving_request;
     GPUServingGeometry geometry;
-    geometry.most_body_rows = servingKernelRows(profile);
+    geometry.most_body_rows = servingMostBodyRows(profile, cfg);
     geometry.seats = static_cast<std::uint32_t>(request.seats);
     geometry.most_drafts = static_cast<std::uint32_t>(request.drafts);
+    geometry.mixed_block_verify = servingMixedBlockVerify(profile, cfg) ? 1u : 0u;
     return geometry.mostRows();
 }
 /** @brief Hidden rows of a pooled MTP server that wait for the token after them. */
@@ -1822,7 +1832,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 const auto &request = *cfg.gpu_serving_request;
                 const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts) ? static_cast<std::uint32_t>(request.drafts) : 0u;
                 const std::uint32_t is_dspark_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
-                return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
+                return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingMostBodyRows(profile, cfg),
                     static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile, cfg), block_drafts, is_dspark_block, is_dspark_block},
                     static_cast<std::uint32_t>(request.drafts));
             };
@@ -1896,7 +1906,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     const std::size_t unique_model_bodies = executable_count / 2u;
                     const std::size_t unique_predictor_bodies = predictor_executables / 2u;
                     std::size_t large_prefill_pieces = 0u;
-                    const std::uint32_t kernel_rows = servingKernelRows(profile);
+                    const std::uint32_t kernel_rows = gpuServingKernelRows(profile);
                     const std::uint32_t min_piece = std::max<std::uint32_t>(2u, servingCountedPieces(profile, cfg));
                     for (std::uint32_t rows = min_piece;
                          rows <= static_cast<std::uint32_t>(cfg.gpu_serving_request->geometry.chunk_tokens);
@@ -2460,7 +2470,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     const auto geometry = HybridGDNStateGeometry::resolve(profile.n_heads, 0, local_query_heads, profile.gdn_group_count, profile.gdn_time_step_rank,
                         profile.gdn_state_size, profile.gdn_inner_size, profile.gdn_conv_kernel_size);
                     live_recurrent_state_bytes += GPUServingRecurrentStateBank::draftBytes(geometry, gpu_seat_state_layers, profile.gdn_conv_kernel_size, serving->seats,
-                        {.hidden_width = hidden_w, .rows = static_cast<int>(servingBodyRows(profile, *serving))}, gpu_sparse_seat_state);
+                        {.hidden_width = hidden_w, .rows = static_cast<int>(servingBodyRows(profile, cfg))}, gpu_sparse_seat_state);
                 }
                 }
             }
@@ -2783,7 +2793,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
             if (cfg.gpu_serving_request && profile.deepseek_v4)
                 activation_bytes = checkedAdd(activation_bytes, deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4,
-                    {.device = cfg.device, .rows = static_cast<int>(servingBodyRows(profile, *cfg.gpu_serving_request)), .context = max_seq,
+                    {.device = cfg.device, .rows = static_cast<int>(servingBodyRows(profile, cfg)), .context = max_seq,
                         .cards = cfg.total_shards, .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic})->bytes(),
                     "rows of several serving requests");
             if (const auto &paired = cfg.dspark_cuda)
@@ -3318,7 +3328,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             .add(PhysicalMemoryOwner::ActivationArena, checkedAdd(checkedAdd(activation_bytes,
                 immutable_lookup_arena_bytes,"mandatory lookup execution arena"),
                 // The logits of a body for several requests.
-                cfg.gpu_serving_request ? checkedMultiply(checkedMultiply(static_cast<std::size_t>(servingBodyRows(profile, *cfg.gpu_serving_request)),
+                cfg.gpu_serving_request ? checkedMultiply(checkedMultiply(static_cast<std::size_t>(servingBodyRows(profile, cfg)),
                     static_cast<std::size_t>(profile.vocab_size), "logits of the serving seats"), sizeof(float), "logits of the serving seats") : 0u,
                 "logits of the serving seats"))
             .add(
@@ -3859,7 +3869,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.context = static_cast<std::uint32_t>(context);
         session.page_rows = static_cast<std::uint32_t>(request.geometry.page_tokens);
         session.most_chunk_rows = static_cast<std::uint32_t>(request.geometry.chunk_tokens);
-        session.most_body_rows = servingKernelRows(profile);
+        session.most_body_rows = servingMostBodyRows(profile, cfg);
         session.most_steps = static_cast<std::uint32_t>(request.window_steps);
         session.vocabulary = static_cast<std::uint32_t>(profile.vocab_size);
         session.records_logits = request.records_logits;

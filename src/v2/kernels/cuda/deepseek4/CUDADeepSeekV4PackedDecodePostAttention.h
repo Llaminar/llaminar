@@ -135,8 +135,15 @@ namespace llaminar2::deepseek4::cuda
     class PackedDecodePostAttentionRowsProgram final
     {
     public:
-        /** @brief Device scratch bytes required by the 4-CTA/SM grouped unique-expert megakernel (shared serially across layers). */
-        static constexpr std::size_t kGroupedScratchBytes = 40u * 6u * 4096u * sizeof(float) + 32768u;
+        static constexpr std::size_t kGroupedScratchHeaderBytes = 49152u;
+        /** @brief Device scratch bytes required by the 4-CTA/SM grouped unique-expert megakernel for up to @p rows rows. */
+        static constexpr std::size_t groupedScratchBytes(unsigned rows) noexcept
+        {
+            return static_cast<std::size_t>(rows) * 6u * 4096u * sizeof(float) + kGroupedScratchHeaderBytes;
+        }
+        /** @brief Maximum grouped scratch bytes for kMaxWideBodyRows (shared serially across layers). */
+        static constexpr std::size_t kGroupedScratchBytes =
+            static_cast<std::size_t>(decode_flow::kMaxWideBodyRows) * 6u * 4096u * sizeof(float) + kGroupedScratchHeaderBytes;
         /** @brief Minimum row count that uses the grouped unique-expert megakernel when scratch is supplied (below 6, PostAttentionRowsFlow is faster). */
         static constexpr unsigned kGroupedMinRows = 6u;
 

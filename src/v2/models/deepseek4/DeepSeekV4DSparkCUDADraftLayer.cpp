@@ -8,6 +8,7 @@
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
+#include "kernels/common/ServingStepRules.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include "memory/BufferArena.h"
 #ifdef HAVE_CUDA
@@ -418,7 +419,8 @@ private:
         if (requests_ > 1)
         {
             const auto widePost = bank<std::byte>(postWideOf(layer_, requests_), s.rows * 2048u);
-            const auto groupedScratch = bank<std::byte>(kPostGroupedScratch, cuda::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes);
+            const auto groupedScratch = bank<std::byte>(kPostGroupedScratch,
+                cuda::PackedDecodePostAttentionRowsProgram::groupedScratchBytes(static_cast<unsigned>(s.rows)));
             post_.emplace(cuda::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, NativeCoResidencyReservation::none(),
                 widePost.data(), widePost.size_bytes(), stream, groupedScratch.data(), groupedScratch.size_bytes()));
         }
@@ -603,7 +605,7 @@ WorkspaceRequirements DSparkCUDADraftLayer::quoteWorkspace(const DeepSeekV4Draft
             add(preWideOf(layer, req), reqRows * cuda::NativeAttentionRowsGrid::kWideTableRowBytes, L::SerialGraphFamily);
             add(postWideOf(layer, req), reqRows * 2048u, L::SerialGraphFamily);
         }
-        add(kPostGroupedScratch, cuda::PackedDecodePostAttentionRowsProgram::kGroupedScratchBytes, L::ParticipantExecution);
+        add(kPostGroupedScratch, cuda::PackedDecodePostAttentionRowsProgram::groupedScratchBytes(static_cast<unsigned>(s.rows)), L::ParticipantExecution);
     }
     return out;
 #else
@@ -651,8 +653,9 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
 {
 #ifdef HAVE_CUDA
     require(owner && owner->device().is_cuda() && owner->halves() && arena.isAllocated() && layer < owner->manifest().stages() &&
-        admits(owner->manifest()) && split.communicator && seats.seat && seats.ring && requests > 1 && requests <= 8,
-        "batched draft layer requires prepared halves, communicator, serving seats and 2..8 requests");
+        admits(owner->manifest()) && split.communicator && seats.seat && seats.ring && requests > 1 &&
+        requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(owner->manifest().blockSize()))),
+        "batched draft layer requires prepared halves, communicator, serving seats and admitted request count");
     const auto device = owner->device();
     const auto &m = owner->manifest();
     std::vector<const void *> addresses;

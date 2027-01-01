@@ -656,7 +656,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
     using Runtime = llaminar2::DeviceMoELayerRuntime;
     using Bank = decode_flow::PostAttentionBank;
     constexpr int width = G::hidden, f = G::intermediate, hc = 4, mix = hc * (2 + hc), experts = 256, topK = 6, matrices = 64;
-    constexpr unsigned most = decode_flow::kMaxDraftBodyRows;
+    constexpr unsigned most = decode_flow::kMaxWideBodyRows;
     constexpr float limit = 10.f, poison = -1799.125f;
     constexpr std::uint64_t generation = 113;
     constexpr RowExtent extent{1, nullptr};
@@ -789,7 +789,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
     for (unsigned row = 0; row < most; ++row) oneRow.push_back(Post::prepare(device, bind(row, reinterpret_cast<Bank *>(single.data), false), generation));
     upload(single, std::vector<std::uint8_t>(single.count, 0u));
 
-    for (const auto [count, isDraft] : std::array<std::pair<unsigned, bool>, 6>{{{6u, false}, {8u, false}, {16u, false}, {24u, false}, {32u, false}, {40u, true}}})
+    for (const auto [count, isDraft] : std::array<std::pair<unsigned, bool>, 8>{{{6u, false}, {8u, false}, {16u, false}, {24u, false}, {32u, false}, {40u, true}, {48u, false}, {64u, false}}})
     {
         SCOPED_TRACE(count);
         std::vector<backend::PackedDecodePostAttentionBinding> bindings;
@@ -797,7 +797,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
         upload(banks, std::vector<std::uint8_t>(banks.count, 0u));
         CUDA_OK(cudaStreamSynchronize(stream_));
         const auto program = Rows::prepare(device, bindings, generation, llaminar2::NativeCoResidencyReservation::none(),
-            wideTable.data, wideTable.count, stream_, groupedScratch.data, groupedScratch.count);
+            wideTable.data, wideTable.count, stream_, groupedScratch.data, Rows::groupedScratchBytes(count));
         ASSERT_EQ(program.rows(), count);
         llaminar2::CUDAGraphCapture grouped(stream_, ordinal);
         ASSERT_TRUE(grouped.beginCapture());

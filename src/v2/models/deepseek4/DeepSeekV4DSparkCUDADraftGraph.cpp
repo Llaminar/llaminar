@@ -18,6 +18,7 @@
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
+#include "kernels/common/ServingStepRules.h"
 #include "memory/BufferArena.h"
 #include "transfer/TransferEngine.h"
 #ifdef HAVE_CUDA
@@ -615,13 +616,14 @@ WorkspaceRequirements DSparkCUDADraftGraph::quoteMegaWorkspace(const DeepSeekV4D
 #ifdef HAVE_CUDA
     WorkspaceRequirements out;
     if (!canAdmitSingleKernelManifest(m) || maxRequests <= 0) return out;
+    const int megaMaxReq = std::min(maxRequests, cuda::kDSparkMegaMaxRequests);
     const auto &g = m.block();
-    const std::size_t maxRows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests);
+    const std::size_t maxRows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(megaMaxReq);
     const std::size_t maxSlots = maxRows * static_cast<std::size_t>(g.selectedExperts);
     const std::size_t denseCells = maxRows * static_cast<std::size_t>(g.outputWidth);
     const std::size_t hiddenCells = maxRows * static_cast<std::size_t>(m.hidden());
     const std::size_t liveCap = cuda::CUDADSparkMegakernelProgram::liveTileCapacity(static_cast<int>(maxSlots), g.experts);
-    const std::size_t partials = dsparkMarkovPartials(g.vocab) * static_cast<std::size_t>(maxRequests);
+    const std::size_t partials = dsparkMarkovPartials(g.vocab) * static_cast<std::size_t>(megaMaxReq);
     auto &b = out.buffers;
     b.emplace_back(GemmWorkspaceBuffers::QUANT_A, denseCells);
     b.emplace_back(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE, denseCells / 32u * sizeof(float));
@@ -639,7 +641,7 @@ WorkspaceRequirements DSparkCUDADraftGraph::quoteMegaWorkspace(const DeepSeekV4D
     const auto keep = [&](const std::string &name, std::size_t bytes) {
         b.emplace_back(name, bytes, 256u, true, WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
     };
-    for (int req = 1; req <= maxRequests; ++req)
+    for (int req = 1; req <= megaMaxReq; ++req)
         keep(std::string(kMegaLayersBuf) + "_" + std::to_string(req),
             cuda::CUDADSparkMegakernelProgram::deviceLayerBankBytes(m.stages()));
     keep(kMegaBiasPlaneBuf, CUDADraftHeadPlane::bytes(g.vocab, m.markovRank()));
@@ -687,7 +689,8 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         verify(serving->frontier && serving->anchor && serving->seat && serving->proposals && serving->rings.size() == m.stages(),
             "serving draft binding requires frontier, anchor, seat, proposals and one ring per stage");
     const int requests = serving ? serving->requests : 1;
-    verify(requests > 0 && requests <= 8, "invalid draft request count");
+    verify(requests > 0 && requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(m.blockSize()))),
+        "invalid draft request count");
     const bool halves = owner->halves() && owner->halves()->hasDensePlanes();
     const bool splitExperts = owner->halves() && !owner->halves()->hasDensePlanes();
     const auto stride = arena.getCols(B::DSPARK_SUPPORT);
@@ -720,7 +723,7 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
 
 #ifdef HAVE_CUDA
     // Track 113: Single-launch persistent cooperative DSpark drafter for admitted single-GPU serving graphs.
-    if (serving && !halves && !splitExperts && canAdmitSingleKernelManifest(m))
+    if (serving && !halves && !splitExperts && requests <= cuda::kDSparkMegaMaxRequests && canAdmitSingleKernelManifest(m))
     {
         const auto isAligned16 = [](const void *p) noexcept -> bool {
             return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;

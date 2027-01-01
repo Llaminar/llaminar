@@ -10,7 +10,10 @@
  */
 #pragma once
 
+#include "kernels/common/ServingStepRules.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,17 +40,20 @@ struct CalibrationGeometry
     std::uint32_t page_rows = 0;
 };
 
-/** @brief Fitted affine step cost ledger in microseconds for serving_step::State. */
+/** @brief Fitted serving step cost ledger in microseconds for serving_step::State (affine or 2-segment concave). */
 struct StepCostLedger
 {
     std::uint32_t target_base_us = 0;
     std::uint32_t target_row_us = 0;
     std::uint32_t draft_start_us = 0;
     std::uint32_t draft_per_us = 0;
+    std::uint32_t target_knee_rows = 0;   ///< 0 = pure affine; >0 = 2-segment concave knee row count.
+    std::uint32_t target_row_hi_us = 0;   ///< Marginal us/row above target_knee_rows (0 when affine).
 
     [[nodiscard]] constexpr bool valid() const noexcept
     {
-        return target_base_us > 0u && target_row_us > 0u;
+        return target_base_us > 0u && target_row_us > 0u &&
+            (target_knee_rows == 0u || (target_row_hi_us > 0u && target_row_hi_us < target_row_us));
     }
 };
 
@@ -86,10 +92,8 @@ struct CalibrationSample
 /** @return Maximum concurrent drafted requests per drafter wave (mirrors serving_step::mostDrafting). */
 [[nodiscard]] inline std::uint32_t maxDraftBatch(const CalibrationGeometry &g) noexcept
 {
-    const std::uint32_t plain = g.seats < g.most_body_rows ? g.seats : g.most_body_rows;
-    if (!g.block_drafts) return plain;
-    if (!g.batched_block_drafts) return 1u;
-    return plain < 8u ? plain : 8u;
+    return serving_step::mostDrafting(serving_step::BodyLimits{
+        g.seats, g.most_body_rows, 0u, 0u, g.block_drafts, g.batched_block_drafts, g.mixed_block_verify});
 }
 
 /** @return Median of non-empty finite timing samples (0.0 if empty). */
@@ -223,7 +227,10 @@ namespace detail
             if (g.block_drafts)
             {
                 const std::uint32_t k_batch = std::min(k_hi, B / D_hi - 1u);
+                const std::uint32_t r_high = k_batch >= 2u ? D_hi * (1u + k_batch) : 2u * D_hi;
                 if (k_batch >= 2u) (void)add(ProbeRole::TargetHigh, D_hi, k_batch);
+                const std::uint32_t P_hi = std::min({cap0, B, 32u});
+                if (P_hi > r_high) (void)add(ProbeRole::TargetPureHigh, P_hi, 0u);
             }
             else
             {
@@ -277,8 +284,24 @@ namespace detail
     const auto *thi = find(ProbeRole::TargetHigh);
     const auto *tpure = find(ProbeRole::TargetPureHigh);
 
-    // Helper: fit affine y = base + row * x over target (R, T_target(R)) points using OLS with positive clamps.
-    const auto fitTarget = [&](const std::vector<std::pair<double, double>> &pts, double &base_out, double &row_out) {
+    // Helper: fit affine y = base + row * x over target (R, T_target(R)) points using OLS with positive clamps,
+    // and upgrade to a 2-segment continuous concave fit (b + s_lo * min(x, K) + s_hi * max(0, x - K)) when
+    // >= 3 points show genuine sublinear MoE expert-saturation curvature.
+    const auto fitTarget = [&](const std::vector<std::pair<double, double>> &raw_pts,
+                               double &base_out, double &row_out,
+                               std::uint32_t &knee_out, double &row_hi_out) {
+        knee_out = 0u;
+        row_hi_out = 0.0;
+        // Deduplicate any equal-R points by averaging so normal equations stay well-conditioned.
+        std::vector<std::pair<double, double>> pts;
+        pts.reserve(raw_pts.size());
+        for (const auto &[x, y] : raw_pts)
+        {
+            if (!pts.empty() && std::fabs(pts.back().first - x) < 1e-9)
+                pts.back().second = 0.5 * (pts.back().second + y);
+            else
+                pts.emplace_back(x, y);
+        }
         if (pts.size() < 2u)
         {
             row_out = std::max(1.0, 0.1 * t1->step_us);
@@ -312,9 +335,104 @@ namespace detail
         }
         base_out = base;
         row_out = row;
+
+        if (pts.size() < 3u) return;
+
+        double sse_aff = 0.0, max_err_aff = 0.0, y_max = 0.0;
+        for (const auto &[x, y] : pts)
+        {
+            const double err = std::fabs((base + row * x) - y);
+            sse_aff += err * err;
+            max_err_aff = std::max(max_err_aff, err);
+            y_max = std::max(y_max, y);
+        }
+        if (max_err_aff < std::max(50.0, 0.01 * y_max)) return;
+
+        const auto solve3x3 = [](std::array<std::array<double, 4>, 3> m, double &x0, double &x1, double &x2) -> bool {
+            for (int col = 0; col < 3; ++col)
+            {
+                int pivot = col;
+                for (int r = col + 1; r < 3; ++r)
+                    if (std::fabs(m[r][col]) > std::fabs(m[pivot][col])) pivot = r;
+                if (std::fabs(m[pivot][col]) < 1e-12) return false;
+                if (pivot != col) std::swap(m[col], m[pivot]);
+                const double inv = 1.0 / m[col][col];
+                for (int c = col; c < 4; ++c) m[col][c] *= inv;
+                for (int r = 0; r < 3; ++r)
+                {
+                    if (r == col) continue;
+                    const double f = m[r][col];
+                    for (int c = col; c < 4; ++c) m[r][c] -= f * m[col][c];
+                }
+            }
+            x0 = m[0][3];
+            x1 = m[1][3];
+            x2 = m[2][3];
+            return std::isfinite(x0) && std::isfinite(x1) && std::isfinite(x2);
+        };
+
+        const double base_floor = std::max(1.0, 0.05 * t1->step_us);
+        double best_sse = 0.5 * sse_aff;
+        bool found_concave = false;
+        double best_b = base, best_lo = row, best_hi = 0.0;
+        std::uint32_t best_k = 0u;
+
+        for (std::size_t idx = 1u; idx + 1u < pts.size(); ++idx)
+        {
+            const double K = pts[idx].first;
+            if (K < 3.0) continue;
+            double b_fit = 0.0, lo_fit = 0.0, hi_fit = 0.0;
+            if (pts.size() == 3u)
+            {
+                // Exact closed form through (x0, y0), (K, y1), (x2, y2).
+                lo_fit = (pts[1].second - pts[0].second) / (K - pts[0].first);
+                b_fit = pts[0].second - lo_fit * pts[0].first;
+                hi_fit = (pts[2].second - pts[1].second) / (pts[2].first - K);
+            }
+            else
+            {
+                std::array<std::array<double, 4>, 3> norm{};
+                for (const auto &[x, y] : pts)
+                {
+                    const double f[3]{1.0, std::min(x, K), std::max(0.0, x - K)};
+                    for (int r = 0; r < 3; ++r)
+                    {
+                        for (int c = 0; c < 3; ++c) norm[r][c] += f[r] * f[c];
+                        norm[r][3] += f[r] * y;
+                    }
+                }
+                if (!solve3x3(norm, b_fit, lo_fit, hi_fit)) continue;
+            }
+            if (!std::isfinite(b_fit) || !std::isfinite(lo_fit) || !std::isfinite(hi_fit)) continue;
+            if (b_fit < base_floor || lo_fit < 1.0 || hi_fit < 1.0 || !(hi_fit < 0.90 * lo_fit)) continue;
+            double sse = 0.0;
+            for (const auto &[x, y] : pts)
+            {
+                const double pred = b_fit + lo_fit * std::min(x, K) + hi_fit * std::max(0.0, x - K);
+                const double err = pred - y;
+                sse += err * err;
+            }
+            if (sse < best_sse)
+            {
+                best_sse = sse;
+                best_b = b_fit;
+                best_lo = lo_fit;
+                best_hi = hi_fit;
+                best_k = static_cast<std::uint32_t>(std::llround(K));
+                found_concave = true;
+            }
+        }
+        if (found_concave && best_k > 0u)
+        {
+            base_out = best_b;
+            row_out = best_lo;
+            knee_out = best_k;
+            row_hi_out = best_hi;
+        }
     };
 
-    double base_us = 1.0, row_us = 1.0, start_us = 0.0, per_us = 1.0;
+    double base_us = 1.0, row_us = 1.0, start_us = 0.0, per_us = 1.0, row_hi_us = 0.0;
+    std::uint32_t knee_rows = 0u;
 
     // Regime 2: Single-seat (no Target2 probe).
     if (!t2)
@@ -391,7 +509,7 @@ namespace detail
         target_pts.emplace_back(2.0, t2->step_us);
 
     std::sort(target_pts.begin(), target_pts.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-    fitTarget(target_pts, base_us, row_us);
+    fitTarget(target_pts, base_us, row_us, knee_rows, row_hi_us);
 
     // Fit drafter affine parameters (start_us, per_us) over D in [1 .. w_draft].
     if (!g.block_drafts && ((td && dd && dd->probe.seats >= 2u && td->probe.seats == dd->probe.seats) ||
@@ -447,7 +565,9 @@ namespace detail
     else if (d2 && maxDraftBatch(g) >= 2u)
     {
         // Seats == 2..3 with batched drafter: interpolate target(4) cleanly from fitted target curve.
-        const double target_4 = base_us + 4.0 * row_us;
+        const double target_4 = (knee_rows > 0u && 4.0 > static_cast<double>(knee_rows))
+            ? (base_us + static_cast<double>(knee_rows) * row_us + (4.0 - static_cast<double>(knee_rows)) * row_hi_us)
+            : (base_us + 4.0 * row_us);
         const double draft_2 = std::max(draft_1, d2->step_us - target_4);
         const double slope = draft_2 - draft_1;
         if (slope <= 0.0)
@@ -473,11 +593,24 @@ namespace detail
         per_us = std::max(1.0, draft_1);
     }
 
+    const std::uint32_t row_lo_clamped = detail::clampUs(row_us, 1u);
+    std::uint32_t out_knee = 0u, out_row_hi = 0u;
+    if (knee_rows > 0u)
+    {
+        const std::uint32_t hi_clamped = detail::clampUs(row_hi_us, 1u);
+        if (hi_clamped < row_lo_clamped)
+        {
+            out_knee = knee_rows;
+            out_row_hi = hi_clamped;
+        }
+    }
     StepCostLedger out{
         detail::clampUs(base_us, 1u),
-        detail::clampUs(row_us, 1u),
+        row_lo_clamped,
         detail::clampUs(start_us, 0u),
-        detail::clampUs(per_us, 0u)
+        detail::clampUs(per_us, 0u),
+        out_knee,
+        out_row_hi
     };
     if (out.draft_start_us == 0u && out.draft_per_us == 0u)
         out.draft_per_us = 1u;

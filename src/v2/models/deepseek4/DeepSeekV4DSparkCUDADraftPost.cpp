@@ -12,6 +12,7 @@
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4InlineSum.h"
 #include "interfaces/IWorkspaceConsumer.h"
+#include "kernels/common/ServingStepRules.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -90,7 +91,9 @@ struct Scratch
 /** @return Serial numerical scratch plus the ordinary IMMA directory geometry. */
 Scratch scratchFor(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool splitExperts = false, int requests = 1)
 {
-    require(layer < m.stages() && requests > 0 && requests <= 8, "foreign draft layer or request count");
+    require(layer < m.stages() && requests > 0 &&
+        requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(m.blockSize()))),
+        "foreign draft layer or request count");
     const auto &g = m.block();
     const std::array reductions{g.outputWidth, m.hidden(), m.hidden(), g.sharedWidth};
     int dense = 0;
@@ -378,7 +381,8 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftPost::makeStage(std::shared_ptr<co
     BufferArena &arena, std::size_t layer, std::optional<InlineSum> routedSum, int requests)
 {
 #ifdef HAVE_CUDA
-    require(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 && requests <= 8,
+    require(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 &&
+        requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(owner->manifest().blockSize()))),
         "requires original prepared layer, request count and allocated arena");
     const auto native = owner->target_->nativeContextPreparation();
     require(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "foreign PMA");
