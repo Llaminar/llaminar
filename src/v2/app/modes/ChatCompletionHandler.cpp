@@ -504,20 +504,28 @@ namespace llaminar2
         struct AnswerTokens
         {
             std::optional<int32_t> reasoning_close; ///< "</think>"
-            std::optional<int32_t> tool_tag;        ///< "｜DSML｜", a part of every tool tag.
+            std::optional<int32_t> tool_tag;        ///< "｜DSML｜", a part of every tool tag. Empty when no call may be read.
 
-            /** @throws std::runtime_error When the vocabulary spells one of them with several tokens. */
-            static AnswerTokens of(const ITokenizer &tokenizer)
+            /**
+             * @param tool_format Grammar of this request, NONE when it may not call.
+             * @throws std::runtime_error When the vocabulary spells one of them with several tokens, or when @p tool_format belongs to
+             *         another model. Reading the tags by their spelling instead would run a section that the model only quotes.
+             */
+            static AnswerTokens of(const ITokenizer &tokenizer, ToolCallFormat tool_format)
             {
                 if (!tokenizer.hasChatTemplate() || tokenizer.getChatTemplate().type() != ChatTemplateType::DEEPSEEK_V41)
                     return {};
+                const bool tools = tool_format != ToolCallFormat::NONE;
+                if (tools && tool_format != ToolCallFormat::DEEPSEEK_V41_DSML)
+                    throw std::runtime_error(std::string("The DeepSeek-V4.1 chat format needs its own tool format, not ") + toolCallFormatName(tool_format));
                 const auto token = [&](const char *spelling) {
                     const auto tokens = tokenizer.encode(spelling, /*add_bos=*/false, /*add_eos=*/false);
                     if (tokens.size() != 1)
                         throw std::runtime_error(std::string("The vocabulary has no token ") + spelling + ", which structures the answers of this model");
                     return tokens.front();
                 };
-                return {.reasoning_close = token(deepseek41::kThinkEnd), .tool_tag = token(deepseek41::kDsmlToken)};
+                return {.reasoning_close = token(deepseek41::kThinkEnd),
+                        .tool_tag = tools ? std::optional(token(deepseek41::kDsmlToken)) : std::nullopt};
             }
         };
 
@@ -1817,6 +1825,8 @@ namespace llaminar2
             observation.fail(response.http_status);
             return response;
         }
+        // Before any work: a model whose formats do not fit together is refused the same way on both paths.
+        const auto answer_tokens = AnswerTokens::of(tokenizer_, toolCallParsingEnabled(request) ? metadata_.tool_call_format : ToolCallFormat::NONE);
         // A lane owns the generation state of one attempt and retires it.
         auto lane = lane_factory_();
         ChatCompletionRequest active_request = request;
@@ -1840,7 +1850,6 @@ namespace llaminar2
             tool_format != ToolCallFormat::NONE &&
             request.token_output != CompletionTokenOutput::TextAndIds;
 
-        const auto answer_tokens = AnswerTokens::of(tokenizer_);
         std::string thinking_start_tag;
         std::string thinking_end_tag;
         if (thinkingEnabled(request) && tokenizer_.hasChatTemplate())
@@ -2282,6 +2291,8 @@ namespace llaminar2
             observation.fail(response.http_status);
             return response;
         }
+        // Before any work: a model whose formats do not fit together is refused the same way on both paths.
+        const auto answer_tokens = AnswerTokens::of(tokenizer_, toolCallParsingEnabled(request) ? metadata_.tool_call_format : ToolCallFormat::NONE);
         // A lane owns the generation state of one attempt and retires it.
         auto lane = lane_factory_();
         ChatCompletionRequest active_request = request;
@@ -2344,7 +2355,6 @@ namespace llaminar2
         }
 
         // Resolve thinking framing & stop-thinking tokens once for the request
-        const auto answer_tokens = AnswerTokens::of(tokenizer_);
         bool use_think_split = thinkingEnabled(request) && tokenizer_.hasChatTemplate();
         std::string thinking_start_tag;
         std::string thinking_end_tag;
@@ -2427,7 +2437,7 @@ namespace llaminar2
                     thinking_start_tag);
             }
             StreamingToolCallSplitter tool_splitter(tool_format, admitted_tools,
-                has_tools && answer_tokens.tool_tag ? ToolTagRecognition::Token : ToolTagRecognition::Spelling);
+                answer_tokens.tool_tag ? ToolTagRecognition::Token : ToolTagRecognition::Spelling);
             StreamingUtf8Text utf8_text;
 
             int attempt_completion_tokens = 0;

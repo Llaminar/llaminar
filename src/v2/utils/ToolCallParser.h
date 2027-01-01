@@ -47,6 +47,7 @@ namespace llaminar2
      * @param tag_tokens For DeepSeek-V4.1, the ascending offsets in @p text where the model wrote the token "｜DSML｜".
      *        Every other spelling of it is then text. Without them every spelling is a tag.
      * @return ToolCallParseResult with content and extracted tool_calls
+     * @throws std::invalid_argument When @p tag_tokens do not ascend, overlap or name another text.
      */
     ToolCallParseResult parseToolCalls(const std::string &text, ToolCallFormat format,
                                      const nlohmann::json &tools = nlohmann::json::array(),

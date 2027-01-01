@@ -57,7 +57,8 @@ namespace llaminar2::deepseek41
      *        message, "tools".
      * @param policy Resolved mode and effort.
      * @param add_generation_prompt Open the answer behind a final user or later system message.
-     * @throws std::invalid_argument For input that the official encoder rejects, and for integers beyond 64 bits.
+     * @throws std::invalid_argument For input that the official encoder rejects, for integers beyond 64 bits, and for a function name or an
+     *         argument key that contains "\">", because no parser can read it back.
      */
     RenderedPrompt encodeChatMessages(const nlohmann::ordered_json &messages, ChatPromptPolicy policy, bool add_generation_prompt = true);
 

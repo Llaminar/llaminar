@@ -171,11 +171,16 @@ TEST(DeepSeekV41BufferLayout, OnlyAGPUArenaHoldsTheExchange)
 /** @brief Times and route counts of the grids take memory only while LLAMINAR_DEEPSEEK41_GRID_RECORDS asks for them. */
 TEST(DeepSeekV41BufferLayout, GridRecordsCostNothingWhenTheyAreOff)
 {
-    const auto words = [](bool records) {
-        mutableDebugEnv().runtime_debug.deepseek41_grid_records = records;
+    struct Restore
+    {
+        bool &value = mutableDebugEnv().runtime_debug.deepseek41_grid_records;
+        const bool earlier = value;
+        ~Restore() { value = earlier; }
+    } records_switch;
+    const auto words = [&](bool records) {
+        records_switch.value = records;
         GraphResolverConfig resolver;
         applyDeepSeekV41BufferGeometry(resolver, release(), 512, 4096, DeepSeekV41ArenaProgram::GPUGrids);
-        mutableDebugEnv().runtime_debug.deepseek41_grid_records = false;
         return resolver.custom_formulas.at("dsv41_chunk_word_count");
     };
     EXPECT_EQ(words(false), DeepSeekV41ChunkWords::kWords);

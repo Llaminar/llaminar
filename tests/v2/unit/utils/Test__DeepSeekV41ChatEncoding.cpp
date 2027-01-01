@@ -226,7 +226,16 @@ TEST(Test__DeepSeekV41ChatEncoding, RejectedInvokesNameTheirMistake)
     EXPECT_EQ(error(invoke("f", param("n", "-9223372036854775809", "false"))), "f: parameter value contains an integer outside exact 64-bit JSON range");
     EXPECT_EQ(error(invoke("f", "<｜DSML｜ parameter name=\"k\" string=\"true\">v\n")), "f: a parameter is not closed (missing '</｜DSML｜ parameter>')");
     EXPECT_EQ(error("<｜DSML｜ invoke name=\"f\">\n" + param("k", "v", "true")), "f: the invoke is not closed (missing '</｜DSML｜ invoke>')");
-    EXPECT_EQ(error(invoke("a::b::c")), "b::c: a function name holds at most one namespace, as in 'space::name'");
+    for (const char *name : {"a::b::c", "::search", "web::"})
+        EXPECT_NE(error(invoke(name)).find("a function is named 'name' or 'space::name', without empty parts"), std::string::npos) << name;
+    // The text ends inside the tag that closes the section.
+    const std::string open_invoke = "\n\n" + kOpen + "<｜DSML｜ invoke name=\"f\">\n" + param("k", "v", "true");
+    for (std::size_t length = 1; length < kClose.size(); ++length)
+    {
+        const auto cut = parse(open_invoke + kClose.substr(0, length));
+        ASSERT_EQ(cut.malformed_tool_calls.size(), 1u);
+        EXPECT_EQ(cut.malformed_tool_calls[0].error, "the invoke is not closed (missing '</｜DSML｜ invoke>')") << kClose.substr(0, length);
+    }
     EXPECT_NE(error("<｜DSML｜ invoke>\n</｜DSML｜ invoke>\n").find("an invoke must start with"), std::string::npos);
 
     const auto bad = invoke("g", param("n", "three", "false"));
@@ -380,4 +389,102 @@ TEST(Test__DeepSeekV41ChatEncoding, OnlyTagsWithTheirTokenAreTags)
     EXPECT_EQ(parsed("Written." + quoted + open + "x" + quoted + "\n" + close),
               "content: Written." + quoted + "\ncall: [] write_file " + pythonJsonDumps(value));
     EXPECT_THROW((void)StreamingToolCallSplitter(ToolCallFormat::DEEPSEEK_V4_DSML, {}, ToolTagRecognition::Token), std::logic_error);
+}
+
+/** @test An invoke that is not closed does not hide in the name of the next one: neither runs, and the text of both stays together. */
+TEST(Test__DeepSeekV41ChatEncoding, UnclosedInvokeDoesNotSwallowTheNextOne)
+{
+    const std::string open = "<｜DSML｜ invoke name=\"f\">\n";
+    for (const auto &both : {open + invoke("g"), open + invoke("g", param("k", "v", "true")), "<｜DSML｜ invoke name=\"f\">\nsome text\">\n" + param("k", "v", "true") + "</｜DSML｜ invoke>\n"})
+    {
+        SCOPED_TRACE(both);
+        auto result = parse(section(both));
+        EXPECT_TRUE(result.tool_calls.empty()) << summary(result);
+        EXPECT_EQ(result.content, section(both));
+        result = parse(section(both + invoke("h")));
+        ASSERT_EQ(result.tool_calls.size(), 1u) << summary(result);
+        EXPECT_EQ(result.tool_calls[0].name, "h");
+        EXPECT_EQ(result.content, both.substr(0, both.size() - 1));
+    }
+}
+
+/** @test A missing or wrong string attribute is not replaced by a text in the value. Behind a correct head the value may hold such a text. */
+TEST(Test__DeepSeekV41ChatEncoding, StringAttributeIsNotFoundInTheValue)
+{
+    for (const std::string inner : {"\" string=\"true\">", "\" string=\"false\">"})
+    {
+        const auto value = "1" + inner + "2";
+        for (const std::string attribute : {"", " string=\"yes\""})
+        {
+            const auto body = invoke("f", "<｜DSML｜ parameter name=\"k\"" + attribute + ">" + value + "</｜DSML｜ parameter>\n");
+            const auto result = parse(section(body));
+            EXPECT_TRUE(result.tool_calls.empty()) << summary(result);
+            ASSERT_EQ(result.malformed_tool_calls.size(), 1u);
+            EXPECT_NE(result.malformed_tool_calls[0].error.find("a parameter must start with"), std::string::npos) << result.malformed_tool_calls[0].error;
+        }
+        const auto result = parse(section(invoke("f", param("k", value, "true"))));
+        ASSERT_EQ(result.tool_calls.size(), 1u);
+        EXPECT_EQ(nlohmann::json::parse(result.tool_calls[0].arguments), (nlohmann::json{{"k", value}}));
+    }
+}
+
+/** @test A key or a name that the tag cannot carry is refused when rendering. Every other odd key is read back. */
+TEST(Test__DeepSeekV41ChatEncoding, NamesThatATagCannotCarryAreRefused)
+{
+    const auto rendered = [](const std::string &name, const std::string &key) {
+        return deepseek41::encodeChatMessages(ojson::array({{{"role", "assistant"}, {"content", ""}, {"tool_calls", {{{"function", {{"name", name}, {"arguments", {{key, "v"}}}}}}}}}}), {.thinking = false}).text;
+    };
+    for (const std::string key : {"a\">b", "\">", "a\" string=\"true\">"}) EXPECT_THROW((void)rendered("f", key), std::invalid_argument) << key;
+    EXPECT_THROW((void)rendered("f\">", "k"), std::invalid_argument);
+    for (const std::string key : {"a\"b", "a\"", "a>b", "a\" string=\"b", "", "<｜DSML｜"})
+    {
+        const auto text = rendered("f", key);
+        const auto begin = text.find("\n\n<");
+        const auto result = parse(text.substr(begin, text.size() - begin - kEos.size()));
+        ASSERT_EQ(result.tool_calls.size(), 1u) << key;
+        EXPECT_EQ(nlohmann::json::parse(result.tool_calls[0].arguments), (nlohmann::json{{key, "v"}}));
+    }
+}
+
+/** @test An empty namespace is none, in a tool and in a call; an empty part beside "::" is an error. */
+TEST(Test__DeepSeekV41ChatEncoding, EmptyNamespaces)
+{
+    const auto called = [](ojson call) {
+        const auto text = deepseek41::encodeChatMessages(ojson::array({{{"role", "assistant"}, {"content", ""}, {"tool_calls", ojson::array({std::move(call)})}}}), {.thinking = false}).text;
+        const auto begin = text.find("invoke name=\"") + 13;
+        return text.substr(begin, text.find('"', begin) - begin);
+    };
+    const auto declared = [](ojson tool) {
+        auto messages = ojson::array();
+        deepseek41::attachRequestTools(messages, ojson::array({std::move(tool)}));
+        const auto text = deepseek41::encodeChatMessages(messages, {.thinking = false}).text;
+        const auto begin = text.find("Schemas\n\n") + 9;
+        return text.substr(begin, text.find("\n\n", begin) - begin);
+    };
+    for (const auto &empty : {ojson(""), ojson{{"name", ""}}, ojson{{"name", ""}, {"description", "d"}}, ojson(nullptr)})
+    {
+        SCOPED_TRACE(empty.dump());
+        EXPECT_EQ(called({{"namespace", empty}, {"function", {{"name", "f"}}}}), "f");
+        EXPECT_EQ(called({{"namespace", empty}, {"function", {{"name", "f"}, {"namespace", "web"}}}}), "web::f");
+        EXPECT_EQ(called({{"namespace", empty}, {"function", {{"name", "web::f"}}}}), "web::f");
+        EXPECT_EQ(declared({{"namespace", empty}, {"function", {{"name", "f"}}}}), "{\"name\": \"f\"}");
+        EXPECT_EQ(declared({{"namespace", empty}, {"function", {{"name", "f"}, {"namespace", "web"}}}}), "{\"name\": \"web::f\"}");
+    }
+    for (const char *name : {"web::", "::search", "::"})
+    {
+        EXPECT_THROW((void)called({{"function", {{"name", name}}}}), std::invalid_argument) << name;
+        EXPECT_THROW((void)declared({{"function", {{"name", name}}}}), std::invalid_argument) << name;
+    }
+}
+
+/** @test Places of tag tokens that do not ascend, overlap, leave the text or hold another text are an error, not a wrong cut. */
+TEST(Test__DeepSeekV41ChatEncoding, TagTokenPlacesMustFitTheText)
+{
+    const std::string dsml = "｜DSML｜", text = "ab" + dsml + "cd" + dsml;
+    const auto parse_at = [&](std::vector<std::size_t> places) { return parseToolCalls(text, ToolCallFormat::DEEPSEEK_V41_DSML, nlohmann::json::array(), places).content; };
+    const std::size_t first = 2, second = 4 + dsml.size();
+    EXPECT_EQ(parse_at({first, second}), text);
+    EXPECT_EQ(parse_at({}), text);
+    for (const auto &wrong : std::vector<std::vector<std::size_t>>{{second, first}, {first, first}, {first, first + 1}, {second + 1}, {text.size()}, {text.size() + 1}, {std::string::npos}, {0}})
+        EXPECT_THROW((void)parse_at(wrong), std::invalid_argument) << wrong.front();
 }

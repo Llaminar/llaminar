@@ -76,7 +76,19 @@ protected:
         ON_CALL(tokenizer_, encode("｜DSML｜", false, false)).WillByDefault(Return(std::vector<int>{kDsml}));
         std::string error;
         ASSERT_TRUE(driver_.start(error)) << error;
+        attach();
+    }
+
+    /** @brief The handler reads the properties of the model when the session is attached. */
+    void attach()
+    {
         handler_.setGenerationLaneFactory([this] { return driver_.makeLane(); }, [this](const std::function<void(IOrchestrationRunner &)> &access) { driver_.call(access); });
+    }
+
+    void useToolFormat(ToolCallFormat format)
+    {
+        ON_CALL(runner_, getToolCallFormat()).WillByDefault(Return(format));
+        attach();
     }
 
     /** @brief Write every tag of a complete section with its token, as the model does, and leave what its values hold as text. */
@@ -375,4 +387,37 @@ TEST_F(DeepSeekV41ChatServer, EffortAndRefusals)
     answer = ask(body, false);
     EXPECT_EQ(answer.status, 400);
     EXPECT_NE(answer.error.find("unknown role 'critic'"), std::string::npos) << answer.error;
+}
+
+/** @test A model without a tool format answers in text on both paths, also when it writes the token of a tag. */
+TEST_F(DeepSeekV41ChatServer, NoToolFormatLeavesTheTagsInTheText)
+{
+    useToolFormat(ToolCallFormat::NONE);
+    const auto text = "a" + call("search", "query", "x", "true");
+    for (const bool stream : {false, true})
+        for (const bool thinking : {false, true})
+        {
+            SCOPED_TRACE(stream);
+            modelWrites({{thinking ? std::optional<std::string>("r") : std::nullopt, withTokens(text)}});
+            const auto answer = ask(request(thinking), stream);
+            ASSERT_EQ(answer.status, 200) << answer.error;
+            EXPECT_EQ(answer.finish, "stop");
+            EXPECT_EQ(answer.message["content"], text);
+            EXPECT_FALSE(answer.message.contains("tool_calls"));
+        }
+}
+
+/** @test The V4.1 chat format with the tool format of another model is an error before anything is generated, and the same one on both paths. */
+TEST_F(DeepSeekV41ChatServer, ForeignToolFormatIsAnErrorOnBothPaths)
+{
+    useToolFormat(ToolCallFormat::HERMES_2_PRO);
+    EXPECT_CALL(runner_, prefill(_)).Times(0);
+    for (const bool stream : {false, true})
+    {
+        SCOPED_TRACE(stream);
+        modelWrites({{"r", "ok"}});
+        const auto answer = ask(request(), stream);
+        EXPECT_EQ(answer.status, 500);
+        EXPECT_NE(answer.error.find("DeepSeek-V4.1 chat format needs its own tool format, not Hermes 2 Pro"), std::string::npos) << answer.error;
+    }
 }

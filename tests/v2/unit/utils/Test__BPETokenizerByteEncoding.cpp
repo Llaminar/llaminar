@@ -303,4 +303,18 @@ namespace
         foreign->setChatTemplate(ChatTemplate::create(ChatTemplateType::DEEPSEEK_V41));
         EXPECT_THROW((void)foreign->encodeChat({{"user", "a"}}, options), std::runtime_error);
     }
+
+    TEST(BPETokenizer, ListedControlTokensMustFitThePrompt)
+    {
+        const auto tokenizer = BPETokenizer::create(metadata("qwen35"));
+        ASSERT_NE(tokenizer, nullptr);
+        const std::string text = "a<think>b</think>";
+        using Places = std::vector<RenderedPrompt::Control>;
+        const auto encode = [&](Places places) { return tokenizer->encodePrompt({.text = text, .control = std::move(places)}); };
+        const auto ids = encode({{1, 7}, {9, 8}});
+        EXPECT_EQ(tokenizer->decode(ids, false), text);
+        EXPECT_EQ(ids.back(), 1003);
+        for (const auto &wrong : std::vector<Places>{{{9, 8}, {1, 7}}, {{1, 7}, {1, 7}}, {{1, 7}, {7, 3}}, {{9, 9}}, {{18, 0}}, {{1, 0}}, {{9, std::string::npos}}, {{std::string::npos, 8}}})
+            EXPECT_THROW((void)encode(wrong), std::invalid_argument) << wrong.front().begin;
+    }
 }

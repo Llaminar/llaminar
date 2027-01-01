@@ -93,12 +93,26 @@ namespace llaminar2::deepseek41
             return member != object.end() && member->is_string() ? member->get<std::string>() : std::string{};
         }
 
+        /** @return The namespace member of a tool, a call or their function, or null when it is absent or has an empty name. */
+        const ojson *namespaceOf(const ojson &object)
+        {
+            const auto member = object.find("namespace");
+            if (member == object.end() || member->is_null()) return nullptr;
+            return (member->is_object() ? member->at("name") : *member).get<std::string>().empty() ? nullptr : &*member;
+        }
+
+        /** @brief Refuse a name that the head of a tag cannot carry, because it holds the end of one. The parser does not read it back. */
+        const std::string &tagName(const std::string &name)
+        {
+            if (name.find("\">") != std::string::npos) reject("the name '" + name + "' of a function or an argument contains '\">', which ends a tag");
+            return name;
+        }
+
         /** @brief _tool_name_for_encoding: "space::name" from a name that may be qualified and a separate namespace. */
         std::string qualifiedName(const std::string &name, const ojson *name_space)
         {
-            if (name_space && name_space->is_object()) name_space = &name_space->at("name");
             std::optional<std::string> space;
-            if (name_space && !name_space->is_null()) space = name_space->get<std::string>();
+            if (name_space) space = (name_space->is_object() ? name_space->at("name") : *name_space).get<std::string>();
             std::string bare = name;
             if (const auto separator = name.find("::"); separator != std::string::npos)
             {
@@ -107,14 +121,9 @@ namespace llaminar2::deepseek41
                 space = prefix;
                 bare = name.substr(separator + 2);
             }
+            if (bare.empty() || (space && space->empty())) reject("tool name '" + name + "' has an empty part; use 'name' or 'space::name'");
             if (bare.find("::") != std::string::npos || (space && space->find("::") != std::string::npos)) reject("tool name '" + name + "' has more than one namespace");
             return space ? *space + "::" + bare : bare;
-        }
-
-        const ojson *memberOf(const ojson &object, const char *key)
-        {
-            const auto member = object.find(key);
-            return member == object.end() || member->is_null() ? nullptr : &*member;
         }
 
         /** @brief tools_from_openai_format for one tool. Keys keep their order; a replaced value keeps its place. */
@@ -122,8 +131,8 @@ namespace llaminar2::deepseek41
         {
             if (!tool.is_object() || !tool.contains("function") || !tool["function"].is_object()) reject("tools must have the OpenAI form {\"function\": ...}");
             auto function = tool["function"];
-            const auto *const outer = memberOf(tool, "namespace");
-            const auto *const inner = outer ? outer : memberOf(tool["function"], "namespace");
+            const auto *const outer = namespaceOf(tool);
+            const auto *const inner = outer ? outer : namespaceOf(tool["function"]);
             function["name"] = qualifiedName(function.at("name").get<std::string>(), inner);
             function.erase("namespace");
             if (inner && inner->is_object())
@@ -180,16 +189,16 @@ namespace llaminar2::deepseek41
                 if (!call.is_object() || !call.contains("function") || !call["function"].is_object() || textOf(call["function"], "name").empty())
                     reject("assistant tool_calls need function.name");
                 const auto &function = call["function"];
-                const auto *const outer = memberOf(call, "namespace");
+                const auto *const outer = namespaceOf(call);
                 appendTemplate(out, "\n<{D} invoke name=\"");
-                out.append(qualifiedName(textOf(function, "name"), outer ? outer : memberOf(function, "namespace")) + "\">\n");
+                out.append(tagName(qualifiedName(textOf(function, "name"), outer ? outer : namespaceOf(function))) + "\">\n");
                 bool first = true;
                 const auto arguments = argumentsOf(function);
                 for (const auto &[key, value] : arguments.items())
                 {
                     appendTemplate(out, first ? "<{D} parameter name=\"" : "\n<{D} parameter name=\"");
                     first = false;
-                    appendAssistant(out, key);
+                    appendAssistant(out, tagName(key));
                     out.append(value.is_string() ? "\" string=\"true\">" : "\" string=\"false\">");
                     appendAssistant(out, value.is_string() ? value.get<std::string>() : pythonJsonDumps(value));
                     appendTemplate(out, "</{D} parameter>");

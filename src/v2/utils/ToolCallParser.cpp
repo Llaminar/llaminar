@@ -838,6 +838,9 @@ namespace llaminar2
     // - Parameters are read one after the other, so a value may contain every tag but the one that closes it.
     // - A missing string attribute, a repeated name, text between parameters, a value that is not JSON where
     //   string="false" says so, and a missing close tag reject the invoke, as the official parser does.
+    // - Stricter than the official parser: a function name or a key that holds "\">" rejects the invoke. Its patterns
+    //   take the shortest name that fits, so an invoke that is not closed would lend its name to the next one, and a
+    //   head without its attribute would find one in the value: another function or a cut value would then run.
     // - Arguments keep the spelling of the model's JSON values. Blank text between tags is free.
     // - The section ends at "</｜DSML｜ calls>"; nothing behind it is a call.
     // - "space::name" calls the function of a tool that was declared with a namespace.
@@ -1123,11 +1126,17 @@ namespace llaminar2
             if (!head.starts_with(kNameHead) || head.size() <= kNameHead.size() + kHeadEnd.size() || !head.ends_with(kHeadEnd))
                 return reject(at, "an invoke must start with '" + d.invoke_prefix + "function\">'");
             invoke.name = head.substr(kNameHead.size(), head.size() - kNameHead.size() - kHeadEnd.size());
+            if (const size_t swallowed = invoke.name.find(kHeadEnd); swallowed != std::string::npos)
+            {
+                invoke.name.erase(swallowed);
+                return reject(at, "text or another invoke follows the head of the invoke, which is not closed (missing '" + d.invoke_end + "')");
+            }
             if (const size_t separator = invoke.name.find("::"); separator != std::string::npos)
             {
                 invoke.name_space = invoke.name.substr(0, separator);
                 invoke.name.erase(0, separator + 2);
-                if (invoke.name.empty() || invoke.name.find("::") != std::string::npos) return reject(at, "a function name holds at most one namespace, as in 'space::name'");
+                if (invoke.name_space.empty() || invoke.name.empty() || invoke.name.find("::") != std::string::npos)
+                    return reject(at, "a function is named 'name' or 'space::name', without empty parts");
             }
 
             std::string arguments = "{";
@@ -1148,6 +1157,7 @@ namespace llaminar2
                     value = name_end + kStringHead.size() + (is_string ? 6 : 7);
                     break;
                 }
+                if (body.substr(0, name_end).find(kHeadEnd) != std::string_view::npos) name_end = std::string_view::npos;
                 if (name_end == std::string_view::npos)
                     return reject(at, "a parameter must start with '" + d.param_start + " name=\"key\" string=\"true\">' or string=\"false\"");
                 std::string name(body.substr(kNameHead.size(), name_end - kNameHead.size())), content(body.substr(value));
@@ -1164,7 +1174,8 @@ namespace llaminar2
                 const auto rest = all.substr(at);
                 if (tags.holds(d.param_start, at) || tags.holds(d.invoke_end, at)) continue;
                 const std::string not_closed = "the invoke is not closed (missing '" + d.invoke_end + "')";
-                if (std::string_view(d.param_start).starts_with(rest) || std::string_view(d.invoke_end).starts_with(rest)) return lacks(not_closed);
+                if (std::string_view(d.param_start).starts_with(rest) || std::string_view(d.invoke_end).starts_with(rest) || std::string_view(d.section_end).starts_with(rest))
+                    return lacks(not_closed);
                 return reject(at, tags.holds(d.section_end, at) ? not_closed : "there is text between the parameters of the invoke");
             }
             invoke.state = DsmlInvoke::State::Complete;
@@ -1291,6 +1302,8 @@ namespace llaminar2
         if (tag_tokens)
             for (const size_t token : *tag_tokens)
             {
+                if (token < at || token > text.size() || text.compare(token, kDsml.size(), kDsml) != 0)
+                    throw std::invalid_argument("The places of the tag tokens must ascend without overlap and name a tag token in the text");
                 fold(splitter.process(std::string_view(text).substr(at, token - at)));
                 at = token + kDsml.size();
                 fold(splitter.processTagToken(std::string_view(text).substr(token, kDsml.size())));

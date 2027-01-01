@@ -913,6 +913,8 @@ namespace llaminar2
         };
         for (const auto &control : *prompt.control)
         {
+            if (!control.size || control.begin < at || control.begin > text.size() || control.size > text.size() - control.begin)
+                throw std::invalid_argument("The places of the control tokens must ascend without overlap inside the prompt");
             ordinary(control.begin);
             at = control.begin + control.size;
             const auto spelling = text.substr(control.begin, control.size);
