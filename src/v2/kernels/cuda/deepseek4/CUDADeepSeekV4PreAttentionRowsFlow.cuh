@@ -1050,12 +1050,38 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto busyScorers = [&](unsigned visible) { return min(roles().early - 1u, (visible + kKeysPerTask - 1u) / kKeysPerTask); };
 
         // ---- residual streams, 32 blocks per row (1-wave batched on Wide to read mixer weights ONCE; borrows lentBlocks on CSA !scoring!)
-        const auto stateBlocks = [&] { return RowsSchedule::stateBlocks(roles(), scoring()).count; };
         const auto indexStateRange = [&] {
             const Schedule rs = Schedule::of(flow::again(parked(frame.grid)), indexHeads);
             const unsigned lo = 1u + RowsSchedule::lentBlocks(rs, false);
             const unsigned hi = min(rs.attention, rs.early + Schedule::kRowBlocks);
             return decode_flow::ColumnRange{lo, hi > lo ? (hi - lo) : 0u};
+        };
+        const auto stateRange = [&] {
+            if constexpr (Wide && !Selected && !Block)
+            {
+                if (compressed())
+                {
+                    // Skip the 8 rawRow blocks (b=1..8) on HCA so CompStateMatrices has no rawRow stragglers AND workers=259 >= 256 (1-wave QK+PV)!
+                    const Schedule rs = Schedule::of(flow::again(parked(frame.grid)), indexHeads);
+                    const unsigned lo = 1u + kMaxRows, hi = rs.early + Schedule::kRowBlocks;
+                    if (hi > lo && hi - lo >= 114u) return decode_flow::ColumnRange{lo, hi - lo};
+                }
+            }
+            return RowsSchedule::stateBlocks(roles(), scoring());
+        };
+        const auto stateBlocks = [&] { return stateRange().count; };
+        const auto stateUnit = [&] {
+            if constexpr (Wide && !Selected && !Block)
+            {
+                if (compressed())
+                {
+                    const auto rng = stateRange();
+                    const unsigned bb = b(), ear = roles().early;
+                    if (bb < rng.first || bb >= rng.first + rng.count) return RowsSchedule::kNone;
+                    return bb >= ear ? (bb - ear) : ((rng.first + rng.count - ear) + (bb - rng.first));
+                }
+            }
+            return RowsSchedule::stateUnit(roles(), scoring(), b());
         };
         const auto indexStateBlocks = [&] {
             return (Wide && Selected && !scoring() && indexStateRange().count) ? indexStateRange().count : stateBlocks();
@@ -1234,13 +1260,13 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
             }
         }
-        else if (RowsSchedule::stateUnit(roles(), scoring(), b()) != RowsSchedule::kNone)
+        else if (stateUnit() != RowsSchedule::kNone)
         {
             // ---- the matrices without an FP8 form
             if (const RowStateMatrices<Selected> matrices{{args}, scoring()}; matrices.count())
             {
                 __syncthreads();
-                held::planTeams(matrices, teams, RowsSchedule::stateUnit(roles(), scoring(), b()), stateBlocks());
+                held::planTeams(matrices, teams, stateUnit(), stateBlocks());
                 held::preloadTeams<8>(matrices, teams);
                 if (b() < roles().early)
                 {
@@ -1254,7 +1280,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
                     [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
                 if constexpr (Wide)
-                    if (!RowsSchedule::stateUnit(roles(), scoring(), b()) && !threadIdx.x) banks[0].discarded[247] = preNowNs();
+                    if (!stateUnit() && !threadIdx.x) banks[0].discarded[247] = preNowNs();
             }
         }
         // ---- query B and the index query. The scores need the index query first. Without scores nobody reads it, and it is not computed.
@@ -1284,8 +1310,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
                 all.common().await(Normalized, rows);
             }
-            rows_panel::projectNarrow(rows, [&](unsigned r) { return table.scratch[r].query; }, matrix.exponents + (number >> 1) * 8u,
-                [&](unsigned r, unsigned column, float y) { (index ? all[r].indexQuery : all[r].query)[64u * number + column] = y; }, panel);
+            if constexpr (Wide)
+                rows_panel::projectNarrow8(rows, [&](unsigned r) { return table.scratch[r].query; }, matrix.exponents + (number >> 1) * 8u,
+                    [&](unsigned r, unsigned column, float y) { (index ? all[r].indexQuery : all[r].query)[64u * number + column] = y; }, panel);
+            else
+                rows_panel::projectNarrow(rows, [&](unsigned r) { return table.scratch[r].query; }, matrix.exponents + (number >> 1) * 8u,
+                    [&](unsigned r, unsigned column, float y) { (index ? all[r].indexQuery : all[r].query)[64u * number + column] = y; }, panel);
             all.common().arrive(index ? IndexQuery : QueryB);
             if constexpr (Wide)
                 if (!holder() && !index && !threadIdx.x) banks[0].discarded[244] = preNowNs();
@@ -1601,7 +1631,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         // three waves of value jobs for six rows. No single job waits for keys or values, and the output panel is not needed before the rows are merged.
         if (b() >= roles().attention)
             if (const unsigned job = b() - roles().firstJob(); job < Jobs::kEnd) doBeside(job); // huge for output blocks in front of the first one
-        const auto busy = [&] { return (Wide && Selected && scoring()) ? decode_flow::ColumnRange{roles().early, 0u} : RowsSchedule::busyBlocks(roles(), compressed(), scoring()); };
+        const auto busy = [&] { return (Wide && Selected && scoring()) ? decode_flow::ColumnRange{roles().early, 0u} : (compressed() && !scoring() ? stateRange() : decode_flow::ColumnRange{roles().early, 0u}); };
         const auto worker = [&] { return RowsSchedule::worker(roles(), busy(), b()); };
         {
             // Entries that rows up to r complete in this forward.

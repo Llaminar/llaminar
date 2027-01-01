@@ -106,10 +106,61 @@ template <int Warps> __device__ __forceinline__ float blockSum(float mine, float
 
 __global__ __launch_bounds__(kLanes, 2) void selectCandidates(SamplerBinding b)
 {
-    __shared__ Rank ranks[kLanes / 32];
+    __shared__ Rank ranks[2][kLanes / 32];
     __shared__ float sums[kLanes / 32];
     const int shard = blockIdx.x, row = blockIdx.y, first = shard * kSampledTokens;
     const Row r = rowOf(b, row);
+    const std::size_t at = static_cast<std::size_t>(row * gridDim.x + shard);
+    if (r.greedy() && !r.s.penalized)
+    {
+        Rank mine = 0u;
+        float held = -FLT_MAX;
+        const float *const base = r.logits + first;
+        if (first + kSampledTokens <= b.vocabulary && ((reinterpret_cast<std::uintptr_t>(base) & 15u) == 0u))
+        {
+            const float4 *const vec = reinterpret_cast<const float4 *>(base);
+#pragma unroll
+            for (int i = 0; i < kItems / 4; ++i)
+            {
+                const int idx = i * kLanes + static_cast<int>(threadIdx.x);
+                const int tok = first + idx * 4;
+                const float4 v = vec[idx];
+                const float vals[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                {
+                    const Rank rk = rankOf(vals[c], tok + c);
+                    if (rk > mine) { mine = rk; held = vals[c]; }
+                }
+            }
+        }
+        else
+        {
+#pragma unroll
+            for (int i = 0; i < kItems; ++i)
+            {
+                const int tok = first + i * kLanes + static_cast<int>(threadIdx.x);
+                if (tok < b.vocabulary)
+                {
+                    const float v = r.logits[tok];
+                    const Rank rk = rankOf(v, tok);
+                    if (rk > mine) { mine = rk; held = v; }
+                }
+            }
+        }
+        const Rank winner = blockBest(mine, ranks[0]);
+        if (winner && winner == mine)
+        {
+            b.scratch.values[at * kSampledCandidates] = held;
+            b.scratch.tokens[at * kSampledCandidates] = tokenOf(winner);
+        }
+        else if (!winner && threadIdx.x == 0)
+        {
+            b.scratch.values[at * kSampledCandidates] = -FLT_MAX;
+            b.scratch.tokens[at * kSampledCandidates] = -1;
+        }
+        return;
+    }
     float value[kItems];
 #pragma unroll
     for (int i = 0; i < kItems; ++i)
@@ -121,34 +172,59 @@ __global__ __launch_bounds__(kLanes, 2) void selectCandidates(SamplerBinding b)
 #pragma unroll
     for (int i = 0; i < kItems; ++i) open |= (first + i * kLanes + static_cast<int>(threadIdx.x) < b.vocabulary ? 1u : 0u) << i;
 
-    const std::size_t at = static_cast<std::size_t>(row * gridDim.x + shard);
+    // Cache each thread's current best remaining item so only the single winning thread rescans on each top-K step.
+    Rank myRank = 0u;
+    int myItem = 0;
+    float myVal = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kItems; ++i)
+    {
+        const Rank rk = open >> i & 1u ? rankOf(value[i], first + i * kLanes + static_cast<int>(threadIdx.x)) : 0u;
+        if (rk > myRank) { myRank = rk; myItem = i; myVal = value[i]; }
+    }
+
     const int wanted = r.candidates();
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
     float best = -FLT_MAX;
     for (int k = 0; k < wanted; ++k)
     {
-        Rank mine = 0u;
-        int item = 0;
-        float held = 0.0f; // value[item]; an index at run time would put the array into private memory.
+        Rank warpMax = myRank;
 #pragma unroll
-        for (int i = 0; i < kItems; ++i)
+        for (int mask = 16; mask; mask >>= 1)
         {
-            const Rank rank = open >> i & 1u ? rankOf(value[i], first + i * kLanes + threadIdx.x) : 0u;
-            if (rank > mine) { mine = rank; item = i; held = value[i]; }
+            const Rank other = __shfl_xor_sync(0xffffffffu, warpMax, mask);
+            if (other > warpMax) warpMax = other;
         }
-        const Rank winner = blockBest(mine, ranks);
-        const bool own = winner && winner == mine;
+        Rank *const slot = ranks[k & 1];
+        if (!lane) slot[warp] = warpMax;
+        __syncthreads();
+        Rank winner = slot[0];
+#pragma unroll
+        for (int w = 1; w < kLanes / 32; ++w) if (slot[w] > winner) winner = slot[w];
+        const bool own = winner && winner == myRank;
+        const float wonVal = myVal;
         if (own)
         {
-            open &= ~(1u << item);
-            b.scratch.values[at * kSampledCandidates + k] = held;
+            open &= ~(1u << myItem);
+            b.scratch.values[at * kSampledCandidates + k] = wonVal;
             b.scratch.tokens[at * kSampledCandidates + k] = tokenOf(winner);
+            myRank = 0u;
+            myItem = 0;
+            myVal = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kItems; ++i)
+            {
+                const Rank rk = open >> i & 1u ? rankOf(value[i], first + i * kLanes + static_cast<int>(threadIdx.x)) : 0u;
+                if (rk > myRank) { myRank = rk; myItem = i; myVal = value[i]; }
+            }
         }
         else if (!winner && threadIdx.x == 0)
         {
             b.scratch.values[at * kSampledCandidates + k] = -FLT_MAX;
             b.scratch.tokens[at * kSampledCandidates + k] = -1;
         }
-        if (k == 0) best = blockSum(own ? held : 0.0f, sums);
+        if (k == 0) best = blockSum(own ? wonVal : 0.0f, sums);
     }
     if (r.greedy() || r.bounded()) return;
     float mass = 0.0f;
@@ -216,7 +292,7 @@ __global__ __launch_bounds__(kDrawLanes, 1) void drawToken(SamplerBinding b, int
 {
     __shared__ float value[kSampledCandidates], scratch[kSampledCandidates], probability[kSampledCandidates], sums[kDrawWarps];
     __shared__ int token[kSampledCandidates], kept[kSampledCandidates];
-    __shared__ Rank ranks[kDrawWarps];
+    __shared__ Rank ranks[2][kDrawWarps];
     __shared__ int found;       // The token, or -1 while it is unknown.
     const int row = blockIdx.x, lane = threadIdx.x;
     const Row r = rowOf(b, row);
@@ -230,7 +306,12 @@ __global__ __launch_bounds__(kDrawLanes, 1) void drawToken(SamplerBinding b, int
     Rank head = lane < shards && names[lane * kSampledCandidates] >= 0
         ? rankOf(lists[lane * kSampledCandidates], names[lane * kSampledCandidates]) : 0u;
     float head_value = lane < shards ? lists[lane * kSampledCandidates] : 0.0f;
-    const Rank first = blockBest(head, ranks);
+    const Rank first = blockBest(head, ranks[0]);
+    if (r.greedy())
+    {
+        if (lane == 0) b.sampled[row] = first ? tokenOf(first) : -1;
+        return;
+    }
     const float best = blockSum(head == first && head ? head_value : 0.0f, sums);
     const bool whole = !r.greedy() && !r.bounded();
     const float all = whole ? blockSum(lane < shards ? b.scratch.mass[base + lane] * r.weight(lists[lane * kSampledCandidates], best) : 0.0f, sums) : 0.0f;
@@ -242,9 +323,22 @@ __global__ __launch_bounds__(kDrawLanes, 1) void drawToken(SamplerBinding b, int
     float cumulative = 0.0f;
     // Without a limit on the number, the merge ends as soon as nucleus and draw are certain.
     const float enough = nucleus ? r.s.top_p * all : threshold * all;
+    const int warpLane = lane & 31, warpId = lane >> 5;
     for (; merged < last; ++merged)
     {
-        const Rank winner = blockBest(head, ranks);
+        Rank warpMax = head;
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1)
+        {
+            const Rank other = __shfl_xor_sync(0xffffffffu, warpMax, mask);
+            if (other > warpMax) warpMax = other;
+        }
+        Rank *const slot = ranks[merged & 1];
+        if (!warpLane) slot[warpId] = warpMax;
+        __syncthreads();
+        Rank winner = slot[0];
+#pragma unroll
+        for (int w = 1; w < kDrawWarps; ++w) if (slot[w] > winner) winner = slot[w];
         if (!winner) break;
         const bool own = winner == head;
         bool ends = false; // The list of this shard ends, but the shard may have more tokens.
@@ -258,10 +352,7 @@ __global__ __launch_bounds__(kDrawLanes, 1) void drawToken(SamplerBinding b, int
             head_value = more ? lists[lane * kSampledCandidates + next] : 0.0f;
             ends = whole && next == wanted;
         }
-        if (own) found = ends;
-        __syncthreads();
-        const bool unknown = found != 0; // Which token comes next.
-        __syncthreads();
+        const bool unknown = __syncthreads_or(own && ends) != 0; // Which token comes next.
         if (whole && !limited)
         {
             cumulative += r.weight(value[merged], best);

@@ -146,17 +146,19 @@ namespace llaminar2::deepseek4::cuda::rows_panel
     {
         if constexpr (Wide8)
         {
-            float (&part)[8][8][16] = *reinterpret_cast<float (*)[8][8][16]>(s.input); // 4,096 B <= 8,192 B s.input
+            float (&part)[2][8][8][16] = *reinterpret_cast<float (*)[2][8][8][16]>(s.input); // 8,192 B == sizeof(s.input): double-buffered -> 1 barrier per 8 rows!
+            static_assert(sizeof(part) <= sizeof(s.input));
 #pragma unroll 1
             for (unsigned first = 0; first < rows; first += 8u)
             {
+                const unsigned buf = (first >> 3) & 1u;
                 {
                     float c0[4], c1[4];
                     multiplyWide8(limbs, first, rows - first, s, c0, c1);
-                    float *const to0 = part[thread() >> 5][thread() & 3u] + (thread() >> 2 & 7u);
+                    float *const to0 = part[buf][thread() >> 5][thread() & 3u] + (thread() >> 2 & 7u);
                     to0[0] = c0[0] + c0[1];
                     to0[8] = c0[2] + c0[3];
-                    float *const to1 = part[thread() >> 5][4u + (thread() & 3u)] + (thread() >> 2 & 7u);
+                    float *const to1 = part[buf][thread() >> 5][4u + (thread() & 3u)] + (thread() >> 2 & 7u);
                     to1[0] = c1[0] + c1[1];
                     to1[8] = c1[2] + c1[3];
                 }
@@ -165,10 +167,9 @@ namespace llaminar2::deepseek4::cuda::rows_panel
                 {
                     float q[4];
 #pragma unroll
-                    for (unsigned j = 0; j < 4; ++j) q[j] = part[2u * j][row][column] + part[2u * j + 1u][row][column];
+                    for (unsigned j = 0; j < 4; ++j) q[j] = part[buf][2u * j][row][column] + part[buf][2u * j + 1u][row][column];
                     publish(first + row, column, ((q[0] + q[1]) + (q[2] + q[3])) * scale(first + row));
                 }
-                __syncthreads();
             }
             return;
         }
@@ -254,6 +255,119 @@ namespace llaminar2::deepseek4::cuda::rows_panel
                 publish(first + (thread() >> 6), thread() & 63u, (own[0] + own[held_panel::kRows]) * held_panel::powerOf(held_panel::exponentOf(max(s.peak[thread() >> 6 << 1], s.peak[(thread() >> 6 << 1) + 1u]))));
             }
             __syncthreads();
+        }
+    }
+
+    /** @return Offset of 16-byte piece @p piece (0..31) of 512-byte half-row @p row (0..15) inside 8 KB s.input (zero bank conflicts). */
+    __device__ __forceinline__ unsigned placeHalf(unsigned row, unsigned piece)
+    {
+        return row * 512u + ((piece & ~7u) | ((piece ^ row) & 7u)) * 16u;
+    }
+
+    /**
+     * @brief 8-row batched K=1024 panel multiply split across 2 K-halves (8 rows x 2 limbs x 512 B == 8 KB s.input).
+     * Warp-local __reduce_max_sync peak (no s.peak barrier), pre-encoded Half-1 limbs in 8 regs, direct register publish
+     * (zero part SMEM round-trip), 0-ULP bitwise identical to projectNarrow().
+     */
+    template <class Input, class Publish>
+    __device__ __forceinline__ void projectNarrow8(unsigned rows, const Input &input, const std::uint8_t *exponents, const Publish &publish, Panel &s)
+    {
+        const unsigned warp = thread() >> 5, lane = thread() & 31u;
+        const float f0 = __uint_as_float(unsigned(exponents[lane >> 3]) << 23);
+        const float f1 = __uint_as_float(unsigned(exponents[4u + (lane >> 3)]) << 23);
+        const unsigned codes = static_cast<unsigned>(__cvta_generic_to_shared(s.code));
+        const unsigned inputs = static_cast<unsigned>(__cvta_generic_to_shared(s.input));
+        const unsigned colGroup = (warp & 3u) * 16u, rowBase = (warp >> 2) * 8u;
+#pragma unroll 1
+        for (unsigned first = 0; first < rows; first += 8u)
+        {
+            const unsigned rLoad = first + (first + warp < rows ? warp : 0u);
+            uint4 a0, b0, a1, b1;
+            unsigned eRow;
+            {
+                const float4 *const base = reinterpret_cast<const float4 *>(input(rLoad));
+                float v0[16], v1[16];
+                unsigned peak = 0u;
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i)
+                {
+                    const float4 x0 = base[4u * lane + i];
+                    v0[4u * i] = x0.x * f0;
+                    v0[4u * i + 1u] = x0.y * f0;
+                    v0[4u * i + 2u] = x0.z * f0;
+                    v0[4u * i + 3u] = x0.w * f0;
+                    const float4 x1 = base[128u + 4u * lane + i];
+                    v1[4u * i] = x1.x * f1;
+                    v1[4u * i + 1u] = x1.y * f1;
+                    v1[4u * i + 2u] = x1.z * f1;
+                    v1[4u * i + 3u] = x1.w * f1;
+                }
+#pragma unroll
+                for (unsigned i = 0; i < 16; ++i)
+                {
+                    peak = max(peak, __float_as_uint(fabsf(v0[i])));
+                    peak = max(peak, __float_as_uint(fabsf(v1[i])));
+                }
+                peak = __reduce_max_sync(0xffffffffu, peak);
+                eRow = held_panel::exponentOf(peak);
+                held_panel::encode(v0, eRow, a0, b0);
+                held_panel::encode(v1, eRow, a1, b1);
+            }
+            if (first) __syncthreads();
+            if (!lane) s.peak[warp] = eRow;
+            *reinterpret_cast<uint4 *>(s.input[0] + placeHalf(2u * warp, lane)) = a0;
+            *reinterpret_cast<uint4 *>(s.input[0] + placeHalf(2u * warp + 1u, lane)) = b0;
+            if (!first) held_panel::awaitAllBut<0>();
+            __syncthreads();
+            float lo0, lo1;
+            {
+                float c[4] = {};
+#pragma unroll 4
+                for (unsigned step = 0; step < 16; ++step)
+                {
+                    const unsigned piece = 2u * step;
+                    unsigned a[4], b[2];
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                                 : "r"(codes + held_panel::place(colGroup + (lane & 15u), piece + (lane >> 4))));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                                 : "=r"(b[0]), "=r"(b[1])
+                                 : "r"(inputs + placeHalf(rowBase + (lane & 7u), piece + ((lane >> 3) & 1u))));
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+                }
+                lo0 = c[0] + c[1];
+                lo1 = c[2] + c[3];
+            }
+            __syncthreads();
+            *reinterpret_cast<uint4 *>(s.input[0] + placeHalf(2u * warp, lane)) = a1;
+            *reinterpret_cast<uint4 *>(s.input[0] + placeHalf(2u * warp + 1u, lane)) = b1;
+            __syncthreads();
+            float c[4] = {};
+#pragma unroll 4
+            for (unsigned step = 0; step < 16; ++step)
+            {
+                const unsigned piece = 2u * step;
+                unsigned a[4], b[2];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                             : "r"(codes + held_panel::place(colGroup + (lane & 15u), 32u + piece + (lane >> 4))));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(b[0]), "=r"(b[1])
+                             : "r"(inputs + placeHalf(rowBase + (lane & 7u), piece + ((lane >> 3) & 1u))));
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+            }
+            const unsigned rowLocal = (warp >> 2) * 4u + (lane & 3u);
+            if (first + rowLocal < rows)
+            {
+                const float scale = held_panel::powerOf(s.peak[rowLocal]);
+                const unsigned col0 = colGroup + (lane >> 2);
+                publish(first + rowLocal, col0, (lo0 + (c[0] + c[1])) * scale);
+                publish(first + rowLocal, col0 + 8u, (lo1 + (c[2] + c[3])) * scale);
+            }
         }
     }
 }
