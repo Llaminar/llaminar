@@ -29,8 +29,10 @@
 #include "loaders/PreparedWeightStore.h"
 #include "loaders/WeightSlicer.h"
 #include "models/qwen/Qwen2Schema.h"
-#include "models/qwen3/Qwen3Schema.h"
 #include "models/qwen35/Qwen35Schema.h"
+#include "models/qwen4exp/Qwen4ExpSchema.h"
+#include "models/deepseek4/DeepSeekV4Schema.h"
+#include "models/nemochonk/NemoChonkSchema.h"
 #include "tensors/Tensors.h"
 #include "backends/ComputeBackend.h"
 #include "backends/BackendManager.h"
@@ -156,9 +158,29 @@ TEST_F(Test__VocabParallelEmbeddingSharding, Qwen2Schema_EmbeddingModeAndDimensi
     EXPECT_EQ(dim, WeightDimensionType::Vocab);
 }
 
-TEST_F(Test__VocabParallelEmbeddingSharding, Qwen3Schema_EmbeddingIsColumnParallel)
+TEST_F(Test__VocabParallelEmbeddingSharding, Qwen4ExpSchema_EmbeddingIsColumnParallel)
 {
-    Qwen3SchemaFactory factory;
+    Qwen4ExpSchemaFactory factory;
+    auto config = factory.getWeightShardingConfig();
+
+    auto [mode, dim] = config.getModeAndDimension("token_embd.weight");
+    EXPECT_EQ(mode, WeightShardingMode::ColumnParallel);
+    EXPECT_EQ(dim, WeightDimensionType::Vocab);
+}
+
+TEST_F(Test__VocabParallelEmbeddingSharding, DeepSeekV4Schema_EmbeddingIsColumnParallel)
+{
+    DeepSeekV4SchemaFactory factory;
+    auto config = factory.getWeightShardingConfig();
+
+    auto [mode, dim] = config.getModeAndDimension("token_embd.weight");
+    EXPECT_EQ(mode, WeightShardingMode::ColumnParallel);
+    EXPECT_EQ(dim, WeightDimensionType::Vocab);
+}
+
+TEST_F(Test__VocabParallelEmbeddingSharding, NemoChonkSchema_EmbeddingIsColumnParallel)
+{
+    NemoChonkSchemaFactory factory;
     auto config = factory.getWeightShardingConfig();
 
     auto [mode, dim] = config.getModeAndDimension("token_embd.weight");
@@ -178,23 +200,33 @@ TEST_F(Test__VocabParallelEmbeddingSharding, Qwen35Schema_EmbeddingIsColumnParal
 
 TEST_F(Test__VocabParallelEmbeddingSharding, AllSchemas_LMHeadMatchesEmbedding)
 {
-    // Both token_embd.weight and output.weight should use Vocab dimension
-    for (const auto &schema_name : {"qwen2", "qwen35", "qwen3"})
+    // Both token_embd.weight and output.weight should use Vocab dimension across active megakernel schemas
+    for (const auto &schema_name : {"qwen4exp", "deepseek4", "nemochonk", "qwen2", "qwen35"})
     {
         WeightShardingConfig config;
-        if (std::string(schema_name) == "qwen2")
+        if (std::string(schema_name) == "qwen4exp")
+        {
+            Qwen4ExpSchemaFactory f;
+            config = f.getWeightShardingConfig();
+        }
+        else if (std::string(schema_name) == "deepseek4")
+        {
+            DeepSeekV4SchemaFactory f;
+            config = f.getWeightShardingConfig();
+        }
+        else if (std::string(schema_name) == "nemochonk")
+        {
+            NemoChonkSchemaFactory f;
+            config = f.getWeightShardingConfig();
+        }
+        else if (std::string(schema_name) == "qwen2")
         {
             Qwen2SchemaFactory f;
             config = f.getWeightShardingConfig();
         }
-        else if (std::string(schema_name) == "qwen35")
-        {
-            Qwen35SchemaFactory f;
-            config = f.getWeightShardingConfig();
-        }
         else
         {
-            Qwen3SchemaFactory f;
+            Qwen35SchemaFactory f;
             config = f.getWeightShardingConfig();
         }
 
@@ -234,9 +266,27 @@ TEST_F(Test__VocabParallelEmbeddingSharding, Qwen35Schema_EmbeddingStageHasRowPa
         << "Embedding stage needs RowParallel annotation for allreduce after lookup";
 }
 
-TEST_F(Test__VocabParallelEmbeddingSharding, Qwen3Schema_EmbeddingStageHasRowParallel)
+TEST_F(Test__VocabParallelEmbeddingSharding, Qwen4ExpSchema_EmbeddingStageHasRowParallel)
 {
-    Qwen3SchemaFactory factory;
+    Qwen4ExpSchemaFactory factory;
+    GraphSchema schema = factory.createSchema();
+
+    EXPECT_EQ(schema.embedding.tp_mode, TPMode::RowParallel)
+        << "Embedding stage needs RowParallel annotation for allreduce after lookup";
+}
+
+TEST_F(Test__VocabParallelEmbeddingSharding, DeepSeekV4Schema_EmbeddingStageHasRowParallel)
+{
+    DeepSeekV4SchemaFactory factory;
+    GraphSchema schema = factory.createSchema();
+
+    EXPECT_EQ(schema.embedding.tp_mode, TPMode::RowParallel)
+        << "Embedding stage needs RowParallel annotation for allreduce after lookup";
+}
+
+TEST_F(Test__VocabParallelEmbeddingSharding, NemoChonkSchema_EmbeddingStageHasRowParallel)
+{
+    NemoChonkSchemaFactory factory;
     GraphSchema schema = factory.createSchema();
 
     EXPECT_EQ(schema.embedding.tp_mode, TPMode::RowParallel)
@@ -680,15 +730,15 @@ TEST_F(Test__VocabParallelEmbeddingSharding, EqualSplit_PrimeVocab_3Way)
 }
 
 // ============================================================================
-// Slicer — Qwen3Schema (inherits Qwen2 sharding behavior)
+// Slicer — Qwen4ExpSchema (inherits Qwen-family sharding behavior)
 // ============================================================================
 
-TEST_F(Test__VocabParallelEmbeddingSharding, Slicer_TokenEmbdSlice_Qwen3Schema)
+TEST_F(Test__VocabParallelEmbeddingSharding, Slicer_TokenEmbdSlice_Qwen4ExpSchema)
 {
     auto tp = std::make_shared<TensorParallelConfig>(
         TensorParallelConfig::equalSplit(2, TEST_HEADS, TEST_KV_HEADS, TEST_D_FF, TEST_VOCAB));
 
-    Qwen3SchemaFactory factory;
+    Qwen4ExpSchemaFactory factory;
     WeightSlicer slicer(makeDimensions(), factory.getWeightShardingConfig(), tp);
 
     auto s0 = slicer.computeSliceForAssignment("token_embd.weight", TEST_VOCAB, tp->forRank(0));

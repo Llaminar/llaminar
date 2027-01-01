@@ -378,38 +378,32 @@ machines, use a trusted network or an authenticated proxy.
 
 Chat requests use the loaded model card's general text sampling recommendations;
 explicit request values take precedence per field. Embedded GGUF identity selects
-the audited Qwen2.5 Instruct, Qwen3, Qwen3.5 dense/MoE, Qwen3.6 dense/MoE and
-Qwen3.8 dense profiles in `src/v2/models/ModelGenerationPolicy.cpp`. Pinned official
+the audited `qwen4exp` (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`), `deepseek4`, and
+`nemochonk` profiles in `src/v2/models/ModelGenerationPolicy.cpp`. Pinned official
 sources and independent numeric expectations live in
 `tests/v2/unit/models/Test__ModelGenerationPolicy.cpp`. Task-specific coding or
 vision presets remain explicit client overrides.
 
-The omitted thinking option uses the model's default. Qwen2.5 Instruct and
-Qwen3.5 0.8B/2B default to non-thinking; the other audited models default to
-thinking. Both `enable_thinking` and `chat_template_kwargs.enable_thinking`
-select the sampling and template mode; conflicting values are rejected.
-Qwen3.8-27B's thinking defaults are temperature 1.0, top-p 0.95, top-k 20 and
-presence penalty 0; non-thinking uses 0.7, 0.8, 20 and 1.5 respectively.
+The omitted thinking option uses the model's default. Both `enable_thinking` and
+`chat_template_kwargs.enable_thinking` select the sampling and template mode;
+conflicting values are rejected.
 
 `repetition_penalty` is a positive finite factor, with 1 meaning neutral. It
 scales logits for tokens in the prompt or generated output before additive
-presence/frequency penalties, which count generated tokens only. Qwen2.5's
-model defaults are 1.1 for 0.5B/1.5B and 1.05 for larger Instruct models.
+presence/frequency penalties, which count generated tokens only.
 Clients can send earlier assistant reasoning in `messages[].reasoning_content`.
-Template policy follows the loaded revision: Qwen3.8 retains its GGUF template,
-including default `xhigh` reasoning and reasoning history across user turns.
-The maintained Qwen3.5/3.6 template applies only to those identified revisions.
-An explicit `--chat-template` selection takes precedence.
+Template policy follows the loaded architecture (`qwen4exp` uses its embedded
+GGUF template, `deepseek4` uses its native encoder, and `nemochonk` uses
+Mistral InstructTokenizerV15). An explicit `--chat-template` selection takes
+precedence.
 
 Head placement is automatic too: CPU tensor-parallel execution splits the
-vocabulary projection across participants. Dense Qwen3.8 27B with a Q6_K head
-and dynamic MTP also uses vocabulary shards on a local pair of RTX 3090 or
-MI50 cards with the measured two- or fifteen-draft graph envelope and a
-replicated sidecar. Qwen Flash Next's native Q8_0 head also uses vocabulary
-shards on four local MI50s with RCCL, equal full-model tensor-parallel shares,
-batch size one, and MTP disabled with no reserved draft capacity. DeepSeek-V4
-uses vocabulary shards on two or more local CUDA cards under the same
-conditions. Other CUDA and ROCm configurations keep a mirrored head.
+vocabulary projection across participants. Qwen Flash Next's native Q8_0 head
+also uses vocabulary shards on four local MI50s with RCCL, equal full-model
+tensor-parallel shares, batch size one, and MTP disabled with no reserved draft
+capacity. DeepSeek-V4 uses vocabulary shards on two or more local CUDA cards
+under the same conditions. Other CUDA and ROCm configurations keep a mirrored
+head.
 For experiments, `--mtp-terminal-head-policy vocabulary-sharded` or
 `--mtp-terminal-head-policy mirrored-full-vocabulary` overrides that choice.
 Similarly, `--mtp-sidecar-dense-policy auto` defaults to `tensor-parallel` on
@@ -451,11 +445,13 @@ answers HTTP 503. N is exact: if the system cannot run N requests at once,
 startup fails instead of serializing. A server on one CPU, and one whose model is
 split among CPU ranks by tensor parallelism, pipeline stages or both, uses
 continuous batching even at `--parallel 1`. So does a server on one CUDA GPU that holds
-the whole model, for Qwen3.5-MoE with or without MTP. Every other runner, including ROCm and
-several GPUs, runs its requests one after another and rejects larger values. `/stats`
-names the mode of the server. Dense Qwen2, Qwen3 and Qwen3.5 models do not start on one
-CUDA GPU at present: their graphs have more kernels per layer than the engine allows, and
-startup says so.
+the whole model (`qwen4exp` with or without MTP) or a CUDA tensor-parallel group
+serving `deepseek4`. Every other runner, including ROCm and single-GPU `nemochonk`,
+runs its requests one after another and rejects larger values. `/stats`
+names the mode of the server. Legacy non-megakernel architectures (`qwen2`,
+`qwen3`, `qwen35`, and `qwen35moe`) are retired; all production GPU serving runs
+on persistent per-layer megakernel architectures (`qwen4exp`, `deepseek4`,
+`nemochonk`).
 
 On a single CPU participant the server keeps the KV cache of all requests in one
 shared paged pool instead of a separate cache per request. This choice follows
@@ -471,14 +467,11 @@ Cached prefixes stay in GPU memory until running requests need it. With
 `--prefix-cache-storage ram` or `tiered` every finished prompt also goes to RAM, and with
 `tiered` from there to disk, where a restarted server finds it. When GPU memory is short,
 the youngest request moves to RAM and returns later. `disk` without RAM is refused there.
-For a hybrid model a prefix is reused where its recurrent state was saved: at the end of an
-earlier prompt, at its last full page, or at 4096 tokens and their doublings. Such a state
-is large (63 MB for Qwen3.5-35B-A3B), and a quarter of the RAM budget holds them, so a
-larger `--prefix-cache-ram-budget-mb` keeps more prompts reusable.
+For a hybrid model (`qwen4exp`) a prefix is reused where its recurrent state was saved: at the end of an
+earlier prompt, at its last full page, or at 4096 tokens and their doublings. A quarter of the RAM
+budget holds saved recurrent states, so a larger `--prefix-cache-ram-budget-mb` keeps more prompts reusable.
 With MTP a request drafts at most 3 tokens before each step there. `--mtp-depth-policy` chooses
-how many for each request by itself, and the smallest depth is 1. A request with DRY drafts none.
-MTP helps most with one or two clients. With many clients at once `--no-mtp` can give more tokens per second:
-Qwen3.6-35B-A3B on an RTX 3090 had 347 with MTP and 426 without it for 8 clients, and 265 and 172 for one.
+how many for each request by itself, and dynamically gates to `k=0` under high concurrency. A request with DRY drafts none.
 `--prefix-cache-block-size` must be a multiple of 16 there. Image prompts are refused, and a request can have 16 stop tokens and 32 DRY
 sequence breakers.
 
@@ -2126,7 +2119,7 @@ norm, fused QKV projection, RoPE, KV-cache append, attention, SwiGLU, residual
 add, LM head projection, all-reduce, all-gather, and pipeline send/receive.
 
 The graph system is model-agnostic. `GraphBuilderRegistry` maps an architecture
-name such as `qwen2` or `qwen3` to an `IGraphBuilder`, while
+name such as `qwen4exp`, `deepseek4`, or `nemochonk` to an `IGraphBuilder`, while
 `SchemaFactoryRegistry` provides the weight sharding and stage schema for that
 architecture. Adding a model means registering a schema and graph builder; the
 orchestration, MPI, memory, and collective layers remain shared.

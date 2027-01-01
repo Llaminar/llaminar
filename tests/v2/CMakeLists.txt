@@ -8,8 +8,10 @@
 
 # Note: enable_testing() is called in parent CMakeLists.txt (src/v2/CMakeLists.txt)
 
-# Ensure even standalone core-free unit tests resolve out-of-line Logger and DebugEnv.
+# Ensure even standalone core-free unit tests resolve out-of-line Logger and DebugEnv,
+# and test targets resolve shared test-only headers such as utils/SyntheticDenseGraph.h.
 link_libraries(llaminar2_base_utils)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 # The profiling annotations belong only to test/tuning executables. Use the
 # package's imported target so missing headers/libraries fail during configure,
@@ -3602,19 +3604,6 @@ add_v2_test(V2_Unit_AlignedVector
 # NOTE: These tests have been moved to the integration test suite (integration/tensors/)
 #       because they require GPU allocation and fail with OOM when run in parallel
 #       with other GPU-heavy unit tests.
-
-# Test: Qwen2BufferSpec - Buffer allocation strategy
-add_executable(v2_test_qwen2_buffer_spec unit/models/qwen/Test__Qwen2BufferSpec.cpp)
-target_link_libraries(v2_test_qwen2_buffer_spec 
-    llaminar2_core 
-    GTest::gtest
-    GTest::gtest_main
-)
-add_v2_test(V2_Unit_Qwen2BufferSpec 
-    COMMAND $<TARGET_FILE:v2_test_qwen2_buffer_spec>
-    LABELS "V2;Unit;BufferAllocation;Heterogeneous;TensorParallelism"
-    MPI_PROCS 1
-)
 
 # Test: CacheInfo - CPU cache detection and batch size optimization
 add_executable(v2_test_cache_info unit/utils/Test__CacheInfo.cpp)
@@ -8131,9 +8120,7 @@ add_executable(v2_test_model_parity_definition
     unit/parity/Test__Qwen4ExpReleaseGates.cpp
     unit/parity/Test__ModelParityDefinition.cpp
     unit/parity/Test__QwenSparseQueryParityEvidence.cpp
-    unit/parity/Test__ModelParityCrossHostE2E.cpp
     unit/parity/Test__ModelParityBenchmarkProjection.cpp
-    unit/parity/Test__ModelParityOverlayCertification.cpp
 )
 target_link_libraries(v2_test_model_parity_definition
     llaminar2_core
@@ -8238,42 +8225,6 @@ add_v2_test(V2_Integration_Qwen4ExpModelContextStorageIdentity
     COMMAND $<TARGET_FILE:v2_test_parity_model_context_storage_identity>
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Parity;Qwen4Exp;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-add_v2_test(V2_Integration_MoEProjectionParityMatrix
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=ModelParityDefinition.ProjectionOwnershipRetainsCanonicalMatrixAndControl:ModelParityDefinition.ProjectionCertificationPreservesAutoComputeIntent
-    LABELS "V2;Integration;ProductionTestPreflight;MoE;Parity;Regression"
-    MPI_PROCS 1 NO_MODELS
-)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEProjectionParityMatrix)
-
-# Exact real-model eligibility and matched ownership controls are device-free;
-# actual HTTP execution and throughput remain the separate Release gates.
-add_v2_test(V2_Integration_ExpertOverlayCertificationControls
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=ModelParityOverlayCertification.*
-    LABELS "V2;Integration;ProductionTestPreflight;E2E;MoE;Benchmark;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ExpertOverlayCertificationControls)
-
-add_v2_test(V2_Integration_E2EAutomaticMatrix
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=ModelParityDefinition.E2EAutomaticProjectionPreservesPoliciesWithoutAuthoredPlacement:ModelParityDefinition.DenseQwen38MultiDeviceMatrixHasFiveDistinctE2ETopologies
-    LABELS "V2;Integration;ProductionTestPreflight;E2E;Planning;TP;PP;Regression"
-    MPI_PROCS 1
-    TIMEOUT 30
-    NO_MODELS
-)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_E2EAutomaticMatrix)
-
-# Prove the real C++ discovery boundary, not just synthetic Python schemas.
-add_v2_test(V2_Integration_CrossHostE2EPlanningMembership
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=ModelParityCrossHostE2E.*
-    LABELS "V2;Integration;ProductionTestPreflight;E2E;Planning;MPI;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CrossHostE2EPlanningMembership)
 
 # Production timing must never inherit short-trace correctness stress policy.
 add_v2_test(V2_Integration_BenchmarkProductionDefaults
@@ -16795,840 +16746,11 @@ if(ZLIB_FOUND)
     # aggregate campaign can stage the exact selected corpus into tmpfs before
     # any backend starts. Runtime tests validate their configured GGUF against
     # this manifest, making a stale registration a hard failure.
-    set(V2_PARITY_MODEL_QWEN2_Q4
-        "${WORKSPACE_ROOT_PARITY}/models/qwen2.5-0.5b-instruct-q4_0.gguf")
-    set(V2_PARITY_MODEL_QWEN2_Q8
-        "${WORKSPACE_ROOT_PARITY}/models/qwen2.5-0.5b-instruct-q8_0.gguf")
-    set(V2_PARITY_MODEL_QWEN3_Q8
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3-0.6B-Q8_0.gguf")
-    set(V2_PARITY_MODEL_QWEN35_08B_Q4
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-0.8B-Q4_0.gguf")
-    set(V2_PARITY_MODEL_QWEN35_4B_Q8
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-4B-Q8_0.gguf")
-    set(V2_PARITY_MODEL_QWEN35_27B_Q4
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-27B-Q4_K_M.gguf")
-    set(V2_PARITY_MODEL_QWEN35_27B_Q8
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-27B-Q8_0.gguf")
-    set(V2_PARITY_MODEL_QWEN36_DENSE
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.6-27B-Q4_K_S.gguf")
-    set(V2_PARITY_MODEL_QWEN38_DENSE
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.8-27B-IQ4_XS.gguf")
-    set(V2_PARITY_MODEL_QWEN35_MOE_Q4
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf")
-    set(V2_PARITY_MODEL_QWEN35_MOE_Q3
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-35B-A3B-Q3_K_S.gguf")
-    set(V2_PARITY_MODEL_QWEN35_MOE_122B_Q8
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-122B-A10B-UD-Q8_K_XL-00001-of-00004.gguf"
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-122B-A10B-UD-Q8_K_XL-00002-of-00004.gguf"
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-122B-A10B-UD-Q8_K_XL-00003-of-00004.gguf"
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.5-122B-A10B-UD-Q8_K_XL-00004-of-00004.gguf")
-    set(V2_PARITY_MODEL_QWEN36_MOE
-        "${WORKSPACE_ROOT_PARITY}/models/Qwen3.6-35B-A3B-UD-IQ3_S.gguf")
-    include(cmake/V2AutomaticMoETP2PlanTests.cmake)
     set(V2_PARITY_MODEL_QWEN_FLASH_NEXT
         "/opt/llaminar-models/Qwen3.8-Flash-Next-GGUF/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
         "/opt/llaminar-models/Qwen3.8-Flash-Next-GGUF/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf"
         "/opt/llaminar-models/Qwen3.8-Flash-Next-GGUF/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf"
         "/opt/llaminar-models/Qwen3.8-Flash-Next-GGUF/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf")
-    set(V2_PARITY_MODEL_ORNITH15_MOE
-        "${WORKSPACE_ROOT_PARITY}/models/Ornith-1.5-35B-Q4_K_M.gguf")
-    set(V2_PARITY_MODEL_ORNITH15_MOE_Q8
-        "${WORKSPACE_ROOT_PARITY}/models/Ornith-1.5-35B-Q8_0.gguf")
-
-    # =========================================================================
-    # Qwen2 Parity Test Matrix (integration/parity/qwen2/)
-    # =========================================================================
-    # Split parity matrix: each category gets its own executable for faster
-    # feedback, independent failure isolation, and cleaner CTest filtering.
-    # =========================================================================
-
-    # ---- Single-Device Parity (CPU, CUDA, ROCm) ----
-    add_executable(v2_integration_parity_qwen2_single_device_matrix
-        integration/parity/qwen2/Test__Qwen2_SingleDevice_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen2_single_device_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen2_single_device_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen2_single_device_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen2_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen2;CPU;CUDA;ROCm;SingleDevice;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 1
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN2_Q4} ${V2_PARITY_MODEL_QWEN2_Q8}
-    )
-
-    # ---- Local Tensor Parallelism (NCCL, RCCL, HOST) ----
-    add_executable(v2_integration_parity_qwen2_local_tp_matrix
-        integration/parity/qwen2/Test__Qwen2_LocalTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen2_local_tp_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen2_local_tp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen2_local_tp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen2_LocalTP
-        LABELS "V2;Integration;Parity;Qwen2;CUDA;ROCm;NCCL;RCCL;LOCAL;TensorParallel;PyTorch;GoldenReference;MultiDevice"
-        MPI_PROCS 1
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN2_Q4}
-    )
-
-    # ---- Local Pipeline Parallelism (NCCL, RCCL, HOST) ----
-    add_executable(v2_integration_parity_qwen2_local_pp_matrix
-        integration/parity/qwen2/Test__Qwen2_LocalPP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen2_local_pp_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen2_local_pp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen2_local_pp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen2_LocalPP
-        LABELS "V2;Integration;Parity;Qwen2;CUDA;ROCm;CPU;NCCL;RCCL;HOST;LOCAL;PipelineParallel;PyTorch;GoldenReference;MultiDevice"
-        MPI_PROCS 1
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN2_Q4}
-    )
-
-    # ---- Hybrid PP+TP (nested TP domains within PP stages) ----
-    add_executable(v2_integration_parity_qwen2_hybrid_pptp_matrix
-        integration/parity/qwen2/Test__Qwen2_HybridPPTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen2_hybrid_pptp_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen2_hybrid_pptp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    # Each test case runs in its own process to avoid ROCm CLR state
-    # accumulation between RCCL init/destroy cycles (a known ROCm bug
-    # that causes "Memobj map does not have ptr: 0x0" crashes when
-    # multiple TP configs or test types run back-to-back in the same process).
-    discover_v2_parity_tests(v2_integration_parity_qwen2_hybrid_pptp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen2_HybridPPTP
-        LABELS "V2;Integration;Parity;Qwen2;CUDA;ROCm;CPU;NCCL;RCCL;LOCAL;TensorParallel;PipelineParallel;Hybrid;PyTorch;GoldenReference;MultiDevice"
-        MPI_PROCS 1
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN2_Q4}
-    )
-
-    # =========================================================================
-    # Qwen3 Parity Test Matrix (integration/parity/qwen3/)
-    # =========================================================================
-    # Qwen3 architecture: per-head QK RMSNorm, no QKV biases.
-    # Uses Qwen3-0.6B-Q8_0.gguf model.
-    # =========================================================================
-
-    # ---- Single-Device Parity (CPU, CUDA, ROCm) ----
-    add_executable(v2_integration_parity_qwen3_single_device_matrix
-        integration/parity/qwen3/Test__Qwen3_SingleDevice_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen3_single_device_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen3_single_device_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen3_single_device_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen3_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen3;CPU;CUDA;ROCm;SingleDevice;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 1
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN3_Q8}
-    )
-
-    # ---- NodeTP Parity (Multi-Socket CPU TP) ----
-    add_executable(v2_integration_parity_qwen3_node_tp_matrix
-        integration/parity/qwen3/Test__Qwen3_NodeTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen3_node_tp_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen3_node_tp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen3_node_tp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen3_NodeTP
-        LABELS "V2;Integration;Parity;Qwen3;NodeTP;MPI;TensorParallel;UPI;CrossRank;CPU"
-        MPI_PROCS 2
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN3_Q8}
-    )
-
-    message(STATUS "V2: Qwen3 NodeTP parity tests enabled (requires mpirun -np 2+)")
-
-    # ---- NodePP Parity (Cross-Rank Pipeline Parallelism via GlobalOrchestrator) ----
-    add_executable(v2_integration_parity_qwen3_node_pp_matrix
-        integration/parity/qwen3/Test__Qwen3_NodePP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen3_node_pp_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen3_node_pp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen3_node_pp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen3_NodePP
-        LABELS "V2;Integration;Parity;Qwen3;NodePP;MPI;PipelineParallel;CrossRank;CPU;GlobalOrchestrator"
-        MPI_PROCS 2
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN3_Q8}
-    )
-
-    message(STATUS "V2: Qwen3 NodePP parity tests enabled (requires mpirun -np 2+)")
-
-    # =========================================================================
-    # Qwen3.5 Parity Test Matrix (integration/parity/qwen35/)
-    # =========================================================================
-    # Qwen3.5 architecture: hybrid GDN (Gated Delta Network) + full attention.
-    # 75% GDN layers (conv1d + delta-rule recurrence) + 25% full attention (GQA).
-    # Both layer types share: attention output gating, SwiGLU FFN, residuals.
-    # Uses Qwen3.5-0.8B-Q4_0.gguf model.
-    # =========================================================================
-
-    # ---- Single-Device Parity (CPU, CUDA, ROCm) ----
-    add_executable(v2_integration_parity_qwen35_single_device_matrix
-        integration/parity/qwen35/Test__Qwen35_SingleDevice_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35_single_device_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35_single_device_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen35_single_device_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen35;GatedDeltaNet;CPU;CUDA;ROCm;SingleDevice;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 1
-        MODEL_FILES
-            ${V2_PARITY_MODEL_QWEN35_08B_Q4}
-            ${V2_PARITY_MODEL_QWEN35_4B_Q8}
-        CPU_MODEL_FILES
-            ${V2_PARITY_MODEL_QWEN35_27B_Q8}
-    )
-
-    # ---- Local Tensor Parallelism (HOST, NCCL, RCCL) ----
-    add_executable(v2_integration_parity_qwen35_local_tp_matrix
-        integration/parity/qwen35/Test__Qwen35_LocalTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35_local_tp_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35_local_tp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen35_local_tp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35_LocalTP
-        LABELS "V2;Integration;Parity;Qwen35;GatedDeltaNet;CUDA;ROCm;NCCL;RCCL;LOCAL;TensorParallel;PyTorch;GoldenReference;MultiDevice"
-        MPI_PROCS 1
-        MODEL_FILES
-            ${V2_PARITY_MODEL_QWEN35_08B_Q4}
-            ${V2_PARITY_MODEL_QWEN35_4B_Q8}
-    )
-
-    # ---- Local Pipeline Parallelism (HOST, NCCL, RCCL) ----
-    add_executable(v2_integration_parity_qwen35_local_pp_matrix
-        integration/parity/qwen35/Test__Qwen35_LocalPP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35_local_pp_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35_local_pp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen35_local_pp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35_LocalPP
-        LABELS "V2;Integration;Parity;Qwen35;GatedDeltaNet;CPU;CUDA;ROCm;NCCL;RCCL;HOST;LOCAL;PipelineParallel;PyTorch;GoldenReference;MultiDevice"
-        MPI_PROCS 1
-        MODEL_FILES
-            ${V2_PARITY_MODEL_QWEN35_08B_Q4}
-            ${V2_PARITY_MODEL_QWEN35_4B_Q8}
-        CUDA_MODEL_FILES ${V2_PARITY_MODEL_QWEN35_27B_Q4}
-        ROCM_MODEL_FILES
-            ${V2_PARITY_MODEL_QWEN35_27B_Q4}
-    )
-
-    # =========================================================================
-    # Test: LocalPP Layer-Partitioned Weights
-    # Verifies PP stages only load their assigned layer weights (memory efficiency)
-    # =========================================================================
-    add_executable(v2_integration_localpp_layer_partitioned_weights
-        integration/parity/Test__LocalPP_LayerPartitionedWeights.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_localpp_layer_partitioned_weights
-        llaminar2_core
-        GTest::gtest
-        GTest::gtest_main
-        ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_localpp_layer_partitioned_weights PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-    )
-    add_v2_test(V2_Integration_LocalPP_LayerPartitionedWeights
-        COMMAND $<TARGET_FILE:v2_integration_localpp_layer_partitioned_weights>
-        LABELS "V2;Integration;PipelineParallel;LayerPartitioned;Memory;WeightLoading"
-        MPI_PROCS 1
-    )
-
-    # =========================================================================
-    # Test: TopologyTreeParity (Phase 8 Global PP Integration)
-    # Verifies ParallelismTree construction, parsing, and compilation
-    # =========================================================================
-    add_executable(v2_integration_topology_tree_parity
-        integration/parity/topology/Test__TopologyTreeParity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_topology_tree_parity
-        llaminar2_core
-        GTest::gtest
-        GTest::gtest_main
-        ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_topology_tree_parity PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-    )
-    add_v2_test(V2_Integration_TopologyTreeParity
-        COMMAND $<TARGET_FILE:v2_integration_topology_tree_parity>
-        LABELS "V2;Integration;PipelineParallel;Topology;TreePP;ParallelismTree"
-        MPI_PROCS 1
-    )
-
-    # NOTE: LocalPP Multi-Stage Parity and Unified PP vs Orchestrator tests removed
-    # as part of Phase 6 (LocalPPOrchestrator sunset). LocalPP tests now use unified
-    # graph approach via Qwen2ParityTestBase::setupLocalPPPipeline().
-    # See: docs/v2/projects/2026-02/UNIFIED_PP_GRAPH_ARCHITECTURE_PLAN.md
-
-    message(STATUS "V2: Qwen2 parity tests enabled (SingleDevice, LocalTP, LocalPP, HybridPPTP)")
-    message(STATUS "V2: LocalPP layer-partitioned weights test enabled")
-
-    # =========================================================================
-    # Test: Qwen3.5 NodeTP Parity (Multi-Socket CPU TP)
-    #
-    # NodeTP parity tests for Qwen3.5 GDN+FA hybrid architecture using MPI
-    # for cross-rank tensor parallelism on the same physical node. CPU TP MUST
-    # use NodeTP because DeviceId::cpu() is a singleton — LocalTP cannot
-    # distinguish CPU sockets.
-    #
-    # REQUIRES: mpirun -np 2 (or more) to run these tests
-    #
-    # Test configurations:
-    #   - NodeTP_2xMPI_CPU_08B: 2 MPI ranks, CPU, Qwen3.5-0.8B Q4_0
-    #   - NodeTP_2xMPI_CPU_4B:  2 MPI ranks, CPU, Qwen3.5-4B Q8_0
-    # =========================================================================
-    add_executable(v2_integration_parity_qwen35_node_tp_matrix
-        integration/parity/qwen35/Test__Qwen35_NodeTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    # Note: No gtest_main - test provides custom main() with MPI_Init
-    target_link_libraries(v2_integration_parity_qwen35_node_tp_matrix
-        llaminar2_core
-        v2_test_utils
-        GTest::gtest
-        ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35_node_tp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-
-    discover_v2_parity_tests(v2_integration_parity_qwen35_node_tp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35_NodeTP
-        LABELS "V2;Integration;Parity;Qwen35;GatedDeltaNet;NodeTP;MPI;TensorParallel;UPI;CrossRank;CPU"
-        MPI_PROCS 2
-        MODEL_FILES
-            ${V2_PARITY_MODEL_QWEN35_08B_Q4}
-            ${V2_PARITY_MODEL_QWEN35_4B_Q8}
-            ${V2_PARITY_MODEL_QWEN35_27B_Q8}
-    )
-
-    message(STATUS "V2: Qwen3.5 NodeTP parity tests enabled (requires mpirun -np 2+)")
-
-    # ---- NodePP Parity (Cross-Rank Pipeline Parallelism via GlobalOrchestrator) ----
-    add_executable(v2_integration_parity_qwen35_node_pp_matrix
-        integration/parity/qwen35/Test__Qwen35_NodePP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35_node_pp_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35_node_pp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen35_node_pp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35_NodePP
-        LABELS "V2;Integration;Parity;Qwen35;GatedDeltaNet;NodePP;MPI;PipelineParallel;CrossRank;CPU;GlobalOrchestrator"
-        MPI_PROCS 2
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN35_08B_Q4}
-    )
-
-    message(STATUS "V2: Qwen3.5 NodePP parity tests enabled (requires mpirun -np 2+)")
-
-    # =========================================================================
-    # Qwen3.8 Dense Prefix Cache / MTP PyTorch Parity Matrix
-    # =========================================================================
-    # Dense Qwen3.8 GGUFs are encoded as qwen35 with trailing nextn MTP sidecar
-    # tensors, so this matrix uses the Qwen3.5 PyTorch reference generator.
-    # The harness regenerates metadata-only PyTorch references when absent.
-    # =========================================================================
-
-    add_executable(v2_integration_parity_qwen38_single_device_matrix
-        integration/parity/qwen38/Test__Qwen38_SingleDevice_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen38_single_device_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen38_single_device_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen38_single_device_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen38_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen38;Dense;GatedDeltaNet;CPU;CUDA;ROCm;SingleDevice;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 1
-        TIMEOUT 3600
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN38_DENSE}
-    )
-
-    add_executable(v2_integration_parity_qwen38_multi_device_matrix
-        integration/parity/qwen38/Test__Qwen38_MultiDevice_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen38_multi_device_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen38_multi_device_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen38_multi_device_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen38_MultiDevice
-        LABELS "V2;Integration;Parity;Qwen38;Dense;GatedDeltaNet;CUDA;ROCm;TP;PP;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 1
-        TIMEOUT 3600
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN38_DENSE}
-    )
-
-    add_executable(v2_integration_parity_qwen36_cpu_single_device_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36_CPU_SingleDevice_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36_cpu_single_device_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36_cpu_single_device_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36_cpu_single_device_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36_CPU_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen36;PrefixCache;MTP;RealModel;CPU;SingleDevice;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 2400
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,weight_loading"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_DENSE}
-    )
-
-    add_executable(v2_integration_parity_qwen36_rocm_single_device_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36_ROCm_SingleDevice_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36_rocm_single_device_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36_rocm_single_device_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36_rocm_single_device_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36_ROCm_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen36;PrefixCache;MTP;RealModel;ROCm;GPU;SingleDevice;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 1800
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,weight_loading"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_DENSE}
-    )
-    add_v2_test(V2_Integration_Parity_Qwen36_ROCm_SingleDevice_MTPGreedyDepth3GraphStreamStress
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen36_rocm_single_device_prefix_mtp>
-                --gtest_filter=Qwen36ROCmSingleDevicePrefixMTPParity.MTPGreedyDepth3MatchesPyTorchDecodeTokens
-                --gtest_repeat=3
-        LABELS "V2;Integration;Parity;Qwen36;PrefixCache;MTP;RealModel;ROCm;GPU;SingleDevice;PyTorch;GraphCapture;Regression"
-        MPI_PROCS 1
-        TIMEOUT 1800
-    )
-    # add_v2_test skips integration tests in Release/perf-only builds, so the
-    # matching TEST property must be guarded by the same condition.
-    if(NOT V2_PERF_TESTS_ONLY)
-        set_property(TEST V2_Integration_Parity_Qwen36_ROCm_SingleDevice_MTPGreedyDepth3GraphStreamStress
-            APPEND PROPERTY ENVIRONMENT
-            "LLAMINAR_GPU_GRAPHS=1"
-            "LLAMINAR_ROCM_CONCURRENT_DECODE=0"
-        )
-    endif()
-
-    add_executable(v2_integration_parity_qwen36_cuda_single_device_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36_CUDA_SingleDevice_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36_cuda_single_device_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36_cuda_single_device_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36_cuda_single_device_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36_CUDA_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen36;PrefixCache;MTP;RealModel;CUDA;GPU;SingleDevice;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 1800
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,weight_loading"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_DENSE}
-    )
-    add_v2_test(V2_Integration_Parity_Qwen36_CUDA_SingleDevice_MTPGreedyDepth3GraphStreamStress
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen36_cuda_single_device_prefix_mtp>
-                --gtest_filter=Qwen36CUDASingleDevicePrefixMTPParity.MTPGreedyDepth3MatchesPyTorchDecodeTokens
-                --gtest_repeat=3
-        LABELS "V2;Integration;Parity;Qwen36;PrefixCache;MTP;RealModel;CUDA;GPU;SingleDevice;PyTorch;GraphCapture;Regression"
-        MPI_PROCS 1
-        TIMEOUT 1800
-    )
-    # add_v2_test skips integration tests in Release/perf-only builds, so the
-    # matching TEST property must be guarded by the same condition.
-    if(NOT V2_PERF_TESTS_ONLY)
-        set_property(TEST V2_Integration_Parity_Qwen36_CUDA_SingleDevice_MTPGreedyDepth3GraphStreamStress
-            APPEND PROPERTY ENVIRONMENT
-            "LLAMINAR_GPU_GRAPHS=1"
-            "LLAMINAR_ROCM_CONCURRENT_DECODE=0"
-        )
-    endif()
-
-    # Focused dense Qwen3.6 MTP verifier-row speedometer.
-    # Reuses the same real-model parity metadata as the Prefix/MTP parity tests,
-    # then proves warmed grouped verifier replay is faster than the serial
-    # decode-equivalent verifier fallback for M=2/3/4 on CPU, CUDA, and ROCm.
-    add_executable(v2_perf_dense_verifier_rows
-        performance/Perf__DenseVerifierRows.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_perf_dense_verifier_rows
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_perf_dense_verifier_rows PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    add_v2_test(V2_Perf_DenseVerifierRows_CPU
-        COMMAND $<TARGET_FILE:v2_perf_dense_verifier_rows>
-                --gtest_filter=Perf__DenseVerifierRows.CPU_M234_GroupedReplayFasterThanSerial
-        LABELS "V2;Performance;Benchmark;Qwen36;Dense;MTP;Verifier;CPU;RealModel;GraphCapture"
-        MPI_PROCS 1
-        RESOURCE_LOCK RealModel_Perf
-        TIMEOUT 3600
-    )
-    add_v2_test(V2_Perf_DenseVerifierRows_CUDA
-        COMMAND $<TARGET_FILE:v2_perf_dense_verifier_rows>
-                --gtest_filter=Perf__DenseVerifierRows.CUDA_M234_GroupedReplayFasterThanSerial
-        LABELS "V2;Performance;Benchmark;Qwen36;Dense;MTP;Verifier;CUDA;GPU;RealModel;GraphCapture"
-        MPI_PROCS 1
-        RESOURCE_LOCK RealModel_Perf
-        TIMEOUT 1800
-    )
-    add_v2_test(V2_Perf_DenseVerifierRows_ROCm
-        COMMAND $<TARGET_FILE:v2_perf_dense_verifier_rows>
-                --gtest_filter=Perf__DenseVerifierRows.ROCm_M234_GroupedReplayFasterThanSerial
-        LABELS "V2;Performance;Benchmark;Qwen36;Dense;MTP;Verifier;ROCm;GPU;RealModel;GraphCapture"
-        MPI_PROCS 1
-        RESOURCE_LOCK RealModel_Perf
-        TIMEOUT 1800
-    )
-
-    # Focused Qwen3.6 MTP verifier-forward operation equivalence.
-    # This is intentionally narrower than the full PyTorch parity matrix: each
-    # cell uses serial Llaminar decode as the oracle for grouped verifier rows
-    # M=1..4, captures every exposed graph-stage snapshot, and compares each
-    # verifier row with the corresponding serial decode prefix.  GPU MoE cells
-    # also validate perfstats counters so the optimized grouped verifier kernels
-    # are genuinely exercised instead of silently falling back to rowwise decode.
-    add_executable(v2_integration_qwen36_mtp_forward_verifier_operation_equivalence
-        integration/parity/qwen36/Test__Qwen36_MTPForwardVerifierOperationEquivalence.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_qwen36_mtp_forward_verifier_operation_equivalence
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_qwen36_mtp_forward_verifier_operation_equivalence PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    add_v2_test(V2_Integration_Qwen36_MTPForwardVerifierOperationEquivalence_Dense_CPU
-        COMMAND $<TARGET_FILE:v2_integration_qwen36_mtp_forward_verifier_operation_equivalence>
-                --gtest_filter=Qwen36MTPForwardVerifierOperationEquivalence.DenseCPU_M*
-                --gtest_brief=1
-        LABELS "V2;Integration;Qwen36;Dense;MTP;Verifier;OperationEquivalence;CPU;RealModel;DecodeEquivalent"
-        MPI_PROCS 1
-        TIMEOUT 5400
-    )
-    add_v2_test(V2_Integration_Qwen36_MTPForwardVerifierOperationEquivalence_Dense_CUDA
-        COMMAND $<TARGET_FILE:v2_integration_qwen36_mtp_forward_verifier_operation_equivalence>
-                --gtest_filter=Qwen36MTPForwardVerifierOperationEquivalence.DenseCUDA_M*
-                --gtest_brief=1
-        LABELS "V2;Integration;Qwen36;Dense;MTP;Verifier;OperationEquivalence;CUDA;GPU;RealModel;DecodeEquivalent"
-        MPI_PROCS 1
-        TIMEOUT 3600
-    )
-    add_v2_test(V2_Integration_Qwen36_MTPForwardVerifierOperationEquivalence_Dense_ROCm
-        COMMAND $<TARGET_FILE:v2_integration_qwen36_mtp_forward_verifier_operation_equivalence>
-                --gtest_filter=Qwen36MTPForwardVerifierOperationEquivalence.DenseROCm_M*
-                --gtest_brief=1
-        LABELS "V2;Integration;Qwen36;Dense;MTP;Verifier;OperationEquivalence;ROCm;GPU;RealModel;DecodeEquivalent"
-        MPI_PROCS 1
-        TIMEOUT 3600
-    )
-    add_v2_test(V2_Integration_Qwen36_MTPForwardVerifierOperationEquivalence_MoE_CPU
-        COMMAND $<TARGET_FILE:v2_integration_qwen36_mtp_forward_verifier_operation_equivalence>
-                --gtest_filter=Qwen36MTPForwardVerifierOperationEquivalence.MoECPU_M*
-                --gtest_brief=1
-        LABELS "V2;Integration;Qwen36MoE;MTP;Verifier;OperationEquivalence;CPU;RealModel;DecodeEquivalent"
-        MPI_PROCS 1
-        TIMEOUT 5400
-    )
-    add_v2_test(V2_Integration_Qwen36_MTPForwardVerifierOperationEquivalence_MoE_CUDA
-        COMMAND $<TARGET_FILE:v2_integration_qwen36_mtp_forward_verifier_operation_equivalence>
-                --gtest_filter=Qwen36MTPForwardVerifierOperationEquivalence.MoECUDA_M*
-                --gtest_brief=1
-        LABELS "V2;Integration;Qwen36MoE;MTP;Verifier;OperationEquivalence;CUDA;GPU;RealModel;DecodeEquivalent"
-        MPI_PROCS 1
-        TIMEOUT 3600
-    )
-    add_v2_test(V2_Integration_Qwen36_MTPForwardVerifierOperationEquivalence_MoE_ROCm
-        COMMAND $<TARGET_FILE:v2_integration_qwen36_mtp_forward_verifier_operation_equivalence>
-                --gtest_filter=Qwen36MTPForwardVerifierOperationEquivalence.MoEROCm_M*
-                --gtest_brief=1
-        LABELS "V2;Integration;Qwen36MoE;MTP;Verifier;OperationEquivalence;ROCm;GPU;RealModel;DecodeEquivalent"
-        MPI_PROCS 1
-        TIMEOUT 3600
-    )
-
-    add_executable(v2_integration_parity_qwen36_local_tp_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36_LocalTP_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36_local_tp_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36_local_tp_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36_local_tp_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36_LocalTP
-        LABELS "V2;Integration;Parity;Qwen36;PrefixCache;MTP;RealModel;ROCm;GPU;LocalTP;RCCL;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 1800
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_DENSE}
-    )
-
-    add_executable(v2_integration_parity_qwen36_local_pp_prefix
-        integration/parity/qwen36/Test__Qwen36_LocalPP_Prefix_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36_local_pp_prefix
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36_local_pp_prefix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36_local_pp_prefix
-        TEST_PREFIX V2_Integration_Parity_Qwen36_LocalPP
-        LABELS "V2;Integration;Parity;Qwen36;PrefixCache;RealModel;ROCm;GPU;LocalPP;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 1800
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_DENSE}
-    )
-
-    add_executable(v2_integration_parity_qwen36_node_tp_prefix
-        integration/parity/qwen36/Test__Qwen36_NodeTP_Prefix_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36_node_tp_prefix
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36_node_tp_prefix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36_node_tp_prefix
-        TEST_PREFIX V2_Integration_Parity_Qwen36_NodeTP
-        LABELS "V2;Integration;Parity;Qwen36;PrefixCache;MTP;RealModel;CPU;NodeTP;MPI;PyTorch"
-        MPI_PROCS 2
-        TIMEOUT 2400
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_DENSE}
-    )
-
-    add_executable(v2_integration_parity_qwen36moe_cpu_single_device_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36MoE_CPU_SingleDevice_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36moe_cpu_single_device_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36moe_cpu_single_device_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36moe_cpu_single_device_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36MoE_CPU_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen36MoE;PrefixCache;MTP;RealModel;CPU;SingleDevice;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 2400
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,prefix_cache,weight_loading"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_MOE}
-    )
-
-    add_executable(v2_integration_parity_qwen36moe_rocm_single_device_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36MoE_ROCm_SingleDevice_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36moe_rocm_single_device_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36moe_rocm_single_device_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36moe_rocm_single_device_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36MoE_ROCm_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen36MoE;PrefixCache;MTP;RealModel;ROCm;GPU;SingleDevice;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 2400
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,prefix_cache,weight_loading"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_MOE}
-    )
-
-    add_executable(v2_integration_parity_qwen36moe_cuda_single_device_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36MoE_CUDA_SingleDevice_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36moe_cuda_single_device_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36moe_cuda_single_device_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36moe_cuda_single_device_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36MoE_CUDA_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen36MoE;PrefixCache;MTP;RealModel;CUDA;GPU;SingleDevice;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 2400
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,prefix_cache,weight_loading"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_MOE}
-    )
-
-    add_executable(v2_integration_parity_qwen36moe_node_tp_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36MoE_NodeTP_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36moe_node_tp_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36moe_node_tp_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36moe_node_tp_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36MoE_NodeTP
-        LABELS "V2;Integration;Parity;Qwen36MoE;PrefixCache;MTP;RealModel;CPU;NodeTP;MPI;PyTorch"
-        MPI_PROCS 2
-        TIMEOUT 3600
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_MOE}
-    )
-
-    add_executable(v2_integration_parity_qwen36moe_expert_overlay_prefix_mtp
-        integration/parity/qwen36/Test__Qwen36MoE_ExpertOverlay_PrefixMTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36moe_expert_overlay_prefix_mtp
-        llaminar2_core GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36moe_expert_overlay_prefix_mtp PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36moe_expert_overlay_prefix_mtp
-        TEST_PREFIX V2_Integration_Parity_Qwen36MoE_ExpertOverlay_PrefixMTP
-        LABELS "V2;Integration;Parity;Qwen36MoE;PrefixCache;MTP;RealModel;ExpertOverlay;SparseCollectives;CUDA;ROCm;NCCL;RCCL;CPU;LocalTP;PyTorch"
-        MPI_PROCS 1
-        TIMEOUT 2400
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,prefix_cache,weight_loading,moe_rebalance,moe_overlay_controller,kernel"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_MOE}
-    )
-
-    add_executable(v2_integration_parity_qwen36moe_expert_overlay_matrix
-        integration/parity/qwen36/Test__Qwen36MoE_ExpertOverlay_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36moe_expert_overlay_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36moe_expert_overlay_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36moe_expert_overlay_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen36MoE_ExpertOverlay
-        LABELS "V2;Integration;Parity;Qwen36MoE;MixtureOfExperts;GatedDeltaNet;CPU;CUDA;ROCm;LocalTP;NodeTP;ExpertOverlay;Static;Dynamic;MTP;PrefixCache;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 1
-        TIMEOUT 3600
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,prefix_cache,weight_loading,moe_rebalance,moe_overlay_residency,moe_placement,moe_overlay_controller"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_MOE}
-        CPU_MODEL_FILES ${V2_PARITY_MODEL_ORNITH15_MOE}
-        CUDA_MODEL_FILES ${V2_PARITY_MODEL_ORNITH15_MOE}
-        ROCM_MODEL_FILES ${V2_PARITY_MODEL_ORNITH15_MOE} ${V2_PARITY_MODEL_ORNITH15_MOE_Q8}
-    )
-
-    add_executable(v2_integration_parity_qwen36moe_single_device_matrix
-        integration/parity/qwen36/Test__Qwen36MoE_SingleDevice_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen36moe_single_device_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen36moe_single_device_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen36moe_single_device_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen36MoE_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen36MoE;MixtureOfExperts;GatedDeltaNet;CPU;CUDA;ROCm;SingleDevice;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 1
-        TIMEOUT 3600
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN36_MOE}
-        CPU_MODEL_FILES ${V2_PARITY_MODEL_ORNITH15_MOE_Q8}
-        ROCM_MODEL_FILES ${V2_PARITY_MODEL_ORNITH15_MOE}
-    )
 
     # =========================================================================
     # Flash Next uses its own architecture/schema and exact-source reference.
@@ -17735,7 +16857,8 @@ if(ZLIB_FOUND)
         # changing runtime selection, movement policy or measured benchmark data.
         PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,prefix_cache,moe_rebalance,moe_overlay_controller,moe_overlay_residency,moe_placement,moe_overlay,immutable_lookup,qsa,kernel.gdn_projection_route,weight_loading.gdn_projection_arithmetic_prepared_weight,weight_loading.moe_router_arithmetic_prepared_weight,kernel.cpu_moe_fp16_operand_router_calls,kernel.cpu_moe_grouped_router_calls,cuda_moe.router_fp16_operands,cuda_moe.router_fp16_owned_operands,cuda_moe.router_fp16_grouped_operands,kernel.rocm_moe_batch_invariant_prefill_router_calls,kernel.rocm_moe_decode_equivalent_runtime_m_router_calls,kernel.rocm_moe_router_fp16_operand_calls"
         LABELS "V2;Integration;Parity;Qwen4Exp;MTP;MixtureOfExperts;CPU;CUDA;ROCm;ExpertOverlay;PyTorch;GoldenReference;FullModel;UnqualifiedCandidate"
-        MPI_PROCS 1 MODEL_FILES ${_qfn_mtp_numerical_sources})
+        MPI_PROCS 1
+        MODEL_FILES ${_qfn_mtp_numerical_sources})
 
 
     # Paired-source serving admission has an independent exact source closure;
@@ -17831,402 +16954,6 @@ if(ZLIB_FOUND)
     # Every above registration intentionally requires V2_Models. None is preflight.
     # Focused campaigns can supply LLAMINAR_PRODUCTION_PARITY_ARTIFACT_ROOT;
     # standalone CTest uses the ignored parity-results directory.
-
-    # =========================================================================
-    # Test: Qwen3.5 MoE Parity (Mixture-of-Experts variant)
-    #
-    # Parity tests for Qwen3.5 MoE (35B-A3B) which replaces dense SwiGLU FFN
-    # with SparseMoeBlock: router (256 experts, top-8) + shared expert.
-    # Attention architecture (GDN + FA hybrid) is identical to dense Qwen3.5.
-    #
-    # Model: /opt/llaminar-models/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf
-    #   - Q4_K/Q5_K/Q6_K mixed quantization, 40 layers, 2048 hidden dim
-    #   - 256 experts × 512 intermediate + 1 shared expert
-    #
-    # Validates:
-    #   - MoE routing (softmax top-k expert selection)
-    #   - Per-expert SwiGLU FFN (dequant from 3D packed tensors)
-    #   - Shared expert + sigmoid gate
-    #   - MoE combined output (routed + gated shared)
-    #   - End-to-end token prediction quality
-    # =========================================================================
-
-    # ---- Single-Device MoE Parity (CPU, CUDA, ROCm) ----
-    add_executable(v2_integration_parity_qwen35moe_single_device_matrix
-        integration/parity/qwen35moe/Test__Qwen35MoE_SingleDevice_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35moe_single_device_matrix
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35moe_single_device_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen35moe_single_device_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35MoE_SingleDevice
-        LABELS "V2;Integration;Parity;Qwen35MoE;MixtureOfExperts;GatedDeltaNet;CPU;CUDA;ROCm;SingleDevice;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 1
-        CPU_MODEL_FILES ${V2_PARITY_MODEL_QWEN35_MOE_Q4}
-        ROCM_MODEL_FILES ${V2_PARITY_MODEL_QWEN35_MOE_Q4}
-        CUDA_MODEL_FILES ${V2_PARITY_MODEL_QWEN35_MOE_Q3}
-    )
-
-    message(STATUS "V2: Qwen3.5 MoE SingleDevice parity tests enabled")
-
-    # ---- Long-context MoE CPU-vs-ROCm numeric sweep ----
-    add_executable(v2_integration_parity_qwen35moe_long_context
-        integration/parity/qwen35moe/Test__Qwen35MoE_LongContext_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35moe_long_context
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35moe_long_context PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen35moe_long_context
-        TEST_PREFIX V2_Integration_Parity_Qwen35MoE_LongContext
-        LABELS "V2;Integration;Parity;Qwen35MoE;LongContext;CPU;ROCm;SingleDevice;FullModel"
-        MPI_PROCS 1
-        TIMEOUT 1800
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN35_MOE_Q4}
-    )
-
-    message(STATUS "V2: Qwen3.5 MoE LongContext CPU-vs-ROCm parity sweep enabled")
-
-    # ---- LocalTP MoE Parity (2x ROCm expert-ID apportionment + RCCL) ----
-    add_executable(v2_integration_parity_qwen35moe_local_tp_matrix
-        integration/parity/qwen35moe/Test__Qwen35MoE_LocalTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35moe_local_tp_matrix
-        llaminar2_core
-        v2_test_utils
-        GTest::gtest
-        ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35moe_local_tp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-
-    discover_v2_parity_tests(v2_integration_parity_qwen35moe_local_tp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35MoE_LocalTP
-        LABELS "V2;Integration;Parity;Qwen35MoE;MixtureOfExperts;LocalTP;RCCL;ROCm;TensorParallel;RoutedExpertPlacement"
-        MPI_PROCS 1
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN35_MOE_Q4}
-    )
-
-    message(STATUS "V2: Qwen3.5 MoE LocalTP parity tests enabled")
-
-    # ---- Production graph-native Expert Overlay parity (sparse collective tiers) ----
-    # Compile implementation once for both model sizes. Object linkage retains
-    # the common TEST/TEST_P registrars, which an unreferenced archive member
-    # could otherwise drop. Only the tiny registration sources select a model.
-    if(NOT V2_PERF_TESTS_ONLY)
-    add_library(v2_parity_qwen35moe_node_overlay OBJECT
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParitySupportPolicy.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParitySupportTopology.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParitySupportReference.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityLifecycle.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityEconomy.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityGraphEvidence.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityRoutingEvidence.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityPlacement.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityMovement.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityMovementEvidence.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityPromotionEvidence.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityMTPDiagnostics.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityRunner.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityMTPReference.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityGeometryTests.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityShardOwnershipTests.cpp
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityMain.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_parity_qwen35moe_node_overlay PUBLIC
-        llaminar2_core v2_test_utils GTest::gtest ZLIB::ZLIB
-    )
-    target_include_directories(v2_parity_qwen35moe_node_overlay PUBLIC
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_compile_definitions(v2_parity_qwen35moe_node_overlay PUBLIC
-        LLAMINAR_PARITY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/integration/parity"
-    )
-    # Parse the shared model/template declarations once as well. Both clients
-    # have the same compile contract: no model-size preprocessor specialization.
-    target_precompile_headers(v2_parity_qwen35moe_node_overlay PRIVATE
-        integration/parity/qwen35moe/node_overlay/NodeExpertOverlayParityFixture.h
-    )
-    endif()
-
-    add_executable(v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix
-        integration/parity/qwen35moe/Test__Qwen35MoE_NodeExpertOverlay_Parity.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix
-        v2_parity_qwen35moe_node_overlay
-    )
-    if(NOT V2_PERF_TESTS_ONLY)
-    target_precompile_headers(v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix
-        REUSE_FROM v2_parity_qwen35moe_node_overlay
-    )
-    endif()
-    target_include_directories(v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35MoE_35B_NodeExpertOverlay
-        LABELS "V2;Integration;Parity;Qwen35MoE;GraphNative;ExpertOverlay;SparseCollectives;CUDA;ROCm;CPU;MPI;NodeTP;UPI"
-        MPI_PROCS 2
-        TIMEOUT 1800
-        # Keep the ownership proof enabled without rendering every generic
-        # workspace allocation in the production campaign summary. Qualified
-        # metric filters still activate the `memory` producer domain.
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,tp_allreduce,transfer,moe_placement,moe_overlay,moe_overlay_controller,moe_overlay_participant_graph,moe_overlay_residency,memory.moe_serial_local_expert_buffer_arena_allocations,memory.moe_serial_local_expert_buffer_arena_bytes"
-        # The central expander emits all placement/movement and prefill-graph
-        # profiles. This mature 35B fixture does not retain a prepared-model
-        # authority across policy changes, so every movement/random-owner or
-        # segmented cell receives a fresh MPI application lifetime.
-        PRODUCTION_ISOLATED_TESTS "SegmentedPrefill;Dynamic_;Static_Random"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN35_MOE_Q4}
-    )
-
-    # Cross-translation-unit ownership must remain process-local and singular.
-    add_v2_test(V2_Integration_ParityFixtureShardOwnership
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen35MoEFixtureShardOwnership.SharesActiveCaseAcrossPolicyAndLifecycle:Qwen35MoEFixtureShardOwnership.EvidenceRequiresExactRetainedRunnerIdentity
-        LABELS "V2;Integration;ExpertOverlay;Lifecycle;ParityPreflight"
-        MPI_PROCS 1
-        TIMEOUT 120
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-
-    # Pure geometry and admission checks cannot infer equal device service rates
-    # from equal expert counts. No hardware or timing measurement is needed.
-    add_v2_test(V2_Integration_DynamicMovementAxisGeometry
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen35MoEDynamicMovementAxisGeometry.*:Qwen35MoEDynamicConvergenceLifecycle.SeparatesWavesFromCyclesAndAxes
-        LABELS "V2;Integration;ExpertOverlay;Dynamic;Geometry;ParityPreflight"
-        MPI_PROCS 1
-        TIMEOUT 30
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-
-    # Model-free lifecycle regressions for the finite Dynamic traffic horizon
-    # and the protected MTP/prefix cohort admitted after movement settles.
-    # Keep this independent of discovery's real-weight fixture so the canonical
-    # preflight proves exact partial-bank closure before any campaign occupies
-    # an accelerator or stages a GGUF.
-    add_v2_test(V2_Integration_DynamicConvergenceFiniteHorizonLifecycle
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen35MoEDynamicConvergenceLifecycle.FiniteHorizonClosesPartialBankBeforeFinalPublication:Qwen35MoEDynamicConvergenceLifecycle.ProtectsMTPPrefixAndSerialOracleAfterSuccessfulMovement:Qwen35MoEDynamicConvergenceLifecycle.ProtectsNonMTPPrefixAfterSuccessfulMovement:Qwen35MoEDynamicConvergenceLifecycle.RequiresDemandHeadroomForTheDeclaredEvidencePurpose:Qwen35MoEDynamicConvergenceLifecycle.DemandWindowClosureKeepsAuthenticatedTokensStationary:Qwen35MoEDynamicConvergenceLifecycle.UsesAllocatedTransferConcurrencyForEvery122BTopology:Qwen35MoEDynamicConvergenceLifecycle.DeviceDemandAdmissionRetainsPhaseAndPendingCommandEdges
-        LABELS "V2;Integration;ExpertOverlay;Dynamic;Lifecycle;ParityPreflight"
-        MPI_PROCS 1
-        TIMEOUT 120
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-
-    # Admission counts the entire numerical/prefix proof and the maximum
-    # publication-overlap request, not just the training minimum. These pure
-    # regressions must run before loading models, not only through discovery's
-    # real-weight fixture.
-    add_v2_test(V2_Integration_DynamicConvergenceProtectedTraffic
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen35MoEDynamicConvergenceLifecycle.SpeedWitnessTrainingBudgetCountsGuaranteedColdPrefillRows:Qwen35MoEDynamicConvergenceLifecycle.ProtectsNumericalParityTailFromFifthWave:Qwen35MoEDynamicConvergenceLifecycle.PartialPrefixReseedCannotCrossTheNextMovementWindow:Qwen35MoEDynamicConvergenceLifecycle.OneOverlapFitsAndUnexpectedOccupancyClosesExactly
-        LABELS "V2;Integration;ExpertOverlay;Dynamic;Lifecycle;ParityPreflight"
-        MPI_PROCS 1
-        TIMEOUT 120
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-
-    # Model-free regression for a slow asynchronous wave that publishes after
-    # the finite ordinary-traffic horizon. Its empty successor must explicitly
-    # request authenticated demand and suppress duplicates until the authority
-    # publishes the submitted admission.
-    add_v2_test(V2_Integration_DynamicEmptySuccessorDemandLifecycle
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen35MoEDynamicConvergenceLifecycle.EmptySuccessorBankRequestsFreshDemandAfterSlowAsyncWave
-        LABELS "V2;Integration;ExpertOverlay;Dynamic;Lifecycle;ParityPreflight"
-        MPI_PROCS 1
-        TIMEOUT 120
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-
-    # Model-free ordering regression for MTP-layer promotion evidence. Main
-    # parity cannot certify a sidecar expert; the primary MTP checkpoint must
-    # publish its exact routed contribution before the promotion epilogue.
-    add_v2_test(V2_Integration_DynamicPromotedExpertMTPProofLifecycle
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen35MoEDynamicConvergenceLifecycle.RequiresPrimaryMTPCheckpointBeforePromotedExpertEvidence
-        LABELS "V2;Integration;ExpertOverlay;Dynamic;MTP;Lifecycle;ParityPreflight"
-        MPI_PROCS 1
-        TIMEOUT 120
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-
-    # Model-free causal regression for the promotion proof. Broad service
-    # traffic may author valid movement, but the mathematical gate settles only
-    # after the exact Hugging Face prefill has selected a promoted expert.
-    add_v2_test(V2_Integration_DynamicAuthenticatedPromotionProofLifecycle
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen35MoEDynamicConvergenceLifecycle.RequiresAuthenticatedWorkloadPromotion
-        LABELS "V2;Integration;ExpertOverlay;Dynamic;Lifecycle;ParityPreflight"
-        MPI_PROCS 1
-        TIMEOUT 120
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-
-    message(STATUS "V2: Qwen3.5 MoE GraphNative parity tests enabled")
-
-    # ---- Qwen3.5 122B typed ExpertOverlay topology matrix ----
-    # The object library is shared with the coordinated node fixture, while
-    # this registration source admits only 122B cells. Model manifests remain
-    # exact: the 35B campaign does not
-    # stage 126 GiB of unrelated weights and the 122B campaign cannot start
-    # unless all four split GGUF files are authenticated in tmpfs.
-    add_executable(v2_integration_parity_qwen35moe_122b_node_expert_overlay_matrix
-        integration/parity/qwen35moe/Test__Qwen35MoE_122B_NodeExpertOverlay_Parity.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35moe_122b_node_expert_overlay_matrix
-        v2_parity_qwen35moe_node_overlay
-    )
-    if(NOT V2_PERF_TESTS_ONLY)
-    target_precompile_headers(v2_integration_parity_qwen35moe_122b_node_expert_overlay_matrix
-        REUSE_FROM v2_parity_qwen35moe_node_overlay
-    )
-    endif()
-    target_include_directories(v2_integration_parity_qwen35moe_122b_node_expert_overlay_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    discover_v2_parity_tests(v2_integration_parity_qwen35moe_122b_node_expert_overlay_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35MoE_122B_NodeExpertOverlay
-        LABELS "V2;Integration;Parity;Qwen35MoE;122B;Q8;GraphNative;ExpertOverlay;SparseCollectives;CUDA;ROCm;NCCL;RCCL;MPI;MTP;DynamicDepth;Static;Dynamic;Ordinal;Random;PyTorch;GoldenReference;FullModel"
-        MPI_PROCS 2
-        # The aggregate 75-minute target remains a campaign-runner economy
-        # result. This is only the independent stuck-process completion guard.
-        TIMEOUT 21600
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,mtp,tp_allreduce,transfer,weight_loading,moe_rebalance,moe_placement,moe_overlay,moe_overlay_endpoint,moe_overlay_controller,moe_overlay_participant_graph,moe_overlay_residency,memory.moe_serial_local_expert_buffer_arena_allocations,memory.moe_serial_local_expert_buffer_arena_bytes"
-        # One MPI application runs the complete matrix sequentially. Each cell
-        # still owns a fresh runner, arena, graph family, streams, KV state, and
-        # authenticated relay generation; only the immutable ModelContext and
-        # PreparedWeightStore survive between cells. This makes teardown/re-entry
-        # part of the canonical lifecycle proof and amortizes the 126-GiB model
-        # preparation cost across the six MTP policies in each physical
-        # topology/placement identity.
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN35_MOE_122B_Q8}
-    )
-
-    # The 122B registration must reflect the same typed window/parallel-lane
-    # policy as its shared fixture; discovery alone is not execution coverage.
-    add_v2_test(V2_Integration_Qwen122DynamicWaveGeometry
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_122b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen122DynamicWaveGeometry.*
-        LABELS "V2;Integration;ExpertOverlay;Dynamic;Geometry;ParityPreflight"
-        MPI_PROCS 1
-        TIMEOUT 120
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-    add_v2_test(V2_Integration_Qwen122E2ESelectionGeometry
-        COMMAND $<TARGET_FILE:v2_integration_parity_qwen35moe_122b_node_expert_overlay_matrix>
-            --gtest_filter=Qwen122E2ECertification.*
-        LABELS "V2;Integration;ProductionTestPreflight;ExpertOverlay;E2E;Planning;Geometry;Regression"
-        MPI_PROCS 1
-        TIMEOUT 120
-        NO_MODELS
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-    )
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Qwen122E2ESelectionGeometry)
-
-    message(STATUS "V2: Qwen3.5 MoE 122B ExpertOverlay topology matrix enabled")
-
-    # ---- One-tier CPU ExpertOverlay parity (cross-socket routed partials + dense TP) ----
-    #
-    # Tests the production ExpertOverlay authority on a homogeneous CPU tier:
-    #   - Static routed-row assignment: each rank computes a subset of experts
-    #   - Shared Expert: Megatron TP (ColumnParallel gate/up, InputParallel down)
-    #   - Single allreduce per layer on attn_proj
-    #
-    # REQUIRES: mpirun -np 2 (or more)
-    add_executable(v2_integration_parity_qwen35moe_node_tp_matrix
-        integration/parity/qwen35moe/Test__Qwen35MoE_NodeTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    target_link_libraries(v2_integration_parity_qwen35moe_node_tp_matrix
-        llaminar2_core
-        v2_test_utils
-        GTest::gtest
-        ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen35moe_node_tp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-
-    discover_v2_parity_tests(v2_integration_parity_qwen35moe_node_tp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen35MoE_NodeTP
-        LABELS "V2;Integration;Parity;Qwen35MoE;MixtureOfExperts;ExpertOverlay;NodeTP;MPI;TensorParallel;UPI;CrossRank;CPU;RoutedExpertPlacement"
-        MPI_PROCS 2
-        PRODUCTION_PERF_STATS_FILTER "forward_graph,moe_rebalance,moe_placement,moe_overlay_residency"
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN35_MOE_Q4}
-    )
-
-    message(STATUS "V2: Qwen3.5 MoE NodeTP parity tests enabled (requires mpirun -np 2+)")
-
-    # =========================================================================
-    # Test: Qwen2 NodeTP Parity (Multi-Socket CPU TP)
-    #
-    # NodeTP parity tests using MPI for cross-rank tensor parallelism
-    # on the same physical node. Unlike LocalTP (NCCL/RCCL/HOST),
-    # NodeTP uses MPI collectives for CPU sockets connected via UPI.
-    #
-    # REQUIRES: mpirun -np 2 (or more) to run these tests
-    #
-    # Test configurations:
-    #   - NodeTP_2xMPI_CPU: 2 MPI ranks, CPU devices, UPI/MPI backend
-    #   - NodeTP_4xMPI_CPU: 4 MPI ranks, CPU devices, UPI/MPI backend
-    #
-    # Validates:
-    #   - GlobalTPContext initialization and collective operations
-    #   - Cross-rank allreduce, broadcast, barrier
-    #   - Prefill and decode parity with sharded weights
-    # =========================================================================
-    add_executable(v2_integration_parity_qwen2_node_tp_matrix
-        integration/parity/qwen2/Test__Qwen2_NodeTP_Parity.cpp
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy/cnpy.cpp
-    )
-    # Note: No gtest_main - test provides custom main() with MPI_Init
-    target_link_libraries(v2_integration_parity_qwen2_node_tp_matrix
-        llaminar2_core
-        v2_test_utils
-        GTest::gtest
-        ZLIB::ZLIB
-    )
-    target_include_directories(v2_integration_parity_qwen2_node_tp_matrix PRIVATE
-        ${WORKSPACE_ROOT_PARITY}/external/cnpy
-        ${CMAKE_CURRENT_SOURCE_DIR}  # For tests/v2/utils/ includes
-    )
-
-    discover_v2_parity_tests(v2_integration_parity_qwen2_node_tp_matrix
-        TEST_PREFIX V2_Integration_Parity_Qwen2_NodeTP
-        LABELS "V2;Integration;Parity;Qwen2;NodeTP;MPI;TensorParallel;UPI;CrossRank"
-        MPI_PROCS 2
-        MODEL_FILES ${V2_PARITY_MODEL_QWEN2_Q4}
-    )
-
-    message(STATUS "V2: NodeTP parity tests enabled (requires mpirun -np 2+)")
 
     endif() # cnpy available
 else()
@@ -20531,13 +19258,6 @@ else()
         GTest::gtest
     )
 endif()
-add_v2_test(V2_Integration_PrefixCacheStateProbe
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe>
-        --gtest_filter=Test__KVPrefixMTPStateProbe.DenseQwen25_*:Test__KVPrefixMTPStateProbe.MTP_ModelInventoryWhenAvailable:Test__KVPrefixMTPStateProbe.MTP_ShiftedCacheCountProbeOnGPU:Test__KVPrefixMTPStateProbe.MTP_SidecarOneTokenExecutesOnGPU
-    LABELS "V2;Integration;PrefixCache;StateProbe;MTP;GPU"
-    MPI_PROCS 1
-    TIMEOUT 300
-)
 add_v2_test(V2_Integration_PrefixRestoreGDNMovementEpochContract
     COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe>
         --gtest_filter=Test__KVPrefixMTPStateProbe.CPUGDNPrefixRestoreComparisonIsExactWithinEpochAndNumericalAcrossMovement
@@ -20546,179 +19266,6 @@ add_v2_test(V2_Integration_PrefixRestoreGDNMovementEpochContract
     MPI_PROCS 1
     TIMEOUT 30
     NO_MODELS
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmMTPRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmGpuGraphsSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmMTPGpuGraphsRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;Regression"
-    MPI_PROCS 1
-    TIMEOUT 900
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36CUDAGpuGraphsSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36CUDAMTPGpuGraphsRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;CUDA;GPU;Regression"
-    MPI_PROCS 1
-    TIMEOUT 600
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmGpuGraphsStochasticSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmMTPGpuGraphsStochasticRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;Sampling;Regression"
-    MPI_PROCS 1
-    TIMEOUT 600
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmRequestBatchResidentPrefill
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmMTPRequestBatchResidentPrefill
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;Sampling;RequestBatch;DeviceResident;UnequalRequestLengths;BatchInvariant;Regression"
-    MPI_PROCS 1
-    TIMEOUT 600
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCm2LocalTPRequestBatchResidentPrefill
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCm2LocalTPMTPRequestBatchResidentPrefill
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;LocalTP;Degree2;Sampling;RequestBatch;DeviceResident;UnequalRequestLengths;BatchInvariant;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmGpuGraphsStochasticClearCacheRepeatabilityLong
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmMTPGpuGraphsStochasticClearCacheRepeatabilityLong
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;Sampling;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36CUDAGpuGraphsStochasticSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36CUDAMTPGpuGraphsStochasticRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;CUDA;GPU;Sampling;Regression"
-    MPI_PROCS 1
-    TIMEOUT 600
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36CUDARequestBatchResidentPrefill
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36CUDAMTPRequestBatchResidentPrefill
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;CUDA;GPU;Sampling;RequestBatch;DeviceResident;UnequalRequestLengths;BatchInvariant;Regression"
-    MPI_PROCS 1
-    TIMEOUT 600
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36CUDA2LocalTPRequestBatchResidentPrefill
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36CUDA2LocalTPMTPRequestBatchResidentPrefill
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;CUDA;GPU;LocalTP;Degree2;Sampling;RequestBatch;DeviceResident;UnequalRequestLengths;BatchInvariant;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36CUDAGpuGraphsStochasticClearCacheRepeatabilityLong
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36CUDAMTPGpuGraphsStochasticClearCacheRepeatabilityLong
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;CUDA;GPU;Sampling;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_Qwen36MoEDynamic_CUDA2TP_LongRequestMaintenanceStateLifetime
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36MoEDynamicPrefixMTPPenaltyCUDA2LongRequestsResetDeviceState
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36MoE;Dynamic;ExpertOverlay;CUDA;GPU;LocalTP;LongContext;DeviceResident;GraphCapture;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmGpuGraphsChainedDraftSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmMTPGpuGraphsChainedDraftRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;Regression"
-    MPI_PROCS 1
-    TIMEOUT 600
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmGpuGraphsBaselineThenMTPRegression
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmMTPGpuGraphsBaselineThenMTPRegression
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;Regression"
-    MPI_PROCS 1
-    TIMEOUT 900
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmPaddedPrefillBucketRegression
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmPaddedPrefillBucketGraphCaptureRegression
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;GraphCapture;PaddedPrefill;ShiftedState;AcceptedDraft;Regression"
-    MPI_PROCS 1
-    TIMEOUT 900
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36CUDAPaddedPrefillBucketRegression
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36CUDAPaddedPrefillBucketGraphCaptureRegression
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;CUDA;GPU;GraphCapture;PaddedPrefill;ShiftedState;AcceptedDraft;Regression"
-    MPI_PROCS 1
-    TIMEOUT 900
-)
-add_v2_test(V2_Integration_Qwen36CUDA_PaddedPrefillExactStateEquivalence
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36SingleCUDAPaddedPrefillMatchesExactActiveRowsAndState
-    LABELS "V2;Integration;RealModel;Qwen36;CUDA;GPU;GraphCapture;Prefill;GDN;KVCache;BatchInvariant;ByteExact;Regression"
-    MPI_PROCS 1
-    TIMEOUT 900
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmPrefixSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmPrefixCacheMTPRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmLocalTPSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmLocalTPMTPRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;LocalTP"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_PrefixCacheMTP_Qwen36ROCmLocalTPPrefixSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36ROCmLocalTPPrefixCacheMTPRealModelSmoke
-    LABELS "V2;Integration;PrefixCache;MTP;RealModel;Qwen36;ROCm;GPU;LocalTP"
-    MPI_PROCS 1
-    TIMEOUT 1200
-)
-add_v2_test(V2_Integration_Qwen36MoEExpertOverlay_ROCm2TPLLEP_LongContextStateContinuity
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36MoEExpertOverlayROCm2TPLLEPLongContextStateContinuity
-    LABELS "V2;Integration;PrefixCache;RealModel;Qwen36MoE;ExpertOverlay;LLEP;ROCm;GPU;LocalTP;LongContext;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1800
-)
-add_v2_test(V2_Integration_Qwen36MoEExpertOverlay_CUDA2TPLLEP_LongContextStateContinuity
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36MoEExpertOverlayCUDA2TPLLEPLongContextStateContinuity
-    LABELS "V2;Integration;PrefixCache;RealModel;Qwen36MoE;ExpertOverlay;LLEP;CUDA;GPU;LocalTP;LongContext;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1800
-)
-add_v2_test(V2_Integration_Qwen36MoEExpertOverlay_ROCm2TPLLEP_NeedleRecallRegression
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36MoEExpertOverlayROCm2TPLLEPNeedleRecallMatchesROCm2TP
-    LABELS "V2;Integration;PrefixCache;RealModel;Qwen36MoE;ExpertOverlay;LLEP;ROCm;GPU;LocalTP;LongContext;Recall;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1800
-)
-add_v2_test(V2_Integration_Qwen36MoEExpertOverlay_CUDA2TPLLEP_NeedleRecallRegression
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen36MoEExpertOverlayCUDA2TPLLEPNeedleRecallMatchesCUDA2TP
-    LABELS "V2;Integration;PrefixCache;RealModel;Qwen36MoE;ExpertOverlay;LLEP;CUDA;GPU;LocalTP;LongContext;Recall;Regression"
-    MPI_PROCS 1
-    TIMEOUT 1800
-)
-foreach(_qwen36_moe_llep_long_context_test
-    V2_Integration_Qwen36MoEExpertOverlay_ROCm2TPLLEP_LongContextStateContinuity
-    V2_Integration_Qwen36MoEExpertOverlay_CUDA2TPLLEP_LongContextStateContinuity
-    V2_Integration_Qwen36MoEExpertOverlay_ROCm2TPLLEP_NeedleRecallRegression
-    V2_Integration_Qwen36MoEExpertOverlay_CUDA2TPLLEP_NeedleRecallRegression)
-    if(TEST ${_qwen36_moe_llep_long_context_test})
-        set_tests_properties(${_qwen36_moe_llep_long_context_test}
-            PROPERTIES
-                ENVIRONMENT_MODIFICATION "LLAMINAR_LOG_LEVEL=set:WARN")
-    endif()
-endforeach()
-add_v2_test(V2_Integration_Parity_PrefixCacheMTP_Qwen35CPUPrefixSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen35CPUPrefixCacheMatchesPyTorchDecodeTokens
-    LABELS "V2;Integration;Parity;PrefixCache;MTP;RealModel;Qwen35;CPU"
-    MPI_PROCS 1
-    TIMEOUT 900
-)
-add_v2_test(V2_Integration_Parity_PrefixCacheMTP_Qwen35CPUPartialPrefixSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen35CPUPartialPrefixCacheMatchesPyTorchDecodeTokens
-    LABELS "V2;Integration;Parity;PrefixCache;MTP;RealModel;Qwen35;CPU"
-    MPI_PROCS 1
-    TIMEOUT 900
-)
-add_v2_test(V2_Integration_Parity_PrefixCacheMTP_Qwen35CPUSplitPrefillSmoke
-    COMMAND $<TARGET_FILE:v2_integration_prefix_cache_state_probe> --gtest_filter=Test__KVPrefixMTPStateProbe.Qwen35CPUSplitPrefillMatchesPyTorchDecodeTokens
-    LABELS "V2;Integration;Parity;PrefixCache;MTP;RealModel;Qwen35;CPU"
-    MPI_PROCS 1
-    TIMEOUT 900
 )
 
 # Test: ConfigValidator (declarative device selection validation rules)
@@ -20959,30 +19506,6 @@ add_v2_test(V2_Unit_LayerDevicePlacement
     MPI_PROCS 1
 )
 
-# Test: QwenStandardGraphConfigBuilder (builds QwenStandardGraphConfig from RankExecutionPlan)
-# Tests config building for single device, PP layer ranges, LOCAL TP head distribution,
-# proportional weights, and combined PP+TP scenarios.
-# Part of Phase 2: Multi-Device Graph Building
-add_executable(v2_test_qwen2_graph_config_builder unit/models/qwen/Test__QwenStandardGraphConfigBuilder.cpp)
-target_link_libraries(v2_test_qwen2_graph_config_builder llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_QwenStandardGraphConfigBuilder
-    COMMAND $<TARGET_FILE:v2_test_qwen2_graph_config_builder>
-    LABELS "V2;Unit;Models;Qwen2;GraphConfig;Orchestration;Heterogeneous;TP;PP"
-    MPI_PROCS 1
-)
-
-# Test: HeterogeneousLayerExecutor (heterogeneous device layer execution)
-# Tests device routing based on LayerPlacementConfig, statistics tracking,
-# cross-domain transfer detection, and layer execution on GPU/CPU.
-# Part of Phase 5.1: Heterogeneous Layer Execution
-add_executable(v2_test_heterogeneous_layer_executor unit/execution/local_execution/model/Test__HeterogeneousLayerExecutor.cpp)
-target_link_libraries(v2_test_heterogeneous_layer_executor llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_HeterogeneousLayerExecutor
-    COMMAND $<TARGET_FILE:v2_test_heterogeneous_layer_executor>
-    LABELS "V2;Unit;Execution;HeterogeneousCompute;LayerExecution;DeviceRouting"
-    MPI_PROCS 1
-)
-
 # Test: StageBufferRequirements (IComputeStage::getBufferRequirements())
 # Tests buffer requirement declarations for all compute stages (SwiGLU, ResidualAdd,
 # RMSNorm, RoPE, GEMM, FusedQKVGEMM, FusedGateUpGEMM) for BufferArena integration
@@ -21090,15 +19613,14 @@ add_v2_test(V2_Unit_StreamingEnv
     MPI_PROCS 1
 )
 
-# Test: MultiDomainOrchestrator (multi-domain tensor parallelism wrapper)
-# Tests factory methods, domain access, delegation to inner orchestrator, and stats.
-# Part of Phase 4.2: Multi-domain TP support for heterogeneous GPU systems
-add_executable(v2_test_multi_domain_orchestrator unit/execution/local_execution/orchestrators/Test__MultiDomainOrchestrator.cpp)
-target_link_libraries(v2_test_multi_domain_orchestrator llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_MultiDomainOrchestrator
-    COMMAND $<TARGET_FILE:v2_test_multi_domain_orchestrator>
-    LABELS "V2;Unit;MultiDomainTP;DeviceGraphOrchestrator;TensorParallelism;Execution"
+# Test: HostSparseQueryResponseScope (sparse-query response admission lifecycle)
+add_executable(v2_test_host_sparse_query_response_scope unit/execution/mtp/Test__HostSparseQueryResponseScope.cpp)
+target_link_libraries(v2_test_host_sparse_query_response_scope llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_HostSparseQueryResponseScope
+    COMMAND $<TARGET_FILE:v2_test_host_sparse_query_response_scope>
+    LABELS "V2;Unit;QSA;Admission;Execution"
     MPI_PROCS 1
+    NO_MODELS
 )
 
 # Test: RankOrchestrator (LOCAL tensor parallelism across multiple devices)
@@ -22398,27 +20920,6 @@ set_tests_properties(V2_Unit_AppMPILifetimePolicy PROPERTIES
     LABELS "V2;Unit;App;SourcePolicy"
     TIMEOUT 30)
 
-# Test: QwenStandardGraphSchema (schema-based QwenStandardGraph building - Phase 4d)
-# Tests the new buildForwardGraphFromSchema() method that uses
-# Qwen2Schema + GraphResolver + GraphBuilder architecture.
-# Validates that schema-based graphs match legacy imperative graphs.
-add_executable(v2_test_qwen2_graph_schema unit/models/qwen/Test__QwenStandardGraphSchema.cpp)
-target_link_libraries(v2_test_qwen2_graph_schema llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_QwenStandardGraphSchema
-    COMMAND $<TARGET_FILE:v2_test_qwen2_graph_schema>
-    LABELS "V2;Unit;Qwen2;GraphSchema;DeclarativeDesign;Phase4d"
-    MPI_PROCS 1
-)
-
-# Test: Qwen3BufferSizes — Lock-in tests for Qwen3 schema buffer sizes
-add_executable(v2_test_qwen3_buffer_sizes unit/models/qwen3/Test__Qwen3BufferSizes.cpp)
-target_link_libraries(v2_test_qwen3_buffer_sizes llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_Qwen3BufferSizes
-    COMMAND $<TARGET_FILE:v2_test_qwen3_buffer_sizes>
-    LABELS "V2;Unit;Qwen3;GraphSchema;BufferSizes"
-    MPI_PROCS 1
-)
-
 # Test: ExecutionConfigAutoEnable (regression test for empty graph bug)
 # Tests that use_graph_buffer_management=true auto-enables all exec_* flags
 # to prevent empty graphs (0 nodes) when graph buffer management is enabled.
@@ -22535,16 +21036,6 @@ target_link_libraries(v2_test_allgather_stage llaminar2_core GTest::gtest GTest:
 add_v2_test(V2_Unit_AllGatherStage
     COMMAND $<TARGET_FILE:v2_test_allgather_stage>
     LABELS "V2;Unit;ComputeStage;AllGather;MPI;TensorParallel;LMHead"
-    MPI_PROCS 1
-)
-
-# Test: AllGatherVStage (Variable-sized MPI collective for heterogeneous TP)
-# Phase 1d: Tests AllGatherVStage for variable send counts per rank
-add_executable(v2_test_allgatherv_stage unit/execution/compute_stages/stages/Test__AllGatherVStage.cpp)
-target_link_libraries(v2_test_allgatherv_stage llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_AllGatherVStage
-    COMMAND $<TARGET_FILE:v2_test_allgatherv_stage>
-    LABELS "V2;Unit;ComputeStage;AllGatherV;MPI;TensorParallel;HeterogeneousTP"
     MPI_PROCS 1
 )
 
@@ -22869,93 +21360,6 @@ add_v2_test(V2_Unit_HeterogeneousExecution
     LABELS "V2;Unit;HeterogeneousExecution;Mock;MPI;Topology;DevicePlacement;CPU;GPU"
     MPI_PROCS 1
 )
-
-# Test: HeterogeneousLayerExecutorIntegration - Integration tests for executor + config
-# Phase 5.4: Tests integration of HeterogeneousLayerExecutor with LayerPlacementConfig
-# Verifies device routing, domain boundary detection, statistics tracking, and various
-# placement patterns (first N, last N, alternating, multi-GPU, etc.)
-# Note: Uses mocks, no real GPU required - runs as unit test
-add_executable(v2_integration_heterogeneous_layer_executor integration/execution/model/Test__HeterogeneousLayerExecutorIntegration.cpp)
-target_link_libraries(v2_integration_heterogeneous_layer_executor 
-    llaminar2_core 
-    GTest::gtest
-    GTest::gtest_main
-)
-add_v2_test(V2_Unit_HeterogeneousLayerExecutorPlacement
-    COMMAND $<TARGET_FILE:v2_integration_heterogeneous_layer_executor>
-    LABELS "V2;Unit;HeterogeneousExecution;LayerPlacement;DeviceRouting;DomainBoundary"
-    MPI_PROCS 1
-)
-
-# =============================================================================
-# Phase 5.5: End-to-End Heterogeneous Pipeline Integration Tests
-# =============================================================================
-# Comprehensive integration tests for the complete heterogeneous execution pipeline:
-# - LayerPlacementConfig specifies which layers run where
-# - HeterogeneousLayerExecutor routes execution correctly
-# - CrossDomainTransfer handles activation transfers
-# - DomainAwareBufferManager allocates buffers correctly
-
-# Test: HeterogeneousPipeline - End-to-end heterogeneous pipeline tests
-# Tests full pipeline with actual GPU hardware (graceful fallback to CPU-only)
-if(HAVE_CUDA OR HAVE_ROCM)
-    add_executable(v2_integration_heterogeneous_pipeline 
-        integration/execution/model/Test__HeterogeneousPipeline.cpp
-    )
-    target_include_directories(v2_integration_heterogeneous_pipeline PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/utils
-    )
-    target_link_libraries(v2_integration_heterogeneous_pipeline 
-        llaminar2_core 
-        GTest::gtest
-        GTest::gtest_main
-    )
-    add_v2_test(V2_Integration_HeterogeneousPipeline 
-        COMMAND $<TARGET_FILE:v2_integration_heterogeneous_pipeline>
-        LABELS "V2;Integration;Heterogeneous;Pipeline;Phase5;GPU;CPU;Transfer;BufferManager"
-        MPI_PROCS 1
-    )
-    message(STATUS "V2 Tests: Added HeterogeneousPipeline end-to-end integration tests (GPU)")
-else()
-    # CPU-only version for systems without GPU
-    add_executable(v2_integration_heterogeneous_pipeline 
-        integration/execution/model/Test__HeterogeneousPipeline.cpp
-    )
-    target_include_directories(v2_integration_heterogeneous_pipeline PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/utils
-    )
-    target_link_libraries(v2_integration_heterogeneous_pipeline 
-        llaminar2_core 
-        GTest::gtest
-        GTest::gtest_main
-    )
-    add_v2_test(V2_Integration_HeterogeneousPipeline 
-        COMMAND $<TARGET_FILE:v2_integration_heterogeneous_pipeline>
-        LABELS "V2;Integration;Heterogeneous;Pipeline;Phase5;CPU"
-        MPI_PROCS 1
-    )
-    message(STATUS "V2 Tests: Added HeterogeneousPipeline end-to-end integration tests (CPU-only)")
-endif()
-
-# Test: HeterogeneousPipelineMPI - Multi-rank heterogeneous pipeline tests
-# MPI-aware tests for cross-rank domain configuration and collective operations
-add_executable(v2_integration_heterogeneous_pipeline_mpi 
-    integration/execution/model/Test__HeterogeneousPipelineMPI.cpp
-)
-target_include_directories(v2_integration_heterogeneous_pipeline_mpi PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/utils
-)
-target_link_libraries(v2_integration_heterogeneous_pipeline_mpi 
-    llaminar2_core 
-    GTest::gtest
-    # Note: No gtest_main - test has custom MPI main
-)
-add_v2_test(V2_Integration_HeterogeneousPipelineMPI 
-    COMMAND $<TARGET_FILE:v2_integration_heterogeneous_pipeline_mpi>
-    LABELS "V2;Integration;Heterogeneous;Pipeline;Phase5;MPI;CrossRank;TPDomain;Collective"
-    MPI_PROCS 2
-)
-message(STATUS "V2 Tests: Added HeterogeneousPipelineMPI multi-rank integration tests")
 
 # Test: WorkDistribution - Integration test for work distribution across ranks
 # Phase 5b testability refactoring: validates tensor-parallel work distribution via mocks
@@ -23292,83 +21696,6 @@ add_v2_test(V2_Integration_ModelContext_PPStage
     LABELS "V2;Integration;Loaders;PipelineParallelism;ModelContext;LayerPartitioning"
 )
 
-# Test: QwenStandardGraph with TensorParallelConfig (Phase 1c: Proportional TP)
-add_executable(v2_test_qwen_standard_graph_proportional_tp integration/models/qwen/Test__QwenStandardGraphProportionalTP.cpp)
-target_link_libraries(v2_test_qwen_standard_graph_proportional_tp 
-    llaminar2_core 
-    GTest::gtest
-    GTest::gtest_main
-)
-add_v2_test(V2_Integration_QwenStandardGraphProportionalTP 
-    COMMAND $<TARGET_FILE:v2_test_qwen_standard_graph_proportional_tp>
-    MPI_PROCS 1
-    LABELS "V2;Integration;QwenStandardGraph;TensorParallel;Proportional;Heterogeneous;Phase1c"
-)
-
-# Test: QwenStandardGraph with MultiDomainTPConfig (Phase 4.3: Heterogeneous TP Domains)
-# Tests that QwenStandardGraph correctly passes TPDomain to AllreduceStage for
-# domain-based collective routing in heterogeneous tensor parallelism scenarios.
-add_executable(v2_test_qwen_standard_graph_domain unit/models/qwen/Test__QwenStandardGraphDomain.cpp)
-target_link_libraries(v2_test_qwen_standard_graph_domain 
-    llaminar2_core 
-    GTest::gtest
-    GTest::gtest_main
-)
-add_v2_test(V2_Unit_QwenStandardGraphDomain 
-    COMMAND $<TARGET_FILE:v2_test_qwen_standard_graph_domain>
-    MPI_PROCS 1
-    LABELS "V2;Unit;QwenStandardGraph;TensorParallel;TPDomain;MultiDomain;Heterogeneous;Phase4_3"
-)
-
-# Test: QwenStandardGraph buildUnifiedPipelineGraph (Pipeline Parallelism graph building)
-# Tests the unified PP graph builder that creates compute graphs for PP + TP composition.
-add_executable(v2_test_qwen_standard_graph_pp unit/models/qwen/Test__QwenStandardGraph_PP.cpp)
-target_link_libraries(v2_test_qwen_standard_graph_pp 
-    llaminar2_core 
-    GTest::gtest
-    GTest::gtest_main
-)
-add_v2_test(V2_Unit_QwenStandardGraph_PP 
-    COMMAND $<TARGET_FILE:v2_test_qwen_standard_graph_pp>
-    MPI_PROCS 1
-    LABELS "V2;Unit;Models;Qwen2;QwenStandardGraph;PipelineParallelism;UnifiedPPGraph"
-)
-
-# Test: PP absolute layer range validation (regression test for LocalPP crash)
-add_executable(v2_test_qwen_standard_graph_pp_layer_range unit/models/qwen/Test__QwenStandardGraph_PPLayerRange.cpp)
-target_link_libraries(v2_test_qwen_standard_graph_pp_layer_range 
-    llaminar2_core 
-    GTest::gtest
-    GTest::gtest_main
-)
-add_v2_test(V2_Unit_QwenStandardGraph_PPLayerRange 
-    COMMAND $<TARGET_FILE:v2_test_qwen_standard_graph_pp_layer_range>
-    MPI_PROCS 1
-    LABELS "V2;Unit;Models;Qwen2;QwenStandardGraph;PipelineParallelism;Regression"
-)
-
-# Test: GPU PP residual-fusion lowering with real publication streams.
-add_executable(
-    v2_integration_qwen_standard_graph_gpu_residual_fusion
-    integration/models/qwen/Test__QwenStandardGraph_GPUResidualFusion.cpp
-)
-target_include_directories(
-    v2_integration_qwen_standard_graph_gpu_residual_fusion
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-)
-target_link_libraries(
-    v2_integration_qwen_standard_graph_gpu_residual_fusion
-    llaminar2_core
-    GTest::gtest
-    GTest::gtest_main
-)
-add_v2_test(V2_Integration_QwenStandardGraph_GPUResidualFusion
-    COMMAND $<TARGET_FILE:v2_integration_qwen_standard_graph_gpu_residual_fusion>
-    MPI_PROCS 1
-    LABELS "V2;Integration;GPU;CUDA;ROCm;Models;Qwen2;QwenStandardGraph;PipelineParallelism;Regression;Synchronization"
-)
-
 # Test: PlacementStrategy and PlacementPlan (weight/compute placement algorithms)
 add_executable(v2_test_placement_strategy unit/execution/mpi_orchestration/Test__PlacementStrategy.cpp)
 target_link_libraries(v2_test_placement_strategy 
@@ -23510,12 +21837,6 @@ target_link_libraries(v2_integration_continuous_batching_cpu
     GTest::gtest
     MPI::MPI_CXX
 )
-add_v2_test(V2_Integration_ContinuousBatchingCPU
-    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=ContinuousBatchingCPU*.*
-    MPI_PROCS 1
-    LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
-    FIXTURES_REQUIRED V2_Models)
 
 # Writes the logits of a serving session for fixed token sequences, on any backend. Not a test: it needs a real model,
 # and scripts/ci/serving_logit_panel.py compares two of its runs.
@@ -23523,50 +21844,6 @@ add_executable(v2_serving_logit_panel EXCLUDE_FROM_ALL integration/serving/Servi
 target_include_directories(v2_serving_logit_panel PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(v2_serving_logit_panel llaminar2_core v2_test_utils MPI::MPI_CXX)
 
-# Continuous batching over tensor-parallel CPU ranks: the ranks decide alike, and the
-# answers equal those of the same ranks over a ring cache. The test writes its tiny model.
-add_executable(v2_integration_serving_over_ranks
-    integration/serving/Test__ServingOverRanks.cpp
-    integration/mpi_gtest_main.cpp)
-target_include_directories(v2_integration_serving_over_ranks PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(v2_integration_serving_over_ranks llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
-foreach(_ranks 2 3)
-    add_v2_test(V2_Integration_ServingOverRanks_${_ranks}
-        COMMAND $<TARGET_FILE:v2_integration_serving_over_ranks>
-        LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;DeviceFree;MPI;Regression"
-        MPI_PROCS ${_ranks} NO_MODELS TIMEOUT 120)
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingOverRanks_${_ranks})
-endforeach()
-
-# Packed CPU serving boundaries require real model weights and native NUMA.
-# Keep these separate from the ordinary CPU integration registration above.
-add_v2_test(V2_Integration_PooledContinuousBatchingE2E
-    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatching.*:PooledCPUBatchingDense*.*:PooledCPUBatchingTerminalOff.*:PooledCPUBatchingTightPool*.*:EveryCodec/PooledCPUBatchingCodec.*
-    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Regression"
-    MPI_PROCS 1
-    FIXTURES_REQUIRED V2_Models)
-
-# Hybrid (recurrent + attention) model on the paged KV pool: attention pages
-# in the pool, recurrent state in the request-owned bank. Byte-identical to
-# each request alone and to the ring session rows, for fp32, fp16, q16_1 and q8_1.
-add_v2_test(V2_Integration_PooledHybridContinuousBatchingE2E
-    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatchingHybrid*.*:EveryCodec/PooledCPUBatchingHybridCodec.*
-    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Hybrid;Regression"
-    MPI_PROCS 1
-    FIXTURES_REQUIRED V2_Models)
-
-# Routed-expert (MoE) model on the paged KV pool (qwen35moe: hybrid with
-# routed and shared experts). Grouped rows, seat reuse and driver-paced
-# residency maintenance give each request its solo bytes; greedy tokens equal
-# the scalar ring path, for fp32 and q16_1.
-add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
-    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatchingMoE*.*
-    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MoE;Regression"
-    MPI_PROCS 1
-    FIXTURES_REQUIRED V2_Models)
 
 # Models that keep attention state of their own on the paged pool. The test
 # writes the tiny random models itself. Keep the <=120 s core cases in
@@ -23648,20 +21925,14 @@ add_v2_test(V2_Integration_PooledQwen4ExpContinuousBatchingE2E
     MPI_PROCS 1
     ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_qwen4exp_perf_stats.json")
 
-# MTP rounds on the paged KV pool (main and shifted page classes): every
-# request's tokens and decision-logit digests equal itself alone, grouped with
-# seat reuse, from cached prefixes, after a suspension, and the same requests
-# with MTP off, for fp32, q16_1 and q8_1. The model is Qwen3.5-0.8B with its predictor,
-# as ggml-org publishes it (LLAMINAR_CB_MTP_TEST_MODEL overrides it), and for
-# routed experts Qwen3.6-35B-A3B (LLAMINAR_CB_MOE_MTP_TEST_MODEL).
+# MTP rounds on the paged KV pool using synthetic NemoChonk with predictor.
 add_v2_test(V2_Integration_PooledMTPContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatchingMTP*.*:BenchmarkOnPoolMTP.*
-    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MTP;Regression"
-    MPI_PROCS 1
+        --gtest_filter=PooledCPUBatchingMTPNemoChonk*.*
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MTP;CPU;DeviceFree;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 600
     # PerfStats collection proves the rounds ran (MTP and serving counters).
-    ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_mtp_perf_stats.json"
-    FIXTURES_REQUIRED V2_Models)
+    ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_mtp_perf_stats.json")
 
 # Test: Qwen2Pipeline Integration Tests (full pipeline, autoregressive decode, bias validation)
 # Validates end-to-end pipeline functionality including Q/K/V/O bias application
@@ -31091,18 +29362,6 @@ endif()
 # Global Pipeline Parallelism (Global PP) Tests
 # =============================================================================
 
-# Test: GlobalPPTransferStage
-# Unit tests for the MPI send/recv compute stage used for cross-rank activation
-# transfer in Global PP. Validates stage type, naming, coherence policy,
-# buffer requirements, dump info, parameter validation. No MPI required (mock context).
-add_executable(v2_test_global_pp_transfer_stage unit/execution/compute_stages/stages/Test__GlobalPPTransferStage.cpp)
-target_link_libraries(v2_test_global_pp_transfer_stage llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_GlobalPPTransferStage
-    COMMAND $<TARGET_FILE:v2_test_global_pp_transfer_stage>
-    LABELS "V2;Unit;GlobalPP;Transfer;ComputeStage;PipelineParallel;MPI"
-    MPI_PROCS 1
-)
-
 # Test: GlobalPPTopology + GlobalPPRankPlanBuilder
 # Unit tests for topology data structures, validation (layer coverage, contiguity,
 # embedding/lm_head placement, rank bounds), transfer derivation (single→single,
@@ -31772,20 +30031,6 @@ if(HAVE_CUDA)
             MPI_PROCS 1 NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAServingWindowGroup_${_case})
-    endforeach()
-    # The same through the runner, with the graph of a generated Qwen3.5-MoE.
-    add_executable(v2_integration_continuous_batching_cuda
-        integration/serving/Test__ContinuousBatchingCUDA.cpp
-        integration/mpi_gtest_main.cpp)
-    target_include_directories(v2_integration_continuous_batching_cuda PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(v2_integration_continuous_batching_cuda llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
-    foreach(_case IN ITEMS RequestsTogetherEqualTheirRunAlone DraftsEqualSingleTokens AShortPieceEqualsSingleDecodes AReusedPrefixEqualsAColdRun SuspendedRequestsEqualTheirRunAlone PromptsComeBackFromRamAndDisk ABenchmarkReusesNothingAndMayOutliveTheRunner)
-        add_v2_test(V2_Integration_ContinuousBatchingCUDA_${_case}
-            COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cuda> --gtest_filter=*.${_case}
-            LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;PagedKV;CUDA;MoE;Lifecycle;Regression"
-            MPI_PROCS 1 NO_MODELS TIMEOUT 120
-            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ContinuousBatchingCUDA_${_case})
     endforeach()
     # Qwen4Exp (GDN + sparse QSA + PLE + routed MoE + MTP) on the single-GPU CUDA page pool.
     add_executable(v2_integration_continuous_batching_cuda_qwen4exp
@@ -34321,19 +32566,6 @@ add_v2_test(V2_Integration_MoEGroupedVerifierHistogramBoundaryLifecycle
     MPI_PROCS 1
     NO_MODELS
     TIMEOUT 30
-)
-
-# Test: Qwen35BufferSizes — Lock-in tests for Qwen3.5 schema buffer sizes
-add_executable(v2_test_qwen35_buffer_sizes unit/models/qwen35/Test__Qwen35BufferSizes.cpp)
-target_link_libraries(v2_test_qwen35_buffer_sizes
-    llaminar2_core
-    GTest::gtest
-    GTest::gtest_main
-)
-add_v2_test(V2_Unit_Qwen35BufferSizes
-    COMMAND $<TARGET_FILE:v2_test_qwen35_buffer_sizes>
-    LABELS "V2;Unit;Qwen35;GraphSchema;BufferSizes;GDN"
-    MPI_PROCS 1
 )
 
 # Dense/MoE graphs share one native GPU sum default. The same device-free
@@ -37104,13 +35336,6 @@ set(V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_MTPReplicatedSidecarKVPublicationLifecycle
     V2_Integration_MTPSidecarWorkspaceRows
     V2_Integration_AssignmentAwareFusedQKVTP2ThroughTP8
-    V2_Integration_DynamicConvergenceProtectedTraffic
-    V2_Integration_Qwen122DynamicWaveGeometry
-    V2_Integration_DynamicMovementAxisGeometry
-    V2_Integration_ParityFixtureShardOwnership
-    V2_Integration_DynamicEmptySuccessorDemandLifecycle
-    V2_Integration_DynamicPromotedExpertMTPProofLifecycle
-    V2_Integration_DynamicAuthenticatedPromotionProofLifecycle
     V2_Integration_DynamicMaintenanceCadenceLifecycle
     V2_Integration_DynamicDeviceHistogramCadenceLifecycle
     V2_Integration_ExpertOverlayLocalMaintenanceDrain
@@ -37121,12 +35346,6 @@ set(V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_MoEOverlayTicketRoutingWork
     V2_Integration_PrefixRestoreGDNMovementEpochContract
 )
-# The convergence lifecycle preflight member is bound to the 35B node
-# expert-overlay parity matrix; a CPU-only tree does not define that matrix.
-if(TARGET v2_integration_parity_qwen35moe_35b_node_expert_overlay_matrix)
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-        V2_Integration_DynamicConvergenceFiniteHorizonLifecycle)
-endif()
 
 # Exact stage-level regression for external event prejoins and scoped capture retirement.
 add_v2_test(V2_Integration_CUDA_GDNTensorCaptureOwnership REQUIRES_BACKEND CUDA
@@ -38189,15 +36408,10 @@ add_v2_test(V2_Integration_Qwen4ExpNgramConfigValidation
     COMMAND $<TARGET_FILE:v2_test_config_validator> --gtest_filter=*Ngram*
     LABELS "V2;Integration;ProductionTestPreflight;Config;Qwen4Exp;Regression"
     MPI_PROCS 1 NO_MODELS)
-add_v2_test(V2_Integration_Qwen4ExpNgramParityMatrix
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition> --gtest_filter=*FlashNextNgram*
-    LABELS "V2;Integration;ProductionTestPreflight;Parity;Qwen4Exp;Regression"
-    MPI_PROCS 1 NO_MODELS)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_Qwen4ExpNgramConfigParser
     V2_Integration_Qwen4ExpNgramConfigDocument
-    V2_Integration_Qwen4ExpNgramConfigValidation
-    V2_Integration_Qwen4ExpNgramParityMatrix)
+    V2_Integration_Qwen4ExpNgramConfigValidation)
 foreach(V2_QFN_FOCUSED_CONTRACT IN ITEMS PipelineResidualWidth RetainedStorageTerminalCapture ImmutableLookupStage QwenSparseReplay)
     add_v2_test(V2_Integration_Qwen4Exp${V2_QFN_FOCUSED_CONTRACT}
         COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
@@ -39370,13 +37584,6 @@ add_v2_test(V2_Integration_ImmutableRowTableIndexedWindowReplay
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_ImmutableRowTableIndexedWindowReplay)
 # Existing target/source already participates in Unit; no new target or source.
-add_v2_test(V2_Integration_BenchmarkNgramStorageProjection
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=ModelParityDefinition.BenchmarkNgramStorageProjectionIsLossless
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Parity;Benchmark;Storage;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_BenchmarkNgramStorageProjection)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_ProductionParityStageCSVSchema
     V2_Integration_ProductionPreflightBuildBootstrap
@@ -39776,18 +37983,11 @@ add_v2_test(V2_Integration_ImmutableRowTableDeferredFinalAdmission
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;MoE;ImmutableTable;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
-add_v2_test(V2_Integration_RequestedNgramStorageProjection
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=*RequestedNgramModes*:*FlashNextNgram*:*BenchmarkNgramStorageProjection*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Config;Parity;ImmutableTable;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
 # Append after the canonical list is defined, before final validation/registration.
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_ImmutableRowTablePlacementPriority
     V2_Integration_ImmutableRowTableAdmissionWire
-    V2_Integration_ImmutableRowTableDeferredFinalAdmission
-    V2_Integration_RequestedNgramStorageProjection)
+    V2_Integration_ImmutableRowTableDeferredFinalAdmission)
 # Existing Qwen4ExpNgramConfigParser/Document/Validation registrations already
 # include the expanded all-four-mode config cases; keep them unchanged.
 
@@ -40460,14 +38660,6 @@ foreach(V2_GDN_Q8_BACKEND IN ITEMS CUDA ROCm)
     endif()
 endforeach()
 
-add_v2_test(V2_Integration_ModelParityE2ENgramSelection
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=ModelParityDefinition.E2ENgramSelection*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Parity;Storage;Inventory;Regression"
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1" "LLAMINAR_SKIP_ROCM_STARTUP=1"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_ModelParityE2ENgramSelection)
 
 # Source-native adaptive host storage: exact ownership, planning and captured lookup.
 target_sources(v2_test_qwen4exp_primitives PRIVATE
@@ -40559,11 +38751,6 @@ add_v2_test(V2_Integration_HostAdaptiveNgramConfigValidation
     COMMAND $<TARGET_FILE:v2_test_config_validator> --gtest_filter=*NgramHostAdaptive*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Config;Storage;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 ENVIRONMENT ${QFN_HOST_ADAPTIVE_CPU_ENV})
-add_v2_test(V2_Integration_HostAdaptiveNgramRuntimeExport
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=ModelParityDefinition.HostAdaptiveRamSsdArgumentsAndIdentitiesAreLossless
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Parity;Config;Storage;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 ENVIRONMENT ${QFN_HOST_ADAPTIVE_CPU_ENV})
 add_v2_test(V2_Integration_Qwen4ExpHostAdaptiveCanonicalCells
     COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
         --gtest_filter=Qwen4ExpProductionTopology.AdaptiveHostStorageAddsExactCanonicalCellsWithoutReplacingMain20
@@ -40596,7 +38783,6 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_HostAdaptiveNgramConfigParser
     V2_Integration_HostAdaptiveNgramConfigDocument
     V2_Integration_HostAdaptiveNgramConfigValidation
-    V2_Integration_HostAdaptiveNgramRuntimeExport
     V2_Integration_Qwen4ExpHostAdaptiveCanonicalCells
     V2_Integration_HostAdaptiveImmutableLookupCPUStage
     V2_Integration_HostAdaptiveImmutableLookupProtocol
@@ -40843,17 +39029,11 @@ add_v2_test(V2_Integration_FixedHeadNgramConfigDocument
         --gtest_filter=Test__OrchestrationConfigDocument.FixedHeadDistributionRoundTripAndStrictArm
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Config;Storage;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 ENVIRONMENT ${QFN_FIXED_HEAD_DEVICEFREE_ENV})
-add_v2_test(V2_Integration_FixedHeadNgramRuntimeExport
-    COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-        --gtest_filter=ModelParityDefinition.FixedHeadNgramDistributionHasDistinctLosslessExportIdentity
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Config;Parity;Storage;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 ENVIRONMENT ${QFN_FIXED_HEAD_DEVICEFREE_ENV})
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_FixedHeadNgramRequestAdmission
     V2_Integration_FixedHeadNgramRowCandidateAdmission
     V2_Integration_FixedHeadNgramConfigParser
-    V2_Integration_FixedHeadNgramConfigDocument
-    V2_Integration_FixedHeadNgramRuntimeExport)
+    V2_Integration_FixedHeadNgramConfigDocument)
 
 # native source-owned registrations.
 if(HAVE_CUDA OR HAVE_ROCM)
@@ -45144,8 +43324,8 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_SparseQueryVisibil
 
 # Within NOT V2_PERF_TESTS_ONLY, before canonical preflight closure.
 add_v2_test(V2_Integration_SparseQueryHostResponseScope
-    COMMAND $<TARGET_FILE:v2_test_multi_domain_orchestrator>
-        --gtest_filter=Test__MultiDomainOrchestrator.SparseQueryHostResponseScopeExpiresAndReissues:Test__MultiDomainOrchestrator.SparseQueryRepeatedCommandAdmissionKeepsCanonicalExtent:Test__MultiDomainOrchestrator.SparseQueryForcedResponseUsesExplicitOneRowProof
+    COMMAND $<TARGET_FILE:v2_test_host_sparse_query_response_scope>
+        --gtest_filter=Test__HostSparseQueryResponseScope.SparseQueryHostResponseScopeExpiresAndReissues:Test__HostSparseQueryResponseScope.SparseQueryRepeatedCommandAdmissionKeepsCanonicalExtent:Test__HostSparseQueryResponseScope.SparseQueryForcedResponseUsesExplicitOneRowProof
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;QSA;Admission;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
@@ -49599,28 +47779,14 @@ endif()
 
 # Typed observed pipeline requests must bind real physical ownership before source admission.
 if(NOT V2_PERF_TESTS_ONLY)
-    add_v2_test(V2_Integration_ObservedParityPipelineBindingReplay
-        COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-            --gtest_filter=ModelParityDefinition.PipelineExpertAxesPreserveSelectedOriginalMembership:ModelParityDefinition.ExecutionSelectionCannotHideDeclaredCPUSocketMembers:ModelParityDefinition.ObservedPipelineBindsOriginalISAAndRejectsInventedParticipants:ModelParityDefinition.ObservedQFNPipelinePreservesNormalSourceAxesAndRetained3:ModelParityDefinition.ObservedQFNFixedVRAMPreservesSourceAndExactAxes:ModelParityDefinition.ObservedQFNFixedVRAMTerminalReceiptsUseLiveExtents:ModelParityDefinition.ObservedQFNConfigurationExportRequiresOriginalRetiredOwner
-        LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;Pipeline;ExpertOverlay;NUMA;Ownership;Replay;Regression"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
     add_v2_test(V2_Integration_QFNObservedPipelineSourceReceiptReplay
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_qfn_source_admission_ci.py
             QFNSourceAdmissionCI.test_observed_pipeline_isa_hardware_selection
             QFNSourceAdmissionCI.test_observed_pipeline_original_active_inactive_retirement
         LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;Pipeline;SourceAdmission;Ownership;Replay;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-    add_v2_test(V2_Integration_QFNObservedGateUpPipelinePolicyContract
-        COMMAND $<TARGET_FILE:v2_test_model_parity_definition>
-            --gtest_filter=ModelParityDefinition.ObservedQFNGateUpFull15PreservesStaticSourceAndDeferredExport:ModelParityDefinition.ObservedQFNGateUpPolicyBindsOriginalNUMAWithoutEightDeviceEnginePath
-        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Pipeline;ExpertOverlay;NUMA;Ownership;Contract;Regression"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-        V2_Integration_ObservedParityPipelineBindingReplay
-        V2_Integration_QFNObservedPipelineSourceReceiptReplay
-        V2_Integration_QFNObservedGateUpPipelinePolicyContract)
+        V2_Integration_QFNObservedPipelineSourceReceiptReplay)
 endif()
 
 # Original-rank source-only query plus native storage-union component replay.

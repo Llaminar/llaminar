@@ -10,6 +10,7 @@
 #include "execution/mtp/MTPGraphOwnerPlan.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/PersistentStateMemoryEstimator.h"
+#include "../../utils/SyntheticPlanningFixtureRegistration.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -22,7 +23,7 @@ namespace llaminar2::test::maximum_context {
  * fact. */
 inline ModelMemoryProfile maximumContextGeometry(bool moe) {
   ModelMemoryProfile p;
-  p.architecture = moe ? "qwen35moe" : "qwen35";
+  p.architecture = moe ? syntheticMoEArch() : syntheticDenseArch();
   p.n_layers = moe ? 41 : 65;
   p.mtp_layer_count = 1;
   p.max_seq_len = 262144;

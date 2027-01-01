@@ -493,7 +493,9 @@ namespace llaminar2::primitives
 #if defined(LLAMINAR_HAS_AVX2)
         const __m256 neg_inf = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
         const __m256 scale_ps = _mm256_set1_ps(scale);
-        const int live_cols = causal ? std::min(cols, std::max(0, row_idx + 1)) : cols;
+        const int live_cols = causal
+            ? static_cast<int>(std::min<int64_t>(cols, std::max<int64_t>(0, static_cast<int64_t>(row_idx) + 1)))
+            : cols;
 
         // Pass 1: Find max
         __m256 vmax = neg_inf;
@@ -573,7 +575,9 @@ namespace llaminar2::primitives
 #if defined(LLAMINAR_HAS_AVX512)
         const __m512 neg_inf = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
         const __m512 scale_ps = _mm512_set1_ps(scale);
-        const int live_cols = causal ? std::min(cols, std::max(0, row_idx + 1)) : cols;
+        const int live_cols = causal
+            ? static_cast<int>(std::min<int64_t>(cols, std::max<int64_t>(0, static_cast<int64_t>(row_idx) + 1)))
+            : cols;
 
         // Pass 1: Find max
         __m512 vmax = neg_inf;

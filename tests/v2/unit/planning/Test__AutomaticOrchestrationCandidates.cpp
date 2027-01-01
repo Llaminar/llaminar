@@ -1633,7 +1633,7 @@ TEST(AutomaticOrchestrationCandidates, MultiTierOverlayQwen35MoEUsesTensorShardC
         SCOPED_TRACE(::testing::Message() << "predictor=" << with_predictor);
         const test::PlanningGGUFFixture file(/*moe=*/true, with_predictor);
         const auto source = readPlanningModelMetadata(file.path());
-        ASSERT_EQ(source.memoryProfile().architecture, "qwen35moe");
+        ASSERT_EQ(source.memoryProfile().architecture, test::kTestSyntheticMoEArch);
         ASSERT_FALSE(source.memoryProfile().flash_next);
         for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
             for (const bool mixed : {false, true})

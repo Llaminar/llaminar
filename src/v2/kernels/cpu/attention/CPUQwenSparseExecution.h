@@ -60,10 +60,18 @@ namespace native=::llaminar2::cpu::qsa_native;
     return m;
 }
 
-/** @brief Vectorized exp(src[i] - m) -> dst[i] across [begin, end), 0-ULP bit-identical across ISAs. */
+/** @brief Vectorized exp(src[i] - m) -> dst[i] across [begin, end), 0-ULP bit-identical across ISAs
+ *  (or exact libm `std::exp` when `exact_std_exp` is required by rotated-basis byte-exactness). */
 [[gnu::always_inline]] inline void qsaExpSubRange(
-    const float *src, float *dst, int begin, int end, float m, ISALevel isa) noexcept
+    const float *src, float *dst, int begin, int end, float m, ISALevel isa, bool exact_std_exp = false) noexcept
 {
+    if (exact_std_exp)
+    {
+        for (int i = begin; i < end; ++i)
+            dst[i] = std::exp(src[i] - m);
+        (void)isa;
+        return;
+    }
     int i = begin;
 #if defined(__AVX512F__)
     if (isa == ISALevel::AVX512 && i + 16 <= end)
@@ -114,11 +122,11 @@ namespace native=::llaminar2::cpu::qsa_native;
     (void)isa;
 }
 
-/** @brief Exact in-place QSA softmax row with 0-ULP bit-identical exp, ascending sum, and IEEE div. */
+/** @brief Exact in-place QSA softmax row with 0-ULP bit-identical exp (or exact std::exp for rotated basis), ascending sum, and IEEE div. */
 [[gnu::always_inline]] inline void qsaSoftmaxRowInPlace(
-    float *row_logits, int count, float m, ISALevel isa) noexcept
+    float *row_logits, int count, float m, ISALevel isa, bool exact_std_exp = false) noexcept
 {
-    qsaExpSubRange(row_logits, row_logits, 0, count, m, isa);
+    qsaExpSubRange(row_logits, row_logits, 0, count, m, isa, exact_std_exp);
     float denominator = 0.0f;
     for (int i = 0; i < count; ++i)
         denominator += row_logits[i];
@@ -762,8 +770,9 @@ private:
             }
         });
 
+        const bool exact_exp = isRotated();
         for(int h=0;h<HeadCount;++h)
-            qsaSoftmaxRowInPlace(logits[h],count,maximum[h],isa_);
+            qsaSoftmaxRowInPlace(logits[h],count,maximum[h],isa_,exact_exp);
 
         withDecoder(values_,kvHead,[&](const auto&decoder)
         {

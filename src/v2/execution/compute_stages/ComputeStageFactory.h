@@ -27,7 +27,6 @@
 #include "stages/AllreduceStage.h"
 #include "stages/TPAllreduceStage.h"
 #include "stages/AllGatherStage.h"
-#include "stages/AllGatherVStage.h"
 #include "stages/SendActivationsStage.h"
 #include "stages/ReceiveActivationsStage.h"
 #include "stages/MoEExpertComputeStage.h"
@@ -54,7 +53,6 @@
 #include "stages/GatedRMSNormStage.h"
 #include "stages/AttentionOutputGateStage.h"
 #include "stages/QGateSplitStage.h"
-#include "stages/FusedAddAllreduceStage.h"
 #include "stages/MTPConcatStage.h"
 #include "stages/MTPVerifierPreparationStage.h"
 #include "stages/MTPVerifierOutcomeStage.h"
@@ -171,12 +169,6 @@ namespace llaminar2
          */
         static std::unique_ptr<IComputeStage> createFusedResidualNorm(
             const FusedResidualNormStage::Params &params);
-
-        /**
-         * @brief Create a fused residual-add + TP allreduce stage
-         */
-        static std::unique_ptr<IComputeStage> createFusedAddAllreduce(
-            const FusedAddAllreduceStage::Params &params);
 
         // =====================================================================
         // Attention Stages
@@ -487,22 +479,6 @@ namespace llaminar2
          */
         static std::unique_ptr<IComputeStage> createAllGather(
             const AllGatherStage::Params &params);
-
-        /**
-         * @brief Create a variable-sized AllGather stage for heterogeneous tensor parallelism
-         *
-         * Unlike regular AllGather which assumes equal send counts, AllGatherV supports
-         * variable send counts per rank. This is needed when devices have different
-         * head counts (e.g., 20 heads on NVIDIA vs 8 heads on AMD).
-         *
-         * Input: local_input [seq_len, local_dim] - this rank's data
-         * Output: full_output [seq_len, sum(recv_counts)] - all gathered data
-         *
-         * @param params AllGatherV parameters including recv_counts and displacements per rank
-         * @return AllGatherVStage instance
-         */
-        static std::unique_ptr<IComputeStage> createAllGatherV(
-            const AllGatherVStage::Params &params);
 
         /**
          * @brief Create a SendActivations stage for pipeline parallelism

@@ -11,7 +11,7 @@
 
 #include <gtest/gtest.h>
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "config/TPDomain.h"
 #include "backends/DeviceId.h"
 #include "utils/MPIContext.h"

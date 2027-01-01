@@ -6802,10 +6802,8 @@ TEST(Test__GraphSegmentCache, CanonicalCollectiveClassificationCoversSpecialized
         ComputeStageType::ALLGATHER,
         ComputeStageType::NATIVE_ALLGATHER,
         ComputeStageType::DEVICE_COUNTED_ALLGATHER,
-        ComputeStageType::ALLGATHER_V,
         ComputeStageType::TP_KV_CACHE_STATE_ALLGATHER,
         ComputeStageType::GDN_LIVE_STATE_ALLGATHER,
-        ComputeStageType::FUSED_ADD_ALLREDUCE,
     };
 
     for (const auto stage_type : collective_types)

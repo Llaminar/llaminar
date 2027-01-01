@@ -125,10 +125,21 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         const bool lowered_post = decode_equiv
             ? lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal)
             : lowerCUDARetainedPrefillHCFFN(graph, composition.attention_terminal);
-        if (!lowered_pre)
-            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
-        if (!lowered_post)
-            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        if (!lowered_pre || !lowered_post)
+        {
+            if (input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph CUDA paged serving requires persistent megakernel lowering for " +
+                    layer_prefix + " on " + composition.device.toString() +
+                    " (lowered_pre=" + std::string(lowered_pre ? "true" : "false") +
+                    ", lowered_post=" + std::string(lowered_post ? "true" : "false") + ")");
+            }
+        }
+        else
+        {
+            graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
+        }
         return;
     }
 #endif

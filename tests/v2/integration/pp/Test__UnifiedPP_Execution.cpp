@@ -19,7 +19,7 @@
 #include <gtest/gtest.h>
 #include <filesystem>
 
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "config/PipelineConfig.h"
 #include "config/TPDomainConfig.h"
 #include "config/PPStageConfig.h"

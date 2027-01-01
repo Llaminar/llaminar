@@ -27,6 +27,7 @@
 #include "loaders/ModelLoader.h"
 #include "planning/PlanningModelMetadata.h"
 #include "fixtures/planning/RecordedNgramOrdering.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include <gtest/gtest.h>
 #include <limits>
 #include <set>
@@ -80,7 +81,8 @@ namespace llaminar2
             /** @brief Prepare a declared rank namespace and model/retained MTP geometry. */
             explicit MemoryInputsFixture(DeviceType backend, int world_size = 1)
             {
-                model.architecture = "qwen35moe";
+                test::ensureSyntheticPlanningFixtureArchitecturesRegistered();
+                model.architecture = std::string(test::kTestSyntheticMoEArch);
                 model.n_layers = 3;
                 model.mtp_layer_count = 1;
                 model.expert_count = 8;
@@ -656,16 +658,16 @@ namespace llaminar2
      */
     TEST(MoEOverlayMemoryPlanInputs, CUDAArrivalAdmissionCoversEveryRoutedMoEBuilder)
     {
-        const std::set<std::string> routed_moe{"deepseek4", "qwen35moe", "qwen4exp"};
-        const std::set<std::string> dense{"qwen2", "qwen3", "qwen35"};
+        const std::set<std::string> routed_moe{"deepseek4", "qwen4exp"};
         // Routed MoE fused inside resident persistent per-layer megakernels: no
         // ExpertOverlay arrival sites exist, so CUDA overlay admission must refuse it.
         const std::set<std::string> fused_resident_moe{"nemochonk"};
         for (const auto &architecture : GraphBuilderRegistry::supportedArchitectures())
         {
-            if (architecture.rfind("overlay-arrival-declaration-", 0) == 0)
+            if (architecture.rfind("overlay-arrival-declaration-", 0) == 0 ||
+                architecture.rfind("test_synthetic_", 0) == 0)
                 continue;
-            EXPECT_TRUE(routed_moe.count(architecture) || dense.count(architecture) ||
+            EXPECT_TRUE(routed_moe.count(architecture) ||
                         fused_resident_moe.count(architecture))
                 << "Unclassified graph builder '" << architecture << "'";
         }

@@ -705,19 +705,23 @@ handoffs are validated before the first child materializes weights, and their
 runtime owners remain alive until the child graphs retire. These are ownership
 contracts, not another physical-memory admission or accounting surface.
 
-`MultiDomainOrchestrator`, `ModelExecutor`, and
-`HeterogeneousLayerExecutor` remain in the tree, but they are not the primary
-production entry path. `LayerExecutor` and `ILayerExecutor` are compatibility
-aliases for `DeviceGraphExecutor` and `IGraphExecutor`. New architecture work
-should use the three tiers above rather than extending those older surfaces.
+The legacy `MultiDomainOrchestrator`, `ModelExecutor`, and
+`HeterogeneousLayerExecutor` surfaces have been retired and removed.
+`LayerExecutor` and `ILayerExecutor` remain compatibility aliases for
+`DeviceGraphExecutor` and `IGraphExecutor`. All production orchestration flows
+through the three tiers above (`GlobalOrchestrator` -> `RankOrchestrator` ->
+`DeviceGraphOrchestrator`).
 
 ## 4. Declarative model graphs
 
 ### 4.1 Registration and model-specific policy
 
 `models/ModelRegistrations.cpp` is the registration point for built-in model
-families. It currently registers graph builders and schema factories for
-`qwen2`, `qwen3`, `qwen35`, and `qwen35moe`.
+families. It registers graph builders, schema factories, and graph-config
+builders strictly for persistent-megakernel production architectures:
+`qwen4exp`, `deepseek4`, and `nemochonk`. Legacy non-megakernel architectures
+(`qwen2`, `qwen3`, `qwen35`, and `qwen35moe`) and `QwenStandardGraph` have been
+retired from production registration and serving.
 
 `GraphBuilderRegistry` maps the model architecture string to an
 `IGraphBuilder`. `SchemaFactoryRegistry` provides the matching `GraphSchema`,
@@ -726,11 +730,13 @@ and model-specific metadata. Generic orchestration code must use these
 registries instead of including model headers or switching on architecture
 names.
 
-The Qwen family shares reusable machinery in `models/qwen/QwenGraphBase`.
-`QwenStandardGraph`, `Qwen35Graph`, and `Qwen35MoEGraph` specialize layer
-composition. Qwen3.5 adds Gated DeltaNet/short-convolution stages; the MoE
-variant replaces dense FFN work with explicit routing, dispatch, expert
-compute, and return/reduction stages.
+Internal pre-contraction Qwen-family IR bases (`models/qwen/QwenGraphBase`,
+`models/qwen/Qwen2Schema.h`, `models/qwen35/Qwen35Graph`,
+`models/qwen35moe/Qwen35MoEGraph`, and `models/common/MoERoutedFFNService`)
+remain internal building blocks consumed by `qwen4exp` and `deepseek4`, but are
+not registered as standalone serving architectures. Every GPU model graph
+unconditionally enforces the Layer-2 persistent megakernel per-layer
+compute-node budget.
 
 ### 4.2 Schema and resolution
 

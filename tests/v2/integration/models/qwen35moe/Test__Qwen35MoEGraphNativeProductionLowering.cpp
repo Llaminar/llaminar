@@ -56,6 +56,7 @@
 #include "planning/PhysicalMemoryAuthority.h"
 #include "memory/CPUSerialExpertStorageLayout.h"
 #include "models/qwen35moe/Qwen35MoEGraph.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "mocks/MockLocalTPContext.h"
 #include "mocks/MockComputeStage.h"
 #include "mocks/MockMPIContext.h"
@@ -169,14 +170,15 @@ namespace llaminar2::test
                                 tensors.push_back({prefix + role, {kDModel}});
                         }
                     }
+                    const std::string arch = llaminar2::test::syntheticMoEArch();
                     const std::vector<std::pair<std::string, uint32_t>> metadata{
-                        {"qwen35moe.block_count", 2}, {"qwen35moe.nextn_predict_layers", 1},
-                        {"qwen35moe.embedding_length", kDModel}, {"qwen35moe.feed_forward_length", kIntermediate},
-                        {"qwen35moe.attention.head_count", 2}, {"qwen35moe.attention.head_count_kv", 2},
-                        {"qwen35moe.attention.key_length", 4}, {"qwen35moe.context_length", 64},
-                        {"tokenizer.ggml.token_count", 32}, {"qwen35moe.expert_count", kNumExperts},
-                        {"qwen35moe.expert_used_count", kTopK},
-                        {"qwen35moe.expert_feed_forward_length", kIntermediate}};
+                        {arch + ".block_count", 2}, {arch + ".nextn_predict_layers", 1},
+                        {arch + ".embedding_length", kDModel}, {arch + ".feed_forward_length", kIntermediate},
+                        {arch + ".attention.head_count", 2}, {arch + ".attention.head_count_kv", 2},
+                        {arch + ".attention.key_length", 4}, {arch + ".context_length", 64},
+                        {"tokenizer.ggml.token_count", 32}, {arch + ".expert_count", kNumExperts},
+                        {arch + ".expert_used_count", kTopK},
+                        {arch + ".expert_feed_forward_length", kIntermediate}};
                     std::ofstream stream(path_, std::ios::binary | std::ios::trunc);
                     stream.exceptions(std::ios::badbit | std::ios::failbit);
                     const auto scalar = [&]<typename T>(T value) {
@@ -187,7 +189,7 @@ namespace llaminar2::test
                     };
                     stream.write("GGUF", 4); scalar(uint32_t{3}); scalar(uint64_t(tensors.size()));
                     scalar(uint64_t(metadata.size() + 1));
-                    string("general.architecture"); scalar(uint32_t{8}); string("qwen35moe");
+                    string("general.architecture"); scalar(uint32_t{8}); string(arch);
                     for (const auto &[key, value] : metadata)
                     { string(key); scalar(uint32_t{4}); scalar(value); }
                     uint64_t offset = 0;
@@ -4058,7 +4060,7 @@ namespace llaminar2::test
         auto model_ctx=ModelContext::create(directory.path(),nullptr);
         ASSERT_NE(model_ctx,nullptr);
         ASSERT_NE(model_ctx->concreteWeightManager(),nullptr);
-        EXPECT_EQ(model_ctx->architecture(),"qwen35moe");
+        EXPECT_EQ(model_ctx->architecture(), llaminar2::test::kTestSyntheticMoEArch);
         EXPECT_EQ(model_ctx->totalBlockCount(),2);
         EXPECT_EQ(model_ctx->path(),directory.path());
         EXPECT_EQ(model_ctx->artifactPaths(),std::vector<std::string>{directory.path()});

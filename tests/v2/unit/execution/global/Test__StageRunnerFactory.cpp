@@ -34,6 +34,7 @@
 #include "tensors/TensorClasses.h"
 #include "mocks/MockModelContext.h"
 #include "utils/CPUFactoryTestAdmission.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 
 namespace llaminar2::test
 {
@@ -52,6 +53,7 @@ namespace llaminar2::test
     static std::shared_ptr<MockModelContext> makeMinimalModelCtx()
     {
         auto ctx = MockModelContext::createMinimal();
+        ctx->setArchitecture(syntheticQwen2Arch());
         // Minimal preset: vocab=1000, d_model=128
         auto embedding = std::make_shared<FP32Tensor>(
             std::vector<size_t>{1000, 128}, DeviceId::cpu());

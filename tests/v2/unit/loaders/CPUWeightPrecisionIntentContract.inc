@@ -44,16 +44,16 @@ TEST(CPUWeightPrecisionIntentContract, RegisteredAlreadyTypedAndConvertedSources
         WeightPrecision::CONVERT_TO_FP32,WeightPrecision::CONVERT_TO_FP16,WeightPrecision::CONVERT_TO_BF16}) {
         for(const auto original:{TensorType::FP16,TensorType::FP32,TensorType::Q6_K}) {
             const auto half_execution=Contract::resolve(WeightRole::GDNAlphaBetaProjection,original,
-                "blk.0.ssm_alpha.weight","qwen35moe",GDNProjectionArithmetic::FP16,MoERouterArithmetic::Native);
+                "blk.0.ssm_alpha.weight","qwen4exp",GDNProjectionArithmetic::FP16,MoERouterArithmetic::Native);
             const auto half_operand=Contract::operandPrecision(WeightRole::GDNAlphaBetaProjection, original,
-                "blk.0.ssm_alpha.weight","qwen35moe",GDNProjectionArithmetic::FP16,MoERouterArithmetic::Native);
+                "blk.0.ssm_alpha.weight","qwen4exp",GDNProjectionArithmetic::FP16,MoERouterArithmetic::Native);
             ASSERT_EQ(half_operand,Operand::FP16RNE);
             EXPECT_EQ(Contract::resolveCPUWeightPrecision(WeightRole::GDNAlphaBetaProjection,original,requested,half_execution,half_operand),
                 original==TensorType::FP16?WeightPrecision::NATIVE:WeightPrecision::CONVERT_TO_FP16);
             const auto float_execution=Contract::resolve(WeightRole::GDNAlphaBetaProjection,original,
-                "blk.0.ssm_alpha.weight","qwen35moe",GDNProjectionArithmetic::FP32,MoERouterArithmetic::Native);
+                "blk.0.ssm_alpha.weight","qwen4exp",GDNProjectionArithmetic::FP32,MoERouterArithmetic::Native);
             const auto float_operand=Contract::operandPrecision(WeightRole::GDNAlphaBetaProjection, original,
-                "blk.0.ssm_alpha.weight","qwen35moe",GDNProjectionArithmetic::FP32,MoERouterArithmetic::Native);
+                "blk.0.ssm_alpha.weight","qwen4exp",GDNProjectionArithmetic::FP32,MoERouterArithmetic::Native);
             ASSERT_EQ(float_operand,Operand::FP32);
             EXPECT_EQ(Contract::resolveCPUWeightPrecision(WeightRole::GDNAlphaBetaProjection,original,requested,float_execution,float_operand),
                 original==TensorType::FP32?WeightPrecision::NATIVE:WeightPrecision::CONVERT_TO_FP32);

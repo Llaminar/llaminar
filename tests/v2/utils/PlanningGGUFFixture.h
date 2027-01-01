@@ -9,6 +9,7 @@
  * allowing Unit groups to run concurrently without a shared temporary folder.
  */
 #pragma once
+#include "SyntheticPlanningFixtureRegistration.h"
 #include "loaders/ModelLoader.h"
 #include <array>
 #include <filesystem>
@@ -185,7 +186,8 @@ namespace llaminar2::test
             if (attention_heads < 2 || hidden_columns % attention_heads != 0)
                 throw std::invalid_argument("Planning fixture needs integral attention heads and two KV heads");
             const uint64_t head_columns = hidden_columns / attention_heads;
-            const std::string arch = moe ? "qwen35moe" : "qwen35";
+            ensureSyntheticPlanningFixtureArchitecturesRegistered();
+            const std::string arch = moe ? std::string(kTestSyntheticMoEArch) : std::string(kTestSyntheticDenseArch);
             if (main_layers == 0 || main_layers > 48)
                 throw std::invalid_argument("Planning fixture requires a bounded positive main-layer count");
             const int layers = static_cast<int>(main_layers) + (mtp ? 1 : 0);

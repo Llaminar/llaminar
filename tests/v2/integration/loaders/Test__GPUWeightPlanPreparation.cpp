@@ -180,7 +180,7 @@ TEST_P(GPUWeightPlanPreparation, GdnAlphaBetaProjectionBindingsArePreparedByStru
 TEST_P(GPUWeightPlanPreparation, MixedMoEGDNControlsKeepOriginalOperandPolicyAfterPacking)
 {
     const auto device = GetParam();
-    auto loader = MockModelLoaderBuilder().setArchitecture("qwen35moe")
+    auto loader = MockModelLoaderBuilder().setArchitecture("qwen4exp")
         .addQ8_0RandomTensor("blk.0.ssm_alpha.weight", {4, 256})
         .addFP32RandomTensor("blk.0.ssm_beta.weight", {4, 256}).build();
     WeightManager manager(*loader);

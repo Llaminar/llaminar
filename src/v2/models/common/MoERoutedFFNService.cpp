@@ -887,8 +887,6 @@ namespace llaminar2
         }
 
         ComputeGraph graph;
-        if (!core_.config().flash_next)
-            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         graph.addNode(
             params.stage_name,
             ComputeStageFactory::createMoEDeviceRebalance(params),
@@ -2666,8 +2664,6 @@ namespace llaminar2
         publishInitialMoEIntermediateShardRuntimeLayer(*runtime, owners, source, layer_idx, stream);
 
         ComputeGraph graph;
-        if (!core_.config().flash_next)
-            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<ResidualBlockReadHandle> residual_read;
         std::string norm;
         if (core_.config().usesResidualTrunk())
@@ -3062,8 +3058,6 @@ namespace llaminar2
             predictor ? predictor->weights().fa_block : core_.layerWeightBindingsForGraph(layer_idx);
 
         ComputeGraph graph;
-        if (!core_.config().usesResidualTrunk())
-            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<ResidualBlockReadHandle> residual_read;
         std::string norm_node;
         if (core_.config().usesResidualTrunk())
@@ -3504,8 +3498,6 @@ namespace llaminar2
                 : core_.config().moe.intermediate_size;
 
         ComputeGraph graph;
-        if (!core_.config().usesResidualTrunk())
-            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<ResidualBlockReadHandle> residual_read;
         std::string norm_node;
         if (core_.config().usesResidualTrunk())

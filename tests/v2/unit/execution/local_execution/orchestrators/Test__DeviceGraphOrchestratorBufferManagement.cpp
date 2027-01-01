@@ -18,7 +18,7 @@
 #include "../../../../utils/CPUOrchestratorTestAdmission.h"
 #include "backends/DeviceId.h"
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
 

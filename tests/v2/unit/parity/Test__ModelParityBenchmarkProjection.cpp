@@ -9,8 +9,7 @@
  */
 #include "integration/parity/ModelParityDefinition.h"
 #include "integration/parity/ModelParityReleaseTopologies.h"
-#include "integration/parity/qwen36/Qwen36ModelParityDefinitions.h"
-#include "integration/parity/qwen38/Qwen38ModelParityDefinitions.h"
+#include "integration/parity/qwen4exp/Qwen4ExpProductionParityCases.h"
 #include "integration/parity/qwen4exp/Qwen4ExpReleaseCases.h"
 #include "config/OrchestrationConfigParser.h"
 
@@ -30,15 +29,10 @@ namespace llaminar2::test::parity
             return OrchestrationConfigParser{}.parseArgs(argv.size(), argv.data());
         }
 
-        /** @return The same three dense and three QFN cells used by release certification. */
+        /** @return The canonical Qwen4Exp cells used by release certification. */
         std::vector<ModelParityCase> benchmarkCells()
         {
-            auto cases = qwen4exp::qwen4ExpReleaseCases();
-            for (const auto &definition : qwen38::qwen38DenseMultiDeviceDefinitions())
-                for (auto cell : expandModelParityDefinition(definition))
-                    if (cell.e2e_certification)
-                        cases.push_back(std::move(cell));
-            return cases;
+            return qwen4exp::qwen4ExpReleaseCases();
         }
     }
 
@@ -46,8 +40,8 @@ namespace llaminar2::test::parity
     {
         const auto defaults = parseBenchmarkIntent({"--mtp", "--mtp-depth-policy", "dynamic"});
         const auto cells = benchmarkCells();
-        // Both release model families must exercise every code-owned topology.
-        ASSERT_EQ(cells.size(), 2 * modelParityReleaseTopologies().size());
+        // Release certification must exercise every code-owned topology.
+        ASSERT_EQ(cells.size(), modelParityReleaseTopologies().size());
         for (const auto &cell : cells)
         {
             SCOPED_TRACE(cell.testName());
@@ -102,8 +96,10 @@ namespace llaminar2::test::parity
     TEST(ModelParityBenchmarkProjection, StressEconomicsCannotChangeTimingPolicy)
     {
         std::size_t checked = 0;
-        for (auto cell : expandModelParityDefinition(qwen36::qwen36MoECPU2NodeTPParityDefinition()))
+        for (auto cell : qwen4exp::qwen4ExpProductionCases())
         {
+            if (!cell.expert_overlay)
+                continue;
             SCOPED_TRACE(cell.testName());
             ASSERT_FALSE(cell.e2e_certification);
             const auto expected = modelParityDiagnosticBenchmarkArguments(cell);
@@ -123,13 +119,16 @@ namespace llaminar2::test::parity
                           .tp_allreduce_precision_override, "fp32");
             ++checked;
         }
-        EXPECT_EQ(checked, 24u);
+        EXPECT_GT(checked, 0u);
     }
 
     TEST(ModelParityBenchmarkProjection, OffFixedRandomAndStaticIntentIsNotRelabeled)
     {
-        for (auto cell : expandModelParityDefinition(qwen36::qwen36MoECPU2NodeTPParityDefinition()))
+        std::size_t checked = 0;
+        for (auto cell : qwen4exp::qwen4ExpProductionCases())
         {
+            if (!cell.expert_overlay)
+                continue;
             // Eligibility belongs to the definition. Exercise every selected
             // mode here without expanding the real certification membership.
             cell.e2e_certification = ModelParityE2EProfile{};
@@ -148,12 +147,14 @@ namespace llaminar2::test::parity
             ASSERT_NE(owner, args.end());
             EXPECT_EQ(*std::next(owner), cell.expert_overlay->owner_order == RoutedExpertOwnerOrder::Ordinal
                 ? "ordinal" : "random");
+            ++checked;
         }
+        EXPECT_GT(checked, 0u);
     }
 
     TEST(ModelParityBenchmarkProjection, UntaggedCasesCannotBecomeBenchmarks)
     {
-        auto cell = expandModelParityDefinition(qwen36::qwen36MoECPU2NodeTPParityDefinition()).front();
+        auto cell = qwen4exp::qwen4ExpProductionCases().front();
         cell.e2e_certification.reset();
         EXPECT_THROW(modelParityBenchmarkArguments(cell), std::invalid_argument);
         std::ostringstream out;

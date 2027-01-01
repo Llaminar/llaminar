@@ -379,13 +379,11 @@ namespace llaminar2
         ROOTED_COLLECTIVE, ///< LocalTP reduce-to-root or root broadcast
         PIPELINE_ACTIVATION_EXCHANGE, ///< Native adjacent-stage send/receive inside the local graph.
         ALLGATHER,
-        ALLGATHER_V, ///< Variable-count allgather for heterogeneous TP
 
         // Point-to-Point (Pipeline Parallelism)
         SEND_ACTIVATIONS,
         RECV_ACTIVATIONS,
         LOCAL_PP_TRANSFER,  ///< Local PP activation transfer (intra-node GPU-to-GPU)
-        GLOBAL_PP_TRANSFER, ///< Global PP activation transfer (cross-rank MPI send/recv)
 
         // Utility
         COPY,
@@ -407,12 +405,11 @@ namespace llaminar2
         // Quantization
         QUANTIZE_Q16_1,
 
-        // Per-head normalization (Qwen3)
+        // Per-head normalization
         QK_NORM,
 
         // Fused operations (GPU optimization)
         FUSED_RESIDUAL_NORM,
-        FUSED_ADD_ALLREDUCE, ///< Fused residual-add + allreduce (MoE output combine + TP reduce)
 
         // Qwen4Exp participant-local GR/PLE arithmetic and explicit history publication.
         QWEN4EXP_BRANCH_RMS_NORM,
@@ -555,10 +552,8 @@ namespace llaminar2
         case ComputeStageType::MOE_OVERLAY_ACTIVATION_RETURN_PACK:
         case ComputeStageType::MOE_OVERLAY_ACTIVATION_RETURN_CONSUME:
         case ComputeStageType::NATIVE_REDUCE_SCATTER:
-        case ComputeStageType::ALLGATHER_V:
         case ComputeStageType::TP_KV_CACHE_STATE_ALLGATHER:
         case ComputeStageType::GDN_LIVE_STATE_ALLGATHER:
-        case ComputeStageType::FUSED_ADD_ALLREDUCE:
             return true;
         default:
             return false;

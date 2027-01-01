@@ -10,6 +10,7 @@
  */
 
 #include "loaders/GPUPreparedWeightPoolLayout.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "execution/moe/MoEOverlayActivationBatchResources.h"
 #include "execution/moe/MoEOverlayPhysicalLaneDemand.h"
 #include "../../../fixtures/planning/RecordedHostServicePlanning.h"
@@ -413,7 +414,7 @@ namespace llaminar2
         [[nodiscard]] ModelMemoryProfile smallModelProfile()
         {
             ModelMemoryProfile profile;
-            profile.architecture = "qwen35moe";
+            profile.architecture = llaminar2::test::syntheticMoEArch();
             profile.n_layers = 2;
             profile.d_model = 64;
             profile.d_ff = 128;

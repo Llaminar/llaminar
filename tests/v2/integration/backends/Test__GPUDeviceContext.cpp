@@ -25,6 +25,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IGPUGraphCapture.h"
@@ -611,7 +612,7 @@ TEST(Test__GPUDeviceContextPool,
     // sharding policy even when this fixture carries no weight inventory.
     // Keep the synthetic geometry attached to a registered dense schema so
     // this integration test exercises the same planner boundary as admission.
-    profile.architecture = "qwen3";
+    profile.architecture = llaminar2::test::syntheticQwen2Arch();
     profile.n_layers = 64;
     profile.d_model = 1024;
     profile.d_ff = 4096;

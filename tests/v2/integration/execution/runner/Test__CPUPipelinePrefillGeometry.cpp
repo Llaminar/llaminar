@@ -11,7 +11,7 @@
 #include "backends/BackendManager.h"
 #include "backends/ComputeBackend.h"
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "mocks/MockComputeStage.h"
 #include "tensors/Tensors.h"

@@ -8,22 +8,25 @@
  */
 #pragma once
 #include "../unit/models/qwen4exp/Qwen4ExpMetadataFixture.h"
+#include "loaders/ModelLoader.h"
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <span>
 #include <unistd.h>
 namespace llaminar2::test {
 /** @brief One move-forbidden metadata source with bounded physical directory bytes. */
 class Qwen4ExpPlanningGGUFFixture final {
 public:
     /** @brief Create complete published geometry without materializing weight payloads. */
-    Qwen4ExpPlanningGGUFFixture()
+    explicit Qwen4ExpPlanningGGUFFixture(bool with_predictor = false,
+                                         GGUFTensorType gdn_control_type = GGUFTensorType::F16)
     {
         char pattern[]="/tmp/qfn-candidate-source-XXXXXX";const int fd=::mkstemp(pattern);
         if(fd<0)throw std::runtime_error("Cannot create QFN planning source");
         ::close(fd);path_=pattern;
         try {
-            auto model=qwen4MetadataFixture(false);
+            auto model=qwen4MetadataFixture(with_predictor);
             const auto add=[&](std::string name,std::vector<std::uint64_t> shape,GGUFTensorType type=GGUFTensorType::Q4_0) {
                 model.tensors.push_back({.name=std::move(name),.dimensions=std::move(shape),.type=type});
             };
@@ -39,7 +42,7 @@ public:
                 } else {
                     add(p+"attn_qkv.weight",{10240,2560});add(p+"ssm_out.weight",{2560,6144});
                     add(p+"attn_gate.weight",{6144,2560});
-                    for(const auto *role:{"ssm_alpha","ssm_beta"})add(p+role+".weight",{48,2560},GGUFTensorType::F16);
+                    for(const auto *role:{"ssm_alpha","ssm_beta"})add(p+role+".weight",{48,2560},gdn_control_type);
                     add(p+"ssm_conv1d.weight",{10240,4},GGUFTensorType::F32);
                 }
                 add(p+"ffn_gate_exps.weight",{2560,640,512});add(p+"ffn_up_exps.weight",{2560,640,512});
@@ -54,8 +57,49 @@ public:
                     add(h+"_up.weight",{10240,320});add(h+"_inject.weight",{4,10240});
                 }
             }
+            if(with_predictor) {
+                const std::string p="blk.48.";
+                add(p+"attn_q.weight",{12288,2560});add(p+"attn_gate.weight",{6144,2560});
+                for(const auto *role:{"attn_k","attn_v"})add(p+role+".weight",{512,2560});
+                add(p+"attn_output.weight",{2560,6144});
+                for(const auto *role:{"attn_q_norm","attn_k_norm"})add(p+role+".weight",{256},GGUFTensorType::F32);
+                add(p+"ffn_gate_exps.weight",{2560,640,512});add(p+"ffn_up_exps.weight",{2560,640,512});
+                add(p+"ffn_down_exps.weight",{640,2560,512});
+                add(p+"ffn_gate_inp.weight",{512,2560},GGUFTensorType::F32);
+                add(p+"ffn_gate_inp_shexp.weight",{2560},GGUFTensorType::F32);
+                add(p+"ffn_gate_shexp.weight",{640,2560});add(p+"ffn_up_shexp.weight",{640,2560});
+                add(p+"ffn_down_shexp.weight",{2560,640});
+                for(const auto *role:{"attn","ffn"}) {
+                    const auto h=p+"hc_"+role;
+                    add(h+"_norm.weight",{10240},GGUFTensorType::F32);add(h+"_down.weight",{320,10240});
+                    add(h+"_up.weight",{10240,320});add(h+"_inject.weight",{4,10240});
+                }
+                add(p+"indexer.q_norm.weight",{128},GGUFTensorType::F32);
+                add(p+"indexer.k_norm.weight",{128},GGUFTensorType::F32);
+                add(p+"nextn.eh_proj.weight",{2560,5120});
+                add(p+"nextn.enorm.weight",{2560},GGUFTensorType::F32);
+                add(p+"nextn.hnorm.weight",{10240},GGUFTensorType::F32);
+                add(p+"nextn.hc_head_norm.weight",{10240},GGUFTensorType::F32);
+                add(p+"nextn.hc_head_down.weight",{320,10240});
+                add(p+"nextn.hc_head_up.weight",{10240,320});
+            }
             write(model);
         } catch(...) {::unlink(path_.c_str());throw;}
+    }
+    /** @brief Populate an exact interval of this fixture with valid native tensor bytes. */
+    void writePayload(const std::string &name, size_t byte_offset, std::span<const uint8_t> bytes)
+    {
+        ModelLoader directory;
+        directory.setUseMmap(false);
+        if (!directory.loadModel(path_)) throw std::runtime_error("Cannot read QFN fixture directory");
+        const auto &model = directory.getModel();
+        const auto *tensor = model.findTensor(name);
+        if (!tensor || byte_offset > tensor->size_bytes || bytes.size() > tensor->size_bytes - byte_offset)
+            throw std::invalid_argument("QFN fixture payload exceeds its source tensor");
+        std::fstream stream(path_, std::ios::binary | std::ios::in | std::ios::out);
+        stream.exceptions(std::ios::badbit | std::ios::failbit);
+        stream.seekp(model.data_offset + tensor->offset + byte_offset);
+        stream.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     }
     /** @brief Remove only the private sparse source after all metadata borrowers retire. */
     ~Qwen4ExpPlanningGGUFFixture(){::unlink(path_.c_str());}

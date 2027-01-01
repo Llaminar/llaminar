@@ -4,6 +4,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 
 #include "execution/compute_stages/stages/MoESparseDispatchStage.h"
 #include "execution/compute_stages/stages/MoESparseReturnReduceStage.h"
@@ -122,7 +123,7 @@ namespace llaminar2::test
         std::shared_ptr<MockModelContext> makeModelContext()
         {
             auto model_ctx = MockModelContextBuilder()
-                                 .setArchitecture("qwen35moe")
+                                 .setArchitecture(llaminar2::test::syntheticMoEArch())
                                  .setBlockCount(1)
                                  .setEmbeddingLength(kDModel)
                                  .setHeadCount(2)

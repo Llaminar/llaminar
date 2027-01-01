@@ -145,7 +145,8 @@ namespace llaminar2
         }
 
         const bool cpu_expert_family = graph_config.default_device.is_cpu() &&
-            (architecture == "qwen35moe" || architecture == "qwen4exp") && graph_config.moe.num_experts > 0;
+            architecture != kDeepSeekV4Architecture &&
+            architecture != kNemoChonkArchitecture && graph_config.moe.num_experts > 0;
         if (orchestrator.hasPreparedDSparkCPUProgram()) return true;
         // Its state lies in the serving seats, so opening the first session declares its graphs.
         if (graph_config.flash_next && graph_config.paged_serving_state && !config.gpu_serving) return true;
@@ -1773,7 +1774,7 @@ namespace llaminar2
         }
         WeightManagerConfig wm_config;
         wm_config.sharding = SchemaFactoryRegistry::getWeightShardingConfig(architecture);
-        if (architecture == "qwen35moe" || architecture == "qwen4exp" || architecture == "nemochonk")
+        if (graph_config.moe.num_experts > 0 && architecture != kDeepSeekV4Architecture)
         {
             for (auto &pattern : wm_config.sharding.patterns)
             {

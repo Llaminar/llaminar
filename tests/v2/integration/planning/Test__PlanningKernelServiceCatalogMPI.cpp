@@ -14,6 +14,7 @@
  * verifier service is certified separately through prepared runtime endpoints.
  */
 #include "planning/PlanningKernelServiceCatalog.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/PlanningWeightServiceModel.h"
 #include "planning/PlanningForwardStateWork.h"
 #include "planning/PlanningProjectionMeasurement.h"
@@ -616,7 +617,7 @@ namespace
                 // Only the service observations are measured. Metadata below
                 // exercises pure cost composition; this is not a model benchmark.
                 ModelMemoryProfile profile;
-                profile.architecture = "qwen35";
+                profile.architecture = llaminar2::test::syntheticDenseArch();
                 profile.n_layers = 1;
                 profile.n_heads = 4;
                 profile.n_kv_heads = 2;

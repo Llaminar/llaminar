@@ -9,7 +9,7 @@
  */
 #include "integration/parity/ModelParityDefinition.h"
 #include "integration/parity/qwen4exp/Qwen4ExpGPUAdaptiveParityCases.h"
-#include "integration/parity/qwen38/Qwen38ModelParityDefinitions.h"
+#include "integration/parity/qwen4exp/Qwen4ExpReleaseCases.h"
 #include "config/OrchestrationConfig.h"
 #include "config/OrchestrationConfigParser.h"
 #include <gtest/gtest.h>
@@ -207,24 +207,22 @@ TEST(ModelParityDiagnosticBenchmark, DiscoveryRemainsExplicitlyUncertified)
 TEST(ModelParityDiagnosticBenchmark, OriginalCertifiedAutomaticPolicyStaysSeparate)
 {
     int tags = 0;
-    for (const auto &definition : qwen38::qwen38DenseMultiDeviceDefinitions())
-        for (const auto &cell : expandModelParityDefinition(definition))
-        {
-            if (!cell.e2e_certification) continue;
-            ++tags;
-            const auto automatic = modelParityBenchmarkArguments(cell);
-            EXPECT_EQ(automatic, modelParityBenchmarkSemanticArguments(cell,
-                model_parity_runtime_detail::BenchmarkPlacement::AutomaticProduction));
-            EXPECT_EQ(std::count(automatic.begin(), automatic.end(), "--auto"), 1);
-            EXPECT_EQ(std::count(automatic.begin(), automatic.end(), "--pp-stage"), 0);
-            EXPECT_EQ(std::count(automatic.begin(), automatic.end(), "--ngram-gpu-cache-placement"), 0);
-            EXPECT_EQ(std::count(automatic.begin(), automatic.end(), "--mtp-graph-capacity-draft-tokens"), 0);
-            const auto diagnostic = modelParityDiagnosticBenchmarkArguments(cell);
-            EXPECT_EQ(std::count(diagnostic.begin(), diagnostic.end(), "--auto"), 0);
-            EXPECT_EQ(std::count(diagnostic.begin(), diagnostic.end(), "--mpi-procs"), 1);
-            EXPECT_THROW(modelParityBenchmarkSemanticArguments(cell,
-                static_cast<model_parity_runtime_detail::BenchmarkPlacement>(255)), std::invalid_argument);
-        }
+    for (const auto &cell : qwen4exp::qwen4ExpReleaseCases())
+    {
+        if (!cell.e2e_certification) continue;
+        ++tags;
+        const auto automatic = modelParityBenchmarkArguments(cell);
+        EXPECT_EQ(automatic, modelParityBenchmarkSemanticArguments(cell,
+            model_parity_runtime_detail::BenchmarkPlacement::AutomaticProduction));
+        EXPECT_EQ(std::count(automatic.begin(), automatic.end(), "--auto"), 1);
+        EXPECT_EQ(std::count(automatic.begin(), automatic.end(), "--pp-stage"), 0);
+        EXPECT_EQ(std::count(automatic.begin(), automatic.end(), "--mtp-graph-capacity-draft-tokens"), 0);
+        const auto diagnostic = modelParityDiagnosticBenchmarkArguments(cell);
+        EXPECT_EQ(std::count(diagnostic.begin(), diagnostic.end(), "--auto"), 0);
+        EXPECT_EQ(std::count(diagnostic.begin(), diagnostic.end(), "--mpi-procs"), 1);
+        EXPECT_THROW(modelParityBenchmarkSemanticArguments(cell,
+            static_cast<model_parity_runtime_detail::BenchmarkPlacement>(255)), std::invalid_argument);
+    }
     EXPECT_GT(tags, 0);
 }
 } // namespace llaminar2::test::parity

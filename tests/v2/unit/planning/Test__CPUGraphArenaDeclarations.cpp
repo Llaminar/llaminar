@@ -9,6 +9,7 @@
  * No-capacity MTP replay uses production planner semantics, including fixed depth.
  */
 #include "planning/ActivationMemoryEstimator.h"
+#include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "config/TensorParallelConfig.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "memory/GraphArenaStorageLayout.h"
@@ -81,7 +82,7 @@ GraphConfig tinyQwen35()
 ModelMemoryProfile sourceProfile(const GraphConfig &config)
 {
     ModelMemoryProfile profile;
-    profile.architecture="qwen35moe";profile.n_layers=config.total_n_layers;
+    profile.architecture=llaminar2::test::syntheticMoEArch();profile.n_layers=config.total_n_layers;
     profile.d_model=config.d_model;profile.d_ff=config.d_ff;
     profile.n_heads=config.n_heads;profile.n_kv_heads=config.n_kv_heads;
     profile.head_dim=config.head_dim;profile.vocab_size=config.vocab_size;

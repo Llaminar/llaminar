@@ -57,9 +57,12 @@
 #include "mocks/MockMPIContext.h"
 #include "mocks/MockModelContext.h"
 #include "mocks/MockComputeStage.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
+#include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "models/qwen35/Qwen35Graph.h"
+#include "models/qwen35/Qwen35Schema.h"
 #include "models/qwen35moe/Qwen35MoEGraph.h"
+#include "models/qwen35moe/Qwen35MoESchema.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "planning/KVCacheMemoryEstimator.h"
 #include "tensors/TensorSlice.h"
@@ -104,6 +107,18 @@ namespace
         void SetUp() override
         {
             initCPUBackend(-1);
+            ensureSyntheticDenseGraphSchemaRegistered();
+            (void)SchemaFactoryRegistry::isSupported("qwen4exp");
+            if (!SchemaFactoryRegistry::isSupported("qwen35"))
+            {
+                SchemaFactoryRegistry::registerFactory(
+                    "qwen35", [] { return std::make_unique<Qwen35SchemaFactory>(); });
+            }
+            if (!SchemaFactoryRegistry::isSupported("qwen35moe"))
+            {
+                SchemaFactoryRegistry::registerFactory(
+                    "qwen35moe", [] { return std::make_unique<Qwen35MoESchemaFactory>(); });
+            }
         }
     };
 

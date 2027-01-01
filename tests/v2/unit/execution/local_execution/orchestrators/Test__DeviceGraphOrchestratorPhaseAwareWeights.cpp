@@ -20,7 +20,7 @@
 #include "mocks/MockWeightManager.h"
 #include "mocks/MockWeightPlacementMap.h"
 #include "mocks/MockModelContext.h"
-#include "models/qwen/QwenStandardGraph.h"
+#include "utils/SyntheticDenseGraph.h"
 #include "tensors/TensorFactory.h"
 #include "tensors/Tensors.h"
 #include "utils/DebugEnv.h"

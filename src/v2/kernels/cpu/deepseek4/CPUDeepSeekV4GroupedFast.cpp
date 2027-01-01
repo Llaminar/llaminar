@@ -1315,17 +1315,25 @@ template <int FixedM>
 
     auto launch_a = [&](auto tmm_c, int k) __attribute__((always_inline)) {
         constexpr int tc = decltype(tmm_c)::value;
-        _tile_zero(tc);
+        if constexpr (tc == 0) _tile_zero(0);
+        else if constexpr (tc == 1) _tile_zero(1);
+        else { static_assert(tc == 2); _tile_zero(2); }
         _tile_loadd(4, a_q8_tile + static_cast<std::size_t>(k) * 512u, 32);
         _tile_loadd(5, w_vnni[k][0], 64);
-        _tile_dpbssd(tc, 4, 5);
+        if constexpr (tc == 0) _tile_dpbssd(0, 4, 5);
+        else if constexpr (tc == 1) _tile_dpbssd(1, 4, 5);
+        else { static_assert(tc == 2); _tile_dpbssd(2, 4, 5); }
     };
     auto launch_b = [&](auto tmm_c, int k) __attribute__((always_inline)) {
         constexpr int tc = decltype(tmm_c)::value;
-        _tile_zero(tc);
+        if constexpr (tc == 0) _tile_zero(0);
+        else if constexpr (tc == 1) _tile_zero(1);
+        else { static_assert(tc == 2); _tile_zero(2); }
         _tile_loadd(6, a_q8_tile + static_cast<std::size_t>(k) * 512u, 32);
         _tile_loadd(7, w_vnni[k][0], 64);
-        _tile_dpbssd(tc, 6, 7);
+        if constexpr (tc == 0) _tile_dpbssd(0, 6, 7);
+        else if constexpr (tc == 1) _tile_dpbssd(1, 6, 7);
+        else { static_assert(tc == 2); _tile_dpbssd(2, 6, 7); }
     };
     auto drain = [&](int slot, int k) __attribute__((always_inline)) {
         const __m512 wsc = _mm512_load_ps(w_scale[k]);

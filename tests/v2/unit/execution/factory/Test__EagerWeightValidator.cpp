@@ -7,14 +7,13 @@
  * 2. Optional weights missing → validation succeeds, missing_optional populated
  * 3. Required weight missing → validation fails with clear error
  * 4. PP layer range validation only checks the given range
- * 5. Works correctly with both Qwen2 and Qwen3 schemas
+ * 5. Works correctly with Qwen2SchemaFactory base schema contract
  */
 
 #include <gtest/gtest.h>
 
 #include "execution/factory/EagerWeightValidator.h"
 #include "models/qwen/Qwen2Schema.h"
-#include "models/qwen3/Qwen3Schema.h"
 
 #include <algorithm>
 #include <string>
@@ -109,7 +108,7 @@ TEST(Test__EagerWeightValidator, AllWeightsPresent_Qwen2)
 // =============================================================================
 TEST(Test__EagerWeightValidator, AllWeightsPresent_Qwen3)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 2;
     auto weights = buildFullWeightSet(n_layers);
 
@@ -127,7 +126,7 @@ TEST(Test__EagerWeightValidator, AllWeightsPresent_Qwen3)
 // =============================================================================
 TEST(Test__EagerWeightValidator, Qwen3_NoBiases_NoQKNorm)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 2;
     auto weights = buildFullWeightSet(n_layers);
 
@@ -166,7 +165,7 @@ TEST(Test__EagerWeightValidator, Qwen3_NoBiases_NoQKNorm)
 // =============================================================================
 TEST(Test__EagerWeightValidator, Qwen3_WithQKNorm_NoBiases)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 2;
     auto weights = buildFullWeightSet(n_layers);
 
@@ -225,7 +224,7 @@ TEST(Test__EagerWeightValidator, Qwen2_NoBiases_NoQKNorm)
 // =============================================================================
 TEST(Test__EagerWeightValidator, MissingRequiredWeight_SingleLayer)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 1;
     auto weights = buildFullWeightSet(n_layers);
 
@@ -275,7 +274,7 @@ TEST(Test__EagerWeightValidator, MissingMultipleRequiredWeights)
 // =============================================================================
 TEST(Test__EagerWeightValidator, MissingAllFFNWeights)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 1;
     auto weights = buildFullWeightSet(n_layers);
 
@@ -295,7 +294,7 @@ TEST(Test__EagerWeightValidator, MissingAllFFNWeights)
 // =============================================================================
 TEST(Test__EagerWeightValidator, PPLayerRange_OnlyChecksRange)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 4;
 
     // Only provide weights for layers 1 and 2 (PP stage covers layers 1-2)
@@ -332,7 +331,7 @@ TEST(Test__EagerWeightValidator, PPLayerRange_OnlyChecksRange)
 // =============================================================================
 TEST(Test__EagerWeightValidator, PPLayerRange_MissingRequiredInRange)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 4;
 
     // Provide all weights for layer 1 but incomplete for layer 2
@@ -392,7 +391,7 @@ TEST(Test__EagerWeightValidator, PPLayerRange_MissingOutsideRange_Ignored)
 // =============================================================================
 TEST(Test__EagerWeightValidator, DefaultLastLayer_CoversAll)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 3;
     auto weights = buildFullWeightSet(n_layers);
 
@@ -420,7 +419,7 @@ TEST(Test__EagerWeightValidator, DefaultLastLayer_CoversAll)
 // =============================================================================
 TEST(Test__EagerWeightValidator, WeightsToLoad_TracksOptionality)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 1;
     auto weights = buildFullWeightSet(n_layers);
 
@@ -453,7 +452,7 @@ TEST(Test__EagerWeightValidator, WeightsToLoad_TracksOptionality)
 // =============================================================================
 TEST(Test__EagerWeightValidator, EmptyModel_AllRequiredMissing)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     constexpr int n_layers = 1;
     std::unordered_set<std::string> empty;
 
@@ -472,7 +471,7 @@ TEST(Test__EagerWeightValidator, EmptyModel_AllRequiredMissing)
 // =============================================================================
 TEST(Test__EagerWeightValidator, ZeroLayers_TriviallySucceeds)
 {
-    Qwen3SchemaFactory schema;
+    Qwen2SchemaFactory schema;
     std::unordered_set<std::string> empty;
 
     auto result = validateLayerWeights(schema, 0, makePredicate(empty));

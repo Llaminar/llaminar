@@ -16,7 +16,7 @@
 
 using namespace llaminar2;
 
-/** @brief Every Qwen thinking schema preserves the documented paragraph splice. */
+/** @brief Registered Qwen4Exp thinking schema preserves the documented paragraph splice. */
 TEST(Test__SchemaFactoryThinkingPolicy, QwenStopPromptPreservesContinuationBoundary)
 {
     // Independent literal deliberately covers whitespace as well as content.
@@ -25,12 +25,14 @@ TEST(Test__SchemaFactoryThinkingPolicy, QwenStopPromptPreservesContinuationBound
     const std::string expected =
         "\n\n Considering the limited time by the user, I have to give the "
         "solution based on the thinking directly now.\n</think>\n\n";
-    for (const auto *architecture : {"qwen3", "qwen35", "qwen35moe"})
+    const auto factory = SchemaFactoryRegistry::getFactory("qwen4exp");
+    ASSERT_NE(factory, nullptr);
+    EXPECT_EQ(factory->getStopThinkingPrompt(), expected);
+
+    for (const auto *retired : {"qwen2", "qwen3", "qwen35", "qwen35moe"})
     {
-        SCOPED_TRACE(architecture);
-        const auto factory = SchemaFactoryRegistry::getFactory(architecture);
-        ASSERT_NE(factory, nullptr);
-        EXPECT_EQ(factory->getStopThinkingPrompt(), expected);
+        SCOPED_TRACE(retired);
+        EXPECT_FALSE(SchemaFactoryRegistry::isSupported(retired));
     }
 }
 
