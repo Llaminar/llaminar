@@ -10,6 +10,8 @@
  */
 
 #include "loaders/GPUPreparedWeightPoolLayout.h"
+#include "models/GraphConfigBuilderRegistry.h"
+#include "../../models/deepseek41/DeepSeekV41MetadataFixture.h"
 #include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "execution/moe/MoEOverlayActivationBatchResources.h"
 #include "execution/moe/MoEOverlayPhysicalLaneDemand.h"
@@ -41,6 +43,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1134,6 +1137,40 @@ namespace llaminar2
         EXPECT_EQ(fill(3), (std::vector<int>{3, 3, 3, 3}));
         model_manifest[0].automatic_fill_share = 0;
         EXPECT_FALSE(model_manifest[0].valid());
+    }
+
+    /** @test The registered shares of the 40 released DeepSeek-V4.1 layers give their experts as measured: two parts to layers 0-19, one to the others. */
+    TEST(MoEOverlayCapacityResolver, DeepSeekV41LayersGetTheirReleasedQuotas)
+    {
+        constexpr int kLayers = 40, kExperts = 384;
+        std::vector<int> layers(kLayers);
+        std::iota(layers.begin(), layers.end(), 0);
+        const auto shares = GraphConfigBuilderRegistry::create("deepseek41")->automaticExpertFillShares(test::deepSeekV41MetadataFixture(test::DeepSeekV41LayerPattern::release()), layers);
+        ASSERT_EQ(shares.size(), layers.size());
+        auto model_manifest = manifest(kLayers, native_quantised_formats::Q4_K, /*vary_geometry=*/false);
+        for (std::size_t layer = 0; layer < shares.size(); ++layer)
+        {
+            EXPECT_EQ(shares[layer], layer < 20 ? 2 : 1) << "layer " << layer;
+            model_manifest[layer].automatic_fill_share = shares[layer];
+        }
+        const auto footprints = MoEOverlayCapacityResolver::preparedFootprints(model_manifest);
+        // What two cards of 94 GB hold with chunks of 2,048 rows: 224 experts per layer on average.
+        MoEOverlayCapacityResolverInput input;
+        input.num_experts = kExperts;
+        input.initial_residency_policy = MoEOverlayInitialResidencyPolicy::PriorityFillOnly;
+        input.layer_weight_manifest = model_manifest;
+        input.physical_budgets = {exactBudget("card", DeviceId::cuda(0), footprints, std::vector<int>(kLayers, 224), 0),
+                                  exactBudget("host", DeviceId::cpu(), footprints, std::vector<int>(kLayers, kExperts), 0)};
+        input.tiers = {tier(0, "cards", 0, false, MoEOverlayLiveQuotaMode::Automatic, {participant(0, "card", 0)}),
+                       tier(1, "memory", 1, true, MoEOverlayLiveQuotaMode::Automatic, {participant(1, "host", 0)})};
+        const auto quotas = MoEOverlayCapacityResolver::resolve(input).tier(0)->live_experts_per_layer;
+        EXPECT_EQ(std::accumulate(quotas.begin(), quotas.end(), 0), 40 * 224);
+        for (int layer = 0; layer < kLayers; ++layer)
+        {
+            const int most = layer < 20 ? 299 : 150;
+            EXPECT_GE(quotas[static_cast<std::size_t>(layer)], most - 1) << "layer " << layer;
+            EXPECT_LE(quotas[static_cast<std::size_t>(layer)], most) << "layer " << layer;
+        }
     }
 
     /**

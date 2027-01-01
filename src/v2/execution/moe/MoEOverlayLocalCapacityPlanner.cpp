@@ -37,6 +37,7 @@
 #include "transfer/TransferEngine.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
+#include "models/ModelCapabilities.h"
 #include "MoEOverlayPhysicalLaneDemand.h"
 #include "ExpertTierGpuPeerTransferLane.h"
 #include "DeviceMoEOverlayEpochArena.h"
@@ -920,9 +921,9 @@ namespace llaminar2
                         if(endpoint.world_rank==rank_plan.rank && endpoint.device==device)
                             admission->participant_ids.push_back(endpoint.participant_id);
                     std::sort(admission->participant_ids.begin(),admission->participant_ids.end());
-                    // One card of V4.1, the logical root, sends and receives the rows of the CPUs for all. Only when several ranks share
+                    // Where the grid of the logical root sends and receives the rows of the CPUs for all cards: only when several ranks share
                     // the experts do the graphs of the other cards leave out the CPU stages, with their own copy of these roots.
-                    const int serving=profile.deepseek_v41 && input.cluster_inventory && input.cluster_inventory->world_size>1 ? std::max(0,overlay_plan.continuation_domain_spec.logical_root_participant) : -1;
+                    const int serving=modelCapabilitiesOf(profile.architecture).root_grid_serves_cpu_experts && input.cluster_inventory && input.cluster_inventory->world_size>1 ? std::max(0,overlay_plan.continuation_domain_spec.logical_root_participant) : -1;
                     for(const auto &controller:continuation_shards)
                         if(serving<0 || controller.shard_index==serving)
                             admission->controller_devices.push_back(controller.device);
@@ -1035,13 +1036,13 @@ namespace llaminar2
                 devices.reserve(participants.size());
                 for (const auto &participant : participants)
                     devices.push_back(participant.toLocalDeviceId());
-                if (profile.deepseek_v4 || profile.deepseek_v41)
+                if (modelCapabilitiesOf(profile.architecture).dense_tensor_parallel == ModelDenseTensorParallel::OriginalDomainFP32)
                 {
                     const auto &retained = rank_plan.runtime.retained_local_tp_assignment;
                     if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
                         !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
                             [](DeviceId device, const DeviceShardingAssignment &member) { return device == member.device; }))
-                        throw std::invalid_argument("DeepSeek overlay BOM lacks the original dense TP assignment");
+                        throw std::invalid_argument("ExpertOverlay BOM lacks the original dense TP assignment of the model");
                     config.bindTensorParallelAssignment(retained->forRank(config.shard_index));
                     return;
                 }
@@ -1684,9 +1685,9 @@ namespace llaminar2
                 }
             }
 
-            // The post grids of V4.1 write the tickets of this rank's CPU and the lanes to the CPUs of other ranks themselves. Every graph
-            // has its own admission image of the lanes.
-            if (profile.deepseek_v41)
+            // Such grids write the tickets of this rank's CPU and the lanes to the CPUs of other ranks themselves. Every graph has its own
+            // admission image of the lanes.
+            if (modelCapabilitiesOf(profile.architecture).root_grid_serves_cpu_experts)
             {
                 if (const auto hosted = MoEOverlayHostedDispatchTopology::forRank(overlay_plan, rank_plan.rank, MoEOverlayHostedDispatchTopology::ForeignCPUs::MappedLanes))
                 {

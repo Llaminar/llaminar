@@ -71,6 +71,14 @@ ExpertSwiGLUActivationPolicy DeepSeekV41GraphConfigBuilder::routedExpertSwiGLU(c
     return DeepSeekV41Config(model).layer(layer).routedSwiGLU;
 }
 
+std::vector<int> DeepSeekV41GraphConfigBuilder::automaticExpertFillShares(const GGUFModel &model, std::span<const int> layers) const
+{
+    const int last_source = DeepSeekV41Config(model).lastKVSource();
+    std::vector<int> shares;
+    for (const int layer : layers) shares.push_back(layer < last_source ? 2 : 1);
+    return shares;
+}
+
 void DeepSeekV41GraphConfigBuilder::populateFromDirectory(const GGUFModel &model, GraphConfig &config)
 {
     auto exact = std::make_shared<const DeepSeekV41Config>(model);

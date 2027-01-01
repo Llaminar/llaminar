@@ -5,6 +5,7 @@
 #include "DeepSeekV41MetadataFixture.h"
 #include "backends/GlobalDeviceAddress.h"
 #include "config/OrchestrationConfigParser.h"
+#include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "loaders/WeightIdentity.h"
 #include "models/GraphTypes.h"
@@ -140,6 +141,17 @@ TEST(DeepSeekV41ModelContract, RegistryNamesTheOperandLimitOfTheExperts)
     EXPECT_EQ(routedExpertSwiGLU(model, 3).operandLimit(), 10.f);
     model.architecture = "another";
     EXPECT_EQ(routedExpertSwiGLU(model, 3).operandLimit(), ExpertSwiGLUActivationPolicy{}.operandLimit());
+}
+
+/** @brief The placement service asks the registered model how to share out the experts; a model without an own rule keeps the even split. */
+TEST(DeepSeekV41ModelContract, RegistryNamesTheExpertSharesOfTheLayers)
+{
+    auto model = deepSeekV41MetadataFixture();
+    std::vector<int> shares;
+    for (const auto &layer : buildMoEOverlayLayerWeightManifestFromGGUF(model, 10, 6)) shares.push_back(layer.automatic_fill_share);
+    EXPECT_EQ(shares, (std::vector<int>{2, 2, 2, 2, 1, 1, 1, 1, 1, 1})) << "the last KV source is layer 4";
+    model.architecture = "another";
+    for (const auto &layer : buildMoEOverlayLayerWeightManifestFromGGUF(model, 10, 6)) EXPECT_EQ(layer.automatic_fill_share, 1);
 }
 
 TEST(DeepSeekV41ModelContract, EngramTableStaysInRAMUnlessAMappingIsRequested)

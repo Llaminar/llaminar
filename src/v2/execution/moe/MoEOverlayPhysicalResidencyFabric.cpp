@@ -2,9 +2,9 @@
  * @file MoEOverlayPhysicalResidencyFabric.cpp
  * @brief Physical residency fabric creation, initial slot adoption, and lane provisioning.
  */
-#include "models/deepseek41/DeepSeekV41Config.h"
 #include "MoEOverlayPhysicalResidencyFabricInternal.h"
 #include "execution/mtp/MTPWeightManifest.h"
+#include "models/GraphConfigBuilderRegistry.h"
 
 namespace llaminar2
 {
@@ -279,17 +279,17 @@ namespace llaminar2
         return result;
     }
 
-    /**
-     * @brief Give the layers of DeepSeek-V4.1 before its last KV source twice the experts of the later ones.
-     * @details They compute every row of a prompt, the later ones only the rows that the last logits need. Measured on 2 H100 NVL and 2 CPU
-     * sockets, prompts of 8,000 and 32,000 tokens take 10% and 16% less time than with an even split, a decode step 1% more.
-     */
-    static void favourPromptLayers(const GGUFModel &model, std::vector<MoEOverlayLayerWeightManifest> &manifest)
+    /** @brief Let the model say how many experts its layers should get relative to each other. */
+    static void applyAutomaticFillShares(const GGUFModel &model, std::vector<MoEOverlayLayerWeightManifest> &manifest)
     {
-        if (model.architecture != "deepseek41") return;
-        const int last_source = DeepSeekV41Config(model).lastKVSource();
-        for (auto &layer : manifest)
-            if (layer.layer_idx < last_source) layer.automatic_fill_share = 2;
+        const auto registered = GraphConfigBuilderRegistry::create(model.architecture);
+        if (!registered) return;
+        std::vector<int> layers;
+        for (const auto &layer : manifest) layers.push_back(layer.layer_idx);
+        const auto shares = registered->automaticExpertFillShares(model, layers);
+        if (shares.empty()) return;
+        if (shares.size() != manifest.size()) throw std::logic_error("ExpertOverlay needs one fill share of the model for every layer");
+        for (std::size_t i = 0; i < shares.size(); ++i) manifest[i].automatic_fill_share = shares[i];
     }
 
     std::vector<MoEOverlayLayerWeightManifest>
@@ -299,7 +299,7 @@ namespace llaminar2
         auto result = buildExpertSourceManifest([&model](const std::string &name) {
             return model.findTensor(name);
         }, num_layers, num_experts, first_model_layer);
-        favourPromptLayers(model, result);
+        applyAutomaticFillShares(model, result);
         if (model.block_count > 0 &&
             model.block_count <=
                 static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
@@ -321,7 +321,7 @@ namespace llaminar2
         auto result = buildExpertSourceManifest([&loader](const std::string &name) {
             return loader.tensorInfo(name);
         }, num_layers, num_experts, first_model_layer);
-        favourPromptLayers(loader.getModel(), result);
+        applyAutomaticFillShares(loader.getModel(), result);
         const std::string architecture = loader.architecture();
         if (!architecture.empty())
         {

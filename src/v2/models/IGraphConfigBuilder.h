@@ -26,7 +26,9 @@
 #include "../kernels/common/ExpertSwiGLUActivationPolicy.h"
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace llaminar2
 {
@@ -158,6 +160,19 @@ namespace llaminar2
         {
             (void)ctx;
             (void)device;
+        }
+
+        /**
+         * @brief Experts that a layer gets on a preferred tier of automatic size, relative to the other layers.
+         * @param model Exact directory of the model.
+         * @param layers Model layers with routed experts.
+         * @return One positive share per entry of @p layers, or nothing for an even split, which is the default.
+         */
+        [[nodiscard]] virtual std::vector<int> automaticExpertFillShares(const GGUFModel &model, std::span<const int> layers) const
+        {
+            (void)model;
+            (void)layers;
+            return {};
         }
 
         /**

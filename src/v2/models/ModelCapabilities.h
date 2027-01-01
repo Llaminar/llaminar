@@ -179,6 +179,8 @@ struct ModelCapabilities
     bool sharded_routed_experts = true, moving_routed_experts = true;
     /** @brief Admission diagnostics for the two. */
     std::string_view sharded_routed_experts_message{}, moving_routed_experts_message{};
+    /** @brief One resident grid per layer on the logical root card exchanges the rows of every CPU expert, for all cards; no other stage carries them. */
+    bool root_grid_serves_cpu_experts = false;
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -304,6 +306,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.sharded_routed_experts = false;
         caps.sharded_routed_experts_message = "DeepSeek V4.1: every routed expert stays whole; remove tensor-sharded expert computation";
         caps.moving_routed_experts = false;
+        caps.root_grid_serves_cpu_experts = true;
         caps.moving_routed_experts_message = "DeepSeek V4.1: routed experts stay where they were loaded; add --moe-residency-maintenance off";
         caps.several_requests = false;
         caps.single_request_message = "DeepSeek V4.1: one request at a time; --parallel above 1 is not implemented";
