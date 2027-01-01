@@ -2,6 +2,7 @@
  * @brief Cold encoder of CUDADraftHeadPlane, and the projection of the rows of a draft block.
  */
 #include "CUDADeepSeekV4DraftHead.cuh"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <stdexcept>
@@ -117,7 +118,7 @@ void CUDADraftHeadPlane::recordBatch(const float *hidden, int requests, int prop
     const int totalRows = requests * proposals;
     int maxOptinSmem = 0, dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess)
-        (void)cudaDeviceGetAttribute(&maxOptinSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        maxOptinSmem = static_cast<int>(cudaHardwareMetadata().at(dev).shared_memory_optin_per_block);
     const auto launch = [&]<int kBanks>() {
         constexpr std::size_t smem = static_cast<std::size_t>(kBanks) * sizeof(draft_head::Rows);
         const auto kernel = projectDraftHeadBatchKernel<kBanks>;

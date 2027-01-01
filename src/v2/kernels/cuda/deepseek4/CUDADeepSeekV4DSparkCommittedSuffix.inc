@@ -3,6 +3,7 @@
  * @brief Lower actual device-counted FC and packed-KV suffix publication into the original CUDA primitive family.
  */
 #include "CUDADeepSeekV4DSparkCommittedSuffix.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/gemm/CUDACanonicalKPartitionFold.cuh"
 #include <algorithm>
 #include <climits>
@@ -391,7 +392,7 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span
     const auto native = cuda_detail::explicitStream(stream);
     int maxOptinSmem = 0, dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess)
-        (void)cudaDeviceGetAttribute(&maxOptinSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        maxOptinSmem = static_cast<int>(cudaHardwareMetadata().at(dev).shared_memory_optin_per_block);
     const auto enqueue = [&]<int kRows, int kWarpCols>() {
         constexpr int kColumns = kWarpCols * (cuda_detail::kThreads / 32);
         constexpr int kSharedBytes = kRows * W::kSegment * static_cast<int>(sizeof(float));
