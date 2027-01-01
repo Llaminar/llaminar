@@ -124,18 +124,38 @@ full step 1 on #148 as well and decide step 2 on those numbers.
 
 Independent of the result of step 1: without it, DeepSeek-V4 with CPU experts is unusable on `master`.
 
-The limit is 32 + 8 kernel nodes per layer, 376 for 43 layers. Nodes recorded by `b21fb0d78`, which still has the
-exception:
+The limit is 32 + 8 kernel nodes per layer, 376 for 43 layers. Recorded on `4d2014614` with the kernel inventory
+(`LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY`):
 
 | Graph | First GPU | Second GPU |
 |---|---|---|
-| Prefill, largest bucket | 829 | 398 |
-| Decode | 442 (probably also too many) | 312 |
+| Prefill, 8 to 4,096 rows | **829** | **398** |
+| Prefill, 2 and 4 rows | **528** | **398** |
+| Prefill, 1 row | **442** | **398** |
+| Decode | 354 | 224 |
 
-- **List the kernels first.** Record name and count per layer for both GPUs, for prefill and decode, with the existing
-  kernel inventory (`gpu_graph_kernel_inventory` in `DebugEnv.h`). The list decides which kernels to fuse.
-- **Fuse the small kernels** around the CPU hand-over into the persistent megakernels of the layer until every graph is
-  within the limit.
+Only prefill is over the limit. Kernels per layer in the largest prefill graph:
+
+| Kernels | First GPU | Second GPU |
+|---|---|---|
+| Model: grid control, pre-attention, post-attention | 3 | 3 |
+| Sum across both GPUs (NCCL) | 2 | 2 |
+| Pack and publish the work for the CPU (`packDispatchMetadata`, `packSharedDispatchUnion`) | 2 | |
+| Canonical route ticket: await, materialize, acknowledge | 3 | |
+| Mapped host copies (`mappedHostCopyVector` x4, `mappedHostCopyByte` x1) | 5 | |
+| Publish with system release | 2 | |
+| Fold the returned CPU results | 2 | |
+| Publish the route inside the node: begin, select, publish, finish | | 4 |
+| **Total** | **19** | **9** |
+
+- **The model kernels are already fused. The hand-over to the CPU is not.** Outside the layers each graph has 11 or 12
+  more kernels, so a layer may have at most 8. That leaves 3 for the hand-over, down from 14 on the first GPU and 4 on
+  the second.
+- **Decode shows the way.** It already does the hand-over in 4 kernels on the first GPU and 1 on the second, for
+  example `materializeAndAcknowledgeSingleRow...`, `mappedHostCopyBatchPublish` and `publishSingleRowSparseRoute`.
+  Prefill needs the same for many rows.
+- **Hard part:** the kernels to fuse have different grids (1, 24, 32, 256 and 4,096 blocks), and the grid must follow
+  the live rows.
 - **Do not bring the exception back.** #162 removed it on purpose, and the project rules forbid fallbacks. Measurements
   do not need it, because they use `4d2014614`.
 - **Tests:** identical tokens and logits against `4d2014614`, zero spills, and a test that fails when a graph of this
@@ -213,8 +233,7 @@ speed. Registered in `ProductionTestPreflight`.
   repeats, both H100 are needed for up to 1 hour for the pilot (12 runs), about 1.5 to 2 hours for step 1 (27 runs), and
   about 2 to 2.5 hours for step 6 (36 runs). The repeat after step 1a comes on top. The V4.1 session uses the same cards
   through the same lease.
-- **Step 1a is real kernel work.** The first GPU must go from 829 prefill kernels to 376. How hard that is depends on
-  the kernel list, which does not exist yet.
+- **Step 1a is real kernel work.** The hand-over on the first GPU must go from 14 prefill kernels per layer to 3.
 - **A quiet host is the main risk.** Other sessions compile here. Without quiet windows the repeat rule can make a
   campaign much longer.
 - **`benchmark` is not `serve`.** The result holds for one request at a time and not for HTTP serving until the
