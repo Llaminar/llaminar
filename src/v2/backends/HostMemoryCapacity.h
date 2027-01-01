@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -125,7 +126,19 @@ namespace llaminar2
     [[nodiscard]] MemoryGroupAvailability parseMemoryGroupAvailability(
         std::string_view limit, std::string_view usage, std::string_view stat);
 
-    /** @return The same for the group of this process, where the control-group files are mounted. */
+    /**
+     * @brief Read the counters of the group of a process and of every group above it.
+     * @details A limit holds for all groups below it. Without a namespace of its own (bare metal, Slurm) a process sits somewhere below the
+     * mount root, with one in the root itself. A container may also see the path that its group has on the host, which its mount does not
+     * contain; then the mount root is its group.
+     * @param mount Directory where the control-group files are mounted.
+     * @param groups Text of `/proc/PID/cgroup`. The line of the version 1 memory controller decides if there is one, else the line of version 2.
+     * @return The smallest availability of these groups; None when none of them has a limit, Unreadable when no counter can be read.
+     */
+    [[nodiscard]] MemoryGroupAvailability observeMemoryGroupAvailability(
+        const std::filesystem::path &mount, std::string_view groups);
+
+    /** @return The same for this process. */
     [[nodiscard]] MemoryGroupAvailability observeMemoryGroupAvailability();
 
     /**

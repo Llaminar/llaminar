@@ -283,13 +283,53 @@ namespace llaminar2
         return {.limit = MemoryGroupAvailability::Limit::Bytes, .bytes = *most - std::min(*most, held)};
     }
 
+    MemoryGroupAvailability observeMemoryGroupAvailability(const std::filesystem::path &mount, std::string_view groups)
+    {
+        // A line is "ID:CONTROLLERS:PATH". Version 2 has ID 0 and no controllers; version 1 joins several with commas.
+        std::optional<std::string> memory, unified;
+        std::istringstream lines{std::string(groups)};
+        for (std::string line; std::getline(lines, line);)
+        {
+            const auto first = line.find(':'), second = first == std::string::npos ? first : line.find(':', first + 1);
+            if (second == std::string::npos) continue;
+            const auto controllers = "," + line.substr(first + 1, second - first - 1) + ",";
+            if (line.starts_with("0::")) unified = line.substr(second + 1);
+            else if (controllers.find(",memory,") != std::string::npos) memory = line.substr(second + 1);
+        }
+        const auto read = [&](bool version2, const std::filesystem::path &group)
+        {
+            const auto text = [&](const char *name) { return readTextFile((group / name).string()); };
+            return version2 ? parseMemoryGroupAvailability(text("memory.max"), text("memory.current"), text("memory.stat"))
+                            : parseMemoryGroupAvailability(text("memory.limit_in_bytes"), text("memory.usage_in_bytes"), text("memory.stat"));
+        };
+        using Limit = MemoryGroupAvailability::Limit;
+        const auto smallest = [&](bool version2, const std::filesystem::path &root, const std::string &path)
+        {
+            const auto relative = std::filesystem::path(path).relative_path();
+            // A group outside the namespace of the process begins with "..".
+            const bool inside = std::ranges::none_of(relative, [](const auto &part) { return part == ".."; });
+            std::error_code error;
+            auto group = inside && std::filesystem::is_directory(root / relative, error) ? relative : std::filesystem::path{};
+            auto least = read(version2, root / group);
+            while (!group.empty())
+            {
+                group = group.parent_path();
+                const auto above = read(version2, root / group);
+                // The root of a host has no counters in version 2, so an unreadable group says nothing about the others.
+                if (above.limit == Limit::Bytes && (least.limit != Limit::Bytes || above.bytes < least.bytes)) least = above;
+                if (above.limit == Limit::None && least.limit == Limit::Unreadable) least = above;
+            }
+            return least;
+        };
+        if (memory) return smallest(false, mount / "memory", *memory);
+        if (unified) return smallest(true, mount, *unified);
+        const auto root = read(true, mount);
+        return root.limit == Limit::Unreadable ? read(false, mount / "memory") : root;
+    }
+
     MemoryGroupAvailability observeMemoryGroupAvailability()
     {
-        const std::string root = "/sys/fs/cgroup/";
-        if (const auto limit = readTextFile(root + "memory.max"); !limit.empty())
-            return parseMemoryGroupAvailability(limit, readTextFile(root + "memory.current"), readTextFile(root + "memory.stat"));
-        return parseMemoryGroupAvailability(readTextFile(root + "memory/memory.limit_in_bytes"),
-            readTextFile(root + "memory/memory.usage_in_bytes"), readTextFile(root + "memory/memory.stat"));
+        return observeMemoryGroupAvailability("/sys/fs/cgroup", readTextFile("/proc/self/cgroup"));
     }
 
     std::size_t integratedAcceleratorPoolAvailableBytes(

@@ -58,6 +58,110 @@ namespace llaminar2::test
         EXPECT_EQ(refusal(Group::Limit::Unreadable, 0), "");
     }
 
+    namespace
+    {
+        /** @brief A mounted control-group tree in a temporary directory. */
+        class MemoryGroupTree
+        {
+        public:
+            using Group = MemoryGroupAvailability;
+            MemoryGroupTree()
+            {
+                static int count = 0;
+                mount_ = std::filesystem::temp_directory_path() / ("llaminar-cgroup-" + std::to_string(::getpid()) + "-" + std::to_string(count++));
+                std::filesystem::create_directories(mount_);
+            }
+            ~MemoryGroupTree() { std::filesystem::remove_all(mount_); }
+            /** @brief Write the counters of a version 2 group; its path is relative to the mount. */
+            void v2(const std::string &path, const std::string &limit, int used) const
+            {
+                write(path, {{"memory.max", limit}, {"memory.current", std::to_string(used)}, {"memory.stat", "inactive_file 0\nactive_file 10\n"}});
+            }
+            /** @brief Write those of a version 1 group below the directory of the memory controller. */
+            void v1(const std::string &path, const std::string &limit, int used) const
+            {
+                write("memory/" + path, {{"memory.limit_in_bytes", limit}, {"memory.usage_in_bytes", std::to_string(used)},
+                                         {"memory.stat", "total_inactive_file 10\ntotal_active_file 0\n"}});
+            }
+            /** @brief Create a group whose counters cannot be read. */
+            void bare(const std::string &path) const { std::filesystem::create_directories(mount_ / path); }
+            Group observe(const std::string &groups) const { return observeMemoryGroupAvailability(mount_, groups); }
+            static Group left(std::size_t bytes) { return {.limit = Group::Limit::Bytes, .bytes = bytes}; }
+
+        private:
+            void write(const std::string &path, const std::vector<std::pair<const char *, std::string>> &files) const
+            {
+                bare(path);
+                for (const auto &[name, text] : files) std::ofstream(mount_ / path / name) << text << "\n";
+            }
+            std::filesystem::path mount_;
+        };
+        constexpr auto kNoLimitV1 = "9223372036854771712";
+        constexpr auto kV1Lines = "12:devices:/slurm/job_1\n7:cpuset,memory:/slurm/job_1/step_0\n1:name=systemd:/other\n0::/\n";
+    } // namespace
+
+    /** @test Without a namespace the limit of a process lies below the mount root, in both versions. */
+    TEST(HostMemoryGroup, LimitOfTheProcessOwnGroup)
+    {
+        MemoryGroupTree two;
+        two.v2("system.slice", "max", 900);
+        two.v2("system.slice/job.scope", "1000", 410); // The root of a host has no counters.
+        EXPECT_EQ(two.observe("0::/system.slice/job.scope\n"), two.left(600));
+        MemoryGroupTree one;
+        one.v1("", kNoLimitV1, 5000);
+        one.v1("slurm/job_1", kNoLimitV1, 700);
+        one.v1("slurm/job_1/step_0", "1000", 310);
+        EXPECT_EQ(one.observe(kV1Lines), one.left(700));
+    }
+
+    /** @test A limit holds for every group below it, so the smallest one on the way to the root counts. */
+    TEST(HostMemoryGroup, LimitOfAParentOnly)
+    {
+        MemoryGroupTree two;
+        two.v2("user.slice", "800", 110);
+        two.v2("user.slice/run.scope", "max", 50);
+        two.v2("other", "20", 10); // Not on the way.
+        EXPECT_EQ(two.observe("0::/user.slice/run.scope\n"), two.left(700));
+        two.v2("user.slice/run.scope", "5000", 50);
+        EXPECT_EQ(two.observe("0::/user.slice/run.scope\n"), two.left(700)) << "the larger limit of the group itself decided";
+        MemoryGroupTree one;
+        one.v1("slurm/job_1", "900", 410);
+        one.v1("slurm/job_1/step_0", kNoLimitV1, 50);
+        EXPECT_EQ(one.observe(kV1Lines), one.left(500));
+    }
+
+    /** @test A container sees the path of its group on the host, and its mount root is that group. A path outside the namespace is no better. */
+    TEST(HostMemoryGroup, PathThatTheMountDoesNotContain)
+    {
+        MemoryGroupTree two;
+        two.v2("", "1000", 210);
+        for (const char *groups : {"0::/kubepods.slice/pod.slice/container.scope\n", "0::/../other.scope\n", "0::/\n", ""}) EXPECT_EQ(two.observe(groups), two.left(800)) << groups;
+        MemoryGroupTree one;
+        one.v1("", "1000", 310);
+        for (const char *groups : {"7:memory:/kubepods.slice/container.scope\n0::/\n", ""}) EXPECT_EQ(one.observe(groups), one.left(700)) << groups;
+    }
+
+    /** @test No limit on the way differs from counters that nobody can read. */
+    TEST(HostMemoryGroup, NoLimitAndUnreadableCounters)
+    {
+        using Limit = MemoryGroupAvailability::Limit;
+        MemoryGroupTree two;
+        two.v2("a", "max", 1);
+        two.v2("a/b", "max", 1);
+        EXPECT_EQ(two.observe("0::/a/b\n").limit, Limit::None);
+        two.bare("a/b/c");
+        EXPECT_EQ(two.observe("0::/a/b/c\n").limit, Limit::None) << "the groups above can be read";
+        two.v2("a", "1000", 110);
+        EXPECT_EQ(two.observe("0::/a/b/c\n"), two.left(900));
+        MemoryGroupTree one;
+        one.v1("", kNoLimitV1, 1);
+        one.v1("slurm/job_1/step_0", kNoLimitV1, 1);
+        EXPECT_EQ(one.observe(kV1Lines).limit, Limit::None);
+        MemoryGroupTree none;
+        none.bare("a");
+        for (const char *groups : {"0::/a\n", "7:memory:/a\n", "", "no line of this file"}) EXPECT_EQ(none.observe(groups).limit, Limit::Unreadable) << groups;
+    }
+
     TEST(Test__HostMemoryCapacity, ParsesNumaGrammarWithoutDoubleChargingTmpfs)
     {
         const auto observation = parseLinuxHostMemoryInfo(
