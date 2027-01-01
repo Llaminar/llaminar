@@ -2460,23 +2460,8 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
                 CUDA_OK(cudaStreamSynchronize(stream_));
                 const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return cap.launch(); });
                 layerUs[ri][ci][pi] = warm;
-                std::printf("BREAKDOWN PreAttn ratio=%3d kind=%s rows=%2u width=%u pos=%4d warm=%.1f us cold=%.1f us",
+                std::printf("BREAKDOWN PreAttn ratio=%3d kind=%s rows=%2u width=%u pos=%4d warm=%.1f us cold=%.1f us\n",
                             ratio, isDraft ? "Draft" : "Seats", count, width, basePos, warm, cold);
-                if (count > 8u || isDraft)
-                {
-                    CUDA_OK(cudaStreamSynchronize(stream_));
-                    std::uint64_t ts[16] = {};
-                    CUDA_OK(cudaMemcpy(ts, banks.data + offsetof(Bank, discarded) + 240u * sizeof(std::uint64_t), sizeof(ts), cudaMemcpyDeviceToHost));
-                    const auto dt = [&](int i) { return (ts[i] >= ts[0] && ts[0] != 0u) ? double(ts[i] - ts[0]) / 1000.0 : -1.0; };
-                    const std::uint64_t lastRaw = ts[15];
-                    const unsigned lastB = static_cast<unsigned>(lastRaw & 1023u);
-                    const std::uint64_t lastNs = lastRaw >> 10;
-                    const std::uint64_t t0Low = ts[0] & 0x001FFFFFFFFFFFFFULL;
-                    const double lastUs = (lastNs >= t0Low && ts[0] != 0u) ? double(lastNs - t0Low) / 1000.0 : -1.0;
-                    std::printf(" | Res=%.1f QA=%.1f Raw=%.1f QB=%.1f Hd=%.1f Sc=%.1f Cp=%.1f QK=%.1f PV=%.1f Mrg=%.1f OA=%.1f OB0=%.1f End=%.1f Last=%.1f(b=%u)",
-                                dt(1), dt(2), dt(3), dt(4), dt(5), dt(14), dt(7), dt(8), dt(9), dt(10), dt(11), dt(12), dt(13), lastUs, lastB);
-                }
-                std::printf("\n");
             }
         }
     }

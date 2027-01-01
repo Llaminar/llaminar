@@ -881,18 +881,16 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
         struct ScratchHdr {
             unsigned numUnique, numChunks;
             unsigned chunkExpert[240], chunkCount[240], chunkPairs[240][8], chunkGuDone[240];
-            unsigned long long uniquePayload[240][3], uniqueExponent[240][3], prof[10];
+            unsigned long long uniquePayload[240][3], uniqueExponent[240][3];
         };
         ScratchHdr hdr{};
         CUDA_OK(cudaMemcpy(&hdr, groupedScratch.data, sizeof(hdr), cudaMemcpyDeviceToHost));
         unsigned c1Count = 0;
         for (unsigned ci = 0; ci < hdr.numChunks; ++ci)
             if (hdr.chunkCount[ci] == 1u) ++c1Count;
-        const auto dt = [&](int idx) { return double(hdr.prof[idx] - hdr.prof[0]) / 1000.0; };
-        std::printf("POST_GROUPED_FLOW rows=%u draft=%d mean=%.1f cold=%.1f (43L=%.2f ms) | uniq=%u chunks=%u (c1=%u) | Rnk=%.1f Pln=%.1f Pck=%.1f ShGU=%.1f ShDn=%.1f P1In=%.1f GU=%.1f Dn=%.1f End=%.1f\n",
+        std::printf("POST_GROUPED_FLOW rows=%u draft=%d mean=%.1f cold=%.1f (43L=%.2f ms) | uniq=%u chunks=%u (c1=%u)\n",
             count, int(isDraft), warm, cold, warm * 43.0 / 1000.0,
-            hdr.numUnique, hdr.numChunks, c1Count,
-            dt(1), dt(2), dt(3), dt(4), dt(5), dt(6), dt(7), dt(8), dt(9));
+            hdr.numUnique, hdr.numChunks, c1Count);
     }
 }
 

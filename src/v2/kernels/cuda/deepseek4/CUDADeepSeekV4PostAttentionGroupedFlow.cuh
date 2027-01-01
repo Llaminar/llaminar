@@ -33,7 +33,6 @@ struct WideGroupScratch
     unsigned chunkGuDone[kMaxChunks];
     unsigned long long uniquePayload[kMaxPairs][3];
     unsigned long long uniqueExponent[kMaxPairs][3];
-    unsigned long long prof[10]; // Temp phase timestamps (ns)
     alignas(16) float downRoutes[kMaxRows][kRoutes][4096];
 };
 
@@ -1141,18 +1140,10 @@ namespace
             }
         }
 
-        __device__ __forceinline__ unsigned long long nowNs()
-        {
-            unsigned long long t;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-            return t;
-        }
-
         template <class Experts>
         __device__ __forceinline__ void execute(const PackedDecodePostArguments *table, Bank *banks, WideGroupScratch *plan, unsigned rows, GroupedScratch &gs)
         {
             const unsigned t = threadIdx.x;
-            if (!blockIdx.x && !t) plan->prof[0] = nowNs();
             flow::require([&] {
                 const PackedDecodePostArguments *tReq = table;
                 asm volatile("" : "+l"(tReq));
@@ -1458,9 +1449,7 @@ namespace
                     gs.plan.allExponent[e][m] = ep.exponent;
                 }
                 p.await(Ranked, totalRows);
-                if (!threadIdx.x) plan->prof[1] = nowNs();
                 buildGroupPlan<Experts>(parkedTable(gs), totalRows, plan, gs);
-                if (!threadIdx.x) plan->prof[2] = nowNs();
                 p.arrive(Grouped);
                 p.await(Opened, parkedU32(gs.ticket[2]));
                 p.close();
@@ -1470,7 +1459,6 @@ namespace
             if (blockIdx.x >= Rows::kFirstStripe && blockIdx.x < Rows::kFirstRouter)
             {
                 flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.await(Packed, kPackers * parkedU32(gs.ticket[3]));
-                if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[3] = nowNs();
                 held_columns::awaitAllBut<0>();
                 if (!threadIdx.x) gs.done = 0u;
                 __syncthreads();
@@ -1483,14 +1471,12 @@ namespace
                     __syncthreads();
                 }
                 flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedGates);
-                if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[4] = nowNs();
             }
 
             // ---- Phase 1: Fine-grained 32-col Fused Routed Gate+Up across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
             {
                 const unsigned tid = flow::again(threadIdx.x);
                 flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.awaitBoth(Grouped, 1u, Packed, kPackers * parkedU32(gs.ticket[3]));
-                if (!parkedU32(gs.ticket[0]) && !tid) plan->prof[6] = nowNs();
                 if (!tid) { gs.lastChunk = ~0u; gs.done = 0u; }
                 __syncthreads();
 #pragma unroll 1
@@ -1568,13 +1554,11 @@ namespace
                     __syncthreads();
                 }
                 flow::Phase{banks[0].signals, parkedU32(gs.ticket[1])}.arrive(SharedOut);
-                if (blockIdx.x == Rows::kFirstStripe && !threadIdx.x) plan->prof[5] = nowNs();
             }
 
             // ---- Phase 2: Barrier-Free Per-Chunk 128-col Routed Down across ALL gridDim.x blocks (32 jobs/chunk, R=1..8)
             {
                 const unsigned tid = flow::again(threadIdx.x);
-                if (!parkedU32(gs.ticket[0]) && !tid) plan->prof[7] = nowNs();
                 if (!tid) { gs.lastChunk = ~0u; gs.done = 0u; }
                 __syncthreads();
 #pragma unroll 1
@@ -1633,7 +1617,6 @@ namespace
                 const flow::Phase p{banks[0].signals, parkedU32(gs.ticket[1])};
                 const unsigned totalRows = parkedU32(gs.ticket[3]);
                 p.await(DownDone, plan->numChunks * 32u);
-                if (!parkedU32(gs.ticket[0]) && !tid) plan->prof[8] = nowNs();
                 p.awaitBoth(SharedOut, kStripes, Coefficients, totalRows);
                 const unsigned totalFold = totalRows * 16u;
 #pragma unroll 1
@@ -1661,7 +1644,6 @@ namespace
                     }
                     __syncthreads();
                 }
-                if (!parkedU32(gs.ticket[0]) && !tid) plan->prof[9] = nowNs();
             }
         }
     } // namespace post_attention_grouped
