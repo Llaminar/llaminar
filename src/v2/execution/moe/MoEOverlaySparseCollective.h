@@ -36,6 +36,7 @@ namespace llaminar2
     class IMPIContext;
     class TensorBase;
     class MappedHostTransferRegion;
+    class PhysicalMemoryAuthority;
     class MappedHostTransferArena;
     class MoEOverlayHostedDispatchArena;
     struct MoEOverlayHostedDispatchPackLaunch;
@@ -114,6 +115,40 @@ namespace llaminar2
     };
 
     /**
+     * @brief Mapped rows of the dispatch tickets of all graphs that one card runs one after another.
+     * @details Every layer has one place with room for the largest graph. Graphs with other numbers of rows, with or without a
+     * vocabulary head, write into the same place. That is as safe as the next chunk in the same graph, which also reuses the
+     * rows of its ticket: a grid ends only after the CPU has returned the outputs of those rows. Headers and publication words
+     * stay separate for every graph. The whole memory is one admitted allocation.
+     */
+    class MoEOverlaySerialTicketRows
+    {
+    public:
+        /** @return Host bytes that the admission of a rank with such tickets must contain. */
+        [[nodiscard]] static std::size_t physicalBytes(int layers, int rows, int top_k, int d_model);
+        /** @throws std::invalid_argument For an invalid shape or without the admitted authority of the card's rank. */
+        MoEOverlaySerialTicketRows(DeviceId card, int first_layer, int layers, int rows, int top_k, int d_model,
+                                   std::shared_ptr<PhysicalMemoryAuthority> memory);
+
+        struct Place
+        {
+            std::shared_ptr<MappedHostTransferRegion> region; ///< Memory of all layers.
+            std::size_t header = 0;                           ///< Offset of a header of its own.
+            std::size_t rows = 0;                             ///< Offset of the rows that the graphs of this layer share.
+        };
+        /** @return The place of one more graph in @p layer. @throws std::logic_error For a foreign shape or after kGraphs graphs. */
+        [[nodiscard]] Place place(DeviceId card, int layer, int rows, int top_k, int d_model);
+
+        static constexpr int kGraphs = 256; ///< Graphs of one card, each with a header of 128 bytes per layer.
+
+    private:
+        DeviceId card_;
+        int first_layer_, rows_, top_k_, d_model_;
+        std::shared_ptr<MappedHostTransferRegion> region_;
+        std::vector<int> graphs_; ///< Headers in use, by layer.
+    };
+
+    /**
      * @brief Model-lifetime owner for one immutable-address dispatch ticket.
      *
      * GPU sources own mapped payload pages and one isolated mapped timeline
@@ -189,6 +224,7 @@ namespace llaminar2
          * @param workspace_generation Positive captured workspace identity.
          * @param mapped_arena Exact GPU arena; unused for declaration-only geometry.
          * @param captured_request_epoch Original immutable epoch pointer, if present.
+         * @param shared_rows Rows that all serial graphs of the card share; null for a ticket with rows of its own.
          * @throws std::invalid_argument For unknown purpose or invalid geometry.
          * @throws std::logic_error For a second declaration or binding.
          */
@@ -196,7 +232,8 @@ namespace llaminar2
             int layer_idx, int bucket_rows, int top_k, int d_model,
             DeviceId source_device, uint64_t workspace_generation,
             std::shared_ptr<MappedHostTransferArena> mapped_arena = nullptr,
-            const DeviceMoEOverlayEpochTicket *captured_request_epoch = nullptr);
+            const DeviceMoEOverlayEpochTicket *captured_request_epoch = nullptr,
+            MoEOverlaySerialTicketRows *shared_rows = nullptr);
 
         /** @return A bound identity or an explicitly typed non-executable declaration. */
         [[nodiscard]] bool hasValidConstructionIdentity() const noexcept;

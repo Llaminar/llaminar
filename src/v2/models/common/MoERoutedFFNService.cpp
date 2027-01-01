@@ -1540,9 +1540,12 @@ namespace llaminar2
     MoERoutedFFNService::dispatchTicketForForward(int layer_idx, int rows,
         DeviceId device, const DeviceMoEOverlayEpochTicket *epoch)
     {
-        const auto intent = core_.activeForwardInputConstruction()
+        auto intent = core_.activeForwardInputConstruction()
             ? core_.modelForwardInput().graph_submission_intent
             : ForwardGraphSubmissionIntent::Execute;
+        // A card that serves no CPU only declares the tickets, for the cuts of its graph. It never publishes one.
+        if (policy_.packets_in_every_layer && !hostedDispatchTopologyForForward(device))
+            intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration;
         if (intent != ForwardGraphSubmissionIntent::Execute &&
             intent != ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch &&
             intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
@@ -1552,8 +1555,21 @@ namespace llaminar2
             core_.config().moe.top_k, core_.config().d_model, device,
             /*workspace_generation=*/1,
             intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration
-                ? nullptr : mappedOverlayTicketArenaForDevice(device), epoch);
+                ? nullptr : mappedOverlayTicketArenaForDevice(device), epoch,
+            intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration
+                ? nullptr : serialTicketRowsForDevice(device));
         return storage;
+    }
+
+    MoEOverlaySerialTicketRows *MoERoutedFFNService::serialTicketRowsForDevice(DeviceId device)
+    {
+        if (!policy_.packets_in_every_layer) return nullptr;
+        auto &rows = moe_serial_ticket_rows_[device.to_string()];
+        if (!rows)
+            rows = std::make_unique<MoEOverlaySerialTicketRows>(device, core_.config().pp_layer_offset, core_.config().n_layers,
+                overlaySparseProtocolRowCapacity(core_.config(), device), core_.config().moe.top_k, core_.config().d_model,
+                core_.preparedWeightStore() ? core_.preparedWeightStore()->physicalMemoryAuthority() : nullptr);
+        return rows.get();
     }
 
     std::shared_ptr<MappedHostTransferArena>

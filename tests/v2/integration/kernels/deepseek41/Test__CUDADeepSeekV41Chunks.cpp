@@ -8,6 +8,12 @@
  */
 #include "DeepSeekV41GridFixture.h"
 
+#include "execution/local_execution/graph/IGraphBuilder.h"
+#include "execution/moe/MoEOverlaySparseCollective.h"
+#include "planning/PhysicalMemoryAuthority.h"
+#include "transfer/TransferEngine.h"
+
+#include <array>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
@@ -768,6 +774,45 @@ TEST(CUDADeepSeekV41ExpertPackets, AnAbortOfTheOtherRankEndsTheGrid)
         replayExpertPackets<TinyGeometry>(rows, PacketFault::PeerAborted);
         replayExpertPackets<TinyGeometry>(rows, PacketFault::AdmissionAborted);
     }
+}
+/** @brief The graphs of a card share the rows of their tickets layer by layer, keep headers of their own, and the whole memory is claimed once. */
+TEST(CUDADeepSeekV41ExpertPackets, GraphsShareTheRowsOfTheirTickets)
+{
+    constexpr int kLayers = 3, kRows = 48, kTopK = 2, kWidth = 64, kFirst = 5;
+    const auto card = DeviceId::cuda(0);
+    if (!getBackendFor(card)) GTEST_SKIP() << "no CUDA backend";
+    const auto bytes = MoEOverlaySerialTicketRows::physicalBytes(kLayers, kRows, kTopK, kWidth);
+    PhysicalMemoryPlanBuilder plan;
+    plan.add({.world_rank = 0, .device = DeviceId::cpu(), .total_bytes = 1ull << 30, .admission_available_bytes = 1ull << 30}, PhysicalMemoryOwner::ActivationTransportStaging, bytes);
+    plan.add({.world_rank = 0, .device = card, .total_bytes = 1ull << 30, .admission_available_bytes = 1ull << 30}, PhysicalMemoryOwner::ExecutionWorkspace, 0);
+    const auto memory = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    const auto claimed = [&] { return memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ActivationTransportStaging, PhysicalMemoryMaterializationKind::NewAllocation); };
+    {
+        MoEOverlaySerialTicketRows shared(card, kFirst, kLayers, kRows, kTopK, kWidth, memory);
+        EXPECT_EQ(claimed(), bytes);
+        const std::array devices{card};
+        const auto words = TransferEngine::instance().createMappedHostArena(devices);
+        const auto bind = [&](MoEOverlayDispatchTicketStorage &ticket, int layer, int rows) {
+            ticket.bindForGraphConstruction(ForwardGraphSubmissionIntent::Execute, layer, rows, kTopK, kWidth, card, 1, words, nullptr, &shared);
+        };
+        MoEOverlayDispatchTicketStorage large, small, next;
+        bind(large, kFirst, kRows);
+        bind(small, kFirst, 8);
+        bind(next, kFirst + 1, kRows);
+        EXPECT_TRUE(large.hasValidBoundIdentity());
+        EXPECT_TRUE(small.hasValidBoundIdentity());
+        EXPECT_LE(small.ticket().return_rows_fp32 + 8 * kWidth, large.ticket().return_rows_fp32 + kRows * kWidth);
+        EXPECT_EQ(large.ticket().routing_indices_fp32, small.ticket().routing_indices_fp32);
+        EXPECT_NE(large.ticket().header, small.ticket().header);
+        EXPECT_NE(large.publicationTimelineAddress(), small.publicationTimelineAddress());
+        EXPECT_EQ(large.ticket().header->bucket_row_capacity, kRows) << "the smaller graph has written the header of the larger one";
+        const auto *const end = large.ticket().return_rows_fp32 + kRows * kWidth;
+        EXPECT_LE(reinterpret_cast<const std::byte *>(end), reinterpret_cast<const std::byte *>(next.ticket().header)) << "two layers overlap";
+        EXPECT_EQ(claimed(), bytes) << "another graph took more memory";
+        MoEOverlayDispatchTicketStorage foreign;
+        EXPECT_THROW(bind(foreign, kFirst, kRows + 1), std::logic_error);
+    }
+    EXPECT_EQ(claimed(), 0u);
 }
 /** @brief A route without an output must stop the grid, never leave the bytes of an earlier chunk in its slot. */
 TEST(CUDADeepSeekV41ExpertPacketsDeathTest, ARouteWithoutAnOutputStopsTheGrid)

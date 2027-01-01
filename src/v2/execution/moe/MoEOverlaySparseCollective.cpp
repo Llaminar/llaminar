@@ -160,6 +160,47 @@ namespace llaminar2
         }
     } // namespace
 
+    namespace
+    {
+        constexpr std::size_t kTicketHeaderStride = 128u;
+        static_assert(sizeof(MoEOverlayDispatchTicketHeader) <= kTicketHeaderStride);
+        /** @return Headers of all graphs, then the rows, of one layer; whole cache lines. */
+        std::size_t serialTicketStride(int rows, int top_k, int d_model)
+        {
+            const auto rows_bytes = originalDispatchTicketLayout(rows, top_k, d_model).bytes;
+            return checkedTicketAdd(MoEOverlaySerialTicketRows::kGraphs * kTicketHeaderStride, (rows_bytes + 63u) / 64u * 64u, "serial ticket rows");
+        }
+        std::array<MappedHostTransferArena::AllocationRequest, 1> serialTicketDeclaration(int layers, int rows, int top_k, int d_model)
+        {
+            if (layers <= 0) throw std::invalid_argument("Serial dispatch tickets need the layers of their graphs");
+            return {{{checkedTicketProduct(static_cast<std::size_t>(layers), serialTicketStride(rows, top_k, d_model), "serial ticket layers"), 64u}}};
+        }
+    } // namespace
+
+    std::size_t MoEOverlaySerialTicketRows::physicalBytes(int layers, int rows, int top_k, int d_model)
+    {
+        return MappedHostTransferArena::backingBytes(serialTicketDeclaration(layers, rows, top_k, d_model));
+    }
+
+    MoEOverlaySerialTicketRows::MoEOverlaySerialTicketRows(DeviceId card, int first_layer, int layers, int rows, int top_k, int d_model,
+                                                           std::shared_ptr<PhysicalMemoryAuthority> memory)
+        : card_(card), first_layer_(first_layer), rows_(rows), top_k_(top_k), d_model_(d_model), graphs_(static_cast<std::size_t>(std::max(0, layers)))
+    {
+        const auto declaration = serialTicketDeclaration(layers, rows, top_k, d_model);
+        const std::array devices{card};
+        region_ = TransferEngine::instance().createMappedHostArena(devices, std::move(memory), declaration)->allocate(declaration[0].bytes, declaration[0].alignment);
+    }
+
+    MoEOverlaySerialTicketRows::Place MoEOverlaySerialTicketRows::place(DeviceId card, int layer, int rows, int top_k, int d_model)
+    {
+        const auto index = static_cast<std::size_t>(layer - first_layer_);
+        if (card != card_ || layer < first_layer_ || index >= graphs_.size() || rows <= 0 || rows > rows_ || top_k != top_k_ || d_model != d_model_)
+            throw std::logic_error("A dispatch ticket of " + std::to_string(rows) + " rows in layer " + std::to_string(layer) + " has another shape than the shared rows of its card");
+        if (graphs_[index] == kGraphs) throw std::logic_error("The graphs of a card have more dispatch tickets than admitted headers");
+        const auto base = index * serialTicketStride(rows_, top_k_, d_model_);
+        return {region_, base + static_cast<std::size_t>(graphs_[index]++) * kTicketHeaderStride, base + kGraphs * kTicketHeaderStride};
+    }
+
     std::size_t MoEOverlayDispatchTicketStorage::mappedPayloadBytes(int bucket_rows, int top_k, int d_model)
     {
         return originalDispatchTicketLayout(bucket_rows, top_k, d_model).bytes;
@@ -211,7 +252,8 @@ namespace llaminar2
         DeviceId source_device,
         uint64_t workspace_generation,
         std::shared_ptr<MappedHostTransferArena> mapped_arena,
-        const DeviceMoEOverlayEpochTicket *captured_request_epoch)
+        const DeviceMoEOverlayEpochTicket *captured_request_epoch,
+        MoEOverlaySerialTicketRows *shared_rows)
     {
         if (intent != ForwardGraphSubmissionIntent::Execute &&
             intent != ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch &&
@@ -235,8 +277,11 @@ namespace llaminar2
         if (captured_request_epoch && !source_device.is_gpu())
             throw std::invalid_argument("Captured dispatch epoch requires a GPU source");
 
-        const auto layout = originalDispatchTicketLayout(bucket_rows, top_k, d_model);
+        if (shared_rows && !source_device.is_gpu())
+            throw std::invalid_argument("Only the graphs of a card share the rows of their dispatch tickets");
+        auto layout = originalDispatchTicketLayout(bucket_rows, top_k, d_model);
         allocation_bytes_ = layout.bytes;
+        std::size_t header_offset = 0u;
         construction_intent_ = intent;
         source_device_ = source_device;
         layer_idx_ = layer_idx;
@@ -269,8 +314,18 @@ namespace llaminar2
              * records D2H DMA.
              */
             constexpr size_t kPublicationCacheLineBytes = 64u;
-            payload_region_ = mapped_arena->allocate(
-                allocation_bytes_, kPublicationCacheLineBytes);
+            if (shared_rows)
+            {
+                auto place = shared_rows->place(source_device, layer_idx, bucket_rows, top_k, d_model);
+                payload_region_ = std::move(place.region);
+                // Every address below is an offset in the memory of all layers.
+                allocation_bytes_ = payload_region_->sizeBytes();
+                header_offset = place.header;
+                for (auto *offset : {&layout.indices, &layout.weights, &layout.hidden, &layout.returned}) *offset += place.rows;
+            }
+            else
+                payload_region_ = mapped_arena->allocate(
+                    allocation_bytes_, kPublicationCacheLineBytes);
             allocation_ = payload_region_->mutableHostData();
             publication_region_ = mapped_arena->allocate(
                 sizeof(std::uint64_t), kPublicationCacheLineBytes);
@@ -299,7 +354,7 @@ namespace llaminar2
         // initialization remain explicit; no live/reset payload is cleared.
         auto *const base = static_cast<std::byte *>(allocation_);
         ticket_.header =
-            reinterpret_cast<MoEOverlayDispatchTicketHeader *>(base);
+            reinterpret_cast<MoEOverlayDispatchTicketHeader *>(base + header_offset);
         ticket_.routing_indices_fp32 = reinterpret_cast<float *>(base + layout.indices);
         ticket_.routing_weights_fp32 = reinterpret_cast<float *>(base + layout.weights);
         ticket_.hidden_rows_fp32 = reinterpret_cast<float *>(base + layout.hidden);

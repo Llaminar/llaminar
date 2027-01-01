@@ -1691,6 +1691,8 @@ namespace llaminar2
                                                                         static_cast<std::uint32_t>(hosted->cpu_members.size())};
                     physical_plan_builder.add(resourceFor(hosted->source), PhysicalMemoryOwner::ExecutionWorkspace, tickets.bytes());
                     physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ExecutionWorkspace, tickets.directoryOffset());
+                    physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ActivationTransportStaging,
+                        MoEOverlaySerialTicketRows::physicalBytes(family.main_layer_count, input.activation_channel_row_capacity, profile.expert_used_count, profile.d_model));
                 }
                 const auto members = MoEExpertOwnerMap::declaredParticipants(overlay_plan, {.reject_tensor_sharded_domains = false});
                 const int root = std::max(0, overlay_plan.continuation_domain_spec.logical_root_participant);

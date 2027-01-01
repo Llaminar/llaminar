@@ -323,6 +323,40 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timeline)
     report("decode", 100, 1);
 }
 
+/** @return Bytes that this process holds and the kernel cannot drop: anonymous pages and shared memory. */
+std::size_t heldBytes()
+{
+    std::ifstream status("/proc/self/status");
+    std::size_t sum = 0, kilobytes = 0;
+    for (std::string line; std::getline(status, line);)
+        if (line.starts_with("RssAnon:") || line.starts_with("RssShmem:")) sum += (std::istringstream(line.substr(line.find(':') + 1)) >> kilobytes, kilobytes * 1024);
+    return sum;
+}
+/** @brief Every rank holds the host memory that the plan has for it, after the largest chunk and a decode step. */
+TEST(CUDADeepSeekV41Slice, HoldsThePlannedHostMemory)
+{
+    const Workload work;
+    if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
+    const auto before = heldBytes();
+    const auto runner = makeRunner(work.model, 8704, prefillGraphBucketSizes(work.chunk));
+    const auto memory = Access::memory(*runner);
+    ASSERT_TRUE(memory);
+    const bool root = !servedOtherRank(*runner);
+    if (root)
+    {
+        prefill(*runner, work.longPrompt(5000));
+        feed(*runner, 1);
+        (void)logitsOf(*runner, work.vocab);
+    }
+    const auto held = heldBytes() - before;
+    const auto *const plan = memory->admission()->plan().find({memory->worldRank(), DeviceId::cpu()});
+    ASSERT_NE(plan, nullptr);
+    std::cout << "rank " << memory->worldRank() << " planned " << plan->totalBytes() / 1048576 << " MiB of host memory and holds " << held / 1048576 << " MiB" << std::endl;
+    // Code, allocator slack and the runtimes of the driver and of MPI are no part of the plan.
+    EXPECT_LE(held, plan->totalBytes() + (std::size_t{3} << 29));
+    if (root) runner->shutdownMPIWorkers();
+}
+
 /** @brief Wall time without any observer: prompts by length, and decode steps behind them. */
 TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
 {
