@@ -1,7 +1,8 @@
 # Plan: make expert movement pay for itself (issue #171)
 
 - **Issue:** [#171](https://github.com/Llaminar/llaminar/issues/171)
-- **Baseline:** `master` at `de96817e7`, 2027-01-01
+- **Baseline:** `master` at `de96817e7`, 2027-01-01. It cannot start this placement (fact 9), so steps 0 and 1 measure
+  its parent `4d2014614`
 - **Branch:** `perf/moe-movement-economy`
 - **Status:** plan, no engine code changed
 
@@ -29,6 +30,7 @@ Checked in the code. Rows marked *run* were also run on the two H100 with an exi
 | 6 | The time per token comes from expert service costs, at least 1 ms, not from observed speed (`MoEOverlayEconomyCertificationController.cpp:804`) | At that 1 ms minimum and the default horizon of 256 tokens, a move that takes 256 ms or more is always rejected |
 | 7 | Demand is already recorded separately for prefill, decode and grouped verification (`ExpertHistogramSource.h`) | No new tagging is needed |
 | 8 | Layer quotas are fixed before the routing prior is read. The prior only picks which experts fill them (`MoERoutedExpertStartupSeeding.cpp`) | Quotas that follow demand need the prior earlier |
+| 9 | *Run:* `de96817e7` stops at startup with this placement: the prefill graphs have 829 and 398 kernel nodes, and the limit is 376. PR #162 removed the exception that allowed 1,024. V4 on two GPUs without CPU experts still runs | No gain can ship before step 1a |
 
 ### The old losses point at the test host first
 
@@ -58,9 +60,12 @@ in three files.
 still change in review. Building on it would tie this work to its merge date. Steps 0 and 1 only drive a binary, so
 they can test both versions without sharing code.
 
+`df607e040` does not contain #162 and still has the old exception. It will probably hit fact 9 once it does.
+
 | When #148 merges | What to do |
 |---|---|
-| Before step 2 | Rebase, and use only the new `master` for decisions |
+| Before the pilot | Rebase, and measure only the new `master` |
+| During the pilot or step 1 | Finish the current run, rebase, and restart step 1 on the new `master` |
 | During steps 2 to 4 | Rebase, then repeat arms A, B and C once before continuing |
 | Not before step 6 | Finish on `master`, and repeat step 6 after #148 before claiming a gain for it |
 
@@ -70,9 +75,11 @@ they can test both versions without sharing code.
 
 No engine change.
 
-- Build `master` and the head of #148 in Release with `LLAMINAR_CPU_ISA=AMX`. The Xeon Gold 6530 here has AMX, and the
+- Build `4d2014614` and the head of #148 in Release with `LLAMINAR_CPU_ISA=AMX`. The Xeon Gold 6530 here has AMX, and the
   build used for the facts above only had AVX-512. Slow CPU experts would overstate the gain.
 - Repeat facts 1 and 2 with both builds.
+- Give each binary its own copy of oneDNN. Both builds otherwise share one library in the worktree, and the later
+  build replaces it.
 - Drive `benchmark --benchmark-campaign` in fresh processes, order A B B A, same prompts and starting placement.
   First confirm that placement carries over between the requests of one campaign.
 - Three workloads: **stable** (one domain, long prompts), **changing** (code, prose, Japanese), and
@@ -112,6 +119,33 @@ full step 1 on #148 as well and decide step 2 on those numbers.
 | A - C is below 2% on a workload | Stop there. Make no speed claim for it |
 | B loses mainly because moves start late or are wrongly rejected | Step 2 |
 | Steps that overlap a transfer are measurably slower | Step 2, then step 3 |
+
+### Step 1a: make `master` run this placement again
+
+Independent of the result of step 1: without it, DeepSeek-V4 with CPU experts is unusable on `master`.
+
+The limit is 32 + 8 kernel nodes per layer, 376 for 43 layers. Nodes recorded by `b21fb0d78`, which still has the
+exception:
+
+| Graph | First GPU | Second GPU |
+|---|---|---|
+| Prefill, largest bucket | 829 | 398 |
+| Decode | 442 (probably also too many) | 312 |
+
+- **List the kernels first.** Record name and count per layer for both GPUs, for prefill and decode, with the existing
+  kernel inventory (`gpu_graph_kernel_inventory` in `DebugEnv.h`). The list decides which kernels to fuse.
+- **Fuse the small kernels** around the CPU hand-over into the persistent megakernels of the layer until every graph is
+  within the limit.
+- **Do not bring the exception back.** #162 removed it on purpose, and the project rules forbid fallbacks. Measurements
+  do not need it, because they use `4d2014614`.
+- **Tests:** identical tokens and logits against `4d2014614`, zero spills, and a test that fails when a graph of this
+  placement exceeds the limit.
+
+**Done when** this placement starts on `master` with every graph within the limit, returns the same tokens as
+`4d2014614`, and is not slower.
+
+Fusing changes the speed of the fixed arm too. Steps 2 to 6 therefore compare on the fused build, and arms A, B and C are
+repeated once on it before step 2 is decided.
 
 ### Step 2: price moves with measurements
 
@@ -168,15 +202,19 @@ speed. Registered in `ProductionTestPreflight`.
 | PR | Content | Shared files with open work |
 |---|---|---|
 | 1 | Steps 0 and 1: campaign driver, wave timeline, results | None expected |
-| 2 | Steps 2 and 4: measured prices, replay tests | `MoEOverlayResidencyAuthorityInternal.h` with #148, if touched |
-| 3 | Step 3, only if needed | None expected |
-| 4 | Step 5 | Capacity resolver, with V4.1 and #148 |
+| 2 | Step 1a: kernels of the mixed placement within the limit | `MoERoutedFFNService.cpp` with #148 |
+| 3 | Steps 2 and 4: measured prices, replay tests | `MoEOverlayResidencyAuthorityInternal.h` with #148, if touched |
+| 4 | Step 3, only if needed | None expected |
+| 5 | Step 5 | Capacity resolver, with V4.1 and #148 |
 
 ## 5. Cost and risks
 
-- **GPU time:** in PR #101 one fixed-placement run took about 3 to 4.5 minutes with startup. At that rate step 1
-  (27 runs) needs about 1.5 to 2 hours of both H100, its pilot (12 runs) up to one more, and step 6 (36 runs) about 2 to 2.5 hours, without repeats. The
-  V4.1 session uses the same cards through the same lease.
+- **GPU time:** in PR #101 one fixed-placement run took about 3 to 4.5 minutes with startup. At that rate, without
+  repeats, both H100 are needed for up to 1 hour for the pilot (12 runs), about 1.5 to 2 hours for step 1 (27 runs), and
+  about 2 to 2.5 hours for step 6 (36 runs). The repeat after step 1a comes on top. The V4.1 session uses the same cards
+  through the same lease.
+- **Step 1a is real kernel work.** The first GPU must go from 829 prefill kernels to 376. How hard that is depends on
+  the kernel list, which does not exist yet.
 - **A quiet host is the main risk.** Other sessions compile here. Without quiet windows the repeat rule can make a
   campaign much longer.
 - **`benchmark` is not `serve`.** The result holds for one request at a time and not for HTTP serving until the
