@@ -677,7 +677,7 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
     const std::size_t totalRows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(requests);
     const std::size_t count = totalRows * static_cast<std::size_t>(m.hidden());
     std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
-    if (totalRows <= PeerPushLayout::inline_channels && split.communicator->hasRankOrderedPeerPush())
+    if (split.communicator->hasRankOrderedPeerPush() && totalRows <= split.communicator->inlinePeerPushChannels())
     {
         out.emplace_back(prefix, std::make_unique<DraftLayer>(owner, layer, std::move(a), Root{},
             InlineSum::between(*split.communicator, split.participant), seats, LayerPhase::Both, requests));
@@ -733,7 +733,7 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
 #ifdef HAVE_CUDA
     const bool exitAdmitted = CUDADraftExit::admits(hidden, hc) && owner->global(DrafterGlobalWeight::HCHeadFn).tensor->native_type() == TensorType::FP32;
     const bool inlineExitSum = exitAdmitted && split.communicator->hasRankOrderedPeerPush() &&
-        static_cast<std::size_t>(rows) <= PeerPushLayout::inline_channels;
+        static_cast<std::size_t>(rows) <= split.communicator->inlinePeerPushChannels();
     if (inlineExitSum)
     {
         out.emplace_back(prefix + ".exit", std::make_unique<DraftExitStage>(

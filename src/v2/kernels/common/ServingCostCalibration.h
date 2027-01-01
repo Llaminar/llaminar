@@ -511,34 +511,47 @@ namespace detail
     std::sort(target_pts.begin(), target_pts.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
     fitTarget(target_pts, base_us, row_us, knee_rows, row_hi_us);
 
+    const auto targetCurve = [&](double r) -> double {
+        if (knee_rows > 0u && r > static_cast<double>(knee_rows))
+            return base_us + static_cast<double>(knee_rows) * row_us + (r - static_cast<double>(knee_rows)) * row_hi_us;
+        return base_us + r * row_us;
+    };
+
     // Fit drafter affine parameters (start_us, per_us) over D in [1 .. w_draft].
     if (!g.block_drafts && ((td && dd && dd->probe.seats >= 2u && td->probe.seats == dd->probe.seats) ||
                             (d2 && maxDraftBatch(g) >= 2u)))
     {
         // Inline MTP same-seat matched k=1 hop-slope estimator:
-        //   hop(P) = T(P, 1) - T(P, 0) = draft_start + P * (row_verify + draft_per)
-        // Matching k=1 on both P=1 and P=D eliminates cross-seat sparse-MoE expert fan-out bias
-        // AND avoids sublinear k=1 vs k=k_hi MoE expert-union skew, while remaining exact when
-        // row_verify == row_seat.
+        //   hop(P) = T(P, 1) - T(P, 0) = delta_target(P) + draft_start + P * eff_per
+        // Subtracting the fitted (affine or 2-segment concave) target increment delta_target(P) =
+        // targetCurve(2*P) - targetCurve(P) keeps concave inline-MTP recovery exact while reducing
+        // algebraically to the affine formula when knee_rows == 0 (including sparse-MoE row_verify < row_seat).
         const double hop_1 = d1->step_us - t1->step_us;
         const bool has_td_dd = td && dd && dd->probe.seats >= 2u && td->probe.seats == dd->probe.seats;
         const double D = has_td_dd ? static_cast<double>(dd->probe.seats) : 2.0;
         const double hop_D = has_td_dd ? (dd->step_us - td->step_us) : (d2->step_us - t2->step_us);
         const double slope_hop = (hop_D - hop_1) / (D - 1.0);
-        if (slope_hop <= 0.0)
+        const double rem_1 = hop_1 - (targetCurve(2.0) - targetCurve(1.0));
+        const double rem_D = hop_D - (targetCurve(2.0 * D) - targetCurve(D));
+        if ((knee_rows == 0u && slope_hop <= 0.0) || (knee_rows > 0u && rem_1 <= 0.0 && rem_D <= 0.0))
         {
             per_us = 0.0;
             start_us = std::max(1.0, hop_1);
         }
-        else if (hop_1 >= slope_hop)
-        {
-            start_us = hop_1 - slope_hop;
-            per_us = std::max(0.0, slope_hop - row_us);
-        }
         else
         {
-            start_us = 0.0;
-            per_us = std::max(1.0, hop_D / D - row_us);
+            const double slope_rem = (rem_D - rem_1) / (D - 1.0);
+            const double intercept = rem_1 - slope_rem;
+            if (intercept >= 0.0)
+            {
+                start_us = intercept;
+                per_us = std::max(0.0, slope_rem);
+            }
+            else
+            {
+                start_us = 0.0;
+                per_us = std::max(1.0, rem_D / D);
+            }
         }
     }
     else if (t2d && dd && dd->probe.seats >= 2u)
@@ -565,9 +578,7 @@ namespace detail
     else if (d2 && maxDraftBatch(g) >= 2u)
     {
         // Seats == 2..3 with batched drafter: interpolate target(4) cleanly from fitted target curve.
-        const double target_4 = (knee_rows > 0u && 4.0 > static_cast<double>(knee_rows))
-            ? (base_us + static_cast<double>(knee_rows) * row_us + (4.0 - static_cast<double>(knee_rows)) * row_hi_us)
-            : (base_us + 4.0 * row_us);
+        const double target_4 = targetCurve(4.0);
         const double draft_2 = std::max(draft_1, d2->step_us - target_4);
         const double slope = draft_2 - draft_1;
         if (slope <= 0.0)

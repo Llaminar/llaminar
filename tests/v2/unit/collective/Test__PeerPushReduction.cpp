@@ -6,6 +6,7 @@
  * and disjoint block ownership while native replay proves the compiled device
  * protocol. They do not infer a numerical or performance pass without devices.
  */
+#include "collective/CUDAPeerPushQuote.h"
 #include "collective/PeerPushReduction.h"
 #include "collective/RankOrderedPeerPushOptIn.h"
 #include "../../utils/PeerPushReplayValues.h"
@@ -193,4 +194,17 @@ TEST(PeerPushReduction, PackedBroadcastPacketBoundsAndTrivialCopy)
     packet.total_words = offset;
     EXPECT_EQ(packet.field_count, 7u);
     EXPECT_EQ(packet.total_words, 7u);
+}
+
+/** @test CUDA PeerPush residency tiers (32 / 40 / 64 inline channels) match live layout.inlineChannels(). */
+TEST(PeerPushReduction, CUDAPeerPushInlineChannelsMatchResidencyTiers)
+{
+    struct Tier { std::size_t residency, expected_channels; };
+    for (const auto [residency, expected] : std::array<Tier, 4>{{{256u, 32u}, {319u, 32u}, {320u, 40u}, {512u, 64u}}})
+    {
+        const std::size_t bank = llaminar2::cudaPeerPushBankElements(residency);
+        EXPECT_EQ(PeerPushLayout::inlineChannelsFor(bank), expected) << "residency=" << residency;
+        const auto layout = PeerPushLayout::create(bank, 2, residency);
+        EXPECT_EQ(layout.inlineChannels(), expected) << "residency=" << residency;
+    }
 }

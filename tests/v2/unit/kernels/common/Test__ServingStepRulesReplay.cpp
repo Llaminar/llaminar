@@ -1948,4 +1948,61 @@ TEST(Test__ServingStepRulesReplay, ConcaveCostLedgerPricingAndDraftGate)
     EXPECT_GT(gate_concave, 0u);
     for (std::uint32_t i = 0u; i < 8u; ++i) EXPECT_EQ(s.sched_best[i], 5u);
 }
+
+/** @test planConfidenceDraftGate discovers asymmetric post-knee subsets when locked_rows < K and homogeneous k lose to k=0. */
+TEST(Test__ServingStepRulesReplay, AsymmetricLowLoadConcaveCrossingInPlanConfidenceDraftGate)
+{
+    using namespace llaminar2::sampling_math;
+    DeviceGenerationPolicy policy;
+    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+    policy.minimum_depth = 1;
+    policy.initial_depth = 5;
+    policy.maximum_depth = 5;
+    policy.window_size = 4;
+    policy.minimum_samples = 2;
+    policy.cooldown_steps = 0;
+    policy.promote_consecutive_windows = 1;
+
+    ToySession session(6, 256);
+    State &s = session.state;
+    s.most_drafts = 5u;
+    s.most_body_rows = 48u;
+    s.block_drafts = 5u;
+    s.batched_block_drafts = 1u;
+    s.mixed_block_verify = 1u;
+    s.confidence_scheduled = 1u;
+    s.cost_target_base_us = 2000u;
+    s.cost_target_row_us = 3200u;
+    s.cost_draft_start_us = 200u;
+    s.cost_draft_per_us = 900u;
+    s.cost_target_knee_rows = 8u;
+    s.cost_target_row_hi_us = 200u;
+    session.choosesDepth(policy);
+
+    for (std::uint32_t i = 0u; i < 6u; ++i)
+    {
+        ASSERT_EQ(session.start(i + 1u, {{1, 2}, 120, {}}, ~0u), i);
+        ASSERT_TRUE(grantAppend(s.pages, i, 2));
+        commitAppend(s.pages, i, 2);
+        s.seats[i].phase = Phase::Decode;
+        s.seats[i].tokens = 3;
+        policyOf(s, i)[kDeviceGenerationControlTransactionCount] = 5; // non-probe step
+        for (int t = 0; t < 20; ++t)
+        {
+            // Seats 0..1: ~70% per-hop survival (acc pattern avg ~2.0); seats 2..5: 0/5 acceptance.
+            const std::uint32_t acc = (i < 2u) ? ((t % 10 < 3) ? 0u : (t % 10 < 5) ? 1u : (t % 10 < 7) ? 2u : 5u) : 0u;
+            observeHops(s, i, 5u, acc);
+            ++s.seats[i].rounds;
+            s.seats[i].drafted += 5u;
+            s.seats[i].accepted += acc;
+        }
+    }
+    // locked_rows=6 < knee=8: all homogeneous k=1..5 lose to k=0 (4 cold seats waste draft_per),
+    // and pre-knee row_lo=3200 rejects seats 0..1; probing post-knee row_hi=200 must admit seats 0..1
+    // (total rows=16 > K=8) while keeping seats 2..5 at 0.
+    EXPECT_GT(planConfidenceDraftGate(s, 6u), 0u);
+    EXPECT_EQ(s.sched_best[0], 5u);
+    EXPECT_EQ(s.sched_best[1], 5u);
+    for (std::uint32_t i = 2u; i < 6u; ++i) EXPECT_EQ(s.sched_best[i], 0u);
+}
 } // namespace

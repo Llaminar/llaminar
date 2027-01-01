@@ -1830,7 +1830,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             // window holds all of them once more, which is as much as each body has.
             const auto serving_bodies = [&](auto count) -> std::size_t {
                 const auto &request = *cfg.gpu_serving_request;
-                const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts) ? static_cast<std::uint32_t>(request.drafts) : 0u;
+                const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts)
+                    ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().proposalLimit()) : 0u;
                 const std::uint32_t is_dspark_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
                 return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingMostBodyRows(profile, cfg),
                     static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile, cfg), block_drafts, is_dspark_block, is_dspark_block},

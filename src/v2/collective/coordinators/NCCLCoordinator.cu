@@ -2234,6 +2234,12 @@ namespace llaminar2
         return rank_ordered_resources_;
     }
 
+    std::size_t NCCLCoordinator::inlinePeerPushChannels() const noexcept
+    {
+        if (!hasRankOrderedPeerPush() || !rank_ordered_bank_elements_) return 0u;
+        return PeerPushLayout::inlineChannelsFor(rank_ordered_bank_elements_);
+    }
+
     bool NCCLCoordinator::supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept
     {
 #ifdef HAVE_NCCL

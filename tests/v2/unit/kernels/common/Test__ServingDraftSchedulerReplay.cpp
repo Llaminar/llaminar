@@ -506,7 +506,31 @@ TEST(Test__ServingDraftSchedulerReplay, StartupCalibrationRecoversTwoSegmentConc
         EXPECT_EQ(fit.draft_per_us, 300u);
     }
 
-    // 3) Pure affine curve stays affine (target_knee_rows == 0).
+    // 3) Inline-MTP (block_drafts == 0) 4-point concave recovery: drafter fitter must subtract
+    //    the 2-segment target increment delta_target(P) = T(2P) - T(P) rather than P * row_lo.
+    {
+        const CalibrationGeometry g{16u, 16u, 3u, 0u, 0u, 0u, 4096u, 256u, 64u};
+        const auto fit = simulateConcave(g, 10000.0, 3000.0, 4.0, 1000.0, 1000.0, 500.0);
+        ASSERT_TRUE(fit.valid());
+        EXPECT_EQ(fit.target_base_us, 10000u);
+        EXPECT_EQ(fit.target_row_us, 3000u);
+        EXPECT_EQ(fit.target_knee_rows, 4u);
+        EXPECT_EQ(fit.target_row_hi_us, 1000u);
+        EXPECT_EQ(fit.draft_start_us, 1000u);
+        EXPECT_EQ(fit.draft_per_us, 500u);
+
+        // Extreme concavity where hop_D < hop_1 (row_lo=3000, row_hi=100) still recovers exact draft params.
+        const auto fit_steep = simulateConcave(g, 10000.0, 3000.0, 4.0, 100.0, 1000.0, 100.0);
+        ASSERT_TRUE(fit_steep.valid());
+        EXPECT_EQ(fit_steep.target_base_us, 10000u);
+        EXPECT_EQ(fit_steep.target_row_us, 3000u);
+        EXPECT_EQ(fit_steep.target_knee_rows, 4u);
+        EXPECT_EQ(fit_steep.target_row_hi_us, 100u);
+        EXPECT_EQ(fit_steep.draft_start_us, 1000u);
+        EXPECT_EQ(fit_steep.draft_per_us, 100u);
+    }
+
+    // 4) Pure affine curve stays affine (target_knee_rows == 0).
     {
         const CalibrationGeometry g{8u, 48u, 5u, 5u, 1u, 1u, 4096u, 128u, 64u};
         const auto fit = simulateConcave(g, 6000.0, 830.0, 8.0, 830.0, 1200.0, 300.0);

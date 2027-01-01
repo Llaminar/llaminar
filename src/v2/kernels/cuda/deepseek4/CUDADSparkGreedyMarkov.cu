@@ -1142,8 +1142,8 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
     }
     const bool hasBias = b.bias.codes != nullptr;
     const int requests = b.requests > 0 ? b.requests : 1;
-    const int maxRequests = std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(b.blockRows)));
     const int blockStride = b.blockStride > 0 ? b.blockStride : b.blockRows;
+    const int maxRequests = std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(blockStride)));
     if (requests > maxRequests || blockStride < b.blockRows || (requests > 1 && shared && !hasBias))
         throw std::invalid_argument("DeepSeek-V4 resident Markov batched requests exceed row capacity or lack bias plane");
     if (shared && (requests > 1 || hasBias))

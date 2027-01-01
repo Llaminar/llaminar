@@ -828,11 +828,8 @@ SERVING_PAGE_RULE std::uint32_t planConfidenceDraftGate(State &s, std::uint32_t 
     //      best_cost * sum_{j<k} S_{i,j} - best_reward * (per + k * eff_row).
     //    Also tests the single-wave-capped projection so wave cliffs never hide a strict within-wave optimum.
     const std::uint32_t wave_floor = turns(locked_rows, B) * B;
-    for (std::uint32_t iter = 0u; iter < 6u; ++iter)
-    {
+    const auto run_dinkelbach_step = [&](std::uint64_t eff_row) -> bool {
         const std::uint64_t lam_num = best_reward, lam_den = best_cost;
-        const std::uint64_t eff_row = (ledger.target_knee_rows && (best_rows > ledger.target_knee_rows || locked_rows >= ledger.target_knee_rows))
-            ? ledger.target_row_hi_us : ledger.target_row_us;
         std::uint32_t raw_rows = locked_rows;
         for (std::uint32_t i = 0u; i < s.seat_count; ++i)
         {
@@ -874,6 +871,16 @@ SERVING_PAGE_RULE std::uint32_t planConfidenceDraftGate(State &s, std::uint32_t 
             }
             improved = try_candidate() || improved;
         }
+        return improved;
+    };
+    for (std::uint32_t iter = 0u; iter < 6u; ++iter)
+    {
+        const bool above_knee = ledger.target_knee_rows && (best_rows > ledger.target_knee_rows || locked_rows >= ledger.target_knee_rows);
+        bool improved = run_dinkelbach_step(above_knee ? ledger.target_row_hi_us : ledger.target_row_us);
+        // When locked_rows < K and all homogeneous depths lost to k=0, probe the cheaper post-knee slope so an
+        // asymmetric high-confidence subset crossing K can still be discovered (try_candidate validates exact cost).
+        if (!above_knee && ledger.target_knee_rows && !improved)
+            improved = run_dinkelbach_step(ledger.target_row_hi_us);
         if (!improved) break;
     }
 

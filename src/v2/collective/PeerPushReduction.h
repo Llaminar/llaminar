@@ -76,11 +76,16 @@ namespace llaminar2
         /** @return Exact device pointer-table bytes for the original membership. */
         [[nodiscard]] std::size_t endpointBytes() const noexcept
         { return std::size_t(participants) * sizeof(PeerPushEndpoint); }
-        /** @return Inline channels that fit into one inbox slot, at least one. An inline column is one 8-byte packet. */
-        [[nodiscard]] std::size_t inlineChannels() const noexcept
+        /** @return Inline channels that fit into one inbox slot of @p bank_elements, at least one. An inline column is one 8-byte packet. */
+        [[nodiscard]] static constexpr std::size_t inlineChannelsFor(std::size_t bank_elements) noexcept
         {
             const auto fit = bank_elements / 2u / inline_channel_columns;
             return fit < 1u ? 1u : fit < inline_channels ? fit : inline_channels;
+        }
+        /** @return Inline channels that fit into one inbox slot, at least one. An inline column is one 8-byte packet. */
+        [[nodiscard]] std::size_t inlineChannels() const noexcept
+        {
+            return inlineChannelsFor(bank_elements);
         }
         /** @return Device bytes of one pointer table per inline channel. The first table is the original directory. */
         [[nodiscard]] std::size_t channelTableBytes() const noexcept

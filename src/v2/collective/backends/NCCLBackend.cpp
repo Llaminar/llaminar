@@ -1941,6 +1941,15 @@ namespace llaminar2
 #endif
     }
 
+    std::size_t NCCLBackend::inlinePeerPushChannels() const noexcept
+    {
+#ifdef HAVE_NCCL
+        return coordinator_ ? coordinator_->inlinePeerPushChannels() : 0u;
+#else
+        return 0u;
+#endif
+    }
+
     std::vector<RankOrderedNativeResources> NCCLBackend::rankOrderedResources() const
     {
 #ifdef HAVE_NCCL
