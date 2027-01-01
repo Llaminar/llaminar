@@ -402,17 +402,17 @@ __device__ __forceinline__ void writeStreams(float *trunk, int channel, float ad
 /** @brief Block tiles that cover @p Elements values of a row. */
 template <int Elements> inline constexpr int kElementTiles = (Elements + static_cast<int>(kThreads) - 1) / static_cast<int>(kThreads);
 /** @brief Run `function(row, tile)` for this block's share of @p tiles tiles of every row. */
-template <class F> __device__ __forceinline__ void forRowTiles(const RowRange &rows, int tiles, F function)
+template <class F> __device__ __forceinline__ void forRowTiles(const RowRange &rows, int tiles, F function, unsigned firstBlock = 0)
 {
     forBlockTiles(static_cast<unsigned>(rows.count) * static_cast<unsigned>(tiles), [&](unsigned tile) {
         function(rows.first + static_cast<int>(tile / static_cast<unsigned>(tiles)), static_cast<int>(tile % static_cast<unsigned>(tiles)));
-    });
+    }, firstBlock);
 }
 /** @brief Run `function(row, item)` for this warp's share of @p items items of every row. */
-template <class F> __device__ __forceinline__ void forRowWarps(const RowRange &rows, int items, F function)
+template <class F> __device__ __forceinline__ void forRowWarps(const RowRange &rows, int items, F function, unsigned firstBlock = 0)
 {
     const unsigned total = static_cast<unsigned>(rows.count) * static_cast<unsigned>(items);
-    for (unsigned item = blockIdx.x * kWarps + (freshThread() >> 5); item < total; item += gridDim.x * kWarps)
+    for (unsigned item = blockFrom(firstBlock) * kWarps + (freshThread() >> 5); item < total; item += gridDim.x * kWarps)
         function(rows.first + static_cast<int>(item / static_cast<unsigned>(items)), static_cast<int>(item % static_cast<unsigned>(items)));
 }
 /** @brief Address of row @p row of an operand with @p width elements per row. */
@@ -464,6 +464,7 @@ __device__ __forceinline__ void readStreamsTile(const float *trunk, const float 
 /** @name Single-pass mixer
  * @{ */
 inline constexpr unsigned kMixOutputsPerBlock = kThreads / kMixLanes, kMixTiles = kMixOutputs / kMixOutputsPerBlock + 1;
+inline constexpr int kMixFlight = 16; ///< Loads of a thread that are under way at a time; they, not the products, take the time of a tile.
 /** @brief Four products with the CPU's 64 partial sums, or the inverse RMS of the flattened streams as the last tile. */
 template <int Hidden> __device__ __forceinline__ void mixProductTile(const GridMixer &m, const float *trunk, float eps, unsigned tile, float (&partial)[kThreads], double (&bank)[kWarps])
 {
@@ -471,8 +472,15 @@ template <int Hidden> __device__ __forceinline__ void mixProductTile(const GridM
     if (tile + 1 == kMixTiles)
     {
         double sum = 0;
-#pragma unroll 4
-        for (int k = static_cast<int>(threadIdx.x); k < kWidth; k += static_cast<int>(kThreads)) sum += square(trunk[k]);
+#pragma unroll 1
+        for (int k = static_cast<int>(threadIdx.x); k < kWidth; k += kMixFlight * static_cast<int>(kThreads))
+        {
+            float x[kMixFlight];
+#pragma unroll
+            for (int i = 0; i < kMixFlight; ++i) x[i] = k + i * static_cast<int>(kThreads) < kWidth ? trunk[k + i * static_cast<int>(kThreads)] : 0.0f;
+#pragma unroll
+            for (int i = 0; i < kMixFlight; ++i) sum += square(x[i]);
+        }
         const float inverse = inverseRms(foldBlock(sum, bank), kWidth, eps);
         if (threadIdx.x == 0) m.products[kMixOutputs] = inverse;
         return;
@@ -480,8 +488,17 @@ template <int Hidden> __device__ __forceinline__ void mixProductTile(const GridM
     const int output = static_cast<int>(tile * kMixOutputsPerBlock + threadIdx.x / kMixLanes);
     const float *weight = m.weight + static_cast<std::size_t>(output) * kWidth;
     float sum = 0;
-#pragma unroll 8
-    for (int k = static_cast<int>(threadIdx.x) % kMixLanes; k < kWidth; k += kMixLanes) sum = __fmaf_rn(trunk[k], weight[k], sum);
+    static_assert(kWidth % (kMixLanes * 4) == 0);
+    constexpr int kFlight = kWidth % (kMixLanes * kMixFlight) ? 4 : kMixFlight;
+#pragma unroll 1
+    for (int k = static_cast<int>(threadIdx.x) % kMixLanes; k < kWidth; k += kFlight * kMixLanes)
+    {
+        float x[kFlight], w[kFlight];
+#pragma unroll
+        for (int i = 0; i < kFlight; ++i) x[i] = trunk[k + i * kMixLanes], w[i] = weight[k + i * kMixLanes];
+#pragma unroll
+        for (int i = 0; i < kFlight; ++i) sum = __fmaf_rn(x[i], w[i], sum);
+    }
     partial[threadIdx.x] = sum;
     __syncthreads();
     // Warp w folds output w: lanes 32..63 onto 0..31 first, then in halves.
@@ -495,6 +512,54 @@ template <int Hidden> __device__ __forceinline__ void mixProductTile(const GridM
         if (lane == 0) m.products[tile * kMixOutputsPerBlock + warp] = value;
     }
     __syncthreads();
+}
+/** @brief Shared memory of mixProductRowTile(). */
+struct MixRowScratch
+{
+    static constexpr int kTeam = static_cast<int>(kThreads) / kMixLanes; ///< Threads that load for one partial sum.
+    float2 pairs[kTeam][kMixFlight][kMixLanes];
+    float partial[kMixLanes];
+};
+/**
+ * @brief Product @p output of mixProductTile() for the single row of a decode step, with the same partial sums; one block.
+ * @details Four threads load for every partial sum, and the first of them adds in order. A block then reads one row of the weights
+ * instead of four, and waits for memory five times instead of 20 or more.
+ */
+template <int Hidden> __device__ __forceinline__ void mixProductRowTile(const GridMixer &m, const float *trunk, int output, MixRowScratch &scratch)
+{
+    constexpr int kWidth = kStreams * Hidden, kTeam = MixRowScratch::kTeam, kRound = kTeam * kMixFlight * kMixLanes;
+    const int chain = static_cast<int>(threadIdx.x) % kMixLanes, member = static_cast<int>(threadIdx.x) / kMixLanes;
+    const float *const weight = m.weight + static_cast<std::size_t>(output) * kWidth;
+    float sum = 0;
+#pragma unroll 1
+    for (int round = 0; round < kWidth; round += kRound)
+    {
+        const auto at = [&](int part, int i) { return round + (part * kMixFlight + i) * kMixLanes + chain; };
+        float2 pair[kMixFlight];
+#pragma unroll
+        for (int i = 0; i < kMixFlight; ++i)
+            if (const int k = at(member, i); k < kWidth) pair[i] = {trunk[k], weight[k]};
+#pragma unroll
+        for (int i = 0; i < kMixFlight; ++i) scratch.pairs[member][i][chain] = pair[i];
+        __syncthreads();
+        if (member == 0)
+#pragma unroll 1
+            for (int part = 0; part < kTeam; ++part)
+#pragma unroll
+                for (int i = 0; i < kMixFlight; ++i)
+                    if (at(part, i) < kWidth) sum = __fmaf_rn(scratch.pairs[part][i][chain].x, scratch.pairs[part][i][chain].y, sum);
+        __syncthreads();
+    }
+    if (member == 0) scratch.partial[chain] = sum;
+    __syncthreads();
+    if (threadIdx.x < 32)
+    {
+        float value = __fadd_rn(scratch.partial[threadIdx.x], scratch.partial[32 + threadIdx.x]);
+#pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) value = __fadd_rn(value, __shfl_down_sync(kFullWarp, value, stride));
+        if (threadIdx.x == 0) m.products[output] = value;
+    }
+    __syncthreads(); // A small grid gives this block another tile.
 }
 /** @brief Turn the products into the read weights of the next sublayer and the write weights of this one; one warp. */
 __device__ __forceinline__ void mixPublishWarp(const GridMixer &m, float eps, int iterations)
@@ -528,6 +593,21 @@ __device__ __forceinline__ void mixPublishWarp(const GridMixer &m, float eps, in
 __device__ __forceinline__ GridMixer mixerRow(const GridMixer &m, int row)
 {
     return {m.weight, m.scale, m.base, atRow(m.products, row, kMixStride), atRow(m.pre, row, kStreams), atRow(m.post, row, kStreams), atRow(m.comb, row, kStreams * kStreams)};
+}
+
+/** @brief Products and inverse RMS of the mixer for every row; the whole grid takes part. A decode step has more blocks than these tiles. */
+template <int Hidden, bool Chunk, class Scratch>
+__device__ __forceinline__ void mixProductsWave(const RowRange &rows, const GridMixer &mixer, const float *trunk, float eps, Scratch &scratch, unsigned firstBlock = 0)
+{
+    if constexpr (Chunk)
+        forRowTiles(rows, kMixTiles, [&](int row, int tile) {
+            mixProductTile<Hidden>(mixerRow(mixer, row), atRow(trunk, row, kStreams * Hidden), eps, tile, scratch.mix.partial, scratch.mix.sums);
+        }, firstBlock);
+    else
+        forBlockTiles(kMixOutputs + 1, [&](unsigned tile) {
+            if (tile < kMixOutputs) mixProductRowTile<Hidden>(mixer, trunk, static_cast<int>(tile), scratch.mixRow);
+            else mixProductTile<Hidden>(mixer, trunk, eps, kMixTiles - 1, scratch.mix.partial, scratch.mix.sums);
+        }, firstBlock);
 }
 
 /** @brief The live rows of this launch. A decode grid has one row; its launch is not submitted without it. */

@@ -41,10 +41,16 @@ template <class Scratch> __device__ __forceinline__ Scratch &gridScratch()
     extern __shared__ __align__(16) unsigned char deepSeekV41GridScratch[];
     return *reinterpret_cast<Scratch *>(deepSeekV41GridScratch);
 }
+/**
+ * @brief Number of this block when the work of a wave starts at block @p first.
+ * @details The works of a wave start at block 0 unless they say otherwise. The single row of a decode step gives each of them only a few
+ * tiles, which would then follow each other on the first blocks while the others wait.
+ */
+__device__ __forceinline__ unsigned blockFrom(unsigned first) { return first ? (blockIdx.x + gridDim.x - first % gridDim.x) % gridDim.x : blockIdx.x; }
 /** @brief Run `function(tile)` for this block's share of @p count block tiles. */
-template <class F> __device__ __forceinline__ void forBlockTiles(unsigned count, F function)
+template <class F> __device__ __forceinline__ void forBlockTiles(unsigned count, F function, unsigned firstBlock = 0)
 {
-    for (unsigned tile = blockIdx.x; tile < count; tile += gridDim.x) function(tile);
+    for (unsigned tile = blockFrom(firstBlock); tile < count; tile += gridDim.x) function(tile);
 }
 
 /** @name Arithmetic that fast math must not change

@@ -50,6 +50,7 @@ template <class G, bool Chunk> struct PostScratch
             float partial[kThreads];
             double sums[kWarps];
         } mix;
+        std::conditional_t<Chunk, char, MixRowScratch> mixRow;
         struct
         {
             float score[G::experts], key[G::experts];
@@ -297,18 +298,19 @@ template <class G, bool Chunk, bool Records> __global__ __launch_bounds__(kThrea
             if constexpr (Chunk) clearExpertRowsWave<G>(a, span.rows);
             break;
         case PostWave::Read:
-            forRowTiles(rows, 1 + kMixTiles, [&](int row, int tile) {
-                const float *const trunk = atRow(a.trunk, row, kStreams * G::hidden);
-                if (tile == 0) readStreamsTile<G::hidden>(trunk, atRow(a.mixer.pre, row, kStreams), a.normGain, a.normEps, atRow(a.normalized, row, G::hidden), scratch.sums);
-                else mixProductTile<G::hidden>(mixerRow(a.mixer, row), trunk, a.normEps, tile - 1, scratch.mix.partial, scratch.mix.sums);
+            forRowTiles(rows, 1, [&](int row, int) {
+                readStreamsTile<G::hidden>(atRow(a.trunk, row, kStreams * G::hidden), atRow(a.mixer.pre, row, kStreams), a.normGain, a.normEps, atRow(a.normalized, row, G::hidden),
+                                           scratch.sums);
             });
+            // The rows of a chunk read first; their mixer tiles then follow on the same blocks.
+            mixProductsWave<G::hidden, Chunk>(rows, a.mixer, a.trunk, a.normEps, scratch, Chunk ? static_cast<unsigned>(rows.count) : 1);
             break;
         case PostWave::Route:
-            forRowWarps(rows, 1, [&](int row, int) { mixPublishWarp(mixerRow(a.mixer, row), a.hcEps, a.sinkhornIters); });
+            forRowWarps(rows, 1, [&](int row, int) { mixPublishWarp(mixerRow(a.mixer, row), a.hcEps, a.sinkhornIters); }, Chunk ? 0 : gridDim.x - 1);
             forRowWarps(rows, G::hidden / 32, [&](int row, int b) {
                 llaminar2::cuda::moe::publishExpertK32(atRow(a.normalized, row, G::hidden)[32 * b + (threadIdx.x & 31u)], atRow(a.inputCodes, row, G::hidden) + 32 * b,
                                                       atRow(a.inputScales, row, G::hidden / 32) + b, static_cast<int>(threadIdx.x & 31u));
-            });
+            }, Chunk ? 0 : gridDim.x - 1 - G::hidden / 32 / kWarps);
             break;
         case PostWave::Dispatch:
             forRowTiles(rows, 1, [&](int row, int) {
@@ -321,7 +323,7 @@ template <class G, bool Chunk, bool Records> __global__ __launch_bounds__(kThrea
                 if (c >= a.sharedWidth) return;
                 float &gate = atRow(a.sharedGateRow, row, a.sharedWidth)[c];
                 gate = llaminar2::device_swiglu_contract::swigluValue(gate, atRow(a.sharedUpRow, row, a.sharedWidth)[c], a.sharedLimit);
-            });
+            }, Chunk ? 0 : 1);
             break;
         case PostWave::Send:
             if (a.hosted) packHostedRowsWave<G>(a, rows);

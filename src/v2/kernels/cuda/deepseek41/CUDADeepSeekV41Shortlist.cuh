@@ -111,13 +111,69 @@ template <class G> __device__ __forceinline__ void scoreTile(const PreGridArgume
     for (int h = 0; h < G::indexHeads; ++h) score = v4qat::fmaRn(v4qat::reluBits(scratch.dot[h][thread]), scratch.weight[h], score);
     if (own == i) scores[i] = score;
 }
-/** @brief Score the entries of one row with the whole grid. */
-template <class G> __device__ __forceinline__ void scoreWave(const PreGridArguments &a, const ScoredEntries &entries, ScoreScratch<G> &scratch)
+/** @brief The queries of a decode step, and one dot product per head and entry. */
+template <class G> struct ScoreRowScratch
 {
-    const auto tiles = static_cast<unsigned>(scoreTiles(entries.count));
-    if (blockIdx.x >= tiles) return;
-    loadScoreWeights<G>(a, 0, scratch);
-    forBlockTiles(tiles, [&](unsigned tile) { scoreTile<G>(a, entries, 0, static_cast<int>(tile), a.scores, scratch); });
+    float query[G::indexDim][G::indexHeads];
+    float weight[G::indexHeads];
+    float dot[kWarps][G::indexHeads];
+};
+/**
+ * @brief Score the entries of the single row of a decode step with the whole grid, in the order of scoreTile().
+ * @details A warp computes one entry with a lane per head. The chains of a head and those of its channel blocks are independent, so a pool
+ * of some thousand entries keeps every block busy, where a thread per entry leaves most of the grid without work.
+ */
+template <class G> __device__ __forceinline__ void scoreWave(const PreGridArguments &a, const ScoredEntries &entries, ScoreRowScratch<G> &scratch)
+{
+    static_assert(G::indexHeads <= 32);
+    constexpr int kBlock = IndexKeyFormat::kBlock, kBlocks = G::indexDim / kBlock;
+    constexpr IndexKeyFormat format{G::indexDim};
+    if (static_cast<int>(blockIdx.x * kWarps) >= entries.count) return;
+    const unsigned thread = freshThread();
+    const int head = static_cast<int>(thread & 31u), warp = static_cast<int>(thread >> 5);
+    const float scale = divide(1.0f, __fsqrt_rn(static_cast<float>(G::indexHeads * G::indexDim)));
+    for (int q = static_cast<int>(thread); q < G::indexHeads * G::indexDim; q += static_cast<int>(kThreads)) scratch.query[q % G::indexDim][q / G::indexDim] = a.indexQueryRow[q];
+    for (int h = static_cast<int>(thread); h < G::indexHeads; h += static_cast<int>(kThreads)) scratch.weight[h] = v4qat::mulRn(a.indexWeightRow[h], scale);
+    __syncthreads();
+#pragma unroll 1
+    for (int i = static_cast<int>(blockIdx.x * kWarps) + warp; i < entries.count; i += static_cast<int>(gridDim.x * kWarps))
+    {
+        const std::uint8_t *const record = a.indexPool + static_cast<std::size_t>(entries.entry(i)) * format.bytes();
+        std::uint32_t codes[kBlocks][kBlock / 8];
+        float blockScale[kBlocks];
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b)
+        {
+#pragma unroll
+            for (int w = 0; w < kBlock / 8; ++w) codes[b][w] = reinterpret_cast<const std::uint32_t *>(record + b * kBlock / 2)[w];
+            blockScale[b] = v4qat::exp2i(static_cast<int>(record[format.scaleOffset() + b]) - 127);
+        }
+        if (head < G::indexHeads)
+        {
+            float dot = 0;
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b)
+            {
+                float partial = 0;
+#pragma unroll
+                for (int w = 0; w < kBlock / 8; ++w)
+#pragma unroll
+                    for (int n = 0; n < 8; ++n)
+                        partial = v4qat::fmaRn(scratch.query[b * kBlock + 8 * w + n][head], v4qat::decodeE2M1(static_cast<std::uint8_t>(codes[b][w] >> 4 * n & 15u)), partial);
+                dot = v4qat::fmaRn(partial, blockScale[b], dot);
+            }
+            scratch.dot[warp][head] = v4qat::reluBits(dot);
+        }
+        __syncwarp();
+        if (head == 0)
+        {
+            float score = 0;
+#pragma unroll 8
+            for (int h = 0; h < G::indexHeads; ++h) score = v4qat::fmaRn(scratch.dot[warp][h], scratch.weight[h], score);
+            a.scores[i] = score;
+        }
+        __syncwarp();
+    }
 }
 
 /** @brief Shared memory of a tile of 16 rows and 128 entries. */
@@ -265,13 +321,6 @@ struct Threshold
         bits |= static_cast<std::uint32_t>(bin) << (24 - 8 * step);
     }
 };
-__device__ __forceinline__ Threshold thresholdAfter(const SelectionJob &job, int steps)
-{
-    Threshold t;
-#pragma unroll 1
-    for (int step = 0; step < steps; ++step) t.refine(job.words + step * SelectionScratch::kBins, step, job.keep);
-    return t;
-}
 /** @brief Zero the counters of a job; one block tile. */
 __device__ __forceinline__ void clearSelection(std::uint32_t *words)
 {
@@ -365,19 +414,26 @@ template <class Entry> __device__ __forceinline__ void selectBest(const Selectio
             job.output[i] = static_cast<int>(i) < job.count ? entry(static_cast<int>(i)) : -1;
         return;
     }
+    Threshold threshold;
     // Consecutive shares keep the output of a block consecutive.
     const int share = (job.count + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
     const int first = min(job.count, static_cast<int>(blockIdx.x) * share), last = min(job.count, first + share);
 #pragma unroll 1
     for (int step = 0; step < SelectionScratch::kDigits; ++step)
     {
-        countDigits(job, step, thresholdAfter(job, step).bits, first, last, scratch);
+        countDigits(job, step, threshold.bits, first, last, scratch);
+        std::uint32_t *const sums = job.words + step * SelectionScratch::kBins;
 #pragma unroll 1
         for (unsigned b = freshThread(); b < SelectionScratch::kBins; b += kThreads)
-            if (scratch.bins[b]) atomicAdd(job.words + step * SelectionScratch::kBins + b, scratch.bins[b]);
+            if (scratch.bins[b]) atomicAdd(sums + b, scratch.bins[b]);
         grid.sync();
+        // The search visits the counters one after the other, so they come into shared memory at once.
+#pragma unroll 1
+        for (unsigned b = freshThread(); b < SelectionScratch::kBins; b += kThreads) scratch.bins[b] = sums[b];
+        __syncthreads();
+        threshold.refine(scratch.bins, step, job.keep);
+        __syncthreads();
     }
-    const Threshold threshold = thresholdAfter(job, SelectionScratch::kDigits);
     std::uint32_t *const greaterOf = job.words + SelectionScratch::kDigits * SelectionScratch::kBins, *const equalOf = greaterOf + SelectionScratch::kMaxGrid;
     // The first walk counts; the second knows what lies before the share and writes.
     const Passed own = walkScores(job, threshold, first, last, {}, false, scratch, entry);

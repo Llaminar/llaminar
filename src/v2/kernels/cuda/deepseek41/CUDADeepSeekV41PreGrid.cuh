@@ -44,6 +44,11 @@ struct PreGridImage
     DenseTask dense[kPreWaves][kDensePerWave];
 };
 
+/** @brief Shared memory of queryRankTile(). */
+template <int Count> struct RowNormScratch
+{
+    float values[Count], inverse;
+};
 template <class G, bool Chunk> struct PreScratch
 {
     static constexpr int kDenseInputs = G::outputGroups * G::outputRank > G::hidden ? G::outputGroups * G::outputRank : G::hidden;
@@ -59,6 +64,9 @@ template <class G, bool Chunk> struct PreScratch
             float partial[kThreads];
             double sums[kWarps];
         } mix;
+        std::conditional_t<Chunk, char, MixRowScratch> mixRow;
+        std::conditional_t<Chunk, char, RowNormScratch<G::queryRank>> rankNorm;
+        std::conditional_t<Chunk, char, ScoreRowScratch<G>> scoreRow;
         double engram[3][kWarps];
         std::conditional_t<Chunk, WideScratch<(G::heads + 63) / 64 * 64>, DeepHeadScratch> heads;
     };
@@ -182,13 +190,64 @@ template <class G> __device__ __forceinline__ void indexKeyWarp(const PreGridArg
     x.template rotate<G::ropeDim>(a.frequencies, (groups.first + g) * a.ratio, false);
     x.roundIndex(a.indexPool + static_cast<std::size_t>(groups.first + g) * IndexKeyFormat{G::indexDim}.bytes());
 }
-/** @brief RMS norm of the query rank row, which is too long for the registers of one warp and is read twice. */
+/**
+ * @brief RMS norm of the query rank row, which is too long for the registers of one warp and is read twice.
+ * @details Eight loads are under way at a time. One after the other, the 80 loads of a lane were the longest part of a decode step.
+ */
 template <class G> __device__ __forceinline__ void queryRankWarp(const PreGridArguments &a, float *low)
 {
+    constexpr int kFlight = 8;
+    const int lane = static_cast<int>(threadIdx.x & 31u);
     double sum = 0;
-    for (int c = static_cast<int>(threadIdx.x & 31u); c < G::queryRank; c += 32) sum += square(low[c]);
+#pragma unroll 1
+    for (int first = lane; first < G::queryRank; first += 32 * kFlight)
+    {
+        float x[kFlight];
+#pragma unroll
+        for (int i = 0; i < kFlight; ++i) x[i] = first + 32 * i < G::queryRank ? low[first + 32 * i] : 0.0f;
+#pragma unroll
+        for (int i = 0; i < kFlight; ++i) sum += square(x[i]);
+    }
     const float inverse = inverseRms(foldWarpToAll(sum), G::queryRank, a.normEps);
-    for (int c = static_cast<int>(threadIdx.x & 31u); c < G::queryRank; c += 32) low[c] = __fmul_rn(__fmul_rn(low[c], inverse), a.queryGain[c]);
+#pragma unroll 1
+    for (int first = lane; first < G::queryRank; first += 32 * kFlight)
+    {
+        float x[kFlight], gain[kFlight];
+#pragma unroll
+        for (int i = 0; i < kFlight; ++i)
+            if (first + 32 * i < G::queryRank) x[i] = low[first + 32 * i], gain[i] = a.queryGain[first + 32 * i];
+#pragma unroll
+        for (int i = 0; i < kFlight; ++i)
+            if (first + 32 * i < G::queryRank) low[first + 32 * i] = __fmul_rn(__fmul_rn(x[i], inverse), gain[i]);
+    }
+}
+/** @brief queryRankWarp() for the single row of a decode step: a block loads the row at once, and its first warp adds the squares in the same order. */
+template <class G> __device__ __forceinline__ void queryRankTile(const PreGridArguments &a, float *low, RowNormScratch<G::queryRank> &scratch)
+{
+    constexpr int kPerThread = (G::queryRank + static_cast<int>(kThreads) - 1) / static_cast<int>(kThreads);
+    const int thread = static_cast<int>(threadIdx.x);
+    float x[kPerThread], gain[kPerThread];
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i)
+        if (const int c = thread + i * static_cast<int>(kThreads); c < G::queryRank) x[i] = low[c], gain[i] = a.queryGain[c];
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i)
+        if (const int c = thread + i * static_cast<int>(kThreads); c < G::queryRank) scratch.values[c] = x[i];
+    __syncthreads();
+    if (thread < 32)
+    {
+        double sum = 0;
+#pragma unroll 8
+        for (int c = thread; c < G::queryRank; c += 32) sum += square(scratch.values[c]);
+        sum = foldWarp(sum);
+        if (thread == 0) scratch.inverse = inverseRms(sum, G::queryRank, a.normEps);
+    }
+    __syncthreads();
+    const float inverse = scratch.inverse;
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i)
+        if (const int c = thread + i * static_cast<int>(kThreads); c < G::queryRank) low[c] = __fmul_rn(__fmul_rn(x[i], inverse), gain[i]);
+    __syncthreads();
 }
 /**
  * @brief Normalize, rotate and round the window KV of one row; one warp.
@@ -486,23 +545,22 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
                 readStreamsTile<G::hidden>(atRow(a.trunk, row, kStreams * G::hidden), atRow(a.mixer.pre, row, kStreams), a.normGain, a.normEps, atRow(a.normalized, row, G::hidden),
                                            scratch.sums);
             });
-            if constexpr (!kHead)
-                forRowTiles(queries, kMixTiles, [&](int row, int tile) {
-                    mixProductTile<G::hidden>(mixerRow(a.mixer, row), atRow(a.trunk, row, kStreams * G::hidden), a.normEps, tile, scratch.mix.partial, scratch.mix.sums);
-                });
+            if constexpr (!kHead) mixProductsWave<G::hidden, Chunk>(queries, a.mixer, a.trunk, a.normEps, scratch, Chunk ? 0 : 1);
             break;
         case PreWave::ProjectRead:
-            if constexpr (!kHead) forRowWarps(queries, 1, [&](int row, int) { mixPublishWarp(mixerRow(a.mixer, row), a.hcEps, a.sinkhornIters); });
+            // The dense tiles of a decode step leave the last blocks free.
+            if constexpr (!kHead) forRowWarps(queries, 1, [&](int row, int) { mixPublishWarp(mixerRow(a.mixer, row), a.hcEps, a.sinkhornIters); }, Chunk ? 0 : gridDim.x - 1);
             break;
         case PreWave::Normalize:
             if constexpr (!kHead)
             {
-                forRowWarps(queries, 1, [&](int row, int) { queryRankWarp<G>(a, atRow(a.queryLow, row, G::queryRank)); });
-                forRowWarps(inputs, 1, [&](int row, int) { windowWarp<G, Chunk>(a, span.first + row, atRow(a.kv, row, G::headDim)); });
+                if constexpr (Chunk) forRowWarps(queries, 1, [&](int row, int) { queryRankWarp<G>(a, atRow(a.queryLow, row, G::queryRank)); });
+                else if (blockIdx.x == 0) queryRankTile<G>(a, a.queryLow, scratch.rankNorm);
+                forRowWarps(inputs, 1, [&](int row, int) { windowWarp<G, Chunk>(a, span.first + row, atRow(a.kv, row, G::headDim)); }, Chunk ? 0 : 1);
                 if constexpr (kOwns)
                 {
                     const GroupSpan groups(a, span);
-                    forRowWarps(RowRange{0, groups.count}, 1, [&](int g, int) { compressWarp<G>(a, span, groups, g); });
+                    forRowWarps(RowRange{0, groups.count}, 1, [&](int g, int) { compressWarp<G>(a, span, groups, g); }, Chunk ? 0 : 2);
                 }
             }
             break;
@@ -525,12 +583,12 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
                         q.template rotate<G::ropeDim>(a.frequencies, span.first + row, false);
                         q.roundIndex(nullptr);
                         q.store(values);
-                    });
+                    }, Chunk ? 0 : 8);
                 if constexpr (kOwns)
                 {
                     const GroupSpan groups(a, span);
-                    forRowWarps(RowRange{0, groups.count}, 1, [&](int g, int) { indexKeyWarp<G>(a, groups, g); });
-                    if (blockIdx.x == 0 && threadIdx.x < 32) carryWarp<G>(a, span);
+                    forRowWarps(RowRange{0, groups.count}, 1, [&](int g, int) { indexKeyWarp<G>(a, groups, g); }, Chunk ? 0 : 12);
+                    if (blockFrom(Chunk ? 0 : 13) == 0 && threadIdx.x < 32) carryWarp<G>(a, span);
                 }
             }
             break;
@@ -538,7 +596,7 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
             if constexpr (kSelects)
             {
                 if constexpr (Chunk) selectChunkWave<G>(a, span, scratch, grid);
-                else scoreWave<G>(a, scoredEntries<G>(a, span.first, 0), scratch.scores);
+                else scoreWave<G>(a, scoredEntries<G>(a, span.first, 0), scratch.scoreRow);
             }
             break;
         case PreWave::Select:
