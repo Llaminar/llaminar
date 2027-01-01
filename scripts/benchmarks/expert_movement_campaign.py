@@ -124,6 +124,11 @@ def timings(document: dict) -> dict:
     return (iterations[0] if iterations else document).get("timing_ms", {})
 
 
+def request_seconds(result: dict) -> float:
+    """Prefill and decode of all requests, without the work of the benchmark around them."""
+    return sum(request["timing_ms"]["prefill"] + request["timing_ms"]["decode"] for request in result["requests"]) / 1000
+
+
 def token_digest(document: dict) -> str:
     """Identity of the generated tokens, to compare arms."""
     iterations = document.get("iterations") or []
@@ -159,7 +164,7 @@ def report(args: argparse.Namespace) -> int:
     status = 0
     for workload in sorted({r["workload"] for r in results}):
         print(f"\n{workload}: {args.base} minus {args.other}, seconds (positive: {args.other} is faster)")
-        gains, relative = [], []
+        gains, relative, inside = [], [], []
         for pair in sorted({r["pair"] for r in results if r["workload"] == workload}):
             chosen = {r["arm"]: r for r in results if r["workload"] == workload and r["pair"] == pair}
             if args.base not in chosen or args.other not in chosen:
@@ -170,12 +175,15 @@ def report(args: argparse.Namespace) -> int:
             same = [x["tokens_sha256"] for x in a["requests"]] == [x["tokens_sha256"] for x in b["requests"]]
             status |= not same
             print(f"  pair {pair}: {a['first_request_to_exit_s']:8.2f} -> {b['first_request_to_exit_s']:8.2f}  {difference:+7.2f}"
+                  f"  in requests {request_seconds(a):8.2f} -> {request_seconds(b):8.2f}"
                   f"  migrations {b['proposals']['migrations']:5d}  {'same tokens' if same else 'TOKENS DIFFER'}{'  repeat: a compiler ran' if disturbed else ''}")
             if not disturbed:
                 gains.append(difference)
+                inside.append(request_seconds(a) - request_seconds(b))
                 relative.append(100 * difference / a["first_request_to_exit_s"])
         if gains:
-            print(f"  {len(gains)} quiet pairs, {sum(g > 0 for g in gains)} positive, median {statistics.median(gains):+.2f} s ({statistics.median(relative):+.1f}%)")
+            print(f"  {len(gains)} quiet pairs, {sum(g > 0 for g in gains)} positive, median {statistics.median(gains):+.2f} s ({statistics.median(relative):+.1f}%); "
+                  f"in requests {sum(g > 0 for g in inside)} positive, median {statistics.median(inside):+.2f} s")
     return status
 
 

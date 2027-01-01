@@ -21,7 +21,7 @@ rows = []
 for cell in campaign["cells"]:
     time.sleep(0.05 if moving else 0.25)
     tokens = [1, 2, 4 if "--wrong" in sys.argv else 3]
-    (out / (cell["id"] + ".json")).write_text(json.dumps({{"prompt": {{"token_ids": [1, 2]}}, "iterations": [{{"timing_ms": {{"total": 5}}, "generated_token_ids": tokens}}]}}))
+    (out / (cell["id"] + ".json")).write_text(json.dumps({{"prompt": {{"token_ids": [1, 2]}}, "iterations": [{{"timing_ms": {{"prefill": 10 if moving else 2000, "decode": 5}}, "generated_token_ids": tokens}}]}}))
     rows.append({{"id": cell["id"], "file": cell["id"] + ".json", "success": True}})
 (out / "summary.json").write_text(json.dumps({{"success": True, "cells": rows}}))
 '''
@@ -71,6 +71,7 @@ class ExpertMovementCampaign(unittest.TestCase):
         text = self.call("report", "--out", str(self.home / "out"), "--base", "fixed", "--other", "moving")
         self.assertEqual(text.returncode, 0, text.stderr)
         self.assertIn("2 quiet pairs, 2 positive", text.stdout)
+        self.assertIn("in requests 2 positive, median +3.98 s", text.stdout)
 
     def test_report_leaves_out_disturbed_pairs(self):
         self.assertEqual(self.pair(0).returncode, 0)
