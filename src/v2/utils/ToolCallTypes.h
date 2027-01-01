@@ -39,6 +39,7 @@ namespace llaminar2
         MISTRAL_V15,   ///< Mistral V15: [TOOL_CALLS]<name>[ARGS]<json_obj> (NemoChonk)
         DEEPSEEK_R1,   ///< DeepSeek R1 format (with reasoning extraction)
         DEEPSEEK_V4_DSML, ///< DeepSeek-V4: \n\n<｜DSML｜tool_calls><｜DSML｜invoke name="f"><｜DSML｜parameter name="k" string="true|false">v</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>
+        DEEPSEEK_V41_DSML, ///< DeepSeek-V4.1: \n\n<｜DSML｜ calls><｜DSML｜ invoke name="f"><｜DSML｜ parameter name="k" string="true|false">v</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>
         GENERIC,       ///< Generic fallback (wraps tool calls in JSON code blocks)
     };
 
@@ -67,6 +68,8 @@ namespace llaminar2
             return "DeepSeek R1";
         case ToolCallFormat::DEEPSEEK_V4_DSML:
             return "DeepSeek V4 DSML";
+        case ToolCallFormat::DEEPSEEK_V41_DSML:
+            return "DeepSeek V4.1 DSML";
         case ToolCallFormat::GENERIC:
             return "Generic";
         default:
@@ -87,6 +90,7 @@ namespace llaminar2
     {
         std::string id;                   ///< Unique tool call ID (e.g., "call_abc123")
         std::string name;                 ///< Function name
+        std::string name_space;           ///< Tool namespace (DeepSeek-V4.1 only), empty without one
         std::string arguments = "{}";     ///< JSON string of function arguments
         bool id_from_model = false;       ///< True when the model itself emitted the call ID (e.g., Mistral V15 [CALL_ID]).
     };

@@ -15,6 +15,8 @@
  *     </function></tool_call> (Qwen 3.5/3.8 hybrid families)
  *   - DEEPSEEK_V4_DSML: <｜DSML｜tool_calls><｜DSML｜invoke name="f"><｜DSML｜parameter
  *     name="k" string="true|false">v</｜DSML｜parameter>... (DeepSeek-V4)
+ *   - DEEPSEEK_V41_DSML: the same with a space before every tag name and "<｜DSML｜ calls>"
+ *     around the section, read as strictly as the official parser does (DeepSeek-V4.1)
  *   - GENERIC: Fallback that looks for JSON objects with "name" and "arguments"
  */
 
@@ -132,8 +134,8 @@ namespace llaminar2
         /** @brief Drain all currently decidable bytes from @ref buffer_. */
         std::vector<Event> drain(bool terminal);
 
-        /** @brief DeepSeek-V4 DSML state machine (multiple openers, per-invoke emission). */
-        std::vector<Event> drainDeepSeekV4(bool terminal);
+        /** @brief DSML state machine of DeepSeek-V4 and V4.1 (multiple openers, per-invoke emission). */
+        std::vector<Event> drainDsml(bool terminal);
 
         /** @brief Mistral V15 state machine ([TOOL_CALLS]<name>(?:[CALL_ID]<id>)?[ARGS]<json_obj>). */
         std::vector<Event> drainMistralV15(bool terminal);
@@ -144,6 +146,7 @@ namespace llaminar2
         std::string close_marker_;
         Phase phase_{Phase::Content};
         std::string buffer_;
+        bool dsml_at_start_ = true; ///< DSML: no content of this answer was published yet.
         size_t dsml_scan_ = 0;      ///< DSML: first unscanned byte of the buffered tool section.
         bool dsml_emitted_ = false; ///< DSML: whether this section already produced a call.
         std::string dsml_rejected_; ///< DSML: literal text of non-executable invokes, published at flush.
@@ -156,7 +159,8 @@ namespace llaminar2
      *
      * DeepSeek-V4 may begin a DSML tool section before closing "</think>";
      * vLLM's parser ends reasoning there (REASONING + TOOL_START). Formats
-     * whose calls only follow the reasoning close return an empty list.
+     * whose calls only follow the reasoning close return an empty list, among
+     * them DeepSeek-V4.1, whose official parser requires the close.
      *
      * @param format Format selected by the admitted model schema.
      * @return Exact opener spellings, empty when reasoning never yields to tools.

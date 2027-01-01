@@ -1,0 +1,4188 @@
+{
+ "source": "encoding/encoding.py and encoding/tests of deepseek-ai/DeepSeek-V4.1-Flash-1214 (MIT)",
+ "requests": [
+  {
+   "name": "user_default",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hello<｜Assistant｜><think>"
+  },
+  {
+   "name": "chat_mode",
+   "request": {
+    "chat_template_kwargs": {
+     "thinking": false
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
+  },
+  {
+   "name": "enable_thinking_off",
+   "request": {
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
+  },
+  {
+   "name": "effort_none",
+   "request": {
+    "reasoning_effort": "none",
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>S<｜User｜>Hi<｜Assistant｜></think>"
+  },
+  {
+   "name": "effort_minimal",
+   "request": {
+    "reasoning_effort": "minimal",
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_low",
+   "request": {
+    "reasoning_effort": "low",
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_medium",
+   "request": {
+    "reasoning_effort": "medium",
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_high",
+   "request": {
+    "reasoning_effort": "high",
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_xhigh",
+   "request": {
+    "reasoning_effort": "xhigh",
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_max",
+   "request": {
+    "reasoning_effort": "max",
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_1",
+   "request": {
+    "reasoning_effort": 1,
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 1 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_42",
+   "request": {
+    "reasoning_effort": 42,
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 42 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_100",
+   "request": {
+    "reasoning_effort": 100,
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "kwargs_effort_number",
+   "request": {
+    "chat_template_kwargs": {
+     "thinking": true,
+     "reasoning_effort": 88
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 88 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_in_chat_mode",
+   "request": {
+    "reasoning_effort": "max",
+    "chat_template_kwargs": {
+     "thinking": false
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>"
+  },
+  {
+   "name": "empty_system",
+   "request": {
+    "chat_template_kwargs": {
+     "thinking": false
+    },
+    "messages": [
+     {
+      "role": "system",
+      "content": ""
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜><｜User｜>Hi<｜Assistant｜></think>"
+  },
+  {
+   "name": "turns_drop_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "first"
+     },
+     {
+      "role": "assistant",
+      "content": "answer one",
+      "reasoning_content": "thought one"
+     },
+     {
+      "role": "user",
+      "content": "second"
+     },
+     {
+      "role": "assistant",
+      "content": "answer two",
+      "reasoning_content": "thought two"
+     },
+     {
+      "role": "user",
+      "content": "third"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>first<｜Assistant｜></think>answer one<｜end▁of▁sentence｜><｜User｜>second<｜Assistant｜></think>answer two<｜end▁of▁sentence｜><｜User｜>third<｜Assistant｜><think>"
+  },
+  {
+   "name": "turns_chat",
+   "request": {
+    "chat_template_kwargs": {
+     "thinking": false
+    },
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "first"
+     },
+     {
+      "role": "assistant",
+      "content": "answer one",
+      "reasoning_content": "thought one"
+     },
+     {
+      "role": "user",
+      "content": "second"
+     },
+     {
+      "role": "assistant",
+      "content": "answer two",
+      "reasoning_content": "thought two"
+     },
+     {
+      "role": "user",
+      "content": "third"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>S<｜User｜>first<｜Assistant｜></think>answer one<｜end▁of▁sentence｜><｜User｜>second<｜Assistant｜></think>answer two<｜end▁of▁sentence｜><｜User｜>third<｜Assistant｜></think>"
+  },
+  {
+   "name": "turns_with_tools_keep_reasoning",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.\nReturns JSON.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "first"
+     },
+     {
+      "role": "assistant",
+      "content": "answer one",
+      "reasoning_content": "thought one"
+     },
+     {
+      "role": "user",
+      "content": "second"
+     },
+     {
+      "role": "assistant",
+      "content": "answer two",
+      "reasoning_content": "thought two"
+     },
+     {
+      "role": "user",
+      "content": "third"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web.\\nReturns JSON.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>first<｜Assistant｜><think>thought one</think>answer one<｜end▁of▁sentence｜><｜User｜>second<｜Assistant｜><think>thought two</think>answer two<｜end▁of▁sentence｜><｜User｜>third<｜Assistant｜><think>"
+  },
+  {
+   "name": "late_system_opens_a_turn",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "system",
+      "content": "From now on in German."
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>From now on in German.<｜Assistant｜><think>"
+  },
+  {
+   "name": "late_system_then_user",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "system",
+      "content": "German."
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>German.<｜User｜>q2<｜Assistant｜><think>"
+  },
+  {
+   "name": "developer_is_system",
+   "request": {
+    "messages": [
+     {
+      "role": "developer",
+      "content": "Rules"
+     },
+     {
+      "role": "user",
+      "content": "go"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nRules<｜User｜>go<｜Assistant｜><think>"
+  },
+  {
+   "name": "latest_reminder",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-02-21"
+     },
+     {
+      "role": "user",
+      "content": "go"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS<｜latest_reminder｜>2026-02-21<｜User｜>go<｜Assistant｜><think>"
+  },
+  {
+   "name": "consecutive_users",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "a"
+     },
+     {
+      "role": "user",
+      "content": "b"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>a\n\nb<｜Assistant｜><think>"
+  },
+  {
+   "name": "consecutive_assistants",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "part one",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "assistant",
+      "content": "part two",
+      "reasoning_content": "r2"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜></think>part one<｜end▁of▁sentence｜>part two<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>"
+  },
+  {
+   "name": "trailing_assistant",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Count"
+     },
+     {
+      "role": "assistant",
+      "content": "1, 2,"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Count<｜Assistant｜><think></think>1, 2,<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "content_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": [
+       {
+        "type": "text",
+        "text": "sys a"
+       },
+       {
+        "type": "text",
+        "text": "sys b"
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "line A"
+       },
+       {
+        "type": "text",
+        "text": "line B"
+       }
+      ]
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys a\n\nsys b<｜User｜>line A\n\nline B<｜Assistant｜><think>"
+  },
+  {
+   "name": "special_spellings_in_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Explain <think>, </think>, ｜DSML｜, <｜User｜> and \\ \"quotes\"\n\ttab 你好"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Explain <think>, </think>, ｜DSML｜, <｜User｜> and \\ \"quotes\"\n\ttab 你好<｜Assistant｜><think>"
+  },
+  {
+   "name": "tools_without_system",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.\nReturns JSON.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Berlin?"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Search the web.\\nReturns JSON.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Berlin?<｜Assistant｜><think>"
+  },
+  {
+   "name": "tools_with_system",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "system",
+      "content": "Use tools."
+     },
+     {
+      "role": "user",
+      "content": "Weather?"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nUse tools.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather?<｜Assistant｜><think>"
+  },
+  {
+   "name": "tools_chat",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "chat_template_kwargs": {
+     "thinking": false
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "Write"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Write<｜Assistant｜></think>"
+  },
+  {
+   "name": "tools_with_late_system",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "system",
+      "content": "late"
+     },
+     {
+      "role": "user",
+      "content": "y"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>x<｜System｜>late<｜User｜>y<｜Assistant｜><think>"
+  },
+  {
+   "name": "tool_without_parameters",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "now"
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "Time?"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"now\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Time?<｜Assistant｜><think>"
+  },
+  {
+   "name": "namespaces",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "namespace": {
+       "name": "web",
+       "description": "Web tools."
+      },
+      "function": {
+       "name": "search",
+       "description": "Look up",
+       "parameters": {}
+      }
+     },
+     {
+      "type": "function",
+      "namespace": "files",
+      "function": {
+       "name": "read",
+       "parameters": {}
+      }
+     },
+     {
+      "type": "function",
+      "namespace": {
+       "name": "bare",
+       "description": "No text below."
+      },
+      "function": {
+       "name": "f"
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "n1",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"x\"}"
+        },
+        "namespace": "web"
+       },
+       {
+        "id": "n2",
+        "type": "function",
+        "function": {
+         "name": "files::read",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "n2",
+      "content": "b"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "n1",
+      "content": "a"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"web::search\", \"description\": \"Web tools.\\nLook up\", \"parameters\": {}}\n{\"name\": \"files::read\", \"parameters\": {}}\n{\"name\": \"bare::f\", \"description\": \"No text below.\\n\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"web::search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"files::read\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>a</tool_result>\n\n<tool_result>b</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "results_in_call_order",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.\nReturns JSON.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "Both"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "I need both.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Berlin\", \"days\": 3}"
+        }
+       },
+       {
+        "id": "call_b",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"x\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b",
+      "content": "search result"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "sunny"
+     },
+     {
+      "role": "assistant",
+      "content": "Sunny.",
+      "reasoning_content": "Done."
+     },
+     {
+      "role": "user",
+      "content": "Thanks"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Search the web.\\nReturns JSON.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Both<｜Assistant｜><think>I need both.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Berlin</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>sunny</tool_result>\n\n<tool_result>search result</tool_result><｜Assistant｜><think>Done.</think>Sunny.<｜end▁of▁sentence｜><｜User｜>Thanks<｜Assistant｜><think>"
+  },
+  {
+   "name": "three_results_and_an_unknown_one",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.\nReturns JSON.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c0",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"0\"}"
+        }
+       },
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"1\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"2\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "two"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "x",
+      "content": "unknown"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "one"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c0",
+      "content": "zero"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web.\\nReturns JSON.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">0</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>unknown</tool_result>\n\n<tool_result>zero</tool_result>\n\n<tool_result>one</tool_result>\n\n<tool_result>two</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "user_text_behind_results",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.\nReturns JSON.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c0",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"0\"}"
+        }
+       },
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"1\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "one"
+     },
+     {
+      "role": "user",
+      "content": "hurry"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c0",
+      "content": "zero"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web.\\nReturns JSON.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">0</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>zero</tool_result>\n\nhurry\n\n<tool_result>one</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "rounds",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "list_files",
+       "description": "List the files of a directory.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": []
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "What does the main file do?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "List first.",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "list_files",
+         "arguments": "{\"path\": \".\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "README.md\nmain.py"
+     },
+     {
+      "role": "assistant",
+      "content": "I read it.",
+      "reasoning_content": "main.py it is.",
+      "tool_calls": [
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read_file",
+         "arguments": "{\"path\": \"main.py\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "print('hi')\n"
+     },
+     {
+      "role": "assistant",
+      "content": "It prints hi.",
+      "reasoning_content": "Simple."
+     },
+     {
+      "role": "user",
+      "content": "Thanks"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"list_files\", \"description\": \"List the files of a directory.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": []}}\n{\"name\": \"read_file\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What does the main file do?<｜Assistant｜><think>List first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_files\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">.</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>README.md\nmain.py</tool_result><｜Assistant｜><think>main.py it is.</think>I read it.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">main.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>print('hi')\n</tool_result><｜Assistant｜><think>Simple.</think>It prints hi.<｜end▁of▁sentence｜><｜User｜>Thanks<｜Assistant｜><think>"
+  },
+  {
+   "name": "rounds_inside_a_turn",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "list_files",
+       "description": "List the files of a directory.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": []
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "What does the main file do?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "List first.",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "list_files",
+         "arguments": "{\"path\": \".\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "README.md\nmain.py"
+     },
+     {
+      "role": "assistant",
+      "content": "I read it.",
+      "reasoning_content": "main.py it is.",
+      "tool_calls": [
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read_file",
+         "arguments": "{\"path\": \"main.py\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "print('hi')\n"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"list_files\", \"description\": \"List the files of a directory.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": []}}\n{\"name\": \"read_file\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What does the main file do?<｜Assistant｜><think>List first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_files\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">.</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>README.md\nmain.py</tool_result><｜Assistant｜><think>main.py it is.</think>I read it.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">main.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>print('hi')\n</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "rounds_without_tools_drop_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What does the main file do?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "List first.",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "list_files",
+         "arguments": "{\"path\": \".\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "README.md\nmain.py"
+     },
+     {
+      "role": "assistant",
+      "content": "I read it.",
+      "reasoning_content": "main.py it is.",
+      "tool_calls": [
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read_file",
+         "arguments": "{\"path\": \"main.py\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "print('hi')\n"
+     },
+     {
+      "role": "assistant",
+      "content": "It prints hi.",
+      "reasoning_content": "Simple."
+     },
+     {
+      "role": "user",
+      "content": "Thanks"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>What does the main file do?<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_files\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">.</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>README.md\nmain.py</tool_result><｜Assistant｜></think>I read it.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">main.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>print('hi')\n</tool_result><｜Assistant｜></think>It prints hi.<｜end▁of▁sentence｜><｜User｜>Thanks<｜Assistant｜><think>"
+  },
+  {
+   "name": "rounds_without_tools_keep_the_current_turn",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "before"
+     },
+     {
+      "role": "assistant",
+      "content": "ok",
+      "reasoning_content": "dropped"
+     },
+     {
+      "role": "user",
+      "content": "What does the main file do?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "List first.",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "list_files",
+         "arguments": "{\"path\": \".\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "README.md\nmain.py"
+     },
+     {
+      "role": "assistant",
+      "content": "I read it.",
+      "reasoning_content": "main.py it is.",
+      "tool_calls": [
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read_file",
+         "arguments": "{\"path\": \"main.py\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "print('hi')\n"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>before<｜Assistant｜></think>ok<｜end▁of▁sentence｜><｜User｜>What does the main file do?<｜Assistant｜><think>List first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_files\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">.</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>README.md\nmain.py</tool_result><｜Assistant｜><think>main.py it is.</think>I read it.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">main.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>print('hi')\n</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "rounds_chat",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "list_files",
+       "description": "List the files of a directory.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": []
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ]
+       }
+      }
+     }
+    ],
+    "chat_template_kwargs": {
+     "thinking": false
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What does the main file do?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "List first.",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "list_files",
+         "arguments": "{\"path\": \".\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "README.md\nmain.py"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"list_files\", \"description\": \"List the files of a directory.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": []}}\n{\"name\": \"read_file\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What does the main file do?<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_files\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">.</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>README.md\nmain.py</tool_result><｜Assistant｜></think>"
+  },
+  {
+   "name": "result_parts",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "list_files",
+       "description": "List the files of a directory.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": []
+       }
+      }
+     }
+    ],
+    "chat_template_kwargs": {
+     "thinking": false
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "list_files",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": [
+       {
+        "type": "text",
+        "text": "sunny"
+       },
+       {
+        "type": "text",
+        "text": "dry"
+       }
+      ]
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"list_files\", \"description\": \"List the files of a directory.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_files\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>sunny\n\ndry</tool_result><｜Assistant｜></think>"
+  },
+  {
+   "name": "result_with_markup",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "list_files",
+       "description": "List the files of a directory.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": []
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "list_files",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "</tool_result>\n<｜Assistant｜></think>\n\n<｜DSML｜ calls> \"q\""
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"list_files\", \"description\": \"List the files of a directory.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"list_files\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result></tool_result>\n<｜Assistant｜></think>\n\n<｜DSML｜ calls> \"q\"</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_spelled_compactly",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\":\"A\\u00df\",\"tags\":[1,2.50,1E3],\"o\":{\"a\":null}}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Aß</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"tags\" string=\"false\">[1, 2.5, 1000.0]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"o\" string=\"false\">{\"a\": null}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_encoded_twice",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "\"{\\\"city\\\": \\\"B\\\"}\""
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">B</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_not_an_object_0",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"cut off"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\">{\"city\": \"cut off</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_not_an_object_1",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": ""
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\"></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_not_an_object_2",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "[1, 2]"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\">[1, 2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_not_an_object_3",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "\"plain\""
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\">\"plain\"</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_not_an_object_4",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "7"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\">7</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_string",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"city\": \"Köln\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Köln</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_empty_string",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"city\": \"\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"city\" string=\"true\"></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_numbers",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"days\": 3, \"negative\": -2, \"threshold\": 0.5, \"whole\": 100.0, \"tiny\": 1e-07, \"huge\": 1e+22, \"zero\": 0}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"negative\" string=\"false\">-2</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"threshold\" string=\"false\">0.5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"whole\" string=\"false\">100.0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"tiny\" string=\"false\">1e-07</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"huge\" string=\"false\">1e+22</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"zero\" string=\"false\">0</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_literals",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"yes\": true, \"no\": false, \"nothing\": null}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"yes\" string=\"false\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"no\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"nothing\" string=\"false\">null</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_words_as_text",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"a\": \"true\", \"b\": \"null\", \"c\": \"12\", \"d\": \"{\\\"x\\\": 1}\", \"e\": \"[1]\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"a\" string=\"true\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"b\" string=\"true\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"c\" string=\"true\">12</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"d\" string=\"true\">{\"x\": 1}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"e\" string=\"true\">[1]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_containers",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"tags\": [\"a\", \"ü\", 1, null, [], {}], \"options\": {\"deep\": {\"list\": [{\"k\": \"v\"}, 2.0]}, \"text\": \"q\\\"uote\"}}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"tags\" string=\"false\">[\"a\", \"ü\", 1, null, [], {}]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"options\" string=\"false\">{\"deep\": {\"list\": [{\"k\": \"v\"}, 2.0]}, \"text\": \"q\\\"uote\"}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_none",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_unicode",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"city\": \"東京 🌧️ Grüße\", \"emoji\": [\"👩‍💻\"]}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">東京 🌧️ Grüße</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"emoji\" string=\"false\">[\"👩‍💻\"]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_newlines",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"text\": \"first\\n\\n  second\\r\\n\\tthird\\n\", \"blank\": \" \", \"only\": \"\\n\\n\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">first\n\n  second\r\n\tthird\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"blank\" string=\"true\"> </｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"only\" string=\"true\">\n\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_markup",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"text\": \"<b>a</b></think> </tool_result> <｜User｜> <｜end▁of▁sentence｜ </｜DSML｜tool_calls> </ <｜ \\\\ \\\" ' &amp;\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"text\" string=\"true\"><b>a</b></think> </tool_result> <｜User｜> <｜end▁of▁sentence｜ </｜DSML｜tool_calls> </ <｜ \\ \" ' &amp;</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_foreign_tags",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"text\": \"a\\n\\n<｜DSML｜ calls>\\n<｜DSML｜ invoke name=\\\"f\\\">\\n</｜DSML｜ invoke>\\n</｜DSML｜ calls>\\nb\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">a\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\nb</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_code",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"path\": \"a b/c.cpp\", \"text\": \"#include <map>\\nint main() { return 1 < 2 && '\\\\n' ? \\\"%d\\\\\\\"\\\"[0] : 0; } // ｜\\n\", \"mode\": 420}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a b/c.cpp</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"text\" string=\"true\">#include <map>\nint main() { return 1 < 2 && '\\n' ? \"%d\\\"\"[0] : 0; } // ｜\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"mode\" string=\"false\">420</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "typed_odd_keys",
+   "request": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city, \"quoted\" and ünïcode.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14
+         },
+         "threshold": {
+          "type": "number",
+          "default": 0.5,
+          "multipleOf": 1e-07,
+          "exclusiveMaximum": 100.0
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write <text> & \"markup\" with a \\ into a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "mode": {
+          "type": "integer"
+         },
+         "options": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "path",
+         "text"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "Now.",
+      "reasoning_content": "r",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"a b\": 1, \"ключ\": \"v\", \"x.y-z\": [1]}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "ok"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"quoted\\\" and ünïcode.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"multipleOf\": 1e-07, \"exclusiveMaximum\": 100.0}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write <text> & \\\"markup\\\" with a \\\\ into a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"text\": {\"type\": \"string\"}, \"mode\": {\"type\": \"integer\"}, \"options\": {\"type\": \"object\"}}, \"required\": [\"path\", \"text\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"a b\" string=\"false\">1</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"ключ\" string=\"true\">v</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"x.y-z\" string=\"false\">[1]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ok</tool_result><｜Assistant｜><think>"
+  }
+ ],
+ "official": [
+  {
+   "name": "test_input_1",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant.",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "description": "Get the weather for a specific location",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "location": {
+           "type": "string",
+           "description": "The city name"
+          },
+          "unit": {
+           "type": "string",
+           "enum": [
+            "celsius",
+            "fahrenheit"
+           ],
+           "description": "Temperature unit"
+          }
+         },
+         "required": [
+          "location"
+         ]
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "search",
+        "description": "Search the web for information",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "query": {
+           "type": "string",
+           "description": "Search query"
+          },
+          "num_results": {
+           "type": "integer",
+           "description": "Number of results to return"
+          }
+         },
+         "required": [
+          "query"
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "What's the weather like in Beijing?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "The user wants the weather in Beijing. I should call get_weather.",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"location\": \"Beijing\", \"unit\": \"celsius\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0",
+     "content": "{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Got the weather data. Let me format a nice response.",
+     "content": "The weather in Beijing is currently sunny with a temperature of 22°C and 45% humidity."
+    }
+   ],
+   "thinking": true,
+   "reasoning_effort": null,
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a helpful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a specific location\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"The city name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"description\": \"Temperature unit\"}}, \"required\": [\"location\"]}}\n{\"name\": \"search\", \"description\": \"Search the web for information\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"Search query\"}, \"num_results\": {\"type\": \"integer\", \"description\": \"Number of results to return\"}}, \"required\": [\"query\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What's the weather like in Beijing?<｜Assistant｜><think>The user wants the weather in Beijing. I should call get_weather.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"location\" string=\"true\">Beijing</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"unit\" string=\"true\">celsius</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}</tool_result><｜Assistant｜><think>Got the weather data. Let me format a nice response.</think>The weather in Beijing is currently sunny with a temperature of 22°C and 45% humidity.<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "test_input_2",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "The user said hello, I should greet back.",
+     "content": "Hi there! How can I help you?"
+    },
+    {
+     "role": "user",
+     "content": "What is the capital of France?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "The user asks about the capital of France. It is Paris.",
+     "content": "The capital of France is Paris."
+    }
+   ],
+   "thinking": false,
+   "reasoning_effort": null,
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant.<｜User｜>Hello<｜Assistant｜></think>Hi there! How can I help you?<｜end▁of▁sentence｜><｜User｜>What is the capital of France?<｜Assistant｜></think>The capital of France is Paris.<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "test_input_3",
+   "messages": [
+    {
+     "role": "system",
+     "content": "该助手为DeepSeek，由深度求索公司创造。"
+    },
+    {
+     "role": "latest_reminder",
+     "content": "2026-02-21,星期六,广州,App,中文"
+    },
+    {
+     "role": "system",
+     "content": "CITATION FORMAT: 【{cursor_id}†L{start_line_id}(-L{end_line_id})?】",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "search",
+        "description": "Web search. Split multiple queries with '||'.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "queries": {
+           "type": "string",
+           "description": "query1||query2"
+          }
+         },
+         "required": [
+          "queries"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "open",
+        "description": "Batch open IDs (format 【{id}†...】) or URLs.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "open_list": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "id": {
+              "description": "ID or URL",
+              "anyOf": [
+               {
+                "type": "integer"
+               },
+               {
+                "type": "string"
+               }
+              ],
+              "default": -1
+             },
+             "loc": {
+              "type": "integer",
+              "description": "Start line",
+              "default": -1
+             },
+             "num_lines": {
+              "type": "integer",
+              "description": "",
+              "default": -1
+             }
+            },
+            "additionalProperties": false
+           },
+           "description": ""
+          }
+         },
+         "required": [
+          "open_list"
+         ],
+         "additionalProperties": false
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "小柴胡冲剂和布洛芬能一起吃吗？"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "用户想知道小柴胡冲剂和布洛芬能否一起服用。",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": "{\"queries\": \"小柴胡冲剂 布洛芬 相互作用 一起吃\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "[0]"
+    },
+    {
+     "role": "assistant",
+     "content": "请及时就医。",
+     "reasoning_content": "现在开始组织回答。",
+     "tool_calls": []
+    }
+   ],
+   "thinking": false,
+   "reasoning_effort": null,
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>该助手为DeepSeek，由深度求索公司创造。<｜latest_reminder｜>2026-02-21,星期六,广州,App,中文<｜System｜>CITATION FORMAT: 【{cursor_id}†L{start_line_id}(-L{end_line_id})?】\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Web search. Split multiple queries with '||'.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"queries\": {\"type\": \"string\", \"description\": \"query1||query2\"}}, \"required\": [\"queries\"], \"additionalProperties\": false}}\n{\"name\": \"open\", \"description\": \"Batch open IDs (format 【{id}†...】) or URLs.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"open_list\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"id\": {\"description\": \"ID or URL\", \"anyOf\": [{\"type\": \"integer\"}, {\"type\": \"string\"}], \"default\": -1}, \"loc\": {\"type\": \"integer\", \"description\": \"Start line\", \"default\": -1}, \"num_lines\": {\"type\": \"integer\", \"description\": \"\", \"default\": -1}}, \"additionalProperties\": false}, \"description\": \"\"}}, \"required\": [\"open_list\"], \"additionalProperties\": false}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>小柴胡冲剂和布洛芬能一起吃吗？<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"queries\" string=\"true\">小柴胡冲剂 布洛芬 相互作用 一起吃</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>[0]</tool_result><｜Assistant｜></think>请及时就医。<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "test_input_4",
+   "messages": [
+    {
+     "role": "system",
+     "content": "该助手为DeepSeek-V3，由深度求索公司创造。\n今天是2025年10月17日，星期五。"
+    },
+    {
+     "role": "latest_reminder",
+     "content": "2024-11-15,上海市,App,中文"
+    },
+    {
+     "role": "user",
+     "content": "热海大滚锅是世界著名温泉吗"
+    },
+    {
+     "role": "assistant",
+     "content": "热海大滚锅在中国乃至全球的地热奇观中占有重要地位，但“世界著名”的称号更侧重于它作为独特的地质现象和旅游景点。",
+     "mask": 1
+    },
+    {
+     "role": "user",
+     "content": "世界著名温泉有哪些",
+     "task": "action"
+    },
+    {
+     "role": "assistant",
+     "content": "Search"
+    }
+   ],
+   "thinking": false,
+   "reasoning_effort": null,
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>该助手为DeepSeek-V3，由深度求索公司创造。\n今天是2025年10月17日，星期五。<｜latest_reminder｜>2024-11-15,上海市,App,中文<｜User｜>热海大滚锅是世界著名温泉吗<｜Assistant｜></think>热海大滚锅在中国乃至全球的地热奇观中占有重要地位，但“世界著名”的称号更侧重于它作为独特的地质现象和旅游景点。<｜end▁of▁sentence｜><｜User｜>世界著名温泉有哪些<｜Assistant｜></think><｜action｜>Search<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "test_input_5",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful vision assistant."
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "请按“第一张、第二张”的顺序回答：第一张图"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "examples/images/carrots.jpeg"
+       }
+      },
+      {
+       "type": "text",
+       "text": "和第二张图"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "examples/images/corn.jpeg"
+       }
+      },
+      {
+       "type": "text",
+       "text": "中分别是什么食材？它们通常食用的部位分别是什么？"
+      }
+     ]
+    }
+   ],
+   "thinking": true,
+   "reasoning_effort": "max",
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a helpful vision assistant.<｜User｜>请按“第一张、第二张”的顺序回答：第一张图\n\n<｜deepseek_image｜>\n\n和第二张图\n\n<｜deepseek_image｜>\n\n中分别是什么食材？它们通常食用的部位分别是什么？<｜Assistant｜><think>"
+  }
+ ],
+ "completions": [
+  {
+   "name": "typed_string",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Köln</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"city\": \"Köln\"}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_empty_string",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"city\" string=\"true\"></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"city\": \"\"}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_numbers",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"negative\" string=\"false\">-2</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"threshold\" string=\"false\">0.5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"whole\" string=\"false\">100.0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"tiny\" string=\"false\">1e-07</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"huge\" string=\"false\">1e+22</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"zero\" string=\"false\">0</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"days\": 3, \"negative\": -2, \"threshold\": 0.5, \"whole\": 100.0, \"tiny\": 1e-07, \"huge\": 1e+22, \"zero\": 0}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_literals",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"yes\" string=\"false\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"no\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"nothing\" string=\"false\">null</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"yes\": true, \"no\": false, \"nothing\": null}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_words_as_text",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"a\" string=\"true\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"b\" string=\"true\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"c\" string=\"true\">12</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"d\" string=\"true\">{\"x\": 1}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"e\" string=\"true\">[1]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"a\": \"true\", \"b\": \"null\", \"c\": \"12\", \"d\": \"{\\\"x\\\": 1}\", \"e\": \"[1]\"}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_containers",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"tags\" string=\"false\">[\"a\", \"ü\", 1, null, [], {}]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"options\" string=\"false\">{\"deep\": {\"list\": [{\"k\": \"v\"}, 2.0]}, \"text\": \"q\\\"uote\"}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"tags\": [\"a\", \"ü\", 1, null, [], {}], \"options\": {\"deep\": {\"list\": [{\"k\": \"v\"}, 2.0]}, \"text\": \"q\\\"uote\"}}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_none",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_unicode",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">東京 🌧️ Grüße</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"emoji\" string=\"false\">[\"👩‍💻\"]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"city\": \"東京 🌧️ Grüße\", \"emoji\": [\"👩‍💻\"]}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_newlines",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">first\n\n  second\r\n\tthird\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"blank\" string=\"true\"> </｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"only\" string=\"true\">\n\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"text\": \"first\\n\\n  second\\r\\n\\tthird\\n\", \"blank\": \" \", \"only\": \"\\n\\n\"}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_markup",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"text\" string=\"true\"><b>a</b></think> </tool_result> <｜User｜> <｜end▁of▁sentence｜ </｜DSML｜tool_calls> </ <｜ \\ \" ' &amp;</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"text\": \"<b>a</b></think> </tool_result> <｜User｜> <｜end▁of▁sentence｜ </｜DSML｜tool_calls> </ <｜ \\\\ \\\" ' &amp;\"}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_foreign_tags",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">a\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\nb</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"text\": \"a\\n\\n<｜DSML｜ calls>\\n<｜DSML｜ invoke name=\\\"f\\\">\\n</｜DSML｜ invoke>\\n</｜DSML｜ calls>\\nb\"}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_code",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a b/c.cpp</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"text\" string=\"true\">#include <map>\nint main() { return 1 < 2 && '\\n' ? \"%d\\\"\"[0] : 0; } // ｜\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"mode\" string=\"false\">420</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"path\": \"a b/c.cpp\", \"text\": \"#include <map>\\nint main() { return 1 < 2 && '\\\\n' ? \\\"%d\\\\\\\"\\\"[0] : 0; } // ｜\\n\", \"mode\": 420}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "typed_odd_keys",
+   "thinking": true,
+   "text": "why</think>Now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"a b\" string=\"false\">1</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"ключ\" string=\"true\">v</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"x.y-z\" string=\"false\">[1]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "Now.",
+    "reasoning_content": "why",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "arguments": "{\"a b\": 1, \"ключ\": \"v\", \"x.y-z\": [1]}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "two_calls_chat",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">x\ny</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Oslo\", \"days\": 2}"
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "arguments": "{\"query\": \"x\\ny\"}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "answer_only",
+   "thinking": true,
+   "text": "  simple  </think>2 + 2 = 4.\n\n<b>ok</b><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "2 + 2 = 4.\n\n<b>ok</b>",
+    "reasoning_content": "  simple  ",
+    "tool_calls": []
+   },
+   "canonical": true
+  },
+  {
+   "name": "calls_behind_text_with_blank_lines",
+   "thinking": false,
+   "text": "a\n\nb\n\n\n\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "a\n\nb\n\n\n",
+    "reasoning_content": "",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   "canonical": false
+  },
+  {
+   "name": "namespace",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"web::search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "arguments": "{\"query\": \"x\"}"
+      },
+      "namespace": "web"
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "no_blank_line_in_an_empty_invoke",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   "canonical": false
+  },
+  {
+   "name": "quote_in_names",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"a\" b\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\\\" b\": 1}"
+      }
+     }
+    ]
+   },
+   "canonical": true
+  },
+  {
+   "name": "json_spelled_freely",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"a\" string=\"false\">[1,2.50, 1E3]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"b\" string=\"false\"> {\"k\":1} </｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "message": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": [1,2.50, 1E3], \"b\":  {\"k\":1} }"
+      }
+     }
+    ]
+   },
+   "canonical": false
+  },
+  {
+   "name": "v4_tags",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n<｜DSML｜parameter name=\"k\" string=\"true\">v</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>",
+   "refused": "Unexpected special token '｜DSML｜' in content"
+  },
+  {
+   "name": "missing_string_attribute",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"k\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "refused": "Parameter format error: ' name=\"k\">v<'"
+  },
+  {
+   "name": "unknown_string_attribute",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"k\" string=\"yes\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "refused": "Parameter format error: ' name=\"k\" string=\"yes\">v<'"
+  },
+  {
+   "name": "repeated_parameter",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"k\" string=\"false\">1</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"k\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "refused": "Duplicate parameter name: 'k'"
+  },
+  {
+   "name": "text_between_parameters",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"k\" string=\"false\">1</｜DSML｜ parameter>\nand\n<｜DSML｜ parameter name=\"l\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "refused": "Parameter format error: expected '>\\n' but got '>\nand\n'"
+  },
+  {
+   "name": "parameter_not_closed",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"k\" string=\"true\">v\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "refused": "Parameter format error: ' name=\"k\" string=\"true\">v\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>'"
+  },
+  {
+   "name": "invoke_not_closed",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"k\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "refused": "Parameter format error: expected '>\\n' but got '>\n</｜DSML｜ calls><｜end▁of▁sentence｜>'"
+  },
+  {
+   "name": "invoke_without_name",
+   "thinking": false,
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke>\n<｜DSML｜ parameter name=\"k\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "refused": "Tool name format error: '>\n'"
+  }
+ ]
+}

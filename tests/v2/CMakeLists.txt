@@ -11372,6 +11372,34 @@ add_v2_test(V2_Integration_DeepSeekV4ChatProtocol
     LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV4;ChatTemplate;ToolCalling;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ChatProtocol)
+# The same for DeepSeek-V4.1, whose authority is the encoding.py of the model repository.
+set(DSV41_CHAT_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV41ChatGolden.generated.h")
+add_custom_command(OUTPUT "${DSV41_CHAT_GOLDEN_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DJINJA_INPUT=${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/fixtures/deepseek_v41_chat_encoding_golden.json
+        -DHEADER_OUTPUT=${DSV41_CHAT_GOLDEN_HEADER}
+        -DNAMESPACE=llaminar2::test::dsv41
+        -DSYMBOL=kChatEncodingGolden
+        -DSOURCE_URL=scripts/deepseek41/make_chat_encoding_golden.py
+        -DLICENSE=MIT
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    DEPENDS unit/utils/fixtures/deepseek_v41_chat_encoding_golden.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    VERBATIM)
+add_executable(v2_test_deepseek41_chat_encoding unit/utils/Test__DeepSeekV41ChatEncoding.cpp "${DSV41_CHAT_GOLDEN_HEADER}")
+target_include_directories(v2_test_deepseek41_chat_encoding PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+target_link_libraries(v2_test_deepseek41_chat_encoding llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41ChatEncoding
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_chat_encoding>
+    LABELS "V2;Unit;DeepSeekV41;ChatTemplate;ToolCalling;TextProcessing"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_DeepSeekV41ChatProtocol
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_chat_encoding>
+    LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV41;ChatTemplate;ToolCalling;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41ChatProtocol)
 add_v2_test(V2_Integration_DeepSeekV4ToolSectionInsideReasoning
     COMMAND $<TARGET_FILE:v2_test_chat_completion_handler>
         --gtest_filter=Test__ChatCompletionHandler.DeepSeekV4ToolSectionInsideReasoningIsExecutable

@@ -25,8 +25,7 @@ public:
     /** @brief The last mixer already published the head's read weights, so only the norm feeds the vocabulary head. */
     std::vector<const char *> terminalInputWeightNames() const override { return {"output_norm.weight"}; }
 
-    /** @brief V4.1 spells its DSML block "<｜DSML｜ calls>"; no parser for it exists yet. */
-    ToolCallFormat getToolCallFormat() const override { return ToolCallFormat::NONE; }
+    ToolCallFormat getToolCallFormat() const override { return ToolCallFormat::DEEPSEEK_V41_DSML; }
 
     GraphSchema createSchema() const override
     {

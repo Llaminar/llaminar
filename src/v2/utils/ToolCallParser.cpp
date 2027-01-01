@@ -793,10 +793,13 @@ namespace llaminar2
     }
 
     // =========================================================================
-    // DeepSeek-V4 DSML parser
+    // DeepSeek DSML parser
     // =========================================================================
     //
-    // Grammar (vLLM vllm/parser/deepseek_v4.py, the production comparison
+    // V4 and V4.1 share one state machine; a DsmlDialect holds the spelling of the tags and how strictly an
+    // invoke is read. The model schema selects the dialect, never the text.
+    //
+    // V4 grammar (vLLM vllm/parser/deepseek_v4.py, the production comparison
     // target; reasoning is split before this parser):
     //
     //   [content]\n\n<｜DSML｜tool_calls>
@@ -822,36 +825,120 @@ namespace llaminar2
     // - A tool call ends the turn: text between/after invokes is dropped.
     // - Fail closed: a section without one complete invoke stays content, and
     //   an incomplete trailing invoke becomes content after the complete calls.
+    //
+    // V4.1 grammar (encoding/encoding.py of the model repository, parse_tool_calls): a space precedes every
+    // tag name, "<｜DSML｜ calls>", "<｜DSML｜ invoke name=..>", "<｜DSML｜ parameter name=.. string=..>".
+    //
+    // - The section opens at "\n\n<｜DSML｜ calls>". Only as the first bytes of an answer it may come without the
+    //   blank line, because the reasoning splitter removes blank text behind "</think>". Anywhere else, for
+    //   example in a code fence, the tags are text that the model quotes.
+    // - Parameters are read one after the other, so a value may contain every tag but the one that closes it.
+    // - A missing string attribute, a repeated name, text between parameters, a value that is not JSON where
+    //   string="false" says so, and a missing close tag reject the invoke, as the official parser does.
+    // - Arguments keep the spelling of the model's JSON values. Blank text between tags is free.
+    // - The section ends at "</｜DSML｜ calls>"; nothing behind it is a call.
+    // - "space::name" calls the function of a tool that was declared with a namespace.
 
     namespace
     {
         const std::string kDsml = "｜DSML｜";
-        const std::string kDsmlInvokePrefix = "<" + kDsml + "invoke name=\"";
-        const std::string kDsmlInvokeEnd = "</" + kDsml + "invoke>";
-        const std::string kDsmlToolEnd = "</" + kDsml + "tool_calls>";
-        const std::string kDsmlParamStart = "<" + kDsml + "parameter";
-        const std::string kDsmlParamClose = "</" + kDsml + "parameter>";
-        /** @brief Section openers; the separator-owning spellings start earlier and so win ties. */
-        const std::array<std::string, 8> kDsmlOpeners = {
-            "\n\n<" + kDsml + "tool_calls>", "\n\n<" + kDsml + "toolcalls>", "\n\n<" + kDsml + "tool>",
-            "\n\n" + kDsmlInvokePrefix,
-            "<" + kDsml + "tool_calls>", "<" + kDsml + "toolcalls>", "<" + kDsml + "tool>", kDsmlInvokePrefix};
 
-        size_t findDsmlSection(const std::string &text)
+        /** @brief How an invoke is read. */
+        enum class DsmlGrammar
+        {
+            Tolerant, ///< V4: the variants that vLLM accepts from production output.
+            Official  ///< V4.1: what the official parser accepts.
+        };
+
+        /** @brief Immutable spelling of the DSML tags of one model family. */
+        struct DsmlDialect
+        {
+            DsmlGrammar grammar;
+            std::string invoke_start;  ///< Up to the tag name.
+            std::string invoke_prefix; ///< Up to the function name.
+            std::string invoke_end, section_end, param_start, param_close;
+            std::vector<std::string> openers;         ///< Section openers; those with the separator start earlier and so win ties.
+            std::vector<std::string> leading_openers; ///< Openers that count as the first bytes of an answer only.
+            std::vector<std::string> reasoning_exits; ///< Openers that end an unclosed reasoning.
+        };
+
+        DsmlDialect dsmlDialect(DsmlGrammar grammar, const std::string &section, const std::string &invoke, const std::string &parameter)
+        {
+            return {.grammar = grammar,
+                    .invoke_start = "<" + kDsml + invoke,
+                    .invoke_prefix = "<" + kDsml + invoke + " name=\"",
+                    .invoke_end = "</" + kDsml + invoke + ">",
+                    .section_end = "</" + kDsml + section + ">",
+                    .param_start = "<" + kDsml + parameter,
+                    .param_close = "</" + kDsml + parameter + ">",
+                    .openers = {}, .leading_openers = {}, .reasoning_exits = {}};
+        }
+
+        const DsmlDialect kDsmlV4 = [] {
+            auto d = dsmlDialect(DsmlGrammar::Tolerant, "tool_calls", "invoke", "parameter");
+            // vLLM's TOOL_START terminals: the canonical opener and the two misspellings observed in production.
+            // A bare invoke is not a reasoning exit there (it is only accepted from CONTENT).
+            d.reasoning_exits = {"<" + kDsml + "tool_calls>", "<" + kDsml + "toolcalls>", "<" + kDsml + "tool>"};
+            auto plain = d.reasoning_exits;
+            plain.push_back(d.invoke_prefix);
+            for (const auto &opener : plain) d.openers.push_back("\n\n" + opener);
+            d.openers.insert(d.openers.end(), plain.begin(), plain.end());
+            return d;
+        }();
+
+        const DsmlDialect kDsmlV41 = [] {
+            auto d = dsmlDialect(DsmlGrammar::Official, " calls", " invoke", " parameter");
+            d.openers = {"\n\n<" + kDsml + " calls>"};
+            d.leading_openers = {"<" + kDsml + " calls>"};
+            return d;
+        }();
+
+        /** @return The dialect of a DSML format, or null for every other format. */
+        const DsmlDialect *dsmlDialectOf(ToolCallFormat format)
+        {
+            return format == ToolCallFormat::DEEPSEEK_V4_DSML    ? &kDsmlV4
+                   : format == ToolCallFormat::DEEPSEEK_V41_DSML ? &kDsmlV41
+                                                                 : nullptr;
+        }
+
+        /** @param at_start Whether @p text begins with the first byte of the answer. */
+        size_t findDsmlSection(const DsmlDialect &dialect, const std::string &text, bool at_start)
         {
             size_t best = std::string::npos;
-            for (const auto &opener : kDsmlOpeners)
+            for (const auto &opener : dialect.openers)
                 best = std::min(best, text.find(opener));
+            if (at_start)
+                for (const auto &opener : dialect.leading_openers)
+                    if (text.starts_with(opener)) best = 0;
             return best;
         }
 
-        size_t dsmlPartialOpenerLength(const std::string &text)
+        size_t dsmlPartialOpenerLength(const DsmlDialect &dialect, const std::string &text, bool at_start)
         {
             size_t held = 0;
-            for (const auto &opener : kDsmlOpeners)
+            for (const auto &opener : dialect.openers)
                 held = std::max(held, partialMarkerSuffixLength(text, opener));
+            if (at_start)
+                for (const auto &opener : dialect.leading_openers)
+                    if (opener.starts_with(text)) held = text.size();
             return held;
         }
+
+        /** @brief One invoke at the front of a section. */
+        struct DsmlInvoke
+        {
+            enum class State
+            {
+                Incomplete, ///< More text may still complete it.
+                Complete,
+                Rejected ///< Its text is complete and no call.
+            };
+            State state = State::Incomplete;
+            size_t end = 0; ///< First byte behind it, unless incomplete.
+            std::string name, name_space;
+            std::string arguments; ///< JSON object text of a complete one.
+            std::string error;     ///< Why it is rejected, or what an incomplete one lacks when the grammar knows.
+        };
 
         bool isRegexSpace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
 
@@ -890,10 +977,10 @@ namespace llaminar2
         /** @brief Position of the next `<｜DSML｜parameter\s+name=` at or after @p from. */
         size_t findDsmlNextParamHead(const std::string &raw, size_t from)
         {
-            for (size_t p = raw.find(kDsmlParamStart, from); p != std::string::npos;
-                 p = raw.find(kDsmlParamStart, p + 1))
+            for (size_t p = raw.find(kDsmlV4.param_start, from); p != std::string::npos;
+                 p = raw.find(kDsmlV4.param_start, p + 1))
             {
-                size_t i = p + kDsmlParamStart.size();
+                size_t i = p + kDsmlV4.param_start.size();
                 const size_t ws = i;
                 while (i < raw.size() && isRegexSpace(raw[i])) ++i;
                 if (i > ws && raw.compare(i, 5, "name=") == 0) return p;
@@ -910,13 +997,13 @@ namespace llaminar2
         {
             nlohmann::ordered_json params = nlohmann::ordered_json::object();
             size_t pos = 0;
-            for (size_t p = raw.find(kDsmlParamStart, pos); p != std::string::npos; p = raw.find(kDsmlParamStart, pos))
+            for (size_t p = raw.find(kDsmlV4.param_start, pos); p != std::string::npos; p = raw.find(kDsmlV4.param_start, pos))
             {
                 std::string name;
                 std::optional<std::string> is_string;
-                const size_t value_start = matchDsmlParamHead(raw, p + kDsmlParamStart.size(), name, is_string);
+                const size_t value_start = matchDsmlParamHead(raw, p + kDsmlV4.param_start.size(), name, is_string);
                 if (value_start == std::string::npos) { pos = p + 1; continue; }
-                const size_t close = raw.find(kDsmlParamClose, value_start);
+                const size_t close = raw.find(kDsmlV4.param_close, value_start);
                 const size_t next = findDsmlNextParamHead(raw, value_start);
                 const size_t end = std::min(close, next);
                 if (end == std::string::npos) { pos = p + 1; continue; }
@@ -931,7 +1018,7 @@ namespace llaminar2
                     auto parsed = nlohmann::ordered_json::parse(value, nullptr, false);
                     params[name] = parsed.is_discarded() ? nlohmann::ordered_json(value) : std::move(parsed);
                 }
-                pos = end == close ? close + kDsmlParamClose.size() : next;
+                pos = end == close ? close + kDsmlV4.param_close.size() : next;
             }
             return params;
         }
@@ -968,20 +1055,126 @@ namespace llaminar2
             }
             return original;
         }
+
+        constexpr const char *kInexactInteger = "parameter value contains an integer outside exact 64-bit JSON range";
+
+        /** @brief Read the V4 invoke at @p start, which begins with its prefix. */
+        DsmlInvoke readTolerantInvoke(const std::string &text, size_t start, const json &tools)
+        {
+            const auto &d = kDsmlV4;
+            DsmlInvoke invoke;
+            const size_t name_start = start + d.invoke_prefix.size(), name_end = text.find("\">", name_start);
+            if (name_end == std::string::npos) return invoke;
+            const size_t a = text.find(d.invoke_end, name_end + 2), b = text.find(d.section_end, name_end + 2), args_end = std::min(a, b);
+            if (args_end == std::string::npos) return invoke;
+            invoke.end = args_end + (args_end == a ? d.invoke_end.size() : d.section_end.size());
+            invoke.name = text.substr(name_start, name_end - name_start);
+            if (const auto arguments = convertDsmlArguments(text.substr(name_end + 2, args_end - name_end - 2)))
+            {
+                invoke.state = DsmlInvoke::State::Complete;
+                invoke.arguments = unwrapDsmlWrapperArguments(*arguments, tools, invoke.name);
+                return invoke;
+            }
+            // Fail closed: an invoke whose typed value cannot be kept exactly is never executed.
+            invoke.state = DsmlInvoke::State::Rejected;
+            invoke.error = kInexactInteger;
+            return invoke;
+        }
+
+        /** @brief Read the V4.1 invoke at @p start, as parse_tool_calls of the official encoding does. */
+        DsmlInvoke readOfficialInvoke(const std::string &text, size_t start)
+        {
+            constexpr std::string_view kNameHead = " name=\"", kHeadEnd = "\">", kStringHead = "\" string=\"";
+            const auto &d = kDsmlV41;
+            const std::string_view all(text);
+            DsmlInvoke invoke;
+            const auto lacks = [&](std::string what) {
+                invoke.error = std::move(what);
+                return invoke;
+            };
+            // The text of a rejected invoke ends at the next tag that can end it, so this one waits for that tag.
+            const auto reject = [&](size_t from, std::string why) {
+                invoke.error = std::move(why);
+                const size_t own = text.find(d.invoke_end, from), section = text.find(d.section_end, from);
+                if (std::min(own, section) == std::string::npos) return invoke;
+                invoke.end = own < section ? own + d.invoke_end.size() : section;
+                invoke.state = DsmlInvoke::State::Rejected;
+                return invoke;
+            };
+
+            size_t at = std::min(text.find(d.param_start, start), text.find(d.invoke_end, start));
+            if (at == std::string::npos) return lacks("the invoke is not closed (missing '" + d.invoke_end + "')");
+            auto head = all.substr(start + d.invoke_start.size(), at - start - d.invoke_start.size());
+            while (!head.empty() && isRegexSpace(head.back())) head.remove_suffix(1);
+            if (!head.starts_with(kNameHead) || head.size() <= kNameHead.size() + kHeadEnd.size() || !head.ends_with(kHeadEnd))
+                return reject(at, "an invoke must start with '" + d.invoke_prefix + "function\">'");
+            invoke.name = head.substr(kNameHead.size(), head.size() - kNameHead.size() - kHeadEnd.size());
+            if (const size_t separator = invoke.name.find("::"); separator != std::string::npos)
+            {
+                invoke.name_space = invoke.name.substr(0, separator);
+                invoke.name.erase(0, separator + 2);
+                if (invoke.name.empty() || invoke.name.find("::") != std::string::npos) return reject(at, "a function name holds at most one namespace, as in 'space::name'");
+            }
+
+            std::string arguments = "{";
+            std::vector<std::string> names;
+            while (all.substr(at).starts_with(d.param_start))
+            {
+                const size_t close = text.find(d.param_close, at);
+                if (close == std::string::npos) return lacks("a parameter is not closed (missing '" + d.param_close + "')");
+                const auto body = all.substr(at + d.param_start.size(), close - at - d.param_start.size());
+                at = close + d.param_close.size();
+                size_t name_end = body.starts_with(kNameHead) ? body.find(kStringHead, kNameHead.size()) : std::string_view::npos, value = 0;
+                bool is_string = false;
+                for (; name_end != std::string_view::npos; name_end = body.find(kStringHead, name_end + 1))
+                {
+                    const auto flag = body.substr(name_end + kStringHead.size());
+                    is_string = flag.starts_with("true\">");
+                    if (!is_string && !flag.starts_with("false\">")) continue;
+                    value = name_end + kStringHead.size() + (is_string ? 6 : 7);
+                    break;
+                }
+                if (name_end == std::string_view::npos)
+                    return reject(at, "a parameter must start with '" + d.param_start + " name=\"key\" string=\"true\">' or string=\"false\"");
+                std::string name(body.substr(kNameHead.size(), name_end - kNameHead.size())), content(body.substr(value));
+                if (std::find(names.begin(), names.end(), name) != names.end()) return reject(at, "parameter '" + name + "' is given twice");
+                if (!is_string)
+                {
+                    if (hasOutOfRangeInteger(content)) return reject(at, kInexactInteger);
+                    if (!json::accept(content))
+                        return reject(at, "the value of parameter '" + name + "' is not valid JSON; string=\"false\" requires JSON, and text needs string=\"true\"");
+                }
+                arguments += (names.empty() ? "" : ", ") + pythonJsonDumps(name) + ": " + (is_string ? pythonJsonDumps(content) : content);
+                names.push_back(std::move(name));
+                while (at < text.size() && isRegexSpace(text[at])) ++at;
+                const auto rest = all.substr(at);
+                if (rest.starts_with(d.param_start) || rest.starts_with(d.invoke_end)) continue;
+                const std::string not_closed = "the invoke is not closed (missing '" + d.invoke_end + "')";
+                if (std::string_view(d.param_start).starts_with(rest) || std::string_view(d.invoke_end).starts_with(rest)) return lacks(not_closed);
+                return reject(at, rest.starts_with(d.section_end) ? not_closed : "there is text between the parameters of the invoke");
+            }
+            invoke.state = DsmlInvoke::State::Complete;
+            invoke.end = at + d.invoke_end.size();
+            invoke.arguments = arguments + "}";
+            return invoke;
+        }
     } // namespace
 
     std::vector<StreamingToolCallSplitter::Event>
-    StreamingToolCallSplitter::drainDeepSeekV4(bool terminal)
+    StreamingToolCallSplitter::drainDsml(bool terminal)
     {
+        const DsmlDialect &dialect = *dsmlDialectOf(format_);
+        const bool official = dialect.grammar == DsmlGrammar::Official;
         std::vector<Event> events;
         if (phase_ == Phase::Content)
         {
-            const size_t section = findDsmlSection(buffer_);
+            const size_t section = findDsmlSection(dialect, buffer_, dsml_at_start_);
             if (section == std::string::npos)
             {
-                const size_t held = terminal ? 0u : dsmlPartialOpenerLength(buffer_);
+                const size_t held = terminal ? 0u : dsmlPartialOpenerLength(dialect, buffer_, dsml_at_start_);
                 if (buffer_.size() > held)
                 {
+                    dsml_at_start_ = false;
                     events.push_back(Event::contentEvent(buffer_.substr(0, buffer_.size() - held)));
                     buffer_.erase(0, buffer_.size() - held);
                 }
@@ -1000,20 +1193,12 @@ namespace llaminar2
         // can still be returned verbatim. Emit each invoke once it closes.
         while (true)
         {
-            const size_t invoke = buffer_.find(kDsmlInvokePrefix, dsml_scan_);
-            size_t name_end = std::string::npos, args_end = std::string::npos, end_size = 0;
-            if (invoke != std::string::npos)
-            {
-                name_end = buffer_.find("\">", invoke + kDsmlInvokePrefix.size());
-                if (name_end != std::string::npos)
-                {
-                    const size_t a = buffer_.find(kDsmlInvokeEnd, name_end + 2);
-                    const size_t b = buffer_.find(kDsmlToolEnd, name_end + 2);
-                    args_end = std::min(a, b);
-                    if (args_end != std::string::npos) end_size = args_end == a ? kDsmlInvokeEnd.size() : kDsmlToolEnd.size();
-                }
-            }
-            if (args_end == std::string::npos)
+            size_t start = buffer_.find(official ? dialect.invoke_start : dialect.invoke_prefix, dsml_scan_);
+            if (official && buffer_.find(dialect.section_end, dsml_scan_) < start) start = std::string::npos;
+            const DsmlInvoke invoke = start == std::string::npos ? DsmlInvoke{}
+                                      : official                 ? readOfficialInvoke(buffer_, start)
+                                                                 : readTolerantInvoke(buffer_, start, tools_);
+            if (invoke.state == DsmlInvoke::State::Incomplete)
             {
                 if (terminal)
                 {
@@ -1021,7 +1206,7 @@ namespace llaminar2
                     // content exactly once (rejected invokes included);
                     // otherwise only rejected invokes and an incomplete tail.
                     std::string literal = !dsml_emitted_ ? buffer_
-                        : dsml_rejected_ + (invoke != std::string::npos ? buffer_.substr(invoke) : std::string{});
+                        : dsml_rejected_ + (start != std::string::npos ? buffer_.substr(start) : std::string{});
                     if (!literal.empty())
                     {
                         MalformedToolCallDiagnostic diag;
@@ -1033,7 +1218,8 @@ namespace llaminar2
                         }
                         else
                         {
-                            diag.error = "incomplete or malformed DSML tool-call section";
+                            diag.tool_name = invoke.name;
+                            diag.error = invoke.error.empty() ? "incomplete or malformed DSML tool-call section" : invoke.error;
                         }
                         events.push_back(Event::malformedToolCallEvent(
                             std::move(literal), std::move(diag)));
@@ -1045,36 +1231,29 @@ namespace llaminar2
                 }
                 return events;
             }
-            const auto arguments = convertDsmlArguments(buffer_.substr(name_end + 2, args_end - name_end - 2));
-            if (!arguments)
+            dsml_scan_ = invoke.end;
+            if (invoke.state == DsmlInvoke::State::Rejected)
             {
-                // Fail closed: an invoke whose typed value cannot be kept
-                // exactly is never executed. Its literal text is published once,
-                // when the section outcome is known (flush below).
-                const std::string raw_invoke = buffer_.substr(invoke, args_end + end_size - invoke);
-                const std::string invoke_name = buffer_.substr(
-                    invoke + kDsmlInvokePrefix.size(), name_end - invoke - kDsmlInvokePrefix.size());
+                // Its literal text is published once, when the section outcome is known (flush above).
+                const std::string raw_invoke = buffer_.substr(start, invoke.end - start);
                 dsml_rejected_ += raw_invoke;
-                dsml_rejected_diags_.push_back(MalformedToolCallDiagnostic{
-                    raw_invoke, invoke_name,
-                    "parameter value contains an integer outside exact 64-bit JSON range"});
-                dsml_scan_ = args_end + end_size;
+                dsml_rejected_diags_.push_back(MalformedToolCallDiagnostic{raw_invoke, invoke.name, invoke.error});
                 continue;
             }
             ToolCall call;
             call.id = generateToolCallId();
-            call.name = buffer_.substr(invoke + kDsmlInvokePrefix.size(), name_end - invoke - kDsmlInvokePrefix.size());
-            call.arguments = unwrapDsmlWrapperArguments(*arguments, tools_, call.name);
+            call.name = invoke.name;
+            call.name_space = invoke.name_space;
+            call.arguments = invoke.arguments;
             events.push_back(Event::toolCallEvent(std::move(call)));
             dsml_emitted_ = true;
-            dsml_scan_ = args_end + end_size;
         }
     }
 
     /** @brief Batch DSML parse through the exact streaming state machine. */
-    static ToolCallParseResult parseDeepSeekV4Dsml(const std::string &text, const json &tools)
+    static ToolCallParseResult parseDsml(const std::string &text, ToolCallFormat format, const json &tools)
     {
-        StreamingToolCallSplitter splitter(ToolCallFormat::DEEPSEEK_V4_DSML, tools);
+        StreamingToolCallSplitter splitter(format, tools);
         ToolCallParseResult result;
         auto fold = [&](std::vector<StreamingToolCallSplitter::Event> events) {
             for (auto &event : events)
@@ -1411,7 +1590,8 @@ namespace llaminar2
             return parseQwen3Xml(text, tools);
 
         case ToolCallFormat::DEEPSEEK_V4_DSML:
-            return parseDeepSeekV4Dsml(text, tools);
+        case ToolCallFormat::DEEPSEEK_V41_DSML:
+            return parseDsml(text, format, tools);
 
         case ToolCallFormat::MISTRAL_V15:
             return parseMistralV15(text, tools);
@@ -1447,7 +1627,8 @@ namespace llaminar2
             return text.find("<|python_tag|>") != std::string::npos;
 
         case ToolCallFormat::DEEPSEEK_V4_DSML:
-            return text.find(kDsmlInvokePrefix) != std::string::npos;
+        case ToolCallFormat::DEEPSEEK_V41_DSML:
+            return text.find(dsmlDialectOf(format)->invoke_prefix) != std::string::npos;
 
         case ToolCallFormat::MISTRAL_NEMO:
         case ToolCallFormat::MISTRAL_V15:
@@ -1527,8 +1708,8 @@ namespace llaminar2
     std::vector<StreamingToolCallSplitter::Event>
     StreamingToolCallSplitter::drain(bool terminal)
     {
-        if (format_ == ToolCallFormat::DEEPSEEK_V4_DSML)
-            return drainDeepSeekV4(terminal);
+        if (dsmlDialectOf(format_))
+            return drainDsml(terminal);
         if (format_ == ToolCallFormat::MISTRAL_V15)
             return drainMistralV15(terminal);
         std::vector<Event> events;
@@ -1633,11 +1814,8 @@ namespace llaminar2
     {
         if (format == ToolCallFormat::MISTRAL_V15)
             return {"[TOOL_CALLS]"};
-        if (format != ToolCallFormat::DEEPSEEK_V4_DSML) return {};
-        // vLLM's TOOL_START terminals: the canonical opener and the two
-        // misspellings observed in production. A bare invoke is not a reasoning
-        // exit there (it is only accepted from CONTENT).
-        return {"<" + kDsml + "tool_calls>", "<" + kDsml + "toolcalls>", "<" + kDsml + "tool>"};
+        const auto *dialect = dsmlDialectOf(format);
+        return dialect ? dialect->reasoning_exits : std::vector<std::string>{};
     }
 
     std::string generateToolCallId()
@@ -1698,10 +1876,12 @@ namespace llaminar2
 
     nlohmann::json toolCallToJson(const ToolCall &tc)
     {
-        return {
+        nlohmann::json call = {
             {"id", tc.id},
             {"type", "function"},
             {"function", {{"name", tc.name}, {"arguments", tc.arguments}}}};
+        if (!tc.name_space.empty()) call["namespace"] = tc.name_space;
+        return call;
     }
 
 } // namespace llaminar2
