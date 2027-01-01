@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -85,6 +86,19 @@ namespace llaminar2
      * @return System observation, or an invalid zero observation.
      */
     [[nodiscard]] HostMemoryCapacityObservation observeSystemMemoryCapacity();
+
+    /**
+     * @brief Bytes that the processes of one memory control group can still allocate.
+     * @param limit Text of `memory.max` (v2) or `memory.limit_in_bytes` (v1).
+     * @param usage Text of `memory.current` or `memory.usage_in_bytes`.
+     * @param stat Text of `memory.stat`. Its file cache, also that of child groups, is reclaimed before the limit is reached.
+     * @return Limit minus the use that cannot be reclaimed, or nothing without a limit or without readable counters.
+     */
+    [[nodiscard]] std::optional<std::size_t> parseMemoryGroupAvailable(
+        std::string_view limit, std::string_view usage, std::string_view stat);
+
+    /** @return The same for the group of this process, where the control-group files are mounted. */
+    [[nodiscard]] std::optional<std::size_t> observeMemoryGroupAvailable();
 
     /**
      * @brief Allocatable bytes of an integrated accelerator's shared host pool.

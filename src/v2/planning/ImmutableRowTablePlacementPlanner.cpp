@@ -70,6 +70,49 @@ void validateContribution(const PhysicalMemoryPlan &plan, ImmutableRowStorage st
         }
     }
 }
+/**
+ * @brief Cut a table in RAM so that the home node and the nodes that lend memory keep the same number of free bytes.
+ * @param base Complete plan of every rank without the table.
+ * @param bytes Whole pages of the table.
+ * @return The home placement with its lent parts, or nothing when all nodes together have no room.
+ */
+std::optional<ImmutableRowTableHostPlacement> spreadOverNodes(const ImmutableRowTablePlacementInput &input, const PhysicalMemoryPlan &base, std::size_t bytes)
+{
+    const auto page = ImmutableRowTable::physicalBytesForNativeExtent(1, ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM));
+    struct Node { int rank, node; std::size_t free; };
+    const auto pages = [&](PhysicalMemoryAllocatorIdentity owner) {
+        const auto *bom = base.find(owner);
+        return bom && bom->fits() ? bom->remainingBytes() / page : 0;
+    };
+    const auto home = input.hostPlacement().numaNode();
+    if (!home) return std::nullopt;
+    std::vector<Node> nodes{{input.host().world_rank, *home, pages(identity(input.host()))}};
+    for (const auto &peer : input.hostPeers()) nodes.push_back({peer.world_rank, peer.node, pages({peer.world_rank, DeviceId::cpu()})});
+    const auto need = bytes / page;
+    const auto taken = [&](std::size_t left) {
+        std::size_t sum = 0;
+        for (const auto &n : nodes) sum += n.free - std::min(n.free, left);
+        return sum;
+    };
+    if (taken(0) < need) return std::nullopt;
+    // The most free pages that every lending node can keep.
+    std::size_t low = 0, high = std::ranges::max(nodes, {}, &Node::free).free;
+    while (low < high)
+    {
+        const auto middle = low + (high - low + 1) / 2;
+        if (taken(middle) >= need) low = middle;
+        else high = middle - 1;
+    }
+    std::vector<ImmutableRowTableHostPlacement::LentPart> parts;
+    auto surplus = taken(low) - need;
+    for (std::size_t n = nodes.size(); n-- > 1;)
+    {
+        const auto share = nodes[n].free - std::min(nodes[n].free, low), less = std::min(surplus, share);
+        surplus -= less;
+        if (share > less) parts.insert(parts.begin(), {nodes[n].rank, nodes[n].node, (share - less) * page});
+    }
+    return input.hostPlacement().withLentParts(std::move(parts));
+}
 }
 ImmutableRowTablePlacementInput ImmutableRowTablePlacementInput::forConsumers(
     ImmutableRowTableExtent extent, PhysicalMemoryResource host, std::span<const PhysicalMemoryResource> consumers,
@@ -741,6 +784,23 @@ ImmutableRowTablePlacementSelection ImmutableRowTablePlacementPlanner::selectImp
             auto placement = std::shared_ptr<const ResolvedImmutableRowTablePlacement>(
                 new ResolvedImmutableRowTablePlacement(concrete, input.extent(), std::move(owners), consumers, input.hostPlacement()));
             return {std::move(placement), std::move(complete)};
+        }
+        if (storage == ImmutableRowStorage::RAM && !input.hostPeers().empty())
+        {
+            PhysicalMemoryPlanBuilder without_table(higher_priority);
+            for (const auto &bom : mode.resources()) without_table.add(bom);
+            const auto base = without_table.build();
+            const auto bytes = ImmutableRowTable::physicalBytesForNativeExtent(input.extent().nativeBytes(), concrete);
+            if (const auto spread = spreadOverNodes(input, base, bytes))
+            {
+                PhysicalMemoryPlanBuilder shared(base);
+                shared.add(input.host(), PhysicalMemoryOwner::ImmutableTableStorage, spread->homeBytes(bytes));
+                for (const auto &part : spread->lentParts())
+                    shared.add(base.find({part.world_rank, DeviceId::cpu()})->resource(), PhysicalMemoryOwner::ImmutableTableStorage, part.bytes);
+                auto placement = std::shared_ptr<const ResolvedImmutableRowTablePlacement>(
+                    new ResolvedImmutableRowTablePlacement(concrete, input.extent(), {identity(input.host())}, consumers, *spread));
+                return {std::move(placement), shared.build()};
+            }
         }
         if (requested.storage != ImmutableRowStoragePreference::Automatic)
             throw PhysicalMemoryCapacityExhausted("Explicit ngram storage cannot be admitted by the complete PMA plan: " + complete.summary());

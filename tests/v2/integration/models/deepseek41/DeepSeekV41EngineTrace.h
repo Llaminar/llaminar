@@ -40,6 +40,19 @@ class OrchestrationRunnerResolvedAdmissionTestAccess
 public:
     static IInferenceRunner &inference(IOrchestrationRunner &runner) { return *dynamic_cast<OrchestrationRunner &>(runner).runner_; }
     static std::shared_ptr<PhysicalMemoryAuthority> memory(IOrchestrationRunner &runner) { return dynamic_cast<OrchestrationRunner &>(runner).physicalMemoryAuthority(); }
+    /** @return Parts of the n-gram table that @p rank maps from the memory of other ranks, minus those that it lends. */
+    static std::ptrdiff_t borrowedTableBytes(IOrchestrationRunner &runner, int rank)
+    {
+        std::ptrdiff_t sum = 0;
+        if (const auto &admission = dynamic_cast<OrchestrationRunner &>(runner).moe_expert_overlay_memory_admission_)
+            for (const auto &placement : admission->ngram_table_placements)
+                for (const auto &part : placement->hostPlacement().lentParts())
+                {
+                    if (placement->worldRank() == rank) sum += static_cast<std::ptrdiff_t>(part.bytes);
+                    if (part.world_rank == rank) sum -= static_cast<std::ptrdiff_t>(part.bytes);
+                }
+        return sum;
+    }
     /** @brief Compute more prompt rows of the running request; the logits of the last one are read next. */
     static void rows(IOrchestrationRunner &runner, const std::int32_t *tokens, int count)
     {

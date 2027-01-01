@@ -1176,6 +1176,25 @@ namespace llaminar2
         }
     }
 
+    void ModelContext::lendImmutableRowTableStorage(const ResolvedImmutableRowTablePlacement &placement,
+        const std::shared_ptr<PhysicalMemoryAuthority> &authority)
+    {
+        if (!authority || placement.isFixedHeadShards()) return;
+        for (const auto &part : placement.hostPlacement().lentParts())
+        {
+            if (part.world_rank != authority->worldRank()) continue;
+            std::lock_guard lock(immutable_row_table_mutex_);
+            if (lent_row_table_storage_.valid())
+            {
+                if (lent_row_table_authority_ != authority || lent_row_table_storage_.bytes() != part.bytes)
+                    throw std::logic_error("The lent part of a row table cannot change while the model lives");
+                continue;
+            }
+            lent_row_table_storage_ = authority->claimNewAllocation(DeviceId::cpu(), PhysicalMemoryOwner::ImmutableTableStorage, part.bytes);
+            lent_row_table_authority_ = authority;
+        }
+    }
+
     void ModelContext::prepareImmutableRowTable(const ResolvedImmutableRowTablePlacement &placement,
         std::shared_ptr<PhysicalMemoryAuthority> authority,
         std::span<const ImmutableRowTableDevicePreparation> uploads,const TransferEngine &transfers)

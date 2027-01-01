@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model, with `--no-prefix-cache`. One card may leave routed experts to the CPUs of its own and of other ranks. Two cards of one rank compute the dense layers together and share the experts that they hold, also with CPUs beside them. No prefix archive or full-model run exists yet.**
+contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model, with `--no-prefix-cache`. One card may leave routed experts to the CPUs of its own and of other ranks. Two cards of one rank compute the dense layers together and share the experts that they hold, also with CPUs beside them. The complete model runs with 2 cards and 2 CPUs, agrees with the oracle and writes sensible text. No prefix archive exists yet.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -23,6 +23,8 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | First decode step, not tuned | H100 NVL, 10 layers and head: 4.7 ms at a few hundred tokens, 5.5 ms at 1,500. Reading the 6.2 GB of weights once takes 1.6 ms |
 | The place of an expert changes no byte | One card with `cpu:0`, `cpu:1` or both: tiny model with BF16, Q8_0 and acting SwiGLU limits, 1 or 3 of 6 experts on the card; real weights, first 10 layers, 200 or 20 of 384 on the card with both sockets. Logits equal the all-on-card run. Two cards with both CPUs, 383, 200 or 20 experts per layer on the cards: real weights, first 10 layers, same result. Layers with none or all of their experts on the cards beside other layers: tiny model only. Needs `--moe-residency-maintenance off` |
 | Two cards compute what one computes | Real weights, first 10 layers, all experts on the cards: every stage of 26 traced rows from the cards' own inputs within 6e-7 of FP64, no other route or shortlist entry. Everything but the partial sums has the same bytes on both cards, and another assignment of experts to cards gives the same logits. Seeded noise of 1e-7 in the engine moves the KL to the reference equally for one and two cards |
+| The complete model computes what the oracle computes | 38 rows behind prompts of 17, 2,700 and 2,880 tokens, 216 of 384 experts per layer on the cards, n-gram rows from the mapped file: top token equal in 35, mean KL of decoded rows 2e-3 to 6e-3. The largest KL, 0.17 in one row with a flat distribution, lies inside the spread of oracle runs with seeded noise of 1e-7. Five prompts were answered sensibly and ended by themselves |
+| Each rank holds what its plan says | First 10 layers, chunks of 2,048 and 512 rows, n-gram table mapped or spread over both nodes: at most 1.2 GiB above the plan per rank. The graphs of a card share the rows of their CPU tickets |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
@@ -67,7 +69,9 @@ hashes too**, so the sampled token never leaves it: one launch hashes the token 
 over the retained lookup lane of Qwen4 and keeps the token for later positions; a CPU worker copies the 48 rows, 13 KB; a second launch,
 before layer 1, waits for them. Layer 14 finds its rows on the card. These two launches are the one exception to device residency. The
 rows are decoded inside the pre grid. The token map (0.5 MB) is a constant of the card's arena. Prefill will gather a chunk ahead.
-RAM is the default. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
+RAM is the default. Beside the experts no node of the target host holds the table, so its end may lie on the nodes of other ranks: the plan cuts
+it so that all nodes keep the same free memory, each rank claims the part on its node, and the reading rank maps all parts as one range. The
+plan of all ranks of a host must also fit the memory limit of its control group. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
 explicit, separately measured mode, never entered automatically; the NFS volume is not a supported source for it.
 On this node the full 209 GB table would take the root file system that holds `/scratch` from 72% to about 86%.
 

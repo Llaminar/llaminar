@@ -111,6 +111,44 @@ TEST(DeepSeekV41EngramPlanning, AHostWithoutRoomIsRefusedInsteadOfMappingTheFile
     EXPECT_LT(tableBytes(selected.physical_plan), kGiB);
 }
 
+/** @brief Beside the experts of both CPUs no node holds the table, so it lies on both, and both keep the same free memory. */
+TEST(DeepSeekV41EngramPlanning, ATableTooLargeForOneNodeLiesOnSeveral)
+{
+    const auto profile = profileWithReleaseTable();
+    const auto config = participant(160 * kGiB, ram());
+    const PhysicalMemoryResource other{.world_rank = 1, .device = DeviceId::cpu(), .total_bytes = 252 * kGiB, .admission_available_bytes = 190 * kGiB};
+    const auto planWith = [&](std::size_t others) {
+        PhysicalMemoryPlanBuilder builder(MemoryPlanner::plan(profile, {config}).physicalPlan());
+        builder.add(other, PhysicalMemoryOwner::RoutedExpertWeights, others);
+        return builder.build();
+    };
+    auto asked = request(profile, config);
+    asked.input = ImmutableRowTablePlacementInput::forConsumers(asked.input.extent(), asked.input.host(), asked.input.consumers(), ImmutableRowTableHostPlacement::onNode(0));
+    asked.execution_provision = nullptr;
+    asked.contributions.ram = PhysicalMemoryPlanBuilder().build();
+    asked.contributions.mmap = PhysicalMemoryPlanBuilder().build();
+    const auto base = planWith(40 * kGiB);
+    const auto select = [&](const PhysicalMemoryPlan &plan, std::vector<ImmutableRowTablePlacementInput::HostPeer> peers) {
+        return ImmutableRowTablePlacementPlanner::select(asked.requested, asked.input.withHostPeers(std::move(peers)), plan, asked.contributions);
+    };
+    EXPECT_THROW((void)select(base, {}), PhysicalMemoryCapacityExhausted) << "no other node was offered";
+    const auto selected = select(base, {{.world_rank = 1, .node = 1}});
+    ASSERT_EQ(selected.placement->hostPlacement().lentParts().size(), 1u);
+    const auto lent = selected.placement->hostPlacement().lentParts().front();
+    EXPECT_EQ(lent.world_rank, 1);
+    EXPECT_EQ(lent.node, 1);
+    EXPECT_EQ(lent.bytes % 4096, 0u);
+    const auto *home = selected.physical_plan.find({0, DeviceId::cpu()}), *away = selected.physical_plan.find({1, DeviceId::cpu()});
+    EXPECT_EQ(away->bytes(PhysicalMemoryOwner::ImmutableTableStorage), lent.bytes);
+    EXPECT_GE(tableBytes(selected.physical_plan) + lent.bytes, kReleaseTableBytes);
+    EXPECT_LT(tableBytes(selected.physical_plan) + lent.bytes, kReleaseTableBytes + (std::size_t{1} << 20));
+    EXPECT_TRUE(selected.physical_plan.fits());
+    EXPECT_LE(std::max(home->remainingBytes(), away->remainingBytes()) - std::min(home->remainingBytes(), away->remainingBytes()), std::size_t{1} << 20);
+
+    EXPECT_THROW((void)select(planWith(160 * kGiB), {{.world_rank = 1, .node = 1}}), PhysicalMemoryCapacityExhausted) << "both nodes together are too small";
+    EXPECT_THROW((void)select(base, {{.world_rank = 2, .node = 1}}), PhysicalMemoryCapacityExhausted) << "a rank without a plan lends nothing";
+}
+
 TEST(DeepSeekV41EngramPlanning, AdmissionMessageKeepsTheTableAndRejectsAForeignOne)
 {
     const auto profile = profileWithReleaseTable();

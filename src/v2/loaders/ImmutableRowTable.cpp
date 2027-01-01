@@ -365,8 +365,12 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
     if (state.source.file_offset > state.identity.file_bytes ||
         state.counters.table_file_bytes > state.identity.file_bytes - state.source.file_offset)
         throw std::invalid_argument("immutable row table tensor exceeds source file extent");
+    if (policy.storage() != ImmutableRowStorage::RAM && !host_placement.lentParts().empty())
+        throw std::invalid_argument("Only a table in RAM can lie on several nodes");
+    // The ranks that lend memory hold the claims of their parts.
+    const auto home = host_placement.homeBytes(physical);
     state.lease = state.memory->claimNewAllocation(host_device,
-        PhysicalMemoryOwner::ImmutableTableStorage, physical);
+        PhysicalMemoryOwner::ImmutableTableStorage, home);
     if (policy.storage() == ImmutableRowStorage::MemoryMapped)
     {
         state.windows.resize(policy.windowCount());
@@ -397,10 +401,16 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
     // before any source read. Task policy deliberately leaves fresh pages
     // untouched: pread faults them under inherited Linux task/system policy.
     // CPU allocator ordinals never select physical memory placement.
-    if (const auto node = host_placement.numaNode(); node &&
-        !NUMAAllocator::instance().prepareExternalReceiveRangeOnNode(state.ram, physical, *node))
-        throw std::runtime_error("immutable row table RAM NUMA placement failed for node " +
-                                 std::to_string(*node));
+    auto *part = static_cast<std::byte *>(state.ram);
+    const auto place = [&](std::size_t bytes, int node)
+    {
+        if (!NUMAAllocator::instance().prepareExternalReceiveRangeOnNode(part, bytes, node))
+            throw std::runtime_error("immutable row table RAM NUMA placement failed for node " +
+                                     std::to_string(node));
+        part += bytes;
+    };
+    if (const auto node = host_placement.numaNode()) place(home, *node);
+    for (const auto &lent : host_placement.lentParts()) place(lent.bytes, lent.node);
     const auto readSpan = [&](std::size_t begin, std::size_t end)
     {
         std::size_t done = begin;

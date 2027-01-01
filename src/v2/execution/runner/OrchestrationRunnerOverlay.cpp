@@ -706,7 +706,18 @@ namespace llaminar2
                     if(!table_inputs.succeeded())
                         throw std::runtime_error(table_inputs.diagnostic("Final ngram local metadata admission"));
                     const auto table_result=capacity_phase({0,"overlay.final-ngram-admission"},[&] {
-                        const auto complete_requests=gatherOverlayImmutableTableRequests(*local_table_frame,overlay_world,profile);
+                        auto complete_requests=gatherOverlayImmutableTableRequests(*local_table_frame,overlay_world,profile);
+                        // No node of the target host holds the V4.1 table beside the experts of its CPU.
+                        if(profile.deepseek_v41)for(auto& request:complete_requests)
+                        {
+                            const auto& reader=cluster_inventory_.ranks.at(static_cast<std::size_t>(request.input.host().world_rank));
+                            std::vector<ImmutableRowTablePlacementInput::HostPeer> peers;
+                            for(const auto& rank:cluster_inventory_.ranks)
+                                if(rank.rank!=reader.rank && rank.node_id==reader.node_id && rank.cpu.numa_node>=0 && rank.cpu.numa_node!=reader.cpu.numa_node &&
+                                   std::none_of(peers.begin(),peers.end(),[&](const auto& peer){return peer.node==rank.cpu.numa_node;}))
+                                    peers.push_back({rank.rank,rank.cpu.numa_node});
+                            request.input=request.input.withHostPeers(std::move(peers));
+                        }
                         const auto shadow_req = selected_shadow_req.has_value()
                             ? *selected_shadow_req
                             : buildLMHeadShadowAdmissionRequest(profile,selected_local_capacity->device_inputs);
@@ -714,6 +725,19 @@ namespace llaminar2
                             shadow_req.eligible() ? std::optional<LMHeadShadowAdmissionRequest>(shadow_req) : std::nullopt);
                         if(admitted.size()!=1u)throw std::logic_error("Standalone overlay finalization lost its exact stage");
                         selected_capacity=std::move(admitted.front());
+                        // The nodes may have more free memory than the control group of these processes.
+                        if(const auto available=profile.deepseek_v41?observeMemoryGroupAvailable():std::nullopt)
+                        {
+                            std::size_t planned=0;
+                            for(const auto& bom:selected_capacity->physical_memory_admission->plan().resources())
+                                if(bom.resource().device.is_cpu() && cluster_inventory_.ranks.at(static_cast<std::size_t>(bom.resource().world_rank)).node_id==
+                                       cluster_inventory_.ranks.at(static_cast<std::size_t>(plan_.rank)).node_id)
+                                    planned+=bom.incrementalBytes();
+                            LOG_INFO("[MoEOverlayCapacity] The ranks of this host plan "<<planned<<" bytes of host memory; the memory control group still allows "<<*available);
+                            if(planned>*available)
+                                throw PhysicalMemoryCapacityExhausted("The ranks of this host plan "+std::to_string(planned)+
+                                    " bytes of host memory, and the memory control group still allows "+std::to_string(*available));
+                        }
                         return true;
                     });
                     if(!table_result.succeeded())

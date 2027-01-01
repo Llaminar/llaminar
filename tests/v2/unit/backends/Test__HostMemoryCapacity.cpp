@@ -30,6 +30,18 @@ namespace llaminar2::test
         constexpr std::size_t kKiB = 1024;
     }
 
+    /** @test The limit of a control group counts use that cannot be reclaimed, in both versions of the files. */
+    TEST(HostMemoryCapacity, MemoryGroupLimitIgnoresReclaimableFileCache)
+    {
+        constexpr auto v1 = "cache 500\ninactive_file 1\nactive_file 1\ntotal_cache 600\ntotal_shmem 200\ntotal_inactive_file 300\ntotal_active_file 100\n";
+        EXPECT_EQ(parseMemoryGroupAvailable("1000\n", "900\n", v1), 500u);
+        EXPECT_EQ(parseMemoryGroupAvailable("1000\n", "900\n", "anon 500\ninactive_file 250\nactive_file 50\n"), 400u);
+        EXPECT_EQ(parseMemoryGroupAvailable("1000\n", "1400\n", "inactive_file 100\nactive_file 0\n"), 0u);
+        EXPECT_FALSE(parseMemoryGroupAvailable("max\n", "900\n", v1));
+        EXPECT_FALSE(parseMemoryGroupAvailable("9223372036854771712\n", "900\n", v1)) << "version 1 without a limit";
+        EXPECT_FALSE(parseMemoryGroupAvailable("", "", ""));
+    }
+
     TEST(Test__HostMemoryCapacity, ParsesNumaGrammarWithoutDoubleChargingTmpfs)
     {
         const auto observation = parseLinuxHostMemoryInfo(

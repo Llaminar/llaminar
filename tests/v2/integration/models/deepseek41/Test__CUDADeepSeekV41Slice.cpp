@@ -49,8 +49,9 @@ std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, int c
 {
     const auto numa = NUMATopology::detectLocalNUMANode();
     if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
-    std::vector<std::string> arguments{"llaminar2", "-m", model, "-c", std::to_string(context), "--no-prefix-cache", "--ngram-storage", "mmap"};
+    std::vector<std::string> arguments{"llaminar2", "-m", model, "-c", std::to_string(context), "--no-prefix-cache"};
     const char *const placement = std::getenv("DEEPSEEK41_PLACEMENT");
+    if (!placement || std::string_view(placement).find("--ngram-storage") == std::string_view::npos) arguments.insert(arguments.end(), {"--ngram-storage", "mmap"});
     std::istringstream words(placement ? placement : "--device cuda:0");
     for (std::string word; words >> word;) arguments.push_back(word);
     std::vector<char *> argv;
@@ -332,6 +333,26 @@ std::size_t heldBytes()
         if (line.starts_with("RssAnon:") || line.starts_with("RssShmem:")) sum += (std::istringstream(line.substr(line.find(':') + 1)) >> kilobytes, kilobytes * 1024);
     return sum;
 }
+/** @return Anonymous bytes of this process on NUMA node @p node. */
+std::size_t anonymousBytesOn(int node)
+{
+    std::ifstream maps("/proc/self/numa_maps");
+    const std::string key = "N" + std::to_string(node) + "=";
+    std::size_t sum = 0;
+    for (std::string line; std::getline(maps, line);)
+    {
+        if (line.find(" anon=") == std::string::npos) continue;
+        std::istringstream words(line);
+        std::size_t pages = 0, kilobytes = 4;
+        for (std::string word; words >> word;)
+        {
+            if (word.starts_with(key)) pages = std::stoull(word.substr(key.size()));
+            if (word.starts_with("kernelpagesize_kB=")) kilobytes = std::stoull(word.substr(18));
+        }
+        sum += pages * kilobytes * 1024;
+    }
+    return sum;
+}
 /** @brief Every rank holds the host memory that the plan has for it, after the largest chunk and a decode step. */
 TEST(CUDADeepSeekV41Slice, HoldsThePlannedHostMemory)
 {
@@ -348,12 +369,17 @@ TEST(CUDADeepSeekV41Slice, HoldsThePlannedHostMemory)
         feed(*runner, 1);
         (void)logitsOf(*runner, work.vocab);
     }
-    const auto held = heldBytes() - before;
+    // The reader of the n-gram table maps also the parts that other ranks pay for.
+    const auto borrowed = Access::borrowedTableBytes(*runner, memory->worldRank());
+    const auto held = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(heldBytes() - before) - std::max<std::ptrdiff_t>(borrowed, 0));
     const auto *const plan = memory->admission()->plan().find({memory->worldRank(), DeviceId::cpu()});
     ASSERT_NE(plan, nullptr);
-    std::cout << "rank " << memory->worldRank() << " planned " << plan->totalBytes() / 1048576 << " MiB of host memory and holds " << held / 1048576 << " MiB" << std::endl;
+    const auto lent = static_cast<std::size_t>(std::max<std::ptrdiff_t>(-borrowed, 0)), planned = plan->totalBytes() - lent;
+    std::cout << "rank " << memory->worldRank() << " borrows " << borrowed / 1048576 << " MiB of the table, has " << anonymousBytesOn(0) / 1048576 << " and " << anonymousBytesOn(1) / 1048576
+              << " MiB on nodes 0 and 1, planned " << planned / 1048576 << " MiB of host memory and holds " << held / 1048576 << " MiB" << std::endl;
     // Code, allocator slack and the runtimes of the driver and of MPI are no part of the plan.
-    EXPECT_LE(held, plan->totalBytes() + (std::size_t{3} << 29));
+    EXPECT_LE(held, planned + (std::size_t{3} << 29));
+    if (borrowed > 0) EXPECT_GE(anonymousBytesOn(1), static_cast<std::size_t>(borrowed)) << "the borrowed part is not on the other node";
     if (root) runner->shutdownMPIWorkers();
 }
 

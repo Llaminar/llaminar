@@ -2970,6 +2970,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             }
             weight_manager->installPhysicalMemoryAuthority(
                 physical_memory_authority_);
+            if (moe_expert_overlay_memory_admission_)
+                for (const auto &placement : moe_expert_overlay_memory_admission_->ngram_table_placements)
+                    model_ctx_->lendImmutableRowTableStorage(*placement, physical_memory_authority_);
             // Ngram storage is selected in the final immutable plan. Materialization
             // occurs at each participant factory after its ordinary upload drains;
             // publishing PMA must not consume that lower-priority allocation early.

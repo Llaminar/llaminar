@@ -1493,8 +1493,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 }
                 else if (placement.isFixedHeadShards())
                     native_table_bytes=placement.fixedHeadSourceRangeFor(allocator).nativeBytes();
-                else native_table_bytes = native_ngram_lookup ? placement.extent().nativeBytes() :
-                    ImmutableRowTable::physicalBytesForNativeExtent(placement.extent().nativeBytes(), placement.storagePolicy());
+                else native_table_bytes = native_ngram_lookup ? placement.extent().nativeBytes() : placement.hostPlacement().homeBytes(
+                    ImmutableRowTable::physicalBytesForNativeExtent(placement.extent().nativeBytes(), placement.storagePolicy()));
             }
         }
         else if(gpu_adaptive && ownsNgramLookup(profile,cfg))
