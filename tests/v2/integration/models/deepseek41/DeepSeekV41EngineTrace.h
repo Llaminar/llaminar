@@ -101,8 +101,35 @@ struct DeviceGraphOrchestratorModelStateTestAccess
         auto &tensor = dynamic_cast<TensorBase &>(*of(runner).arena_->getTensor(BufferId::DSV41_CHUNK_WORDS));
         std::vector<std::int32_t> words(tensor.numel());
         check(cudaMemcpy(words.data(), tensor.gpu_data_ptr(), words.size() * 4, cudaMemcpyDeviceToHost));
-        words.erase(words.begin(), words.begin() + DeepSeekV41ChunkWords::kBlocks);
-        return words;
+        return {words.begin() + DeepSeekV41ChunkWords::kBlocks, words.begin() + DeepSeekV41ChunkWords::kWords};
+    }
+    struct GridRecords
+    {
+        std::vector<std::array<std::uint64_t, deepseek41::GridTimes::kWords>> times; ///< deepseek41::GridTimes in the order of the grids.
+        std::vector<std::uint32_t> routes;                                         ///< [decode or prefill, layers, experts].
+    };
+    /** @brief Take what the grids of a card recorded under LLAMINAR_DEEPSEEK41_GRID_RECORDS, and clear it. Empty for a card that does not exist. */
+    static GridRecords takeGridRecords(IOrchestrationRunner &runner, int card, std::size_t experts)
+    {
+        auto &inference = OrchestrationRunnerResolvedAdmissionTestAccess::inference(runner);
+        auto *const rank = dynamic_cast<RankOrchestrator *>(&inference);
+        if (!rank && card) return {};
+        auto &owner = rank ? dynamic_cast<DeviceGraphOrchestrator &>(*rank->deviceRunner(card)) : of(runner);
+        auto &tensor = dynamic_cast<TensorBase &>(*owner.arena_->getTensor(BufferId::DSV41_CHUNK_WORDS));
+        auto *const device = static_cast<std::int32_t *>(tensor.gpu_data_ptr()) + DeepSeekV41ChunkWords::kWords;
+        const auto bytes = (tensor.numel() - DeepSeekV41ChunkWords::kWords) * 4;
+        std::size_t layers = 1;
+        while (DeepSeekV41ChunkWords::rootWords(layers, experts) < tensor.numel()) ++layers;
+        if (tensor.numel() != DeepSeekV41ChunkWords::rootWords(layers, experts)) throw std::logic_error("the records have another geometry");
+        GridRecords records;
+        records.times.resize(2 * layers + 1);
+        records.routes.resize(2 * layers * experts);
+        const auto times = records.times.size() * sizeof(records.times[0]);
+        check(cudaMemcpy(records.times.data(), device, times, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(records.routes.data(), reinterpret_cast<std::byte *>(device) + times, records.routes.size() * 4, cudaMemcpyDeviceToHost));
+        const std::vector<std::uint8_t> zero(bytes);
+        check(cudaMemcpy(device, zero.data(), bytes, cudaMemcpyHostToDevice));
+        return records;
     }
     /** @brief Put a state into the running request of a GPU runner; the next row continues behind it. */
     static void put(IOrchestrationRunner &runner, const DeepSeekV41RequestState &state)

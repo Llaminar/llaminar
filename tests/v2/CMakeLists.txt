@@ -11663,6 +11663,12 @@ if(HAVE_CUDA)
     if(TEST V2_Integration_CUDA_DeepSeekV41PlacementGraphs)
         set_tests_properties(V2_Integration_CUDA_DeepSeekV41PlacementGraphs PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
     endif()
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41GridRecords
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=CUDADeepSeekV41GridRecords.*
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;CPU;DeepSeekV41;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41GridRecords)
     # The other rank fails or is killed in the middle of a request. Every rank then ends with an error, so the exit code says nothing.
     foreach(how Failed Killed)
         set(test V2_Integration_CUDA_DeepSeekV41StoppedRank_${how})

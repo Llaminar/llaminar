@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV41GridClock.cuh"
 #include "CUDADeepSeekV41Shortlist.cuh"
 #include "CUDADeepSeekV41StreamPrologue.cuh"
 
@@ -421,13 +422,15 @@ template <class G> __device__ __forceinline__ void attendChunkWave(const PreGrid
 /** @brief Tiles that one row has for itself in the widest wave of a pre grid. */
 template <class G, bool Head> __host__ int preRowTiles(const PreGridArguments &a) { return Head ? kElementTiles<G::hidden> : a.heads; }
 
-template <class G, PreGridKind Kind, bool Engram, bool Chunk>
+template <class G, PreGridKind Kind, bool Engram, bool Chunk, bool Timed>
 __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_constant__ PreGridImage image)
 {
     constexpr bool kHead = Kind == PreGridKind::Head, kOwns = Kind == PreGridKind::Source, kSelects = kOwns || Kind == PreGridKind::Select;
     const PreGridArguments &a = image.a;
     auto &scratch = gridScratch<PreScratch<G, Chunk>>();
     auto grid = cooperative_groups::this_grid();
+    const GridClock<Timed> clock{a.times};
+    clock.begin();
     {
         const LiveSpan live = liveSpan<Chunk>(a.extents);
         if (threadIdx.x == 0)
@@ -464,7 +467,11 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
         switch (static_cast<PreWave>(scratch.wave))
         {
         case PreWave::Prologue:
-            if (a.peer && !a.prologue.embedding) awaitPeer(a.peer);
+            if (a.peer && !a.prologue.embedding)
+            {
+                awaitPeer(a.peer);
+                clock.lap(GridTimes::kPeer);
+            }
             streamPrologueWave<G>(inputs, a.prologue, a.peer, a.trunk, a.mixer.pre);
             if (a.peer && !a.prologue.embedding) retirePeer(a.peer, grid);
             if constexpr (Engram) decodeEngramRowsWave<G>(inputs, a);
@@ -606,6 +613,7 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
             if constexpr (!kHead)
             {
                 const PeerMemory there = awaitPeerRetired(a.peer);
+                clock.lap(GridTimes::kPeerRetired);
                 forRowWarps(queries, kCopyPieces<G::hidden>,
                             [&](int row, int piece) { copyRowPiece<G::hidden>(atRow(a.output, row, G::hidden), atRow(there.of(a.peer.partial), row, G::hidden), piece); });
                 releaseToPeer(a.peer, grid);
@@ -614,6 +622,7 @@ __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PreGrid(const __grid_c
         default: break;
         }
         grid.sync();
+        clock.lapWave(scratch.wave);
     }
 }
 } // namespace llaminar2::deepseek41::cuda_grid

@@ -11,6 +11,7 @@
 #include "../../../../tensors/Tensors.h"
 #include "../../../../transfer/TransferEngine.h"
 #include "../../../local_execution/graph/GraphCaptureGuard.h"
+#include "../../../../utils/DebugEnv.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -211,6 +212,7 @@ DeepSeekV41GridStage::DeepSeekV41GridStage(Params params)
             pre_.kind = PreGridKind::Head;
             pre_.normEps = m.normEps;
             bindExtents(pre_.extents, 1, 1);
+            bindTimes(pre_.times, 2 * m.layers);
             bindPrologue(m.layers - 1);
             bind(pre_.trunk, BufferId::HIDDEN_STATE, kFP32, rows_, count(kStreams, m.hidden), Access::ReadWrite, "streams");
             bind(pre_.mixer.pre, BufferId::DSV41_PRE, kFP32, rows_, kStreams, Access::Read, "read_weights");
@@ -232,6 +234,15 @@ void DeepSeekV41GridStage::bindExtents(deepseek41::LiveExtents &extents, int inp
     if (b.everyRow) return;
     extents.inputLimit = inputs;
     extents.queryLimit = queries;
+}
+
+void DeepSeekV41GridStage::bindTimes(deepseek41::GridTimes &times, int ordinal)
+{
+    if (params_.chunk || !debugEnv().runtime_debug.deepseek41_grid_records) return;
+    const int grids = 2 * params_.model->layers + 1;
+    const auto record = [](int grid) { return DeepSeekV41ChunkWords::times(static_cast<std::size_t>(grid)); };
+    bind(times.record, BufferId::DSV41_CHUNK_WORDS, kINT32, 1, 2 * count(deepseek41::GridTimes::kWords), Access::ReadWrite, "times", record(ordinal));
+    bind(times.before, BufferId::DSV41_CHUNK_WORDS, kINT32, 1, 2 * count(deepseek41::GridTimes::kWords), Access::Read, "times_of_the_grid_before", record((ordinal + grids - 1) % grids));
 }
 
 void DeepSeekV41GridStage::bindPeer(deepseek41::PeerSum &sum, bool receives)
@@ -295,6 +306,7 @@ void DeepSeekV41GridStage::bindPreAttention(const PreAttention &operation)
     }
     const auto limit = [&](int l) { return l <= m.lastKVSource() ? 0 : m.suffixInputs(l, m.contextLength); };
     bindExtents(a.extents, limit(layer), limit(layer + 1));
+    bindTimes(a.times, 2 * layer);
     a.normEps = m.normEps;
     a.hcEps = m.hcEps;
     a.sinkhornIters = m.sinkhornIters;
@@ -416,6 +428,10 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
     const int sharedWidth = a.sharedWidth = static_cast<int>(share_.shared_width);
     const int limit = layer < m.lastKVSource() ? 0 : m.suffixInputs(layer + 1, m.contextLength);
     bindExtents(a.extents, limit, limit);
+    bindTimes(a.times, 2 * layer + 1);
+    if (debugEnv().runtime_debug.deepseek41_grid_records)
+        bind(a.routeCounts, BufferId::DSV41_CHUNK_WORDS, kINT32, 1, count(m.experts), Access::ReadWrite, "route_counts",
+             DeepSeekV41ChunkWords::routeCounts(static_cast<std::size_t>(m.layers), static_cast<std::size_t>(m.experts), params_.chunk != nullptr, static_cast<std::size_t>(layer)));
     a.normEps = m.normEps;
     a.hcEps = m.hcEps;
     a.sinkhornIters = m.sinkhornIters;

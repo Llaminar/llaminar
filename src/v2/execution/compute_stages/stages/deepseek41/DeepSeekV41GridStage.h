@@ -204,6 +204,8 @@ private:
     /** @brief Bind the bank through which the two cards add their parts. @param receives Whether the grid adds a part of the other card. */
     void bindPeer(deepseek41::PeerSum &sum, bool receives);
     void bindHostedExperts(const HostedTickets &tickets);
+    /** @brief Give a decode grid its record when LLAMINAR_DEEPSEEK41_GRID_RECORDS is set. @param ordinal Place of the grid in a forward. */
+    void bindTimes(deepseek41::GridTimes &times, int ordinal);
     /** @brief Rows of the grid. @param inputs @param queries Trailing positions that the last logits need, 0 for all. */
     void bindExtents(deepseek41::LiveExtents &extents, int inputs, int queries);
     void bindMixer(deepseek41::GridMixer &slot, const DeepSeekV41MixerWeights<DeepSeekV41PreparedMatrix> &weights, const std::string &name, Access carried);

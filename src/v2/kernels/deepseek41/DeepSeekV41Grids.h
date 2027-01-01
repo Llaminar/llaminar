@@ -162,6 +162,32 @@ struct PeerSum
     DSV4_HD explicit constexpr operator bool() const noexcept { return bank != nullptr; }
 };
 
+/**
+ * @brief Where the decode grids of a card add up their nanoseconds, for the measurement LLAMINAR_DEEPSEEK41_GRID_RECORDS alone.
+ * @details One record per grid in the order of a forward: pre and post grid of every layer, then the head grid. The thread that keeps the
+ * record reads the clock of the card when a wave has ended and around every wait. Times start from the end of the grid before.
+ */
+struct GridTimes
+{
+    enum Word : int
+    {
+        kLast,          ///< Clock at the last reading; no sum.
+        kCollectFrom,   ///< Start of an unfinished kLanesAlone; no sum.
+        kForwards,
+        kBetween,       ///< From the end of the grid before to the first instruction: launch, and other launches between them.
+        kPeer,          ///< Waiting for the results of the other card.
+        kPeerRetired,   ///< Waiting until the other card has read the previous exchange.
+        kHosted,        ///< Waiting for the outputs of the CPU of this rank.
+        kLanes,         ///< Waiting for those of other ranks, behind kHosted.
+        kLanesAlone,    ///< From the start of that wave until the first other rank had answered, whatever this rank did.
+        kWaves,         ///< One sum per wave, without the waits.
+        kWords = kWaves + 24
+    };
+    std::uint64_t *record = nullptr;         ///< [kWords] of this grid.
+    const std::uint64_t *before = nullptr;   ///< Record of the grid that ran before it.
+    DSV4_HD explicit constexpr operator bool() const noexcept { return record != nullptr; }
+};
+
 /** @brief What a pre grid does to the streams before its own read. @c rows is the capacity of the chunk here and below. */
 struct StreamPrologue
 {
@@ -200,6 +226,7 @@ DSV4_HD constexpr std::size_t attentionWeightElements(int heads, int window, int
 struct PreGridArguments
 {
     LiveExtents extents;
+    GridTimes times;              ///< Empty outside a measurement; then the grid has no code for it.
     PreGridKind kind = PreGridKind::Window;
     StreamPrologue prologue;
     PeerSum peer;                 ///< Parts of the other card, which the prologue adds; this grid sends its attention output there.
@@ -272,6 +299,8 @@ inline constexpr int kMaxExpertLanes = 8;
 struct PostGridArguments
 {
     LiveExtents extents;
+    GridTimes times;                             ///< As in PreGridArguments.
+    std::uint32_t *routeCounts = nullptr;        ///< [experts] rows that took each expert, added up under the same switch; null otherwise.
     float *trunk = nullptr;                      ///< [rows, 4, hidden].
     const float *attention = nullptr;            ///< [rows, hidden] complete attention output.
     const float *attentionPost = nullptr, *attentionComb = nullptr; ///< [rows, 4], [rows, 4, 4].

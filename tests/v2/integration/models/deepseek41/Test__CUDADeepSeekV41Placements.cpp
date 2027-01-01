@@ -28,6 +28,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
@@ -388,6 +389,41 @@ TEST(CUDADeepSeekV41PlacementGraphs, HoldTwoGridsPerLayer)
     }
     EXPECT_GE(prefill, 2);
     EXPECT_GE(decode, 2);
+}
+
+/** @brief Under LLAMINAR_DEEPSEEK41_GRID_RECORDS the grids count every route once and time every decode step, without another launch. */
+TEST(CUDADeepSeekV41GridRecords, CountEveryRouteAndDecodeStep)
+{
+    ASSERT_EQ(world(MPI_Comm_size), 1);
+    mutableDebugEnv().runtime_debug.deepseek41_grid_records = true;
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    auto runner = TestOrchestrationHelper::create(configOf(*std::ranges::find(kPlacements, std::string_view("OneCardHalfOnCPU0"), &Placement::name), "BF16"));
+    ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
+    using State = DeviceGraphOrchestratorModelStateTestAccess;
+    using Times = deepseek41::GridTimes;
+    (void)State::takeGridRecords(*runner, 0, kExperts); // Graphs may have run while they were made.
+    (void)logits(*runner);
+    const auto records = State::takeGridRecords(*runner, 0, kExperts);
+    ASSERT_EQ(records.times.size(), 17u);
+    for (std::size_t grid = 0; grid < records.times.size(); ++grid)
+    {
+        const auto &record = records.times[grid];
+        EXPECT_EQ(record[Times::kForwards], records.times[0][Times::kForwards]) << "grid " << grid;
+        EXPECT_GT(std::accumulate(record.begin() + Times::kWaves, record.end(), std::uint64_t{0}), 0u) << "grid " << grid;
+    }
+    const auto steps = records.times[0][Times::kForwards];
+    EXPECT_GE(steps, 5u * 8u);
+    constexpr int kRoutes = 2, kPromptRows = 21 + 8 + 45 + 1 + 21, kLastSource = 4;
+    const auto rows = [&](int layer) { return std::accumulate(records.routes.begin() + layer * kExperts, records.routes.begin() + (layer + 1) * kExperts, 0u) / static_cast<unsigned>(kRoutes); };
+    for (int layer = 0; layer < 8; ++layer)
+    {
+        EXPECT_EQ(rows(layer), steps) << "decode, layer " << layer;
+        if (layer < kLastSource) EXPECT_EQ(rows(8 + layer), static_cast<unsigned>(kPromptRows)) << "prefill, layer " << layer;
+        else EXPECT_LE(rows(8 + layer), static_cast<unsigned>(kPromptRows)) << "prefill, layer " << layer;
+    }
+    EXPECT_GT(records.times[1][Times::kWaves + 4], 0u) << "the first post grid sent nothing to the CPU";
 }
 
 INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41Placement, ::testing::Combine(::testing::ValuesIn(kPlacements), ::testing::Values("BF16", "Q8_0", "Clamped")),

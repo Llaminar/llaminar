@@ -22,7 +22,8 @@ template <class G> std::unique_ptr<const IGridProgram> postGridProgram(DeviceId 
     const bool chunk = a.extents.chunk;
     auto work = chunk ? denseWork<true>(image.dense, kPostRowTiles<G>) : denseWork<false>(image.dense, kPostRowTiles<G>);
     work.least = servesCPUs(a) ? 1 : 0;
-    return std::make_unique<const CooperativeGrid<PostGridImage>>(device, chunk ? &deepSeekV41PostGrid<G, true> : &deepSeekV41PostGrid<G, false>,
+    return std::make_unique<const CooperativeGrid<PostGridImage>>(device, a.routeCounts ? (chunk ? &deepSeekV41PostGrid<G, true, true> : &deepSeekV41PostGrid<G, false, true>)
+                                                                                       : (chunk ? &deepSeekV41PostGrid<G, true, false> : &deepSeekV41PostGrid<G, false, false>),
                                                                   chunk ? sizeof(PostScratch<G, true>) : sizeof(PostScratch<G, false>), image, work);
 }
 } // namespace

@@ -10,6 +10,7 @@
 #pragma once
 
 #include "CUDADeepSeekV41ExpertRows.cuh"
+#include "CUDADeepSeekV41GridClock.cuh"
 #include "CUDADeepSeekV41HostedExperts.cuh"
 
 namespace llaminar2::deepseek41::cuda_grid
@@ -230,13 +231,38 @@ template <class G> __device__ __forceinline__ void downTile(const PostGridArgume
     __syncthreads();
 }
 
+/** @brief Timed grids only: the keeper waits for the CPU of this rank and notes meanwhile when the first other rank answers. */
+__device__ __forceinline__ void noteLaneArrival(const PostGridArguments &a)
+{
+    namespace wire = llaminar2::cuda::peer_push_row_sharded;
+    if (!GridClock<true>::keeper() || !a.laneCount) return;
+    volatile std::uint64_t *const record = a.times.record;
+    const std::uint64_t from = GridClock<true>::now();
+    bool settled = false;
+    while (true)
+    {
+        if (!settled && wire::loadAcquireSysU64(a.lanes[0].arrival.signal) >= a.lanes[0].arrival.value)
+        {
+            record[GridTimes::kLanesAlone] += GridClock<true>::now() - from;
+            settled = true;
+        }
+        const auto *const control = a.hosted.returned.control;
+        if (!a.hosted || wire::loadAcquireSysU64(&control->published_sequence) == __ldcv(&control->consumed_sequence) + 1) break;
+        __nanosleep(64);
+    }
+    record[GridTimes::kCollectFrom] = settled ? 0 : from;
+}
+
 /** @brief Tiles that one row has for itself in the widest wave of a post grid. */
 template <class G> inline constexpr int kPostRowTiles = G::routes * G::expertWidth / 32 > G::routes * G::hidden / 32 ? G::routes * G::expertWidth / 32 : G::routes * G::hidden / 32;
-template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PostGrid(const __grid_constant__ PostGridImage image)
+template <class G, bool Chunk, bool Records> __global__ __launch_bounds__(kThreads, 2) void deepSeekV41PostGrid(const __grid_constant__ PostGridImage image)
 {
     const PostGridArguments &a = image.a;
     auto &scratch = gridScratch<PostScratch<G, Chunk>>();
     auto grid = cooperative_groups::this_grid();
+    constexpr bool Timed = Records && !Chunk;
+    const GridClock<Timed> clock{a.times};
+    clock.begin();
     // The CPU serves the tickets of all layers in order, so one block sends and collects an empty one for a layer that computes nothing.
     const LiveSpan span = liveSpan<Chunk>(a.extents, servesCPUs(a));
     const RowRange rows{span.firstInput(), span.inputs};
@@ -261,7 +287,11 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
         switch (static_cast<PostWave>(index))
         {
         case PostWave::WriteAttention:
-            if (sends) awaitPeer(a.peer);
+            if (sends)
+            {
+                awaitPeer(a.peer);
+                clock.lap(GridTimes::kPeer);
+            }
             writeStreamsWave<G::hidden>(rows, a.trunk, a.attentionPost, a.attentionComb, [&](int row, int c) { return sumOfCards<G::hidden>(a.attention, a.peer, row, c); });
             if (sends) retirePeer(a.peer, grid);
             if constexpr (Chunk) clearExpertRowsWave<G>(a, span.rows);
@@ -281,7 +311,11 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
             });
             break;
         case PostWave::Dispatch:
-            forRowTiles(rows, 1, [&](int row, int) { dispatchTile<G, Chunk>(a, row, scratch); });
+            forRowTiles(rows, 1, [&](int row, int) {
+                dispatchTile<G, Chunk>(a, row, scratch);
+                if constexpr (Records)
+                    if (threadIdx.x < static_cast<unsigned>(G::routes)) atomicAdd(a.routeCounts + static_cast<int>(atRow(a.routeIds, row, G::routes)[threadIdx.x]), 1u);
+            });
             forRowTiles(rows, (a.sharedWidth + static_cast<int>(kThreads) - 1) / static_cast<int>(kThreads), [&](int row, int tile) {
                 const int c = tile * static_cast<int>(kThreads) + static_cast<int>(freshThread());
                 if (c >= a.sharedWidth) return;
@@ -300,6 +334,7 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
             for (int l = static_cast<int>(blockIdx.x * kThreads + threadIdx.x); l < a.laneCount; l += static_cast<int>(gridDim.x * kThreads)) releaseLaneRows<G>(a, rows.count, l);
             break;
         case PostWave::Collect:
+            if constexpr (Timed) noteLaneArrival(a);
             if (a.hosted)
             {
                 if (blockIdx.x == 0 && threadIdx.x < 32)
@@ -307,13 +342,18 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
                     const int sent = countHostedRoutesWarp<G>(a, rows);
                     if (threadIdx.x == 0) awaitHostedOutputs(a, sent);
                 }
+                clock.lap(GridTimes::kHosted);
                 grid.sync();
                 collectHostedOutputsWave<G>(a, rows);
                 grid.sync();
                 if (blockIdx.x == 0 && threadIdx.x == 0) acknowledgeHostedOutputs(a);
+                clock.lapWave(index);
             }
             if (!a.laneCount) break;
             for (int l = static_cast<int>(blockIdx.x * kThreads + threadIdx.x); l < a.laneCount; l += static_cast<int>(gridDim.x * kThreads)) awaitLaneOutputs(a, l);
+            clock.lap(GridTimes::kLanes);
+            if constexpr (Timed)
+                if (clock.keeper() && a.times.record[GridTimes::kCollectFrom]) a.times.record[GridTimes::kLanesAlone] += a.times.record[GridTimes::kLast] - a.times.record[GridTimes::kCollectFrom];
             grid.sync();
             collectLaneOutputsWave<G>(a, rows);
             break;
@@ -322,6 +362,7 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
             __syncthreads();
             if (threadIdx.x == 0) scratch.experts.held = plan::acquire(placementRoutes<G>(a));
             const PeerMemory there = awaitPeerRetired(a.peer);
+            clock.lap(GridTimes::kPeerRetired);
             const auto &bank = *scratch.experts.held.source;
             forRowWarps(rows, (G::routes + 1) * kCopyPieces<G::hidden>, [&](int row, int item) {
                 const int route = item / kCopyPieces<G::hidden>, piece = item % kCopyPieces<G::hidden>;
@@ -367,6 +408,7 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
         default: break;
         }
         grid.sync();
+        clock.lapWave(index);
     }
 }
 } // namespace llaminar2::deepseek41::cuda_grid

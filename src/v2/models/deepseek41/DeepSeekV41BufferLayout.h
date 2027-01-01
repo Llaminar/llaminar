@@ -81,6 +81,15 @@ struct DeepSeekV41ChunkWords
     static constexpr std::size_t kRowsAfter = 0, kAskedPosition = 1, kAskedRows = 2;
     static constexpr std::size_t kBlocks = 4; ///< Blocks of every sized launch of the last chunk graph, in graph order; 0 for one that did not run.
     static constexpr std::size_t kWords = kBlocks + deepseek41::IChunkSizing::kMaxLaunches;
+    static_assert(kWords % 2 == 0, "the records hold 64-bit sums");
+    /** @name Behind kWords, used under LLAMINAR_DEEPSEEK41_GRID_RECORDS only
+     * @{ */
+    /** @return First word of the deepseek41::GridTimes record of a grid. */
+    static constexpr std::size_t times(std::size_t grid) noexcept { return kWords + 2 * grid * deepseek41::GridTimes::kWords; }
+    /** @return First word of the route counts of a layer, in decode or in prefill. */
+    static constexpr std::size_t routeCounts(std::size_t layers, std::size_t experts, bool prefill, std::size_t layer) noexcept { return times(2 * layers + 1) + ((prefill ? layers : 0) + layer) * experts; }
+    /** @} */
+    static constexpr std::size_t rootWords(std::size_t layers, std::size_t experts) noexcept { return routeCounts(layers, experts, true, layers); }
 };
 
 /** @brief Which program computes the layers: the CPU stages or the GPU grids. */

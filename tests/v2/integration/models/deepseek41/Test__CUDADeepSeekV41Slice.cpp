@@ -5,7 +5,7 @@
  * Needs a slice of scripts/deepseek41/slice_gguf_layers.py and its histories, named by DEEPSEEK41_SLICE and DEEPSEEK41_HISTORIES, and
  * a directory for the results in DEEPSEEK41_OUTPUT; without them the tests are skipped. DEEPSEEK41_CHUNK is the largest chunk, 512 by
  * default. DEEPSEEK41_PLACEMENT holds command line arguments of another placement, for example "--expert-tier cards=cuda:0,cuda:1;priority=0
- * --moe-residency-maintenance off". PrefillsAndDecodes writes, per case:
+ * --moe-residency-maintenance off"; DEEPSEEK41_CARD_EXPERTS gives each layer its own number of experts on the cards. PrefillsAndDecodes writes, per case:
  *   rows/<case>.f32  logits of the last prompt row and of the decoded rows, in the form that scripts/deepseek41/frozen_history_panel.py scores,
  *   <case>.trace     every stage value of the last prompt chunk (side 0) and of every decoded row (sides 1, 2, ...).
  */
@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
@@ -58,7 +59,19 @@ std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, int c
     for (std::string word; words >> word;) arguments.push_back(word);
     std::vector<char *> argv;
     for (auto &argument : arguments) argv.push_back(argument.data());
-    const auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+    auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+    if (const char *const quotas = std::getenv("DEEPSEEK41_CARD_EXPERTS"))
+    {
+        // Runs of layers such as "300*20 150*20": experts of each layer on the cards, the others on the CPUs.
+        auto &tiers = config.moe_routed_expert_plan->routed_tiers;
+        std::istringstream runs(quotas);
+        for (std::string run; runs >> run;)
+            for (int n = std::stoi(run.substr(run.find('*') + 1)); n > 0; --n)
+            {
+                tiers[0].resolved_live_experts_per_layer.push_back(std::stoi(run));
+                tiers[1].resolved_live_experts_per_layer.push_back(deepseek41::ReleaseGeometry::experts - std::stoi(run));
+            }
+    }
     mutableDebugEnv().execution.prefill_graph_bucket_sizes = std::move(buckets);
     auto runner = TestOrchestrationHelper::create(config);
     if (!runner || !runner->initialize()) throw std::runtime_error(runner ? runner->lastError() : "no runner");
@@ -403,6 +416,59 @@ TEST(CUDADeepSeekV41Slice, HoldsThePlannedHostMemory)
     if (root) runner->shutdownMPIWorkers();
 }
 
+/**
+ * @brief Take the records of LLAMINAR_DEEPSEEK41_GRID_RECORDS, and with @p what print the times: the sums over a decode step and, by layer, the waits.
+ * @return Rows by [decode or prefill, layer, expert]; all cards route the same rows, so these are those of the first one.
+ */
+std::vector<std::uint32_t> reportGridRecords(IOrchestrationRunner &runner, const char *what)
+{
+    using Times = deepseek41::GridTimes;
+    static constexpr const char *kPre[]{"streams", "n-gram project", "n-gram write", "read", "project read", "normalize", "project query", "rotate", "score", "select", "logits", "softmax", "values", "finish heads", "output down", "output up", "send"},
+        *kPost[]{"write attention", "read", "route", "dispatch", "send to CPUs", "order", "gate up", "down", "collect from CPUs", "send"};
+    std::vector<std::uint32_t> routes;
+    for (int card = 0; card < 2; ++card)
+    {
+        auto all = DeviceGraphOrchestratorModelStateTestAccess::takeGridRecords(runner, card, deepseek41::ReleaseGeometry::experts);
+        const auto &records = all.times;
+        if (!card) routes = std::move(all.routes);
+        else if (!records.empty() && all.routes != routes) throw std::runtime_error("the cards chose different routes");
+        if (!what || records.empty()) continue;
+        const auto forwards = static_cast<double>(records[0][Times::kForwards]);
+        if (forwards == 0) throw std::runtime_error("no timed decode grid has run");
+        const auto sum = [&](int first, int step, int from, int to) {
+            std::uint64_t all = 0;
+            for (std::size_t g = static_cast<std::size_t>(first); g < records.size(); g += static_cast<std::size_t>(step))
+                for (int w = from; w < to; ++w) all += records[g][static_cast<std::size_t>(w)];
+            return static_cast<double>(all) / forwards / 1e6;
+        };
+        const auto layers = static_cast<int>(records.size()) / 2;
+        const auto start = static_cast<double>(records[0][Times::kBetween] + records[2][Times::kBetween]) / forwards / 1e6;
+        // The head grid is the last even record; its waves are no part of the layers.
+        const auto head = sum(2 * layers, 2, Times::kWaves, Times::kWords);
+        std::cout << "grid times, " << what << ", card " << card << ", " << forwards << " forwards, ms per forward: pre grids " << sum(0, 2, Times::kWaves, Times::kWords) - head << ", post grids "
+                  << sum(1, 2, Times::kWaves, Times::kWords) << ", wait for the other card " << sum(0, 1, Times::kPeer, Times::kHosted) << ", for the CPU of this rank " << sum(1, 2, Times::kHosted, Times::kLanes)
+                  << ", then for other ranks " << sum(1, 2, Times::kLanes, Times::kLanesAlone) << " (alone " << sum(1, 2, Times::kLanesAlone, Times::kWaves) << "), between grids " << sum(0, 1, Times::kBetween, Times::kPeer) - start
+                  << ", start of the forward and wait for its n-gram rows " << start << ", head grid " << head << std::endl;
+        for (const int post : {0, 1})
+        {
+            std::cout << (post ? "  post waves, us:" : "  pre waves, us:");
+            for (int w = 0; w < (post ? static_cast<int>(std::size(kPost)) : static_cast<int>(std::size(kPre))); ++w)
+                std::cout << " " << (post ? kPost[w] : kPre[w]) << " " << std::lround(1000 * sum(post, 2, Times::kWaves + w, Times::kWaves + w + 1)) << ",";
+            std::cout << std::endl;
+        }
+        std::cout << "  by layer, us, pre/post/other card/own CPU/other ranks:";
+        for (int layer = 0; layer < layers; ++layer)
+        {
+            const auto &pre = records[static_cast<std::size_t>(2 * layer)], &post = records[static_cast<std::size_t>(2 * layer + 1)];
+            const auto us = [&](std::uint64_t ns) { return std::lround(static_cast<double>(ns) / forwards / 1000); };
+            const auto waves = [](const auto &r) { return std::accumulate(r.begin() + Times::kWaves, r.end(), std::uint64_t{0}); };
+            std::cout << " " << us(waves(pre)) << "/" << us(waves(post)) << "/" << us(pre[Times::kPeer] + pre[Times::kPeerRetired] + post[Times::kPeer] + post[Times::kPeerRetired]) << "/" << us(post[Times::kHosted]) << "/" << us(post[Times::kLanes]);
+        }
+        std::cout << std::endl;
+    }
+    return routes;
+}
+
 /** @brief Wall time without any observer: prompts by length, and decode steps behind them. */
 TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
 {
@@ -422,11 +488,18 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
     prefill(*runner, work.longPrompt(300));
     (void)logitsOf(*runner, work.vocab);
     const auto decoded = work.longPrompt(static_cast<std::size_t>(decodes));
-    for (const std::size_t rows : {16u, 300u, 1399u, 1600u, 8000u, 32000u})
-    {
-        if (rows > limit) continue;
-        const int repeats = rows > 8000 ? 3 : 7;
-        const auto tokens = work.longPrompt(rows);
+    const bool records = debugEnv().runtime_debug.deepseek41_grid_records;
+    nlohmann::json routing;
+    const auto keepRoutes = [&](const std::string &name, const char *phase, const std::vector<std::uint32_t> &counts) {
+        constexpr std::size_t kExperts = deepseek41::ReleaseGeometry::experts;
+        const auto layers = counts.size() / 2 / kExperts;
+        for (std::size_t layer = 0; layer < layers; ++layer)
+        {
+            const auto from = counts.begin() + static_cast<std::ptrdiff_t>(((phase[0] == 'p' ? layers : 0) + layer) * kExperts);
+            routing[name][phase].push_back(std::vector<std::uint32_t>(from, from + kExperts));
+        }
+    };
+    const auto measure = [&](const std::string &name, const std::vector<std::int32_t> &tokens, int repeats) {
         std::vector<double> times;
         for (int repeat = 0; repeat < repeats; ++repeat)
         {
@@ -438,6 +511,7 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
             if (repeat + 1 == repeats) append(logits, row);
         }
         std::ranges::sort(times);
+        if (records) reportGridRecords(*runner, nullptr);
         std::vector<double> steps;
         for (int n = 0; n < decodes; ++n)
         {
@@ -448,8 +522,33 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
             if (n + 1 == decodes) append(logits, row);
         }
         std::ranges::sort(steps);
-        std::cout << "chunk " << work.chunk << ", prompt " << rows << ": median " << times[times.size() / 2] << " ms (" << times.front() << " to " << times.back() << "), " << static_cast<double>(rows) / times[times.size() / 2] * 1000
-                  << " tokens/s; decode behind it: median " << steps[steps.size() / 2] << " ms, 10% " << steps[steps.size() / 10] << ", 90% " << steps[steps.size() * 9 / 10] << std::endl;
+        if (records) reportGridRecords(*runner, ("decode behind " + name).c_str());
+        std::cout << "chunk " << work.chunk << ", prompt " << name << ": median " << times[times.size() / 2] << " ms (" << times.front() << " to " << times.back() << "), "
+                  << static_cast<double>(tokens.size()) / times[times.size() / 2] * 1000 << " tokens/s; decode behind it: median " << steps[steps.size() / 2] << " ms, 10% " << steps[steps.size() / 10]
+                  << ", 90% " << steps[steps.size() * 9 / 10] << std::endl;
+    };
+    for (const std::size_t rows : {16u, 300u, 1399u, 1600u, 8000u, 32000u})
+        if (rows <= limit) measure(std::to_string(rows), work.longPrompt(rows), rows > 8000 ? 3 : 7);
+    // Other texts: one prompt that mixes them, and with records the routes of each, three quarters as a prompt and the rest as decoded tokens.
+    if (const char *const file = std::getenv("DEEPSEEK41_TEXTS"))
+    {
+        nlohmann::json texts;
+        std::ifstream(file) >> texts;
+        for (const auto &[name, ids] : texts.items())
+        {
+            const auto tokens = ids.get<std::vector<std::int32_t>>();
+            if (name.starts_with("varied")) measure(name, tokens, 7);
+            if (!records || name.starts_with("varied")) continue;
+            reportGridRecords(*runner, nullptr);
+            const auto split = tokens.begin() + static_cast<std::ptrdiff_t>(tokens.size() - std::min<std::size_t>(tokens.size() / 4, 400));
+            prefill(*runner, {tokens.begin(), split});
+            (void)logitsOf(*runner, work.vocab);
+            keepRoutes(name, "prefill", reportGridRecords(*runner, nullptr));
+            for (auto token = split; token != tokens.end(); ++token) feed(*runner, *token);
+            (void)logitsOf(*runner, work.vocab);
+            keepRoutes(name, "decode", reportGridRecords(*runner, nullptr));
+        }
+        if (records) std::ofstream(work.directory / "routing.json") << routing;
     }
     runner->shutdownMPIWorkers();
 }
