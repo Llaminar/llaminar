@@ -2192,7 +2192,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
         const auto plane = llaminar2::deepseek4::CUDADraftHeadPlane::encode(
             W.data, 0, N, K, std::span<std::byte>(planeBuf.data, planeBuf.count), stream_);
         CUDA_OK(cudaStreamSynchronize(stream_));
-        for (auto [reqs, props] : std::array<std::pair<int, int>, 5>{{{1, 5}, {4, 5}, {6, 5}, {8, 3}, {8, 5}}})
+        for (auto [reqs, props] : std::array<std::pair<int, int>, 6>{{{1, 5}, {4, 5}, {6, 5}, {8, 2}, {8, 3}, {8, 5}}})
         {
             llaminar2::CUDAGraphCapture cap(stream_, ordinal);
             ASSERT_TRUE(cap.beginCapture());
@@ -2201,6 +2201,43 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)
             ASSERT_TRUE(cap.instantiate());
             const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return cap.launch(); });
             std::printf("BREAKDOWN DraftHead_INT8 reqs=%d props=%d rows=%2d warm=%.1f us cold=%.1f us\n", reqs, props, reqs * props, warm, cold);
+        }
+        // 1c. PredictorKV CommittedBF16: fc (4096x12288) + 3x kv (512x4096) at rows=16, 20, 24
+        {
+            constexpr int kFcN = 4096, kFcK = 12288, kKvN = 512, kKvK = 4096, kPitch = 24;
+            DeviceBuffer<std::uint16_t> fcW(std::size_t(kFcN) * kFcK), kvW(std::size_t(3) * kKvN * kKvK);
+            DeviceBuffer<float> fcIn(std::size_t(kPitch) * kFcK), fcOut(std::size_t(kPitch) * kFcN), kvOut(std::size_t(3) * kPitch * kKvN);
+            DeviceBuffer<std::int32_t> liveBuf(1);
+            CUDA_OK(cudaMemsetAsync(fcW.data, 0x3c, fcW.count * sizeof(std::uint16_t), stream_));
+            CUDA_OK(cudaMemsetAsync(kvW.data, 0x3c, kvW.count * sizeof(std::uint16_t), stream_));
+            CUDA_OK(cudaMemsetAsync(fcIn.data, 0, fcIn.count * sizeof(float), stream_));
+            for (int r : {12, 16, 20, 24})
+            {
+                upload(liveBuf, std::vector<std::int32_t>{r});
+                llaminar2::CUDAGraphCapture capFc(stream_, ordinal);
+                ASSERT_TRUE(capFc.beginCapture());
+                llaminar2::deepseek4::recordCUDADeepSeekV4DSparkCommittedBF16(
+                    {liveBuf.data, kPitch, kPitch},
+                    {{fcW.data, fcW.count}, {fcIn.data, fcIn.count}, {fcOut.data, fcOut.count}, kFcN, kFcK, 0}, stream_);
+                ASSERT_TRUE(capFc.endCapture());
+                ASSERT_TRUE(capFc.instantiate());
+                const auto [wFc, cFc] = warmAndColdMicroseconds(stream_, [&] { return capFc.launch(); });
+
+                std::array<llaminar2::deepseek4::DSparkCommittedBF16Projection, 3> kvProjs{};
+                for (int l = 0; l < 3; ++l)
+                    kvProjs[l] = {{kvW.data + std::size_t(l) * kKvN * kKvK, std::size_t(kKvN) * kKvK},
+                                  {fcOut.data, std::size_t(kPitch) * kKvK},
+                                  {kvOut.data + std::size_t(l) * kPitch * kKvN, std::size_t(kPitch) * kKvN},
+                                  kKvN, kKvK, 0};
+                llaminar2::CUDAGraphCapture capKv(stream_, ordinal);
+                ASSERT_TRUE(capKv.beginCapture());
+                llaminar2::deepseek4::recordCUDADeepSeekV4DSparkCommittedBF16({liveBuf.data, kPitch, kPitch}, kvProjs, stream_);
+                ASSERT_TRUE(capKv.endCapture());
+                ASSERT_TRUE(capKv.instantiate());
+                const auto [wKv, cKv] = warmAndColdMicroseconds(stream_, [&] { return capKv.launch(); });
+                std::printf("BREAKDOWN PredictorKV rows=%2d fc=%.1f us (cold %.1f) 3xkv=%.1f us (cold %.1f) total=%.1f us\n",
+                            r, wFc, cFc, wKv, cKv, wFc + wKv);
+            }
         }
     }
 

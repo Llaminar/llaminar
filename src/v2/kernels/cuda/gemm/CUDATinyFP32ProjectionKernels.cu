@@ -715,17 +715,23 @@ namespace
     }
 
     /**
-     * @brief Batch-invariant sm_80+ 3-limb exact BF16 Tensor-Core LM-head (`BM=32, BN=128, BK=64`, 4-stage B `cp.async`, 256 threads).
+     * @brief Batch-invariant sm_80+ 3-limb exact BF16 Tensor-Core LM-head (`BM=32, BN=128|256, BK=64`, 3-stage XOR-swizzled B `cp.async`, `ldmatrix.m8n8.x4`, 256 threads).
      *
      * Computes `C[M, N] = A_fp32[M, K] @ B_bf16[N, K]^T` via `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
      * with 3-limb BF16 activation decomposition (21-bit mantissa, exact 7-bit BF16 weights, FP32 accumulation) in
-     * fixed ascending `BK=64` (128-byte coalesced HBM3 cache-line) order. Keeping 2 full 16 KB `B` stages in flight
-     * across 2 CTAs/SM on Hopper puts 64 KB/SM (~8.4 MB GPU-wide) in flight while cutting `A` reads and `split3`
-     * work 2x vs `BN=64`, preserving 0-ULP `M=1 == M=2..32` equivalence.
+     * fixed ascending `BK=64` (128-byte coalesced HBM3 cache-line) order. On Hopper (`sm_90+`), `BN=256` fits in
+     * 108 KiB SMEM (2 CTAs/SM = 264 concurrent CTAs >= 253 blocks for N=64,640: single-wave execution with 2x less
+     * A/split3 work and 16.9 MB B in flight); on `sm_80..89`, `BN=128` fits in 60 KiB SMEM. Uses XOR-swizzled
+     * 64-element rows with zero bank conflicts and `ldmatrix.sync.aligned.m8n8.x4` for 4x fewer SMEM loads, preserving
+     * exact 0-ULP `M=1 == M=2..32` equivalence.
      */
-    constexpr int kExact3LimbTCLMHeadSmemBytes = (4 * 128 * 72 + 2 * 3 * 32 * 72) * static_cast<int>(sizeof(uint16_t)); // 101,376 B (2 CTAs/SM on H100)
+    template <int BN>
+    constexpr int exact3LimbTCLMHeadSmemBytes()
+    {
+        return (3 * BN * 64 + 3 * 32 * 64) * static_cast<int>(sizeof(uint16_t)); // BN=256: 110,592 B (108 KiB); BN=128: 61,440 B (60 KiB)
+    }
 
-    template <class Rows>
+    template <int BN, class Rows>
     __global__ __launch_bounds__(256, 2)
     void fp32_x_bf16_exact_3limb_tc_lmhead_kernel(
         const float *__restrict__ A,
@@ -735,11 +741,13 @@ namespace
         const __grid_constant__ Rows row_range)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        static_assert(BN == 128 || BN == 256);
         constexpr int BM = 32;
-        constexpr int BN = 128;
         constexpr int BK = 64;
-        constexpr int kStride = 72; // 144 B = 9 * 16 B: 16B aligned for cp.async AND 0-way bank conflict for m16n8k16!
-        constexpr int kStagesB = 4;
+        constexpr int kStagesB = 3;
+        constexpr int kWarpN = BN / 8;     // 16 (BN=128) or 32 (BN=256)
+        constexpr int kNI = kWarpN / 8;    // 2 or 4
+        constexpr int kNPairs = kNI / 2;   // 1 or 2
 
         const int m_base = static_cast<int>(blockIdx.y) * BM;
         const int n_base = static_cast<int>(blockIdx.x) * BN;
@@ -771,27 +779,32 @@ namespace
         const int lane = tid & 31;
         const int group_id = lane >> 2;
         const int tid_in_group = lane & 3;
-        const int warp_n = warp * 16; // 8 warps x 16 cols = 128 cols (16 FP32 acc regs/thread!)
+        const int warp_n = warp * kWarpN;
 
         extern __shared__ __align__(16) uint16_t smem_raw[];
-        uint16_t (*const smem_b)[BN][kStride] = reinterpret_cast<uint16_t (*)[BN][kStride]>(smem_raw);
-        uint16_t (*const smem_a)[3][BM][kStride] = reinterpret_cast<uint16_t (*)[3][BM][kStride]>(smem_raw + kStagesB * BN * kStride);
+        uint16_t (*const smem_b)[BN][BK] = reinterpret_cast<uint16_t (*)[BN][BK]>(smem_raw);
+        uint16_t (*const smem_a)[BM][BK] = reinterpret_cast<uint16_t (*)[BM][BK]>(smem_raw + kStagesB * BN * BK);
 
-        const int b_row0 = tid >> 3;        // 0..31 (8 threads per row -> exact 128-byte coalesced HBM3 line!)
-        const int b_col = (tid & 7) * 8;    // 0, 8, 16, ..., 56
-        const int a_row0 = tid >> 4;        // 0..15 (16 threads per row -> exact 256-byte coalesced L2 load!)
-        const int a_col = (tid & 15) * 4;   // 0, 4, 8, ..., 60
+        const int b_row0 = tid >> 3;      // 0..31 (8 threads per row -> exact 128-byte coalesced HBM3 line!)
+        const int b_c = tid & 7;          // 0..7 (16B chunk index)
+        const int b_col = b_c * 8;        // 0, 8, ..., 56
+        const int b_c_swiz = b_c ^ (b_row0 & 7);
+        const int a_row0 = tid >> 4;      // 0..15 (16 threads per row -> exact 256-byte coalesced L2 load!)
+        const int a_sub = tid & 15;       // 0..15 (4 floats per thread)
+        const int a_col = a_sub * 4;      // 0, 4, ..., 60
+        const int a_c_swiz = (a_sub >> 1) ^ (a_row0 & 7);
+        const int a_dst_col = a_c_swiz * 8 + ((a_sub & 1) << 2);
         const size_t k_sz = static_cast<size_t>(K);
         const int num_tiles = K / BK;
 
         const auto issue_b_stage = [&](int tile_idx, int stage) {
             const int k0 = tile_idx * BK;
             #pragma unroll
-            for (int q = 0; q < 4; ++q)
+            for (int q = 0; q < BN / 32; ++q)
             {
                 const int row = b_row0 + q * 32;
                 const int gc = n_base + row;
-                uint16_t *const dst = &smem_b[stage][row][b_col];
+                uint16_t *const dst = &smem_b[stage][row][b_c_swiz * 8];
                 if (gc < N)
                 {
                     const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(dst));
@@ -806,7 +819,7 @@ namespace
             asm volatile("cp.async.commit_group;\n" ::: "memory");
         };
 
-        const auto load_a_stage = [&](int tile_idx, int stage) {
+        const auto load_a_stage = [&](int tile_idx) {
             const int k0 = tile_idx * BK;
             #pragma unroll
             for (int half = 0; half < 2; ++half)
@@ -822,100 +835,117 @@ namespace
                     split3_bf16_limbs(va.y, h0[1], h1[1], h2[1]);
                     split3_bf16_limbs(va.z, h0[2], h1[2], h2[2]);
                     split3_bf16_limbs(va.w, h0[3], h1[3], h2[3]);
-                    *reinterpret_cast<uint2 *>(&smem_a[stage][0][r][a_col]) =
+                    *reinterpret_cast<uint2 *>(&smem_a[0][r][a_dst_col]) =
                         make_uint2(uint32_t(h0[0]) | (uint32_t(h0[1]) << 16), uint32_t(h0[2]) | (uint32_t(h0[3]) << 16));
-                    *reinterpret_cast<uint2 *>(&smem_a[stage][1][r][a_col]) =
+                    *reinterpret_cast<uint2 *>(&smem_a[1][r][a_dst_col]) =
                         make_uint2(uint32_t(h1[0]) | (uint32_t(h1[1]) << 16), uint32_t(h1[2]) | (uint32_t(h1[3]) << 16));
-                    *reinterpret_cast<uint2 *>(&smem_a[stage][2][r][a_col]) =
+                    *reinterpret_cast<uint2 *>(&smem_a[2][r][a_dst_col]) =
                         make_uint2(uint32_t(h2[0]) | (uint32_t(h2[1]) << 16), uint32_t(h2[2]) | (uint32_t(h2[3]) << 16));
                 }
                 else
                 {
-                    *reinterpret_cast<uint2 *>(&smem_a[stage][0][r][a_col]) = make_uint2(0u, 0u);
-                    *reinterpret_cast<uint2 *>(&smem_a[stage][1][r][a_col]) = make_uint2(0u, 0u);
-                    *reinterpret_cast<uint2 *>(&smem_a[stage][2][r][a_col]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2 *>(&smem_a[0][r][a_dst_col]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2 *>(&smem_a[1][r][a_dst_col]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2 *>(&smem_a[2][r][a_dst_col]) = make_uint2(0u, 0u);
                 }
             }
         };
 
-        // Prime 2 stages of B (4-stage ring -> tile-1, tile, tile+1, tile+2 all disjoint: zero WAR race, 1 sync/tile!)
+        // Prime 2 stages of B (3-stage ring -> 2 stages in flight while 3rd is consumed).
         issue_b_stage(0, 0);
         if (num_tiles > 1) issue_b_stage(1, 1);
-        load_a_stage(0, 0);
+        load_a_stage(0);
 
-        float acc[2][2][4];
+        float acc[2][kNI][4];
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
             #pragma unroll
-            for (int ni = 0; ni < 2; ++ni)
+            for (int ni = 0; ni < kNI; ++ni)
                 #pragma unroll
                 for (int e = 0; e < 4; ++e)
                     acc[mi][ni][e] = 0.0f;
 
-        const int nc0 = warp_n + group_id;
-        const int nc1 = nc0 + 8;
+        const int b_ld_lane_row = ((lane >> 4) * 8) + (lane & 7);
+        const int b_ld_k_half = (lane >> 3) & 1;
+        const int a_ld_lane_row = (((lane >> 3) & 1) * 8) + (lane & 7);
+        const int a_ld_k_half = lane >> 4;
+
+        int b_stage = 0;
 #pragma unroll 1
         for (int tile = 0; tile < num_tiles; ++tile)
         {
-            const int b_stage = tile & 3;
-            const int a_stage = tile & 1;
-            if (tile + 2 < num_tiles) issue_b_stage(tile + 2, (tile + 2) & 3);
             const int rem = num_tiles - 1 - tile;
-            if (rem >= 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-            else if (rem == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            if (rem >= 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
             else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
             __syncthreads();
 
-            if (tile + 1 < num_tiles) load_a_stage(tile + 1, (tile + 1) & 1);
+            if (tile + 2 < num_tiles)
+            {
+                const int next2_stage = (b_stage == 0) ? 2 : (b_stage - 1);
+                issue_b_stage(tile + 2, next2_stage);
+            }
 
             #pragma unroll
             for (int ks = 0; ks < BK; ks += 16)
             {
-                const int k_lo = ks + tid_in_group * 2;
-                const int k_hi = k_lo + 8;
-                const uint32_t b0_lo = *reinterpret_cast<const uint32_t *>(&smem_b[b_stage][nc0][k_lo]);
-                const uint32_t b0_hi = *reinterpret_cast<const uint32_t *>(&smem_b[b_stage][nc0][k_hi]);
-                const uint32_t b1_lo = *reinterpret_cast<const uint32_t *>(&smem_b[b_stage][nc1][k_lo]);
-                const uint32_t b1_hi = *reinterpret_cast<const uint32_t *>(&smem_b[b_stage][nc1][k_hi]);
+                const int c0 = ks >> 3;
+                uint32_t b_lo[kNI], b_hi[kNI];
+                #pragma unroll
+                for (int np = 0; np < kNPairs; ++np)
+                {
+                    const int brow = warp_n + np * 16 + b_ld_lane_row;
+                    const int bc = (c0 + b_ld_k_half) ^ (brow & 7);
+                    const unsigned b_addr = static_cast<unsigned>(__cvta_generic_to_shared(&smem_b[b_stage][brow][bc * 8]));
+                    asm volatile(
+                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                        : "=r"(b_lo[np * 2]), "=r"(b_hi[np * 2]), "=r"(b_lo[np * 2 + 1]), "=r"(b_hi[np * 2 + 1])
+                        : "r"(b_addr));
+                }
 
                 #pragma unroll
                 for (int limb = 0; limb < 3; ++limb)
                 {
-                    const int mr0 = group_id;
-                    const uint32_t a0 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr0][k_lo]);
-                    const uint32_t a1 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr0 + 8][k_lo]);
-                    const uint32_t a2 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr0][k_hi]);
-                    const uint32_t a3 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr0 + 8][k_hi]);
+                    const int ac0 = (c0 + a_ld_k_half) ^ (a_ld_lane_row & 7);
+                    const unsigned a_addr0 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_a[limb][a_ld_lane_row][ac0 * 8]));
+                    uint32_t a0, a1, a2, a3;
                     asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+f"(acc[0][0][0]), "+f"(acc[0][0][1]), "+f"(acc[0][0][2]), "+f"(acc[0][0][3])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_lo), "r"(b0_hi));
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+f"(acc[0][1][0]), "+f"(acc[0][1][1]), "+f"(acc[0][1][2]), "+f"(acc[0][1][3])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b1_lo), "r"(b1_hi));
+                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                        : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(a_addr0));
+                    #pragma unroll
+                    for (int ni = 0; ni < kNI; ++ni)
+                    {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[0][ni][0]), "+f"(acc[0][ni][1]), "+f"(acc[0][ni][2]), "+f"(acc[0][ni][3])
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b_lo[ni]), "r"(b_hi[ni]));
+                    }
                     if (has_hi)
                     {
-                        const int mr1 = 16 + group_id;
-                        const uint32_t p0 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr1][k_lo]);
-                        const uint32_t p1 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr1 + 8][k_lo]);
-                        const uint32_t p2 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr1][k_hi]);
-                        const uint32_t p3 = *reinterpret_cast<const uint32_t *>(&smem_a[a_stage][limb][mr1 + 8][k_hi]);
+                        const unsigned a_addr1 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_a[limb][16 + a_ld_lane_row][ac0 * 8]));
+                        uint32_t p0, p1, p2, p3;
                         asm volatile(
-                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                            : "+f"(acc[1][0][0]), "+f"(acc[1][0][1]), "+f"(acc[1][0][2]), "+f"(acc[1][0][3])
-                            : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(b0_lo), "r"(b0_hi));
-                        asm volatile(
-                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                            : "+f"(acc[1][1][0]), "+f"(acc[1][1][1]), "+f"(acc[1][1][2]), "+f"(acc[1][1][3])
-                            : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(b1_lo), "r"(b1_hi));
+                            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                            : "=r"(p0), "=r"(p1), "=r"(p2), "=r"(p3) : "r"(a_addr1));
+                        #pragma unroll
+                        for (int ni = 0; ni < kNI; ++ni)
+                        {
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                : "+f"(acc[1][ni][0]), "+f"(acc[1][ni][1]), "+f"(acc[1][ni][2]), "+f"(acc[1][ni][3])
+                                : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(b_lo[ni]), "r"(b_hi[ni]));
+                        }
                     }
                 }
             }
+
+            if (tile + 1 < num_tiles)
+            {
+                __syncthreads();
+                load_a_stage(tile + 1);
+            }
+            b_stage = (b_stage == 2) ? 0 : (b_stage + 1);
         }
 
         const size_t n_sz = static_cast<size_t>(N);
@@ -928,7 +958,7 @@ namespace
             const bool act0 = ((active_mask >> r0) & 1u) != 0u;
             const bool act1 = ((active_mask >> r1) & 1u) != 0u;
             #pragma unroll
-            for (int ni = 0; ni < 2; ++ni)
+            for (int ni = 0; ni < kNI; ++ni)
             {
                 const int c0 = n_base + warp_n + ni * 8 + tid_in_group * 2;
                 const int c1 = c0 + 1;
@@ -2155,15 +2185,21 @@ extern "C" bool cudaFp32xBf16_exact_3limb_tc_lmhead(
         return false;
     return llaminar2::FloatingProjectionRows::dispatchNative(M, row_range, request_rows, [&](auto rows) {
         using Rows = decltype(rows);
-        const auto kernel = fp32_x_bf16_exact_3limb_tc_lmhead_kernel<Rows>;
-        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kExact3LimbTCLMHeadSmemBytes) != cudaSuccess)
-            return false;
-        (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-        const dim3 grid((static_cast<unsigned>(N) + 127u) / 128u,
-                        (static_cast<unsigned>(M) + 31u) / 32u,
-                        1u);
-        kernel<<<grid, 256, kExact3LimbTCLMHeadSmemBytes, static_cast<cudaStream_t>(stream)>>>(
-            d_A, static_cast<const uint16_t *>(d_B_bf16), d_C, M, N, K, rows);
-        return cudaGetLastError() == cudaSuccess;
+        const auto launch = [&]<int BN>() -> bool {
+            constexpr int smem = exact3LimbTCLMHeadSmemBytes<BN>();
+            const auto kernel = fp32_x_bf16_exact_3limb_tc_lmhead_kernel<BN, Rows>;
+            if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+                return false;
+            (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            const dim3 grid((static_cast<unsigned>(N) + static_cast<unsigned>(BN - 1)) / static_cast<unsigned>(BN),
+                            (static_cast<unsigned>(M) + 31u) / 32u,
+                            1u);
+            kernel<<<grid, 256, smem, static_cast<cudaStream_t>(stream)>>>(
+                d_A, static_cast<const uint16_t *>(d_B_bf16), d_C, M, N, K, rows);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        if (hardware.sm_major >= 9 && N >= 256 * hardware.sm_count)
+            return launch.template operator()<256>();
+        return launch.template operator()<128>();
     });
 }
