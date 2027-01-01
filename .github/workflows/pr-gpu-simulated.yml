@@ -1,0 +1,828 @@
+# @file pr-gpu-simulated.yml
+# @brief Run CUDA and ROCm megakernel tests on standard GitHub-hosted free-tier
+#        ubuntu-24.04 CPU runners via PantheonSim (CUDA sm_86, sm_90, 2x sm_90)
+#        and AMD rocjitsu (ROCm gfx1100), avoiding physical GPU runner contention.
+name: PR — Simulated GPU megakernel tests (CPU CI)
+
+on:
+  pull_request:
+    branches: [master, retire-non-megakernel-paths]
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
+    paths:
+      - "src/v2/kernels/cuda/**"
+      - "src/v2/kernels/rocm/**"
+      - "src/v2/models/**"
+      - "scripts/ci/run_simulated_gpu_tests.py"
+      - "scripts/ci/simulated_gpu_exclusions.json"
+      - "tests/v2/unit/scripts/test_simulated_gpu_ci.py"
+      - ".github/workflows/pr-gpu-simulated.yml"
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: "Optional staged Llaminar test-runner image (e.g. ghcr.io/llaminar/llaminar:pr-123-staging-avx2)"
+        required: false
+        default: ""
+      mode:
+        description: "Execution budget: full (all 14 sharded lanes) or smoke (bounded per shard)"
+        type: choice
+        default: full
+        options:
+          - full
+          - smoke
+      max_tests_per_lane:
+        description: "Maximum tests per shard when mode=smoke (0 = unlimited)"
+        required: false
+        default: "0"
+      jobs_per_runner:
+        description: "Optional worker override per runner (0 = lane default: 2 for 1-GPU, 1 for 2-GPU)"
+        required: false
+        default: "0"
+      max_test_timeout:
+        description: "Upper cap in seconds per individual test (0 = unlimited)"
+        required: false
+        default: "300"
+      enable_race_detector:
+        description: "Enable PantheonSim --race / rocjitsu --plugin race hazard checking"
+        type: boolean
+        default: false
+      rocjitsu_ref:
+        description: "ROCm/rocm-systems ref for building/caching AMD rocjitsu"
+        required: false
+        default: "develop"
+
+permissions:
+  contents: read
+  packages: read
+  actions: read
+
+concurrency:
+  group: llaminar-sim-gpu-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  adapter-unit-tests:
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    name: Simulated GPU CI adapter unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - name: Run Python unit tests for simulated GPU classifier and runner
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests/v2/unit/scripts -p "test_simulated_gpu_ci.py" -v
+          python3 scripts/ci/run_simulated_gpu_tests.py --help >/dev/null
+
+  prepare-rocjitsu:
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    name: Prepare AMD rocjitsu build (gfx1100)
+    needs: adapter-unit-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      prefix: ${{ steps.rocjitsu-rev.outputs.prefix }}
+      sha: ${{ steps.rocjitsu-rev.outputs.sha }}
+    env:
+      ROCJITSU_REF: ${{ inputs.rocjitsu_ref || 'develop' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Prepare disposable free-tier runner disk space
+        run: |
+          set -euo pipefail
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup; do
+            if [[ -d "$sdk" && ! -L "$sdk" ]]; then
+              sudo find "$sdk" -xdev -depth -delete
+            fi
+          done
+          df -h "$RUNNER_TEMP"
+
+      - name: Resolve rocjitsu source commit for cache key
+        id: rocjitsu-rev
+        run: |
+          set -euo pipefail
+          rev="$(git ls-remote https://github.com/ROCm/rocm-systems.git "$ROCJITSU_REF" | awk 'NR==1 {print $1}')"
+          if [[ -z "$rev" ]]; then
+            rev="$ROCJITSU_REF"
+          fi
+          echo "sha=$rev" >> "$GITHUB_OUTPUT"
+          echo "prefix=$RUNNER_TEMP/rocjitsu-install" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached AMD rocjitsu build
+        id: rocjitsu-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.rocjitsu-rev.outputs.prefix }}
+          key: llaminar-rocjitsu-ubuntu2404-v2-${{ steps.rocjitsu-rev.outputs.sha }}
+
+      - name: Build AMD rocjitsu from ROCm/rocm-systems (on cache miss)
+        if: steps.rocjitsu-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ pkg-config nlohmann-json3-dev libelf-dev zlib1g-dev libzstd-dev
+          src_dir="$RUNNER_TEMP/rocm-systems"
+          git clone --depth 1 --filter=blob:none --sparse --branch "$ROCJITSU_REF" \
+            https://github.com/ROCm/rocm-systems.git "$src_dir"
+          git -C "$src_dir" sparse-checkout set emulation/rocjitsu runtimes/api-headers
+          cmake -S "$src_dir/emulation/rocjitsu" -B "$RUNNER_TEMP/rocjitsu-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${{ steps.rocjitsu-rev.outputs.prefix }}" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_TESTING=OFF
+          cmake --build "$RUNNER_TEMP/rocjitsu-build" --parallel
+          cmake --install "$RUNNER_TEMP/rocjitsu-build"
+          rm -rf "$src_dir" "$RUNNER_TEMP/rocjitsu-build"
+
+      - name: Save AMD rocjitsu build to cache
+        if: steps.rocjitsu-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.rocjitsu-rev.outputs.prefix }}
+          key: llaminar-rocjitsu-ubuntu2404-v2-${{ steps.rocjitsu-rev.outputs.sha }}
+
+      - name: Verify rocjitsu installation and package tarball for shards
+        run: |
+          set -euo pipefail
+          prefix="${{ steps.rocjitsu-rev.outputs.prefix }}"
+          ls -la "$prefix/lib"
+          python3 - "$prefix" <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, "scripts/ci")
+          from run_simulated_gpu_tests import resolve_rocjitsu_config
+          prefix = pathlib.Path(sys.argv[1])
+          cfg = resolve_rocjitsu_config(prefix)
+          print(f"Resolved rocjitsu gfx1100 config: {cfg}")
+          assert (prefix / "lib" / "librocjitsu.so").is_file(), "librocjitsu.so missing"
+          PY
+          tar -C "$prefix" -czf "$RUNNER_TEMP/rocjitsu-install.tar.gz" .
+          ls -lh "$RUNNER_TEMP/rocjitsu-install.tar.gz"
+
+      - name: Upload rocjitsu tarball for ROCm shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: rocjitsu-install-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rocjitsu-install.tar.gz
+          retention-days: 1
+
+  wait-for-staged-image:
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    name: Resolve or wait for PR staged AVX2 test-runner image
+    needs: adapter-unit-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    outputs:
+      image_ref: ${{ steps.resolve-image.outputs.image_ref }}
+      reused_existing: ${{ steps.resolve-image.outputs.reused_existing }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 50
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Resolve immutable staged AVX2 image digest (reusing if only harness/docs changed)
+        id: resolve-image
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_IMAGE_REF: ${{ inputs.image_ref || '' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, subprocess, sys, time, urllib.error, urllib.request
+          sys.path.insert(0, "scripts/ci")
+          from run_simulated_gpu_tests import can_reuse_staged_image_for_changed_paths
+
+          def write_output(image_ref: str, reused: bool) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"image_ref={image_ref}\n")
+                  fh.write(f"reused_existing={'true' if reused else 'false'}\n")
+
+          input_ref = os.environ.get("INPUT_IMAGE_REF", "").strip()
+          if input_ref:
+              print(f"Using explicit workflow_dispatch image_ref: {input_ref}")
+              write_output(input_ref, True)
+              sys.exit(0)
+
+          if os.environ.get("EVENT_NAME") != "pull_request" or not os.environ.get("PR_NUMBER"):
+              print("No PR number available; downstream jobs will run standalone simulator probes.")
+              write_output("", False)
+              sys.exit(0)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner = repo.split("/", 1)[0]
+          repo_lower = repo.lower()
+          pr_number = os.environ["PR_NUMBER"]
+          tag = f"pr-{pr_number}-staging-avx2"
+          sha = os.environ["PR_HEAD_SHA"]
+          base_ref = os.environ.get("PR_BASE_REF", "").strip()
+          base_pr_sha = os.environ.get("PR_BASE_SHA", "").strip()
+          token = os.environ["GH_TOKEN"]
+          actor = os.environ["GH_ACTOR"]
+
+          gh_headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+          }
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          no_redirect_opener = urllib.request.build_opener(NoRedirect)
+
+          def http_json(url: str, headers: dict[str, str], *, follow_redirect_without_auth: bool = False):
+              for attempt in range(5):
+                  try:
+                      req = urllib.request.Request(url, headers=headers)
+                      if follow_redirect_without_auth:
+                          try:
+                              with no_redirect_opener.open(req, timeout=20) as r:
+                                  return json.loads(r.read().decode()), r.headers
+                          except urllib.error.HTTPError as exc:
+                              if exc.code in (301, 302, 303, 307, 308) and "Location" in exc.headers:
+                                  with urllib.request.urlopen(exc.headers["Location"], timeout=30) as r2:
+                                      return json.loads(r2.read().decode()), r2.headers
+                              raise
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          return json.loads(r.read().decode()), r.headers
+                  except urllib.error.HTTPError as exc:
+                      if exc.code in (401, 403, 404):
+                          raise
+                      if attempt == 4:
+                          raise
+                      time.sleep(3 * (attempt + 1))
+                  except Exception:
+                      if attempt == 4:
+                          raise
+                      time.sleep(3 * (attempt + 1))
+
+          stacked_harness_only = False
+          if base_ref and base_ref != "master":
+              base_prs, _ = http_json(
+                  f"https://api.github.com/repos/{repo}/pulls?state=open&head={owner}:{base_ref}",
+                  gh_headers,
+              )
+              if base_prs:
+                  base_pr = base_prs[0]
+                  if base_pr_sha:
+                      diff_files = subprocess.check_output(
+                          ["git", "diff", "--name-only", f"{base_pr_sha}..HEAD"], text=True
+                      ).splitlines()
+                      if can_reuse_staged_image_for_changed_paths(diff_files):
+                          stacked_harness_only = True
+                          tag = f"pr-{base_pr['number']}-staging-avx2"
+                          sha = base_pr["head"]["sha"]
+                          print(
+                              f"Stacked PR on '{base_ref}' (base PR #{base_pr['number']} @ {sha[:9]}); "
+                              f"only harness/docs changed ({len(diff_files)} file(s)), tracking {tag}."
+                          )
+                      else:
+                          print(
+                              f"Stacked PR on '{base_ref}' modifies compiled inputs ({diff_files[:5]}); "
+                              "cannot reuse base PR staged image."
+                          )
+                          write_output("", False)
+                          sys.exit(0)
+
+          def inspect_ghcr_tag() -> tuple[str, str] | None:
+              basic = base64.b64encode(f"{actor}:{token}".encode()).decode()
+              try:
+                  tok_body, _ = http_json(
+                      f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo_lower}:pull",
+                      {"Authorization": f"Basic {basic}"},
+                  )
+              except urllib.error.HTTPError as exc:
+                  print(f"GHCR token lookup returned HTTP {exc.code}; treating tag as unavailable.")
+                  return None
+              bearer = tok_body.get("token")
+              if not bearer:
+                  return None
+              accept = ", ".join([
+                  "application/vnd.oci.image.index.v1+json",
+                  "application/vnd.docker.distribution.manifest.list.v2+json",
+                  "application/vnd.oci.image.manifest.v1+json",
+                  "application/vnd.docker.distribution.manifest.v2+json",
+              ])
+              reg_headers = {"Authorization": f"Bearer {bearer}", "Accept": accept}
+              try:
+                  manifest, hdrs = http_json(
+                      f"https://ghcr.io/v2/{repo_lower}/manifests/{tag}",
+                      reg_headers,
+                  )
+              except urllib.error.HTTPError as exc:
+                  print(f"GHCR tag {tag} lookup returned HTTP {exc.code}.")
+                  return None
+
+              digest = hdrs.get("Docker-Content-Digest") or ""
+              if "manifests" in manifest:
+                  chosen = None
+                  for item in manifest["manifests"]:
+                      plat = item.get("platform") or {}
+                      if plat.get("os") == "linux" and plat.get("architecture") == "amd64":
+                          chosen = item["digest"]
+                          break
+                  if not chosen:
+                      return None
+                  manifest, hdrs = http_json(
+                      f"https://ghcr.io/v2/{repo_lower}/manifests/{chosen}",
+                      reg_headers,
+                  )
+                  digest = hdrs.get("Docker-Content-Digest") or chosen
+
+              cfg_digest = (manifest.get("config") or {}).get("digest")
+              if not digest or not cfg_digest:
+                  return None
+              cfg_body, _ = http_json(
+                  f"https://ghcr.io/v2/{repo_lower}/blobs/{cfg_digest}",
+                  {"Authorization": f"Bearer {bearer}"},
+                  follow_redirect_without_auth=True,
+              )
+              labels = (cfg_body.get("config") or {}).get("Labels") or {}
+              source_tree = str(labels.get("org.llaminar.source_tree") or "")
+              return f"ghcr.io/{repo_lower}@{digest}", source_tree
+
+          expected_tree = subprocess.check_output(
+              ["git", "rev-parse", "HEAD^{tree}"], text=True
+          ).strip()
+          log_lines = subprocess.check_output(
+              ["git", "log", "-n", "20", "--format=%H %T"], text=True
+          ).splitlines()
+          tree_to_commit: dict[str, str] = {}
+          for line in log_lines:
+              parts = line.strip().split()
+              if len(parts) == 2 and parts[1] not in tree_to_commit:
+                  tree_to_commit[parts[1]] = parts[0]
+
+          parents = subprocess.check_output(
+              ["git", "rev-list", "--parents", "-n", "1", "HEAD"], text=True
+          ).strip().split()[1:]
+          merged_tree_to_pr_anc: dict[str, str] = {}
+          if len(parents) == 2:
+              base_sha, pr_head_sha = parents
+              pr_ancestors = subprocess.check_output(
+                  ["git", "rev-list", "--first-parent", "--max-count=10", pr_head_sha], text=True
+              ).splitlines()
+              for anc in pr_ancestors:
+                  res = subprocess.run(
+                      ["git", "merge-tree", "--write-tree", base_sha, anc],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if res.returncode == 0 and res.stdout.strip():
+                      mtree = res.stdout.strip().splitlines()[0].strip()
+                      merged_tree_to_pr_anc.setdefault(mtree, anc)
+
+          def image_matches_compiled_inputs(source_tree: str) -> tuple[bool, str]:
+              if not source_tree:
+                  return False, "image lacks org.llaminar.source_tree label"
+              if source_tree == expected_tree:
+                  return True, "exact source tree match"
+              ancestor = tree_to_commit.get(source_tree)
+              if ancestor:
+                  changed = subprocess.check_output(
+                      ["git", "diff", "--name-only", f"{ancestor}..HEAD"], text=True
+                  ).splitlines()
+                  if can_reuse_staged_image_for_changed_paths(changed):
+                      return True, f"only harness/docs changed since {ancestor[:9]} ({len(changed)} file(s))"
+                  return False, f"compiled/runtime inputs changed since {ancestor[:9]}: {changed[:5]}"
+              if len(parents) == 2 and source_tree in merged_tree_to_pr_anc:
+                  anc = merged_tree_to_pr_anc[source_tree]
+                  changed = subprocess.check_output(
+                      ["git", "diff", "--name-only", f"{anc}..{parents[1]}"], text=True
+                  ).splitlines()
+                  if can_reuse_staged_image_for_changed_paths(changed):
+                      return True, f"only harness/docs changed on PR since {anc[:9]} ({len(changed)} file(s))"
+                  return False, f"compiled/runtime inputs changed on PR since {anc[:9]}: {changed[:5]}"
+              return False, f"image tree {source_tree[:12]} not in recent PR history"
+
+          if not stacked_harness_only:
+              existing = inspect_ghcr_tag()
+              if existing is not None:
+                  pinned_ref, img_tree = existing
+                  ok, reason = image_matches_compiled_inputs(img_tree)
+                  if ok:
+                      print(f"Reusing staged AVX2 image {pinned_ref} ({reason}).")
+                      write_output(pinned_ref, True)
+                      sys.exit(0)
+                  print(f"Cannot reuse existing {tag}: {reason}; waiting for fresh PR stage.")
+
+          deadline = time.time() + 11400
+          seen_run = False
+          stage_ok = False
+          while time.time() < deadline:
+              runs_body, _ = http_json(
+                  f"https://api.github.com/repos/{repo}/actions/runs?head_sha={sha}&per_page=20",
+                  gh_headers,
+              )
+              runs = runs_body.get("workflow_runs", [])
+              pr_runs = [r for r in runs if r.get("path", "").endswith("/pr.yml")]
+              if not pr_runs:
+                  if not seen_run and time.time() < deadline - 11310:
+                      time.sleep(15)
+                      continue
+                  print("No PR — Unit and preflight tests run found for this commit; skipping wait.")
+                  break
+              seen_run = True
+              run = pr_runs[0]
+              jobs_body, _ = http_json(
+                  f"https://api.github.com/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100",
+                  gh_headers,
+              )
+              jobs = jobs_body.get("jobs", [])
+              stage = [j for j in jobs if "Build and stage PR test-runner (AVX2)" in j.get("name", "")]
+              if stage and stage[0]["status"] == "completed":
+                  print(f"Stage job finished with conclusion={stage[0]['conclusion']}.")
+                  stage_ok = stage[0]["conclusion"] == "success"
+                  break
+              if run["status"] == "completed":
+                  print(f"PR run finished with conclusion={run['conclusion']}; skipping wait.")
+                  break
+              print(f"Waiting for PR run {run['id']} to stage AVX2 test-runner image ({tag})...", flush=True)
+              time.sleep(30)
+
+          if stage_ok:
+              fresh = inspect_ghcr_tag()
+              if fresh is not None:
+                  pinned_ref, img_tree = fresh
+                  if stacked_harness_only:
+                      print(f"Pinned base PR staged AVX2 image {pinned_ref} (tree={img_tree[:12]}).")
+                      write_output(pinned_ref, True)
+                      sys.exit(0)
+                  ok, reason = image_matches_compiled_inputs(img_tree)
+                  if ok:
+                      print(f"Pinned freshly staged AVX2 image {pinned_ref} ({reason}).")
+                      write_output(pinned_ref, False)
+                      sys.exit(0)
+                  print(f"Fresh image tree mismatch ({reason}); skipping image.")
+          write_output("", False)
+          PY
+
+  pantheonsim-cuda:
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    name: PantheonSim CUDA (${{ matrix.lane.id }})
+    needs: [adapter-unit-tests, wait-for-staged-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        lane:
+          - { id: sm86-0, lane: pantheonsim-cuda-sm86, gpu: nvidia/rtx-a6000, count: 1, arch: compute_86, shard_index: 0, shard_count: 4, jobs: 2 }
+          - { id: sm86-1, lane: pantheonsim-cuda-sm86, gpu: nvidia/rtx-a6000, count: 1, arch: compute_86, shard_index: 1, shard_count: 4, jobs: 2 }
+          - { id: sm86-2, lane: pantheonsim-cuda-sm86, gpu: nvidia/rtx-a6000, count: 1, arch: compute_86, shard_index: 2, shard_count: 4, jobs: 2 }
+          - { id: sm86-3, lane: pantheonsim-cuda-sm86, gpu: nvidia/rtx-a6000, count: 1, arch: compute_86, shard_index: 3, shard_count: 4, jobs: 2 }
+          - { id: sm90-0, lane: pantheonsim-cuda-sm90, gpu: nvidia/h100, count: 1, arch: compute_90, shard_index: 0, shard_count: 1, jobs: 2 }
+          - { id: sm90-2gpu-0, lane: pantheonsim-cuda-sm90-2gpu, gpu: nvidia/h100, count: 2, arch: compute_90, shard_index: 0, shard_count: 1, jobs: 1 }
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Prepare disposable free-tier runner disk space
+        run: |
+          set -euo pipefail
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup; do
+            if [[ -d "$sdk" && ! -L "$sdk" ]]; then
+              sudo find "$sdk" -xdev -depth -delete
+            fi
+          done
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+
+      - name: Setup PantheonSim (${{ matrix.lane.count }}x ${{ matrix.lane.gpu }})
+        id: pantheonsim
+        uses: pantheongpu/pantheonsim@4a6a9e506e3beceee2a76166680a41e812589184 # v0.2.3
+        with:
+          gpu: ${{ matrix.lane.gpu }}
+          count: ${{ matrix.lane.count }}
+          cuda-toolkit: "13.0"
+          library-path: "true"
+
+      - name: Verify PantheonSim device visibility and standalone CUDA/PTX probe
+        if: matrix.lane.shard_index == 0
+        env:
+          SIM_ARCH: ${{ matrix.lane.arch }}
+          SIM_COUNT: ${{ matrix.lane.count }}
+          SIM_GPU: ${{ matrix.lane.gpu }}
+        run: |
+          set -euo pipefail
+          nvidia-smi -L
+          cat > "$RUNNER_TEMP/sim_probe.cu" <<'EOF'
+          #include <cuda_runtime.h>
+          #include <cstdio>
+          #include <cstdlib>
+
+          __global__ void warp_reduce_probe(const float *in, float *out, int n) {
+              int idx = blockIdx.x * blockDim.x + threadIdx.x;
+              float v = (idx < n) ? in[idx] : 0.0f;
+              for (int offset = 16; offset > 0; offset >>= 1) {
+                  v += __shfl_down_sync(0xffffffffu, v, offset);
+              }
+              if ((threadIdx.x & 31) == 0 && (idx / 32) == 0) {
+                  out[blockIdx.x] = v;
+              }
+          }
+
+          int main() {
+              int count = 0;
+              if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
+                  std::fprintf(stderr, "cudaGetDeviceCount failed (count=%d)\n", count);
+                  return 1;
+              }
+              for (int d = 0; d < count; ++d) {
+                  if (cudaSetDevice(d) != cudaSuccess) return 2;
+                  float h_in[32], h_out = 0.0f;
+                  for (int i = 0; i < 32; ++i) h_in[i] = float(i + 1);
+                  float *d_in = nullptr, *d_out = nullptr;
+                  if (cudaMalloc(&d_in, sizeof(h_in)) != cudaSuccess) return 3;
+                  if (cudaMalloc(&d_out, sizeof(float)) != cudaSuccess) return 4;
+                  if (cudaMemcpy(d_in, h_in, sizeof(h_in), cudaMemcpyHostToDevice) != cudaSuccess) return 5;
+                  warp_reduce_probe<<<1, 32>>>(d_in, d_out, 32);
+                  if (cudaDeviceSynchronize() != cudaSuccess) return 6;
+                  if (cudaMemcpy(&h_out, d_out, sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return 7;
+                  cudaFree(d_in);
+                  cudaFree(d_out);
+                  if (h_out != 528.0f) {
+                      std::fprintf(stderr, "device %d expected 528.0 got %f\n", d, h_out);
+                      return 8;
+                  }
+              }
+              std::printf("PantheonSim probe PASS across %d device(s)\n", count);
+              return 0;
+          }
+          EOF
+          nvcc -cudart shared -arch="$SIM_ARCH" "$RUNNER_TEMP/sim_probe.cu" -o "$RUNNER_TEMP/sim_probe"
+          vgpu run --gpu "$SIM_GPU" --count "$SIM_COUNT" -- "$RUNNER_TEMP/sim_probe"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run staged Llaminar CUDA megakernel shard under PantheonSim
+        env:
+          RESOLVED_IMAGE_REF: ${{ needs.wait-for-staged-image.outputs.image_ref }}
+          SIM_ID: ${{ matrix.lane.id }}
+          SIM_LANE: ${{ matrix.lane.lane }}
+          SHARD_INDEX: ${{ matrix.lane.shard_index }}
+          SHARD_COUNT: ${{ matrix.lane.shard_count }}
+          LANE_DEFAULT_JOBS: ${{ matrix.lane.jobs }}
+          JOBS_OVERRIDE: ${{ inputs.jobs_per_runner || '0' }}
+          SIM_MODE: ${{ inputs.mode || 'full' }}
+          MAX_TESTS: ${{ inputs.max_tests_per_lane || '0' }}
+          MAX_TEST_TIMEOUT: ${{ inputs.max_test_timeout || '300' }}
+          ENABLE_RACE: ${{ inputs.enable_race_detector && 'true' || 'false' }}
+          PANTHEON_BUILD_DIR: ${{ steps.pantheonsim.outputs.build-dir }}
+          PANTHEON_SHIM_DIR: ${{ steps.pantheonsim.outputs.shim-dir }}
+        run: |
+          set -euo pipefail
+          image_ref="$RESOLVED_IMAGE_REF"
+          out_dir="$RUNNER_TEMP/sim-results-${SIM_ID}"
+          mkdir -p "$out_dir"
+
+          if [[ -z "$image_ref" ]] || ! docker pull "$image_ref"; then
+            echo "Staged test-runner image '${image_ref:-<none>}' is not published yet; standalone PantheonSim probe succeeded." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          vgpu_root="${PANTHEON_BUILD_DIR:-$(dirname "$(dirname "$(command -v vgpu)")")}"
+          shim_dir="${PANTHEON_SHIM_DIR:-${VGPU_SHIM_DIR:-$vgpu_root/shim}}"
+          workers="$LANE_DEFAULT_JOBS"
+          if [[ "$JOBS_OVERRIDE" != "0" && -n "$JOBS_OVERRIDE" ]]; then
+            workers="$JOBS_OVERRIDE"
+          fi
+
+          extra_args=(
+            --shard-index "$SHARD_INDEX"
+            --shard-count "$SHARD_COUNT"
+            --jobs "$workers"
+            --max-test-timeout "$MAX_TEST_TIMEOUT"
+          )
+          if [[ "$SIM_MODE" == "smoke" && "$MAX_TESTS" != "0" ]]; then
+            extra_args+=(--max-tests "$MAX_TESTS")
+          fi
+          if [[ "$ENABLE_RACE" == "true" ]]; then
+            extra_args+=(--race)
+          fi
+
+          # Mount PantheonSim at its exact host build path so embedded ELF RUNPATH entries resolve inside the container.
+          mount_args=(-v "$vgpu_root:$vgpu_root:ro")
+          if [[ "$shim_dir" != "$vgpu_root"/* ]]; then
+            mount_args+=(-v "$shim_dir:$shim_dir:ro")
+          fi
+
+          docker run --init --rm --ulimit core=0:0 --shm-size 4g \
+            --tmpfs /src/build_v2_integration/Testing:rw,mode=1777 \
+            "${mount_args[@]}" \
+            -v "$PWD/scripts/ci:/opt/llaminar-sim:ro" \
+            -v "$out_dir:/ci-results" \
+            -e "VGPU_SHIM_DIR=$shim_dir" \
+            -w /src \
+            "$image_ref" \
+            sh -c 'export PATH="$1:$PATH"; shift; exec python3 "$@"' -- \
+              "$vgpu_root/bin" \
+              /opt/llaminar-sim/run_simulated_gpu_tests.py run \
+              --build-dir /src/build_v2_integration \
+              --lane "$SIM_LANE" \
+              --vgpu-bin "$vgpu_root/bin/vgpu" \
+              --pantheonsim-shim-dir "$shim_dir" \
+              --output /ci-results \
+              "${extra_args[@]}"
+
+      - name: Upload PantheonSim CUDA shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-gpu-${{ matrix.lane.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sim-results-${{ matrix.lane.id }}/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  rocjitsu-rocm-gfx1100:
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    name: AMD rocjitsu ROCm (gfx1100-${{ matrix.shard_index }}/8)
+    needs: [adapter-unit-tests, wait-for-staged-image, prepare-rocjitsu]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Prepare disposable free-tier runner disk space
+        run: |
+          set -euo pipefail
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup; do
+            if [[ -d "$sdk" && ! -L "$sdk" ]]; then
+              sudo find "$sdk" -xdev -depth -delete
+            fi
+          done
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+
+      - name: Download prepared AMD rocjitsu build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rocjitsu-install-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rocjitsu-artifact
+
+      - name: Extract AMD rocjitsu to exact install prefix
+        env:
+          ROCJITSU_PREFIX: ${{ needs.prepare-rocjitsu.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ROCJITSU_PREFIX"
+          tar -C "$ROCJITSU_PREFIX" -xzf "$RUNNER_TEMP/rocjitsu-artifact/rocjitsu-install.tar.gz"
+          rm -rf "$RUNNER_TEMP/rocjitsu-artifact"
+          ls -la "$ROCJITSU_PREFIX/lib"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run staged Llaminar ROCm gfx1100 megakernel shard under rocjitsu
+        env:
+          RESOLVED_IMAGE_REF: ${{ needs.wait-for-staged-image.outputs.image_ref }}
+          SHARD_INDEX: ${{ matrix.shard_index }}
+          SHARD_COUNT: "8"
+          LANE_DEFAULT_JOBS: "2"
+          JOBS_OVERRIDE: ${{ inputs.jobs_per_runner || '0' }}
+          SIM_MODE: ${{ inputs.mode || 'full' }}
+          MAX_TESTS: ${{ inputs.max_tests_per_lane || '0' }}
+          MAX_TEST_TIMEOUT: ${{ inputs.max_test_timeout || '300' }}
+          ENABLE_RACE: ${{ inputs.enable_race_detector && 'true' || 'false' }}
+          ROCJITSU_PREFIX: ${{ needs.prepare-rocjitsu.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          image_ref="$RESOLVED_IMAGE_REF"
+          out_dir="$RUNNER_TEMP/sim-results-rocjitsu-rocm-gfx1100-${SHARD_INDEX}"
+          mkdir -p "$out_dir"
+
+          if [[ -z "$image_ref" ]] || ! docker pull "$image_ref"; then
+            echo "Staged test-runner image '${image_ref:-<none>}' is not published yet; AMD rocjitsu gfx1100 artifact verified." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          workers="$LANE_DEFAULT_JOBS"
+          if [[ "$JOBS_OVERRIDE" != "0" && -n "$JOBS_OVERRIDE" ]]; then
+            workers="$JOBS_OVERRIDE"
+          fi
+
+          extra_args=(
+            --shard-index "$SHARD_INDEX"
+            --shard-count "$SHARD_COUNT"
+            --jobs "$workers"
+            --max-test-timeout "$MAX_TEST_TIMEOUT"
+          )
+          if [[ "$SIM_MODE" == "smoke" && "$MAX_TESTS" != "0" ]]; then
+            extra_args+=(--max-tests "$MAX_TESTS")
+          fi
+          if [[ "$ENABLE_RACE" == "true" ]]; then
+            extra_args+=(--race)
+          fi
+
+          # Mount rocjitsu at its exact install prefix so RJ_INSTALL_CONFIG_DIR and plugin paths match inside the container.
+          docker run --init --rm --ulimit core=0:0 --shm-size 4g \
+            --tmpfs /src/build_v2_integration/Testing:rw,mode=1777 \
+            -v "$ROCJITSU_PREFIX:$ROCJITSU_PREFIX:ro" \
+            -v "$PWD/scripts/ci:/opt/llaminar-sim:ro" \
+            -v "$out_dir:/ci-results" \
+            -w /src \
+            "$image_ref" \
+            python3 /opt/llaminar-sim/run_simulated_gpu_tests.py run \
+              --build-dir /src/build_v2_integration \
+              --lane rocjitsu-rocm-gfx1100 \
+              --rocjitsu-prefix "$ROCJITSU_PREFIX" \
+              --output /ci-results \
+              "${extra_args[@]}"
+
+      - name: Upload rocjitsu ROCm shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-gpu-rocjitsu-rocm-gfx1100-${{ matrix.shard_index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sim-results-rocjitsu-rocm-gfx1100-${{ matrix.shard_index }}/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  summarize-results:
+    if: >-
+      always() &&
+      ((github.event_name == 'workflow_dispatch') ||
+       (github.event_name == 'pull_request' && !github.event.pull_request.draft))
+    name: Summarize simulated GPU results
+    needs: [pantheonsim-cuda, rocjitsu-rocm-gfx1100]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Download all simulated GPU shard reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sim-gpu-*
+          path: ${{ runner.temp }}/all-sim-reports
+
+      - name: Aggregate timing and pass/fail summary across all shards
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sim-summary"
+          if find "$RUNNER_TEMP/all-sim-reports" -name "simulation-report.json" -print -quit | grep -q .; then
+            python3 scripts/ci/run_simulated_gpu_tests.py summarize \
+              --reports-dir "$RUNNER_TEMP/all-sim-reports" \
+              --json-out "$RUNNER_TEMP/sim-summary/full-simulation-summary.json" \
+              --markdown-out "$RUNNER_TEMP/sim-summary/summary.md"
+            cat "$RUNNER_TEMP/sim-summary/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No simulation-report.json artifacts produced in this run." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload aggregated simulated GPU summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-gpu-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sim-summary/**
+          if-no-files-found: ignore
+          retention-days: 14

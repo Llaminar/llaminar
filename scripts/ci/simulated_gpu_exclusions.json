@@ -1,0 +1,1298 @@
+{
+  "schema": 1,
+  "simulator_versions": {
+    "pantheonsim": "v0.2.3",
+    "rocjitsu": "ROCm/rocm-systems@develop"
+  },
+  "verified_run_id": 53125122539,
+  "exclusions": {
+    "V2_Integration_CUDABranchNormReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDACanonicalKpartFoldAllCodebooks": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDACooperativeNativeGridReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDADensePrefillInstalledAllFormats_Group0": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDADensePrefillInstalledAllFormats_Group1": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDADensePrefillInstalledAllFormats_Group2": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDADensePrefillInstalledAllFormats_Group3": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDADeviceCases": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDAFixedKPrefillProjection": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAFlashAttentionContextParallelArithmetic": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAFloatMixedAndCompatReplay": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_CUDAGDNMixedProjectionCapture": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAGraphCapture": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAGroupedRegisterLifetimeAllFormats": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAGroupedVerifierHCFFNRooflineReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAIQ2SFusedMoEOriginalEquation": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDAIQ3SFusedMoEOriginalEquation": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDAIQ3SGroupedPrefillOriginalEquation": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDAIQ3SOriginalEquation": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDAIQ4XSFusedMoEOriginalEquation": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDAIQ4XSOriginalEquation": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDAImmutableHostLookup_adaptiveNativeActorReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDAImmutableHostLookup_mmapNativeActorReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDAImmutableHostLookup_ramNativeActorReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDALMHeadShadowScreenReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDALiveSummaries": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDAMappedGroupedVerifierHCFFNReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAMixedIQ4SourceEquations": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDANativeGridRoleGeometry": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDANativeQuantisedPrefillStaging": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAPagedAttention": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDAPagedKVFeasibility": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDARetainedGDNCodebookReplay": {
+      "reason": "simulator_runtime_or_isa_gap",
+      "detail": "Hits unmodeled PantheonSim v0.2.3 SASS/BF16/pointer behavior or rocjitsu WMMA/HIP-graph introspection gap"
+    },
+    "V2_Integration_CUDARetainedHCFFNRouterAndCodebookReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDARetainedPrefillGDNQSAReplay": {
+      "reason": "simulator_runtime_or_isa_gap",
+      "detail": "Hits unmodeled PantheonSim v0.2.3 SASS/BF16/pointer behavior or rocjitsu WMMA/HIP-graph introspection gap"
+    },
+    "V2_Integration_CUDARouterQ8Prefill": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDASafeguardedFP16TensorPrefill": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDASeatStates": {
+      "reason": "simulator_runtime_or_isa_gap",
+      "detail": "Hits unmodeled PantheonSim v0.2.3 SASS/BF16/pointer behavior or rocjitsu WMMA/HIP-graph introspection gap"
+    },
+    "V2_Integration_CUDASharedDeferredGridReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDATensorPrefillAutomaticLargeBucket": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDATinyProjectionAllFloatingFormats": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDATinyProjectionSharedOperands": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_AuthoredQuerySnapshots": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_CPUJointPaddedPrefillContract": {
+      "reason": "host_kernel_or_seccomp_required",
+      "detail": "Requires physical NUMA mbind syscall, /proc/self/pagemap pinned flags, or non-interposed libcuda.so loader check"
+    },
+    "V2_Integration_CUDA_CPUSparseExpertTicketAllFormats": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_CapturedExpertTierPackedTransferProgress": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_CapturedLocalRectangularWeightReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_CapturedRemoteRectangularWeightReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_ColdPrefillArrivalsCaptureBeforeFirstSubmission": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_CountedNativeBias": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_CountedNativeFused": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_CountedNativeMixedFusedM1": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_CountedNativePlain": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_CountedNativeSwiGLU": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_DeepSeekV4AttentionScratchAdmission": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_DeepSeekV4CompactKV": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4DSparkCountedContextProjectionContract": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4DSparkCountedContextPublicationContract": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4DSparkHCTapeReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4DecodeIngressProjectionAndQATReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_DeepSeekV4DecodeOutputProjectionAndHCReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_DeepSeekV4GeneralCompressedPreSumReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_DeepSeekV4NextNInputReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4PackedPrefillRoutedChunkReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4PackedPrefillRoutedMXFP4ShapeReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4PackedPrefillRouterTileReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4PortablePreSumReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4PrefillExactCanonicalTicketReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_DeepSeekV4ResidentNativeAttentionRoleReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4ResidentPackedExpertDecodeK1024PanelReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_DeepSeekV4ResidentPrefillFloatingTileReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4ResidentPrefillIngressReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4ResidentPrefillProjectionWaveReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4ResidentPrefillQueryAStagingReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4ResidentPrefillTensorTileReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4SpeculativeBankPublicationReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4UngatedSharedFoldReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DeepSeekV4VerifierBankPublicationStageContract": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_DirectCountedProducerRows": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_EarlyHostedLookupReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_ExpertTierWeightKernels": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_FiniteStorage_Live0": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_CUDA_FiniteStorage_Live1": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_CUDA_FiniteStorage_Live257": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_CUDA_FiniteStorage_Live8193": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_CUDA_GDNQKVTwoTermOriginalBundle": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_GDNRetainedStageTensorLeases": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_GroupedLiveGridContract": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_HC103CapturedStorageOwnership": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_HC103OriginalAllFormats": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_HC103OriginalControlChain": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_HC103TypedAllFormats": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_HC103TypedBuilderChain": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_HCUpCancellationRead": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_HostAdaptiveImmutableLookup": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_HostedLookupAdmissionPublication": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_IQ4XSSourceTupleDirectRowpar": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_ImmutableFixedHeadLookupPrimitives": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_ImmutableResidentLookup": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_ImmutableResidentOwnerStage": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_FutureOriginalSourceAdoptDiscard": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_FutureOriginalSourceAfterAdoption": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_ImportedAllHit": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_ImportedEmpty": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_ImportedFiniteJoin": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_MissingFiniteJoinControl": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_OldNoEdgeControl": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_OriginalNativeComposerAllHit": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_OriginalSourceAllHitAndMixed": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_OriginalSourceTightQueryBound": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_OwnedAllHit": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_OwnedFiniteJoin": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_LocalHotParentFork_OwnedMiss": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_MoE512ExpertRouting": {
+      "reason": "simulator_runtime_or_isa_gap",
+      "detail": "Hits unmodeled PantheonSim v0.2.3 SASS/BF16/pointer behavior or rocjitsu WMMA/HIP-graph introspection gap"
+    },
+    "V2_Integration_CUDA_MoEArrivalFirstReplayAfterRequestReset": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_MoEArrivalNativeGraphPool": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_MoECompactTransferAllFormats": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_MoEMovementEvidenceLifecycle": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_MoEOverlayEpoch": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_MoEOverlayPrefixRestoreArrivalBOM": {
+      "reason": "host_kernel_or_seccomp_required",
+      "detail": "Requires physical NUMA mbind syscall, /proc/self/pagemap pinned flags, or non-interposed libcuda.so loader check"
+    },
+    "V2_Integration_CUDA_MoERouteGrouping": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_MoERouterMatchesDeclaredCPUReference": {
+      "reason": "simulator_runtime_or_isa_gap",
+      "detail": "Hits unmodeled PantheonSim v0.2.3 SASS/BF16/pointer behavior or rocjitsu WMMA/HIP-graph introspection gap"
+    },
+    "V2_Integration_CUDA_MoESharedRankBankPrefillReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_NativeHalfSourcePayload": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_NativeQuantised_PrefillBucketMInvariantAllFormats": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_OriginalOutputSliceCapturedAllFormats": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_OriginalPreparedSourceLifecycle": {
+      "reason": "host_kernel_or_seccomp_required",
+      "detail": "Requires physical NUMA mbind syscall, /proc/self/pagemap pinned flags, or non-interposed libcuda.so loader check"
+    },
+    "V2_Integration_CUDA_PLERetainedPublication": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PipelineFollowerMoECadence": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_AllFormatsC0": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_AllFormatsPositive": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_LargeFutureAdoption": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_LargeRadixScan": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_LargeRadixWideKey": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_PrefillNextWindowCount": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_SmallProbeBoundary": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_SmallProbeBoundaryC0": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_SmallProbeBoundaryWideKey": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_SmallProbeBoundaryWideKeyC0": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PooledLocalHotNative_WideKeyPositive": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PrefixArrivalOwnerPlacementReplacement": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_PreparedGPUServiceGateUpOriginalReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PreparedGPUServiceNativeGateUpOriginalReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_PreparedGPUServiceOriginalMeasurement": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_Q8ResidualCorrection": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_Q8ResidualCorrectionFA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_Q8ResidualCorrectionGDN": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_Q8ResidualGrouped": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_QFNOuterMTPPublication": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_QFNVocabularyVerifierPublicationReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_Qwen4ExpPrimitives": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_Qwen4ExpSnapshotLiveExtents": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_QwenSparseAttention": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_QwenSparseCounterWriterFrontier": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CUDA_QwenSparseFusedPreparation": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_QwenSparseStageSelectorForwarding": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_RetainedGroupedFFNAllSources": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_RetainedGroupedFFNPacketReplay": {
+      "reason": "cuda_conditional_or_device_graph_node",
+      "detail": "PantheonSim v0.2.3 cudaGraphInstantiate rejects device-launch / unsupported CUDA 12.4+/13.0 graph nodes"
+    },
+    "V2_Integration_CUDA_RetainedHCFFNCountedReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_RetainedHCFFNEarlyPacketReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_RetainedHCFFNFragmentRoutingReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_RetainedHCFFNMappedDmaDispatchReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_RetainedHCFFNNativePacketFrontierReplay": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_TwoTermAllFormats": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_TwoTermAllFormatsConcurrentColdIQ": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_TwoTermAllFormatsLargeTiled": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_TwoTermAllFormatsOriginalBlock32": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_TwoTermAllFormatsUntiledLarge": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_TwoTermCpuMigratedQ5": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CUDA_TwoTermOrderedShortK": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CanonicalRouteFold_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CapturedComputeIsolation_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CapturedGDNIsolation_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_CapturedWideTopK_CUDA": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_CapturedWideTopK_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_DeviceGenerationController_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_DeviceGenerationController_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_DirectMTPHistoryFrontierReplay_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_DynamicProbabilityRejectionCounts_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_GDNDeinterleaveLiveRows_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_GPUDeviceContext_CUDA": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_GPUDeviceContext_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_GPUHostRegistrationLifetime_ROCm": {
+      "reason": "host_kernel_or_seccomp_required",
+      "detail": "Requires physical NUMA mbind syscall, /proc/self/pagemap pinned flags, or non-interposed libcuda.so loader check"
+    },
+    "V2_Integration_GPURamPrefixArena_CUDA": {
+      "reason": "cuda_stream_mem_op_unsimulated",
+      "detail": "PantheonSim v0.2.3 lacks Driver API cuStreamWaitValue32/64 timeline stream memory operations"
+    },
+    "V2_Integration_GroupedVerifierRows_CUDA_Attention": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_GroupedVerifierRows_ROCm_WmmaReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_HIPCaptureStreamReentryReplay": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_HIPConcurrentGraphIdentity": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_HIPGraphArgumentGeometry": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_HIPGraphBatchPublication": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_HIPGraphCapture": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_HIPSDMAEventPublication_Held1": {
+      "reason": "rocm_sdma_unsimulated",
+      "detail": "Tests hardware HIP SDMA event publication (rocjitsu runs with HSA_ENABLE_SDMA=0)"
+    },
+    "V2_Integration_HIPSDMAEventPublication_Held32": {
+      "reason": "rocm_sdma_unsimulated",
+      "detail": "Tests hardware HIP SDMA event publication (rocjitsu runs with HSA_ENABLE_SDMA=0)"
+    },
+    "V2_Integration_HIPSDMATimedEventPublication_Held1": {
+      "reason": "rocm_sdma_unsimulated",
+      "detail": "Tests hardware HIP SDMA event publication (rocjitsu runs with HSA_ENABLE_SDMA=0)"
+    },
+    "V2_Integration_HIPSDMATimedEventPublication_Held32": {
+      "reason": "rocm_sdma_unsimulated",
+      "detail": "Tests hardware HIP SDMA event publication (rocjitsu runs with HSA_ENABLE_SDMA=0)"
+    },
+    "V2_Integration_HeldRowProjection_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_HeldRowsProjection_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_HostedActivationPublishedLivePrefix_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_HostedActivationPublishedLivePrefix_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ImmutableLookupWorkerAffinity_CUDA_Bound": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_ImmutableLookupWorkerAffinity_CUDA_Unbound": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_MTPExactHostedVerifierFamily_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_MTPNativeGraphConstruction_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_MTPVerifierPreparation_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_MoECompactProductionPackets_CUDA": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoECompactProductionPackets_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoEExactRowsCapacity_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoEFollowerPredecessorColdSource_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_MoELiveRows_CUDA": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoELiveRows_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoEOriginalSourceRows_CUDA": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoEOriginalSourceRows_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoEPipelineNoPeerHostTail_CUDA1_CPU1": {
+      "reason": "host_kernel_or_seccomp_required",
+      "detail": "Requires physical NUMA mbind syscall, /proc/self/pagemap pinned flags, or non-interposed libcuda.so loader check"
+    },
+    "V2_Integration_MoEPipelineNoPeerHostTail_ROCm1_CPU1": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_MoEProjectionPhases_CUDA": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoEProjectionPhases_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoERouterHiddenQ8_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoERouterLogits_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoERouterOwnedRowsScored_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_MoERouterOwnedRows_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_MoERouterOwnedRows_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_MoERuntimeGrouping_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_NativeWorkerGPUCapturedComputeFrontier_CUDA": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_OrdinaryForwardRetention_CUDA_Hosted": {
+      "reason": "simulator_runtime_or_isa_gap",
+      "detail": "Hits unmodeled PantheonSim v0.2.3 SASS/BF16/pointer behavior or rocjitsu WMMA/HIP-graph introspection gap"
+    },
+    "V2_Integration_OrdinaryForwardRetention_CUDA_Native": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_OrdinaryForwardRetention_ROCm_Hosted": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_OrdinaryForwardRetention_ROCm_Native": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_PipelineForwardPredecessorOrdering_CUDA": {
+      "reason": "cuda_stream_mem_op_unsimulated",
+      "detail": "PantheonSim v0.2.3 lacks Driver API cuStreamWaitValue32/64 timeline stream memory operations"
+    },
+    "V2_Integration_PipelinePrefixState_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_PipelineVerifierAdmissionStream_CUDA": {
+      "reason": "cuda_stream_mem_op_unsimulated",
+      "detail": "PantheonSim v0.2.3 lacks Driver API cuStreamWaitValue32/64 timeline stream memory operations"
+    },
+    "V2_Integration_PlanningExecutionMeasurement_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_PlanningExecutionMeasurement_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_PlanningHostDeviceCapturedClockReplay_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_PlanningHostDeviceService_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_PlanningPreparedClockInvocationReplay_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_PlanningStreamingBandwidth_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_PooledEarlyCurrentCausal_CUDA_RAM": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_PooledEarlyCurrentCausal_CUDA_SSD": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_PrefixRestoreCapacityRetirement_CUDA": {
+      "reason": "cuda_stream_mem_op_unsimulated",
+      "detail": "PantheonSim v0.2.3 lacks Driver API cuStreamWaitValue32/64 timeline stream memory operations"
+    },
+    "V2_Integration_PrefixRestoredChainOwnership_CUDA": {
+      "reason": "cuda_stream_mem_op_unsimulated",
+      "detail": "PantheonSim v0.2.3 lacks Driver API cuStreamWaitValue32/64 timeline stream memory operations"
+    },
+    "V2_Integration_PrefixRichRestoreSectionOwnership_CUDA": {
+      "reason": "cuda_stream_mem_op_unsimulated",
+      "detail": "PantheonSim v0.2.3 lacks Driver API cuStreamWaitValue32/64 timeline stream memory operations"
+    },
+    "V2_Integration_PrefixTerminalVocabularyShard_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_PrefixUnconsumedRestoreOwnership_CUDA": {
+      "reason": "cuda_stream_mem_op_unsimulated",
+      "detail": "PantheonSim v0.2.3 lacks Driver API cuStreamWaitValue32/64 timeline stream memory operations"
+    },
+    "V2_Integration_PreparedNativeQuantisedInspection_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_Qwen35MoECrossHostTicketLowering_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_Qwen35MoEPrefillEarlyCPUTicket_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_Qwen35MoERankLocalCanonicalJoin_ROCm": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_Qwen4ExpBranchConcat_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_QwenSparseCompactConsumerKV_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmCanonicalRouteSlotAllreduce": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ROCmComposedVerifierFiniteMetadata": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmFixedKPrefillProjection": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmFixedKPrefillProjectionWmma": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmFlashAttentionAdaptiveQKReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmFlashAttentionAutomaticQKReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmFlashAttentionWmmaQKReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmFloatingPointerImmediateOriginal": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmFloatingReductionHistoricalTree": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmGDNMergedCoordinates_DK128DV65": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmGDNMergedCoordinates_DK64DV128": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmGDNMergedCoordinates_DK64DV129": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmGDNMixedProjectionCapture": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmGDNValueMajorGrouped": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmGDNValueMajorLongPrefill": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmGroupedFFNNativeArchitecture_gfx1100": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ROCmGroupedHCDownReducePublish": {
+      "reason": "rocm_gfx906_unsimulated",
+      "detail": "Requires physical MI50 (gfx906) cooperative wave64 / 60-CU participant"
+    },
+    "V2_Integration_ROCmGroupingOffsetSlotsReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmHCUpKPairCapturedReplayQ8_0": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmHCUpKPairCapturedReplayQ8_1": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmLMHeadShadowScreenReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmMoEProjectionBoundary": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmMoERouteOwnedGeometryAdmission": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmMoERouteOwnedParallelPartitions": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmNativeQ8N320M512K10240TileByteResetQ8_0": {
+      "reason": "rocm_gfx906_unsimulated",
+      "detail": "Requires physical MI50 (gfx906) cooperative wave64 / 60-CU participant"
+    },
+    "V2_Integration_ROCmNativeQ8N320M512K10240TileByteResetQ8_1": {
+      "reason": "rocm_gfx906_unsimulated",
+      "detail": "Requires physical MI50 (gfx906) cooperative wave64 / 60-CU participant"
+    },
+    "V2_Integration_ROCmNativeQ8N320M512K10240TileByteResetQ8_K": {
+      "reason": "rocm_gfx906_unsimulated",
+      "detail": "Requires physical MI50 (gfx906) cooperative wave64 / 60-CU participant"
+    },
+    "V2_Integration_ROCmNativeQ8N320RowTileByteResetK10240": {
+      "reason": "rocm_gfx906_unsimulated",
+      "detail": "Requires physical MI50 (gfx906) cooperative wave64 / 60-CU participant"
+    },
+    "V2_Integration_ROCmNativeQ8N320RowTileByteResetK2560": {
+      "reason": "rocm_gfx906_unsimulated",
+      "detail": "Requires physical MI50 (gfx906) cooperative wave64 / 60-CU participant"
+    },
+    "V2_Integration_ROCmNativeQ8N320TileByteResetK10240": {
+      "reason": "rocm_gfx906_unsimulated",
+      "detail": "Requires physical MI50 (gfx906) cooperative wave64 / 60-CU participant"
+    },
+    "V2_Integration_ROCmNativeQ8N320TileByteResetK2560": {
+      "reason": "rocm_gfx906_unsimulated",
+      "detail": "Requires physical MI50 (gfx906) cooperative wave64 / 60-CU participant"
+    },
+    "V2_Integration_ROCmNativeQ8SerialGeometry": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmNativeQuantisedRegisterLifetime": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmNativeQuantisedWmmaReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmQwen4ExpFullFP16GDN": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmRetainedPrefillCodebookReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmRoutedVerifierTransactionReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmSharedVerifierTransactionReplay": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCmVerifierAttentionWmmaReplay": {
+      "reason": "simulator_runtime_or_isa_gap",
+      "detail": "Hits unmodeled PantheonSim v0.2.3 SASS/BF16/pointer behavior or rocjitsu WMMA/HIP-graph introspection gap"
+    },
+    "V2_Integration_ROCm_AdaptiveGraphSourceBinding": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ROCm_DeviceCountedVerifierRows": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCm_GDNDenseCompactSnapshots": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCm_GDNDenseSplitRetention": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCm_GDNQKVTwoTermOriginalBundle": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCm_GEMMStageQueryWork_Native16ColumnStridesGrouped": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ROCm_GPUAdaptiveImmutableLookupOwners": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ROCm_HostedLookupAdmissionPublication": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit10Group0": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit10Group1": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit10Group2": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit7Group0": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit7Group1": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit7Group2": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_MoELiveArrivalGridStride": {
+      "reason": "simulator_runtime_or_isa_gap",
+      "detail": "Hits unmodeled PantheonSim v0.2.3 SASS/BF16/pointer behavior or rocjitsu WMMA/HIP-graph introspection gap"
+    },
+    "V2_Integration_ROCm_MoEOverlayCPUQuantizedArithmetic_Group0": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_MoEOverlayCPUQuantizedArithmetic_Group1": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_MoEOverlayCPUQuantizedArithmetic_Group2": {
+      "reason": "concurrent_host_device_spinwait",
+      "detail": "Host/device mapped-memory spinwait (PantheonSim exec-limit) or async host-promotion lane teardown race under emulation"
+    },
+    "V2_Integration_ROCm_PreparedGPUServiceGateUpOriginalReplay": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ROCm_PreparedGPUServiceNativeGateUpOriginalReplay": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ROCm_PreparedGPUServiceOriginalMeasurement": {
+      "reason": "rocm_kernel_driver_sysfs_required",
+      "detail": "Requires physical Linux amdgpu sysfs (/sys/module/amdgpu) or hardware KFD VRAM capacity metadata unavailable in rocjitsu"
+    },
+    "V2_Integration_ROCm_Qwen4ExpPrimitives": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ReadAheadCapturedOverlap_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_ReadAheadCapturedSnapshot_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_RecordedHeadPartitionPolicy_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_RegisteredHostFullSpan_ROCm": {
+      "reason": "host_kernel_or_seccomp_required",
+      "detail": "Requires physical NUMA mbind syscall, /proc/self/pagemap pinned flags, or non-interposed libcuda.so loader check"
+    },
+    "V2_Integration_RepetitionPenalty_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_RepetitionPenalty_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_RouterHadamard32_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_RouterHadamard32_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    },
+    "V2_Integration_ShortHalfProjectionGroup_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_StochasticRawLogitPreservation_CUDA": {
+      "reason": "cuda_cooperative_graph_node_reflection",
+      "detail": "PantheonSim v0.2.3 lacks cuGraphKernelNodeGetParams / cudaKernelNodeAttributeCooperative CUDA graph reflection"
+    },
+    "V2_Integration_StochasticRawLogitPreservation_ROCm": {
+      "reason": "simulator_emulation_time_budget",
+      "detail": "Exceeds 300s per-test CPU ISA emulation time budget on free-tier 4-vCPU runners"
+    }
+  }
+}
