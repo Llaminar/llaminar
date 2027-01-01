@@ -163,6 +163,7 @@ DeepSeekV41GridScratch DeepSeekV41GridScratch::resolve(const DeepSeekV41StateLay
     place(s.experts, product(2, g.routes)); // Pointers.
     place(s.localRoutes, 1 + static_cast<std::size_t>(g.routes));
     place(s.hostedEntries, 1);
+    place(s.laneOffsets, deepSeekV41LaneOffsetWords(r));
     place(s.expertRows, product(g.experts, static_cast<std::size_t>(deepseek41::expertRowWords(rows))));
     place(s.expertFirst, product(2, g.experts + 1u));
     place(s.routeOrder, product(r, g.routes));

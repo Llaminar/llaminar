@@ -544,7 +544,7 @@ namespace llaminar2
                         throw std::logic_error(
                             "Captured device-owned expert routing cannot create a host dispatch endpoint");
                     const auto hosted = hostedDispatchTopologyForForward(device);
-                    if (hosted && (batch_size != 1 || mtp_sidecar_context || predictor || distributed_overlay ||
+                    if (hosted && (batch_size != 1 || mtp_sidecar_context || predictor || (distributed_overlay && !hosted->mapped_ranks) ||
                         !sparse_graph_contract.ownsDispatchAuthority() || !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope())))
                         throw std::logic_error("Admitted hosted continuation lost its original sparse ticket authority");
                     if (sparse_graph_contract.ownsDispatchAuthority() &&

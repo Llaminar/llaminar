@@ -16,6 +16,7 @@
 
 #include "DeepSeekV41Kernels.h"
 #include "backends/DeviceId.h"
+#include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/moe/MoEOverlayHostedDispatchRows.h"
 #include "tensors/TensorType.h"
 
@@ -248,6 +249,9 @@ struct HostedExperts
     DSV4_HD explicit constexpr operator bool() const noexcept { return dispatch.consumer_count != 0; }
 };
 
+/** @brief Other ranks of this host whose CPUs compute routed experts; the launch image has room for their lanes. */
+inline constexpr int kMaxExpertLanes = 8;
+
 /** @brief Every operand of one post grid. All pointers are device addresses. */
 struct PostGridArguments
 {
@@ -267,7 +271,10 @@ struct PostGridArguments
     float *routerLogits = nullptr;               ///< [rows, experts].
     float *routeIds = nullptr, *routeWeights = nullptr; ///< [rows, routes]; ids are FP32 as in every router of the engine.
     DeviceMoELayerRuntime *runtime = nullptr;    ///< Placement table that names the matrices of every expert on this card.
-    HostedExperts hosted;                        ///< Without it, this card holds every expert.
+    HostedExperts hosted;                        ///< Experts on the CPU of this rank, if any.
+    MoEOverlayActivationGridLane lanes[kMaxExpertLanes]; ///< Experts on the CPUs of other ranks.
+    int laneCount = 0;                           ///< Without lanes and a hosted CPU, this card holds every expert.
+    std::int32_t *laneOffsets = nullptr;         ///< [lanes, 2, rows + 1] first compact row and first entry of every row in the packet of a lane.
     std::int32_t *hostedEntries = nullptr;       ///< [1] outputs that the CPU returned.
     // Which rows an expert computes. A decode grid lists the routes of its row that this card computes instead.
     const void **experts = nullptr;              ///< [routes] descriptor by place in the list; decode only.
@@ -283,6 +290,8 @@ struct PostGridArguments
     GridMatrix sharedGate, sharedUp, sharedDown;
     float *sharedGateRow = nullptr, *sharedUpRow = nullptr, *shared = nullptr; ///< [rows, expertWidth] twice, [rows, hidden].
 };
+/** @return Whether a CPU waits for a packet of every layer, also of one that computes nothing. */
+DSV4_HD constexpr bool servesCPUs(const PostGridArguments &a) noexcept { return a.laneCount > 0 || a.hosted; }
 /** @return Words of one expert's row set in PostGridArguments::expertRows. */
 DSV4_HD constexpr int expertRowWords(int rows) noexcept { return (rows + 31) / 32; }
 static_assert(std::is_trivially_copyable_v<PreGridArguments> && std::is_trivially_copyable_v<PostGridArguments>);

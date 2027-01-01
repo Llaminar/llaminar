@@ -24,7 +24,7 @@
 namespace llaminar2
 {
     std::optional<MoEOverlayHostedDispatchTopology> MoEOverlayHostedDispatchTopology::forRank(
-        const MoERoutedExpertPlacementPlan &plan, int rank)
+        const MoERoutedExpertPlacementPlan &plan, int rank, ForeignCPUs foreign)
     {
         if (rank < 0 || !plan.enabled || !plan.isTieredOverlay() ||
             plan.authority_execution != MoEOverlayAuthorityExecutionKind::HostResident)
@@ -41,13 +41,18 @@ namespace llaminar2
             !root->world_rank_known || root->world_rank != rank ||
             root->domain_name != plan.continuation_domain)
             return std::nullopt;
-        MoEOverlayHostedDispatchTopology topology{root->device, rank, {}};
+        MoEOverlayHostedDispatchTopology topology{root->device, rank, {}, false};
         for (const auto &member : participants)
         {
             // A relay to another rank/device domain may need these same hidden
             // rows. It is not described by a local CPU consumer union.
             if (!member.world_rank_known || member.world_rank != rank)
             {
+                if (foreign == ForeignCPUs::MappedLanes && member.world_rank_known && member.device.is_cpu())
+                {
+                    topology.mapped_ranks = true;
+                    continue;
+                }
                 // A CPU expert member on a foreign world rank can never be
                 // served by a rank-local ticket: the multi-rank hosted
                 // composite is not implemented and must fail fast instead of

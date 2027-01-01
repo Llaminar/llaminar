@@ -2392,6 +2392,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/common/ParticipantGraphCoreCollectives.cpp
     models/common/ParticipantGraphCoreForward.cpp
     models/common/RankPlanGraphConfigProjector.cpp
+    models/common/RoutedExpertActivation.cpp
     models/ModelRegistrations.cpp
     models/qwen/QwenGraphBase.cpp
     models/qwen/QwenGraphBaseResidual.cpp

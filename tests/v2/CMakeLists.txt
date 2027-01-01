@@ -11541,6 +11541,7 @@ endfunction()
 add_dsv41_tiny_model("")
 add_dsv41_tiny_model("-bf16" --dense bf16 --experts mxfp4)
 add_dsv41_tiny_model("-q8_0" --dense q8_0 --experts mxfp4)
+add_dsv41_tiny_model("-clamped" --dense q8_0 --experts mxfp4 --swiglu-limit 0.5)
 add_executable(v2_integration_deepseek41_engine
     integration/models/deepseek41/Test__DeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp
     "${DSV41_TINY_MODEL}.gguf" "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
@@ -11634,13 +11635,14 @@ if(HAVE_CUDA)
     # repeat. The preflight set admits no test that needs another one, so these belong to the ordinary CUDA set.
     add_executable(v2_integration_cuda_deepseek41_placements
         integration/models/deepseek41/Test__CUDADeepSeekV41Placements.cpp integration/mpi_gtest_main.cpp
-        "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
+        "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf" "${DSV41_TINY_MODEL}-clamped.gguf")
     target_include_directories(v2_integration_cuda_deepseek41_placements PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(v2_integration_cuda_deepseek41_placements PRIVATE DEEPSEEK41_PLACEMENT_LOGITS="${CMAKE_CURRENT_BINARY_DIR}/deepseek41-placement-logits"
-        DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf" DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf")
+        DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf" DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf"
+        DEEPSEEK41_TINY_MODEL_CLAMPED="${DSV41_TINY_MODEL}-clamped.gguf")
     target_link_libraries(v2_integration_cuda_deepseek41_placements llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
-    foreach(encoding BF16 Q8_0)
-        foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1")
+    foreach(encoding BF16 Q8_0 Clamped)
+        foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "OneCardHalfOnTwoCPUs;1;2" "OneCardFiveOnTwoCPUs;1;2")
             list(GET case 0 name)
             list(GET case 1 cards)
             list(GET case 2 ranks)

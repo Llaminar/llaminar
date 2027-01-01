@@ -1,10 +1,13 @@
 """Write the tiny DeepSeek-V4.1 model of tiny_model.py as one GGUF file.
 
-Usage: write_tiny_model_gguf.py <output> [--dense f32|bf16|q8_0] [--experts f32|bf16|q8_0|mxfp4]
+Usage: write_tiny_model_gguf.py <output> [--dense f32|bf16|q8_0] [--experts f32|bf16|q8_0|mxfp4] [--swiglu-limit X]
 
 Without options every tensor is FP32 and the file is the model of the expected logits. The other encodings change the
 weights, so such a file only serves comparisons of the engine with itself. They widen the experts from 48 to 64, because a
 quantized row needs whole blocks of 32.
+
+The FFN operands of this model stay near 1, so its own SwiGLU limit of 10 never acts. --swiglu-limit X gives layer i the
+limit X * (1 + i / 8); with X = 0.5 a participant that misses the limit, or takes the one of another layer, computes other bytes.
 """
 
 import argparse
@@ -75,7 +78,7 @@ class Metadata:
         self._put("deepseek41." + key, 9, struct.pack(f"<IQ{len(values)}{code}", kind, len(values), *values))
 
 
-def metadata(expert_width):
+def metadata(expert_width, swiglu_limits):
     out = Metadata()
     out.string("general.architecture", "deepseek41")
     out._put("tokenizer.ggml.token_count", 4, struct.pack("<I", m.VOCAB))
@@ -98,7 +101,7 @@ def metadata(expert_width):
         rope__scaling__yarn_beta_fast=m.BETA_FAST, rope__scaling__yarn_beta_slow=m.BETA_SLOW)
     out.boolean("deepseek41.expert_weights_norm", True)
     for key, code, values in (
-            ("swiglu_clamp_exp", "f", [m.SWIGLU_LIMIT] * m.LAYERS), ("swiglu_clamp_shexp", "f", [m.SWIGLU_LIMIT] * m.LAYERS),
+            ("swiglu_clamp_exp", "f", swiglu_limits), ("swiglu_clamp_shexp", "f", swiglu_limits),
             ("attention.compress_ratios", "i", m.RATIOS), ("attention.kv_source_layers", "i", m.KV_SOURCES),
             ("attention.indexer.source_layers", "i", m.INDEX_SOURCES), ("ple.layers", "i", m.ENGRAM_LAYERS),
             ("ple.layer_multipliers", "q", m.ENGRAM_MULTIPLIERS), ("ple.head_vocab_sizes", "q", m.ENGRAM_PRIMES),
@@ -112,6 +115,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--dense", choices=("f32", "bf16", "q8_0"), default="f32")
     parser.add_argument("--experts", choices=tuple(KINDS), default="f32")
+    parser.add_argument("--swiglu-limit", type=float)
     options = parser.parse_args()
     dense, experts = KINDS[options.dense], KINDS[options.experts]
     width = m.EXPERT_WIDTH if (dense, experts) == (F32, F32) else 64
@@ -127,7 +131,8 @@ def main():
         directory += text(tensor.name) + struct.pack(f"<I{len(tensor.shape)}QIQ", len(tensor.shape), *reversed(tensor.shape), kind, len(data))
         data += encode(tensor.values(), kind)
         data += bytes(-len(data) % 32)
-    keys = metadata(width)
+    limit = options.swiglu_limit
+    keys = metadata(width, [m.SWIGLU_LIMIT if limit is None else limit * (1 + layer / 8) for layer in range(m.LAYERS)])
     head = b"GGUF" + struct.pack("<IQQ", 3, len(inventory), keys.count) + keys.data + directory
     partial = options.output.with_name(options.output.name + ".partial")
     partial.write_bytes(head + bytes(-len(head) % 32) + data)

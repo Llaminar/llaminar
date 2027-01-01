@@ -660,6 +660,19 @@ namespace llaminar2
         }
     };
 
+    /**
+     * @brief Both ends of one stage of a follower lane for a resident grid that carries them in its own body.
+     * @details The grid supplies the router rows and the destination of the outputs itself, so those addresses stay empty.
+     */
+    struct MoEOverlayActivationGridLane
+    {
+        MoEOverlayActivationDispatchPackLaunch dispatch{}; ///< Packet, grant and placement of the outgoing rows.
+        MoEOverlayActivationTimelinePublishDeviceBinding release{}; ///< Edge that releases them.
+        MoEOverlayActivationReturnConsumeLaunch returned{}; ///< Packet of the outputs.
+        MoEOverlayActivationTimelineWaitDeviceBinding arrival{}; ///< Edge that announces them.
+    };
+    static_assert(std::is_trivially_copyable_v<MoEOverlayActivationGridLane>);
+
     /** @brief One-row dispatch pack fused with its mapped publication edge. */
     struct MoEOverlayActivationSingleRowDispatchPackLaunch
     {

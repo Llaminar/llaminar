@@ -37,6 +37,8 @@ struct DeepSeekV41PreAttentionScratch
 
 /** @brief Scores of one shortlist pass of a GPU grid may take this much. A pass ends with a join of the whole grid, so it should hold many rows. */
 inline constexpr std::size_t kDeepSeekV41GridScoreBudgetBytes = std::size_t{256} << 20;
+/** @return Words of PostGridArguments::laneOffsets for a chunk of @p rows. */
+constexpr std::size_t deepSeekV41LaneOffsetWords(std::size_t rows) noexcept { return static_cast<std::size_t>(deepseek41::kMaxExpertLanes) * 2 * (rows + 1); }
 /** @brief Word offsets of the regions that the GPU grids need for a chunk of rows. No region outlives its grid. */
 struct DeepSeekV41GridScratch
 {
@@ -49,7 +51,7 @@ struct DeepSeekV41GridScratch
     std::size_t windowKV = 0, compressorKV = 0, compressorScore = 0, latent = 0, indexKey = 0, queryRank = 0, query = 0, indexQuery = 0, indexWeights = 0,
                 scores = 0, blockScores = 0, attentionWeights = 0, attended = 0, outputLow = 0;
     // Post grid.
-    std::size_t routerLogits = 0, experts = 0, localRoutes = 0, hostedEntries = 0, expertRows = 0, expertFirst = 0, routeOrder = 0, inputCodes = 0, inputScales = 0, activationCodes = 0, activationScales = 0,
+    std::size_t routerLogits = 0, experts = 0, localRoutes = 0, hostedEntries = 0, laneOffsets = 0, expertRows = 0, expertFirst = 0, routeOrder = 0, inputCodes = 0, inputScales = 0, activationCodes = 0, activationScales = 0,
                 sharedGate = 0, sharedUp = 0;
     std::size_t words = 0; ///< Extent of the whole root.
     /** @throws std::invalid_argument for non-positive rows; std::overflow_error for unrepresentable extents. */

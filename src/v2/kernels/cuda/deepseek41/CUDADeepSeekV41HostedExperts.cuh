@@ -1,15 +1,16 @@
 /**
  * @file CUDADeepSeekV41HostedExperts.cuh
- * @brief Routed experts on the CPU of this rank: send their rows from the post grid, and receive their outputs in the same grid.
+ * @brief Routed experts on CPUs: send their rows from the post grid, and receive their outputs in the same grid.
  *
- * The packets, their release and their acknowledgement belong to the ExpertOverlay tickets. The CPU serves a ticket while the grid
- * computes its own experts, so nothing here may wait for the end of the grid. Packets count rows from the first one that the layer
- * computes: rows in front of it do not exist for the CPU.
+ * The CPU of this rank gets an ExpertOverlay ticket, the CPU of another rank of the host a stage of its activation lane. Both protocols
+ * are the shared ones; only the copies are made here. A CPU serves its packet while the grid computes its own experts, so nothing may wait
+ * for the end of the grid. Packets count rows from the first one that the layer computes: rows in front of it do not exist for a CPU.
  */
 #pragma once
 
 #include "CUDADeepSeekV41Common.cuh"
 #include "CUDADeepSeekV41Tiles.cuh"
+#include "kernels/common/MoEOverlayActivationPacketDevice.inl"
 #include "kernels/cuda/ops/CUDAPeerPushBulk.cuh"
 
 namespace llaminar2::deepseek41::cuda_grid
@@ -103,4 +104,150 @@ __device__ __forceinline__ void acknowledgeHostedOutputs(const PostGridArguments
     auto *const control = a.hosted.returned.control;
     llaminar2::cuda::peer_push_row_sharded::storeReleaseSysU64(&control->consumed_sequence, __ldcv(&control->published_sequence));
 }
+
+/** @name Lanes to the CPUs of other ranks
+ * @{ */
+/** @brief Places of the rows and entries of lane @p l in its packet: an exclusive prefix over the live rows; one warp. */
+template <class G> __device__ __forceinline__ void countLaneRowsWarp(const PostGridArguments &a, const RowRange &rows, int l)
+{
+    const int lane = static_cast<int>(threadIdx.x & 31u), target = a.lanes[l].dispatch.target_participant_id;
+    const std::int32_t *const placement = heldPlacement(a.lanes[l].dispatch.placement);
+    std::int32_t *const rowsAt = a.laneOffsets + 2 * l * (a.extents.capacity + 1), *const entriesAt = rowsAt + a.extents.capacity + 1;
+    int rowBase = 0, entryBase = 0;
+#pragma unroll 1
+    for (int first = 0; first <= rows.count; first += 32)
+    {
+        const int at = first + lane;
+        int entries = 0;
+        if (at < rows.count)
+        {
+            const float *const ids = atRow(a.routeIds, rows.first + at, G::routes);
+#pragma unroll 1
+            for (int r = 0; r < G::routes; ++r) entries += placement[static_cast<int>(ids[r])] == target;
+        }
+        int before = entries, rowsBefore = entries != 0;
+#pragma unroll
+        for (int stride = 1; stride < 32; stride <<= 1)
+        {
+            const int more = __shfl_up_sync(kFullWarp, before, stride), moreRows = __shfl_up_sync(kFullWarp, rowsBefore, stride);
+            if (lane >= stride)
+            {
+                before += more;
+                rowsBefore += moreRows;
+            }
+        }
+        if (at <= rows.count)
+        {
+            rowsAt[at] = rowBase + rowsBefore - (entries != 0);
+            entriesAt[at] = entryBase + before - entries;
+        }
+        rowBase += __shfl_sync(kFullWarp, rowsBefore, 31);
+        entryBase += __shfl_sync(kFullWarp, before, 31);
+    }
+}
+/** @return Whether the FFN input travels as the codes and scales of the expert contract instead of FP32. */
+__device__ __forceinline__ bool laneTakesCodes(const MoEOverlayActivationDispatchPackLaunch &d)
+{
+    return moeOverlayUsesExactQ8DispatchWire(d.prefill_wire_policy, d.grant->graph_role, d.physical_rows);
+}
+/** @brief Write the records and the FFN input of the rows of every lane into its packet; the whole grid takes part, then it must join. */
+template <class G> __device__ __forceinline__ void packLaneRowsWave(const PostGridArguments &a, const RowRange &rows)
+{
+    forRowWarps(rows, a.laneCount * kCopyPieces<G>, [&](int row, int item) {
+        const int lane = static_cast<int>(threadIdx.x & 31u), at = row - rows.first, l = item / kCopyPieces<G>, piece = item % kCopyPieces<G>;
+        const auto &d = a.lanes[l].dispatch;
+        const float *const ids = atRow(a.routeIds, row, G::routes);
+        const unsigned mine = __ballot_sync(kFullWarp, lane < G::routes && heldPlacement(d.placement)[static_cast<int>(ids[min(lane, G::routes - 1)])] == d.target_participant_id);
+        if (!mine) return;
+        const std::int32_t *const rowsAt = a.laneOffsets + 2 * l * (a.extents.capacity + 1);
+        const int packetRow = rowsAt[at];
+        if (piece == 0)
+        {
+            const int entry = rowsAt[a.extents.capacity + 1 + at];
+            if (lane == 0)
+            {
+                d.packet.row_ids[packetRow] = at;
+                d.packet.entry_offsets[packetRow] = entry;
+            }
+            if (mine >> lane & 1u)
+            {
+                const int place = __popc(mine & ((1u << lane) - 1u));
+                d.packet.expert_ids[entry + place] = static_cast<std::int32_t>(ids[lane]);
+                d.packet.route_weights[entry + place] = atRow(a.routeWeights, row, G::routes)[lane];
+                d.packet.original_route_slots[entry + place] = at * G::routes + lane;
+                d.packet.compact_route_slots[entry + place] = packetRow * G::routes + place;
+            }
+        }
+        float *const wire = atRow(d.packet.hidden_rows_fp32, d.hidden_payload_layout == MoEOverlayActivationHiddenPayloadLayout::CompactRows ? packetRow : at, G::hidden);
+        if (laneTakesCodes(d))
+        {
+            // The experts of every participant read the same rounded input, which the grid has already made for its own.
+            const auto *const codes = reinterpret_cast<const uint4 *>(atRow(a.inputCodes, row, G::hidden));
+            auto *const wireCodes = reinterpret_cast<uint4 *>(wire);
+#pragma unroll 1
+            for (int i = piece * (kCopyColumns / 16) + lane; i < min((piece + 1) * (kCopyColumns / 16), G::hidden / 16); i += 32) wireCodes[i] = codes[i];
+            const int block = piece * (kCopyColumns / 32) + lane;
+            if (block < G::hidden / 32) wire[G::hidden / 4 + block] = atRow(a.inputScales, row, G::hidden / 32)[block];
+            return;
+        }
+        const auto *const from = reinterpret_cast<const float4 *>(atRow(a.normalized, row, G::hidden));
+        auto *const to = reinterpret_cast<float4 *>(wire);
+#pragma unroll 1
+        for (int i = piece * (kCopyColumns / 4) + lane; i < min((piece + 1) * (kCopyColumns / 4), G::hidden / 4); i += 32) to[i] = from[i];
+    });
+    __threadfence_system();
+}
+/** @brief Close and release the packet of lane @p l, whose rows the grid has written; one thread of the grid. */
+template <class G> __device__ __forceinline__ void releaseLaneRows(const PostGridArguments &a, int rows, int l)
+{
+    namespace packet = ::llaminar2::moe_activation_packet_device;
+    const auto &d = a.lanes[l].dispatch;
+    const std::int32_t *const rowsAt = a.laneOffsets + 2 * l * (a.extents.capacity + 1);
+    const int used = rowsAt[rows], entries = rowsAt[a.extents.capacity + 1 + rows];
+    std::uint64_t epoch = 0;
+    (void)heldPlacement(d.placement, &epoch);
+    auto &grant = *d.grant;
+    if (grant.state != packet::raw(MoEOverlayActivationEndpointState::Active) || grant.code != packet::raw(MoEOverlayActivationStatusCode::Success) || grant.placement_epoch != epoch ||
+        grant.physical_rows != d.physical_rows || grant.last_published_stage != static_cast<std::int32_t>(d.stage_ordinal) - 1 ||
+        static_cast<std::size_t>(used) > d.packet.row_capacity || static_cast<std::size_t>(entries) > d.packet.entry_capacity)
+        __trap();
+    d.packet.entry_offsets[used] = entries;
+    if (d.shared_row_writer) grant.published_shared_hidden_bytes += static_cast<std::uint64_t>(used) * (laneTakesCodes(d) ? G::hidden + G::hidden / 32 * sizeof(float) : G::hidden * sizeof(float));
+    packet::finishDispatchMetadata(d, static_cast<std::uint64_t>(used), static_cast<std::uint64_t>(entries), used == 1 ? __ldcv(d.packet.row_ids) : -1);
+    llaminar2::cuda::peer_push_row_sharded::storeReleaseSysU64(a.lanes[l].release.signal, a.lanes[l].release.value);
+}
+/** @brief Wait for the outputs of lane @p l and check that they answer its packet; one thread of the grid. */
+__device__ __forceinline__ void awaitLaneOutputs(const PostGridArguments &a, int l)
+{
+    namespace packet = ::llaminar2::moe_activation_packet_device;
+    const auto &lane = a.lanes[l];
+    const auto &r = lane.returned;
+    while (llaminar2::cuda::peer_push_row_sharded::loadAcquireSysU64(lane.arrival.signal) < lane.arrival.value) __nanosleep(64);
+    auto *const control = const_cast<MoEOverlayActivationEpochControl *>(r.control);
+    const auto &answer = control->buffers[moeOverlayActivationBufferIndex(r.stage_ordinal)].return_descriptor;
+    if (__ldcv(&answer.timeline) != lane.arrival.value || __ldcv(&answer.stage_ordinal) != r.stage_ordinal || __ldcv(&answer.model_layer_index) != r.model_layer_index ||
+        __ldcv(&answer.placement_epoch) != r.grant->placement_epoch || __ldcv(&answer.live_rows) != r.grant->live_rows || __ldcv(&answer.live_entries) != r.grant->live_entries)
+        __trap();
+    packet::publishSuccess(control, r.grant, MoEOverlayActivationEndpoint::Continuation, MoEOverlayActivationOperation::ConsumeReturn, r.stage_ordinal, r.model_layer_index,
+                           lane.arrival.value, /*consumed=*/true, /*published=*/true);
+}
+/** @brief Put every output of every lane, weighted there, into the slot of its route; the whole grid takes part. */
+template <class G> __device__ __forceinline__ void collectLaneOutputsWave(const PostGridArguments &a, const RowRange &rows)
+{
+    forRowWarps(rows, G::routes * kCopyPieces<G>, [&](int row, int item) {
+        const int lane = static_cast<int>(threadIdx.x & 31u), route = item / kCopyPieces<G>, piece = item % kCopyPieces<G>, slot = (row - rows.first) * G::routes + route;
+        const int expert = static_cast<int>(atRow(a.routeIds, row, G::routes)[route]);
+#pragma unroll 1
+        for (int l = 0; l < a.laneCount; ++l)
+        {
+            if (heldPlacement(a.lanes[l].dispatch.placement)[expert] != a.lanes[l].dispatch.target_participant_id) continue;
+            const auto *const from = reinterpret_cast<const float4 *>(atRow(a.lanes[l].returned.returned.canonical_route_contributions_fp32, slot, G::hidden));
+            auto *const to = reinterpret_cast<float4 *>(atRow(a.slots, row * G::routes + route, G::hidden));
+#pragma unroll 1
+            for (int i = piece * (kCopyColumns / 4) + lane; i < min((piece + 1) * (kCopyColumns / 4), G::hidden / 4); i += 32) to[i] = __ldcv(from + i);
+            break;
+        }
+    });
+}
+/** @} */
 } // namespace llaminar2::deepseek41::cuda_grid

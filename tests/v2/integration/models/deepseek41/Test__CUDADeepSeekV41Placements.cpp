@@ -50,7 +50,16 @@ constexpr Placement kPlacements[]{
     {"OneCard", 1, -1, "", 1},
     {"OneCardHalfOnCPU0", 1, 3, "cpu:0", 1},
     {"OneCardFiveOnCPU0", 1, 1, "cpu:0", 1},
+    {"OneCardHalfOnCPU1", 1, 3, "cpu:1", 2},
+    {"OneCardHalfOnTwoCPUs", 1, 3, "cpu:0,cpu:1", 2},
+    {"OneCardFiveOnTwoCPUs", 1, 1, "cpu:0,cpu:1", 2},
 };
+
+/** @return The model file of an encoding. Clamped is Q8_0 with SwiGLU limits that act, as they do in the released model. */
+const char *modelFile(const std::string &encoding)
+{
+    return encoding == "BF16" ? DEEPSEEK41_TINY_MODEL_BF16 : encoding == "Q8_0" ? DEEPSEEK41_TINY_MODEL_Q8_0 : DEEPSEEK41_TINY_MODEL_CLAMPED;
+}
 
 class CUDADeepSeekV41Placement : public ::testing::TestWithParam<std::tuple<Placement, const char *>>
 {
@@ -58,7 +67,7 @@ protected:
     OrchestrationConfig config() const
     {
         const auto &[p, encoding] = GetParam();
-        std::vector<std::string> arguments{"llaminar2", "-m", std::string(encoding) == "BF16" ? DEEPSEEK41_TINY_MODEL_BF16 : DEEPSEEK41_TINY_MODEL_Q8_0,
+        std::vector<std::string> arguments{"llaminar2", "-m", modelFile(encoding),
                                            "-c", std::to_string(kContext), "--no-prefix-cache", "--moe-residency-maintenance", "off"};
         if (p.cards == 1 && !*p.cpus) arguments.insert(arguments.end(), {"--device", "cuda:0"});
         else
@@ -143,5 +152,5 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
         }
 }
 
-INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41Placement, ::testing::Combine(::testing::ValuesIn(kPlacements), ::testing::Values("BF16", "Q8_0")),
+INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41Placement, ::testing::Combine(::testing::ValuesIn(kPlacements), ::testing::Values("BF16", "Q8_0", "Clamped")),
                          [](const auto &info) { return std::string(std::get<0>(info.param).name) + std::get<1>(info.param); });

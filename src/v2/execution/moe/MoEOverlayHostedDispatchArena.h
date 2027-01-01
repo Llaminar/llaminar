@@ -31,6 +31,14 @@ namespace llaminar2
         DeviceId source = DeviceId::invalid(); ///< Exact CUDA continuation ticket publisher.
         int world_rank = -1;                   ///< Physical process owning every member and mapped ticket.
         std::vector<std::int32_t> cpu_members; ///< Original canonical participant ids, in planner order.
+        bool mapped_ranks = false; ///< CPUs of other ranks compute experts too; their rows travel in the mapped activation lanes.
+
+        /** @brief Who serves a CPU participant that belongs to another rank of the same host. */
+        enum class ForeignCPUs : std::uint8_t
+        {
+            Refused,     ///< Nobody: the publisher of this model carries one rank-local ticket only.
+            MappedLanes, ///< The model's resident grid also carries the mapped activation lanes.
+        };
 
         /**
          * @brief Project the only rank-local hosted ticket authority from the admitted topology.
@@ -40,7 +48,7 @@ namespace llaminar2
          *         A distributed/relayed or higher-level transport belongs to a different contract.
          */
         [[nodiscard]] static std::optional<MoEOverlayHostedDispatchTopology> forRank(
-            const MoERoutedExpertPlacementPlan &plan, int rank);
+            const MoERoutedExpertPlacementPlan &plan, int rank, ForeignCPUs foreign = ForeignCPUs::Refused);
     };
 
     /** @brief Shared typed BOM for an ordinary request's serial hosted publication storage. */

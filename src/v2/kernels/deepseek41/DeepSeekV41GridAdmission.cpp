@@ -190,6 +190,22 @@ void admitHostedExperts(const PostGridArguments &a)
     require({{"rows for the CPU", d.hidden.destination}, {"outputs of the CPU", r.compact_preweighted_contributions_fp32}, {"route outputs", a.slots}}, 16);
     require({{"returned outputs", a.hostedEntries}}, 4);
 }
+void admitExpertLanes(const PostGridArguments &a)
+{
+    if (a.laneCount < 0 || a.laneCount > kMaxExpertLanes) refuse("experts lie on the CPUs of " + std::to_string(a.laneCount) + " other ranks; the grid has room for " + std::to_string(kMaxExpertLanes));
+    if (a.laneCount) require({{"row places of the lanes", a.laneOffsets}}, 4);
+    for (int l = 0; l < a.laneCount; ++l)
+    {
+        const auto &d = a.lanes[l].dispatch;
+        const auto &r = a.lanes[l].returned;
+        if (!d.placement.valid() || !d.packet.valid() || !d.control || !d.grant || d.target_participant_id < 0 || d.joint_route_target.enabled() || !r.returned.valid() || !r.grant ||
+            !a.lanes[l].release.valid() || !a.lanes[l].arrival.valid())
+            refuse("a lane to the CPU of another rank is incomplete");
+        if (d.physical_rows != a.extents.capacity || d.packet.d_model != r.returned.d_model || (d.prefill_wire_policy != MoEOverlayActivationPrefillWirePolicy::FP32Canonical && d.prefill_wire_policy != MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchAllRoles))
+            refuse("a lane to the CPU of another rank has another shape or encoding than the grid");
+        require({{"rows of a lane", d.packet.hidden_rows_fp32}, {"outputs of a lane", r.returned.canonical_route_contributions_fp32}, {"route outputs", a.slots}}, 16);
+    }
+}
 } // namespace
 
 void admitPostGrid(const PostGridArguments &a)
@@ -210,6 +226,7 @@ void admitPostGrid(const PostGridArguments &a)
     }
     else require({{"expert row sets", a.expertRows}, {"expert offsets", a.expertFirst}, {"route order", a.routeOrder}}, 4);
     if (a.hosted) admitHostedExperts(a);
+    admitExpertLanes(a);
     requireMatrices({{"ffn_gate_inp", &a.router}, {"ffn_gate_shexp", &a.sharedGate}, {"ffn_up_shexp", &a.sharedUp}, {"ffn_down_shexp", &a.sharedDown}});
     if (!(a.routeScale > 0) || !(a.routedLimit >= 0) || !(a.sharedLimit >= 0)) refuse("route scale and operand limits are invalid");
     if (a.extents.inputLimit != a.extents.queryLimit) refuse("a post grid reads and writes the same rows");

@@ -19,7 +19,7 @@ template <class G> std::unique_ptr<const IGridProgram> postGridProgram(DeviceId 
     image.dense[static_cast<int>(PostWave::GateUp)][0] = denseTask(a.sharedDown, a.sharedGateRow, G::expertWidth, a.shared, G::hidden);
     const bool chunk = a.extents.chunk;
     auto work = chunk ? denseWork<true>(image.dense, kPostRowTiles<G>) : denseWork<false>(image.dense, kPostRowTiles<G>);
-    work.least = a.hosted ? 1 : 0;
+    work.least = servesCPUs(a) ? 1 : 0;
     return std::make_unique<const CooperativeGrid<PostGridImage>>(device, chunk ? &deepSeekV41PostGrid<G, true> : &deepSeekV41PostGrid<G, false>,
                                                                   chunk ? sizeof(PostScratch<G, true>) : sizeof(PostScratch<G, false>), image, work);
 }

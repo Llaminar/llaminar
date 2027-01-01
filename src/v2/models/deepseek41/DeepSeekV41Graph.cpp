@@ -13,6 +13,7 @@
 #include "../../execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4HostedPostSchedule.h"
 #include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41EngramExchangeStage.h"
+#include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41ExpertLanesStage.h"
 #include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41GridStage.h"
 #include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41PreAttentionStage.h"
 #include "../../execution/compute_stages/stages/deepseek41/DeepSeekV41SequenceFrontierStage.h"
@@ -230,11 +231,21 @@ bool DeepSeekV41Graph::declaresWorkspaceOnly() const
     return !input || !executableForwardSubmissionIntent(input->graph_submission_intent);
 }
 
+bool DeepSeekV41Graph::servesCPUs(const ComputeGraph &declared)
+{
+    return std::ranges::any_of(declared.getExecutionOrder(), [&](const std::string &name) {
+        const auto *const stage = declared.getNode(name)->stage.get();
+        return dynamic_cast<const MoEOverlayTicketPublishStage *>(stage) || dynamic_cast<const MoEOverlayActivationDispatchPackStage *>(stage) ||
+               dynamic_cast<const MoEOverlayActivationDispatchPackBatchStage *>(stage);
+    });
+}
+
 std::optional<MoEOverlayHostedDispatchTopology> DeepSeekV41Graph::hostedExperts(DeviceId device) const
 {
     const auto &moe = core_.config().moe;
     if (!device.is_cuda() || !moe.routed_expert_plan || !moe.overlay_mpi_ctx) return std::nullopt;
-    auto topology = MoEOverlayHostedDispatchTopology::forRank(*moe.routed_expert_plan, moe.overlay_mpi_ctx->rank());
+    auto topology = MoEOverlayHostedDispatchTopology::forRank(*moe.routed_expert_plan, moe.overlay_mpi_ctx->rank(),
+                                                              MoEOverlayHostedDispatchTopology::ForeignCPUs::MappedLanes);
     if (topology && topology->source != device) return std::nullopt;
     return topology;
 }
@@ -414,7 +425,7 @@ ComputeGraph DeepSeekV41Graph::buildFFNGraph(const LayerWeights &layer, Activati
             .sharedUp = preparedMatrix(core_, bindings.shared_expert_up, device), .sharedDown = preparedMatrix(core_, bindings.shared_expert_down, device),
             .routerBias = layer.deepseek_v41.router_bias, .runtime = placement};
         ComputeGraph graph;
-        if (!declaresWorkspaceOnly() && hostedExperts(device)) graph = contractHostedLayer(std::move(declared), std::move(post), device);
+        if (!declaresWorkspaceOnly() && servesCPUs(declared)) graph = contractServedLayer(std::move(declared), std::move(post), device);
         else
         {
             const auto grid = prefixOf(layer_idx) + "post_attention";
@@ -436,31 +447,82 @@ ComputeGraph DeepSeekV41Graph::buildFFNGraph(const LayerWeights &layer, Activati
     return moe_.buildFFNGraph(layer, buffers, layer_idx, rows, batch_size, device, stream, sequence_lengths_device, positions_device);
 }
 
-ComputeGraph DeepSeekV41Graph::contractHostedLayer(ComputeGraph declared, DeepSeekV41GridStage::PostAttention post, DeviceId device)
+ComputeGraph DeepSeekV41Graph::contractServedLayer(ComputeGraph declared, DeepSeekV41GridStage::PostAttention post, DeviceId device)
 {
     const GraphComposer nodes(declared);
     std::vector<GraphNodeRef> members;
     std::optional<GraphNodeRef> dispatch, returned, cut;
+    const auto lane = [&](const MoEOverlayMappedActivationDeviceLane &to, const MoEOverlayRoutePlacementDeviceBinding &placement, std::uint32_t stage) {
+        post.lanes.push_back({to, placement, stage});
+    };
     for (const auto &name : declared.getExecutionOrder())
     {
         const auto *const node = declared.getNode(name);
         if (node->device != device) continue;
         const auto reference = members.emplace_back(nodes.ref(name));
-        const auto *const outgoing = dynamic_cast<const MoEOverlayTicketPublishStage *>(node->stage.get());
-        const auto *const incoming = dynamic_cast<const MoEOverlayTicketConsumeStage *>(node->stage.get());
-        if ((outgoing && dispatch) || (incoming && returned)) throw std::invalid_argument("DeepSeek-V4.1: one CPU of a rank holds the experts that the rank keeps in memory");
-        if (outgoing) dispatch = reference;
-        if (incoming) returned = reference;
+        const auto *const stage = node->stage.get();
+        if (const auto *const outgoing = dynamic_cast<const MoEOverlayTicketPublishStage *>(stage))
+        {
+            if (dispatch) throw std::invalid_argument("DeepSeek-V4.1: a rank has one CPU for its experts");
+            dispatch = reference;
+        }
+        else if (dynamic_cast<const MoEOverlayTicketConsumeStage *>(stage))
+        {
+            if (returned) throw std::invalid_argument("DeepSeek-V4.1: a rank has one CPU for its experts");
+            returned = reference;
+        }
+        else if (const auto *const packet = dynamic_cast<const MoEOverlayActivationDispatchPackStage *>(stage))
+            lane(packet->getParams().lane, packet->getParams().placement, packet->getParams().stage_ordinal);
+        else if (const auto *const packets = dynamic_cast<const MoEOverlayActivationDispatchPackBatchStage *>(stage))
+            for (const auto &one : packets->getParams().transaction->lanes()) lane(one, packets->getParams().placement, packets->getParams().transaction->stageOrdinal());
         if (node->heterogeneous_ticket_unit_contract) cut = reference;
     }
-    if (!dispatch || !returned || !cut) throw std::logic_error("DeepSeek-V4.1: a layer with experts on the CPU has no complete pair of tickets");
-    post.hosted = DeepSeekV41GridStage::HostedTickets{
-        .dispatch = dynamic_cast<const MoEOverlayTicketPublishStage &>(*declared.getNode(dispatch->name())->stage).params(),
-        .returned = dynamic_cast<const MoEOverlayTicketConsumeStage &>(*declared.getNode(returned->name())->stage).params()};
-    auto service = deepseek4::bindOriginalHostedPostSchedule(declared, *dispatch, *returned, *cut);
+    if (dispatch.has_value() != returned.has_value() || (dispatch && !cut) || (!dispatch && post.lanes.empty()))
+        throw std::logic_error("DeepSeek-V4.1: a layer with experts on CPUs lost a part of its packets");
+    const int layer = post.layer;
+    const auto lanes = post.lanes;
+    std::optional<HostedMegakernelService> service;
+    if (dispatch)
+    {
+        post.hosted = DeepSeekV41GridStage::HostedTickets{
+            .dispatch = dynamic_cast<const MoEOverlayTicketPublishStage &>(*declared.getNode(dispatch->name())->stage).params(),
+            .returned = dynamic_cast<const MoEOverlayTicketConsumeStage &>(*declared.getNode(returned->name())->stage).params()};
+        service = deepseek4::bindOriginalHostedPostSchedule(declared, *dispatch, *returned, *cut);
+    }
     const auto terminal = nodes.ref(declared.terminalNode());
-    (void)lowerHostedMegakernelRegion(declared, {.members = std::move(members), .terminal = terminal, .replacement = gridStage(core_, chunk_, device, std::move(post))},
-                                      std::move(service));
+    LocalMegakernelRegionSpec region{.members = std::move(members), .terminal = terminal, .replacement = gridStage(core_, chunk_, device, std::move(post))};
+    const auto grid = service ? lowerHostedMegakernelRegion(declared, std::move(region), std::move(*service)) : lowerLocalMegakernelRegion(declared, std::move(region));
+    if (lanes.empty()) return declared;
+
+    if (layer == 0)
+    {
+        std::vector<MoEOverlayMappedActivationDeviceLane> all;
+        for (const auto &one : lanes) all.push_back(one.lane);
+        const auto rows = chunk_ ? chunk_->binding().capacity : 1;
+        lanes_ = std::make_shared<MoEOverlayActivationGridLanes>(device, std::move(all), lanes.front().placement, rows, layer, memory_);
+    }
+    if (!lanes_) throw std::logic_error("DeepSeek-V4.1: the first layer of a graph has no lanes to the CPUs of other ranks");
+    std::uint64_t identity = 0;
+    for (const auto &one : lanes) identity = identity * 31 + MoEOverlayActivationGridLanes::captureIdentity(one.lane);
+    const auto boundary = [&](const char *name, DeepSeekV41ExpertLanesStage::Step step) {
+        declared.addNode(name, std::make_unique<DeepSeekV41ExpertLanesStage>(DeepSeekV41ExpertLanesStage::Params{
+            .device = device, .lanes = lanes_, .identity = identity, .lastStage = lanes.front().stage, .step = step}), device);
+    };
+    if (layer == 0)
+    {
+        boundary("expert_lanes_begin", DeepSeekV41ExpertLanesStage::Step::Begin);
+        declared.addDependency(grid.name(), "expert_lanes_begin");
+    }
+    if (layer + 1 == core_.numLayers())
+    {
+        if (lanes_->deviceScheduled())
+        {
+            boundary("expert_lanes_end", DeepSeekV41ExpertLanesStage::Step::End);
+            declared.addDependency("expert_lanes_end", grid.name());
+            declared.setTerminalNode("expert_lanes_end");
+        }
+        lanes_.reset();
+    }
     return declared;
 }
 

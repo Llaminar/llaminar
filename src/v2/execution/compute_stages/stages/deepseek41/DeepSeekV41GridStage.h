@@ -11,6 +11,7 @@
 
 #include "DeepSeekV41StageOperands.h"
 #include "../../../moe/ICUDANativeArrivalCaptureStage.h"
+#include "../MoEOverlayActivationPacketStages.h"
 #include "../MoEOverlayTicketConsumeStage.h"
 #include "../MoEOverlayTicketPublishStage.h"
 #include "../../../../kernels/deepseek41/DeepSeekV41Grids.h"
@@ -127,6 +128,13 @@ public:
         MoEOverlayTicketPublishStage::Params dispatch;
         MoEOverlayTicketConsumeStage::Params returned;
     };
+    /** @brief One stage of the activation lane to the CPU of another rank; the grid carries both ends. */
+    struct ExpertLane
+    {
+        MoEOverlayMappedActivationDeviceLane lane;
+        MoEOverlayRoutePlacementDeviceBinding placement;
+        std::uint32_t stage = 0;
+    };
     /** @brief The FFN half of a layer. */
     struct PostAttention
     {
@@ -137,6 +145,7 @@ public:
         const TensorBase *routerBias = nullptr;
         DeviceMoELayerRuntime *runtime = nullptr; ///< Placement table of the layer; it names the matrices on this card.
         std::optional<HostedTickets> hosted;      ///< Set when a CPU of this rank holds experts of the layer.
+        std::vector<ExpertLane> lanes;            ///< One for every other rank whose CPU holds experts.
     };
     /** @brief Write the last FFN and read the vocabulary head's input into NORMALIZED. */
     struct ReadHead
@@ -166,6 +175,13 @@ public:
     deepseek41::GridResources resources() const;
     /** @brief Arm the outgoing ticket before every replay. */
     bool prepareGraphLaunch(IDeviceContext *context, void *stream) override;
+    /** @return Whether the grid itself exchanges rows with other participants. */
+    bool isCollectiveStage() const override { return post_.laneCount > 0; }
+    /** @return Transfers inside the grid need no communicator at capture. */
+    CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+    {
+        return isCollectiveStage() ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer : DeepSeekV41DeviceStage::collectiveGraphCaptureAuthority();
+    }
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
     {
         return outbound_ ? GraphLaunchPreparationPolicy::CaptureAndReplay : GraphLaunchPreparationPolicy::CaptureOnly;

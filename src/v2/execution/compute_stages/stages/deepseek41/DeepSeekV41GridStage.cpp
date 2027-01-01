@@ -429,6 +429,13 @@ void DeepSeekV41GridStage::bindPostAttention(const PostAttention &operation)
         bind(a.localRoutes, BufferId::DSV41_SCRATCH, kFP32, 1, 1 + count(m.expertsUsed), Access::Private, "routes_of_this_card", scratch_.localRoutes);
     }
     if (operation.hosted) bindHostedExperts(*operation.hosted);
+    a.laneCount = static_cast<int>(operation.lanes.size());
+    if (a.laneCount) bind(a.laneOffsets, BufferId::DSV41_SCRATCH, kFP32, 1, deepSeekV41LaneOffsetWords(rows_), Access::Private, "lane_offsets", scratch_.laneOffsets);
+    for (const auto &lane : operation.lanes)
+    {
+        identify(MoEOverlayActivationGridLanes::captureIdentity(lane.lane));
+        identify(static_cast<std::uint64_t>(lane.stage));
+    }
     bind(a.inputCodes, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.hidden) / 4, Access::Private, "expert_input_codes", scratch_.inputCodes);
     bind(a.inputScales, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.hidden) / 32, Access::Private, "expert_input_scales", scratch_.inputScales);
     bind(a.activationCodes, BufferId::DSV41_SCRATCH, kFP32, rows_, count(m.expertsUsed, m.expertIntermediate) / 4, Access::Private, "expert_activation_codes",
@@ -480,6 +487,12 @@ void DeepSeekV41GridStage::prepareLaunch()
         extents.blocks = chunk_words_ + DeepSeekV41ChunkWords::kBlocks + role_;
     }
     if (outbound_) post_.hosted = {outbound_->boundNativeHostedDispatch(), inbound_->boundCanonicalRouteTicket()};
+    if (const auto *const operation = std::get_if<PostAttention>(&params_.operation))
+    {
+        require(operation->lanes.size() <= static_cast<std::size_t>(deepseek41::kMaxExpertLanes), "experts lie on the CPUs of more ranks than the grid has lanes for");
+        for (std::size_t l = 0; l < operation->lanes.size(); ++l)
+            post_.lanes[l] = MoEOverlayActivationGridLanes::bind(operation->lanes[l].lane, operation->lanes[l].placement, static_cast<std::int32_t>(rows_), operation->lanes[l].stage, operation->layer);
+    }
     program_ = post ? deepseek41::preparePostGrid(device(), geometry_, post_) : deepseek41::preparePreGrid(device(), geometry_, pre_);
     if (params_.chunk) params_.chunk->sizing(device(), chunk_words_).seal(role_, deepseek41::SizedRows::Layer, extents.inputLimit, program_->work());
 }

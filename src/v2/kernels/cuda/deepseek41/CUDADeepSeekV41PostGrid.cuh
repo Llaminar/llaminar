@@ -22,11 +22,11 @@ enum class PostWave : int
     Read,       ///< FFN input; mixer products beside it.
     Route,      ///< Router scores and shared Gate/Up; the mixer publishes; expert input codes.
     Dispatch,   ///< Selection, weights, placement or row sets; shared SwiGLU.
-    Send,       ///< Hosted only: rows for the CPU.
+    Send,       ///< Rows for the experts on CPUs, if there are any.
     Order,      ///< Chunk only: entries and tiles of every expert, then the rows in order.
     GateUp,     ///< Routed Gate/Up; shared Down.
     Down,
-    Collect,    ///< Hosted only: outputs of the CPU.
+    Collect,    ///< Outputs of the experts on CPUs.
     Count
 };
 inline constexpr int kPostWaves = static_cast<int>(PostWave::Count), kPostDensePerWave = 3;
@@ -133,7 +133,7 @@ template <class G, bool Chunk> __device__ __forceinline__ void dispatchTile(cons
                 const int expert = s.chosen[r];
                 if (!s.held.source->local_compute_mask[expert])
                 {
-                    if (!a.hosted) __trap();
+                    if (!servesCPUs(a)) __trap();
                     continue;
                 }
                 if constexpr (Chunk) atomicOr(atRow(a.expertRows, expert, expertRowWords(a.extents.capacity)) + row / 32, 1u << row % 32);
@@ -235,7 +235,7 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
     auto &scratch = gridScratch<PostScratch<G, Chunk>>();
     auto grid = cooperative_groups::this_grid();
     // The CPU serves the tickets of all layers in order, so one block sends and collects an empty one for a layer that computes nothing.
-    const LiveSpan span = liveSpan<Chunk>(a.extents, static_cast<bool>(a.hosted));
+    const LiveSpan span = liveSpan<Chunk>(a.extents, servesCPUs(a));
     const RowRange rows{span.firstInput(), span.inputs};
     const auto expertTiles = [&](int columnTiles, auto compute) {
         __syncthreads(); // The dense tiles of this block have left the shared memory.
@@ -250,7 +250,7 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
     for (int index = 0; index < kPostWaves; ++index)
     {
         if (!Chunk && index == static_cast<int>(PostWave::Order)) continue;
-        if (!a.hosted && (index == static_cast<int>(PostWave::Send) || index == static_cast<int>(PostWave::Collect))) continue;
+        if (!servesCPUs(a) && (index == static_cast<int>(PostWave::Send) || index == static_cast<int>(PostWave::Collect))) continue;
         denseWave<Chunk>(image.dense[index], scratch.dense, [&](RowSet) { return rows; });
         switch (static_cast<PostWave>(index))
         {
@@ -282,16 +282,28 @@ template <class G, bool Chunk> __global__ __launch_bounds__(kThreads, 2) void de
             });
             break;
         case PostWave::Send:
-            packHostedRowsWave<G>(a, rows);
+            if (a.hosted) packHostedRowsWave<G>(a, rows);
+            for (int l = static_cast<int>(blockIdx.x * kWarps + (threadIdx.x >> 5)); l < a.laneCount; l += static_cast<int>(gridDim.x * kWarps)) countLaneRowsWarp<G>(a, rows, l);
             grid.sync();
-            if (blockIdx.x == 0 && threadIdx.x == 0) releaseHostedRows(a, rows.count);
+            if (a.hosted && blockIdx.x == 0 && threadIdx.x == 0) releaseHostedRows(a, rows.count);
+            if (!a.laneCount) break;
+            packLaneRowsWave<G>(a, rows);
+            grid.sync();
+            for (int l = static_cast<int>(blockIdx.x * kThreads + threadIdx.x); l < a.laneCount; l += static_cast<int>(gridDim.x * kThreads)) releaseLaneRows<G>(a, rows.count, l);
             break;
         case PostWave::Collect:
-            if (blockIdx.x == 0 && threadIdx.x == 0) awaitHostedOutputs(a);
+            if (a.hosted)
+            {
+                if (blockIdx.x == 0 && threadIdx.x == 0) awaitHostedOutputs(a);
+                grid.sync();
+                collectHostedOutputsWave<G>(a, rows);
+                grid.sync();
+                if (blockIdx.x == 0 && threadIdx.x == 0) acknowledgeHostedOutputs(a);
+            }
+            if (!a.laneCount) break;
+            for (int l = static_cast<int>(blockIdx.x * kThreads + threadIdx.x); l < a.laneCount; l += static_cast<int>(gridDim.x * kThreads)) awaitLaneOutputs(a, l);
             grid.sync();
-            collectHostedOutputsWave<G>(a, rows);
-            grid.sync();
-            if (blockIdx.x == 0 && threadIdx.x == 0) acknowledgeHostedOutputs(a);
+            collectLaneOutputsWave<G>(a, rows);
             break;
         case PostWave::Order:
             if constexpr (Chunk)
