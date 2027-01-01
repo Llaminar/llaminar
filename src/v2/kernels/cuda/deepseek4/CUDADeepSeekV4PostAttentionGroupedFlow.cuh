@@ -135,11 +135,10 @@ namespace
                     float scale[128][WideGroupScratch::kChunkRows];          //  4,096 B
                     union
                     {
-                        float part[WideGroupScratch::kChunkRows][8][32];     //  8,192 B (8 warps x 32 cols x 8 rows)
+                        float part[WideGroupScratch::kChunkRows][16][32];    // 16,384 B (8 rows x 16 K-parts x 32 cols: 1 sync/matrix!)
                         float part1[2][16][32];                              //  4,096 B (c == 1 fused Gate+Up fast path)
                     };
-                    float gate[WideGroupScratch::kChunkRows][32];            //  1,024 B
-                    float up[WideGroupScratch::kChunkRows][32];              //  1,024 B
+                    float gate[WideGroupScratch::kChunkRows][32];            //  1,024 B (reduced Gate[0..31]; Up publishes straight to SwiGLU)
                 } gu;
                 struct
                 {
@@ -879,92 +878,100 @@ namespace
             }
         }
 
-        /** @brief Fine-grained 32-col Gate or Up tile for c=2..8 using Hopper INT8 Tensor-Core IMMA (Wave 3e exact, 0 spills). */
-        __device__ __forceinline__ void gateOrUpTileGrouped(const Pointers &mat, unsigned c, GroupedScratch &gs,
-            float (&outBuf)[WideGroupScratch::kChunkRows][32])
+        /** @brief Contiguous 32-col Gate or Up IMMA tile for c=2..8 (512B bursts, top/mid LDG overlap, 1x warp-coalesced exp, 1 sync/matrix, 0-ULP). */
+        __device__ __forceinline__ void gateOrUpTileGrouped(const Pointers &mat, unsigned c, GroupedScratch &gs, bool storeGate)
         {
-            const Plane w = plane(mat);
-            const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
-            const unsigned colBase = (parkedU32(gs.job) & 31u) * 32u;
-            const unsigned g = lane >> 2, j = lane & 3u, r0 = 2u * j, r1 = r0 + 1u;
-#pragma unroll 1
-            for (unsigned half = 0u; half < 2u; ++half)
             {
-                const unsigned part = warp + half * 8u, kBase = part * 8u;
-                float acc0[4] = {}, acc1[4] = {};
-                const unsigned *wpCur = reinterpret_cast<const unsigned *>(w.payload + std::size_t(kBase) * kMiddlePitch + colBase);
-                const std::uint8_t *epCur = w.exponent + std::size_t(kBase) * kMiddlePitch + colBase;
-                unsigned w0L = loadWeightWordStream(wpCur + g * 4u + j);
-                unsigned w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
+                const Plane w = plane(mat);
+                const unsigned t = flow::again(threadIdx.x), warp = t >> 5, lane = t & 31u;
+                const unsigned colBase = (parkedU32(gs.job) & 31u) * 32u;
+                const unsigned g = lane >> 2, j = lane & 3u, r0 = 2u * j, r1 = r0 + 1u;
 #pragma unroll 1
-                for (unsigned h = 0u; h < 8u; ++h)
+                for (unsigned half = 0u; half < 2u; ++half)
                 {
-                    const unsigned k = kBase + h;
-                    const unsigned w1L = loadWeightWordStream(wpCur + (g + 16u) * 4u + j);
-                    const unsigned w1H = loadWeightWordStream(wpCur + (g + 24u) * 4u + j);
-                    unsigned a0, a1, a2, a3;
-                    int d[4];
-                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0L, a0, a2);
-                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0H, a1, a3);
-                    immaM16N8K32(d, a0, a1, a2, a3, gs.gu.input[k][0][g][j], gs.gu.input[k][1][g][j]);
+                    const unsigned part = warp + half * 8u, kBase = part * 8u;
+                    float acc0[4] = {}, acc1[4] = {};
+                    const unsigned *wpCur = reinterpret_cast<const unsigned *>(w.payload + std::size_t(kBase) * kMiddlePitch + colBase);
+                    const std::uint8_t *epCur = w.exponent + std::size_t(kBase) * kMiddlePitch + colBase;
+                    unsigned w0L = loadWeightWordStream(wpCur + g * 4u + j);
+                    unsigned w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
+                    unsigned eCur = __ldg(epCur + lane);
+#pragma unroll 1
+                    for (unsigned h = 0u; h < 8u; ++h)
                     {
-                        const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
-                        const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
-                        const float ws0L = mxWeightScale(__ldg(epCur + g));
-                        acc0[0] = foldBlockScaled(acc0[0], d[0], s0, ws0L);
-                        acc0[1] = foldBlockScaled(acc0[1], d[1], s1, ws0L);
-                        const float ws0H = mxWeightScale(__ldg(epCur + g + 8u));
-                        acc0[2] = foldBlockScaled(acc0[2], d[2], s0, ws0H);
-                        acc0[3] = foldBlockScaled(acc0[3], d[3], s1, ws0H);
+                        const unsigned k = kBase + h;
+                        const unsigned w1L = loadWeightWordStream(wpCur + (g + 16u) * 4u + j);
+                        const unsigned w1H = loadWeightWordStream(wpCur + (g + 24u) * 4u + j);
+                        const float ws = mxWeightScale(eCur);
+                        unsigned a0, a1, a2, a3;
+                        int d[4];
+                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0L, a0, a2);
+                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w0H, a1, a3);
+                        immaM16N8K32(d, a0, a1, a2, a3, gs.gu.input[k][0][g][j], gs.gu.input[k][1][g][j]);
+                        {
+                            const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
+                            const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
+                            const float ws0L = __shfl_sync(0xffffffffu, ws, g);
+                            acc0[0] = foldBlockScaled(acc0[0], d[0], s0, ws0L);
+                            acc0[1] = foldBlockScaled(acc0[1], d[1], s1, ws0L);
+                            const float ws0H = __shfl_sync(0xffffffffu, ws, g + 8u);
+                            acc0[2] = foldBlockScaled(acc0[2], d[2], s0, ws0H);
+                            acc0[3] = foldBlockScaled(acc0[3], d[3], s1, ws0H);
+                        }
+                        if (h + 1u < 8u)
+                        {
+                            wpCur += kMiddlePitch * 4u;
+                            epCur += kMiddlePitch;
+                            w0L = loadWeightWordStream(wpCur + g * 4u + j);
+                            w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
+                            eCur = __ldg(epCur + lane);
+                        }
+                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1L, a0, a2);
+                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1H, a1, a3);
+                        immaM16N8K32(d, a0, a1, a2, a3, gs.gu.input[k][0][g][j], gs.gu.input[k][1][g][j]);
+                        {
+                            const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
+                            const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
+                            const float ws1L = __shfl_sync(0xffffffffu, ws, g + 16u);
+                            acc1[0] = foldBlockScaled(acc1[0], d[0], s0, ws1L);
+                            acc1[1] = foldBlockScaled(acc1[1], d[1], s1, ws1L);
+                            const float ws1H = __shfl_sync(0xffffffffu, ws, g + 24u);
+                            acc1[2] = foldBlockScaled(acc1[2], d[2], s0, ws1H);
+                            acc1[3] = foldBlockScaled(acc1[3], d[3], s1, ws1H);
+                        }
                     }
-                    if (h + 1u < 8u)
+                    if (r0 < c)
                     {
-                        wpCur += kMiddlePitch * 4u;
-                        w0L = loadWeightWordStream(wpCur + g * 4u + j);
-                        w0H = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
+                        gs.gu.part[r0][part][g] = acc0[0];
+                        gs.gu.part[r0][part][g + 8u] = acc0[2];
+                        gs.gu.part[r0][part][g + 16u] = acc1[0];
+                        gs.gu.part[r0][part][g + 24u] = acc1[2];
                     }
-                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1L, a0, a2);
-                    ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(w1H, a1, a3);
-                    immaM16N8K32(d, a0, a1, a2, a3, gs.gu.input[k][0][g][j], gs.gu.input[k][1][g][j]);
+                    if (r1 < c)
                     {
-                        const float s0 = (r0 < c) ? gs.gu.scale[k][r0] : 0.f;
-                        const float s1 = (r1 < c) ? gs.gu.scale[k][r1] : 0.f;
-                        const float ws1L = mxWeightScale(__ldg(epCur + g + 16u));
-                        acc1[0] = foldBlockScaled(acc1[0], d[0], s0, ws1L);
-                        acc1[1] = foldBlockScaled(acc1[1], d[1], s1, ws1L);
-                        const float ws1H = mxWeightScale(__ldg(epCur + g + 24u));
-                        acc1[2] = foldBlockScaled(acc1[2], d[2], s0, ws1H);
-                        acc1[3] = foldBlockScaled(acc1[3], d[3], s1, ws1H);
+                        gs.gu.part[r1][part][g] = acc0[1];
+                        gs.gu.part[r1][part][g + 8u] = acc0[3];
+                        gs.gu.part[r1][part][g + 16u] = acc1[1];
+                        gs.gu.part[r1][part][g + 24u] = acc1[3];
                     }
-                    epCur += kMiddlePitch;
                 }
-                if (r0 < c)
+            }
+            __syncthreads();
+            if (storeGate)
+            {
+                const unsigned t = flow::again(threadIdx.x), warp = t >> 5, lane = t & 31u;
+                if (warp < c)
                 {
-                    gs.gu.part[r0][warp][g] = acc0[0];
-                    gs.gu.part[r0][warp][g + 8u] = acc0[2];
-                    gs.gu.part[r0][warp][g + 16u] = acc1[0];
-                    gs.gu.part[r0][warp][g + 24u] = acc1[2];
-                }
-                if (r1 < c)
-                {
-                    gs.gu.part[r1][warp][g] = acc0[1];
-                    gs.gu.part[r1][warp][g + 8u] = acc0[3];
-                    gs.gu.part[r1][warp][g + 16u] = acc1[1];
-                    gs.gu.part[r1][warp][g + 24u] = acc1[3];
-                }
-                __syncthreads();
-                if (const unsigned rw = t >> 5; rw < c)
-                {
-                    float v = half ? outBuf[rw][lane] : 0.f;
+                    float v = 0.f;
 #pragma unroll
-                    for (unsigned p = 0u; p < 8u; ++p) v = ::moe_accumulate_rn(v, gs.gu.part[rw][p][lane]);
-                    outBuf[rw][lane] = v;
+                    for (unsigned p = 0u; p < 16u; ++p) v = ::moe_accumulate_rn(v, gs.gu.part[warp][p][lane]);
+                    gs.gu.gate[warp][lane] = v;
                 }
                 __syncthreads();
             }
         }
 
-        /** @brief Fine-grained 128-col Warp-K-outer Down sweep (32 jobs/chunk): pipelined DP4A (c==1) + pipelined IMMA w/ prefetched exp (c=2..8). */
+        /** @brief Fine-grained 128-col Warp-K-outer Down sweep (32 jobs/chunk): 2-ahead pipelined DP4A (c==1) + 2x-MLP IMMA (c=2..8). */
         __device__ __forceinline__ void executeDownJobGrouped(const Plane &w, unsigned c,
             WideGroupScratch *plan, GroupedScratch &gs)
         {
@@ -979,12 +986,12 @@ namespace
                 std::size_t off = std::size_t(pair0 * 2u) * 4096u + col;
                 int4 p0 = loadWeightStream16(w.payload + off);
                 unsigned e0 = __ldg(w.exponent + off);
+                int4 p1 = loadWeightStream16(w.payload + off + 4096u);
+                unsigned e1 = __ldg(w.exponent + off + 4096u);
 #pragma unroll 1
                 for (unsigned q = 0u; q < 8u; ++q)
                 {
                     const unsigned pair = pair0 + q, k = pair * 2u;
-                    const int4 p1 = loadWeightStream16(w.payload + off + 4096u);
-                    const unsigned e1 = __ldg(w.exponent + off + 4096u);
                     const float a0 = __fadd_rn(0.f, contrib1Linear(gs.dn.input[k][0][0], gs.dn.input[k][1][0], gs.dn.scale[k][0], p0, e0));
                     if (q + 1u < 8u)
                     {
@@ -992,7 +999,13 @@ namespace
                         p0 = loadWeightStream16(w.payload + off);
                         e0 = __ldg(w.exponent + off);
                     }
-                    gs.dn.part1[pair][colOff] = __fadd_rn(a0, contrib1Linear(gs.dn.input[k + 1u][0][0], gs.dn.input[k + 1u][1][0], gs.dn.scale[k + 1u][0], p1, e1));
+                    const float a1 = __fadd_rn(a0, contrib1Linear(gs.dn.input[k + 1u][0][0], gs.dn.input[k + 1u][1][0], gs.dn.scale[k + 1u][0], p1, e1));
+                    if (q + 1u < 8u)
+                    {
+                        p1 = loadWeightStream16(w.payload + off + 4096u);
+                        e1 = __ldg(w.exponent + off + 4096u);
+                    }
+                    gs.dn.part1[pair][colOff] = a1;
                 }
                 __syncthreads();
                 if (t < 128u)
@@ -1008,20 +1021,18 @@ namespace
             const unsigned warp = t >> 5, lane = t & 31u, g = lane >> 2, j = lane & 3u, r0 = 2u * j, r1 = r0 + 1u;
             const unsigned colBase = colBlock * 128u + warp * 16u;
             float acc0[4] = {};
-            const unsigned *wpCur = reinterpret_cast<const unsigned *>(w.payload + colBase);
-            const std::uint8_t *epCur = w.exponent + colBase;
-            unsigned wL0 = loadWeightWordStream(wpCur + g * 4u + j);
-            unsigned wH0 = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
-            unsigned e0 = unsigned(__ldg(epCur + g)) | (unsigned(__ldg(epCur + g + 8u)) << 8);
+            const unsigned *wp0 = reinterpret_cast<const unsigned *>(w.payload + colBase);
+            const std::uint8_t *ep0 = w.exponent + colBase + (lane < 16u ? lane : (4096u + lane - 16u));
+            unsigned wL0 = loadWeightWordStream(wp0 + g * 4u + j);
+            unsigned wH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
+            unsigned eCur = __ldg(ep0);
 #pragma unroll 1
             for (unsigned pair = 0u; pair < 16u; ++pair)
             {
                 const unsigned k0 = pair * 2u, k1 = k0 + 1u;
-                const unsigned *const wp1 = wpCur + 4096u * 4u;
-                const std::uint8_t *const ep1 = epCur + 4096u;
-                const unsigned wL1 = loadWeightWordStream(wp1 + g * 4u + j);
-                const unsigned wH1 = loadWeightWordStream(wp1 + (g + 8u) * 4u + j);
-                const unsigned e1 = unsigned(__ldg(ep1 + g)) | (unsigned(__ldg(ep1 + g + 8u)) << 8);
+                const unsigned wL1 = loadWeightWordStream(wp0 + 4096u * 4u + g * 4u + j);
+                const unsigned wH1 = loadWeightWordStream(wp0 + 4096u * 4u + (g + 8u) * 4u + j);
+                const float ws = mxWeightScale(eCur);
                 unsigned a0, a1, a2, a3;
                 int d[4];
                 float tp[4] = {};
@@ -1030,30 +1041,30 @@ namespace
                 immaM16N8K32(d, a0, a1, a2, a3, gs.dn.input[k0][0][g][j], gs.dn.input[k0][1][g][j]);
                 {
                     const float s0 = (r0 < c) ? gs.dn.scale[k0][r0] : 0.f, s1 = (r1 < c) ? gs.dn.scale[k0][r1] : 0.f;
-                    const float wsL0 = mxWeightScale(e0 & 255u);
+                    const float wsL0 = __shfl_sync(0xffffffffu, ws, g);
                     tp[0] = foldBlockScaled(0.f, d[0], s0, wsL0);
                     tp[1] = foldBlockScaled(0.f, d[1], s1, wsL0);
-                    const float wsH0 = mxWeightScale(e0 >> 8);
+                    const float wsH0 = __shfl_sync(0xffffffffu, ws, g + 8u);
                     tp[2] = foldBlockScaled(0.f, d[2], s0, wsH0);
                     tp[3] = foldBlockScaled(0.f, d[3], s1, wsH0);
                 }
                 if (pair + 1u < 16u)
                 {
-                    wpCur += 8192u * 4u;
-                    epCur += 8192u;
-                    wL0 = loadWeightWordStream(wpCur + g * 4u + j);
-                    wH0 = loadWeightWordStream(wpCur + (g + 8u) * 4u + j);
-                    e0 = unsigned(__ldg(epCur + g)) | (unsigned(__ldg(epCur + g + 8u)) << 8);
+                    wp0 += 8192u * 4u;
+                    ep0 += 8192u;
+                    wL0 = loadWeightWordStream(wp0 + g * 4u + j);
+                    wH0 = loadWeightWordStream(wp0 + (g + 8u) * 4u + j);
+                    eCur = __ldg(ep0);
                 }
                 ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(wL1, a0, a2);
                 ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<kMX>(wH1, a1, a3);
                 immaM16N8K32(d, a0, a1, a2, a3, gs.dn.input[k1][0][g][j], gs.dn.input[k1][1][g][j]);
                 {
                     const float s0b = (r0 < c) ? gs.dn.scale[k1][r0] : 0.f, s1b = (r1 < c) ? gs.dn.scale[k1][r1] : 0.f;
-                    const float wsL1 = mxWeightScale(e1 & 255u);
+                    const float wsL1 = __shfl_sync(0xffffffffu, ws, g + 16u);
                     acc0[0] = ::moe_accumulate_rn(acc0[0], foldBlockScaled(tp[0], d[0], s0b, wsL1));
                     acc0[1] = ::moe_accumulate_rn(acc0[1], foldBlockScaled(tp[1], d[1], s1b, wsL1));
-                    const float wsH1 = mxWeightScale(e1 >> 8);
+                    const float wsH1 = __shfl_sync(0xffffffffu, ws, g + 24u);
                     acc0[2] = ::moe_accumulate_rn(acc0[2], foldBlockScaled(tp[2], d[2], s0b, wsH1));
                     acc0[3] = ::moe_accumulate_rn(acc0[3], foldBlockScaled(tp[3], d[3], s1b, wsH1));
                 }
@@ -1423,28 +1434,29 @@ namespace
                         __syncthreads();
                     }
                     {
-                        if (plan->chunkCount[parkedU32(gs.job) >> 5] == 1u)
-                        {
-                            gateAndUpSwiGLU1(plan, gs);
-                        }
+                        const unsigned c = plan->chunkCount[parkedU32(gs.job) >> 5];
+                        if (c == 1u) gateAndUpSwiGLU1(plan, gs);
                         else
                         {
                             const unsigned c = plan->chunkCount[parkedU32(gs.job) >> 5];
                             {
                                 const unsigned u = plan->chunkExpert[parkedU32(gs.job) >> 5];
-                                gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]}, c, gs, gs.gu.gate);
+                                gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][0], plan->uniqueExponent[u][0]}, c, gs, true);
                             }
                             {
                                 const unsigned u = plan->chunkExpert[parkedU32(gs.job) >> 5];
-                                gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]}, c, gs, gs.gu.up);
+                                gateOrUpTileGrouped(Pointers{plan->uniquePayload[u][1], plan->uniqueExponent[u][1]}, c, gs, false);
                             }
                             if (const unsigned rw = tid >> 5, lane = tid & 31u; rw < c)
                             {
+                                float vUp = 0.f;
+#pragma unroll
+                                for (unsigned p = 0u; p < 16u; ++p) vUp = ::moe_accumulate_rn(vUp, gs.gu.part[rw][p][lane]);
                                 const unsigned cj = parkedU32(gs.job);
                                 const unsigned pair = plan->chunkPairs[cj >> 5][rw];
                                 const auto &ro = parkedTable(gs)[pair >> 3].experts.routed;
                                 const std::size_t off = std::size_t(pair & 7u) * 1024u + (cj & 31u) * 32u;
-                                rank_experts::publishExpertDecodeSwiGLUK32(gs.gu.gate[rw][lane], gs.gu.up[rw][lane],
+                                rank_experts::publishExpertDecodeSwiGLUK32(gs.gu.gate[rw][lane], vUp,
                                     ro.codes + off, ro.scales + off / 32u, int(lane), ro.operandLimit);
                             }
                         }

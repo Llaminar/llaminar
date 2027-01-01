@@ -919,6 +919,20 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             return {static_cast<const std::uint8_t *>(p.floatingWeights), p.output};
         }
     };
+    /** @brief IndexKV + IndexScore (512 cols, 1 group) for post-Merge projection on Wide CSA !scoring layers. */
+    struct IndexOnlyMatrices
+    {
+        const DecodeIngressArgs &args;
+        __device__ __forceinline__ unsigned index(unsigned m) const { return m + 5u; }
+        __device__ __forceinline__ unsigned count() const { return 2u; }
+        __device__ __forceinline__ unsigned columns(unsigned m) const { return unsigned(args.normalized.projections[index(m)].columns); }
+        __device__ __forceinline__ unsigned group(unsigned) const { return 0u; }
+        __device__ __forceinline__ held::Matrix operator()(unsigned m) const
+        {
+            const auto &p = args.normalized.projections[index(m)];
+            return {static_cast<const std::uint8_t *>(p.floatingWeights), p.output};
+        }
+    };
     /** @brief Compressor-only BF16 state projections (CompKV + CompScore, 2048 cols) shared across row + holder blocks on Wide layers. */
     struct CompStateMatrices
     {
@@ -1037,6 +1051,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
 
         // ---- residual streams, 32 blocks per row (1-wave batched on Wide to read mixer weights ONCE; borrows lentBlocks on CSA !scoring!)
         const auto stateBlocks = [&] { return RowsSchedule::stateBlocks(roles(), scoring()).count; };
+        const auto indexStateRange = [&] {
+            const Schedule rs = Schedule::of(flow::again(parked(frame.grid)), indexHeads);
+            const unsigned lo = 1u + RowsSchedule::lentBlocks(rs, false);
+            const unsigned hi = min(rs.attention, rs.early + Schedule::kRowBlocks);
+            return decode_flow::ColumnRange{lo, hi > lo ? (hi - lo) : 0u};
+        };
+        const auto indexStateBlocks = [&] {
+            return (Wide && Selected && !scoring() && indexStateRange().count) ? indexStateRange().count : stateBlocks();
+        };
         const auto holder = [&] { return b() >= roles().early + Schedule::kRowBlocks ? roles().holder(b()) : ~0u; };
         const auto lentUnit = [&] {
             const unsigned lent = RowsSchedule::lentBlocks(roles(), scoring());
@@ -1187,20 +1210,27 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
                         [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
                 }
-                else if (const RowStateMatrices<true> matrices{{args}, false}; matrices.count())
+                else
                 {
-                    held::planTeams(matrices, teams, RowsSchedule::stateUnit(roles(), false, b()), stateBlocks());
-                    held::preloadTeams<8>(matrices, teams);
-                    if (b() < roles().early)
+                    // Project CompKV + CompScore first across all stateBlocks so both Merge blocks (b < roles().attention)
+                    // and OutputA blocks (b >= roles().attention) finish before Merge! IndexKV + IndexScore runs after Merge
+                    // on b < roles().attention overlapped with OutputA.
+                    if (const CompStateMatrices matrices{args}; matrices.count())
                     {
-                        if (const unsigned r = threadIdx.x; r < rows) frame.inverse[r] = awaitArrival(all, r, RowInputs::kQueryA).inverse;
-                        __syncthreads();
+                        held::planTeams(matrices, teams, RowsSchedule::stateUnit(roles(), false, b()), stateBlocks());
+                        held::preloadTeams<8>(matrices, teams);
+                        if (b() < roles().early)
+                        {
+                            if (const unsigned r = threadIdx.x; r < rows) frame.inverse[r] = awaitArrival(all, r, RowInputs::kQueryA).inverse;
+                            __syncthreads();
+                        }
+                        projectTeamsRows<1, 3u, 2u>(matrices, teams, rows,
+                            [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
+                            [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
+                            [&](unsigned r, unsigned) { all.phase(r).arrive(States); });
+                        held::awaitAllBut<0>();
+                        if (!RowsSchedule::stateUnit(roles(), false, b()) && !threadIdx.x) banks[0].discarded[247] = preNowNs();
                     }
-                    projectTeamsRows<3, 3u, 2u>(matrices, teams, rows,
-                        [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
-                        [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
-                        [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
-                    if (!RowsSchedule::stateUnit(roles(), false, b()) && !threadIdx.x) banks[0].discarded[247] = preNowNs();
                 }
             }
         }
@@ -1514,11 +1544,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             {
                 if (Seats && job == Jobs::IndexState && !RowsSchedule::sharesLateIndex(rows, scoring()))
                     commitSeats<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(all, table.seats.indexer, at, indexBanks, indexState, completes,
-                        [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, scratch.compressor);
+                        [&](unsigned r) { all.phase(r).await(IndexState, indexStateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, scratch.compressor);
                 else if (job == Jobs::IndexState && !RowsSchedule::sharesLateIndex(rows, scoring())) // Otherwise see lateIndexJob().
                     commitRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()),
                         [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); }, completes,
-                        [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, banks[0].discarded,
+                        [&](unsigned r) { all.phase(r).await(IndexState, indexStateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, banks[0].discarded,
                         scratch.compressor);
                 else if (job >= Jobs::First && job - Jobs::First < (Wide ? kMaxRows : rows))
                 {
@@ -2235,6 +2265,36 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 }
             }
         }
+        // Wide CSA !scoring: project IndexKV + IndexScore (512 cols, 1 group) on non-OutputA stateBlocks right after Merge, overlapped with OutputA!
+        if constexpr (Wide && Selected)
+        {
+            if (!scoring())
+            {
+                const auto runIdx = [&] {
+                    const auto rng = indexStateRange();
+                    return rng.count && flow::again(b()) >= rng.first && flow::again(b()) < rng.first + rng.count;
+                };
+                if (runIdx())
+                {
+                    __syncthreads();
+                    std::uint8_t *idxStorage = storage;
+                    asm volatile("" : "+l"(idxStorage));
+                    auto &idxTeams = *reinterpret_cast<held::TeamScratch *>(idxStorage);
+                    {
+                        const auto rng = indexStateRange();
+                        const IndexOnlyMatrices matrices{args};
+                        held::planTeams(matrices, idxTeams, flow::again(b()) - rng.first, rng.count);
+                        held::preloadTeams<8>(matrices, idxTeams);
+                    }
+                    const IndexOnlyMatrices matrices{args};
+                    projectTeamsRows<1, 2u, 4u>(matrices, idxTeams, rows,
+                        [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
+                        [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
+                        [&](unsigned r, unsigned) { all.phase(r).arrive(IndexState); });
+                    held::awaitAllBut<0>();
+                }
+            }
+        }
         if (b() >= roles().attention)
         {
             __syncthreads();
@@ -2296,13 +2356,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             if (const unsigned late = RowsSchedule::lateIndexJob(roles(), b()); RowsSchedule::sharesLateIndex(rows, scoring()) && late <= (Wide ? kMaxRows : rows))
             {
                 __syncthreads();
-                const auto projected = [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); };
+                std::uint8_t *lateStorage = storage;
+                if constexpr (Wide) asm volatile("" : "+l"(lateStorage));
+                auto &lateComp = reinterpret_cast<IngressScratch *>(lateStorage)->compressor;
+                const auto projected = [&](unsigned r) { all.phase(r).await(IndexState, indexStateBlocks()); };
                 if (Seats && !late)
                     foldSeats<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(all, table.seats.indexer, at, indexBanks, completes, projected,
-                        [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, scratch.compressor);
+                        [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, lateComp);
                 else if (!late)
                     foldRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()), indexState, completes, projected,
-                        [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, false, banks[0].discarded, scratch.compressor);
+                        [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, false, banks[0].discarded, lateComp);
                 else
                 {
                     // The folds read the old state.
