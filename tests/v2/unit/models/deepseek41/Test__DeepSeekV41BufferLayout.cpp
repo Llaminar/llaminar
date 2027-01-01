@@ -14,6 +14,7 @@
 #include "planning/DeepSeekV41DenseTPAdmission.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/WorkspaceMemoryEstimator.h"
+#include "utils/DebugEnv.h"
 
 #include <gtest/gtest.h>
 
@@ -165,6 +166,20 @@ TEST(DeepSeekV41BufferLayout, OnlyAGPUArenaHoldsTheExchange)
     EXPECT_EQ(resolver.custom_formulas.at("dsv41_vocab"), 129280u);
     EXPECT_EQ(resolver.custom_formulas.at("dsv41_engram_native_words") * 4, 2048u * 48u * 272u);
     EXPECT_EQ(resolver.custom_formulas.at("dsv41_engram_lookup_words") * 4, 64u);
+}
+
+/** @brief Times and route counts of the grids take memory only while LLAMINAR_DEEPSEEK41_GRID_RECORDS asks for them. */
+TEST(DeepSeekV41BufferLayout, GridRecordsCostNothingWhenTheyAreOff)
+{
+    const auto words = [](bool records) {
+        mutableDebugEnv().runtime_debug.deepseek41_grid_records = records;
+        GraphResolverConfig resolver;
+        applyDeepSeekV41BufferGeometry(resolver, release(), 512, 4096, DeepSeekV41ArenaProgram::GPUGrids);
+        mutableDebugEnv().runtime_debug.deepseek41_grid_records = false;
+        return resolver.custom_formulas.at("dsv41_chunk_word_count");
+    };
+    EXPECT_EQ(words(false), DeepSeekV41ChunkWords::kWords);
+    EXPECT_EQ(words(true), DeepSeekV41ChunkWords::routeCounts(40, 384, true, 40));
 }
 
 TEST(DeepSeekV41BufferLayout, SchemaDeclaresEveryRootOnce)

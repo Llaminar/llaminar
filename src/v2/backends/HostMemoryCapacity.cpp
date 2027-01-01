@@ -245,7 +245,15 @@ namespace llaminar2
         return parseLinuxHostMemoryInfo(readTextFile("/proc/meminfo"));
     }
 
-    std::optional<std::size_t> parseMemoryGroupAvailable(
+    std::string MemoryGroupAvailability::refusal(std::size_t planned, std::size_t ranks) const
+    {
+        const std::size_t spare = ranks * kUnplannedHostBytesPerRank;
+        if (limit != Limit::Bytes || (planned <= bytes && spare <= bytes - planned)) return {};
+        return "The ranks of this host plan " + std::to_string(planned) + " bytes of host memory and need " + std::to_string(spare) +
+               " beyond the plan, and their memory control group still allows " + std::to_string(bytes);
+    }
+
+    MemoryGroupAvailability parseMemoryGroupAvailability(
         std::string_view limit, std::string_view usage, std::string_view stat)
     {
         const auto number = [](std::string_view text) -> std::optional<std::size_t>
@@ -257,7 +265,8 @@ namespace llaminar2
         };
         const auto most = number(limit), used = number(usage);
         // Version 1 writes the largest page-aligned number for "no limit", version 2 the word "max".
-        if (!most || !used || *most >= std::size_t{1} << 62) return std::nullopt;
+        if (limit.starts_with("max") || (most && *most >= std::size_t{1} << 62)) return {.limit = MemoryGroupAvailability::Limit::None};
+        if (!most || !used) return {};
         std::istringstream lines{std::string(stat)};
         std::size_t cache = 0, all_cache = 0, value = 0;
         bool hierarchical = false;
@@ -271,15 +280,15 @@ namespace llaminar2
             }
         }
         const std::size_t held = *used - std::min(*used, hierarchical ? all_cache : cache);
-        return *most - std::min(*most, held);
+        return {.limit = MemoryGroupAvailability::Limit::Bytes, .bytes = *most - std::min(*most, held)};
     }
 
-    std::optional<std::size_t> observeMemoryGroupAvailable()
+    MemoryGroupAvailability observeMemoryGroupAvailability()
     {
         const std::string root = "/sys/fs/cgroup/";
         if (const auto limit = readTextFile(root + "memory.max"); !limit.empty())
-            return parseMemoryGroupAvailable(limit, readTextFile(root + "memory.current"), readTextFile(root + "memory.stat"));
-        return parseMemoryGroupAvailable(readTextFile(root + "memory/memory.limit_in_bytes"),
+            return parseMemoryGroupAvailability(limit, readTextFile(root + "memory.current"), readTextFile(root + "memory.stat"));
+        return parseMemoryGroupAvailability(readTextFile(root + "memory/memory.limit_in_bytes"),
             readTextFile(root + "memory/memory.usage_in_bytes"), readTextFile(root + "memory/memory.stat"));
     }
 

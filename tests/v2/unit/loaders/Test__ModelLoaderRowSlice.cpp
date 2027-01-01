@@ -27,6 +27,7 @@
 #include "../../utils/CPUJointSourceTestPlan.h"
 #include "loaders/WeightIdentity.h"
 #include "loaders/WeightManager.h"
+#include "loaders/BoundedGPUExpertSource.h"
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/TensorKernels.h"
 #include "../../utils/QuantizedVerifierFormats.h"
@@ -332,6 +333,8 @@ namespace llaminar2
             int selection_calls = 0;
             bool missing_projection = false;
             size_t native_calls=0;
+            std::string named_architecture; ///< Reported instead of the file's, when set.
+            std::string architecture() const override { return named_architecture.empty() ? ModelLoader::architecture() : named_architecture; }
             std::function<void(const NativeWeightSourceWindow&,std::span<const std::byte>)> observe_native;
             /** @brief Exercise the actual common reader and independently observe its exact source window. */
             void readNativeWeightSourceWindow(const std::string& name,const NativeWeightSourceWindow& window,
@@ -965,6 +968,57 @@ namespace llaminar2
             EXPECT_GT(observed->native_calls,1u);EXPECT_EQ(observed->selection_calls,0);
             EXPECT_EQ(observed->projection_calls,0);EXPECT_EQ(observed->whole_calls,0);
 
+        }
+
+        /**
+         * @test Experts of a card that have gaps are read from the file by the load ring for DeepSeek-V4.1. A copy would stay on the heap
+         * until the cards have all experts, 85 GiB for two of them, and no plan contains it. Every other model and every gapless selection keeps its path.
+         */
+        TEST_P(ModelLoaderExpertSelectionTest, ScatteredCardExpertsOfDeepSeekV41AreNotCopied)
+        {
+            rebuildFiniteProjectionSource(true,kTensorName);
+            const auto materialize=[&](const char *architecture,std::vector<int> experts,const auto &check) {
+                SCOPED_TRACE(std::string(architecture)+", first expert "+std::to_string(experts.front()));
+                auto *observed=observeProjectionSource(true);
+                observed->named_architecture=architecture;
+                WeightRequirement request;
+                request.canonical_name=source_tensor_name_;
+                request.role=WeightRole::MoEExpertGate;
+                request.derivation=WeightDerivationKind::ExpertSlice;
+                request.layer=7;
+                request.target_device=DeviceId::cuda(0);
+                request.slice=projection(0,columns_);
+                request.slice.expert_count=experts.size();
+                request.slice.expert_ids=experts;
+                request.slice.inner_is_presliced=true;
+                WeightPlan plan(InferenceStrategy{.model_id=ModelContextId{91}},PhysicalMemoryOwner::RoutedExpertWeights);
+                plan.add(request);
+                WeightManager manager(*loader_,mpi_ctx_);
+                const auto frozen=manager.materialize(plan);
+                ASSERT_EQ(frozen.bindings().size(),1u);
+                const auto &tensor=*frozen.bindings().front().tensor;
+                EXPECT_EQ(tensor.shape(),(std::vector<size_t>{columns_,kRowsPerExpert,experts.size()}));
+                check(tensor,*observed);
+            };
+            materialize("deepseek41",{0,2,4},[&](const TensorBase &tensor,const ProjectionObservedLoader &loader) {
+                const auto *source=boundedGPUWeightSource(tensor);
+                ASSERT_NE(source,nullptr)<<"the experts were copied to the heap";
+                EXPECT_EQ(tensor.size_bytes(),0u);
+                EXPECT_EQ(loader.selection_calls,0);
+                EXPECT_EQ(loader.native_calls,0u)<<"declaring the experts must not read them";
+                ASSERT_EQ(source->sourceBytes(),3*bytes_per_expert_);
+                std::vector<std::byte> read(source->sourceBytes());
+                source->source()->read(0,read);
+                for(size_t place=0;place<3;++place)
+                    EXPECT_EQ(std::memcmp(read.data()+place*bytes_per_expert_,source_bytes_.data()+2*place*bytes_per_expert_,bytes_per_expert_),0)<<"expert "<<2*place;
+            });
+            const auto keeps_its_path=[&](const TensorBase &tensor,const ProjectionObservedLoader &loader) {
+                EXPECT_EQ(boundedGPUWeightSource(tensor),nullptr);
+                EXPECT_EQ(loader.selection_calls,1);
+            };
+            materialize("deepseek41",{1,2,3},keeps_its_path);
+            materialize("deepseek4",{0,2,4},keeps_its_path);
+            materialize("qwen35moe",{0,2,4},keeps_its_path);
         }
 
         /** @test Full partition participates in stable binding identity, even with identical local bytes. */

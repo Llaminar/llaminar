@@ -88,17 +88,45 @@ namespace llaminar2
     [[nodiscard]] HostMemoryCapacityObservation observeSystemMemoryCapacity();
 
     /**
-     * @brief Bytes that the processes of one memory control group can still allocate.
+     * @brief Host memory that one rank holds beyond its plan: code, slack of the allocator and the runtimes of the GPU driver, NCCL and MPI.
+     * @details At most 1.3 GiB were measured. A test holds the ranks of DeepSeek-V4.1 to this bound, and their admission keeps it free.
+     */
+    inline constexpr std::size_t kUnplannedHostBytesPerRank = std::size_t{3} << 29;
+
+    /** @brief What the memory control group of a process still allows. */
+    struct MemoryGroupAvailability
+    {
+        enum class Limit : std::uint8_t
+        {
+            Unreadable, ///< No counters, or counters in an unknown form.
+            None,       ///< The group has no limit, so the memory of the nodes decides.
+            Bytes       ///< @ref bytes are left.
+        };
+        Limit limit = Limit::Unreadable;
+        std::size_t bytes = 0;
+
+        /**
+         * @brief Check a plan against the group.
+         * @param planned Bytes that all ranks of the host still allocate.
+         * @param ranks Ranks of the host; each one needs kUnplannedHostBytesPerRank on top.
+         * @return Why the plan does not fit, or an empty text.
+         */
+        [[nodiscard]] std::string refusal(std::size_t planned, std::size_t ranks) const;
+        friend bool operator==(const MemoryGroupAvailability &, const MemoryGroupAvailability &) = default;
+    };
+
+    /**
+     * @brief Read the counters of one memory control group.
      * @param limit Text of `memory.max` (v2) or `memory.limit_in_bytes` (v1).
      * @param usage Text of `memory.current` or `memory.usage_in_bytes`.
      * @param stat Text of `memory.stat`. Its file cache, also that of child groups, is reclaimed before the limit is reached.
-     * @return Limit minus the use that cannot be reclaimed, or nothing without a limit or without readable counters.
+     * @return Limit minus the use that cannot be reclaimed.
      */
-    [[nodiscard]] std::optional<std::size_t> parseMemoryGroupAvailable(
+    [[nodiscard]] MemoryGroupAvailability parseMemoryGroupAvailability(
         std::string_view limit, std::string_view usage, std::string_view stat);
 
     /** @return The same for the group of this process, where the control-group files are mounted. */
-    [[nodiscard]] std::optional<std::size_t> observeMemoryGroupAvailable();
+    [[nodiscard]] MemoryGroupAvailability observeMemoryGroupAvailability();
 
     /**
      * @brief Allocatable bytes of an integrated accelerator's shared host pool.

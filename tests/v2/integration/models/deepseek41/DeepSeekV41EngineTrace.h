@@ -119,8 +119,8 @@ struct DeviceGraphOrchestratorModelStateTestAccess
         auto *const device = static_cast<std::int32_t *>(tensor.gpu_data_ptr()) + DeepSeekV41ChunkWords::kWords;
         const auto bytes = (tensor.numel() - DeepSeekV41ChunkWords::kWords) * 4;
         std::size_t layers = 1;
-        while (DeepSeekV41ChunkWords::rootWords(layers, experts) < tensor.numel()) ++layers;
-        if (tensor.numel() != DeepSeekV41ChunkWords::rootWords(layers, experts)) throw std::logic_error("the records have another geometry");
+        while (DeepSeekV41ChunkWords::rootWords(layers, experts, true) < tensor.numel()) ++layers;
+        if (tensor.numel() != DeepSeekV41ChunkWords::rootWords(layers, experts, true)) throw std::logic_error("the records have another geometry");
         GridRecords records;
         records.times.resize(2 * layers + 1);
         records.routes.resize(2 * layers * experts);

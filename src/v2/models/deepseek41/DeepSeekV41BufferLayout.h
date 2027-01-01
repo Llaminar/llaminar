@@ -89,7 +89,8 @@ struct DeepSeekV41ChunkWords
     /** @return First word of the route counts of a layer, in decode or in prefill. */
     static constexpr std::size_t routeCounts(std::size_t layers, std::size_t experts, bool prefill, std::size_t layer) noexcept { return times(2 * layers + 1) + ((prefill ? layers : 0) + layer) * experts; }
     /** @} */
-    static constexpr std::size_t rootWords(std::size_t layers, std::size_t experts) noexcept { return routeCounts(layers, experts, true, layers); }
+    /** @return Extent of the root. Without the switch it ends at kWords. */
+    static constexpr std::size_t rootWords(std::size_t layers, std::size_t experts, bool records) noexcept { return records ? routeCounts(layers, experts, true, layers) : kWords; }
 };
 
 /** @brief Which program computes the layers: the CPU stages or the GPU grids. */

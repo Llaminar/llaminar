@@ -726,20 +726,25 @@ namespace llaminar2
                         if(admitted.size()!=1u)throw std::logic_error("Standalone overlay finalization lost its exact stage");
                         selected_capacity=std::move(admitted.front());
                         // The nodes may have more free memory than the control group of these processes.
-                        if(const auto available=profile.deepseek_v41?observeMemoryGroupAvailable():std::nullopt)
+                        if(profile.deepseek_v41)
                         {
+                            using Limit=MemoryGroupAvailability::Limit;
+                            const auto group=observeMemoryGroupAvailability();
+                            const auto here=cluster_inventory_.ranks.at(static_cast<std::size_t>(plan_.rank)).node_id;
                             std::size_t planned=0;
                             for(const auto& bom:selected_capacity->physical_memory_admission->plan().resources())
-                                if(bom.resource().device.is_cpu() && cluster_inventory_.ranks.at(static_cast<std::size_t>(bom.resource().world_rank)).node_id==
-                                       cluster_inventory_.ranks.at(static_cast<std::size_t>(plan_.rank)).node_id)
+                                if(bom.resource().device.is_cpu() && cluster_inventory_.ranks.at(static_cast<std::size_t>(bom.resource().world_rank)).node_id==here)
                                     planned+=bom.incrementalBytes();
-                            LOG_INFO("[MoEOverlayCapacity] The ranks of this host plan "<<planned<<" bytes of host memory; the memory control group still allows "<<*available);
-                            if(planned>*available)
-                                throw PhysicalMemoryCapacityExhausted("The ranks of this host plan "+std::to_string(planned)+
-                                    " bytes of host memory, and the memory control group still allows "+std::to_string(*available));
+                            const auto ranks=static_cast<std::size_t>(std::count_if(cluster_inventory_.ranks.begin(),cluster_inventory_.ranks.end(),
+                                [&](const auto& rank){return rank.node_id==here;}));
+                            if(group.limit==Limit::Bytes)
+                                LOG_INFO("[MoEOverlayCapacity] The ranks of this host plan "<<planned<<" bytes of host memory; the memory control group still allows "<<group.bytes);
+                            if(group.limit==Limit::Unreadable)
+                                LOG_WARN("[MoEOverlayCapacity] The limit of the memory control group cannot be read; the plan was checked against the memory of the nodes only");
+                            if(const auto refusal=group.refusal(planned,ranks);!refusal.empty())
+                                throw PhysicalMemoryCapacityExhausted(refusal+". Shorter prefill chunks need less: set --moe-overlay-prefill-segment-rows and --prefill-max-bucket-size below "+
+                                    std::to_string(selected_prefill_segment_rows));
                         }
-                        else if(profile.deepseek_v41)
-                            LOG_WARN("[MoEOverlayCapacity] The limit of the memory control group cannot be read; the plan was checked against the memory of the nodes only");
                         return true;
                     });
                     if(!table_result.succeeded())

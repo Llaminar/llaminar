@@ -7,6 +7,7 @@
 #include "DeepSeekV41SizeArithmetic.h"
 #include "../../execution/qwen4exp/ImmutableLookupProtocol.h"
 #include "../../kernels/deepseek41/DeepSeekV41Grids.h"
+#include "../../utils/DebugEnv.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -74,7 +75,7 @@ std::vector<std::pair<std::string, std::size_t>> formulas(const DeepSeekV41Memor
         all.emplace_back("dsv41_ffn_output_elements", DeepSeekV41FFNOutput::resolve(g, rows, static_cast<int>(share.participants)).elements);
         all.emplace_back("dsv41_vocab", g.vocab);
         all.emplace_back("dsv41_engram_native_words", product(static_cast<std::size_t>(rows), product(product(g.engram_layers.size(), g.engram_rows_per_layer), g.engram_row_bytes) / 4));
-        all.emplace_back("dsv41_chunk_word_count", DeepSeekV41ChunkWords::rootWords(g.layers, g.experts));
+        all.emplace_back("dsv41_chunk_word_count", DeepSeekV41ChunkWords::rootWords(g.layers, g.experts, debugEnv().runtime_debug.deepseek41_grid_records));
         all.emplace_back("dsv41_engram_lookup_words", sizeof(qwen4exp::ImmutableLookupDeviceState) / 4);
     }
     return all;

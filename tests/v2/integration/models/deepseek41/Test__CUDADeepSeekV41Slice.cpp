@@ -12,6 +12,7 @@
 #include "DeepSeekV41EngineTrace.h"
 
 #include "backends/BackendManager.h"
+#include "backends/HostMemoryCapacity.h"
 #include "config/OrchestrationConfigParser.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
@@ -405,7 +406,7 @@ TEST(CUDADeepSeekV41Slice, HoldsThePlannedHostMemory)
               << most / 1048576 << std::endl;
     std::cout << memory->rankAttestationSummary(false) << std::endl;
     // Code, allocator slack and the runtimes of the driver and of MPI are no part of the plan.
-    std::size_t unplanned = std::size_t{3} << 29;
+    std::size_t unplanned = kUnplannedHostBytesPerRank;
 #ifdef ENABLE_PIPELINE_SNAPSHOTS
     // Such a build also keeps three snapshot buffers per card in host memory. A Release build has none.
     using G = deepseek41::ReleaseGeometry;

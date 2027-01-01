@@ -65,8 +65,9 @@ A card has 93.58 GiB. Leaving 12 GiB for workspace and runtime admits 200 of 384
 makes the real decision.
 
 **Which experts.** The layers before the last KV source (0-19) get twice the experts of the later ones, about 298 and 150: they compute every
-row of a prompt, the later ones only the rows that the last logits need. `max-experts-per-layer=224` in the tier of the cards gives the even
-split back. Inside a layer the experts with the lowest numbers go to the cards unless a routing prior ranks them:
+row of a prompt, the later ones only the rows that the last logits need. `max-experts-per-layer=N` in the tier of the cards gives the even
+split back, when N is the average that this start can place: the log names it as `avg_tier0_cap` when a routing prior is used. On two
+H100 NVL it is 224 with chunks of 2,048 rows and 230 to 232 with 512. A smaller N moves experts to host memory, a larger one leaves the split uneven. Inside a layer the experts with the lowest numbers go to the cards unless a routing prior ranks them:
 `--moe-routing-prior docs/v2/projects/2026-12/deepseek-v4.1-flash-1214.moe-routing-prior.json`. This file holds the mean share of every expert over 25
 texts (prose, documentation, chat and maths, 8 natural and 8 programming languages). `--moe-startup-seeding off` or leaving the file out restores
 the order by number. No placement changes a byte of the logits.
@@ -89,9 +90,14 @@ before layer 1, waits for them. Layer 14 finds its rows on the card. These two l
 rows are decoded inside the pre grid. The token map (0.5 MB) is a constant of the card's arena. Prefill will gather a chunk ahead.
 RAM is the default. Beside the experts no node of the target host holds the table, so its end may lie on the nodes of other ranks: the plan cuts
 it so that all nodes keep the same free memory, each rank claims the part on its node, and the reading rank maps all parts as one range. The
-plan of all ranks of a host must also fit the memory limit of its control group. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
+plan of all ranks of a host, with 1.5 GiB per rank for the code and the runtimes that no plan contains, must also fit the memory limit of its control group. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
 explicit, separately measured mode, never entered automatically; the NFS volume is not a supported source for it.
 On this node the full 209 GB table would take the root file system that holds `/scratch` from 72% to about 86%.
+
+**Host memory outside or above the plan.** One rank with two cards and its CPU (`cards=cuda:0,cuda:1` with `cpu:0`) plans the workspace of
+its CPU experts twice: 1.19 GiB too much with chunks of 512 rows, 4.75 GiB with 2,048. The complete model may be refused there although
+it fits; two ranks plan it once. `--no-mmap` is accepted, but the cards then copy their dense weights, 4.6 GiB for 10 layers, and no plan
+contains these copies. Leave mapping on for this model.
 
 ## The two grids
 

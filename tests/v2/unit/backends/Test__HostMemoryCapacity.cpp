@@ -34,12 +34,28 @@ namespace llaminar2::test
     TEST(HostMemoryCapacity, MemoryGroupLimitIgnoresReclaimableFileCache)
     {
         constexpr auto v1 = "cache 500\ninactive_file 1\nactive_file 1\ntotal_cache 600\ntotal_shmem 200\ntotal_inactive_file 300\ntotal_active_file 100\n";
-        EXPECT_EQ(parseMemoryGroupAvailable("1000\n", "900\n", v1), 500u);
-        EXPECT_EQ(parseMemoryGroupAvailable("1000\n", "900\n", "anon 500\ninactive_file 250\nactive_file 50\n"), 400u);
-        EXPECT_EQ(parseMemoryGroupAvailable("1000\n", "1400\n", "inactive_file 100\nactive_file 0\n"), 0u);
-        EXPECT_FALSE(parseMemoryGroupAvailable("max\n", "900\n", v1));
-        EXPECT_FALSE(parseMemoryGroupAvailable("9223372036854771712\n", "900\n", v1)) << "version 1 without a limit";
-        EXPECT_FALSE(parseMemoryGroupAvailable("", "", ""));
+        using Group = MemoryGroupAvailability;
+        const auto left = [](std::size_t bytes) { return Group{.limit = Group::Limit::Bytes, .bytes = bytes}; };
+        EXPECT_EQ(parseMemoryGroupAvailability("1000\n", "900\n", v1), left(500));
+        EXPECT_EQ(parseMemoryGroupAvailability("1000\n", "900\n", "anon 500\ninactive_file 250\nactive_file 50\n"), left(400));
+        EXPECT_EQ(parseMemoryGroupAvailability("1000\n", "1400\n", "inactive_file 100\nactive_file 0\n"), left(0));
+        EXPECT_EQ(parseMemoryGroupAvailability("max\n", "900\n", v1).limit, Group::Limit::None);
+        EXPECT_EQ(parseMemoryGroupAvailability("9223372036854771712\n", "900\n", v1).limit, Group::Limit::None) << "version 1 without a limit";
+        EXPECT_EQ(parseMemoryGroupAvailability("", "", "").limit, Group::Limit::Unreadable);
+        EXPECT_EQ(parseMemoryGroupAvailability("1000\n", "", v1).limit, Group::Limit::Unreadable);
+    }
+
+    /** @test Ranks hold more than they plan, so a plan that just fits would be killed while it loads. */
+    TEST(HostMemoryCapacity, MemoryGroupCheckKeepsRoomForWhatNoPlanContains)
+    {
+        using Group = MemoryGroupAvailability;
+        constexpr std::size_t planned = std::size_t{320} << 30;
+        const auto refusal = [&](Group::Limit limit, std::size_t bytes) { return Group{.limit = limit, .bytes = bytes}.refusal(planned, 2); };
+        EXPECT_EQ(refusal(Group::Limit::Bytes, planned + 2 * kUnplannedHostBytesPerRank), "");
+        EXPECT_NE(refusal(Group::Limit::Bytes, planned + 2 * kUnplannedHostBytesPerRank - 1).find("still allows"), std::string::npos);
+        EXPECT_NE(refusal(Group::Limit::Bytes, planned - 1), "");
+        EXPECT_EQ(refusal(Group::Limit::None, 0), "");
+        EXPECT_EQ(refusal(Group::Limit::Unreadable, 0), "");
     }
 
     TEST(Test__HostMemoryCapacity, ParsesNumaGrammarWithoutDoubleChargingTmpfs)
