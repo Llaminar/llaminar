@@ -15,9 +15,11 @@
 #include "config/OrchestrationConfigParser.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
+#include "utils/NUMATopology.h"
 #include "utils/TestOrchestrationHelper.h"
 
 #include <gtest/gtest.h>
+#include <mpi.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -45,7 +47,8 @@ struct Case
 
 std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, int context, std::vector<int> buckets)
 {
-    if (!hasCPUBackend()) initCPUBackend(0);
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
     std::vector<std::string> arguments{"llaminar2", "-m", model, "-c", std::to_string(context), "--no-prefix-cache", "--ngram-storage", "mmap"};
     const char *const placement = std::getenv("DEEPSEEK41_PLACEMENT");
     std::istringstream words(placement ? placement : "--device cuda:0");
@@ -59,6 +62,18 @@ std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, int c
     runner->setSkipLogitsGatherDecode(false);
     runner->setSkipLogitsGatherPrefill(false);
     return runner;
+}
+/** @return Whether this rank only served the CPU experts of its node, until the first rank ended the requests. */
+bool servedOtherRank(IOrchestrationRunner &runner)
+{
+    int ranks = 1, rank = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (ranks == 1) return false;
+    runner.setMPICoordinatedMode(true);
+    if (rank == runner.coordinatedRootRank()) return false;
+    runner.runMPIWorkerLoop();
+    return true;
 }
 void prefill(IOrchestrationRunner &runner, const std::vector<std::int32_t> &tokens)
 {
@@ -314,6 +329,8 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
     const Workload work;
     if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
     const auto runner = makeRunner(work.model, 8704, prefillGraphBucketSizes(work.chunk));
+    if (servedOtherRank(*runner)) return;
+    std::ofstream logits(work.directory / "timing.f32", std::ios::binary); // Of every prompt and of the last token behind it, to compare placements.
     const auto now = [] { return std::chrono::steady_clock::now(); };
     const auto milliseconds = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
     prefill(*runner, work.longPrompt(300));
@@ -328,8 +345,9 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
             runner->clearCache();
             const auto start = now();
             if (!runner->prefill(tokens)) throw std::runtime_error(runner->lastError());
-            (void)logitsOf(*runner, work.vocab);
+            const auto row = logitsOf(*runner, work.vocab);
             times.push_back(milliseconds(start, now()));
+            if (repeat == 6) append(logits, row);
         }
         std::ranges::sort(times);
         std::vector<double> steps;
@@ -337,11 +355,13 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
         {
             const auto start = now();
             feed(*runner, decoded[static_cast<std::size_t>(n)]);
-            (void)logitsOf(*runner, work.vocab);
+            const auto row = logitsOf(*runner, work.vocab);
             steps.push_back(milliseconds(start, now()));
+            if (n == 199) append(logits, row);
         }
         std::ranges::sort(steps);
         std::cout << "chunk " << work.chunk << ", prompt " << rows << ": median " << times[3] << " ms (" << times.front() << " to " << times.back() << "), " << static_cast<double>(rows) / times[3] * 1000
                   << " tokens/s; decode behind it: median " << steps[100] << " ms, 10% " << steps[20] << ", 90% " << steps[180] << std::endl;
     }
+    runner->shutdownMPIWorkers();
 }
