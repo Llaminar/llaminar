@@ -1109,6 +1109,32 @@ namespace llaminar2
             << "A graph-owned transfer directory without its maintenance workspace must fail admission.";
     }
 
+    /** @test A layer with twice the share gets twice the experts of a tier of automatic size; a cap per layer restores the even split. */
+    TEST(MoEOverlayCapacityResolver, AutomaticFillFollowsTheSharesOfTheLayers)
+    {
+        constexpr int kLayers = 4, kExperts = 8;
+        auto model_manifest = manifest(kLayers, native_quantised_formats::Q4_K, /*vary_geometry=*/false);
+        const auto footprints = MoEOverlayCapacityResolver::preparedFootprints(model_manifest);
+        const auto fill = [&](int cap) {
+            MoEOverlayCapacityResolverInput input;
+            input.num_experts = kExperts;
+            input.initial_residency_policy = MoEOverlayInitialResidencyPolicy::PriorityFillOnly;
+            input.layer_weight_manifest = model_manifest;
+            input.physical_budgets = {exactBudget("card", DeviceId::cuda(0), footprints, {3, 3, 3, 3}, 0),
+                                      exactBudget("host", DeviceId::cpu(), footprints, {8, 8, 8, 8}, 0)};
+            input.tiers = {tier(0, "cards", 0, false, MoEOverlayLiveQuotaMode::Automatic, {participant(0, "card", 0)}),
+                           tier(1, "memory", 1, true, MoEOverlayLiveQuotaMode::Automatic, {participant(1, "host", 0)})};
+            if (cap) input.tiers[0].max_live_experts_per_layer.assign(kLayers, cap);
+            return MoEOverlayCapacityResolver::resolve(input).tier(0)->live_experts_per_layer;
+        };
+        EXPECT_EQ(fill(0), (std::vector<int>{3, 3, 3, 3}));
+        model_manifest[0].automatic_fill_share = model_manifest[1].automatic_fill_share = 2;
+        EXPECT_EQ(fill(0), (std::vector<int>{4, 4, 2, 2}));
+        EXPECT_EQ(fill(3), (std::vector<int>{3, 3, 3, 3}));
+        model_manifest[0].automatic_fill_share = 0;
+        EXPECT_FALSE(model_manifest[0].valid());
+    }
+
     /**
      * @test Higher execution-frequency layers (e.g., learned speculative
      *       predictor MoE layers) reach 100% preferred-tier residency before
