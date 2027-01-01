@@ -89,7 +89,8 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
                 .seat = binding.seats,
                 .proposals = input.serving_block_drafter.sampled,
                 .rings = std::move(rings),
-                .requests = input.batch_size};
+                .requests = input.batch_size,
+                .window = input.serving_block_drafter.window};
             ComputeGraph graph = deepseek4::DSparkCUDADraftGraph::buildServingGreedy(
                 dspark_cuda_sidecar_, *frozen, *arena_, input.serving_block_drafter.proposals, split, serving);
             return GraphBuildResult(std::move(graph), ForwardOutput{});

@@ -126,6 +126,8 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     else
     {
         participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest, splitLayer ? members : 1, maxDraftRequests));
+        if (!splitLayer && !half.has_value())
+            participants.push_back(DSparkCUDADraftGraph::quoteMegaWorkspace(manifest, maxDraftRequests));
         participants.push_back(DSparkCUDACommittedContext::quoteWorkspace(manifest, participant.device, contextLimit));
     }
     participants.push_back(embedding_workspace::requirements({.graph_rows = manifest.blockSize() * maxDraftRequests}));
