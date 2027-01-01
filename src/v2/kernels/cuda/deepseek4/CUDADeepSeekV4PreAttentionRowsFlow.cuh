@@ -409,9 +409,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             asm volatile("st.release.gpu.u64 [%0],%1;" :: "l"(&to.arrival[block].scale), "l"(packet) : "memory");
         }
     }
-    /** @brief Round the normalized hidden row; when splitForState is true also publish pre-split 2-limb BF16 into limbs[kOutputB..kOutputB+1]. */
+    /** @brief Round the normalized hidden row; when splitForState is true also publish pre-split 2-limb BF16 into contiguous splitScratch.limbs[splitSlot..+1]. */
     __device__ __forceinline__ void publishHiddenInputs(const HCReadArgs &read, const residual::Packets &packets, unsigned exponent, RowArrivals &to, RowScratch &scratch, unsigned block,
-                                                        unsigned tag, Panel &s, bool splitForState = false)
+                                                        unsigned tag, Panel &s, bool splitForState = false, RowScratch *splitScratch = nullptr, unsigned splitSlot = RowInputs::kOutputB)
     {
         const unsigned t = threadIdx.x;
         const float chain = packets.square[t];
@@ -427,7 +427,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         if (splitForState)
         {
-            uint2 *const dst = reinterpret_cast<uint2 *>(scratch.limbs[RowInputs::kOutputB]);
+            uint2 *const dst = reinterpret_cast<uint2 *>((splitScratch ? splitScratch : &scratch)->limbs[splitSlot]);
 #pragma unroll
             for (unsigned i = 0u; i < 8u; ++i)
             {
@@ -438,8 +438,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         publishInputs(v, exponent, inverse, to, scratch, block, tag, s);
     }
-    /** @brief Pre-split 2-limb BF16 normalized row into limbs[kOutputB..kOutputB+1] on an early state block (0 us QA overhead!). */
-    __device__ __forceinline__ void publishPreSplitStateRow(const HCReadArgs &read, const residual::Packets &packets, RowArrivals &to, RowScratch &scratch, unsigned tag, float (&sumScratch)[256])
+    /** @brief Pre-split 2-limb BF16 normalized row into contiguous splitScratch.limbs[splitSlot..+1] on an early state block (0 us QA overhead!). */
+    __device__ __forceinline__ void publishPreSplitStateRow(const HCReadArgs &read, const residual::Packets &packets, RowArrivals &to, RowScratch &splitScratch, unsigned splitSlot,
+                                                            unsigned tag, float (&sumScratch)[256])
     {
         const unsigned t = threadIdx.x;
         const float chain = packets.square[t];
@@ -452,7 +453,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
 #pragma unroll
             for (unsigned i = 0; i < 16; ++i) v[i] = v[i] * inverse * gain[i];
         }
-        uint2 *const dst = reinterpret_cast<uint2 *>(scratch.limbs[RowInputs::kOutputB]);
+        uint2 *const dst = reinterpret_cast<uint2 *>(splitScratch.limbs[splitSlot]);
 #pragma unroll
         for (unsigned i = 0u; i < 8u; ++i)
         {
@@ -1165,7 +1166,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         for (unsigned r = r0; r < rows; r += RowsSchedule::kHolders)
                         {
                             all.phase(r).await(Hidden, residual::kWorkers);
-                            publishHiddenInputs(args.read, banks[r].residual, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel, splitHere);
+                            publishHiddenInputs(args.read, banks[r].residual, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel,
+                                splitHere, &table.scratch[r >> 4], RowInputs::kOutputB + 2u * (r & 15u));
                         }
                     }
                 }
@@ -1174,7 +1176,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     const unsigned exponent = held_panel::factor<4096>(matrix, 16u * number());
                     const bool splitHere = Selected && scoring() && (block() == RowInputs::kQueryA);
                     all.phase(r).await(Hidden, residual::kWorkers);
-                    publishHiddenInputs(args.read, banks[r].residual, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel, splitHere);
+                    publishHiddenInputs(args.read, banks[r].residual, exponent, table.inputs[r], table.scratch[r], block(), all.tag(r), panel,
+                        splitHere, &table.scratch[r >> 4], RowInputs::kOutputB + 2u * (r & 15u));
                 }
             }
             projectRows(all, block(), [&](unsigned r, const RowInputs::Arrival &from) { frame.inverse[r] = from.inverse; },
@@ -1184,7 +1187,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 if (!unit() && !threadIdx.x) banks[0].discarded[242] = preNowNs();
         }
         const auto packedHiddenA = [&](unsigned r) {
-            const unsigned off = r * unsigned(sizeof(RowScratch)) + unsigned(offsetof(RowScratch, limbs)) + RowInputs::kOutputB * RowInputs::kBytes;
+            const unsigned off = (r >> 4) * unsigned(sizeof(RowScratch)) + unsigned(offsetof(RowScratch, limbs)) +
+                                 (RowInputs::kOutputB + 2u * (r & 15u)) * RowInputs::kBytes;
             return reinterpret_cast<const uint2 *>(reinterpret_cast<const std::uint8_t *>(table.scratch) + std::size_t(off));
         };
         if constexpr (Wide && Selected)
@@ -1217,7 +1221,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             for (unsigned r = flow::again(b()) - earlyLo; r < rows; r += earlyCnt)
                             {
                                 all.phase(r).await(Hidden, residual::kWorkers);
-                                publishPreSplitStateRow(args.read, banks[r].residual, table.inputs[r], table.scratch[r], all.tag(r), panel.sum);
+                                publishPreSplitStateRow(args.read, banks[r].residual, table.inputs[r], table.scratch[r >> 4], RowInputs::kOutputB + 2u * (r & 15u), all.tag(r), panel.sum);
                             }
                             __syncthreads();
                         }
@@ -1261,7 +1265,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     for (unsigned r = flow::again(b()) - earlyLo; r < rows; r += earlyCnt)
                     {
                         all.phase(r).await(Hidden, residual::kWorkers);
-                        publishPreSplitStateRow(args.read, banks[r].residual, table.inputs[r], table.scratch[r], all.tag(r), panel.sum);
+                        publishPreSplitStateRow(args.read, banks[r].residual, table.inputs[r], table.scratch[r >> 4], RowInputs::kOutputB + 2u * (r & 15u), all.tag(r), panel.sum);
                     }
                     __syncthreads();
                 }
@@ -2563,8 +2567,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             if constexpr (Wide)
                 if (!threadIdx.x) banks[0].discarded[253] = preNowNs();
             all.phase(0).await(Opened, parked(frame.grid)); // Every block has read the launch numbers.
-#pragma unroll 1
-            for (unsigned r = 0; r < rows; ++r) all.phase(r).close();
+            if (const unsigned r = threadIdx.x; r < rows) all.phase(r).closeLane();
         }
     }
 }
