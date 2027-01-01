@@ -11610,6 +11610,16 @@ if(HAVE_CUDA)
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkCountedContextProjectionContract
         V2_Integration_CUDA_DeepSeekV4DSparkCountedContextPublicationContract)
+
+    add_executable(v2_test_cuda_deepseek4_dspark_megakernel
+        integration/kernels/deepseek4/Test__CUDADeepSeekV4DSparkMegakernelReplay.cpp)
+    target_link_libraries(v2_test_cuda_deepseek4_dspark_megakernel PRIVATE llaminar2_core CUDA::cudart GTest::gtest_main)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkMegakernelReplay
+        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_megakernel>
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;GraphCapture;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkMegakernelReplay)
 endif()
 
 add_executable(v2_test_deepseek4_drafter_manifest_contract
