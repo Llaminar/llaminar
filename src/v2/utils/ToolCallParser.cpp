@@ -20,6 +20,7 @@
 #include <iomanip>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 
 using json = nlohmann::json;
@@ -829,6 +830,9 @@ namespace llaminar2
     // V4.1 grammar (encoding/encoding.py of the model repository, parse_tool_calls): a space precedes every
     // tag name, "<｜DSML｜ calls>", "<｜DSML｜ invoke name=..>", "<｜DSML｜ parameter name=.. string=..>".
     //
+    // - The model writes "｜DSML｜" in a tag with one token, and with ordinary tokens when it quotes a tag, for
+    //   example while it repeats or writes a file. The server passes the places of the token, and the reader then
+    //   takes every other spelling as text. Otherwise a repeated section would run as a call.
     // - The section opens at "\n\n<｜DSML｜ calls>". Without the blank line, for example in a code fence, the tags are
     //   text that the model quotes.
     // - Parameters are read one after the other, so a value may contain every tag but the one that closes it.
@@ -898,7 +902,26 @@ namespace llaminar2
                                                                  : nullptr;
         }
 
-        size_t findDsmlSection(const DsmlDialect &dialect, const std::string &text)
+        /** @brief Text whose tags are known by their spelling, or also by the places of their tokens. */
+        struct DsmlText
+        {
+            const std::string &text;
+            const std::vector<size_t> *tokens = nullptr; ///< Ascending; null when every spelling counts.
+
+            bool holds(const std::string &tag, size_t at) const
+            {
+                return text.compare(at, tag.size(), tag) == 0 &&
+                       (!tokens || std::binary_search(tokens->begin(), tokens->end(), at + tag.find(kDsml)));
+            }
+            size_t find(const std::string &tag, size_t from = 0) const
+            {
+                size_t at = text.find(tag, from);
+                while (at != std::string::npos && !holds(tag, at)) at = text.find(tag, at + 1);
+                return at;
+            }
+        };
+
+        size_t findDsmlSection(const DsmlDialect &dialect, const DsmlText &text)
         {
             size_t best = std::string::npos;
             for (const auto &opener : dialect.openers)
@@ -1072,10 +1095,11 @@ namespace llaminar2
         }
 
         /** @brief Read the V4.1 invoke at @p start, as parse_tool_calls of the official encoding does. */
-        DsmlInvoke readOfficialInvoke(const std::string &text, size_t start)
+        DsmlInvoke readOfficialInvoke(const DsmlText &tags, size_t start)
         {
             constexpr std::string_view kNameHead = " name=\"", kHeadEnd = "\">", kStringHead = "\" string=\"";
             const auto &d = kDsmlV41;
+            const std::string &text = tags.text;
             const std::string_view all(text);
             DsmlInvoke invoke;
             const auto lacks = [&](std::string what) {
@@ -1085,14 +1109,14 @@ namespace llaminar2
             // The text of a rejected invoke ends at the next tag that can end it, so this one waits for that tag.
             const auto reject = [&](size_t from, std::string why) {
                 invoke.error = std::move(why);
-                const size_t own = text.find(d.invoke_end, from), section = text.find(d.section_end, from);
+                const size_t own = tags.find(d.invoke_end, from), section = tags.find(d.section_end, from);
                 if (std::min(own, section) == std::string::npos) return invoke;
                 invoke.end = own < section ? own + d.invoke_end.size() : section;
                 invoke.state = DsmlInvoke::State::Rejected;
                 return invoke;
             };
 
-            size_t at = std::min(text.find(d.param_start, start), text.find(d.invoke_end, start));
+            size_t at = std::min(tags.find(d.param_start, start), tags.find(d.invoke_end, start));
             if (at == std::string::npos) return lacks("the invoke is not closed (missing '" + d.invoke_end + "')");
             auto head = all.substr(start + d.invoke_start.size(), at - start - d.invoke_start.size());
             while (!head.empty() && isRegexSpace(head.back())) head.remove_suffix(1);
@@ -1108,9 +1132,9 @@ namespace llaminar2
 
             std::string arguments = "{";
             std::vector<std::string> names;
-            while (all.substr(at).starts_with(d.param_start))
+            while (tags.holds(d.param_start, at))
             {
-                const size_t close = text.find(d.param_close, at);
+                const size_t close = tags.find(d.param_close, at);
                 if (close == std::string::npos) return lacks("a parameter is not closed (missing '" + d.param_close + "')");
                 const auto body = all.substr(at + d.param_start.size(), close - at - d.param_start.size());
                 at = close + d.param_close.size();
@@ -1138,10 +1162,10 @@ namespace llaminar2
                 names.push_back(std::move(name));
                 while (at < text.size() && isRegexSpace(text[at])) ++at;
                 const auto rest = all.substr(at);
-                if (rest.starts_with(d.param_start) || rest.starts_with(d.invoke_end)) continue;
+                if (tags.holds(d.param_start, at) || tags.holds(d.invoke_end, at)) continue;
                 const std::string not_closed = "the invoke is not closed (missing '" + d.invoke_end + "')";
                 if (std::string_view(d.param_start).starts_with(rest) || std::string_view(d.invoke_end).starts_with(rest)) return lacks(not_closed);
-                return reject(at, rest.starts_with(d.section_end) ? not_closed : "there is text between the parameters of the invoke");
+                return reject(at, tags.holds(d.section_end, at) ? not_closed : "there is text between the parameters of the invoke");
             }
             invoke.state = DsmlInvoke::State::Complete;
             invoke.end = at + d.invoke_end.size();
@@ -1155,22 +1179,29 @@ namespace llaminar2
     {
         const DsmlDialect &dialect = *dsmlDialectOf(format_);
         const bool official = dialect.grammar == DsmlGrammar::Official;
+        const DsmlText text{buffer_, dsml_tokens_ ? &*dsml_tokens_ : nullptr};
+        const auto drop = [&](size_t bytes) {
+            buffer_.erase(0, bytes);
+            if (!dsml_tokens_) return;
+            std::erase_if(*dsml_tokens_, [&](size_t at) { return at < bytes; });
+            for (auto &at : *dsml_tokens_) at -= bytes;
+        };
         std::vector<Event> events;
         if (phase_ == Phase::Content)
         {
-            const size_t section = findDsmlSection(dialect, buffer_);
+            const size_t section = findDsmlSection(dialect, text);
             if (section == std::string::npos)
             {
                 const size_t held = terminal ? 0u : dsmlPartialOpenerLength(dialect, buffer_);
                 if (buffer_.size() > held)
                 {
                     events.push_back(Event::contentEvent(buffer_.substr(0, buffer_.size() - held)));
-                    buffer_.erase(0, buffer_.size() - held);
+                    drop(buffer_.size() - held);
                 }
                 return events;
             }
             if (section > 0) events.push_back(Event::contentEvent(buffer_.substr(0, section)));
-            buffer_.erase(0, section);
+            drop(section);
             phase_ = Phase::ToolBlock;
             dsml_scan_ = 0;
             dsml_emitted_ = false;
@@ -1182,10 +1213,10 @@ namespace llaminar2
         // can still be returned verbatim. Emit each invoke once it closes.
         while (true)
         {
-            size_t start = buffer_.find(official ? dialect.invoke_start : dialect.invoke_prefix, dsml_scan_);
-            if (official && buffer_.find(dialect.section_end, dsml_scan_) < start) start = std::string::npos;
+            size_t start = text.find(official ? dialect.invoke_start : dialect.invoke_prefix, dsml_scan_);
+            if (official && text.find(dialect.section_end, dsml_scan_) < start) start = std::string::npos;
             const DsmlInvoke invoke = start == std::string::npos ? DsmlInvoke{}
-                                      : official                 ? readOfficialInvoke(buffer_, start)
+                                      : official                 ? readOfficialInvoke(text, start)
                                                                  : readTolerantInvoke(buffer_, start, tools_);
             if (invoke.state == DsmlInvoke::State::Incomplete)
             {
@@ -1213,7 +1244,7 @@ namespace llaminar2
                         events.push_back(Event::malformedToolCallEvent(
                             std::move(literal), std::move(diag)));
                     }
-                    buffer_.clear();
+                    drop(buffer_.size());
                     dsml_rejected_.clear();
                     dsml_rejected_diags_.clear();
                     phase_ = Phase::Content;
@@ -1240,9 +1271,10 @@ namespace llaminar2
     }
 
     /** @brief Batch DSML parse through the exact streaming state machine. */
-    static ToolCallParseResult parseDsml(const std::string &text, ToolCallFormat format, const json &tools)
+    static ToolCallParseResult parseDsml(const std::string &text, ToolCallFormat format, const json &tools,
+                                         const std::optional<std::vector<size_t>> &tag_tokens)
     {
-        StreamingToolCallSplitter splitter(format, tools);
+        StreamingToolCallSplitter splitter(format, tools, tag_tokens ? ToolTagRecognition::Token : ToolTagRecognition::Spelling);
         ToolCallParseResult result;
         auto fold = [&](std::vector<StreamingToolCallSplitter::Event> events) {
             for (auto &event : events)
@@ -1255,7 +1287,15 @@ namespace llaminar2
                     result.content += event.content;
                 }
         };
-        fold(splitter.process(text));
+        size_t at = 0;
+        if (tag_tokens)
+            for (const size_t token : *tag_tokens)
+            {
+                fold(splitter.process(std::string_view(text).substr(at, token - at)));
+                at = token + kDsml.size();
+                fold(splitter.processTagToken(std::string_view(text).substr(token, kDsml.size())));
+            }
+        fold(splitter.process(std::string_view(text).substr(at)));
         fold(splitter.flush());
         return result;
     }
@@ -1568,7 +1608,7 @@ namespace llaminar2
     // =========================================================================
 
     ToolCallParseResult parseToolCalls(const std::string &text, ToolCallFormat format,
-                                     const json &tools)
+                                     const json &tools, const std::optional<std::vector<size_t>> &tag_tokens)
     {
         switch (format)
         {
@@ -1580,7 +1620,7 @@ namespace llaminar2
 
         case ToolCallFormat::DEEPSEEK_V4_DSML:
         case ToolCallFormat::DEEPSEEK_V41_DSML:
-            return parseDsml(text, format, tools);
+            return parseDsml(text, format, tools, tag_tokens);
 
         case ToolCallFormat::MISTRAL_V15:
             return parseMistralV15(text, tools);
@@ -1658,9 +1698,15 @@ namespace llaminar2
         return event;
     }
 
-    StreamingToolCallSplitter::StreamingToolCallSplitter(ToolCallFormat format, json tools)
+    StreamingToolCallSplitter::StreamingToolCallSplitter(ToolCallFormat format, json tools, ToolTagRecognition recognition)
         : format_(format), tools_(std::move(tools))
     {
+        if (recognition == ToolTagRecognition::Token)
+        {
+            if (format_ != ToolCallFormat::DEEPSEEK_V41_DSML)
+                throw std::logic_error("Only the tool tags of DeepSeek-V4.1 are known by their token");
+            dsml_tokens_.emplace();
+        }
         switch (format_)
         {
         case ToolCallFormat::HERMES_2_PRO:
@@ -1686,6 +1732,15 @@ namespace llaminar2
         if (!text.empty())
             buffer_.append(text.data(), text.size());
         return drain(/*terminal=*/false);
+    }
+
+    std::vector<StreamingToolCallSplitter::Event>
+    StreamingToolCallSplitter::processTagToken(std::string_view text)
+    {
+        if (!dsml_tokens_ || text != kDsml)
+            throw std::logic_error("The tag token '" + std::string(text) + "' needs a splitter that recognizes it");
+        dsml_tokens_->push_back(buffer_.size());
+        return process(text);
     }
 
     std::vector<StreamingToolCallSplitter::Event>

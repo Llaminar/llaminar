@@ -22,7 +22,7 @@ namespace llaminar2::deepseek41
         using ojson = nlohmann::ordered_json;
 
         constexpr const char *kBos = "<｜begin▁of▁sentence｜>", *kEos = "<｜end▁of▁sentence｜>", *kSystem = "<｜System｜>", *kUser = "<｜User｜>",
-                             *kAssistant = "<｜Assistant｜>", *kLatestReminder = "<｜latest_reminder｜>", *kDsml = "｜DSML｜", *kImage = "<｜deepseek_image｜>";
+                             *kAssistant = "<｜Assistant｜>", *kLatestReminder = "<｜latest_reminder｜>", *kDsml = kDsmlToken;
 
         [[noreturn]] void reject(const std::string &why) { throw std::invalid_argument("DeepSeek-V4.1 encoder: " + why); }
 
@@ -56,25 +56,19 @@ namespace llaminar2::deepseek41
             out.append(text.substr(plain));
         }
 
-        std::string checkedText(std::string text)
-        {
-            if (text.find(kImage) != std::string::npos) reject(std::string("text contains the image token ") + kImage + "; image prompts are not implemented");
-            return text;
-        }
-
         /** @return Text parts of a content value: one for a string, none for null. */
         std::vector<std::string> textParts(const ojson &message)
         {
             const auto content = message.find("content");
             if (content == message.end() || content->is_null()) return {};
-            if (content->is_string()) return {checkedText(content->get<std::string>())};
+            if (content->is_string()) return {content->get<std::string>()};
             if (!content->is_array()) reject("content must be a string, null or an array of text parts");
             std::vector<std::string> parts;
             for (const auto &part : *content)
             {
                 const auto type = part.is_object() ? part.value("type", "") : "";
                 if (type != "text") reject("content part of type '" + type + "' is not implemented");
-                parts.push_back(checkedText(part.value("text", "")));
+                parts.push_back(part.value("text", ""));
             }
             return parts;
         }
@@ -369,7 +363,7 @@ namespace llaminar2::deepseek41
             case Role::Assistant:
                 if (policy.thinking && (keep_reasoning || place > last_opening))
                 {
-                    appendAssistant(out, checkedText(textOf(*turn.source, "reasoning_content")));
+                    appendAssistant(out, textOf(*turn.source, "reasoning_content"));
                     out.appendControl(kThinkEnd);
                 }
                 appendAssistant(out, turn.content);

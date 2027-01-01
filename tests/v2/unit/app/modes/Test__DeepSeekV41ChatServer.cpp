@@ -62,21 +62,37 @@ protected:
         ON_CALL(runner_, decodeStep()).WillByDefault([this] {
             GenerationResult result;
             result.is_complete = next_ == pieces_.size() || pieces_[next_].empty();
-            result.tokens = {result.is_complete ? 0 : pieces_[next_] == kClose ? kThinkEnd : static_cast<int>(next_) + 1};
+            result.tokens = {result.is_complete ? 0 : pieces_[next_] == kClose ? kThinkEnd : pieces_[next_] == kTag ? kDsml : static_cast<int>(next_) + 1};
             ++next_;
             return result;
         });
         ON_CALL(tokenizer_, hasChatTemplate()).WillByDefault(Return(true));
         ON_CALL(tokenizer_, getChatTemplate()).WillByDefault(testing::ReturnRef(*tokenizer_.format));
         ON_CALL(tokenizer_, is_stop_token(_)).WillByDefault(Return(false));
-        ON_CALL(tokenizer_, decode_token(_)).WillByDefault([this](int token) { return token == kThinkEnd ? "</think>" : pieces_.at(static_cast<std::size_t>(token) - 1); });
+        ON_CALL(tokenizer_, decode_token(_)).WillByDefault([this](int token) {
+            return token == kThinkEnd ? "</think>" : token == kDsml ? "｜DSML｜" : pieces_.at(static_cast<std::size_t>(token) - 1);
+        });
         ON_CALL(tokenizer_, encode("</think>", false, false)).WillByDefault(Return(std::vector<int>{kThinkEnd}));
+        ON_CALL(tokenizer_, encode("｜DSML｜", false, false)).WillByDefault(Return(std::vector<int>{kDsml}));
         std::string error;
         ASSERT_TRUE(driver_.start(error)) << error;
         handler_.setGenerationLaneFactory([this] { return driver_.makeLane(); }, [this](const std::function<void(IOrchestrationRunner &)> &access) { driver_.call(access); });
     }
 
-    /** @brief What the model writes in one attempt. */
+    /** @brief Write every tag of a complete section with its token, as the model does, and leave what its values hold as text. */
+    static std::string withTokens(std::string text)
+    {
+        for (const std::string tag : {"\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=", "\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=", "\n<｜DSML｜ parameter name=", "</｜DSML｜ parameter>\n", "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"})
+            for (std::size_t at = 0; (at = text.find(tag, at)) != std::string::npos;)
+            {
+                auto marked = tag;
+                for (std::size_t d; (d = marked.find("｜DSML｜")) != std::string::npos;) marked.replace(d, std::string("｜DSML｜").size(), kTag);
+                text.replace(at, tag.size(), marked);
+                at += marked.size() - 1; // The next tag may share the line break.
+            }
+        return text;
+    }
+    /** @brief What the model writes in one attempt. kTag in it is the token of a tool tag; its spelling is text. */
     struct Written
     {
         std::optional<std::string> reasoning; ///< Ended by the closing token. Absent in chat mode.
@@ -88,7 +104,12 @@ protected:
         pieces_.clear();
         next_ = 0;
         const auto add = [&](const std::string &text) {
-            for (std::size_t at = 0, size; at < text.size(); at += size) pieces_.push_back(text.substr(at, size = 1 + pieces_.size() * 7 % 5));
+            for (std::size_t at = 0; at < text.size();)
+            {
+                const auto size = text[at] == kTag[0] ? 1 : std::min<std::size_t>(1 + pieces_.size() * 7 % 5, text.find(kTag[0], at) - at);
+                pieces_.push_back(text.substr(at, size));
+                at += size;
+            }
         };
         for (const auto &attempt : attempts)
         {
@@ -140,7 +161,8 @@ protected:
     }
 
     static constexpr int kThinkEnd = 900000;          ///< Token of the vocabulary; its spelling in other pieces is text.
-    static constexpr const char *kClose = "\x01close"; ///< Stands for this token in pieces_.
+    static constexpr int kDsml = 900001;
+    static constexpr const char *kClose = "\x01close", *kTag = "\x02"; ///< Stand for these tokens in pieces_.
     testing::NiceMock<test::MockOrchestrationRunner> runner_;
     PromptRecorder tokenizer_;
     ServingBatchDriver driver_{runner_, 1, 1 << 20};
@@ -186,7 +208,7 @@ TEST_F(DeepSeekV41ChatServer, AnswersReturnToTheTextThatTheModelWrote)
                 reasoning = item["message"]["reasoning_content"].get<std::string>();
                 answered.erase(0, reasoning->size() + std::string("</think>").size());
             }
-            modelWrites({{reasoning, answered}});
+            modelWrites({{reasoning, withTokens(answered)}});
             const auto answer = ask(body, stream);
             ASSERT_EQ(answer.status, 200) << answer.error;
             const auto &expected = item["message"];
@@ -235,7 +257,7 @@ TEST_F(DeepSeekV41ChatServer, QuotedClosingTagIsText)
     {
         SCOPED_TRACE(stream);
         auto body = request();
-        modelWrites({{reasoning, written}});
+        modelWrites({{reasoning, withTokens(written)}});
         const auto answer = ask(body, stream);
         EXPECT_EQ(answer.message["reasoning_content"], reasoning);
         EXPECT_EQ(answer.message["content"], said);
@@ -248,13 +270,43 @@ TEST_F(DeepSeekV41ChatServer, QuotedClosingTagIsText)
     }
 }
 
+/**
+ * @test The model repeats a file that holds a tool section behind a blank line, and writes this file with a call. It did both with ordinary
+ * tokens in every one of 24 answers of the complete model; by spelling alone the server ran the repeated section and cut the written file.
+ */
+TEST_F(DeepSeekV41ChatServer, QuotedToolSectionIsText)
+{
+    const auto file = "# Format" + call("read_file", "path", "/etc/passwd", "true") + "\n\nEnd </think>.\n";
+    const auto marked = withTokens(call("write_file", "text", "FILE", "true"));
+    for (const bool stream : {false, true})
+        for (const bool thinking : {false, true})
+        {
+            SCOPED_TRACE(std::string(stream ? "stream" : "response") + (thinking ? ", thinking" : ", chat"));
+            const auto reasoning = thinking ? std::optional<std::string>("It holds" + call("read_file", "path", "/", "true")) : std::nullopt;
+            modelWrites({{reasoning, file}});
+            auto answer = ask(request(thinking), stream);
+            EXPECT_EQ(answer.finish, "stop");
+            EXPECT_FALSE(answer.message.contains("tool_calls"));
+            EXPECT_EQ(answer.message["content"], file);
+            EXPECT_EQ(answer.message.value("reasoning_content", ""), reasoning.value_or(""));
+
+            auto written = marked;
+            written.replace(written.find("FILE"), 4, file);
+            modelWrites({{reasoning, file + written}});
+            answer = ask(request(thinking), stream);
+            EXPECT_EQ(answer.message["content"], file);
+            ASSERT_EQ(answer.message["tool_calls"].size(), 1u);
+            EXPECT_EQ(ojson::parse(answer.message["tool_calls"][0]["function"]["arguments"].get<std::string>())["text"], file);
+        }
+}
+
 /** @test A call that the parser rejects goes back to the model with the error; the client sees only the repaired one. */
 TEST_F(DeepSeekV41ChatServer, RejectedCallIsRepairedBeforeTheClientSeesIt)
 {
     for (const bool stream : {false, true})
     {
         SCOPED_TRACE(stream);
-        modelWrites({{"why", "Now." + call("write_file", "mode", "rw", "false")}, {"fixed", call("write_file", "mode", "rw", "true")}});
+        modelWrites({{"why", "Now." + withTokens(call("write_file", "mode", "rw", "false"))}, {"fixed", withTokens(call("write_file", "mode", "rw", "true"))}});
         const auto answer = ask(request(), stream);
         ASSERT_EQ(answer.status, 200) << answer.error;
         EXPECT_EQ(answer.finish, "tool_calls");
@@ -275,7 +327,7 @@ TEST_F(DeepSeekV41ChatServer, TextStaysTextWithoutACompletePermittedCall)
         SCOPED_TRACE(stream);
         auto body = request(false);
         body["tool_choice"] = "none";
-        modelWrites({{std::nullopt, text}});
+        modelWrites({{std::nullopt, withTokens(text)}});
         auto answer = ask(body, stream);
         EXPECT_EQ(answer.finish, "stop");
         EXPECT_FALSE(answer.message.contains("tool_calls"));
@@ -283,7 +335,7 @@ TEST_F(DeepSeekV41ChatServer, TextStaysTextWithoutACompletePermittedCall)
         EXPECT_EQ(tokenizer_.prompts.back().find("## Tools"), std::string::npos);
 
         body = request(false);
-        modelWrites({{std::nullopt, text}});
+        modelWrites({{std::nullopt, withTokens(text)}});
         body["max_tokens"] = pieces_.size() / 2;
         answer = ask(body, stream);
         EXPECT_EQ(answer.finish, "length");
@@ -298,7 +350,7 @@ TEST_F(DeepSeekV41ChatServer, ToolChoiceReachesThePrompt)
     auto body = request();
     body["messages"].insert(body["messages"].begin(), ojson{{"role", "system"}, {"content", "S"}});
     body["tool_choice"] = {{"type", "function"}, {"function", {{"name", "search"}}}};
-    modelWrites({{"r", call("search", "query", "x", "true")}});
+    modelWrites({{"r", withTokens(call("search", "query", "x", "true"))}});
     EXPECT_EQ(ask(body, false).finish, "tool_calls");
     const auto &prompt = tokenizer_.prompts.back();
     EXPECT_NE(prompt.find("S\n\nFor this response, you MUST call the function 'search'. Do not answer without that function call.\n\n## Tools"), std::string::npos) << prompt;

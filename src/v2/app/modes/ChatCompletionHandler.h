@@ -244,8 +244,8 @@ namespace llaminar2
         /** @brief Consume one tokenizer piece, retaining a possible partial marker. */
         SplitResult process(const std::string &token_text);
 
-        /** @brief Consume the closing token. Behind the reasoning it is text. Only for closedByToken(). */
-        SplitResult closeReasoning();
+        /** @brief End the reasoning at the closing token, whose spelling is then no output. Only for closedByToken() while inThinking(). */
+        void closeReasoning();
 
         /// Flush any buffered partial tag match (call at end of generation)
         SplitResult flush();

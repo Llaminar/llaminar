@@ -16,7 +16,8 @@
  *  - consecutive assistant messages stay separate, and a final assistant message gets no generation prompt;
  *  - tools may have a namespace.
  *
- * Not part of the request surface: images, "task" tokens, response formats and continuation of a message.
+ * Not part of the request surface: images, "task" tokens, response formats and continuation of a message. The reference refuses a
+ * text that spells its image token. Here it is text like every other spelling, because a coding agent reads files that contain it.
  * Golden prompts: scripts/deepseek41/make_chat_encoding_golden.py.
  */
 #pragma once
@@ -62,4 +63,5 @@ namespace llaminar2::deepseek41
 
     inline constexpr const char *kThinkStart = "<think>";
     inline constexpr const char *kThinkEnd = "</think>";
+    inline constexpr const char *kDsmlToken = "｜DSML｜";
 } // namespace llaminar2::deepseek41

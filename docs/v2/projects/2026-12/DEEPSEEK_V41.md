@@ -188,9 +188,9 @@ Authority: `encoding/encoding.py` of the model repository. Golden texts: `script
 - **Tool calls** are read by the DSML state machine of V4 with another dialect: tag names begin with a space, the section is `<｜DSML｜ calls>`, and the
   grammar is as strict as the official parser. A section opens behind a blank line only. A rejected call goes back to the model with the
   error, at most twice, before the client sees anything.
-- **Only the token `</think>` ends the reasoning.** The model writes the same spelling with ordinary tokens when it quotes a file, and the
-  server then keeps it as text. The tags of a tool call are still recognized by their text: a section that the model only repeats
-  behind a blank line is taken for a call.
+- **Structure is recognized by token.** Only the token `</think>` ends the reasoning, and only a tag with the token `｜DSML｜` is a tool tag. The
+  complete model writes both with ordinary tokens when it quotes them: in 24 of 24 answers about a file with a tool section. By spelling
+  alone, a repeated section ran as a call and a written file ended at the first tag in it.
 - `reasoning_effort` takes the OpenAI names or a number from 1 to 100. `minimal` and `low` mean 50, `medium`, `high` and `xhigh` 75, `max` 100, `none` turns
   thinking off.
 - `developer` counts as `system`, its older name. Tools may have a `namespace`; the response then carries it beside `function`.

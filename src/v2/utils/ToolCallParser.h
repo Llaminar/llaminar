@@ -44,10 +44,20 @@ namespace llaminar2
      * @param format The tool call format to parse for
      * @param tools Admitted OpenAI function definitions. Native Qwen parameters
      *        derive their types from this schema, never their generated spelling.
+     * @param tag_tokens For DeepSeek-V4.1, the ascending offsets in @p text where the model wrote the token "｜DSML｜".
+     *        Every other spelling of it is then text. Without them every spelling is a tag.
      * @return ToolCallParseResult with content and extracted tool_calls
      */
     ToolCallParseResult parseToolCalls(const std::string &text, ToolCallFormat format,
-                                     const nlohmann::json &tools = nlohmann::json::array());
+                                     const nlohmann::json &tools = nlohmann::json::array(),
+                                     const std::optional<std::vector<size_t>> &tag_tokens = std::nullopt);
+
+    /** @brief How StreamingToolCallSplitter tells a tag from text that only looks like one. */
+    enum class ToolTagRecognition
+    {
+        Spelling, ///< Every spelling is a tag.
+        Token     ///< A DeepSeek-V4.1 tag holds the token "｜DSML｜", given to processTagToken(). The model quotes tags with ordinary tokens.
+    };
 
     /**
      * @brief Check if text contains potential tool call markers for the given format
@@ -108,15 +118,20 @@ namespace llaminar2
          * @brief Bind the immutable model-native grammar for this stream.
          * @param format Format selected by the admitted model schema.
          * @param tools Immutable admitted function definitions for this request.
+         * @param recognition ToolTagRecognition::Token for DeepSeek-V4.1 only.
          */
         explicit StreamingToolCallSplitter(ToolCallFormat format,
-                                           nlohmann::json tools = nlohmann::json::array());
+                                           nlohmann::json tools = nlohmann::json::array(),
+                                           ToolTagRecognition recognition = ToolTagRecognition::Spelling);
 
         /**
          * @brief Consume one answer-text fragment.
          * @return Ordered content/call events safe to publish immediately.
          */
         std::vector<Event> process(std::string_view text);
+
+        /** @brief Consume the token "｜DSML｜" with its spelling @p text; only for ToolTagRecognition::Token. */
+        std::vector<Event> processTagToken(std::string_view text);
 
         /**
          * @brief End the stream and expose any incomplete marker as content.
@@ -146,6 +161,7 @@ namespace llaminar2
         std::string close_marker_;
         Phase phase_{Phase::Content};
         std::string buffer_;
+        std::optional<std::vector<size_t>> dsml_tokens_; ///< DSML: places of the tag tokens in @ref buffer_, when tags are known by token.
         size_t dsml_scan_ = 0;      ///< DSML: first unscanned byte of the buffered tool section.
         bool dsml_emitted_ = false; ///< DSML: whether this section already produced a call.
         std::string dsml_rejected_; ///< DSML: literal text of non-executable invokes, published at flush.

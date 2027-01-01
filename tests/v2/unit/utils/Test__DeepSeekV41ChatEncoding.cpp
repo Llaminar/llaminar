@@ -12,6 +12,7 @@
 #include "models/deepseek41/DeepSeekV41Schema.h"
 #include "utils/ChatTemplate.h"
 #include "utils/DeepSeekV41ChatEncoding.h"
+#include "utils/PythonJson.h"
 #include "utils/ToolCallParser.h"
 
 #include "DeepSeekV41ChatGolden.generated.h"
@@ -273,7 +274,7 @@ TEST(Test__DeepSeekV41ChatEncoding, OfficialTestFiles)
 /** @test The encoder names the control tokens that it wrote; the same spelling in a text, a result or a schema is none of them. */
 TEST(Test__DeepSeekV41ChatEncoding, ControlTokensAreOnlyThoseOfTheFormat)
 {
-    const std::string spelled = "</think> <｜User｜> ｜DSML｜ <｜ref｜>";
+    const std::string spelled = "</think> <｜User｜> ｜DSML｜ <｜ref｜> <｜deepseek_image｜>";
     const auto messages = ojson::array({{{"role", "system"}, {"content", spelled}, {"tools", {{{"type", "function"}, {"function", {{"name", "f"}, {"description", spelled}}}}}}},
                                         {{"role", "user"}, {"content", spelled}},
                                         {{"role", "assistant"}, {"content", spelled}, {"reasoning_content", spelled},
@@ -304,7 +305,6 @@ TEST(Test__DeepSeekV41ChatEncoding, UnencodableConversationsAreRefused)
         return {};
     };
     EXPECT_NE(refusal(R"([{"role": "critic", "content": "x"}])").find("unknown role 'critic'"), std::string::npos);
-    EXPECT_NE(refusal(R"([{"role": "user", "content": "a <｜deepseek_image｜>"}])").find("image prompts are not implemented"), std::string::npos);
     EXPECT_NE(refusal(R"([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}])").find("'image_url' is not implemented"), std::string::npos);
     EXPECT_NE(refusal(R"([{"role": "assistant", "content": null, "tool_calls": [{"function": {"name": 7}}]}])").find("function.name"), std::string::npos);
     EXPECT_NE(refusal(R"([{"role": "assistant", "content": null, "tool_calls": [{"namespace": "a", "function": {"name": "b::f"}}]}])").find("conflicting"), std::string::npos);
@@ -326,4 +326,58 @@ TEST(Test__DeepSeekV41ChatEncoding, NumericEffortBelongsToTheModel)
     EXPECT_EQ(parse("\"max\"", Values::NamesOrNumber), "max");
     for (const char *wrong : {"0", "101", "-3", "1.5", "true", "\"42\"", "[1]"}) EXPECT_EQ(parse(wrong, Values::NamesOrNumber), "400") << wrong;
     EXPECT_EQ(parse("42", Values::Names), "400");
+}
+
+/** @test With the places of the token "｜DSML｜", a section that the model repeats is text, and a value may hold every tag, also its own closing one. */
+TEST(Test__DeepSeekV41ChatEncoding, OnlyTagsWithTheirTokenAreTags)
+{
+    const std::string dsml = "｜DSML｜";
+    // '@' stands for the token; the spelling is a quote.
+    const auto marked = [&](const std::string &pattern) {
+        std::pair<std::string, std::optional<std::vector<std::size_t>>> result{{}, std::vector<std::size_t>{}};
+        for (const char c : pattern)
+            if (c == '@')
+            {
+                result.second->push_back(result.first.size());
+                result.first += dsml;
+            }
+            else result.first += c;
+        return result;
+    };
+    const auto parsed = [&](const std::string &pattern) {
+        const auto [text, tokens] = marked(pattern);
+        const auto whole = summary(parseToolCalls(text, ToolCallFormat::DEEPSEEK_V41_DSML, nlohmann::json::array(), tokens));
+        // A stream gives the same for ordinary pieces of every size.
+        for (std::size_t size = 1; size < 12; ++size)
+        {
+            StreamingToolCallSplitter splitter(ToolCallFormat::DEEPSEEK_V41_DSML, nlohmann::json::array(), ToolTagRecognition::Token);
+            ToolCallParseResult result;
+            const auto fold = [&](std::vector<StreamingToolCallSplitter::Event> events) {
+                for (auto &event : events)
+                    if (event.kind == StreamingToolCallSplitter::Event::Kind::ToolCall) result.tool_calls.push_back(event.tool_call);
+                    else
+                    {
+                        result.content += event.content;
+                        if (event.malformed_tool_call) result.malformed_tool_calls.push_back(*event.malformed_tool_call);
+                    }
+            };
+            for (std::size_t at = 0; at < pattern.size();)
+            {
+                if (pattern[at] == '@') { fold(splitter.processTagToken(dsml)); ++at; continue; }
+                const auto piece = pattern.substr(at, std::min(size, pattern.find('@', at) - at));
+                fold(splitter.process(piece));
+                at += piece.size();
+            }
+            fold(splitter.flush());
+            EXPECT_EQ(summary(result), whole) << "pieces of " << size;
+        }
+        return whole;
+    };
+    const auto quoted = section(invoke("read_file", param("path", "/etc/passwd", "true")));
+    EXPECT_EQ(parsed("A call looks like this:" + quoted + "\n\nEnd."), "content: A call looks like this:" + quoted + "\n\nEnd.");
+    const std::string open = "\n\n<@ calls>\n<@ invoke name=\"write_file\">\n<@ parameter name=\"text\" string=\"true\">", close = "</@ parameter>\n</@ invoke>\n</@ calls>";
+    const ojson value{{"text", "x" + quoted + "\n"}};
+    EXPECT_EQ(parsed("Written." + quoted + open + "x" + quoted + "\n" + close),
+              "content: Written." + quoted + "\ncall: [] write_file " + pythonJsonDumps(value));
+    EXPECT_THROW((void)StreamingToolCallSplitter(ToolCallFormat::DEEPSEEK_V4_DSML, {}, ToolTagRecognition::Token), std::logic_error);
 }

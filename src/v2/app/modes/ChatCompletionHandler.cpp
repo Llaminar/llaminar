@@ -36,6 +36,7 @@
 #include "utils/Logger.h"
 #include "utils/PythonJson.h"
 #include "utils/ToolCallParser.h"
+#include "utils/DeepSeekV41ChatEncoding.h"
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
@@ -496,19 +497,29 @@ namespace llaminar2
         }
 
         /**
-         * @brief The token that closes the reasoning, for a model that tells it from its spelling.
-         * @return Nothing for a model whose closing marker is recognized in the text.
-         * @throws std::runtime_error When the vocabulary spells the marker with several tokens.
+         * @brief Tokens that structure an answer, for a model that quotes their spelling with ordinary tokens.
+         *
+         * Empty for every model whose markers are recognized in the text.
          */
-        std::optional<int32_t> reasoningCloseToken(const ITokenizer &tokenizer, const ChatTemplate &chat_template)
+        struct AnswerTokens
         {
-            if (chat_template.type() != ChatTemplateType::DEEPSEEK_V41)
-                return std::nullopt;
-            const auto tokens = tokenizer.encode(chat_template.thinkingEndTag(), /*add_bos=*/false, /*add_eos=*/false);
-            if (tokens.size() != 1)
-                throw std::runtime_error("The vocabulary has no token " + chat_template.thinkingEndTag() + ", which closes the reasoning of this model");
-            return tokens.front();
-        }
+            std::optional<int32_t> reasoning_close; ///< "</think>"
+            std::optional<int32_t> tool_tag;        ///< "｜DSML｜", a part of every tool tag.
+
+            /** @throws std::runtime_error When the vocabulary spells one of them with several tokens. */
+            static AnswerTokens of(const ITokenizer &tokenizer)
+            {
+                if (!tokenizer.hasChatTemplate() || tokenizer.getChatTemplate().type() != ChatTemplateType::DEEPSEEK_V41)
+                    return {};
+                const auto token = [&](const char *spelling) {
+                    const auto tokens = tokenizer.encode(spelling, /*add_bos=*/false, /*add_eos=*/false);
+                    if (tokens.size() != 1)
+                        throw std::runtime_error(std::string("The vocabulary has no token ") + spelling + ", which structures the answers of this model");
+                    return tokens.front();
+                };
+                return {.reasoning_close = token(deepseek41::kThinkEnd), .tool_tag = token(deepseek41::kDsmlToken)};
+            }
+        };
 
         /** @brief Whether this request may turn native markers into executable calls. */
         bool toolCallParsingEnabled(const ChatCompletionRequest &request)
@@ -572,12 +583,11 @@ namespace llaminar2
         return splitter;
     }
 
-    StreamingThinkSplitter::SplitResult StreamingThinkSplitter::closeReasoning()
+    void StreamingThinkSplitter::closeReasoning()
     {
-        if (phase_ != Phase::Reasoning)
-            return {"content", end_tag_};
+        if (!closed_by_token_ || phase_ != Phase::Reasoning)
+            throw std::logic_error("The closing token ends nothing outside of the reasoning");
         phase_ = Phase::Content;
-        return {"content", ""};
     }
 
     StreamingThinkSplitter::SplitResult StreamingThinkSplitter::process(const std::string &token_text)
@@ -1830,16 +1840,15 @@ namespace llaminar2
             tool_format != ToolCallFormat::NONE &&
             request.token_output != CompletionTokenOutput::TextAndIds;
 
+        const auto answer_tokens = AnswerTokens::of(tokenizer_);
         std::string thinking_start_tag;
         std::string thinking_end_tag;
-        std::optional<int32_t> close_token;
         if (thinkingEnabled(request) && tokenizer_.hasChatTemplate())
         {
             const auto &chat_template = tokenizer_.getChatTemplate();
             if (chat_template.isThinkingModel())
             {
                 thinking_end_tag = chat_template.thinkingEndTag();
-                close_token = reasoningCloseToken(tokenizer_, chat_template);
                 if (chat_template.type() == ChatTemplateType::MISTRAL_V15)
                     thinking_start_tag = chat_template.thinkingStartTag();
             }
@@ -1902,10 +1911,13 @@ namespace llaminar2
             attempt_completion_tokens = 0;
             finish_reason = "length";
 
-            auto splitter = close_token ? StreamingThinkSplitter::closedByToken(thinking_end_tag) : StreamingThinkSplitter(
+            auto splitter = answer_tokens.reasoning_close ? StreamingThinkSplitter::closedByToken(thinking_end_tag) : StreamingThinkSplitter(
                 thinking_end_tag,
                 tools_enabled ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
                 thinking_start_tag);
+            // Places of the tool-tag token in content, which receives every byte of such a model at once.
+            std::optional<std::vector<size_t>> tag_tokens;
+            if (answer_tokens.tool_tag) tag_tokens.emplace();
             const auto append_output = [&](const StreamingThinkSplitter::SplitResult &part)
             {
                 (part.field == "reasoning_content" ? reasoning_content : content) += part.text;
@@ -2057,7 +2069,12 @@ namespace llaminar2
 
                     attempt_completion_tokens++;
                     total_completion_tokens++;
-                    append_output(next_token == close_token ? splitter.closeReasoning() : splitter.process(token_text));
+                    if (next_token == answer_tokens.tool_tag && !splitter.inThinking())
+                        tag_tokens->push_back(content.size());
+                    if (next_token == answer_tokens.reasoning_close && splitter.inThinking())
+                        splitter.closeReasoning();
+                    else
+                        append_output(splitter.process(token_text));
                     if (thinking_budget_active && !thinking_end_tag.empty() &&
                         !splitter.inThinking())
                     {
@@ -2088,7 +2105,7 @@ namespace llaminar2
             has_tool_calls = false;
             if (tools_enabled)
             {
-                tool_result = parseToolCalls(content, tool_format, admitted_tools);
+                tool_result = parseToolCalls(content, tool_format, admitted_tools, tag_tokens);
                 has_tool_calls = tool_result.hasToolCalls();
                 if (has_tool_calls)
                 {
@@ -2327,17 +2344,16 @@ namespace llaminar2
         }
 
         // Resolve thinking framing & stop-thinking tokens once for the request
+        const auto answer_tokens = AnswerTokens::of(tokenizer_);
         bool use_think_split = thinkingEnabled(request) && tokenizer_.hasChatTemplate();
         std::string thinking_start_tag;
         std::string thinking_end_tag;
-        std::optional<int32_t> close_token;
         if (use_think_split)
         {
             const auto &chat_template = tokenizer_.getChatTemplate();
             if (chat_template.isThinkingModel())
             {
                 thinking_end_tag = chat_template.thinkingEndTag();
-                close_token = reasoningCloseToken(tokenizer_, chat_template);
                 if (chat_template.type() == ChatTemplateType::MISTRAL_V15)
                     thinking_start_tag = chat_template.thinkingStartTag();
             }
@@ -2405,12 +2421,13 @@ namespace llaminar2
             StreamingThinkSplitter splitter;
             if (use_think_split)
             {
-                splitter = close_token ? StreamingThinkSplitter::closedByToken(thinking_end_tag) : StreamingThinkSplitter(
+                splitter = answer_tokens.reasoning_close ? StreamingThinkSplitter::closedByToken(thinking_end_tag) : StreamingThinkSplitter(
                     thinking_end_tag,
                     has_tools ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
                     thinking_start_tag);
             }
-            StreamingToolCallSplitter tool_splitter(tool_format, admitted_tools);
+            StreamingToolCallSplitter tool_splitter(tool_format, admitted_tools,
+                has_tools && answer_tokens.tool_tag ? ToolTagRecognition::Token : ToolTagRecognition::Spelling);
             StreamingUtf8Text utf8_text;
 
             int attempt_completion_tokens = 0;
@@ -2487,7 +2504,7 @@ namespace llaminar2
             };
 
             const auto emit_split_output = [&](
-                StreamingThinkSplitter::SplitResult part) -> bool
+                StreamingThinkSplitter::SplitResult part, bool tool_tag = false) -> bool
             {
                 if (part.text.empty())
                     return true;
@@ -2509,7 +2526,7 @@ namespace llaminar2
                     }
                     return true;
                 }
-                return emit_tool_events(tool_splitter.process(part.text));
+                return emit_tool_events(tool_tag ? tool_splitter.processTagToken(part.text) : tool_splitter.process(part.text));
             };
 
             // Per-attempt thinking budget state
@@ -2644,11 +2661,25 @@ namespace llaminar2
 
                     // Join byte-level tokenizer fragments before either reasoning
                     // or tool framing can publish a JSON string containing them.
-                    token_text = utf8_text.process(token_text);
+                    // Broken bytes before a structural token stay before it.
+                    const bool closes = next_token == answer_tokens.reasoning_close && splitter.inThinking();
+                    const bool tool_tag = next_token == answer_tokens.tool_tag;
+                    if (!closes && !tool_tag)
+                        token_text = utf8_text.process(token_text);
+                    else if (!emit_split_output(splitter.process(utf8_text.finish())))
+                    {
+                        stop_generation = true;
+                        break;
+                    }
 
                     if (use_think_split)
                     {
-                        auto split = next_token == close_token ? splitter.closeReasoning() : splitter.process(token_text);
+                        if (closes)
+                        {
+                            splitter.closeReasoning();
+                            token_text.clear();
+                        }
+                        auto split = splitter.process(token_text);
                         // Interpret closure before counting budget work. Forced
                         // control tokens are not sampled reasoning, including the
                         // last injected piece that has already ended injection.
@@ -2675,7 +2706,7 @@ namespace llaminar2
                         }
                         if (!split.text.empty())
                         {
-                            if (!emit_split_output(std::move(split)))
+                            if (!emit_split_output(std::move(split), tool_tag))
                             {
                                 stop_generation = true;
                                 break;
@@ -2701,7 +2732,7 @@ namespace llaminar2
                     else
                     {
                         if (!emit_split_output(
-                                {"content", std::move(token_text)}))
+                                {"content", std::move(token_text)}, tool_tag))
                         {
                             stop_generation = true;
                             break;
