@@ -204,6 +204,41 @@ enum class TeamPlacement
 [[nodiscard]] inline bool inActiveParallelRegion() noexcept { return teamPlacement() == TeamPlacement::Active; }
 
 /**
+ * @brief Thread-local flag indicating all threads of an active retained OpenMP
+ *        team collectively entered the current stage (CollectiveTeam mode).
+ *
+ * Kernels that may also be invoked on Thread 0 alone from MasterSingle stages
+ * (e.g. CPUEmbeddingKernelT) stay strictly serial inside an enclosing parallel
+ * region unless every worker has entered a @ref ScopedCollectiveWorkshare.
+ */
+inline bool &collectiveWorkshareFlag() noexcept
+{
+    thread_local bool active = false;
+    return active;
+}
+
+[[nodiscard]] inline bool inCollectiveWorkshare() noexcept
+{
+    return inLexicalWorkshare() && collectiveWorkshareFlag();
+}
+
+/** @brief RAII scope entered by every worker in a CollectiveTeam stage. */
+struct ScopedCollectiveWorkshare
+{
+    bool previous;
+    ScopedCollectiveWorkshare() noexcept : previous(collectiveWorkshareFlag())
+    {
+        collectiveWorkshareFlag() = true;
+    }
+    ~ScopedCollectiveWorkshare() noexcept
+    {
+        collectiveWorkshareFlag() = previous;
+    }
+    ScopedCollectiveWorkshare(const ScopedCollectiveWorkshare &) = delete;
+    ScopedCollectiveWorkshare &operator=(const ScopedCollectiveWorkshare &) = delete;
+};
+
+/**
  * @brief Admit useful work or complete an empty retained-team invocation.
  * @param useful Whether immutable original publications admit any useful work.
  * @return The supplied decision, after empty retained members rendezvous.

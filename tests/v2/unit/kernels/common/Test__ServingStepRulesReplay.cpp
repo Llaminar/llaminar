@@ -6,6 +6,7 @@
  * order or commit therefore changes the output. Every request must give the tokens that it gives alone.
  */
 #include "execution/serving/PooledRecurrentCheckpoints.h"
+#include "kernels/common/ServingDraftScheduler.h"
 #include "kernels/common/ServingGroupRules.h"
 #include "kernels/common/ServingStepRules.h"
 
@@ -1155,10 +1156,91 @@ TEST(Test__ServingStepRulesReplay, RecurrentStateIsReusedOnlyWhereItWasSaved)
     EXPECT_EQ(play(shorter), 0u) << "two slots: the state used longest ago is gone, its pages are not enough";
 }
 
+TEST(Test__ServingStepRulesReplay, SparseFrontiersNeverEvictActivePromptTailsOrThrashSlotZero)
+{
+    using namespace llaminar2::serving_pages;
+    constexpr std::uint32_t kFrames = 8u, kSlots = 2u;
+    std::vector<FrameRecord> frames(kFrames);
+    for (auto &f : frames) { f.kept = 1u; f.holders = 2u; } // Active pages held by running seats + index.
+    PagePool pool{};
+    pool.frames = frames.data();
+    pool.frame_count = kFrames;
+    std::vector<KeptPage> pages(kFrames);
+    std::vector<std::uint32_t> slots(kSlots, kNoEntry);
+    PrefixIndex index{};
+    index.page = pages.data();
+    index.slot = slots.data();
+    index.slots = kSlots;
+    index.clock = 10u;
+
+    // 1. Two active prompt tails occupy both checkpoint slots with strictly increasing clocks.
+    const std::uint32_t s1 = takeCheckpoint(pool, index, 1u, /*sparse=*/false);
+    const std::uint32_t s2 = takeCheckpoint(pool, index, 2u, /*sparse=*/false);
+    EXPECT_EQ(s1, 1u);
+    EXPECT_EQ(s2, 2u);
+    EXPECT_GT(pages[1].restored, pages[0].restored) << "consecutive saves must advance clock to avoid slot-0 thrashing";
+
+    // 2. An optional sparse frontier must NOT evict either active prompt tail.
+    EXPECT_EQ(takeCheckpoint(pool, index, 3u, /*sparse=*/true), 0u);
+    EXPECT_EQ(pages[0].checkpoint, 1u);
+    EXPECT_EQ(pages[1].checkpoint, 2u);
+
+    // 3. Another active prompt tail DOES take the oldest active tail (LRU, not fixed slot 0).
+    EXPECT_EQ(takeCheckpoint(pool, index, 3u, /*sparse=*/false), 1u); // Evicts entry 1 (older).
+    EXPECT_EQ(pages[0].checkpoint, 0u);
+    EXPECT_EQ(pages[1].checkpoint, 2u);
+    EXPECT_EQ(pages[2].checkpoint, 1u);
+    EXPECT_EQ(takeCheckpoint(pool, index, 4u, /*sparse=*/false), 2u); // Evicts entry 2 (now older than 3).
+    EXPECT_EQ(pages[1].checkpoint, 0u);
+    EXPECT_EQ(pages[2].checkpoint, 1u);
+    EXPECT_EQ(pages[3].checkpoint, 2u);
+
+    // 4. Once entry 3 becomes idle (holders == 1), a sparse frontier takes the idle slot cleanly,
+    //    and an active unshared sparse slot yields before an active shared sparse slot or active tail.
+    frames[2].holders = 1u;
+    EXPECT_EQ(takeCheckpoint(pool, index, 5u, /*sparse=*/true), 1u); // Takes idle slot 1; entry 4 (active tail) stays.
+    EXPECT_EQ(pages[3].checkpoint, 2u);
+    EXPECT_EQ(pages[4].checkpoint, 1u);
+    EXPECT_EQ(pages[4].checkpoint_sparse, 1u);
+
+    // Entry 5 is active unshared sparse (holders == 2); entry 6 (sparse) evicts it without touching active tail entry 4.
+    EXPECT_EQ(takeCheckpoint(pool, index, 6u, /*sparse=*/true), 1u);
+    EXPECT_EQ(pages[3].checkpoint, 2u);
+    EXPECT_EQ(pages[5].checkpoint, 1u);
+    EXPECT_EQ(pages[4].checkpoint, 0u);
+    EXPECT_EQ(pages[4].checkpoint_sparse, 0u);
+
+    // 5. Proven-shared sparse frontier (reused via noteCheckpointReuse / second hit) outlives active prompt tails
+    //    while active, demotes shallower proven-shared ancestors on the same chain, and ages out cleanly once idle.
+    frames[5].holders = 2u;
+    pages[5].parent = 5u; // Chain: entry 5 (shallower) -> entry 6 (deeper).
+    pages[5].checkpoint_sparse = 1u;
+    EXPECT_EQ(takeCheckpoint(pool, index, 6u, /*sparse=*/true), 0u); // Second seat hits entry 6 -> promoted to 2u.
+    EXPECT_EQ(pages[5].checkpoint_sparse, 2u);
+    // Entry 7 (active prompt tail) evicts older active prompt tail entry 4 (slot 2), NOT proven-shared entry 6 (slot 1)!
+    EXPECT_EQ(takeCheckpoint(pool, index, 7u, /*sparse=*/false), 2u);
+    EXPECT_EQ(pages[5].checkpoint, 1u);
+    EXPECT_EQ(pages[6].checkpoint, 2u);
+    EXPECT_EQ(pages[3].checkpoint, 0u);
+    // Once entry 6 becomes idle (holders == 1), it yields normally to LRU so it never leaks across workloads.
+    frames[5].holders = 1u;
+    EXPECT_EQ(takeCheckpoint(pool, index, 8u, /*sparse=*/false), 1u);
+    EXPECT_EQ(pages[5].checkpoint, 0u);
+    EXPECT_EQ(pages[7].checkpoint, 1u);
+
+    // Promoting an existing sparse checkpoint to a prompt tail updates its kind and clock in place without copying.
+    pages[7].checkpoint_sparse = 1u;
+    const std::uint64_t before_clock = pages[7].restored;
+    EXPECT_EQ(takeCheckpoint(pool, index, 8u, /*sparse=*/false), 0u);
+    EXPECT_EQ(pages[7].checkpoint, 1u);
+    EXPECT_EQ(pages[7].checkpoint_sparse, 0u);
+    EXPECT_GT(pages[7].restored, before_clock);
+}
+
 TEST(Test__ServingStepRulesReplay, StatesAreSavedWhereTheCPUPoolSavesThem)
 {
     for (const int page : {16, 48, 64, 256})
-        for (const int prompt : {1, 16, 17, 100, 4096, 4097, 5000, 8192, 8193, 40000, 65537})
+        for (const int prompt : {1, 16, 17, 100, 512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 5000, 8192, 8193, 40000, 65537})
         {
             State s{};
             Seat seat{};
@@ -1509,5 +1591,259 @@ TEST(Test__ServingStepRulesReplay, IncrementalCommonDepthMatchesDirectFindTurnPr
             EXPECT_EQ(commonDepth(s, n), best);
         }
     }
+}
+
+TEST(Test__ServingStepRulesReplay, MixedBlockVerifyConfidenceScheduledReplayExactAndZeroPageLeak)
+{
+    using namespace llaminar2::sampling_math;
+    using namespace llaminar2::serving_draft;
+
+    DeviceGenerationPolicy policy;
+    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+    policy.minimum_depth = 1;
+    policy.initial_depth = 5;
+    policy.maximum_depth = 5;
+    policy.window_size = 4;
+    policy.minimum_samples = 2;
+    policy.cooldown_steps = 0;
+    policy.promote_consecutive_windows = 1;
+    ASSERT_TRUE(policy.valid());
+
+    constexpr std::uint32_t kSeats = 4u, kFrames = 96u;
+    ToySession session(kSeats, kFrames, 77);
+    auto &s = session.state;
+    s.most_body_rows = 32u;
+    s.most_drafts = 5u;
+    s.block_drafts = 5u;
+    s.batched_block_drafts = 1u;
+    s.mixed_block_verify = 1u;
+    s.confidence_scheduled = 1u;
+    s.cost_target_base_us = 19800u;
+    s.cost_target_row_us = 1760u;
+    s.cost_draft_start_us = 4600u;
+    s.cost_draft_per_us = 80u;
+    session.choosesDepth(policy);
+
+    std::mt19937 rng(77);
+    const auto requests = randomRequests(rng, kSeats);
+    for (std::uint32_t i = 0u; i < kSeats; ++i) ASSERT_EQ(session.start(i + 1u, requests[i], ~0u), i);
+
+    // Run a custom mixed-block-verify loop invoking scheduleStepDrafts after drafting with
+    // heterogeneous confidence (even seats high confidence, odd seats low confidence) and
+    // verify bit-exact tokens + zero page leaks when reserved_drafts > trimmed drafts!
+    Window w{};
+    std::uint32_t steps_done = 0u;
+    bool saw_mixed_trim = false;
+    bool worked = true;
+    while (worked && steps_done < 4000u)
+    {
+        worked = false;
+        openWindow(w, 1u);
+        while (!w.complete && steps_done < 4000u)
+        {
+            next(s, w);
+            ASSERT_EQ(s.pages.refused, 0u);
+            ASSERT_EQ(s.lost_policies, 0u);
+            if (!w.rows) break;
+            worked = true;
+            ++steps_done;
+            if (w.following)
+            {
+                after(s, w, nullptr);
+                continue;
+            }
+            std::vector<std::int32_t> sampled;
+            if (w.drafting)
+            {
+                ASSERT_EQ(w.turn, 0u);
+                for (std::uint32_t req = 0u; req < w.requests; ++req)
+                {
+                    const std::uint32_t member = w.member[req];
+                    const std::uint32_t seat = w.owner[req];
+                    const std::uint32_t pos0 = w.position[req];
+                    // Produce deterministic draft tokens (even seats match target hash; odd seats miss).
+                    for (std::uint32_t j = 0u; j < s.most_drafts; ++j)
+                    {
+                        if (seat % 2u == 0u)
+                        {
+                            std::uint32_t h = 3u;
+                            for (std::uint32_t p = 0u; p <= pos0 + j; ++p)
+                            {
+                                const std::int32_t tok = p <= pos0 ? tokenAt(s, seat, p) : sampled[req * s.most_drafts + (p - pos0 - 1u)];
+                                h = h * 37u + static_cast<std::uint32_t>(tok);
+                            }
+                            sampled.push_back(static_cast<std::int32_t>(h % 97u) + 1);
+                        }
+                        else
+                        {
+                            sampled.push_back(999);
+                        }
+                        w.draft_confidence[member * kMaxDrafts + j] = (seat % 2u == 0u) ? 3.5f : -3.5f;
+                    }
+                }
+                after(s, w, sampled.data(), [&](State &st, Window &win) {
+                    const std::uint32_t before_sum = [&]() {
+                        std::uint32_t acc = 0u;
+                        for (std::uint32_t i = 0u; i < win.step.decode_rows; ++i) acc += win.step.drafts[i];
+                        return acc;
+                    }();
+                    scheduleStepDrafts(st, win);
+                    std::uint32_t after_sum = 0u;
+                    for (std::uint32_t i = 0u; i < win.step.decode_rows; ++i) after_sum += win.step.drafts[i];
+                    if (after_sum < before_sum) saw_mixed_trim = true;
+                });
+                continue;
+            }
+            if (w.decoding)
+            {
+                for (std::uint32_t row = 0u; row < w.rows; ++row)
+                {
+                    const std::uint32_t seat = w.seat[row], pos = w.position[row];
+                    std::uint32_t h = 3u;
+                    for (std::uint32_t p = 0u; p <= pos; ++p) h = h * 37u + static_cast<std::uint32_t>(tokenAt(s, seat, p));
+                    sampled.push_back(static_cast<std::int32_t>(h % 97u) + 1);
+                }
+            }
+            else
+            {
+                const std::uint32_t seat = w.seat[0], pos = w.position[0] + w.rows - 1u;
+                std::uint32_t h = 3u;
+                for (std::uint32_t p = 0u; p <= pos; ++p) h = h * 37u + static_cast<std::uint32_t>(tokenAt(s, seat, p));
+                sampled.push_back(static_cast<std::int32_t>(h % 97u) + 1);
+            }
+            after(s, w, sampled.data());
+        }
+    }
+    EXPECT_TRUE(saw_mixed_trim);
+    for (std::uint32_t i = 0u; i < kSeats; ++i)
+    {
+        EXPECT_EQ(s.seats[i].phase, Phase::Finished);
+        EXPECT_EQ(policyOf(s, i)[kDeviceGenerationControlErrorCode], 0);
+        // Verify exact match against deterministic standalone target hash sequence.
+        const auto &req = requests[i];
+        std::vector<std::int32_t> expected(req.prompt.begin(), req.prompt.end());
+        while (expected.size() - req.prompt.size() < req.max_output)
+        {
+            std::uint32_t h = 3u;
+            for (const auto tok : expected) h = h * 37u + static_cast<std::uint32_t>(tok);
+            const auto next_tok = static_cast<std::int32_t>(h % 97u) + 1;
+            expected.push_back(next_tok);
+            if (std::find(req.stop.begin(), req.stop.end(), next_tok) != req.stop.end()) break;
+        }
+        const std::vector<std::int32_t> expected_out(expected.begin() + static_cast<std::ptrdiff_t>(req.prompt.size()), expected.end());
+        EXPECT_EQ(session.result(i).output, expected_out);
+        EXPECT_TRUE(release(s, i, i + 1u));
+    }
+    // Every single frame must be returned to the free pool (zero leaks from reserved_drafts trimming).
+    EXPECT_EQ(s.pages.free_count, kFrames);
+}
+
+TEST(Test__ServingStepRulesReplay, PlanConfidenceDraftGateRespectsCalibratedH100Costs)
+{
+    using namespace llaminar2::sampling_math;
+
+    DeviceGenerationPolicy policy;
+    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+    policy.minimum_depth = 1;
+    policy.initial_depth = 5;
+    policy.maximum_depth = 5;
+    policy.window_size = 4;
+    policy.minimum_samples = 2;
+    policy.cooldown_steps = 0;
+    policy.promote_consecutive_windows = 1;
+
+    ToySession session(16, 256);
+    auto &s = session.state;
+    s.most_body_rows = 32u;
+    s.most_drafts = 5u;
+    s.block_drafts = 5u;
+    s.batched_block_drafts = 1u;
+    s.mixed_block_verify = 1u;
+    s.confidence_scheduled = 1u;
+    s.cost_target_base_us = 19800u;
+    s.cost_target_row_us = 1760u;
+    s.cost_draft_start_us = 4600u;
+    s.cost_draft_per_us = 80u;
+    session.choosesDepth(policy);
+
+    for (std::uint32_t i = 0u; i < 8u; ++i)
+    {
+        ASSERT_EQ(session.start(i + 1u, {{1, 2}, 120, {}}, ~0u), i);
+        ASSERT_TRUE(grantAppend(s.pages, i, 2));
+        commitAppend(s.pages, i, 2);
+        s.seats[i].phase = Phase::Decode;
+        s.seats[i].tokens = 3;
+    }
+
+    // 1) Low observed acceptance (0/5 for 20 rounds) across all 8 seats -> gate turns OFF drafting (0)
+    //    so zero drafter tax is paid!
+    for (std::uint32_t i = 0u; i < 8u; ++i)
+    {
+        for (int t = 0; t < 20; ++t)
+        {
+            observeHops(s, i, 5u, 0u);
+            ++s.seats[i].rounds;
+            s.seats[i].drafted += 5u;
+        }
+    }
+    EXPECT_EQ(planConfidenceDraftGate(s, 8u), 0u);
+    for (std::uint32_t i = 0u; i < 8u; ++i) EXPECT_EQ(s.sched_best[i], 0u);
+
+    // 2) Quadratic probe step (clock = 3 -> 4) with p=1 upper bound recovers seat probing!
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 3;
+    EXPECT_GT(planConfidenceDraftGate(s, 8u), 0u);
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 4;
+
+    // 3) Seat 0 switches to high acceptance (5/5 for 20 rounds) while seats 1..7 stay low ->
+    //    heterogeneous Dinkelbach gate enables seat 0 (full block 5) and keeps seats 1..7 off (0)!
+    s.seats[0].rounds = s.seats[0].drafted = s.seats[0].accepted = 0u;
+    std::fill_n(policyOf(s, 0) + kDeviceGenerationControlMtp2DraftConfQ0, 8, 0);
+    for (int t = 0; t < 20; ++t)
+    {
+        observeHops(s, 0u, 5u, 5u);
+        ++s.seats[0].rounds;
+        s.seats[0].drafted += 5u;
+        s.seats[0].accepted += 5u;
+    }
+    EXPECT_GT(planConfidenceDraftGate(s, 8u), 0u);
+    EXPECT_EQ(s.sched_best[0], 5u);
+    for (std::uint32_t i = 1u; i < 8u; ++i) EXPECT_EQ(s.sched_best[i], 0u);
+
+    // 4) Confidence-trimmed rounds (reserved_drafts > 0, drafts == 0) must feed back into
+    //    trimmed_draft_rounds and shut off planConfidenceDraftGate without mutating Seat::drafted/rounds.
+    s.seats[0].rounds = s.seats[0].drafted = s.seats[0].accepted = 0u;
+    s.trimmed_draft_rounds[0] = 0u;
+    std::fill_n(policyOf(s, 0) + kDeviceGenerationControlMtp2DraftConfQ0, 8, 0);
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 5; // non-probe clock
+    for (int t = 0; t < 20; ++t)
+    {
+        Step step{};
+        step.decode_rows = 1u;
+        step.decode_seat[0] = 0u;
+        step.decode_position[0] = s.pages.rows[0];
+        step.drafts[0] = 0u;
+        step.reserved_drafts[0] = 5u;
+        ASSERT_TRUE(grantAppend(s.pages, 0u, 6u));
+        Decoded dec{};
+        dec.accepted[0] = 0u;
+        dec.token[0] = 42;
+        commit(s, step, dec, 0);
+    }
+    EXPECT_EQ(s.seats[0].rounds, 0u);
+    EXPECT_EQ(s.seats[0].drafted, 0u);
+    EXPECT_EQ(s.trimmed_draft_rounds[0], 20u);
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 5; // non-probe clock
+    EXPECT_EQ(planConfidenceDraftGate(s, 8u), 0u);
+    EXPECT_EQ(s.sched_best[0], 0u);
+
+    // 5) Quadratic probe accounting across a wave boundary (B=32, 29 locked rows -> only 3 rows before wave 2):
+    //    subsequent paused seats must observe full reserved probe_rows and must not stampede into wave 2.
+    s.most_body_rows = 12u; // 8 seats anchored + 4 rows left in wave 1
+    policyOf(s, 0)[kDeviceGenerationControlTransactionCount] = 3; // probeDue(4) == true
+    EXPECT_GT(planConfidenceDraftGate(s, 8u), 0u);
+    std::uint32_t probed = 0u;
+    for (std::uint32_t i = 0u; i < 8u; ++i)
+        if (s.sched_best[i] > 0u) ++probed;
+    EXPECT_LE(probed, 2u); // Must not stampede all 8 seats past wave 1!
 }
 } // namespace

@@ -20,6 +20,7 @@ using serving_step::Seat;
 
 std::uint32_t GPUServingGeometry::mostRows() const
 {
+    if (mixed_block_verify) return serving_step::mostMixedRows(bodyLimits(), most_drafts);
     std::uint32_t rows = 0;
     for (std::uint32_t width = 1; width <= most_drafts + 1u; ++width) rows = std::max(rows, width * serving_step::mostRequests(bodyLimits(), width));
     return rows;

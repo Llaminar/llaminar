@@ -57,6 +57,7 @@
 #include "planning/ServingPoolAgreement.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/serving/GPUServingPooledTier.h" // Completes a type that the runner owns.
+#include "memory/NUMAAllocator.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
@@ -1171,6 +1172,74 @@ namespace llaminar2
         return true;
     }
 
+    bool OrchestrationRunner::maybeExportRoutingPriorOnIdle()
+    {
+        if (!initialization_lifecycle_.readyForInference() ||
+            !config_.moe_startup_seeding ||
+            config_.moe_startup_seeding->export_prior_path.empty() ||
+            !(config_.moe_startup_seeding->export_interval_seconds > 0.0) ||
+            !moe_expert_overlay_decode_histogram_ ||
+            !config_.moe_routed_expert_plan)
+        {
+            return false;
+        }
+        if (mpi_ctx_ && mpi_ctx_->rank() != mpi_coordinated_root_rank_)
+            return false;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (!has_routing_prior_export_clock_)
+        {
+            last_routing_prior_export_at_ = now;
+            has_routing_prior_export_clock_ = true;
+            return false;
+        }
+
+        const double elapsed_seconds =
+            std::chrono::duration<double>(now - last_routing_prior_export_at_).count();
+        if (elapsed_seconds < config_.moe_startup_seeding->export_interval_seconds)
+            return false;
+
+        try
+        {
+            (void)moe_expert_overlay_decode_histogram_->syncRuntimeHistograms();
+            int main_layers = -1;
+            if (model_ctx_)
+            {
+                const auto meta = resolveMoERoutedExpertModelMetadataForModel(
+                    *model_ctx_, retainedMTPConfig());
+                main_layers = meta.main_inference_layer_count;
+            }
+            const auto observed = computeObservedTierZeroHitRate(
+                *moe_expert_overlay_decode_histogram_,
+                *config_.moe_routed_expert_plan,
+                main_layers);
+            if (!moeRoutedExpertPeriodicExportDue(
+                    config_.moe_startup_seeding->export_interval_seconds,
+                    elapsed_seconds,
+                    observed.total_activations,
+                    last_exported_routing_prior_activations_))
+            {
+                return false;
+            }
+
+            (void)exportMoERoutedExpertRoutingPriorFromHistogram(
+                *moe_expert_overlay_decode_histogram_,
+                *config_.moe_routed_expert_plan,
+                *config_.moe_startup_seeding,
+                main_layers);
+            last_routing_prior_export_at_ = now;
+            last_exported_routing_prior_activations_ = observed.total_activations;
+            return true;
+        }
+        catch (const std::exception &error)
+        {
+            LOG_WARN("[MoEStartupSeeding] Periodic idle routing prior export failed (will retry after next interval): "
+                     << error.what());
+            last_routing_prior_export_at_ = now;
+            return false;
+        }
+    }
+
     void OrchestrationRunner::shutdown()
     {
         if(finite_device_placement_submission_!=FiniteDevicePlacementSubmission::Inactive)
@@ -1212,6 +1281,11 @@ namespace llaminar2
                 << model_context_reuse_seal_error_);
         }
 
+        if (has_routing_prior_export_clock_)
+        {
+            has_routing_prior_export_clock_ = false;
+            last_exported_routing_prior_activations_ = 0;
+        }
         std::string routing_prior_export_error;
         if (was_inference_ready &&
             (!mpi_ctx_ || mpi_ctx_->rank() == mpi_coordinated_root_rank_))
@@ -3234,7 +3308,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 std::optional<PagedKVTierLimits> lower_tier;
                 no_paged_pool_reason_ = gpuServingRefusal({.serving = config_.servesRequests(), .cuda_cards = whole ? 1 : 0,
                     .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp), .drafter = static_cast<bool>(plan_.speculation),
-                    .block_drafter = plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock, .architecture = profile.architecture});
+                    .block_drafter = plan_.speculation && (plan_.speculation->method() == DrafterMethod::DSparkBlock || plan_.speculation->method() == DrafterMethod::LearnedNextN),
+                    .architecture = profile.architecture});
                 if (no_paged_pool_reason_.empty())
                 {
                     if (serving_geometry.page_tokens < 16 || (serving_geometry.page_tokens & (serving_geometry.page_tokens - 1)) != 0)
@@ -3242,9 +3317,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                                         std::to_string(serving_geometry.page_tokens));
                     if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
                         return setError("Serving on the GPU is refused: " + geometry_error);
-                    if (std::string refusal; !resolveGPULowerTier(prefix, attention_layers, serving_geometry.page_tokens, participant.mtp_enabled, 1, lower_tier, refusal)) return setError(refusal);
+                    const int tier_layers = profile.deepseek_v4 ? profile.mainLayerCount() : attention_layers;
+                    if (std::string refusal; !resolveGPULowerTier(prefix, tier_layers, serving_geometry.page_tokens, participant.mtp_enabled, 1, lower_tier, refusal)) return setError(refusal);
+                    const int drafts = plan_.speculation ? gpuServingDrafts(plan_.speculation->comparisons())
+                        : gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp));
                     participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps,
-                        gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp)), std::move(lower_tier), records_serving_logits_};
+                        drafts, std::move(lower_tier), records_serving_logits_};
                     participant.batch_size = 1;
                     // As on the CPU: every measured prompt is computed.
                     if (config_.benchmark_mode) plan_.runtime.prefix_cache.enabled = participant.prefix_cache.enabled = false;
@@ -3510,12 +3588,15 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         {
             const std::vector<std::vector<DevicePlanConfig>> groups{device_configs};
             const auto upload=MemoryPlanner::immutableRowTableUploadBindings(profile,groups);
-            const auto request=MemoryPlanner::immutableRowTableAdmissionRequest(profile,
+            auto request=MemoryPlanner::immutableRowTableAdmissionRequest(profile,
                 plan_.runtime.ngram_table_policy,groups,upload,ImmutableRowTableHostPlacement::fromObservedNUMANode(plan_.numa_node));
             if(request)
             {
                 if(imported_model_context_reuse_authority_)
                     throw std::invalid_argument("Retained model context has no exact complete ngram placement");
+                if(const auto node=request->input.hostPlacement().numaNode())
+                    request->input=request->input.withRAMNodePlacementSupported(
+                        NUMAAllocator::instance().canBindExternalRangeOnNode(*node));
                 auto selected=ImmutableRowTablePlacementPlanner::select(*request,final_plan);
                 plan_.runtime.ngram_table_placement=std::move(selected.placement);
                 final_plan=std::move(selected.physical_plan);

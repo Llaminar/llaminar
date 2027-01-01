@@ -458,10 +458,10 @@
                         if constexpr (PAYLOAD_BYTES == 16)
                         {
                             const int4 raw = *reinterpret_cast<const int4 *>(raw_source);
-                            const uint32_t r0 = static_cast<uint32_t>(raw.x);
-                            const uint32_t r1 = static_cast<uint32_t>(raw.y);
-                            const uint32_t r2 = static_cast<uint32_t>(raw.z);
-                            const uint32_t r3 = static_cast<uint32_t>(raw.w);
+                            [[maybe_unused]] const uint32_t r0 = static_cast<uint32_t>(raw.x);
+                            [[maybe_unused]] const uint32_t r1 = static_cast<uint32_t>(raw.y);
+                            [[maybe_unused]] const uint32_t r2 = static_cast<uint32_t>(raw.z);
+                            [[maybe_unused]] const uint32_t r3 = static_cast<uint32_t>(raw.w);
                             if constexpr (CODEBOOK_ID == 0)
                             {
                                 *reinterpret_cast<int4 *>(&dst_words[word_offset]) = make_int4(
@@ -608,10 +608,10 @@
                             if constexpr (PAYLOAD_BYTES == 16)
                             {
                                 const int4 raw0 = *reinterpret_cast<const int4 *>(payload + base0);
-                                const uint32_t r0 = static_cast<uint32_t>(raw0.x);
-                                const uint32_t r1 = static_cast<uint32_t>(raw0.y);
-                                const uint32_t r2 = static_cast<uint32_t>(raw0.z);
-                                const uint32_t r3 = static_cast<uint32_t>(raw0.w);
+                                [[maybe_unused]] const uint32_t r0 = static_cast<uint32_t>(raw0.x);
+                                [[maybe_unused]] const uint32_t r1 = static_cast<uint32_t>(raw0.y);
+                                [[maybe_unused]] const uint32_t r2 = static_cast<uint32_t>(raw0.z);
+                                [[maybe_unused]] const uint32_t r3 = static_cast<uint32_t>(raw0.w);
                                 if constexpr (CODEBOOK_ID == 0)
                                 {
                                     *reinterpret_cast<int4 *>(&dst_words[0]) = make_int4(
@@ -668,10 +668,10 @@
                                 if constexpr (PAYLOAD_BYTES == 16)
                                 {
                                     const int4 raw1 = *reinterpret_cast<const int4 *>(payload + base1);
-                                    const uint32_t r0 = static_cast<uint32_t>(raw1.x);
-                                    const uint32_t r1 = static_cast<uint32_t>(raw1.y);
-                                    const uint32_t r2 = static_cast<uint32_t>(raw1.z);
-                                    const uint32_t r3 = static_cast<uint32_t>(raw1.w);
+                                    [[maybe_unused]] const uint32_t r0 = static_cast<uint32_t>(raw1.x);
+                                    [[maybe_unused]] const uint32_t r1 = static_cast<uint32_t>(raw1.y);
+                                    [[maybe_unused]] const uint32_t r2 = static_cast<uint32_t>(raw1.z);
+                                    [[maybe_unused]] const uint32_t r3 = static_cast<uint32_t>(raw1.w);
                                     if constexpr (CODEBOOK_ID == 0)
                                     {
                                         *reinterpret_cast<int4 *>(&dst_words[8]) = make_int4(

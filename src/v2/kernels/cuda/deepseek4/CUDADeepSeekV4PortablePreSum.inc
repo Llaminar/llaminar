@@ -53,7 +53,7 @@ namespace
         for (auto r = first + blockIdx.x; r < rows; r += gridDim.x)
         {
             const auto start = backend::contiguousStart(raw.positions, static_cast<int>(r));
-            backend::packRawRingRow(raw, static_cast<int>(r), start + static_cast<int>(r), scratch.raw);
+            backend::packRawRingRow<true>(raw, static_cast<int>(r), start + static_cast<int>(r), scratch.raw);
             __syncthreads();
         }
         post_attention::publishPrefillLowRank(wo, rows, scratch.output, grid);
@@ -101,33 +101,35 @@ namespace
             wave::publishResidentProjectionWave<domain, false, form>(a.query, a.bank, rows, scratch.ingress.projection, grid);
             portableSparseToLowRank<true>(a, sparse, index, raw, wo, rows, scratch, grid);
             wave::publishResidentProjectionWave<domain, false, form>(wo.output, wo.bank, rows, scratch.ingress.projection, grid);
-            return;
         }
+        else
 #endif
-        // Keep a single tile loop in the binary, including the affine edge
-        // readers, source IQ tables, and original ascending K32 accumulation.
-#pragma unroll 1
-        for (unsigned phase = 0; phase != 4; ++phase)
         {
-            const auto view = phase == 0 ? PortableWave(a.mix) : phase == 1 ? PortableWave(a.normalized) :
-                phase == 2 ? PortableWave(a.query) : PortableWave(wo.output);
-            const auto bank = phase == 3 ? wo.bank : a.bank;
-            if (view.packs) wave::publishResidentDenseK32(view.input, view.reduction, rows, bank, grid);
-            const auto vectors = phase == 1 ? normalizedVectorSlots(a) : wave::ResidentRowVectorSlots{};
-            wave::publishResidentProjectionWaveTiles<domain, false, form>(view, bank, rows, scratch.ingress.projection, grid,
-                [&](unsigned r, unsigned k) { return view.input[std::size_t(r) * view.reduction + k]; }, view.input, vectors);
-            if (phase == 0)
+            // Keep a single tile loop in the binary, including the affine edge
+            // readers, source IQ tables, and original ascending K32 accumulation.
+#pragma unroll 1
+            for (unsigned phase = 0; phase != 4; ++phase)
             {
-                hc_warp::publishRows(a.read, rows, scratch.ingress.hcWarp);
-                grid.sync();
+                const auto view = phase == 0 ? PortableWave(a.mix) : phase == 1 ? PortableWave(a.normalized) :
+                    phase == 2 ? PortableWave(a.query) : PortableWave(wo.output);
+                const auto bank = phase == 3 ? wo.bank : a.bank;
+                if (view.packs) wave::publishResidentDenseK32(view.input, view.reduction, rows, bank, grid);
+                const auto vectors = phase == 1 ? normalizedVectorSlots(a) : wave::ResidentRowVectorSlots{};
+                wave::publishResidentProjectionWaveTiles<domain, false, form>(view, bank, rows, scratch.ingress.projection, grid,
+                    [&](unsigned r, unsigned k) { return view.input[std::size_t(r) * view.reduction + k]; }, view.input, vectors);
+                if (phase == 0)
+                {
+                    hc_warp::publishRows(a.read, rows, scratch.ingress.hcWarp);
+                    grid.sync();
+                }
+                else if (phase == 1)
+                {
+                    finishIngressBottleneckAndRaw(a, rows, scratch.ingress.head);
+                    grid.sync();
+                }
+                else if (phase == 2)
+                    portableSparseToLowRank<false>(a, sparse, index, raw, wo, rows, scratch, grid);
             }
-            else if (phase == 1)
-            {
-                finishIngressBottleneckAndRaw(a, rows, scratch.ingress.head);
-                grid.sync();
-            }
-            else if (phase == 2)
-                portableSparseToLowRank<false>(a, sparse, index, raw, wo, rows, scratch, grid);
         }
     }
 

@@ -107,7 +107,7 @@ __device__ __forceinline__ void stageCountedSparseRecords(const SparseAttentionA
         {
             int record = index - rawCount;
             if (a.access == CompressedAccess::Selected) record = a.selected[static_cast<std::size_t>(r) * a.topK + record];
-            if (record >= 0) source = a.paged.entry(a.pool, static_cast<std::uint32_t>(record), entryBytes);
+            if (record >= 0) source = a.paged.entryValidated(a.pool, static_cast<std::uint32_t>(record), entryBytes);
         }
         if (source)
         {
@@ -222,7 +222,7 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     const int gridHead = (static_cast<int>(launchBlock()) % groups) * kAttentionHeadTile;
     int live;
     if constexpr (draftBlock)
-        live = a.blockRows;
+        live = a.blockRows * (a.requests > 0 ? a.requests : 1);
     else
     {
         live = liveRows(a.extent);
@@ -290,14 +290,33 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     const int warp = static_cast<int>(launchThread()) / 32;
     const int lane = static_cast<int>(launchThread()) % 32;
     const int g = lane / 4, t = lane % 4;
-    int start;
+    int start, localR = r, draftReq = 0;
     if constexpr (draftBlock)
     {
-        start = a.positions[0];
-        if (start < 0 || start > INT_MAX - (live - 1) || a.positions[r] != start + r) invalidDeviceState();
+        draftReq = r / a.blockRows;
+        localR = r % a.blockRows;
+        start = a.positions[draftReq * a.blockRows];
+        if (start < 0 || start > INT_MAX - (a.blockRows - 1) || a.positions[r] != start + localR) invalidDeviceState();
     }
     else start = contiguousStart(a.positions, r);
-    const int pos = start + r;
+    const int pos = start + localR;
+    if constexpr (!draftBlock && !predecoded)
+    {
+        if (a.access != CompressedAccess::None && a.paged.seat)
+        {
+            const std::uint32_t compEntries = static_cast<std::uint32_t>((pos + 1) / a.ratio);
+            if (compEntries)
+            {
+                const std::uint32_t lastPage = (compEntries - 1u) >> a.paged.entries.shift;
+                const std::uint32_t seatId = *a.paged.seat;
+                for (std::uint32_t p = launchThread(); p <= lastPage; p += kThreads)
+                    if (p >= a.paged.entries.pages_per_request ||
+                        !a.paged.entries.table[std::size_t(seatId) * a.paged.entries.pages_per_request + p].readable())
+                        invalidDeviceState();
+                __syncthreads();
+            }
+        }
+    }
     const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
     const int slice0 = warp * kAttentionSliceDims;
     const bool sliceActive = slice0 < dim; // warp-uniform
@@ -435,9 +454,9 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     if constexpr (draftBlock)
     {
         // Every query sees the same physical context followed by all block
-        // rows; the query's absolute position only affects RoPE.
+        // rows of its request; the query's absolute position only affects RoPE.
         rawCount = min(start, a.window);
-        total = rawCount + live;
+        total = rawCount + a.blockRows;
     }
     else
     {
@@ -586,13 +605,13 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
                         float x, y;
                         if (pending)
                         {
-                            const auto *v = a.blockKV + static_cast<std::size_t>(index - rawCount) * dim + d;
+                            const auto *v = a.blockKV + static_cast<std::size_t>(draftReq * a.blockRows + (index - rawCount)) * dim + d;
                             x = v[0];
                             y = v[1];
                         }
                         else
                         {
-                            const auto *entry = a.ring + (static_cast<std::size_t>(a.seat ? *a.seat : 0u) * a.window + index) * entryBytes;
+                            const auto *entry = a.ring + (static_cast<std::size_t>(a.seat ? a.seat[draftReq] : 0u) * a.window + index) * entryBytes;
                             x = qat::decodeKVChannel(a.format, entry, d);
                             y = qat::decodeKVChannel(a.format, entry, d + 1);
                         }

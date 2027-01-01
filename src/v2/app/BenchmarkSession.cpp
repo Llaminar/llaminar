@@ -114,6 +114,7 @@ namespace llaminar2
             snapshot.mtp_rollbacks += report.summary.rollbacks;
             snapshot.mtp_verifier_runs += report.verifier_runs;
             snapshot.mtp_verifier_token_count += report.verifier_tokens;
+            snapshot.mtp_depth_policy_updates += report.summary.depth_policy_updates;
             snapshot.mtp_current_depth = report.summary.current_depth;
         }
     }

@@ -70,7 +70,7 @@ namespace llaminar2
         std::int32_t width = 0;               ///< Original FP32 columns per row.
 
         /** @return Minimum bytes for the device-only count and all admitted directory entries. */
-        [[nodiscard]] LLAMINAR_HOSTED_DISPATCH_HD constexpr std::size_t directoryBytes() const noexcept
+        [[nodiscard]] constexpr std::size_t directoryBytes() const noexcept
         {
             return MoEOverlayHostedDispatchStorageLayout::forGeometry(0u, capacity).directory_bytes;
         }

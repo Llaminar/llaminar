@@ -520,9 +520,9 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                     auto early = drafted;
                     static llaminar2::PeerPushEndpoint nobody[1];
                     early[0].ffnSum.endpoints = nobody;
-                    EXPECT_THROW(Rows::prepare(device, early, generation), std::invalid_argument);
+                    EXPECT_THROW((void)Rows::prepare(device, early, generation), std::invalid_argument);
                 }
-                EXPECT_THROW(Post::prepare(device, drafted[0], generation).record(stream_, generation), std::logic_error);
+                EXPECT_THROW((void)Post::prepare(device, drafted[0], generation).record(stream_, generation), std::logic_error);
                 const auto draft = Rows::prepare(device, drafted, generation);
                 halves.push_back(std::make_unique<llaminar2::CUDAGraphCapture>(stream_, ordinal));
                 ASSERT_TRUE(halves.back()->beginCapture());
@@ -792,10 +792,10 @@ void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
             .flow = flow ? reinterpret_cast<decode_flow::PostAttentionBank *>(bank.data) : nullptr};
         auto bad = binding;
         std::get<backend::FloatingDecodeSharedExpertBinding>(*bad.shared).upScratch = span(gateScratch).subspan(2, f);
-        EXPECT_THROW(Post::prepare(device, bad, generation), std::invalid_argument);
+        EXPECT_THROW((void)Post::prepare(device, bad, generation), std::invalid_argument);
         bad = binding;
         bad.terminal.output = trunk.data + 2;
-        EXPECT_THROW(Post::prepare(device, bad, generation), std::invalid_argument);
+        EXPECT_THROW((void)Post::prepare(device, bad, generation), std::invalid_argument);
         const auto program = Post::prepare(device, binding, generation, llaminar2::NativeCoResidencyReservation::reserveProcessors(flow ? 0u : 1u));
         EXPECT_THROW(program.record(stream_, generation + 1), std::logic_error);
         llaminar2::CUDAGraphCapture graph(stream_, ordinal);

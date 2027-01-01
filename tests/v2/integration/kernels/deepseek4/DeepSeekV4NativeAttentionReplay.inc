@@ -153,10 +153,10 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                 dPositions.data, dIdxQ.data, dWeights.data, 1.f / 64.f, dIdx.data, dScores.data + 1, dSelected.data + 1};
         auto foreign = binding;
         ++foreign.raw.ring;
-        EXPECT_THROW(backend::NativeAttentionProgram::prepare(device, foreign, 7u), std::invalid_argument);
+        EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, foreign, 7u), std::invalid_argument);
         foreign = binding;
         ++foreign.attention.output;
-        EXPECT_THROW(backend::NativeAttentionProgram::prepare(device, foreign, 7u), std::invalid_argument);
+        EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, foreign, 7u), std::invalid_argument);
         const auto reserve = binding.indexer
             ? llaminar2::NativeCoResidencyReservation::reserveProcessors(1u)
             : llaminar2::NativeCoResidencyReservation::none();

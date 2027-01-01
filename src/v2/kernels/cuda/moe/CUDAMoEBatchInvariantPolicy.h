@@ -132,10 +132,7 @@ namespace llaminar2
     {
     public:
         /** @brief A general plan leaves descriptor validation to the projection tile. */
-#if defined(__CUDACC__)
-        __host__ __device__
-#endif
-        constexpr CUDAMoERuntimeGateContract() noexcept = default;
+constexpr CUDAMoERuntimeGateContract() noexcept = default;
 
         /**
          * @brief Select the exact contract from an admitted uniform prepared table.

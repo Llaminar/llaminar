@@ -212,6 +212,47 @@ TEST(AutomaticOrchestrationCandidates, SingleDeviceCanSelectANonzeroDiscoveryRan
     }
 }
 
+/** @test A selection within one host starts again after a container restart gave that host another name. */
+TEST(AutomaticOrchestrationCandidates, LaunchConfigurationSurvivesAnotherHostname)
+{
+    auto before = hosts(1);
+    cards(before, 0, DeviceType::ROCm, 4);
+    auto after = before;
+    after.ranks.front().hostname = "restarted-container";
+    after.buildNodeAggregations();
+
+    ExecutionPlanBuilder builder;
+    for (const bool moe : {false, true})
+    {
+        const auto config = request({DeviceType::ROCm},
+            {OrchestrationStrategy::TensorParallel, OrchestrationStrategy::PipelineParallel});
+        const auto first = candidates(config, before, moe);
+        const auto native = candidates(config, after, moe);
+        ASSERT_FALSE(first.empty());
+        ASSERT_EQ(first.size(), native.size());
+        for (std::size_t index = 0; index < first.size(); ++index)
+        {
+            SCOPED_TRACE(first[index].config.toString());
+            // Placement written with `localhost` may keep that spelling in the plan.
+            const auto resolve = [&](const OrchestrationConfig &input) {
+                auto plan = ResolvedRankOrchestration::resolve(input, model(moe), after, builder, 0).rankPlan().toString();
+                for (const std::string host : {"localhost:", "restarted-container:"})
+                    for (auto at = plan.find(host); at != std::string::npos; at = plan.find(host, at)) plan.erase(at, host.size());
+                return plan;
+            };
+            EXPECT_THROW((void)resolve(first[index].config), std::invalid_argument);
+            const auto launch = RuntimeInitPhase::launchConfiguration(first[index].config, before);
+            EXPECT_EQ(resolve(deserializeOrchestrationConfig(serializeOrchestrationConfig(launch))),
+                      resolve(native[index].config));
+        }
+    }
+
+    const auto cluster = hosts(2);
+    for (const auto &candidate : candidates(request({DeviceType::CPU}, {OrchestrationStrategy::TensorParallel}), cluster))
+        EXPECT_EQ(serializeOrchestrationConfig(RuntimeInitPhase::launchConfiguration(candidate.config, cluster)),
+                  serializeOrchestrationConfig(candidate.config));
+}
+
 TEST(AutomaticOrchestrationCandidates, GPUChoicesIncludeEverySubsetThroughEightParticipants)
 {
     for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})

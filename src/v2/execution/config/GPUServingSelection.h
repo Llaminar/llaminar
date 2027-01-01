@@ -33,7 +33,7 @@ struct GPUServingFacts
 /** @return Why these facts keep the ring, or empty if the pool serves them. */
 inline std::string gpuServingRefusal(const GPUServingFacts &facts)
 {
-    if (!facts.serving && facts.architecture != kDeepSeekV4Architecture)
+    if (!facts.serving && (facts.architecture != kDeepSeekV4Architecture || facts.cuda_cards <= 1))
         return "the paged pool belongs to serving sessions; this command drives the runner directly";
     if (facts.cuda_cards <= 0) return "the paged pool on a GPU needs CUDA devices that hold the whole model";
     const auto &can = modelCapabilitiesOf(facts.architecture);

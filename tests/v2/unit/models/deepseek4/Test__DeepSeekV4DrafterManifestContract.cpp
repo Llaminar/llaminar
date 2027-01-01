@@ -768,9 +768,11 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
             // The CUDA context append reads Q8_0 and BF16 projections; any other drafter is reported, not started.
             const bool admitted = backends.admits(backend) &&
                 (backend == DeviceType::CPU || (metadata.drafterPair()->cudaContext && capabilities.drafter_cuda_single_device));
-            // The default depth is adaptive, and that needs a measured cost curve of the placement. One CUDA device has none.
-            const bool adaptive = admitted && deepseek4::hasSpeculativeTransactionPrice(
-                method, backend == DeviceType::CPU ? deepseek4::SpeculativeCostCurve::CPU : deepseek4::SpeculativeCostCurve::None);
+            // The default depth is adaptive: CPU uses its static baseline, and any admitted CUDA card calibrates live at startup.
+            const auto expectedCurve = backend == DeviceType::CPU
+                ? deepseek4::SpeculativeCostCurve::CPU
+                : deepseek4::SpeculativeCostCurve::RuntimeCalibrated;
+            const bool adaptive = admitted && deepseek4::hasSpeculativeTransactionPrice(method, expectedCurve);
             const auto automatic = resolve({}).rankPlan().speculation;
             EXPECT_EQ(static_cast<bool>(automatic), adaptive);
             EXPECT_FALSE(resolve({"--no-mtp"}).rankPlan().speculation);
@@ -788,6 +790,7 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
                 EXPECT_EQ(automatic->method(), method);
                 EXPECT_EQ(automatic->origin(), DrafterOrigin::Embedded);
                 EXPECT_EQ(automatic->depthPolicy(), SpeculativeDepthPolicy::ConfidenceCost);
+                EXPECT_EQ(automatic->costCurve(), expectedCurve);
                 EXPECT_EQ(automatic->contextLimit(), 256);
             }
             const auto fixed = resolve({"--mtp", "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2",
@@ -900,7 +903,8 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             unmapped.push_back("--no-mmap");
             EXPECT_THROW((void)resolve(0, unmapped), std::invalid_argument) << "the drafter needs the mapped file";
 
-            // Automatic depth needs the cost curve that was measured on two Hopper cards which share the drafter. No other placement borrows it.
+            // Automatic depth calibrates live at startup on any homogeneous local CUDA TP group (with or without
+            // drafter halves), while heterogeneous cards or hybrid CPU-expert placements remain uncalibrated.
             const std::vector<std::string> still{"--moe-residency-maintenance", "off"};
             auto wanted = still;
             wanted.push_back("--mtp");
@@ -926,22 +930,22 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             }
             auto unequal = hopper;
             unequal.ranks.front().gpus.back().compute_capability_major = 8;
-            const auto automatic = resolveWith(shared, hopper, 0, still).rankPlan().speculation;
-            EXPECT_EQ(static_cast<bool>(automatic), admitted && ranks == 1);
-            if (automatic)
+            for (const auto *model : {&shared, &metadata})
             {
-                EXPECT_EQ(automatic->depthPolicy(), deepseek4::SpeculativeDepthPolicy::ConfidenceCost);
-                EXPECT_EQ(automatic->costCurve(), deepseek4::SpeculativeCostCurve::SplitOnCUDAPair);
-                const int limit = static_cast<int>(shared.drafterPair()->proposalLimit);
-                EXPECT_EQ(automatic->comparisons(), std::min({method == DrafterMethod::DSparkBlock ? limit : std::min(limit, 2),
-                    static_cast<int>(shared.drafterPair()->window) - 1}));
-                EXPECT_TRUE(resolveWith(shared, hopper, 0, wanted).rankPlan().speculation);
+                const auto automatic = resolveWith(*model, hopper, 0, still).rankPlan().speculation;
+                EXPECT_EQ(static_cast<bool>(automatic), admitted && ranks == 1);
+                if (automatic)
+                {
+                    EXPECT_EQ(automatic->depthPolicy(), deepseek4::SpeculativeDepthPolicy::ConfidenceCost);
+                    EXPECT_EQ(automatic->costCurve(), deepseek4::SpeculativeCostCurve::RuntimeCalibrated);
+                    const int limit = static_cast<int>(model->drafterPair()->proposalLimit);
+                    EXPECT_EQ(automatic->comparisons(), std::min({method == DrafterMethod::DSparkBlock ? limit : std::min(limit, 2),
+                        static_cast<int>(model->drafterPair()->window) - 1}));
+                    EXPECT_TRUE(resolveWith(*model, hopper, 0, wanted).rankPlan().speculation);
+                }
             }
-            for (const auto &[model, inventory] : {std::pair{&metadata, &hopper}, std::pair{&shared, &unequal}})
-            {
-                EXPECT_FALSE(resolveWith(*model, *inventory, 0, still).rankPlan().speculation);
-                EXPECT_THROW((void)resolveWith(*model, *inventory, 0, wanted), std::invalid_argument);
-            }
+            EXPECT_FALSE(resolveWith(shared, unequal, 0, still).rankPlan().speculation);
+            EXPECT_THROW((void)resolveWith(shared, unequal, 0, wanted), std::invalid_argument);
         }
     }
 }

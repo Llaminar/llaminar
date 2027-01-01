@@ -174,8 +174,12 @@ namespace
         }
     }
 
-    /** @brief Produce the exact original dense M1 FFN mix and normalized HC row before routing. */
-    __device__ __forceinline__ void publishDecodeFFNRead(const PackedDecodePostArguments &a,
+    /**
+     * @brief Produce the exact original dense M1 FFN mix and normalized HC row before routing.
+     * A template: the grouped unit includes it without a caller, and cannot link the IQ grid tables of the general mix.
+     */
+    template <class Arguments>
+    __device__ __forceinline__ void publishDecodeFFNRead(const Arguments &a,
                                                          PackedDecodePostScratch &scratch,
                                                          rank_experts::plan_body::AcquiredBank &held,
                                                          cooperative_groups::grid_group grid)

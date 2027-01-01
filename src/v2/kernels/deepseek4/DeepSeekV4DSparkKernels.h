@@ -33,8 +33,9 @@ struct DSparkBlockAttentionArgs
     const std::uint8_t *ring = nullptr;       ///< Committed stage's packed ring, indexed by physical slot.
     const float *sinks = nullptr;            ///< [heads] unnormalized sink logits.
     float *output = nullptr;                 ///< [blockRows, heads, headDim], distinct from query.
-    /// Execution-side word: which of the consecutive rings at `ring`, `window` records each, belongs to the request. Null: there is one ring.
+    /// Execution-side word: which of the consecutive rings at `ring`, `window` records each, belongs to each request. Null: there is one ring.
     const std::uint32_t *seat = nullptr;
+    int requests = 1;                        ///< Concurrent serving requests drafted together (1..8).
     /// Optional live query prefix in [1, blockRows] for terminal-layer dead-row trimming (Track 113); 0 runs all blockRows queries while keeping all blockRows keys visible.
     int queryRows = 0;
 };

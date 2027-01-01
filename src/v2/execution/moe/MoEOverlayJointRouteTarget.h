@@ -21,7 +21,7 @@ namespace llaminar2
     {
     public:
         /** @brief Ordinary lane with no cohort role. */
-        LLAMINAR_JOINT_TARGET_HD constexpr MoEOverlayJointRouteTarget() noexcept = default;
+        constexpr MoEOverlayJointRouteTarget() noexcept = default;
         /**
          * @brief Retain original fixed cohort/member geometry for capture.
          * @param experts Original logical expert axis.

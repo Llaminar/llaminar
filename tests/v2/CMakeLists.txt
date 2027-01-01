@@ -5773,6 +5773,10 @@ add_test(NAME V2_Unit_OpenCodeContextAdmission
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_opencode_context_admission.py)
 set_tests_properties(V2_Unit_OpenCodeContextAdmission PROPERTIES
     LABELS "V2;Unit;E2E;OpenCode;Planning;DeviceFree" TIMEOUT 30)
+add_test(NAME V2_Unit_BatchedServingBenchmark
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_batched_serving_benchmark.py)
+set_tests_properties(V2_Unit_BatchedServingBenchmark PROPERTIES
+    LABELS "V2;Unit;HTTP;OpenCode;Benchmark;DeviceFree" TIMEOUT 30)
 add_test(NAME V2_Integration_OpenCodeContextAdmission
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_opencode_context_admission.py)
 set_tests_properties(V2_Integration_OpenCodeContextAdmission PROPERTIES
@@ -11107,7 +11111,7 @@ add_v2_test(V2_Unit_BenchmarkRunnerCPU
 )
 add_v2_test(V2_Integration_BenchmarkResolvedConfiguration
     COMMAND $<TARGET_FILE:v2_test_benchmark_runner_cpu>
-        --gtest_filter=Test__BenchmarkRunnerCPU.RuntimeConfigurationUsesOriginalCanonicalSerializer
+        --gtest_filter=Test__BenchmarkRunnerCPU.RuntimeConfigurationUsesOriginalCanonicalSerializer:Test__BenchmarkRunnerCPU.LaunchConfigurationRestoresTheOriginalInputThroughConfigOption
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Benchmark;Ownership;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_BenchmarkResolvedConfiguration)
@@ -30320,6 +30324,20 @@ add_v2_test(V2_Integration_PlanCommandPublication_Local
     LABELS "V2;Integration;Orchestration;Lifecycle;Planning;Config;Regression"
     MPI_PROCS 1 TIMEOUT 30 NO_MPI NO_MODELS
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+
+# A benchmark report must be enough to repeat the run, with authored placement
+# and with the placement that automatic planning selected.
+set(_benchmark_replay_model "${CMAKE_CURRENT_SOURCE_DIR}/../../models/qwen2.5-0.5b-instruct-q4_0.gguf")
+set(_benchmark_replay_explicit --device cpu:0)
+set(_benchmark_replay_automatic --auto --only-backends cpu --only-strategies single --mpi-procs 1)
+foreach(_placement IN ITEMS explicit automatic)
+    add_v2_test(V2_Integration_BenchmarkReplay_${_placement}
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/app/run_benchmark_replay.py
+            $<TARGET_FILE:llaminar2> ${_benchmark_replay_model} ${_benchmark_replay_${_placement}}
+        LABELS "V2;Integration;CPU;Benchmark;Config;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_BENCHMARK_ITERATIONS=1;LLAMINAR_BENCHMARK_WARMUP_ITERATIONS=0"
+        MPI_PROCS 1 NO_MPI TIMEOUT 600 REQUIRED_FILES "${_benchmark_replay_model}")
+endforeach()
 
 if(HAVE_CUDA)
     # Exact NativeQuantised admission consumes the concrete CUDA launch policy and

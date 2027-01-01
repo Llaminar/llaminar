@@ -46,7 +46,7 @@ public:
     /** @brief Query one declared role. @param role Original role. @return Whether its mirror is required. */
     LLAMINAR_FULL_HC_FFN_DEMAND_HD constexpr bool contains(FullNativeHCFFNOutputRole role) const noexcept {
         const auto ordinal=static_cast<unsigned>(role);
-        if(ordinal>=8u)__builtin_trap();
+        if(ordinal>=8u)rejectRole();
         return (bits_&(std::uint8_t{1u}<<ordinal))!=0;
     }
     /** @return Exact policy byte for existing graph/native capture identity. */
@@ -57,7 +57,7 @@ public:
      */
     LLAMINAR_FULL_HC_FFN_DEMAND_HD constexpr FullNativeHCFFNOutputDemand with(FullNativeHCFFNOutputRole role) const noexcept {
         const auto ordinal=static_cast<unsigned>(role);
-        if(ordinal>=8u)__builtin_trap();
+        if(ordinal>=8u)rejectRole();
         return FullNativeHCFFNOutputDemand{static_cast<std::uint8_t>(bits_|(std::uint8_t{1u}<<ordinal))};
     }
     /** @brief Validate a cold role declaration. @param role Candidate enum. @return True only for an original role. */
@@ -75,12 +75,20 @@ public:
     /** @brief Remove one declared role. @param role Valid role. @return New policy; invalid enums trap. */
     LLAMINAR_FULL_HC_FFN_DEMAND_HD constexpr FullNativeHCFFNOutputDemand without(FullNativeHCFFNOutputRole role) const noexcept {
         const auto ordinal=static_cast<unsigned>(role);
-        if(ordinal>=8u)__builtin_trap();
+        if(ordinal>=8u)rejectRole();
         return FullNativeHCFFNOutputDemand{static_cast<std::uint8_t>(bits_&~(std::uint8_t{1u}<<ordinal))};
     }
     /** @brief Compare complete optional materialization identity. @param other Other policy. @return Exact byte equality. */
     LLAMINAR_FULL_HC_FFN_DEMAND_HD constexpr bool operator==(const FullNativeHCFFNOutputDemand& other) const noexcept {return bits_==other.bits_;}
 private:
+    /** @brief Stop on an enum value outside the eight roles, with the trap of the executing side. */
+    LLAMINAR_FULL_HC_FFN_DEMAND_HD static void rejectRole() noexcept {
+#if defined(__CUDA_ARCH__)
+        __trap();
+#else
+        __builtin_trap();
+#endif
+    }
     /** @brief Build only from the complete original bit domain. @param bits Valid eight-role mask. */
     LLAMINAR_FULL_HC_FFN_DEMAND_HD explicit constexpr FullNativeHCFFNOutputDemand(std::uint8_t bits) noexcept:bits_(bits) {}
     std::uint8_t bits_; ///< Sole immutable encoded policy; no graph/device pointers.

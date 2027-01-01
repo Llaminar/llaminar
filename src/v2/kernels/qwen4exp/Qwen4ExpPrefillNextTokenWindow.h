@@ -9,7 +9,6 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
-#include <limits>
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define QFN_WINDOW_HD __host__ __device__
 #else
@@ -42,7 +41,7 @@ struct Qwen4ExpPrefillNextTokenWindow {
             next_bucket>request_capacity||next_bucket>INT32_MAX/16)return false;
         const auto aligned=[](const void* p){return reinterpret_cast<std::uintptr_t>(p)%alignof(std::int32_t)==0;};
         const auto bounded=[&](const void* p,std::uint32_t count){return reinterpret_cast<std::uintptr_t>(p)<=
-            std::numeric_limits<std::uintptr_t>::max()-std::uintptr_t(count)*sizeof(std::int32_t);};
+            UINTPTR_MAX-std::uintptr_t(count)*sizeof(std::int32_t);};
         return aligned(request_tokens)&&aligned(request_positions)&&aligned(request_total)&&
             aligned(current_positions)&&aligned(current_rows)&&bounded(request_tokens,request_capacity)&&
             bounded(request_positions,request_capacity)&&bounded(current_positions,1)&&

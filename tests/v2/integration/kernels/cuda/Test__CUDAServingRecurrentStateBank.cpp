@@ -66,9 +66,9 @@ protected:
         void *image = nullptr;
         check(cudaMalloc(&image, bank.seatBytes()));
         EXPECT_TRUE(bank.copySeat(seat, image, bank.seatBytes(), stream));
-        check(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
         Image host(bank.seatBytes());
-        check(cudaMemcpy(host.data(), image, host.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpyAsync(host.data(), image, host.size(), cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream)));
+        check(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
         check(cudaFree(image));
         return host;
     }
@@ -76,7 +76,7 @@ protected:
     {
         void *image = nullptr;
         check(cudaMalloc(&image, host.size()));
-        check(cudaMemcpy(image, host.data(), host.size(), cudaMemcpyHostToDevice));
+        check(cudaMemcpyAsync(image, host.data(), host.size(), cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
         EXPECT_TRUE(bank.loadSeat(seat, image, host.size(), stream));
         check(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
         check(cudaFree(image));
@@ -186,7 +186,8 @@ TEST_F(Test__CUDAServingRecurrentStateBank, DeclaredRegionsAreClearedSavedAndLoa
             for (int seat = 0; seat < kSeats; ++seat) EXPECT_EQ(read(bank, seat), expected[seat]) << "seat " << seat;
             // The regions of an image follow each other.
             std::vector<std::uint8_t> third(regions[2] * sizeof(float));
-            check(cudaMemcpy(third.data(), bank.spans()[2].bank + 3 * regions[2], third.size(), cudaMemcpyDeviceToHost));
+            check(cudaMemcpyAsync(third.data(), bank.spans()[2].bank + 3 * regions[2], third.size(), cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream)));
+            check(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
             EXPECT_TRUE(std::equal(third.begin(), third.end(), expected[3].begin() + (regions[0] + regions[1]) * sizeof(float)));
             EXPECT_FALSE(bank.resetSeat(kSeats, stream));
             EXPECT_FALSE(bank.resetSeat(0, nullptr));

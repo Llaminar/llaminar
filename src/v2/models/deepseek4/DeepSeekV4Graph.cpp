@@ -796,11 +796,11 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     auto builder = std::make_unique<DeepSeekV4Graph>(grouped, core_.mpiContext());
     builder->setModelContext(core_.modelContext());
     builder->setWeightBindings(core_.weightBindings());
+    builder->moe_.borrowPlacementRuntime(moe_);
     if (hasDenseAttentionTP())
     {
         // Each member has the whole dense weights beside its shards, and reads the target's own expert placement.
         builder->setDecodeReplicatedDenseWeightBindings(core_.decodeReplicatedDenseWeightBindings());
-        builder->moe_.borrowPlacementRuntime(moe_);
     }
     builder->setPreparedWeightStore(core_.preparedWeightStore());
     builder->setArena(&arena);
@@ -936,7 +936,7 @@ ComputeGraph DeepSeekV4Graph::buildCUDAServingBody(const ForwardInput &input, Fo
     }
     if (!body || !body->model || body->width < 1 || body->rows != input.batch_size * input.seq_len ||
         (piece ? (input.batch_size != 1 || body->width != 1) : input.seq_len != body->width) || input.kv_cache ||
-        input.device_prefill_chunk || (piece ? core_.config().deepseek_v4_verifier != nullptr || !hasDenseAttentionTP() : !verifierDecodeRows()))
+        input.device_prefill_chunk || (piece ? core_.config().deepseek_v4_verifier != nullptr : (!verifierDecodeRows() && !core_.config().deepseek_v4_verifier)))
         throw std::invalid_argument("DeepSeek-V4 serves a piece of one prompt or tokens of each request, on the state of a session");
     struct Scope
     {
@@ -1505,12 +1505,15 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const auto id = [&](BufferId role) { return buffers.idFor(role); };
         // The parent publishes these same explicit positions from the
         // pre-transaction frontier before entering any layer.
+        const auto decodeRowsStorage = verifierDecodeRows()
+            ? verifierDecodeRows()
+            : (serving_body_ && device.is_cuda() ? std::optional{deepseek4::indexerStorage(countedRoutedArithmetic())} : std::nullopt);
         const auto projected = deepseek4::appendDeepSeekV4VerifierAttentionLayer(graph, *core_.arena(), *verifier, m, layer_idx,
             original->participantLayer, *original, w, *core_.preparedWeightStore(), rows, {device, positions_data, 1},
             {device, positions_data, static_cast<std::size_t>(rows)},
             {id(BufferId::NORMALIZED), id(BufferId::DSV4_QR), id(BufferId::DSV4_Q), id(BufferId::K_PROJ),
              id(BufferId::DSV4_IDX_Q), id(BufferId::DSV4_IDX_W), id(BufferId::DSV4_ATTN), id(BufferId::DSV4_OA),
-             id(BufferId::ATTN_PROJ)}, normalized, verifierDecodeRows());
+             id(BufferId::ATTN_PROJ)}, normalized, decodeRowsStorage);
         auto attended = projected.output;
         if (device.is_cuda())
         {
@@ -2065,33 +2068,40 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         // In the family of the decode dataflow the rows are ordinary decode rows. Their persistent memory is one admitted arena root.
         std::optional<deepseek4::VerifierDecodeRows> firstRows;
         std::optional<deepseek4::VerifierPostDecodeRows> secondRows;
-        if (verifierDecodeRows())
+        if (verifierDecodeRows() || serving_body_)
         {
             const auto &workspace = *core_.config().deepseek_v4_verifier;
             const auto local = layer_frontiers_.at(layer.layer).verifier_participant_layer;
             const auto replaced = workspace.replacedState(local);
             auto *const root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(replaced.root));
-            if (!hasDenseAttentionTP() || !root || root->home_device() != layer.device)
-                throw std::invalid_argument("DeepSeek-V4 verifier rows as decode rows need a tensor-parallel shard and their admitted arena root");
-            const bool servingUndo = serving_body_ && serving_body_->width > 1;
+            const bool hopperFlow = verifierDecodeRows().has_value();
+            if ((hopperFlow && !hasDenseAttentionTP()) || !root || root->home_device() != layer.device)
+                throw std::invalid_argument("DeepSeek-V4 verifier rows as decode rows need their admitted arena root");
+            const bool servingUndo = serving_body_ && (serving_body_->width > 1 || serving_body_->row_req_first != nullptr);
             if (!verifier_undo_ && (!serving_body_ || servingUndo)) verifier_undo_ = std::make_shared<deepseek4::VerifierUndoRegistry>(workspace.bankLayout().layers());
             const auto bank = workspace.preBank(), table = workspace.replacedStateTable();
             firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, bank.byteOffset, bank.bytes, table.byteOffset, table.bytes,
                 (!serving_body_ || servingUndo) ? verifier_undo_ : nullptr};
+            firstRows->exactPreSum = !hopperFlow;
             if (serving_body_)
             {
                 firstRows->seats = servingSeats(layer.layer);
                 firstRows->seatWidth = static_cast<unsigned>(serving_body_->width);
                 firstRows->seatCount = serving_body_->model->seats;
+                firstRows->reqFirst = serving_body_->row_req_first;
+                firstRows->reqWidth = serving_body_->row_req_width;
             }
             else if (local == 0)
                 for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
                          BufferId::DSV4_IDX_RING_SCORE})
                     if (auto *const tensor = dynamic_cast<TensorBase *>(core_.arena()->getTensor(id))) firstRows->savedRoots.emplace_back(id, tensor);
-            const auto scratch = workspace.postScratch(), banks = workspace.postBanks();
-            secondRows = deepseek4::VerifierPostDecodeRows{root, scratch.byteOffset, scratch.bytes, banks.byteOffset, banks.bytes};
+            if (hopperFlow)
+            {
+                const auto scratch = workspace.postScratch(), banks = workspace.postBanks();
+                secondRows = deepseek4::VerifierPostDecodeRows{root, scratch.byteOffset, scratch.bytes, banks.byteOffset, banks.bytes};
+            }
         }
-        if (firstRows && !layer_frontiers_.at(layer.layer).local_fragments_node.size())
+        if (firstRows && !firstRows->exactPreSum && !layer_frontiers_.at(layer.layer).local_fragments_node.size())
         {
             // As in ordinary decode, the two adjacent kernels carry the sums, here with one channel per row. The FFN sum of the last layer feeds the head.
             const auto &recorded = layer_frontiers_.at(layer.layer);
@@ -2312,7 +2322,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
     const auto stageRows = core_.modelExtensionRows(input.seq_len, layer.device);
     const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
     const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, stageRows, positions);
-    const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, stageRows, positions);
+    auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, stageRows, positions);
+    if (prefill && serving_body_) prefill->seats = servingSeats(layer.layer);
     if (!decode && !prefill)
         throw std::invalid_argument("DeepSeek-V4 hosted post requires the original ordinary decode or counted prefill row owner");
     std::optional<deepseek4::DSparkPrefillHCTapeBinding> tape;

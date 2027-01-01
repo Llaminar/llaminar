@@ -21,11 +21,13 @@
 #include "tensors/Tensors.h"
 #include "tensors/TensorSlice.h"
 #include "utils/DebugEnv.h"
+#include "utils/OpenMPUtils.h"
 #include "utils/PerfStatsCollector.h"
 #include "../../utils/EmbeddingVerifierFormats.h"
 #include "../../utils/VerifierRowTestInventory.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -591,4 +593,48 @@ TEST_F(Test__CPUEmbeddingGroupedVerifier, ParallelPrefillRowBatchMatchesSerialDe
     verifyBitExact(*bf16_table, "BF16");
     verifyBitExact(*q8_0_table, "Q8_0");
     verifyBitExact(*q6_k_table, "Q6_K");
+}
+/**
+ * @test Regression: MasterSingle invocation on Thread 0 inside a retained OpenMP team
+ *       must run serially without deadlocking worker threads waiting outside workshare.
+ */
+TEST_F(Test__CPUEmbeddingGroupedVerifier, MasterSingleInsideRetainedTeamDoesNotDeadlock)
+{
+    constexpr int kVocab = 128;
+    constexpr int kDim = 256;
+    auto table = TestTensorFactory::createQ6_KRandom({kVocab, kDim}, 205);
+    CPUEmbeddingKernelT<FP32Tensor> kernel;
+
+    for (int rows : {1, 4, 80})
+    {
+        std::vector<int> tokens(static_cast<size_t>(rows));
+        for (int i = 0; i < rows; ++i)
+            tokens[static_cast<size_t>(i)] = (i * 19 + 5) % kVocab;
+
+        FP32Tensor expected({static_cast<size_t>(rows), static_cast<size_t>(kDim)});
+        ASSERT_TRUE(kernel.apply_tensor(table.get(), tokens.data(), rows, kDim, &expected));
+
+        FP32Tensor team_out({static_cast<size_t>(rows), static_cast<size_t>(kDim)});
+        std::atomic<bool> master_done{false};
+        bool ok = false;
+        auto team_fn = [&]()
+        {
+            if (omp_get_thread_num() == 0)
+            {
+                ok = kernel.apply_tensor(table.get(), tokens.data(), rows, kDim, &team_out);
+                master_done.store(true, std::memory_order_release);
+            }
+            else
+            {
+                while (!master_done.load(std::memory_order_acquire))
+                {
+                }
+            }
+        };
+        OMP_WORKSHARE_REGION(team_fn);
+
+        ASSERT_TRUE(ok);
+        expectByteExact(team_out.raw_data(), expected.raw_data(), expected.size_bytes(),
+                        "MasterSingle retained-team M=" + std::to_string(rows));
+    }
 }

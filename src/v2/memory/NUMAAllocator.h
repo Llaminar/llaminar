@@ -97,6 +97,16 @@ namespace llaminar2
             void *ptr, size_t bytes, int numa_node) const;
 
         /**
+         * @brief Probe whether exact-node NUMA binding for external ranges on
+         *        @p numa_node is permitted by the current OS/container policy.
+         *
+         * Result is cached per node. Returns false when NUMA mempolicy syscalls
+         * are blocked (e.g. Docker/Colab seccomp EPERM on get_mempolicy/set_mempolicy)
+         * without weakening strict binding semantics.
+         */
+        [[nodiscard]] bool canBindExternalRangeOnNode(int numa_node) const;
+
+        /**
          * @brief Required alignment for externally owned NUMA-bound ranges.
          *
          * The implementation applies policy to whole host base pages (4 KiB,
@@ -205,6 +215,7 @@ namespace llaminar2
             size_t bytes = 0;
         };
         std::unordered_map<void *, AllocationRecord> allocation_records_;
+        mutable std::unordered_map<int, bool> external_bind_probe_cache_;
 
         // Internal helpers
         void initializeNUMA();

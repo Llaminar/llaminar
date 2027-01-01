@@ -182,9 +182,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     upload(routerGate, gateBits);
 
     const auto &nativeFormat = llaminar2::test::quantizedVerifierFormat(mxShape ? "MXFP4" : routerExperts ? "Q8_0" : "Q4_K");
-    auto gateSourceTensor = nativeFormat.create({intermediate, width}, 9281u);
-    auto upSourceTensor = nativeFormat.create({intermediate, width}, 9282u);
-    auto downSourceTensor = nativeFormat.create({width, intermediate}, 9283u);
+    auto gateSourceTensor = nativeFormat.create({std::size_t(intermediate), std::size_t(width)}, 9281u);
+    auto upSourceTensor = nativeFormat.create({std::size_t(intermediate), std::size_t(width)}, 9282u);
+    auto downSourceTensor = nativeFormat.create({std::size_t(width), std::size_t(intermediate)}, 9283u);
     auto preparedGate = llaminar2::test::makeGpuPreparedGemm(gateSourceTensor.get(), device, "dsv4.qfn.post.gate");
     auto preparedUp = llaminar2::test::makeGpuPreparedGemm(upSourceTensor.get(), device, "dsv4.qfn.post.up");
     auto preparedDown = llaminar2::test::makeGpuPreparedGemm(downSourceTensor.get(), device, "dsv4.qfn.post.down");
@@ -250,9 +250,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         .output = normalized.data, .post = ffnPost.data, .comb = ffnComb.data};
     const HCWriteArgs terminal{extent, hc, width, combined.data, ffnPost.data, ffnComb.data, layerTrunk.data, layerTrunk.data};
     const auto &q8Format = llaminar2::test::quantizedVerifierFormat("Q8_0");
-    auto q8GateSource = q8Format.create({intermediate, width}, 12101u);
-    auto q8UpSource = q8Format.create({intermediate, width}, 12107u);
-    auto q8DownSource = q8Format.create({width, intermediate}, 12109u);
+    auto q8GateSource = q8Format.create({std::size_t(intermediate), std::size_t(width)}, 12101u);
+    auto q8UpSource = q8Format.create({std::size_t(intermediate), std::size_t(width)}, 12107u);
+    auto q8DownSource = q8Format.create({std::size_t(width), std::size_t(intermediate)}, 12109u);
     auto q8Gate = llaminar2::test::makeGpuPreparedGemm(q8GateSource.get(), device, "dsv4.qfn.post.q8-gate");
     auto q8Up = llaminar2::test::makeGpuPreparedGemm(q8UpSource.get(), device, "dsv4.qfn.post.q8-up");
     auto q8Down = llaminar2::test::makeGpuPreparedGemm(q8DownSource.get(), device, "dsv4.qfn.post.q8-down");
@@ -337,9 +337,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         std::vector<llaminar2::test::GpuPreparedGemm> routedWeights;
         if (packed && packed != &nativeFormat)
         {
-            routedSources.push_back(packed->create({intermediate, width}, 9281u));
-            routedSources.push_back((upPeer ? upPeer : packed)->create({intermediate, width}, 9282u));
-            routedSources.push_back(packed->create({width, intermediate}, 9283u));
+            routedSources.push_back(packed->create({std::size_t(intermediate), std::size_t(width)}, 9281u));
+            routedSources.push_back((upPeer ? upPeer : packed)->create({std::size_t(intermediate), std::size_t(width)}, 9282u));
+            routedSources.push_back(packed->create({std::size_t(width), std::size_t(intermediate)}, 9283u));
             std::vector<llaminar2::TensorBase *> original;
             for (const auto &tensor : routedSources) original.push_back(tensor.get());
             routedWeights = llaminar2::test::makeGpuPreparedGemmBatch(original, device, "dsv4.qfn.prefill.route");
@@ -432,13 +432,13 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             std::get<backend::FloatingExpertPrefillBinding>(foreign.routed.projection).swiglu = span(floatingSwiGLU).first(1);
         else
             std::get<backend::PackedExpertPrefillBinding>(foreign.routed.projection).directory = span(directory).first(directoryCapacity);
-        EXPECT_THROW(backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        EXPECT_THROW((void)backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
         foreign = binding;
         foreign.routed.canonical = span(canonical);
-        EXPECT_THROW(backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        EXPECT_THROW((void)backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
         foreign = binding;
         foreign.routed.demand = llaminar2::MoEGroupedPlanDemand::DeferredAcceptedRows;
-        EXPECT_THROW(backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        EXPECT_THROW((void)backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
         const auto reserve = useQ8 ? llaminar2::NativeCoResidencyReservation::reserveProcessors(1u)
                                    : llaminar2::NativeCoResidencyReservation::none();
         const auto post = backend::PackedPrefillPostAttentionProgram::prepare(device, binding, generation, reserve);

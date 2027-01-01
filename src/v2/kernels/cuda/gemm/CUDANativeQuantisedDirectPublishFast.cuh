@@ -620,17 +620,17 @@ namespace llaminar2::cuda_native_quantised_dp_fast
     }
 
     /**
-     * @brief Roofline 128-col/CTA SMEM-broadcast DP4A DirectPublish for wide Q6_K (`CB = 8`, e.g. LMHead, M >= 2, 0-ULP!).
+     * @brief Roofline 128-col/CTA zero-sync DP4A DirectPublish for wide Q6_K (`CB = 8`, e.g. LMHead, M >= 2, 0-ULP!).
      *
-     * Replaces dual-MMA (`2 x m16n8k32.s8`) with 1-thread/col `128`-col coalesced `ld.global.cs` DP4A + `576 B` SMEM
-     * activation broadcast, hitting full `~850 GB/s` RTX 3090 HBM bandwidth at M = 2..16 (`617 -> ~335 us` M8,
-     * `660 -> ~375 us` M16) with 0B spills and 100% bitwise parity to serial M=1!
+     * Matches `Q6M1Coalesced` structure (3 KB warp-private `s_pay`, ZERO `__syncthreads()`, direct L1-broadcast
+     * `__ldg` activations, `kMaxR <= 8` -> 0B STACK/LOCAL, 6+ CTAs/SM) and uses `dim3(row_tiles, col_tiles)`
+     * launch order with L2-cached `ld.global.cg` so sibling row tiles at `M > 8` reuse the 434 MB Q6_K weights in L2!
      */
     template <class Rows = ::llaminar2::DeviceRowRange>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-    __global__ __launch_bounds__(128, 3) void nativeQuantisedGemvDirectPublishQ6Dp4a(
-#else
     __global__ __launch_bounds__(128, 4) void nativeQuantisedGemvDirectPublishQ6Dp4a(
+#else
+    __global__ __launch_bounds__(128, 2) void nativeQuantisedGemvDirectPublishQ6Dp4a(
 #endif
         const int8_t *__restrict__ d_A_int8,
         const uint8_t *__restrict__ d_payload,
@@ -650,17 +650,36 @@ namespace llaminar2::cuda_native_quantised_dp_fast
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         using namespace ::llaminar2::cuda_native_quantised;
         using namespace ::llaminar2::native_quantised_scale;
+        namespace sb = ::llaminar2::native_quantised_superblock;
         (void)M;
         const unsigned tid = threadIdx.x;
-        const unsigned col = static_cast<unsigned>(blockIdx.x) * 128u + tid;
+        const unsigned warp = tid >> 5;
+        const unsigned lane = tid & 31u;
+        const unsigned col_base32 = static_cast<unsigned>(blockIdx.y) * 128u + warp * 32u;
+        const unsigned col = col_base32 + lane;
         const unsigned n = static_cast<unsigned>(N);
+        if (col_base32 >= n)
+            return;
         const bool valid_col = col < n;
+        const bool full_warp_coalesced =
+            (col_base32 + 32u <= n) &&
+            ((n & 1u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(d_payload) & 15u) == 0u);
         const unsigned blocks_per_row = static_cast<unsigned>(K >> 5);
         const unsigned blocks_per_split = (blocks_per_row + static_cast<unsigned>(kb) - 1u) / static_cast<unsigned>(kb);
-        const auto *act_w = reinterpret_cast<const uint32_t *>(d_A_int8);
+        const int4 *const act_i4 = reinterpret_cast<const int4 *>(d_A_int8);
 
-        __shared__ alignas(16) uint32_t s_act[16][8]; // 512 B (16 rows x 32 B K32 block, 16B aligned per row!)
-        __shared__ alignas(16) float s_sc[16];        //  64 B (576 B total SMEM -> max occupancy!)
+        __shared__ alignas(16) uint32_t s_pay[4][192]; // 3,072 B (4 warps x 768 B, 0 bank conflicts, 0 CTA syncs)
+        uint32_t *const w_pay = s_pay[warp];
+        uint4 *const w_pay4 = reinterpret_cast<uint4 *>(w_pay);
+
+        auto ld_cg_v4 = [](const uint4 *ptr) __attribute__((always_inline)) -> uint4 {
+            uint4 v;
+            asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(ptr));
+            return v;
+        };
 
         auto publish = [&](int r, float sum) __attribute__((always_inline)) {
             const std::size_t out_idx = static_cast<std::size_t>(r) * n + col;
@@ -679,7 +698,52 @@ namespace llaminar2::cuda_native_quantised_dp_fast
 #pragma unroll
                 for (int r = 0; r < kMaxR; ++r) total_acc[r] = 0.0f;
 
+                [[maybe_unused]] std::size_t cached_sb_idx = ~std::size_t{0};
+                [[maybe_unused]] uint16_t cached_sb_raw = 0u;
+
+                auto load_meta_fast = [&](unsigned blk) __attribute__((always_inline)) -> StagedBlockMetadata {
+                    const BlockAddress addr = blockMajorAddress(d_meta, blk, col, n);
+                    if constexpr (kForm == NativeQuantisedMetadataReadForm::CodedByteAligned)
+                    {
+                        uint16_t code_u16;
+                        const uint16_t *code_ptr =
+                            static_cast<const uint16_t *>(static_cast<const void *>(d_meta.primary)) + addr.linear;
+                        asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(code_u16) : "l"(code_ptr));
+                        if (addr.superblock != cached_sb_idx)
+                        {
+                            cached_sb_idx = addr.superblock;
+                            cached_sb_raw = static_cast<const uint16_t *>(d_meta.secondary)[addr.superblock];
+                        }
+                        return sb::decodeSuperblockMetadata<8>(static_cast<uint32_t>(code_u16), cached_sb_raw);
+                    }
+                    else
+                    {
+                        return loadBlockMetadataAs<8, kForm>(d_meta, addr);
+                    }
+                };
+
+                auto prefetch_pay = [&](unsigned blk, uint4 &p0, uint4 &p1) __attribute__((always_inline)) {
+                    const std::size_t elem0 = static_cast<std::size_t>(blk) * n + col_base32;
+                    const uint4 *base4 = reinterpret_cast<const uint4 *>(d_payload + elem0 * 24u);
+                    p0 = ld_cg_v4(base4 + lane);
+                    if (lane < 16u)
+                        p1 = ld_cg_v4(base4 + 32u + lane);
+                };
+
+                const std::size_t row_stride_i4 = static_cast<std::size_t>(blocks_per_row) * 2u;
+                const std::size_t row_stride_sc = static_cast<std::size_t>(blocks_per_row);
+                const int4 *const a_base = act_i4 + static_cast<std::size_t>(row_base) * row_stride_i4;
+                const float *const s_base = d_scales_A + static_cast<std::size_t>(row_base) * row_stride_sc;
+
                 unsigned b = 0u;
+                uint4 cur_p0{}, cur_p1{};
+                StagedBlockMetadata cur_meta{};
+                if (blocks_per_row > 0u && full_warp_coalesced)
+                {
+                    prefetch_pay(0u, cur_p0, cur_p1);
+                    cur_meta = load_meta_fast(0u);
+                }
+
 #pragma unroll 1
                 for (int split_index = 0; split_index < kb; ++split_index)
                 {
@@ -687,28 +751,70 @@ namespace llaminar2::cuda_native_quantised_dp_fast
                     float acc[kMaxR];
 #pragma unroll
                     for (int r = 0; r < kMaxR; ++r) acc[r] = 0.0f;
-#pragma unroll 1
-                    for (; b < b_end; ++b)
+                    if (full_warp_coalesced)
                     {
-                        const unsigned rr = tid >> 3;
-                        const unsigned wi = tid & 7u;
-                        if (static_cast<int>(rr) < rc)
+#pragma unroll 1
+                        for (; b < b_end; ++b)
                         {
-                            const std::size_t r_abs = static_cast<std::size_t>(row_base + static_cast<int>(rr));
-                            s_act[rr][wi] = __ldg(act_w + r_abs * (blocks_per_row * 8u) + b * 8u + wi);
-                            if (wi == 0u)
-                                s_sc[rr] = __ldg(d_scales_A + r_abs * blocks_per_row + b);
-                        }
-                        __syncthreads();
+                            w_pay4[lane] = cur_p0;
+                            if (lane < 16u)
+                                w_pay4[32u + lane] = cur_p1;
+                            const StagedBlockMetadata meta = cur_meta;
+                            __syncwarp();
 
-                        if (valid_col)
+                            const uint2 q0 = *reinterpret_cast<const uint2 *>(w_pay + lane * 6u + 0u);
+                            const uint2 q1 = *reinterpret_cast<const uint2 *>(w_pay + lane * 6u + 2u);
+                            const uint2 qh = *reinterpret_cast<const uint2 *>(w_pay + lane * 6u + 4u);
+                            const auto ds = native_quantised_dual_scales_rn<8>(meta.primary, meta.secondary);
+                            const uint32_t raw[4] = {q0.x, q0.y, q1.x, q1.y};
+                            int32_t ww[8];
+#pragma unroll
+                            for (int g = 0; g < 4; ++g)
+                            {
+                                const uint32_t qhl = (qh.x >> (g * 8)) & 0xFFu;
+                                const uint32_t qhh = (qh.y >> (g * 8)) & 0xFFu;
+                                ww[g]     = static_cast<int32_t>(__vsub4((raw[g] & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhl), 0x20202020u));
+                                ww[g + 4] = static_cast<int32_t>(__vsub4(((raw[g] >> 4) & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhh), 0x20202020u));
+                            }
+
+                            const unsigned b_next = b + 1u;
+                            if (b_next < blocks_per_row)
+                            {
+                                prefetch_pay(b_next, cur_p0, cur_p1);
+                                cur_meta = load_meta_fast(b_next);
+                            }
+                            const int4 *a_ptr = a_base + static_cast<std::size_t>(b) * 2u;
+                            const float *s_ptr = s_base + b;
+#pragma unroll
+                            for (int r = 0; r < kMaxR; ++r)
+                            {
+                                if (r < rc)
+                                {
+                                    const int4 al = __ldg(a_ptr);
+                                    const int4 ah = __ldg(a_ptr + 1);
+                                    const float sc = __ldg(s_ptr);
+                                    const int32_t dl = __dp4a(ww[3], al.w, __dp4a(ww[2], al.z, __dp4a(ww[1], al.y, __dp4a(ww[0], al.x, 0))));
+                                    const int32_t dh = __dp4a(ww[7], ah.w, __dp4a(ww[6], ah.z, __dp4a(ww[5], ah.y, __dp4a(ww[4], ah.x, 0))));
+                                    acc[r] = __fadd_rn(acc[r],
+                                        ::llaminar2::device_native_quantised_contract::dualScaleBlock(dl, dh, ds.low, ds.high, sc));
+                                }
+                                a_ptr += row_stride_i4;
+                                s_ptr += row_stride_sc;
+                            }
+                            __syncwarp();
+                        }
+                    }
+                    else if (valid_col)
+                    {
+#pragma unroll 1
+                        for (; b < b_end; ++b)
                         {
                             const std::size_t elem = static_cast<std::size_t>(b) * n + col;
                             const uint2 *p2 = reinterpret_cast<const uint2 *>(d_payload + elem * 24u);
                             uint2 q0, q1, qh;
-                            asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(q0.x), "=r"(q0.y) : "l"(p2));
-                            asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(q1.x), "=r"(q1.y) : "l"(p2 + 1));
-                            asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(qh.x), "=r"(qh.y) : "l"(p2 + 2));
+                            asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];" : "=r"(q0.x), "=r"(q0.y) : "l"(p2));
+                            asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];" : "=r"(q1.x), "=r"(q1.y) : "l"(p2 + 1));
+                            asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];" : "=r"(qh.x), "=r"(qh.y) : "l"(p2 + 2));
                             const StagedBlockMetadata meta =
                                 loadBlockMetadataAs<8, kForm>(d_meta, blockMajorAddress(d_meta, b, col, n));
                             const auto ds = native_quantised_dual_scales_rn<8>(meta.primary, meta.secondary);
@@ -722,21 +828,25 @@ namespace llaminar2::cuda_native_quantised_dp_fast
                                 ww[g]     = static_cast<int32_t>(__vsub4((raw[g] & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhl), 0x20202020u));
                                 ww[g + 4] = static_cast<int32_t>(__vsub4(((raw[g] >> 4) & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhh), 0x20202020u));
                             }
+                            const int4 *a_ptr = a_base + static_cast<std::size_t>(b) * 2u;
+                            const float *s_ptr = s_base + b;
 #pragma unroll
                             for (int r = 0; r < kMaxR; ++r)
                             {
                                 if (r < rc)
                                 {
-                                    const int4 al = *reinterpret_cast<const int4 *>(&s_act[r][0]);
-                                    const int4 ah = *reinterpret_cast<const int4 *>(&s_act[r][4]);
+                                    const int4 al = __ldg(a_ptr);
+                                    const int4 ah = __ldg(a_ptr + 1);
+                                    const float sc = __ldg(s_ptr);
                                     const int32_t dl = __dp4a(ww[3], al.w, __dp4a(ww[2], al.z, __dp4a(ww[1], al.y, __dp4a(ww[0], al.x, 0))));
                                     const int32_t dh = __dp4a(ww[7], ah.w, __dp4a(ww[6], ah.z, __dp4a(ww[5], ah.y, __dp4a(ww[4], ah.x, 0))));
                                     acc[r] = __fadd_rn(acc[r],
-                                        ::llaminar2::device_native_quantised_contract::dualScaleBlock(dl, dh, ds.low, ds.high, s_sc[r]));
+                                        ::llaminar2::device_native_quantised_contract::dualScaleBlock(dl, dh, ds.low, ds.high, sc));
                                 }
+                                a_ptr += row_stride_i4;
+                                s_ptr += row_stride_sc;
                             }
                         }
-                        __syncthreads();
                     }
 #pragma unroll
                     for (int r = 0; r < kMaxR; ++r)
@@ -756,15 +866,15 @@ namespace llaminar2::cuda_native_quantised_dp_fast
                 }
             };
 
-            ::llaminar2::ProjectionWorkCursor rowWork(rows, int(blockIdx.y), int(gridDim.y), 16);
+            ::llaminar2::ProjectionWorkCursor rowWork(rows, int(blockIdx.x), int(gridDim.x), 8);
             int row_base, active_m;
             while (rowWork.next(row_base, active_m))
             {
-                const int rc = min(16, active_m - row_base);
-                if (rc <= 8)
-                    run_tile(std::integral_constant<int, 8>{}, row_base, rc);
+                const int rc = min(8, active_m - row_base);
+                if (rc <= 4)
+                    run_tile(std::integral_constant<int, 4>{}, row_base, rc);
                 else
-                    run_tile(std::integral_constant<int, 16>{}, row_base, rc);
+                    run_tile(std::integral_constant<int, 8>{}, row_base, rc);
             }
         };
 

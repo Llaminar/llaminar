@@ -3780,7 +3780,9 @@ TEST(Test__BenchmarkRunnerCPU, CampaignReusesOneTokenizedPromptAcrossOffFixedSwe
     const auto campaign = prepareBenchmarkCampaign(config, benchmark);
     CampaignPolicyAuthority authority;
     authority.retained = config;
-    const auto result = runBenchmarkCampaign(campaign, authority, benchmark);
+    auto launch = config;
+    launch.model_path = "/original/model.gguf";
+    const auto result = runBenchmarkCampaign(campaign, authority, benchmark, &launch);
     ASSERT_TRUE(result.success) << result.failure_reason;
     EXPECT_EQ(result.completed_cells, 17u);
     EXPECT_EQ(authority.resets, 17);
@@ -3794,6 +3796,7 @@ TEST(Test__BenchmarkRunnerCPU, CampaignReusesOneTokenizedPromptAcrossOffFixedSwe
         EXPECT_EQ(record.at("prompt").at("token_ids"), nlohmann::json::array({1, 2, 3, 4, 5}));
         EXPECT_EQ(record.at("config").at("mtp_graph_capacity_draft_tokens"), 15);
         EXPECT_EQ(record.at("campaign").at("prompt_id"), "natural");
+        EXPECT_EQ(record.at("launch_configuration"), nlohmann::json::parse(serializeOrchestrationConfig(launch)));
         if (cell.id == "off") EXPECT_EQ(record.at("request_policy").at("mode"), "off");
         else if (cell.id == "dynamic") EXPECT_EQ(record.at("request_policy").at("resolved_initial_depth"), 3);
         else EXPECT_EQ(record.at("config").at("mtp_draft_tokens"), cell.policy.draft_tokens);
@@ -4398,6 +4401,38 @@ TEST(Test__BenchmarkRunnerCPU, RuntimeConfigurationUsesOriginalCanonicalSerializ
     EXPECT_EQ(document.at("runtime_configuration"),
         nlohmann::json::parse(llaminar2::serializeOrchestrationConfig(config)));
     EXPECT_FALSE(nlohmann::json::parse(llaminar2::benchmarkResultToJsonString(result)).contains("runtime_configuration"));
+}
+
+/** @test `--config` restores the original input from a report, without the state the runner resolved from it. */
+TEST(Test__BenchmarkRunnerCPU, LaunchConfigurationRestoresTheOriginalInputThroughConfigOption)
+{
+    const auto parse = [](std::vector<std::string> arguments) {
+        arguments.insert(arguments.begin(), "llaminar2");
+        std::vector<char *> argv;
+        for (auto &argument : arguments) argv.push_back(argument.data());
+        return OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+    };
+    auto launch = parse({"-m", "/original/model.gguf", "-c", "4096", "-n", "256", "-t", "0", "-s", "42",
+        "--expert-tier", "native=rocm:0,rocm:1,rocm:2,rocm:3;priority=0;scope=rank_local;expert_compute=tensor-sharded",
+        "--mtp", "--mtp-depth-policy", "dynamic"});
+    launch.benchmark_mode = launch.local_requests = true;
+    auto resolved = launch;
+    auto plan = std::make_shared<MoERoutedExpertPlacementPlan>(*launch.moe_routed_expert_plan);
+    plan->observed_route_transport = MoEOverlayNodeLocalRouteTransportPolicy{
+        .ordinary_prefill = MoEOverlayNodeLocalRouteTransport::MappedSparse,
+        .decode = MoEOverlayNodeLocalRouteTransport::MappedSparse};
+    resolved.moe_routed_expert_plan = std::move(plan);
+
+    const auto report = nlohmann::json::parse(benchmarkResultToJsonString(BenchmarkResult{}, &resolved, &launch));
+    EXPECT_EQ(report.at("runtime_configuration"), nlohmann::json::parse(serializeOrchestrationConfig(resolved)));
+    CampaignFiles files;
+    const auto path = (files.directory / "launch.json").string();
+    std::ofstream(path) << report.at("launch_configuration").dump();
+    auto replay = parse({"--config", path});
+    EXPECT_EQ(replay.config_file_path, path);
+    replay.config_file_path = launch.config_file_path;
+    EXPECT_EQ(serializeOrchestrationConfig(replay), serializeOrchestrationConfig(launch));
+    EXPECT_FALSE(replay.moe_routed_expert_plan->observed_route_transport);
 }
 
 /** @brief Original frozen natural text is tokenized once and reused by repeated requests. */

@@ -123,6 +123,21 @@ namespace llaminar2
             int mpi_rank);
 
         /**
+         * @brief Launch configuration of an automatic selection.
+         *
+         * Planning names devices by the observed hostname. A container gets a new
+         * one on every start, so a selection within one host uses `localhost`
+         * instead, as authored placement does. Several hosts keep their names,
+         * because there the name is part of the placement.
+         *
+         * @param selected Configuration published by automatic planning.
+         * @param inventory Hosts observed by the same discovery.
+         * @return The selection, usable as `--config` input for a later start.
+         */
+        static OrchestrationConfig launchConfiguration(
+            OrchestrationConfig selected, const ClusterInventory &inventory);
+
+        /**
          * @brief Establish one rank's immutable CPU/backend and hardware observation identities.
          *
          * This is the shared pre-inventory transition for the serving frontend

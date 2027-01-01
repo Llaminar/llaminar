@@ -28,6 +28,7 @@
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "loaders/ModelLoader.h"
+#include "memory/NUMAAllocator.h"
 #include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "utils/DebugEnv.h"
@@ -70,7 +71,8 @@ namespace llaminar2
          */
         std::vector<ImmutableRowTableAdmissionRequest> candidateTableRequests(
             const ModelMemoryProfile &profile,const std::vector<RankExecutionPlan> &ranks,
-            const std::vector<DevicePlanConfig> &devices)
+            const std::vector<DevicePlanConfig> &devices,
+            bool probe_local_ram_node_placement = false)
         {
             std::vector<ImmutableRowTableAdmissionRequest> requests;
             for(const auto &rank:ranks)
@@ -81,7 +83,14 @@ namespace llaminar2
                 const auto upload=MemoryPlanner::immutableRowTableUploadBindings(profile,groups);
                 auto request=MemoryPlanner::immutableRowTableAdmissionRequest(profile,
                     rank.runtime.ngram_table_policy,groups,upload,ImmutableRowTableHostPlacement::fromObservedNUMANode(rank.numa_node));
-                if(request)requests.push_back(std::move(*request));
+                if(request)
+                {
+                    if(probe_local_ram_node_placement)
+                        if(const auto node=request->input.hostPlacement().numaNode())
+                            request->input=request->input.withRAMNodePlacementSupported(
+                                NUMAAllocator::instance().canBindExternalRangeOnNode(*node));
+                    requests.push_back(std::move(*request));
+                }
             }
             return requests;
         }
@@ -122,7 +131,8 @@ namespace llaminar2
             .minimum_prefill_sequence_rows = env.execution.prefill_graph_min_seq,
             .maximum_cached_prefill_buckets = env.execution.prefill_graph_max_cached_buckets,
             .weight_load = configuredGPUWeightLoadMemoryPolicy(),
-            .require_native_context_budgets=true};
+            .require_native_context_budgets=true,
+            .probe_local_ram_node_placement=true};
     }
 
     AdmittedOrchestrationCandidate::AdmittedOrchestrationCandidate(
@@ -410,7 +420,8 @@ namespace llaminar2
                         .mtp = retainsMTPGraphCapacity(rank.runtime.mtp),
                         .drafter = static_cast<bool>(rank.speculation),
                         .block_drafter = rank.speculation &&
-                            rank.speculation->method() == DrafterMethod::DSparkBlock,
+                            (rank.speculation->method() == DrafterMethod::DSparkBlock ||
+                             rank.speculation->method() == DrafterMethod::LearnedNextN),
                         .architecture = profile.architecture,
                     });
                     if (refusal.empty())
@@ -420,8 +431,10 @@ namespace llaminar2
                                 rank.runtime.prefix_cache, config.benchmark_mode, lower_tier);
                             !tier_refusal.empty())
                             throw std::invalid_argument(tier_refusal);
-                        const int drafts = participant.mtp_enabled
-                            ? gpuServingDrafts(resolveMTPRetainedDraftCapacity(rank.runtime.mtp)) : 0;
+                        const int drafts = rank.speculation
+                            ? gpuServingDrafts(rank.speculation->comparisons())
+                            : participant.mtp_enabled
+                                ? gpuServingDrafts(resolveMTPRetainedDraftCapacity(rank.runtime.mtp)) : 0;
                         // Price the smallest session (one full context, zero checkpoints) so optional
                         // VRAM tables (PLE/Ngram) and LMHead shadow admission are not starved during
                         // candidate admission; runtime admission then gives remaining VRAM to the pool.
@@ -475,7 +488,7 @@ namespace llaminar2
             const PhysicalMemoryPlanAdmissionCertificate mandatory(memory.memory_plan.physicalPlan());
             auto final_plan=mandatory.plan();
             std::vector<std::shared_ptr<const ResolvedImmutableRowTablePlacement>> placements;
-            for(const auto &request:candidateTableRequests(profile,ranks,memory.device_inputs))
+            for(const auto &request:candidateTableRequests(profile,ranks,memory.device_inputs,policy.probe_local_ram_node_placement))
             {
                 auto selected=ImmutableRowTablePlacementPlanner::select(request,final_plan);
                 placements.push_back(std::move(selected.placement));
@@ -701,7 +714,7 @@ namespace llaminar2
                 std::make_move_iterator(rank.device_inputs.end()));
         // This extension is outside every row/quota catch. No incomplete PMA
         // certificate exists and a table rejection cannot change the frozen draft.
-        const auto requests=candidateTableRequests(profile,ranks,devices);
+        const auto requests=candidateTableRequests(profile,ranks,devices,policy.probe_local_ram_node_placement);
         const auto shadow_req = selected_shadow_req.has_value()
             ? *selected_shadow_req
             : buildLMHeadShadowAdmissionRequest(profile,devices);

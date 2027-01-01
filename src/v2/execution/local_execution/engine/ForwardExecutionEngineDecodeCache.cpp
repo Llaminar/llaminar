@@ -1008,13 +1008,21 @@ namespace llaminar2
         // arithmetic of a prompt, but none of the bucket, padding and host replay state of the prefill cache.
         const bool is_decode =
             input.execution_phase == ForwardExecutionPhase::Decode || input.paged_body;
-        if (input.paged_body &&
-            (!setup_materialization || input.kv_cache || input.sequence_lengths || input.sequence_lengths_device ||
-             input.bucket_seq_len > 0 || !input.token_ids_device || !input.position_ids_device ||
-             input.execution_role != ForwardExecutionRole::MainInference))
+        if (input.paged_body)
         {
-            LOG_ERROR("[ForwardExecutionEngine] A serving body is captured once, with device rows and the page pool as its only KV");
-            return false;
+            const auto &b = input.paged_body->binding();
+            const bool counted_piece = !b.decode && b.piece != nullptr && input.batch_size == 1 &&
+                input.sequence_lengths_device == reinterpret_cast<const std::int32_t *>(&b.piece->rows) &&
+                input.bucket_seq_len == input.seq_len;
+            if (!setup_materialization || input.kv_cache || input.sequence_lengths ||
+                (input.sequence_lengths_device && !counted_piece) ||
+                (input.bucket_seq_len > 0 && !counted_piece) ||
+                !input.token_ids_device || !input.position_ids_device ||
+                input.execution_role != ForwardExecutionRole::MainInference)
+            {
+                LOG_ERROR("[ForwardExecutionEngine] A serving body is captured once, with device rows and the page pool as its only KV");
+                return false;
+            }
         }
         if (live_mtp_request_batch_condition && !mtp_condition)
         {

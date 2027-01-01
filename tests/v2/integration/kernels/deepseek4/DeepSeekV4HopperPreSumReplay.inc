@@ -141,8 +141,12 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         }
     };
     DeviceBuffer<std::int32_t> positions(most);
-    DeviceBuffer<std::uint8_t> banks(most * sizeof(Bank)), inputs(most * sizeof(decode_flow::PreAttentionRowInputs));
-    auto *const rowInputs = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(inputs.data);
+    // Banks, arrivals and scratch of all rows as in the verifier workspace, and behind them bytes that no launch may touch.
+    constexpr std::size_t rowBytes = most * decode_flow::kPreRowBytes, guardBytes = sizeof(decode_flow::PreAttentionRowScratch);
+    constexpr std::uint8_t dirty = 0xa5u;
+    DeviceBuffer<std::uint8_t> storage(rowBytes + guardBytes);
+    const auto rowStorage = decode_flow::PreAttentionRowStorage::at(storage.data, most);
+    const auto rowMemory = rowStorage.rows;
     DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes());
 
     for (const int ratio : {0, 128, 4})
@@ -242,7 +246,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                                                  indexerCarry->pool.data, row.scores.data, row.ids.data};
                 sparse.admittedContext = context;
             }
-            sparse.flow = reinterpret_cast<Bank *>(banks.data) + r;
+            sparse.flow = rowStorage.banks + r;
             sparse.exact = {queryA.operand(), rawKV.operand(), queryB.operand(), indexQuery.operand(), outputA.operand(), outputB.operand()};
             const backend::AttentionOutputPartialBinding output{
                 {one, groups, rank, hidden, WeightFormat::BF16, outputA.wide.data, row.attention.data, row.low.data},
@@ -250,8 +254,12 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             programs.push_back(backend::NativeAttentionProgram::preparePreSum(device, inv, sparse, output, generation,
                 llaminar2::NativeCoResidencyReservation::none(), DecodeAttentionLayout::HopperFlow));
         }
-        upload(banks, std::vector<std::uint8_t>(banks.count, 0u));
-        upload(inputs, std::vector<std::uint8_t>(inputs.count, 0u));
+        {
+            // Only the banks and the arrivals are cleared, as in production.
+            std::vector<std::uint8_t> image(storage.count, dirty);
+            std::fill_n(image.begin(), reinterpret_cast<std::uint8_t *>(rowMemory.scratch) - storage.data, std::uint8_t{0});
+            upload(storage, image);
+        }
         std::vector<std::unique_ptr<llaminar2::CUDAGraphCapture>> serial;
         for (unsigned r = 0; r < most; ++r)
         {
@@ -309,7 +317,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             if (ratio) break; // A draft layer has a raw window only.
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto draft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+            const auto draft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock);
             llaminar2::CUDAGraphCapture block(stream_, ordinal);
             ASSERT_TRUE(block.beginCapture());
@@ -421,11 +429,11 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 const backend::PreAttentionSeats draftSeatsArg{.seat = draftSeatWord.data, .ring = draftSeatRings.data};
                 backend::PreAttentionSeats badRing = draftSeatsArg;
                 badRing.ring = nullptr;
-                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                     llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &badRing), std::invalid_argument);
-                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                     llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &draftSeatsArg, 2u), std::invalid_argument);
-                const auto seatedDraft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                const auto seatedDraft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                     llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &draftSeatsArg);
                 llaminar2::CUDAGraphCapture seatedBlock(stream_, ordinal);
                 ASSERT_TRUE(seatedBlock.beginCapture());
@@ -508,7 +516,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                             std::memcpy(q.pool[i].data() + e * entryBytes[i], poolSeeds[i].data() + (e + seat * 131u) % 1024u % std::size_t(pitch) * entryBytes[i], entryBytes[i]);
                     }
             }
-            const auto rowInputsAt = [&](unsigned r, int position) {
+            const auto rowMemoryAt = [&](unsigned r, int position) {
                 auto &row = *rows[r];
                 for (int j = 0; j < RegionCount; ++j)
                     upload(*row.regions[j], std::vector<float>(row.regions[j]->count, ratio && (j == Post || j == Comb) ? 0.25f : unwritten));
@@ -535,18 +543,18 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             };
             const auto sameFloats = [](const std::vector<float> &x, const std::vector<float> &y) { return x.size() == y.size() && !std::memcmp(x.data(), y.data(), x.size() * sizeof(float)); };
             const auto patch = [](auto &image, std::size_t offset, const auto *from, std::size_t count) { std::copy_n(from, count, image.begin() + std::ptrdiff_t(offset)); };
-            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, 0u), std::invalid_argument);
-            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, 3u), std::invalid_argument);
-            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowMemory, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Verifier, nullptr, 2u), std::invalid_argument);
             struct Shape { unsigned count, width; };
-            for (const auto [count, width] : std::array<Shape, 9>{{{1u, 1u}, {3u, 1u}, {4u, 1u}, {most, 1u}, {2u, 2u}, {4u, 2u}, {most, 2u}, {most, 3u}, {most, most}}})
+            for (const auto [count, width] : std::array<Shape, 9>{{{1u, 1u}, {3u, 1u}, {4u, 1u}, {most, 1u}, {2u, 2u}, {4u, 2u}, {most, 2u}, {6u, 3u}, {most, most}}})
             {
                 SCOPED_TRACE("count=" + std::to_string(count) + " width=" + std::to_string(width));
                 CUDA_OK(cudaStreamSynchronize(stream_));
-                const auto body = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                const auto body = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowMemory, generation,
                     llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, width);
                 llaminar2::CUDAGraphCapture served(stream_, ordinal);
                 ASSERT_TRUE(served.beginCapture());
@@ -555,15 +563,13 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 ASSERT_EQ(served.computeNodeCount(), 1u);
                 ASSERT_TRUE(served.instantiate());
                 struct Case { std::array<int, most> position; std::array<std::uint32_t, most> seat; };
-                const auto runsOf = [&](std::initializer_list<int> starts, std::initializer_list<std::uint32_t> chosenSeats) {
+                const auto runsOf = [&](const std::vector<int> &starts, const std::vector<std::uint32_t> &chosenSeats) {
                     Case c{};
-                    auto ps = starts.begin();
-                    auto ss = chosenSeats.begin();
                     for (unsigned r = 0; r < most; ++r)
                     {
                         const unsigned g = r / width, k = r % width;
-                        c.position[r] = ps[g] + int(k);
-                        c.seat[r] = ss[g];
+                        c.position[r] = starts.at(g) + int(k);
+                        c.seat[r] = chosenSeats.at(g);
                     }
                     return c;
                 };
@@ -571,26 +577,30 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 if (width == 1u)
                 {
                     cases = {
-                        {{0, 2047, 5, 32767, 2048, 127}, {3, 0, 7, 1, 6, 2}},
-                        {{3, 3, 3, 3, 3, 3}, {5, 4, 3, 2, 1, 0}},               // Every row completes an entry.
-                        {{65663, 700, 65535, 127, 2051, 65662}, {0, 1, 2, 3, 4, 5}}, // Rows with one and with two waves of keys, the longer one first.
-                        {{127, 65663, 255, 65791, 1, 66000}, {7, 6, 5, 4, 3, 2}},
-                        {{2050, 40003, 10000, 0, 32765, 126}, {2, 7, 1, 4, 0, 6}},
+                        {{0, 2047, 5, 32767, 2048, 127, 255, 65663}, {3, 0, 7, 1, 6, 2, 5, 4}},
+                        {{3, 3, 3, 3, 3, 3, 3, 3}, {5, 4, 3, 2, 1, 0, 7, 6}}, // Every row completes an entry.
+                        {{65663, 700, 65535, 127, 2051, 65662, 65791, 2047}, {0, 1, 2, 3, 4, 5, 6, 7}}, // Rows with one and with two waves of keys, the longer one first.
+                        {{127, 65663, 255, 65791, 1, 66000, 2046, 32764}, {7, 6, 5, 4, 3, 2, 1, 0}},
+                        {{2050, 40003, 10000, 0, 32765, 126, 3, 65535}, {2, 7, 1, 4, 0, 6, 3, 5}},
                     };
                 }
                 else
                 {
                     // Multi-row requests: unranked (no scoring, late index commit) and ranked, crossing mod-4, mod-128 and multi-wave boundaries.
                     cases = {
-                        runsOf({2, 126, 254}, {5, 2, 7}),
-                        runsOf({0, 3, 127}, {1, 4, 0}),
-                        runsOf({2047, 32766, 65662}, {3, 0, 6}),
-                        runsOf({65662, 2, 2046}, {7, 1, 4}),
+                        runsOf({2, 126, 254, 700}, {5, 2, 7, 0}),
+                        runsOf({0, 3, 127, 2}, {1, 4, 0, 6}),
+                        runsOf({2047, 32766, 65662, 125}, {3, 0, 6, 5}),
+                        runsOf({65662, 2, 2046, 32765}, {7, 1, 4, 2}),
                     };
                 }
                 for (const auto &c : cases)
                 {
                     SCOPED_TRACE(c.position[0]);
+                    // Two requests never share a seat. A list that is shorter than the rows of the schedule would repeat seat zero.
+                    std::vector<unsigned> requestsOf(seats);
+                    for (unsigned r = 0; r < count; r += width) ++requestsOf.at(c.seat[r]);
+                    ASSERT_TRUE(std::all_of(requestsOf.begin(), requestsOf.end(), [](unsigned n) { return n <= 1u; })) << "this case gives one seat to two requests";
                     bool ranked = false;
                     for (unsigned r = 0; r < count; ++r) ranked |= (c.position[r] + 1) / 4 > topK;
                     const std::vector<std::int32_t> at(c.position.begin(), c.position.end());
@@ -609,7 +619,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                                 CUDA_OK(cudaMemcpy(carry->pool.data, q.pool[i].data(), std::min(q.pool[i].size(), carry->pool.count), cudaMemcpyHostToDevice));
                             }
                         upload(positions, at);
-                        rowInputsAt(r, at[r]);
+                        rowMemoryAt(r, at[r]);
                         CUDA_OK(cudaStreamSynchronize(stream_));
                         ASSERT_TRUE(serial[r]->launch());
                         CUDA_OK(cudaStreamSynchronize(stream_));
@@ -654,7 +664,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                     for (unsigned g = 0; g < count / width; ++g) requestSeats[g] = c.seat[g * width];
                     upload(seatOfRow, requestSeats);
                     upload(positions, at);
-                    for (unsigned r = 0; r < count; ++r) rowInputsAt(r, at[r]);
+                    for (unsigned r = 0; r < count; ++r) rowMemoryAt(r, at[r]);
                     CUDA_OK(cudaStreamSynchronize(stream_));
                     ASSERT_TRUE(served.launch());
                     CUDA_OK(cudaStreamSynchronize(stream_));
@@ -687,7 +697,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 }
                 else
                 {
-                    const auto timingCase = runsOf({32764, 700, 2048}, {0, 1, 2});
+                    const auto timingCase = runsOf({32764, 700, 2048, 127}, {0, 1, 2, 3});
                     upload(seatOfRow, std::vector<std::uint32_t>(timingCase.seat.begin(), timingCase.seat.end()));
                     upload(positions, std::vector<std::int32_t>(timingCase.position.begin(), timingCase.position.end()));
                     CUDA_OK(cudaStreamSynchronize(stream_));
@@ -704,7 +714,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         {
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count), rowInputs,
+            const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count), rowMemory,
                 std::span<std::byte>{reinterpret_cast<std::byte *>(saved.data), saved.count}, generation);
             ASSERT_EQ(program.rows(), count);
             // The first layer of a forward saves for all layers. Here there is one, and a second descriptor of the same layer with its own bank.
@@ -810,8 +820,10 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             }
             // Mean time of a launch with the operands of the last replay. Every launch repeats the same work on the state that it left. The first positions are those
             // of short prompts, where no row scores its pool; the grid orders its work differently there.
-            for (const auto &at : {std::vector<std::int32_t>{700, 701, 702, 703, 704, 705}, std::vector<std::int32_t>{32764, 32765, 32766, 32767, 32768, 32769}})
+            for (const std::int32_t from : {700, 32764})
             {
+                std::vector<std::int32_t> at(most);
+                std::iota(at.begin(), at.end(), from);
                 upload(positions, at);
                 CUDA_OK(cudaStreamSynchronize(stream_));
                 const auto time = [&](auto &graph) {
@@ -823,6 +835,8 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 if (count == 1u) ASSERT_NO_FATAL_FAILURE(time(*serial[0]));
             }
         }
+        const auto image = download(storage);
+        ASSERT_TRUE(std::all_of(image.begin() + std::ptrdiff_t(rowBytes), image.end(), [](std::uint8_t v) { return v == dirty; })) << "a launch wrote behind the memory of its rows";
     }
 }
 

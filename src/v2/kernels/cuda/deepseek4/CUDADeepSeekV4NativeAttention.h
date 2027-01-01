@@ -152,18 +152,18 @@ namespace llaminar2::deepseek4::cuda
         static constexpr std::size_t kWideTableRowBytes = 512u; ///< Admitted device table stride per row for 9..40 wide rows.
         /**
          * @param rows Sealed one-row dataflows at consecutive positions, with consecutive banks and buffers of their own.
-         * @param inputs One per row, cleared together with the banks.
+         * @param memory One element per row in both arrays. The caller has cleared the arrivals together with the banks.
          * @param seats For PreAttentionRowsKind::Seats / DraftSeats (required) or DraftBlock (optional, seat and raw ring only).
          * @param width With seats: consecutive rows of each request. They see each other.
          * @param wideTableDevice Required when rows.size() > 8 or kind == DraftSeats: persistent device buffer for row descriptors.
          * @throws std::invalid_argument For rows of different layers, shared banks or buffers, or a device without a resident block for every job.
          */
         [[nodiscard]] static NativeAttentionRowsGrid prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-            decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration,
+            decode_flow::PreAttentionRowMemory memory, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier,
             const PreAttentionSeats *seats = nullptr, unsigned width = 1,
             void *wideTableDevice = nullptr, std::size_t wideTableBytes = 0u, void *stream = nullptr,
-            decode_flow::PreAttentionRowScratch *scratch = nullptr);
+            const std::uint8_t *reqFirst = nullptr, const std::uint8_t *reqWidth = nullptr);
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         struct Impl;
@@ -184,13 +184,13 @@ namespace llaminar2::deepseek4::cuda
     public:
         /**
          * @param rows One sealed one-row dataflow per row at consecutive positions, each with the next bank of one array. They share the committed state of one layer.
-         * @param inputs See NativeAttentionRowsGrid::prepare().
+         * @param memory See NativeAttentionRowsGrid::prepare().
          * @param saved Persistent device memory of rows[0].committedAttentionState().bytes(rows.size()), aligned to 16 bytes. VerifierSaveProgram fills it.
          *              Empty: nothing is kept, and no row may be rejected afterwards.
          * @throws std::invalid_argument For rows of different layers, more rows than the schedule has, or foreign memory.
          */
         [[nodiscard]] static NativeAttentionRowsProgram prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-            decode_flow::PreAttentionRowInputs *inputs, std::span<std::byte> saved, std::uint64_t workspaceGeneration,
+            decode_flow::PreAttentionRowMemory memory, std::span<std::byte> saved, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
         /** @brief Record the launch of all rows. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;

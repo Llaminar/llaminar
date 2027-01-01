@@ -73,8 +73,10 @@ PreparedBenchmarkCampaign prepareBenchmarkCampaign(const OrchestrationConfig &co
  * @param campaign Immutable validated inputs.
  * @param runner Sole initialized production request/reset/policy authority.
  * @param benchmark Existing BenchmarkRunner sharing this runner through its adapter.
+ * @param launch_config Optional runner input, retained in every cell result.
  * @return Success only after every cell and the atomic terminal summary are written.
  */
 BenchmarkCampaignOutcome runBenchmarkCampaign(const PreparedBenchmarkCampaign &campaign,
-    IOrchestrationRunner &runner, BenchmarkRunner &benchmark);
+    IOrchestrationRunner &runner, BenchmarkRunner &benchmark,
+    const OrchestrationConfig *launch_config = nullptr);
 }

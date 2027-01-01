@@ -38,9 +38,13 @@ namespace llaminar2
         /**
          * @brief Execute an independent per-row embedding kernel across [0, num_tokens).
          *
-         * Reuses any enclosing retained OpenMP team via OMP_WORKSHARE_REGION; outside
-         * a team, runs serially below @ref kParallelEmbeddingMinRows to avoid decode
-         * fork overhead, and forks one tracked team at or above the threshold.
+         * Inside an enclosing OpenMP region (@ref ::llaminar::v2::inLexicalWorkshare),
+         * MasterSingle callers invoke this kernel on Thread 0 alone while workers wait,
+         * so execution stays strictly serial unless every worker entered a
+         * @ref ::llaminar::v2::ScopedCollectiveWorkshare (`EmbeddingStage` CollectiveTeam).
+         * Outside an enclosing team, small batches (< @ref kParallelEmbeddingMinRows)
+         * run serially to avoid decode fork overhead, while large prefill chunks fork
+         * one tracked team via @ref OMP_WORKSHARE_REGION.
          */
         template <typename RowFn>
         void forEachEmbeddingRow(int num_tokens, RowFn &&fn)
@@ -51,8 +55,16 @@ namespace llaminar2
                     fn(0);
                 return;
             }
-            if (num_tokens < kParallelEmbeddingMinRows &&
-                !::llaminar::v2::inLexicalWorkshare())
+            if (::llaminar::v2::inLexicalWorkshare())
+            {
+                if (!::llaminar::v2::inCollectiveWorkshare())
+                {
+                    for (int row = 0; row < num_tokens; ++row)
+                        fn(row);
+                    return;
+                }
+            }
+            else if (num_tokens < kParallelEmbeddingMinRows)
             {
                 for (int row = 0; row < num_tokens; ++row)
                     fn(row);

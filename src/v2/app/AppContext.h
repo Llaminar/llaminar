@@ -43,7 +43,10 @@ namespace llaminar2
     struct AppContext
     {
         MPIProcessSession mpi_session; ///< Outlives every MPI-dependent member below.
+        /// Configuration the runner resolved for this topology; describes what ran.
         OrchestrationConfig config;
+        /// Input the runner was created from; starting from it repeats the run.
+        OrchestrationConfig launch_config;
         std::shared_ptr<IMPIContext> mpi_ctx;
         std::unique_ptr<IOrchestrationRunner> runner;
         std::shared_ptr<ITokenizer> tokenizer;

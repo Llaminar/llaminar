@@ -138,7 +138,7 @@ namespace
     X(llep_alpha_denominator) X(llep_lambda_numerator) X(llep_lambda_denominator) X(llep_enable_balanced_skip)
     RECORD(RoutedExpertPrefillRuntimeConfig, assignment_window_tokens, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(prior_path) X(export_prior_path) X(export_domain_name) X(export_domain_weight)
+#define MEMBERS(X) X(prior_path) X(export_prior_path) X(export_domain_name) X(export_domain_weight) X(export_interval_seconds)
     RECORD(MoERoutedExpertStartupSeedingConfig, mode, MEMBERS)
 #undef MEMBERS
 #define MEMBERS(X) X(window_size) X(max_window_size) X(window_growth_factor) \

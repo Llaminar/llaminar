@@ -102,8 +102,28 @@ namespace llaminar2
         std::string export_domain_name;
         /// Positive finite mixture weight recorded for @ref export_domain_name.
         double export_domain_weight = 1.0;
+        /// Optional idle-between-requests periodic export interval in seconds (0 = shutdown only).
+        double export_interval_seconds = 0.0;
 
         bool operator==(const MoERoutedExpertStartupSeedingConfig &) const = default;
     };
+
+    /**
+     * @brief Decide whether a periodic idle-between-requests routing-prior export is due.
+     *
+     * Never writes when periodic export is disabled (`interval_seconds <= 0`), when no
+     * new routed activations have been observed since the last export, or before
+     * `interval_seconds` have elapsed since startup / the previous export.
+     */
+    [[nodiscard]] inline bool moeRoutedExpertPeriodicExportDue(
+        double interval_seconds,
+        double elapsed_seconds,
+        uint64_t current_activations,
+        uint64_t last_exported_activations) noexcept
+    {
+        if (!(interval_seconds > 0.0) || !(elapsed_seconds >= interval_seconds))
+            return false;
+        return current_activations > last_exported_activations;
+    }
 
 } // namespace llaminar2

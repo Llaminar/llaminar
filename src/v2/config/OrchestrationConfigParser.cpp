@@ -666,6 +666,31 @@ namespace llaminar2
                     config.moe_startup_seeding.emplace();
                 config.moe_startup_seeding->export_domain_weight = parsed_weight;
             }
+            else if (normalized_key == "routing_prior_export_interval_seconds")
+            {
+                double parsed_interval = 0.0;
+                try
+                {
+                    size_t pos = 0;
+                    parsed_interval = std::stod(value, &pos);
+                    if (pos != value.size())
+                        throw std::invalid_argument("trailing characters");
+                }
+                catch (const std::exception &)
+                {
+                    throw std::invalid_argument(
+                        "Invalid moe.routing_prior_export_interval_seconds: '" + value +
+                        "' (expected non-negative finite number)");
+                }
+                if (!std::isfinite(parsed_interval) || parsed_interval < 0.0)
+                {
+                    throw std::invalid_argument(
+                        "moe.routing_prior_export_interval_seconds must be finite and non-negative");
+                }
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->export_interval_seconds = parsed_interval;
+            }
         }
 
         /** @brief Parse setup preference; automatic selection remains exclusively in PMA planning. */
@@ -2721,6 +2746,38 @@ namespace llaminar2
                     if (!c.moe_startup_seeding)
                         c.moe_startup_seeding.emplace();
                     c.moe_startup_seeding->export_domain_weight = parsed_weight;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior-export-interval-seconds",
+            .category = "MoE Configuration",
+            .value_label = "<seconds>",
+            .description = "Periodic idle-between-requests routing prior export interval in seconds (default: 0, shutdown only; requires --moe-routing-prior-export)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    double parsed_interval = 0.0;
+                    try
+                    {
+                        size_t pos = 0;
+                        parsed_interval = std::stod(v, &pos);
+                        if (pos != v.size())
+                            throw std::invalid_argument("trailing characters");
+                    }
+                    catch (const std::exception &)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid --moe-routing-prior-export-interval-seconds value '" + v +
+                            "' (expected non-negative finite number)");
+                    }
+                    if (!std::isfinite(parsed_interval) || parsed_interval < 0.0)
+                    {
+                        throw std::invalid_argument(
+                            "--moe-routing-prior-export-interval-seconds must be finite and non-negative");
+                    }
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->export_interval_seconds = parsed_interval;
                 }),
         });
         spec.add({

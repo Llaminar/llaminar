@@ -171,6 +171,7 @@ namespace llaminar2
             {
                 return false;
             }
+            ::llaminar::v2::ScopedCollectiveWorkshare collective_scope;
             return cached_kernel_->apply_tensor(
                 embed_table_base, params_.token_ids, params_.num_tokens,
                 params_.d_model, output_base, params_.mpi_ctx,

@@ -15,6 +15,7 @@ using serving_drafts::TracedState;
 __global__ void pairKernel(const serving_step::Window *window, DraftBinding d, PairSource source)
 {
     const std::uint32_t row = blockIdx.x;
+    if (row >= window->rows) return;
     const float *from;
     if (source == PairSource::Seats) from = (window->turn ? d.drafted : d.pending) + static_cast<std::uint64_t>(window->owner[row]) * d.width;
     else if (row % window->width) from = d.hidden + static_cast<std::uint64_t>(row - 1u) * d.width;
@@ -118,8 +119,9 @@ __global__ void keepRowsKernel(const serving_step::Window *window, serving_draft
     std::uint32_t to = 0u;
     for (std::uint32_t request = 0; request < window->settled; ++request)
     {
-        const std::uint32_t last = window->settle_row[request], first = last - last % window->settle_width;
-        if (last >= static_cast<std::uint32_t>(rows)) __trap();
+        const std::uint32_t last = window->settle_row[request];
+        const std::uint32_t first = window->settle_end[request] ? window->settle_first[request] : (last - last % window->settle_width);
+        if (last >= static_cast<std::uint32_t>(rows) || first > last) __trap();
         for (std::uint32_t row = first; row <= last; ++row, ++to)
         {
             // The place is never behind the row itself, and each thread goes through its column in order.
@@ -142,7 +144,8 @@ __global__ void applySettledRows(const serving_step::Window *window, DraftBindin
         for (std::uint32_t i = threadIdx.x; i < d.width; i += blockDim.x) to[i] = from[i];
         return;
     }
-    const std::uint32_t block = blockIdx.x - 1u, first_row = last - last % window->settle_width;
+    const std::uint32_t block = blockIdx.x - 1u;
+    const std::uint32_t first_row = window->settle_end[request] ? window->settle_first[request] : (last - last % window->settle_width);
     std::uint32_t low = 0u, high = d.state_count; // The state with the last first block that is not above this one.
     while (high - low > 1u)
     {

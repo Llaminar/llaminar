@@ -388,6 +388,15 @@ message(STATUS "V2: Found Python3: ${Python3_EXECUTABLE}")
 # Register allocation is a build invariant, including standalone test kernels.
 # Install the policy before targets inherit their compiler launchers/options.
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/GpuSpillGuard.cmake)
+
+# Only warnings whose code has no useful result are errors: a value-returning
+# function that can reach its end (nvcc 940 in device code), and an `extern
+# __device__` variable that a whole-program CUDA unit silently replaces by a
+# private zero-filled copy (20044).
+add_compile_options(
+    "$<$<COMPILE_LANGUAGE:CXX>:-Werror=return-type>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror=return-type>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:--diag-error=940,20044>")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CanonicalCollective.cmake")
 
 # CUDA backend (separate .cu compilation unit)
@@ -513,6 +522,7 @@ if(HAVE_CUDA)
         kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.cu # Counted/draft/verifier prefill ingress
         kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.cu # Verifier first-half persistent pre-sum
         kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttentionProgram.cu # Prefill post-attention & partial projection programs
+        kernels/cuda/deepseek4/CUDADeepSeekV4ServingPostAttention.cu # Slim-SMEM multi-row serving exact post-attention
         kernels/cuda/deepseek4/CUDADeepSeekV4DraftPostAttention.cu # Static DSpark draft post-attention
         kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.cu # Decode post-attention & multi-row post host binder
         kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input

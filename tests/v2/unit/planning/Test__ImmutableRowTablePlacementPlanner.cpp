@@ -289,4 +289,23 @@ TEST(ImmutableRowTablePlacementPlanner, CPUSSDRoutedExpertCachePrefersMmapUnderA
         request(ImmutableRowStoragePreference::RAM), ssd_input, frozen, eligible());
     EXPECT_EQ(ram_selected.placement->storage(), ImmutableRowStorage::RAM);
 }
+
+/** @test When container/seccomp blocks exact-node NUMA RAM binding, Automatic selects MemoryMapped while explicit RAM fails closed. */
+TEST(ImmutableRowTablePlacementPlanner, BlockedNUMARAMPlacementSelectsMmapUnderAutomaticAndFailsClosedUnderExplicitRAM)
+{
+    const std::array consumers{resource(DeviceId::cuda(0))};
+    const auto frozen = base(consumers, PhysicalMemoryOwner::PrimaryModelWeights, GiB - extent().nativeBytes() + 1u);
+    const auto bound_input = ImmutableRowTablePlacementInput::forConsumers(
+        extent(), resource(DeviceId::cpu(), GiB), consumers, ImmutableRowTableHostPlacement::onNode(0))
+        .withRAMNodePlacementSupported(false);
+
+    const auto auto_selected = ImmutableRowTablePlacementPlanner::select(
+        request(ImmutableRowStoragePreference::Automatic), bound_input, frozen, eligible());
+    EXPECT_EQ(auto_selected.placement->storage(), ImmutableRowStorage::MemoryMapped);
+
+    EXPECT_THROW(
+        (void)ImmutableRowTablePlacementPlanner::select(
+            request(ImmutableRowStoragePreference::RAM), bound_input, frozen, eligible()),
+        std::runtime_error);
+}
 }

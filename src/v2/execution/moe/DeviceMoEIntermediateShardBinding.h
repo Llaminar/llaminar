@@ -29,7 +29,7 @@ namespace llaminar2
     {
     public:
         /** @brief Ordinary complete-expert lane with no fragment authority. */
-        LLAMINAR_MOE_FRAGMENT_HD constexpr DeviceMoEIntermediateShardBinding() noexcept = default;
+        constexpr DeviceMoEIntermediateShardBinding() noexcept = default;
 
         /**
          * @brief Bind the exact original GPU cohort without retaining an epoch reader.

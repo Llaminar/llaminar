@@ -435,6 +435,7 @@ namespace llaminar2
         /** @copydoc IInferenceRunner::prefixCacheTelemetrySources */
         PrefixCacheTelemetrySources prefixCacheTelemetrySources() const override;
         void drainCompletedDecodeBoundaryMaintenanceDiagnostics() override;
+        bool maybeExportRoutingPriorOnIdle() override;
         /** @return Existing prefix outcome and validated terminal MTP observations. */
         RequestRuntimeSummary requestRuntimeSummary() const override;
         /**
@@ -1650,6 +1651,9 @@ namespace llaminar2
         /** Shared route evidence retained by authority and every child graph. */
         std::shared_ptr<DecodeExpertHistogram>
             moe_expert_overlay_decode_histogram_;
+        std::chrono::steady_clock::time_point last_routing_prior_export_at_{};
+        bool has_routing_prior_export_clock_ = false;
+        uint64_t last_exported_routing_prior_activations_ = 0;
         /**
          * Exact PP-stage expert owners retained until all child graphs retire.
          * The ordinary model-wide authority below is never broadcast into this

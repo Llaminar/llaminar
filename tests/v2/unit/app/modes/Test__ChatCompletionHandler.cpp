@@ -6495,7 +6495,6 @@ TEST_F(Test__ChatCompletionHandler, ParseRequest_LeavesForeignOrInterleavedToolC
     ASSERT_TRUE(parsed2.has_value()) << err2.json_body;
     ASSERT_EQ(parsed2->messages.size(), 5u);
     EXPECT_EQ(parsed2->messages[1].tool_calls.size(), 3u);
-
     // Multi-step assistant message with no following tool results must not split
     // into consecutive assistant messages.
     const std::string orphan_body = R"({

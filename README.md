@@ -1529,6 +1529,23 @@ stop with an error otherwise.
 The JSON report includes the individual runs, token counts, generated token IDs,
 and selected settings. Check that `success` is true before using a result.
 
+### Repeat a benchmark from its report
+
+`launch_configuration` in the report is a complete configuration file. After an
+automatic run it holds the selected layout, so the search is not repeated:
+
+```bash
+jq .launch_configuration benchmark.json > launch.json
+llaminar2 benchmark --config launch.json \
+  --benchmark-json-output repeated.json
+```
+
+The file keeps every path and option of the first run, including the report path,
+so set a new `--benchmark-json-output`. Environment variables such as
+`LLAMINAR_BENCHMARK_ITERATIONS` are not part of it. `runtime_configuration` in the
+same report is a record of what ran, including expert placement bound to that
+hardware. Do not pass it to `--config`.
+
 <details>
 <summary>Repeatable comparisons and more benchmark options</summary>
 

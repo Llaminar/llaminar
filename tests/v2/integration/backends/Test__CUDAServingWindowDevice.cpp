@@ -573,4 +573,46 @@ TEST_F(Test__CUDAServingWindowDevice, WhatCannotWorkIsRefusedWithItsReason)
         EXPECT_NE(error.find("breakers"), std::string::npos) << error;
     });
 }
+
+TEST_F(Test__CUDAServingWindowDevice, StartupCalibrationProducesValidLedgerAndCleanSession)
+{
+    onDevice([](IWorkerGPUContext &context) {
+        std::mt19937 random(313);
+        std::vector<ServingBatchRequest> requests;
+        for (std::uint64_t id = 1; id <= 8; ++id) requests.push_back(randomRequest(id, random));
+        std::string error;
+
+        std::map<std::uint64_t, Heard> baseline;
+        {
+            Server ref(context, 4, 64, 8, KVStorageFormat::FP16, 4, false, nullptr, 3, true);
+            for (const auto &r : requests) ASSERT_NE(ref.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+            ref.finish();
+            ASSERT_EQ(ref.session.failure(), "");
+            baseline = ref.heard;
+        }
+
+        Server calibrated(context, 4, 64, 8, KVStorageFormat::FP16, 4, false, nullptr, 3, true);
+        const auto ledger = calibrated.device.calibrateStepCostLedger();
+        EXPECT_TRUE(ledger.valid());
+        EXPECT_GT(ledger.target_base_us, 0u);
+        EXPECT_GT(ledger.target_row_us, 0u);
+        EXPECT_GT(ledger.draft_start_us + ledger.draft_per_us, 0u);
+        EXPECT_EQ(calibrated.device.geometry().cost_target_base_us, ledger.target_base_us);
+        EXPECT_EQ(calibrated.device.geometry().cost_target_row_us, ledger.target_row_us);
+        EXPECT_EQ(calibrated.device.geometry().cost_draft_start_us, ledger.draft_start_us);
+        EXPECT_EQ(calibrated.device.geometry().cost_draft_per_us, ledger.draft_per_us);
+        EXPECT_EQ(calibrated.device.freeFrames(), 64u) << "calibration must leave every page frame free";
+
+        for (const auto &r : requests) ASSERT_NE(calibrated.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+        calibrated.finish();
+        ASSERT_EQ(calibrated.session.failure(), "");
+        for (const auto &r : requests)
+        {
+            EXPECT_EQ(calibrated.heard.at(r.id).tokens, baseline.at(r.id).tokens) << "request " << r.id;
+            EXPECT_EQ(calibrated.heard.at(r.id).finish, baseline.at(r.id).finish) << "request " << r.id;
+        }
+        calibrated.session.end();
+        EXPECT_EQ(calibrated.device.freeFrames(), 64u);
+    });
+}
 } // namespace

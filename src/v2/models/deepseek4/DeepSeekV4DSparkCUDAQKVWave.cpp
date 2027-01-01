@@ -40,8 +40,9 @@ void verify(bool ok, const char *why)
 }
 
 /** @brief Resolve reusable workspace from model-owned formats, independently of physical addresses. */
-std::size_t packCells(const DeepSeekV4DrafterManifest &m, std::size_t layer)
+std::size_t packCells(const DeepSeekV4DrafterManifest &m, std::size_t layer, int requests = 1)
 {
+    verify(requests > 0 && requests <= 8, "invalid draft Q/KV request count");
     int maxWidth = 0;
     for (const auto &[role, width] : {std::pair{S::QueryA, m.hidden()}, {S::KV, m.hidden()}, {S::QueryB, m.block().queryRank}})
     {
@@ -53,9 +54,10 @@ std::size_t packCells(const DeepSeekV4DrafterManifest &m, std::size_t layer)
         }
         else verify(format == TensorType::FP32 || format == TensorType::BF16, "unsupported original draft matrix format");
     }
-    verify(!maxWidth || m.blockSize() <= std::numeric_limits<int>::max() / maxWidth,
+    const int rows = m.blockSize() * requests;
+    verify(!maxWidth || rows <= std::numeric_limits<int>::max() / maxWidth,
         "K32 bank exceeds native indexing");
-    return static_cast<std::size_t>(m.blockSize()) * maxWidth;
+    return static_cast<std::size_t>(rows) * maxWidth;
 }
 
 #ifdef HAVE_CUDA
@@ -100,13 +102,13 @@ class DraftQKVWave final : public IComputeStage, public IWorkspaceConsumer
 {
 public:
     /** @brief Pin the prepared sidecar and the exact physical activation roots. */
-    DraftQKVWave(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer, Activations a, Weights w)
-        : IComputeStage(owner->device()), owner_(std::move(owner)), layer_(layer), a_(std::move(a)), w_(w),
-          cells_(packCells(owner_->manifest(), layer)), storage_(device(), roots()) {}
+    DraftQKVWave(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer, Activations a, Weights w, int requests)
+        : IComputeStage(owner->device()), owner_(std::move(owner)), layer_(layer), requests_(requests), a_(std::move(a)), w_(w),
+          cells_(packCells(owner_->manifest(), layer, requests)), storage_(device(), roots()) {}
 
     /** @return Quote of the live serial Q8 pack envelope, not a second reservation. */
     WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
-    { return DSparkCUDAQKVWave::quoteWorkspace(owner_->manifest(), layer_); }
+    { return DSparkCUDAQKVWave::quoteWorkspace(owner_->manifest(), layer_, requests_); }
     /** @brief Keep the original workspace once any native address has been recorded. */
     void bindWorkspace(DeviceWorkspaceManager *workspace) override
     {
@@ -144,7 +146,7 @@ public:
         const auto fp = [](const Root &r) { return static_cast<float *>(r->gpu_data_ptr()); };
         const auto raw = [](const TensorBase &r) { return static_cast<const float *>(r.gpu_data_ptr()); };
         const auto *pos = static_cast<const std::int32_t *>(o.positions->gpu_data_ptr());
-        const RowExtent shape{m.blockSize(), nullptr};
+        const RowExtent shape{m.blockSize() * requests_, nullptr};
         const auto dim = m.kvFormat().headDim;
         const auto format = w_.mix.native_type();
         const auto mixer = GroupedProjectionArgs{shape, 1, g.hcMix, g.hcWidth,
@@ -212,7 +214,7 @@ public:
         if (program_) validateSeal(stream_);
         auto h = 1469598103934665603ULL;
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
-        mix(reinterpret_cast<std::uintptr_t>(owner_.get())); mix(layer_); mix(cells_);
+        mix(reinterpret_cast<std::uintptr_t>(owner_.get())); mix(layer_); mix(static_cast<std::uint64_t>(requests_)); mix(cells_);
         for (auto *t : roots()) { mix(reinterpret_cast<std::uintptr_t>(t)); mix(reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr())); }
         return h ? h : 1;
     }
@@ -236,6 +238,7 @@ private:
     }
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::size_t layer_;
+    const int requests_;
     const Activations a_;
     const Weights w_;
     const std::size_t cells_;
@@ -262,10 +265,10 @@ std::array<GraphArenaStorageEntry, 5> DSparkCUDAQKVWave::declareActivations(cons
         shape(B::DSPARK_NORMALIZED, m.hidden()), shape(B::DSPARK_QUERY_RANK, g.queryRank)};
 }
 
-WorkspaceRequirements DSparkCUDAQKVWave::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer)
+WorkspaceRequirements DSparkCUDAQKVWave::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer, int maxRequests)
 {
     verify(layer < m.stages(), "draft ordinal is outside its original manifest");
-    const auto cells = packCells(m, layer);
+    const auto cells = packCells(m, layer, maxRequests);
     WorkspaceRequirements req;
     if (cells)
     {
@@ -276,11 +279,11 @@ WorkspaceRequirements DSparkCUDAQKVWave::quoteWorkspace(const DeepSeekV4DrafterM
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDAQKVWave::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    BufferArena &arena, std::size_t layer)
+    BufferArena &arena, std::size_t layer, int requests)
 {
 #ifdef HAVE_CUDA
-    verify(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages(),
-        "requires its exact prepared CUDA layer and materialized arena");
+    verify(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 && requests <= 8,
+        "requires its exact prepared CUDA layer, request count and materialized arena");
     const auto device = owner->device();
     const auto &m = owner->manifest();
     const auto native = owner->target_->nativeContextPreparation();
@@ -289,9 +292,11 @@ std::unique_ptr<IComputeStage> DSparkCUDAQKVWave::makeStage(std::shared_ptr<cons
     const auto root = [&](const GraphArenaStorageEntry &entry) {
         auto t = arena.getSharedTensor(entry.id);
         const auto &d = entry.descriptor;
-        verify(t && !t->is_view() && t->transferStorageOwner() == t.get() && t->shape() == d.shape && t->size_bytes() == d.sizeBytes() &&
-            t->native_type() == (d.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32),
-            "missing canonical activation with exact geometry");
+        const bool shapeOk = t && !t->is_view() && t->transferStorageOwner() == t.get() &&
+            t->shape().size() == d.shape.size() && t->shape()[0] >= d.shape[0] && t->shape()[1] == d.shape[1] &&
+            t->size_bytes() >= d.sizeBytes() &&
+            t->native_type() == (d.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32);
+        verify(shapeOk, "missing canonical activation with exact geometry");
         TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), device);
         verify(std::find(addresses.begin(), addresses.end(), t->gpu_data_ptr()) == addresses.end(), "draft Q/KV activation aliases another root");
         addresses.push_back(t->gpu_data_ptr());
@@ -304,9 +309,9 @@ std::unique_ptr<IComputeStage> DSparkCUDAQKVWave::makeStage(std::shared_ptr<cons
             "expected the original immutable CUDA mixer or gain");
         return *w.tensor;
     };
-    const auto inputs = DSparkCUDADraftIngress::declareOutputs(m, device);
-    const auto prepared = declareActivations(m, device);
-    const auto results = DSparkCUDABlockAttention::declareActivations(m, device);
+    const auto inputs = DSparkCUDADraftIngress::declareOutputs(m, device, requests);
+    const auto prepared = declareActivations(m, device, requests);
+    const auto results = DSparkCUDABlockAttention::declareActivations(m, device, requests);
     auto &mix = raw(S::HCAttnFn, 0);
     const auto t = mix.native_type();
     verify(t == TensorType::FP32 || t == TensorType::BF16 || t == TensorType::Q8_0, "unsupported original HC mixer encoding");
@@ -314,9 +319,9 @@ std::unique_ptr<IComputeStage> DSparkCUDAQKVWave::makeStage(std::shared_ptr<cons
         Activations{root(inputs[3]), root(inputs[0]), root(prepared[0]), root(prepared[1]), root(prepared[2]), root(prepared[3]),
             root(prepared[4]), root(results[0]), root(results[1])},
         Weights{mix, raw(S::HCAttnScale, 3), raw(S::HCAttnBase, m.block().hcMix), raw(S::AttentionNorm, m.hidden()),
-            raw(S::QueryANorm, m.block().queryRank), raw(S::KVNorm, m.kvFormat().headDim)});
+            raw(S::QueryANorm, m.block().queryRank), raw(S::KVNorm, m.kvFormat().headDim)}, requests);
 #else
-    (void)owner; (void)arena; (void)layer;
+    (void)owner; (void)arena; (void)layer; (void)requests;
     throw std::invalid_argument("DeepSeek-V4 draft Q/KV requires the native CUDA backend");
 #endif
 }
