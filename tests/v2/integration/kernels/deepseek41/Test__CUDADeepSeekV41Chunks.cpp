@@ -675,6 +675,11 @@ template <class G> void replayExpertPackets(int rows, PacketFault fault = Packet
                places = f.read<std::int32_t>("lane_compact");
     const auto codes = f.read<std::int8_t>("input_codes");
     const auto scales = f.read("input_scales");
+    // Fresh device memory holds 0xA5, so a word that nobody sent still does.
+    const auto untouched = [&](const std::string &name, std::size_t from, std::size_t to) {
+        const auto &bytes = actual.at(name);
+        return std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(4 * from), bytes.begin() + static_cast<std::ptrdiff_t>(4 * to), [](auto b) { return b == 0xA5; });
+    };
     int row = 0, entry = 0;
     for (std::size_t r = 0; r < R; ++r)
     {
@@ -698,6 +703,7 @@ template <class G> void replayExpertPackets(int rows, PacketFault fault = Packet
             ASSERT_EQ(places[entry++], row * G::routes + place++);
         }
         if (own) ASSERT_EQ(std::memcmp(ticketHidden.data() + r * kHidden, normalized.data() + r * kHidden, 4 * kHidden), 0) << "row " << r;
+        else ASSERT_TRUE(untouched("ticket_hidden", r * kHidden, (r + 1) * kHidden)) << "row " << r << " was sent to a CPU that computes nothing of it";
         if (!place) continue;
         const float *const sent = laneHidden.data() + static_cast<std::size_t>(row++) * kHidden;
         if (wire == MoEOverlayActivationPrefillWirePolicy::FP32Canonical) ASSERT_EQ(std::memcmp(sent, normalized.data() + r * kHidden, 4 * kHidden), 0) << "row " << r;
@@ -708,6 +714,13 @@ template <class G> void replayExpertPackets(int rows, PacketFault fault = Packet
         }
     }
     EXPECT_EQ(offsets[row], entry);
+    // Only the live rows and routes cross the host memory, not the capacity of the packets.
+    EXPECT_EQ(after.published_payload_bytes, moeOverlayDispatchPayloadBytes(laneRows, laneEntries, G::hidden));
+    EXPECT_TRUE(untouched("lane_hidden", laneRows * kHidden, static_cast<std::size_t>(capacity) * kHidden));
+    for (const char *name : {"lane_experts", "lane_weights", "lane_original", "lane_compact"}) EXPECT_TRUE(untouched(name, laneEntries, entries)) << name;
+    EXPECT_TRUE(untouched("ticket_hidden", R * kHidden, static_cast<std::size_t>(capacity) * kHidden));
+    for (const char *name : {"ticket_experts", "ticket_weights"}) EXPECT_TRUE(untouched(name, R * kRoutes, entries)) << name;
+    if (G::hidden == TinyGeometry::hidden && rows == 1) EXPECT_EQ(laneRows, 0u) << "this case is the one of a CPU without a route";
 }
 /** @brief The four kinds with odd and even starts, open groups, n-gram rows, a shortlist that fills inside the chunk, and bounded suffixes. */
 template <class G> std::vector<ChunkCase> chunkCases(int rows, int ratioTwo, int ratioOne)

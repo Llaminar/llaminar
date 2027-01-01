@@ -13,6 +13,7 @@
 #include "tools/ModelKLDQFNOwner.h"
 #include "utils/DebugEnv.h"
 #include "utils/NUMATopology.h"
+#include "utils/PerfStatsCollector.h"
 #include "utils/TestOrchestrationHelper.h"
 
 #include <gtest/gtest.h>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -236,6 +238,68 @@ TEST(CUDADeepSeekV41RankWithoutExperts, HandsOnItsModel)
     EXPECT_NO_THROW(accuracy::observeQFNCoordinatedWithFinalOwner(runner, world(MPI_Comm_rank) == runner->coordinatedRootRank(),
         [&](const auto &) { values = logits(borrowed); }, [&](const auto &) { followed = true; }));
     EXPECT_NE(values.empty(), !followed) << "every rank either asks for logits or serves the other one";
+}
+
+/** @brief Two grids per layer on every card, in prefill and in decode, also beside CPUs; their packets add one launch per graph, none per layer. */
+TEST(CUDADeepSeekV41PlacementGraphs, HoldTwoGridsPerLayer)
+{
+    ASSERT_EQ(world(MPI_Comm_size), 2);
+    ::setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+    mutableDebugEnv().runtime_debug.gpu_graph_kernel_inventory = true;
+    PerfStatsCollector::reset();
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    auto runner = TestOrchestrationHelper::create(configOf(*std::ranges::find(kPlacements, std::string_view("TwoCardsUnevenTwoCPUs"), &Placement::name), "BF16"));
+    ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
+    runner->setMPICoordinatedMode(true);
+    if (world(MPI_Comm_rank) != runner->coordinatedRootRank()) return runner->runMPIWorkerLoop();
+    (void)logits(*runner);
+    runner->shutdownMPIWorkers();
+
+    struct Count { int pre = 0, post = 0, request = 0, lanes = 0, sizing = 0; std::map<std::string, int> others; };
+    std::map<std::pair<std::string, std::string>, Count> graphs;
+    for (const auto &record : PerfStatsCollector::snapshot({}))
+    {
+        if (record.domain != "gpu_graph_inventory" || record.name != "kernel_nodes") continue;
+        // A parent counts the launches of all its segments.
+        if (!record.tags.at("fragment").ends_with("retained_parent")) continue;
+        const auto &kernel = record.tags.at("kernel");
+        const auto has = [&](const char *text) { return kernel.find(text) != std::string::npos; };
+        auto &count = graphs[{record.device, record.tags.at("fragment")}];
+        const int nodes = static_cast<int>(record.value);
+        if (has("deepSeekV41PreGrid")) count.pre += has("PreGridKindE4") || has("(llaminar2::deepseek41::PreGridKind)4") ? 0 : nodes;
+        else if (has("deepSeekV41PostGrid")) count.post += nodes;
+        else if (has("requestEngram")) count.request += nodes;
+        else if (has("sizeChunkLaunches")) count.sizing += nodes;
+        else if (has("beginAndAcquireOriginalOverlayBatch")) count.lanes += nodes;
+        else
+        {
+            // The placement hold of a request, n-gram rows, embedding, head with its exchange between the cards, and the frontier.
+            const std::initializer_list<const char *> known{"acquireEpoch", "releaseEpoch", "receiveEngram", "askEngramAhead", "embedding", "Projection", "RowSelect", "sequence_state_advance",
+                                                            "verifier_geometry", "argmax", "preparePrefillChunkView", "cudaPeerPushFP32Kernel", "cudaPeerPushAllGather", "cudaVocabDirectAllGather"};
+            const auto found = std::ranges::find_if(known, has);
+            EXPECT_NE(found, known.end()) << "unexpected launch " << kernel;
+            count.others[found == known.end() ? kernel : *found] += nodes;
+        }
+    }
+    int prefill = 0, decode = 0;
+    for (const auto &[name, c] : graphs)
+    {
+        std::cout << name.first << " " << name.second << ": pre " << c.pre << ", post " << c.post << ", n-gram requests " << c.request << ", begin of the lanes " << c.lanes << ", sizing " << c.sizing;
+        for (const auto &[kernel, nodes] : c.others) std::cout << ", " << kernel << " " << nodes;
+        std::cout << std::endl;
+        ASSERT_GE(c.request, 1);
+        for (const auto &[kernel, nodes] : c.others) EXPECT_LE(nodes, 2 * c.request) << kernel << " runs once per layer";
+        // One name may stand for several captured variants; each asks for its n-gram rows once.
+        EXPECT_EQ(c.pre, 8 * c.request);
+        EXPECT_EQ(c.post, 8 * c.request);
+        EXPECT_EQ(c.lanes, name.first.find('0') != std::string::npos ? c.request : 0) << "only the first card serves CPUs";
+        prefill += c.sizing;
+        decode += c.request - c.sizing;
+    }
+    EXPECT_GE(prefill, 2);
+    EXPECT_GE(decode, 2);
 }
 
 INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41Placement, ::testing::Combine(::testing::ValuesIn(kPlacements), ::testing::Values("BF16", "Q8_0", "Clamped")),
