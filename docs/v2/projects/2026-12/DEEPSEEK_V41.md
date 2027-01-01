@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model, with `--no-prefix-cache`. The full model does not fit one card. No expert tier, TP, prefix archive or full-model run exists yet.**
+contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model, with `--no-prefix-cache`. One card may leave routed experts to the CPUs of its own and of other ranks. The full model does not fit one card. No TP, prefix archive or full-model run exists yet.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -21,6 +21,7 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | The CUDA decode grids compute the CPU's rows | Tiny model, each of 61 rows from the CPU's own state, BF16 and Q8_0 dense weights: 59 and 60 rows agree in every stage to 1.2e-6; in the others one value falls to the other side of a rounding boundary. Release shapes: records, index scores, shortlists, mixer products, stream writes and routed experts have the CPU's bytes |
 | The grids are right on the real weights, first 10 layers | One decoded row behind 17 and 1,600 prompt tokens, every stage from the card's own input: within 2.3e-7 of FP64, no other route or shortlist entry, 2 of 655,360 attention values on another rounding step. KL to seeded runs of the reference is close to that of the CPU engine |
 | First decode step, not tuned | H100 NVL, 10 layers and head: 4.7 ms at a few hundred tokens, 5.5 ms at 1,500. Reading the 6.2 GB of weights once takes 1.6 ms |
+| The place of an expert changes no byte | One card with `cpu:0`, `cpu:1` or both: tiny model with BF16, Q8_0 and acting SwiGLU limits, 1 or 3 of 6 experts on the card; real weights, first 10 layers, 200 or 20 of 384 on the card with both sockets. Logits equal the all-on-card run. Needs `--moe-residency-maintenance off` |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
 | Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
@@ -154,7 +155,7 @@ Each step ends with its own proof; later steps do not start on a red one.
 3. CPU graph on a layer slice, then the CPU expert tier. This is the second oracle for CUDA.
 4. CUDA tiles for the V4.1 geometry in `kernels/cuda/deepseek41/`, replayed one by one against the CPU primitives.
 5. Decode and prefill grids (four kinds + post) with the bounded suffix: done for one card.
-6. TP2, mixed `2xCUDA + 2xCPU`, prefix archive.
+6. Experts on CPUs beside one card: done. Then TP2, mixed `2xCUDA + 2xCPU`, prefix archive.
 7. Verification on the full model: KLD panel, terminal-row comparison, grid census (exactly 40 pre + 40 post per
    forward on each card), reset replay, zero spills, then Release timing against a measured roofline.
 
