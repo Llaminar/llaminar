@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -109,6 +110,33 @@ namespace llaminar2
         std::string raw_block; ///< Exact rejected tool-call text preserved verbatim
         std::string tool_name; ///< Parsed tool/function name if known, else empty
         std::string error;     ///< Actionable parser/schema error description
+    };
+
+    /** @brief One ordered piece of the model's public response stream. */
+    struct ToolCallStreamEvent
+    {
+        enum class Kind
+        {
+            Content, ///< Safe ordinary assistant text.
+            ToolCall ///< One complete, validated invocation.
+        };
+
+        Kind kind{Kind::Content};
+        std::string content;
+        ToolCall tool_call;
+        /// Populated when a Content event carries a rejected tool-call block
+        /// verbatim (fail-closed literal text + exact parser/schema error).
+        std::optional<MalformedToolCallDiagnostic> malformed_tool_call;
+
+        /** @brief Construct an ordinary-content event. */
+        static ToolCallStreamEvent contentEvent(std::string text);
+
+        /** @brief Construct a validated tool-call event. */
+        static ToolCallStreamEvent toolCallEvent(ToolCall call);
+
+        /** @brief Construct a fail-closed literal event with a structured error. */
+        static ToolCallStreamEvent malformedToolCallEvent(std::string raw_block,
+                                                          MalformedToolCallDiagnostic diagnostic);
     };
 
     /**

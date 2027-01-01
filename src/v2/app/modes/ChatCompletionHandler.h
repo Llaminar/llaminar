@@ -68,11 +68,12 @@ namespace llaminar2
         TextAndIds,     ///< Non-streaming terminal response includes exact token IDs.
     };
 
-    /** @brief What reasoning_effort may hold; the chat format of the served model decides. */
-    enum class ReasoningEffortValues
+    /** @brief How the fields of a request are read; the chat format of the served model decides. */
+    enum class RequestDialect
     {
-        Names,         ///< The OpenAI names.
-        NamesOrNumber, ///< Also an integer from 1 to 100 (DeepSeek-V4.1).
+        Common,      ///< The fields that every model knows. Others are ignored, and a tool is chosen by its name alone.
+        DeepSeekV41, ///< Also numbers as effort, namespaces in tool_choice, max_completion_tokens and parallel_tool_calls. Fields that would
+                     ///< change the answer and are not implemented (stop, response_format) are refused.
     };
 
     /** @brief Optional completed-request observations; never a live-state probe. */
@@ -107,7 +108,8 @@ namespace llaminar2
     struct ToolChoicePolicy
     {
         ToolChoiceMode mode{ToolChoiceMode::Auto};
-        std::string function_name; ///< Populated only for SpecificFunction.
+        std::string function_name; ///< Populated only for SpecificFunction; "space::name" for a tool with a namespace.
+        std::optional<std::size_t> tool; ///< Place of the chosen tool in the request. Absent: the first one with this name.
 
         /** @brief Whether generated tool calls are admitted for this request. */
         bool permitsCalls() const { return mode != ToolChoiceMode::None; }
@@ -139,7 +141,7 @@ namespace llaminar2
         std::optional<bool> enable_thinking; ///< Omission selects the loaded model's reasoning default.
         /// Validated OpenAI reasoning_effort ("none", "minimal", "low", "medium",
         /// "high", "xhigh", "max"); "none" disables thinking. Absent: model default.
-        /// A model with ReasoningEffortValues::NamesOrNumber also gets "1" to "100".
+        /// RequestDialect::DeepSeekV41 also gives "1" to "100".
         std::optional<std::string> reasoning_effort;
         std::string model;          ///< Model identifier from request (optional)
 
@@ -168,8 +170,8 @@ namespace llaminar2
         /// Validated tool choice control; raw request JSON is not retained.
         ToolChoicePolicy tool_choice;
 
-        /// Allow model to call multiple tools in a single response.
-        bool parallel_tool_calls{false};
+        /// Allow model to call multiple tools in a single response. Only DeepSeek-V4.1 obeys false: its answer ends with the first call.
+        bool parallel_tool_calls{true};
 
         /// One image_url content part: its message/part slot and data: URL.
         struct ImagePart
@@ -373,14 +375,14 @@ namespace llaminar2
 
         /// Parse a JSON string into a validated ChatCompletionRequest.
         /// On failure, returns an error ChatCompletionResponse.
-        /// @param efforts Values of reasoning_effort that the served model knows, see reasoningEffortValues().
+        /// @param dialect How the served model reads the request, see requestDialect().
         static std::optional<ChatCompletionRequest> parseRequest(
             const std::string &json_body,
             ChatCompletionResponse &error_out,
-            ReasoningEffortValues efforts = ReasoningEffortValues::Names);
+            RequestDialect dialect = RequestDialect::Common);
 
-        /** @return Values of reasoning_effort that the chat format of the loaded model knows. */
-        ReasoningEffortValues reasoningEffortValues() const;
+        /** @return How the chat format of the loaded model reads a request. */
+        RequestDialect requestDialect() const;
 
         /// Execute inference for a validated request (non-streaming).
         ChatCompletionResponse handleRequest(const ChatCompletionRequest &request,

@@ -53,7 +53,7 @@ namespace llaminar2::test
         const auto refusal = [&](Group::Limit limit, std::size_t bytes) { return Group{.limit = limit, .bytes = bytes}.refusal(planned, 2); };
         EXPECT_EQ(refusal(Group::Limit::Bytes, planned + 2 * kUnplannedHostBytesPerRank), "");
         EXPECT_NE(refusal(Group::Limit::Bytes, planned + 2 * kUnplannedHostBytesPerRank - 1).find("still allows"), std::string::npos);
-        EXPECT_NE(refusal(Group::Limit::Bytes, planned - 1), "");
+        EXPECT_NE(refusal(Group::Limit::Bytes, planned - 1).find("takes all 2 ranks of the host for members of this one group"), std::string::npos);
         EXPECT_EQ(refusal(Group::Limit::None, 0), "");
         EXPECT_EQ(refusal(Group::Limit::Unreadable, 0), "");
     }

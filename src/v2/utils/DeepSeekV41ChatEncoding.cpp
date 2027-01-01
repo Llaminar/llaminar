@@ -56,6 +56,23 @@ namespace llaminar2::deepseek41
             out.append(text.substr(plain));
         }
 
+        /** @brief Append an answer of the model in which the tool tags at @p places are tokens, as they were when it wrote them. */
+        void appendWritten(RenderedPrompt &out, std::string_view text, const ojson *places)
+        {
+            const std::string_view tag(kDsml);
+            std::size_t from = 0;
+            if (places)
+                for (const auto &place : *places)
+                {
+                    const auto at = place.get<std::size_t>();
+                    if (at < from || at > text.size() || !text.substr(at).starts_with(tag)) reject("the places of the tool tags do not fit the text");
+                    appendAssistant(out, text.substr(from, at - from));
+                    out.appendControl(tag);
+                    from = at + tag.size();
+                }
+            appendAssistant(out, text.substr(from));
+        }
+
         /** @return Text parts of a content value: one for a string, none for null. */
         std::vector<std::string> textParts(const ojson &message)
         {
@@ -126,17 +143,23 @@ namespace llaminar2::deepseek41
             return space ? *space + "::" + bare : bare;
         }
 
+        /** @return The namespace of a tool, which stands beside its function or inside it, or null. */
+        const ojson *namespaceOfTool(const ojson &tool)
+        {
+            if (!tool.is_object() || !tool.contains("function") || !tool["function"].is_object()) reject("tools must have the OpenAI form {\"function\": ...}");
+            const auto *const outer = namespaceOf(tool);
+            return outer ? outer : namespaceOf(tool["function"]);
+        }
+
         /** @brief tools_from_openai_format for one tool. Keys keep their order; a replaced value keeps its place. */
         ojson toolSchema(const ojson &tool)
         {
-            if (!tool.is_object() || !tool.contains("function") || !tool["function"].is_object()) reject("tools must have the OpenAI form {\"function\": ...}");
+            const auto *const space = namespaceOfTool(tool);
             auto function = tool["function"];
-            const auto *const outer = namespaceOf(tool);
-            const auto *const inner = outer ? outer : namespaceOf(tool["function"]);
-            function["name"] = qualifiedName(function.at("name").get<std::string>(), inner);
+            function["name"] = qualifiedToolName(tool);
             function.erase("namespace");
-            if (inner && inner->is_object())
-                if (const auto description = textOf(*inner, "description"); !description.empty())
+            if (space && space->is_object())
+                if (const auto description = textOf(*space, "description"); !description.empty())
                     function["description"] = description + "\n" + textOf(function, "description");
             return function;
         }
@@ -321,6 +344,17 @@ namespace llaminar2::deepseek41
         return policy;
     }
 
+    std::string qualifiedToolName(const nlohmann::ordered_json &tool)
+    try
+    {
+        const auto *const space = namespaceOfTool(tool);
+        return tagName(qualifiedName(tool["function"].at("name").get<std::string>(), space));
+    }
+    catch (const nlohmann::json::exception &error)
+    {
+        reject(std::string("malformed tool name or namespace: ") + error.what());
+    }
+
     void attachRequestTools(nlohmann::ordered_json &messages, const nlohmann::ordered_json &tools)
     {
         if (!tools.is_array() || tools.empty()) return;
@@ -372,10 +406,10 @@ namespace llaminar2::deepseek41
             case Role::Assistant:
                 if (policy.thinking && (keep_reasoning || place > last_opening))
                 {
-                    appendAssistant(out, textOf(*turn.source, "reasoning_content"));
+                    appendWritten(out, textOf(*turn.source, "reasoning_content"), arrayOf(*turn.source, kReasoningToolTags));
                     out.appendControl(kThinkEnd);
                 }
-                appendAssistant(out, turn.content);
+                appendWritten(out, turn.content, arrayOf(*turn.source, kContentToolTags));
                 if (const auto *const calls = arrayOf(*turn.source, "tool_calls")) appendCalls(out, *calls);
                 out.appendControl(kEos);
                 break;

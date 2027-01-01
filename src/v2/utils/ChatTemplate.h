@@ -60,6 +60,10 @@ namespace llaminar2
          */
         std::vector<std::string> content_parts;
 
+        /// Places in @ref content and @ref reasoning_content where the model wrote the tool-tag token of DeepSeek-V4.1. Only an
+        /// answer that the server returns to the model for repair has them; the spelling in a client's text is no token.
+        std::vector<std::size_t> content_tool_tags, reasoning_tool_tags;
+
         ChatMessage() = default;
         ChatMessage(const std::string &r, const std::string &c)
             : role(r), content(c) {}

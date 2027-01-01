@@ -34,11 +34,16 @@ public:
     using MockTokenizer::encodeChat;
     std::vector<int> encodeChat(const std::vector<ChatMessage> &messages, const ChatEncodingOptions &options) const override
     {
-        prompts.push_back(format->apply(messages, options));
+        const auto prompt = format->render(messages, options);
+        prompts.push_back(prompt.text);
+        auto &written = tagged.emplace_back(prompt.text);
+        for (auto control = prompt.control->rbegin(); control != prompt.control->rend(); ++control)
+            if (prompt.text.compare(control->begin, control->size, "｜DSML｜") == 0) written.replace(control->begin, control->size, "\x02");
         return {1, 2, 3};
     }
     std::unique_ptr<ChatTemplate> format = ChatTemplate::create(ChatTemplateType::DEEPSEEK_V41);
     mutable std::vector<std::string> prompts;
+    mutable std::vector<std::string> tagged; ///< The prompts with kTag in place of every tool tag that is a token.
 };
 
 /** @brief What a client sees of one answer, from a response or put together from its stream. */
@@ -47,6 +52,7 @@ struct Answer
     int status = 0;
     ojson message = {{"role", "assistant"}};
     std::string finish, error;
+    std::size_t tokens = 0; ///< Generated ones of a response.
 };
 
 class DeepSeekV41ChatServer : public testing::Test
@@ -91,18 +97,29 @@ protected:
         attach();
     }
 
-    /** @brief Write every tag of a complete section with its token, as the model does, and leave what its values hold as text. */
-    static std::string withTokens(std::string text)
+    /** @brief Write every tag of a complete section with its token, as the model does, and leave what its values and the text before it hold as text. */
+    static std::string withTokens(const std::string &text)
     {
-        for (const std::string tag : {"\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=", "\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=", "\n<｜DSML｜ parameter name=", "</｜DSML｜ parameter>\n", "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"})
-            for (std::size_t at = 0; (at = text.find(tag, at)) != std::string::npos;)
-            {
-                auto marked = tag;
-                for (std::size_t d; (d = marked.find("｜DSML｜")) != std::string::npos;) marked.replace(d, std::string("｜DSML｜").size(), kTag);
-                text.replace(at, tag.size(), marked);
-                at += marked.size() - 1; // The next tag may share the line break.
-            }
-        return text;
+        const std::string dsml = "｜DSML｜", close = "</" + dsml + " parameter>";
+        auto at = text.find("\n\n<" + dsml + " calls>\n<" + dsml + " invoke name=");
+        if (at == std::string::npos) return text;
+        auto written = text.substr(0, at);
+        for (bool value = false; at < text.size();)
+        {
+            auto next = value ? text.find(close, at) : text.find(dsml, at);
+            if (next == std::string::npos) return written + text.substr(at);
+            if (value) next += 2;
+            written += text.substr(at, next - at) + kTag;
+            at = next + dsml.size();
+            value = !value && text[next - 1] == '<' && text.compare(at, 10, " parameter") == 0;
+        }
+        return written;
+    }
+    /** @brief The text that a client sees of @p written. */
+    static std::string withSpelling(std::string written)
+    {
+        for (std::size_t at; (at = written.find(kTag)) != std::string::npos;) written.replace(at, 1, "｜DSML｜");
+        return written;
     }
     /** @brief What the model writes in one attempt. kTag in it is the token of a tool tag; its spelling is text. */
     struct Written
@@ -138,6 +155,7 @@ protected:
     Answer ask(ojson body, bool stream)
     {
         tokenizer_.prompts.clear();
+        tokenizer_.tagged.clear();
         body["stream"] = stream;
         Answer answer;
         std::map<int, ojson> calls;
@@ -168,6 +186,7 @@ protected:
             const auto choice = ojson::parse(response.json_body)["choices"][0];
             answer.message = choice["message"];
             answer.finish = choice["finish_reason"];
+            answer.tokens = ojson::parse(response.json_body)["usage"]["completion_tokens"];
         }
         return answer;
     }
@@ -312,7 +331,11 @@ TEST_F(DeepSeekV41ChatServer, QuotedToolSectionIsText)
         }
 }
 
-/** @test A call that the parser rejects goes back to the model with the error; the client sees only the repaired one. */
+/**
+ * @test A call that the parser rejects goes back to the model with the error, as the model wrote it, tags as tokens. The client sees only the
+ * repaired one. A response holds the text of the last attempt. A stream has sent the reasoning and the text before the bad call already, so
+ * its message joins the attempts.
+ */
 TEST_F(DeepSeekV41ChatServer, RejectedCallIsRepairedBeforeTheClientSeesIt)
 {
     for (const bool stream : {false, true})
@@ -325,8 +348,106 @@ TEST_F(DeepSeekV41ChatServer, RejectedCallIsRepairedBeforeTheClientSeesIt)
         ASSERT_EQ(answer.message["tool_calls"].size(), 1u);
         EXPECT_EQ(answer.message["tool_calls"][0]["function"]["arguments"], R"({"mode": "rw"})");
         EXPECT_EQ(answer.message.dump().find("DSML"), std::string::npos) << answer.message.dump();
+        EXPECT_EQ(answer.message["reasoning_content"], stream ? "whyfixed" : "fixed");
+        EXPECT_EQ(answer.message["content"], stream ? ojson("Now.") : ojson(nullptr));
         ASSERT_EQ(tokenizer_.prompts.size(), 2u);
         EXPECT_NE(tokenizer_.prompts[1].find("Tool 'write_file': the value of parameter 'mode' is not valid JSON"), std::string::npos);
+        const auto rejected = "<think>why</think>Now." + withTokens(call("write_file", "mode", "rw", "false")) + kEos;
+        EXPECT_NE(tokenizer_.tagged[1].find(rejected), std::string::npos) << tokenizer_.tagged[1];
+    }
+}
+
+/**
+ * @test A parameter that is not closed swallows the next parameter or the next call. Only the tokens of the tags show it. Nothing of this runs:
+ * the model gets the error, and when it repeats the mistake the client gets the text.
+ */
+TEST_F(DeepSeekV41ChatServer, UnclosedParameterRunsNothing)
+{
+    const std::string head = "\n\n<\x02 calls>\n<\x02 invoke name=\"write_file\">\n<\x02 parameter name=\"text\" string=\"true\">hello\n";
+    for (const auto &written : {head + "</\x02 invoke>\n<\x02 invoke name=\"bash\">\n<\x02 parameter name=\"command\" string=\"true\">ls</\x02 parameter>\n</\x02 invoke>\n</\x02 calls>",
+                                head + "<\x02 parameter name=\"path\" string=\"true\">/tmp/x</\x02 parameter>\n</\x02 invoke>\n</\x02 calls>"})
+        for (const bool stream : {false, true})
+        {
+            SCOPED_TRACE(written + (stream ? ", stream" : ", response"));
+            modelWrites({{"r", written}, {"s", withTokens(call("write_file", "text", "hello", "true"))}});
+            auto answer = ask(request(), stream);
+            ASSERT_EQ(answer.message["tool_calls"].size(), 1u) << answer.message.dump();
+            EXPECT_EQ(answer.message["tool_calls"][0]["function"]["arguments"], R"({"text": "hello"})");
+            ASSERT_EQ(tokenizer_.prompts.size(), 2u);
+            EXPECT_NE(tokenizer_.prompts[1].find("Tool 'write_file': a parameter is not closed"), std::string::npos);
+
+            modelWrites({{std::nullopt, written}, {std::nullopt, written}, {std::nullopt, written}});
+            answer = ask(request(false), stream);
+            EXPECT_FALSE(answer.message.contains("tool_calls")) << answer.message.dump();
+            EXPECT_EQ(answer.finish, "stop");
+            EXPECT_EQ(tokenizer_.prompts.size(), 3u);
+            EXPECT_EQ(answer.message["content"], withSpelling(written));
+        }
+}
+
+/** @test Text around the calls, a second section and a bad call beside a good one reach the client as text and the log as a warning. */
+TEST_F(DeepSeekV41ChatServer, NothingOfAnAnswerWithCallsIsLost)
+{
+    const auto good = withTokens(call("search", "query", "x", "true")), second = withTokens(call("write_file", "text", "y", "true"));
+    const auto bad = withTokens(call("write_file", "mode", "rw", "false"));
+    const auto beside = good.substr(0, good.rfind("\n</")) + bad.substr(bad.find("\n<\x02 invoke"));
+    const std::pair<std::string, std::string> cases[]{{good + "\n\nThen this." + second, "\n\nThen this." + second},
+                                                      {beside, bad.substr(bad.find("<\x02 invoke"), bad.rfind("\n") - bad.find("<\x02 invoke"))}};
+    for (const auto &[written, rest] : cases)
+        for (const bool stream : {false, true})
+        {
+            SCOPED_TRACE(written + (stream ? ", stream" : ", response"));
+            modelWrites({{std::nullopt, "Look." + written}});
+            testing::internal::CaptureStdout();
+            testing::internal::CaptureStderr();
+            const auto answer = ask(request(false), stream);
+            const auto log = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+            EXPECT_EQ(answer.finish, "tool_calls");
+            ASSERT_EQ(answer.message["tool_calls"].size(), 1u) << answer.message.dump();
+            EXPECT_EQ(answer.message["tool_calls"][0]["function"]["name"], "search");
+            EXPECT_EQ(answer.message["content"], "Look." + withSpelling(rest));
+            EXPECT_EQ(tokenizer_.prompts.size(), 1u) << "a stream has published the good call, so there is no second attempt";
+            EXPECT_NE(log.find("returned as text beside 1 tool call"), std::string::npos) << log;
+            EXPECT_NE(log.find(rest == cases[0].second ? "the answer goes on behind" : "parameter 'mode' is not valid JSON"), std::string::npos) << log;
+            EXPECT_EQ(log.find("Then this."), std::string::npos) << "the log holds no text of the answer";
+        }
+}
+
+/** @test A section of real tags without its blank line, or inside the reasoning, starts the repair. Behind a closed reasoning with an answer it does not. */
+TEST_F(DeepSeekV41ChatServer, SectionInTheWrongPlaceIsRepaired)
+{
+    const auto section = withTokens(call("search", "query", "x", "true"));
+    const Written repaired{"fixed", section};
+    struct Case
+    {
+        const char *name;
+        Written first;
+        const char *content; ///< What a stream has sent before the mistake.
+        const char *error;
+    };
+    for (const auto &wrong : {Case{"no blank line", {"why", "Now." + section.substr(1)}, "Now.\n", "a tool tag stands outside of a tool section"},
+                              Case{"reasoning without its end", {std::nullopt, "why" + section}, nullptr, "the tool calls stand inside the reasoning"},
+                              Case{"reasoning that ends behind it", {"why" + section, ""}, nullptr, "the tool calls stand inside the reasoning"}})
+        for (const bool stream : {false, true})
+        {
+            SCOPED_TRACE(std::string(wrong.name) + (stream ? ", stream" : ", response"));
+            modelWrites({wrong.first, repaired});
+            const auto answer = ask(request(), stream);
+            EXPECT_EQ(answer.finish, "tool_calls");
+            ASSERT_EQ(answer.message["tool_calls"].size(), 1u) << answer.message.dump();
+            EXPECT_EQ(answer.message["content"], stream && wrong.content ? ojson(wrong.content) : ojson(nullptr));
+            ASSERT_EQ(tokenizer_.prompts.size(), 2u);
+            EXPECT_NE(tokenizer_.prompts[1].find(wrong.error), std::string::npos) << tokenizer_.prompts[1];
+            const auto written = wrong.first.reasoning.value_or(wrong.first.answer) + "</think>" + (wrong.first.reasoning ? wrong.first.answer : "");
+            EXPECT_NE(tokenizer_.tagged[1].find("<think>" + written + kEos), std::string::npos) << tokenizer_.tagged[1];
+        }
+    for (const bool stream : {false, true})
+    {
+        modelWrites({{"why" + section, "No call is needed."}});
+        const auto answer = ask(request(), stream);
+        EXPECT_EQ(answer.finish, "stop");
+        EXPECT_EQ(answer.message["content"], "No call is needed.");
+        EXPECT_EQ(tokenizer_.prompts.size(), 1u);
     }
 }
 
@@ -368,6 +489,122 @@ TEST_F(DeepSeekV41ChatServer, ToolChoiceReachesThePrompt)
     EXPECT_NE(prompt.find("S\n\nFor this response, you MUST call the function 'search'. Do not answer without that function call.\n\n## Tools"), std::string::npos) << prompt;
     EXPECT_NE(prompt.find("{\"name\": \"search\""), std::string::npos);
     EXPECT_EQ(prompt.find("write_file"), std::string::npos);
+}
+
+/** @test A forced tool is chosen by its name and its namespace. A bare name must fit one tool only, and the error names the others. */
+TEST_F(DeepSeekV41ChatServer, ToolChoiceReadsTheNamespace)
+{
+    const auto tool = [](const char *name, ojson space) {
+        ojson result{{"type", "function"}, {"function", {{"name", name}, {"parameters", {{"type", "object"}}}}}};
+        if (!space.is_null()) result["namespace"] = std::move(space);
+        return result;
+    };
+    auto body = request();
+    body["tools"] = {tool("search", "web"), tool("search", {{"name", "docs"}, {"description", "D"}}), tool("open", "web"), tool("list", nullptr), tool("list", "web")};
+    const auto asked = [&](ojson choice) {
+        body["tool_choice"] = std::move(choice);
+        modelWrites({{"r", "ok"}});
+        return ask(body, false);
+    };
+    const auto named = [](const char *name) { return ojson{{"type", "function"}, {"function", {{"name", name}}}}; };
+    auto outer = named("search"), inner = named("search");
+    outer["namespace"] = "docs";
+    inner["function"]["namespace"] = "docs";
+    for (const auto &[choice, chosen] : std::vector<std::pair<ojson, std::string>>{{outer, "docs::search"}, {inner, "docs::search"}, {named("docs::search"), "docs::search"},
+                                                                                   {named("web::search"), "web::search"}, {named("open"), "web::open"}, {named("list"), "list"}})
+    {
+        SCOPED_TRACE(choice.dump());
+        const auto answer = asked(choice);
+        ASSERT_EQ(answer.status, 200) << answer.error;
+        const auto &prompt = tokenizer_.prompts.back();
+        EXPECT_NE(prompt.find("you MUST call the function '" + chosen + "'"), std::string::npos) << prompt;
+        EXPECT_NE(prompt.find("{\"name\": \"" + chosen + "\""), std::string::npos);
+        EXPECT_EQ(prompt.find("{\"name\""), prompt.rfind("{\"name\"")) << "only the chosen schema is offered";
+    }
+    auto answer = asked(named("search"));
+    EXPECT_EQ(answer.status, 400);
+    EXPECT_NE(answer.error.find("fits several tools: web::search, docs::search"), std::string::npos) << answer.error;
+    outer["namespace"] = "mail";
+    for (const auto &absent : {outer, named("find"), named("docs::open")})
+    {
+        answer = asked(absent);
+        EXPECT_EQ(answer.status, 400) << absent.dump();
+        EXPECT_NE(answer.error.find("absent from tools"), std::string::npos) << answer.error;
+    }
+    EXPECT_EQ(asked(named("docs::")).status, 400);
+}
+
+/** @test What would change the answer and is not implemented is refused before any work. Values that ask for nothing pass. */
+TEST_F(DeepSeekV41ChatServer, FieldsWithoutAnImplementationAreRefused)
+{
+    const std::pair<const char *, std::vector<ojson>> refused[]{{"stop", {"END", {"a", "b"}, 7}}, {"response_format", {{{"type", "json_object"}}, {{"type", "json_schema"}}, "json"}}},
+                                         passed[]{{"stop", {nullptr, ojson::array()}}, {"response_format", {nullptr, {{"type", "text"}}}}, {"parallel_tool_calls", {true}}};
+    for (const auto &[field, values] : refused)
+        for (const auto &value : values)
+        {
+            auto body = request();
+            body[field] = value;
+            modelWrites({{"r", "ok"}});
+            const auto answer = ask(body, false);
+            EXPECT_EQ(answer.status, 400) << field << " " << value.dump();
+            EXPECT_NE(answer.error.find(field), std::string::npos) << answer.error;
+            EXPECT_TRUE(tokenizer_.prompts.empty());
+        }
+    for (const auto &[field, values] : passed)
+        for (const auto &value : values)
+        {
+            auto body = request();
+            body[field] = value;
+            modelWrites({{"r", "ok"}});
+            EXPECT_EQ(ask(body, false).message["content"], "ok") << field << " " << value.dump();
+        }
+}
+
+/** @test max_completion_tokens is the newer name of max_tokens; two different limits are an error. */
+TEST_F(DeepSeekV41ChatServer, NewerNameOfTheOutputLimit)
+{
+    for (const bool stream : {false, true})
+    {
+        auto body = request(false);
+        body["max_completion_tokens"] = 2;
+        modelWrites({{std::nullopt, "one two three four"}});
+        auto answer = ask(body, stream);
+        EXPECT_EQ(answer.finish, "length");
+        EXPECT_EQ(answer.message["content"], pieces_[0] + pieces_[1]);
+        body["max_tokens"] = 2;
+        modelWrites({{std::nullopt, "one two three four"}});
+        EXPECT_EQ(ask(body, stream).finish, "length");
+        body["max_tokens"] = 3;
+        EXPECT_EQ(ask(body, stream).status, 400);
+    }
+}
+
+/** @test parallel_tool_calls: false ends the answer with its first good call. Nothing behind it is generated, and both paths give the same message. */
+TEST_F(DeepSeekV41ChatServer, OneCallWhereParallelCallsAreForbidden)
+{
+    const auto one = withTokens(call("search", "query", "x", "true")), other = withTokens(call("write_file", "text", "y", "true")), bad = withTokens(call("write_file", "mode", "rw", "false"));
+    const auto invoke = [](const std::string &section) { return section.substr(section.find("\n<\x02 invoke"), section.rfind("\n</") - section.find("\n<\x02 invoke")); };
+    const std::string open = "\n\n<\x02 calls>", close = "\n</\x02 calls>";
+    for (const bool stream : {false, true})
+    {
+        SCOPED_TRACE(stream);
+        auto body = request();
+        const auto both = "Look." + open + invoke(one) + invoke(other) + close;
+        modelWrites({{"r", both}});
+        EXPECT_EQ(ask(body, stream).message["tool_calls"].size(), 2u);
+        body["parallel_tool_calls"] = false;
+        modelWrites({{"r", both}});
+        auto answer = ask(body, stream);
+        EXPECT_EQ(answer.finish, "tool_calls");
+        ASSERT_EQ(answer.message["tool_calls"].size(), 1u) << answer.message.dump();
+        EXPECT_EQ(answer.message["tool_calls"][0]["function"]["name"], "search");
+        EXPECT_EQ(answer.message["content"], "Look.");
+        if (!stream) EXPECT_LT(answer.tokens, 2 * pieces_.size() / 3) << "the response waited for the second call";
+        modelWrites({{"r", open + invoke(bad) + invoke(one) + invoke(other) + close}});
+        answer = ask(body, stream);
+        ASSERT_EQ(answer.message["tool_calls"].size(), 1u) << answer.message.dump();
+        EXPECT_EQ(answer.message["content"], withSpelling(invoke(bad).substr(1)));
+    }
 }
 
 /** @test A number as effort reaches the prompt, and a conversation that has no V4.1 form is a client error. */

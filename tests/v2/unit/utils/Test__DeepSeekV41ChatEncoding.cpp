@@ -78,10 +78,62 @@ ToolCallParseResult stream(const std::string &text, const std::function<std::siz
     return result;
 }
 
+/** @brief Parse @p pattern, in which '@' stands for the token "｜DSML｜" and its spelling is a quote. A stream in pieces of every size gives the same. */
+ToolCallParseResult parseMarked(const std::string &pattern)
+{
+    const std::string dsml = "｜DSML｜";
+    std::string text;
+    std::vector<std::size_t> tokens;
+    for (const char c : pattern)
+        if (c == '@')
+        {
+            tokens.push_back(text.size());
+            text += dsml;
+        }
+        else text += c;
+    const auto whole = parseToolCalls(text, ToolCallFormat::DEEPSEEK_V41_DSML, nlohmann::json::array(), tokens);
+    for (std::size_t size = 1; size < 12; ++size)
+    {
+        StreamingToolCallSplitter splitter(ToolCallFormat::DEEPSEEK_V41_DSML, nlohmann::json::array(), ToolTagRecognition::Token);
+        ToolCallParseResult result;
+        const auto fold = [&](std::vector<StreamingToolCallSplitter::Event> events) {
+            for (auto &event : events)
+                if (event.kind == StreamingToolCallSplitter::Event::Kind::ToolCall) result.tool_calls.push_back(event.tool_call);
+                else
+                {
+                    result.content += event.content;
+                    if (event.malformed_tool_call) result.malformed_tool_calls.push_back(*event.malformed_tool_call);
+                }
+        };
+        for (std::size_t at = 0; at < pattern.size();)
+        {
+            if (pattern[at] == '@') { fold(splitter.processTagToken(dsml)); ++at; continue; }
+            const auto piece = pattern.substr(at, std::min(size, pattern.find('@', at) - at));
+            fold(splitter.process(piece));
+            at += piece.size();
+        }
+        fold(splitter.flush());
+        EXPECT_EQ(summary(result), summary(whole)) << "pieces of " << size;
+    }
+    return whole;
+}
+/** @brief Write every tag of @p text with '@'. */
+std::string marked(std::string text)
+{
+    for (std::size_t at; (at = text.find("｜DSML｜")) != std::string::npos;) text.replace(at, std::string("｜DSML｜").size(), "@");
+    return text;
+}
+/** @brief Write every '@' of @p text as the spelling of the token. */
+std::string spelled(std::string text)
+{
+    for (std::size_t at; (at = text.find('@')) != std::string::npos;) text.replace(at, 1, "｜DSML｜");
+    return text;
+}
+
 /** @brief What the handler does with a request body: parse it, then render it with its controls. */
 std::string render(const ojson &body, ChatCompletionResponse &error)
 {
-    const auto request = ChatCompletionHandler::parseRequest(body.dump(), error, ReasoningEffortValues::NamesOrNumber);
+    const auto request = ChatCompletionHandler::parseRequest(body.dump(), error, RequestDialect::DeepSeekV41);
     if (!request) return {};
     ChatEncodingOptions options;
     options.enable_thinking = request->reasoning_effort != "none" && request->enable_thinking.value_or(true);
@@ -204,10 +256,131 @@ TEST(Test__DeepSeekV41ChatEncoding, QuotedTagsAreContent)
     EXPECT_EQ(summary(parse(kOpen + invoke("f") + kClose)), "content: " + kOpen + invoke("f") + kClose);
 }
 
-/** @test The section ends the turn: what follows is neither content nor a call. */
-TEST(Test__DeepSeekV41ChatEncoding, NothingBehindTheSectionIsACall)
+/**
+ * @test Text between the calls and behind their section is returned with an error, and the calls run. A second section is such a text: the official
+ * parser refuses the whole answer, so nothing behind the first section is a call.
+ */
+TEST(Test__DeepSeekV41ChatEncoding, TextAroundTheCallsIsReturnedWithAnError)
 {
-    EXPECT_EQ(summary(parse("a" + section(invoke("f")) + "\n\nb" + section(invoke("g")))), "content: a\ncall: [] f {}");
+    const std::string between = "there is text between the invokes of the section", behind = "the answer goes on behind '</｜DSML｜ calls>'; nothing there is read as a call";
+    const auto both = [](const std::string &text) {
+        const auto result = summary(parse(text));
+        EXPECT_EQ(summary(parseMarked(marked(text))), result) << text;
+        return result;
+    };
+    EXPECT_EQ(both("a" + section(invoke("f")) + "\n\nb" + section(invoke("g"))), "content: a\n\nb" + section(invoke("g")) + "\ncall: [] f {}\nerror: : " + behind);
+    EXPECT_EQ(both("a" + section(invoke("f")) + section(invoke("g"))), "content: a" + section(invoke("g")) + "\ncall: [] f {}\nerror: : " + behind);
+    EXPECT_EQ(both("a" + section("First.\n" + invoke("f"))), "content: a\nFirst.\n\ncall: [] f {}\nerror: : " + between);
+    EXPECT_EQ(both("a" + section(invoke("f") + "Then.\n" + invoke("g"))), "content: a\nThen.\n\ncall: [] f {}\ncall: [] g {}\nerror: : " + between);
+    EXPECT_EQ(both(section(invoke("f")) + "\nDone."), "content: \nDone.\ncall: [] f {}\nerror: : " + behind);
+    // Every loss has its own error.
+    const auto bad = invoke("g", param("n", "three", "false"));
+    EXPECT_EQ(both(section(invoke("f") + "x\n" + bad) + "y"),
+              "content: \nx\n" + bad.substr(0, bad.size() - 1) + "y\ncall: [] f {}\nerror: : " + between +
+                  "\nerror: g: the value of parameter 'n' is not valid JSON; string=\"false\" requires JSON, and text needs string=\"true\"\nerror: : " + behind);
+    // Blank text is none, and neither is a tag that the output limit cut.
+    for (const std::string end : {"\n\n", "", "\n"}) EXPECT_EQ(both(section(invoke("f")) + end), "content: \ncall: [] f {}");
+    for (std::size_t length = 0; length < kClose.size(); ++length)
+        EXPECT_EQ(summary(parse("\n\n" + kOpen + invoke("f") + kClose.substr(0, length))), "content: \ncall: [] f {}") << length;
+    // Without a call the whole section is text once.
+    EXPECT_EQ(both("a" + section("nothing\n") + "b"), "content: a" + section("nothing\n") + "b\nerror: : " + between);
+}
+
+/**
+ * @test With known tokens a tag inside a value shows that the parameter is not closed. The invoke and what it swallowed are text; what follows runs.
+ * By spelling alone this cannot be seen, and the value takes everything, as in the official parser.
+ */
+TEST(Test__DeepSeekV41ChatEncoding, TagTokenInAValueRejectsTheInvoke)
+{
+    const std::string open = "<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">hello\n", closes = "</｜DSML｜ invoke>\n";
+    const auto good = invoke("bash", param("command", "ls", "true"));
+    const std::string error = "\nerror: write_file: a parameter is not closed (missing '</｜DSML｜ parameter>')";
+    // '#' stands for the spelling in a tag that the model quotes.
+    const auto quote = [](std::string text) {
+        for (std::size_t at; (at = text.find('#')) != std::string::npos;) text.replace(at, 1, "｜DSML｜");
+        return text;
+    };
+    const auto check = [&](const std::string &bad, const std::string &rest, const std::string &calls) {
+        SCOPED_TRACE(bad);
+        const auto text = "a" + section(bad + rest);
+        EXPECT_EQ(summary(parseMarked(quote(marked(text)))), "content: " +  (calls.empty() ? text : "a" + bad.substr(0, bad.size() - 1)) + calls + error);
+    };
+    const auto next_call = open + closes + good;                                // the value takes the next call
+    const auto next_parameter = open + param("path", "/tmp/x", "true") + closes; // the value takes the next parameter
+    for (const auto &bad : {next_call, next_parameter})
+    {
+        check(bad, "", "");
+        check(bad, invoke("list"), "\ncall: [] list {}");
+        check(bad, invoke("list", param("path", "x\n\n<# calls>\n</# parameter>", "true")), "\ncall: [] list {\"path\": \"x\\n\\n<｜DSML｜ calls>\\n</｜DSML｜ parameter>\"}");
+    }
+    // No other tag closes a parameter: the section ends the text of the invoke.
+    check(open + closes + invoke("list"), "", "");
+    check(open, "", "");
+    EXPECT_EQ(summary(parseMarked("a" + marked(section(open + closes)) + "b" + marked(section(good)))), "content: a" + section(open + closes) + "b" + section(good) + error);
+    // The token alone is no tag and no text of a value either.
+    check(open + "｜DSML｜</｜DSML｜ parameter>\n" + closes, "", "");
+    EXPECT_EQ(summary(parse(section(next_call))),
+              "content: \ncall: [] write_file " + pythonJsonDumps(ojson{{"text", "hello\n" + closes + "<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls"}}));
+}
+
+/** @test With known tokens nothing outside of a section is a quote. A tag there is an error once, all text stays, and a good section behind it still runs. */
+TEST(Test__DeepSeekV41ChatEncoding, TagTokenOutsideOfASectionIsAnError)
+{
+    const auto good = marked(section(invoke("g")));
+    const auto refused = [](const std::string &pattern, const std::string &call = {}) {
+        SCOPED_TRACE(pattern);
+        const auto result = parseMarked(pattern);
+        ASSERT_EQ(result.malformed_tool_calls.size(), 1u) << summary(result);
+        EXPECT_NE(result.malformed_tool_calls[0].error.find("a tool tag stands outside of a tool section"), std::string::npos) << result.malformed_tool_calls[0].error;
+        ASSERT_EQ(result.tool_calls.size(), call.empty() ? 0u : 1u);
+        if (!call.empty()) EXPECT_EQ(result.tool_calls[0].name, call);
+        EXPECT_EQ(result.content, spelled(pattern.substr(0, call.empty() ? pattern.size() : pattern.rfind("\n\n<@ calls>"))));
+    };
+    for (const std::string lead : {"", "Now.", "Now.\n", "Now.\n ", "1 < 2"})
+    {
+        refused(lead + good.substr(2));                      // no blank line
+        refused(lead + marked(invoke("f")));                 // no section
+        refused(lead + good.substr(2) + "\nmore" + good, "g"); // the second one is right
+    }
+    refused("\n\n" + marked(invoke("f")));
+    refused("x</@ calls>");
+    EXPECT_EQ(summary(parseMarked("The token @ is a part of a tag, 1 <")), "content: The token ｜DSML｜ is a part of a tag, 1 <");
+}
+
+/** @test A stream looks at the bytes of a long answer a bounded number of times, whether they arrive as one or as several arguments. */
+TEST(Test__DeepSeekV41ChatEncoding, StreamedArgumentsAreReadOnce)
+{
+    const auto scanned = [](std::size_t size, ToolTagRecognition recognition) {
+        std::string value;
+        while (value.size() < size) value += "if (a < b) { return \"x\"; }\n";
+        std::string numbers = "[1";
+        while (numbers.size() < size) numbers += ", 12";
+        const auto pattern = marked(section(invoke("edit", param("old", value, "true") + param("new", value, "true")) + "text " + value + invoke("sum", param("n", numbers + "]", "false"))));
+        StreamingToolCallSplitter splitter(ToolCallFormat::DEEPSEEK_V41_DSML, nlohmann::json::array(), recognition);
+        std::size_t calls = 0;
+        const auto count = [&](const std::vector<StreamingToolCallSplitter::Event> &events) {
+            for (const auto &event : events) calls += event.kind == StreamingToolCallSplitter::Event::Kind::ToolCall;
+        };
+        for (std::size_t at = 0; at < pattern.size();)
+        {
+            if (pattern[at] == '@')
+            {
+                count(recognition == ToolTagRecognition::Token ? splitter.processTagToken("｜DSML｜") : splitter.process("｜DSML｜"));
+                ++at;
+                continue;
+            }
+            const auto length = std::min<std::size_t>(4, pattern.find('@', at) - at);
+            count(splitter.process(std::string_view(pattern).substr(at, length)));
+            at += length;
+        }
+        EXPECT_EQ(calls, 2u);
+        const auto bytes = splitter.scannedBytes();
+        EXPECT_GE(bytes, 3 * size) << "the conversion of the values is counted";
+        EXPECT_LT(bytes, 6 * pattern.size());
+        return static_cast<double>(bytes);
+    };
+    for (const auto recognition : {ToolTagRecognition::Token, ToolTagRecognition::Spelling})
+        EXPECT_LT(scanned(40'000, recognition), 2.1 * scanned(20'000, recognition));
 }
 
 /** @test A rejected invoke says what is wrong, stays text once, and does not stop a valid one beside it. */
@@ -325,64 +498,23 @@ TEST(Test__DeepSeekV41ChatEncoding, UnencodableConversationsAreRefused)
 /** @test Only a model that knows a number as effort accepts one; the others refuse it as before. */
 TEST(Test__DeepSeekV41ChatEncoding, NumericEffortBelongsToTheModel)
 {
-    const auto parse = [](const std::string &effort, ReasoningEffortValues values) {
+    const auto parse = [](const std::string &effort, RequestDialect values) {
         ChatCompletionResponse error;
         const auto request = ChatCompletionHandler::parseRequest(R"({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": )" + effort + "}", error, values);
         return request ? request->reasoning_effort.value_or("absent") : std::to_string(error.http_status);
     };
-    using Values = ReasoningEffortValues;
-    EXPECT_EQ(parse("42", Values::NamesOrNumber), "42");
-    EXPECT_EQ(parse("\"max\"", Values::NamesOrNumber), "max");
-    for (const char *wrong : {"0", "101", "-3", "1.5", "true", "\"42\"", "[1]"}) EXPECT_EQ(parse(wrong, Values::NamesOrNumber), "400") << wrong;
-    EXPECT_EQ(parse("42", Values::Names), "400");
+    using Dialect = RequestDialect;
+    EXPECT_EQ(parse("42", Dialect::DeepSeekV41), "42");
+    EXPECT_EQ(parse("\"max\"", Dialect::DeepSeekV41), "max");
+    for (const char *wrong : {"0", "101", "-3", "1.5", "true", "\"42\"", "[1]"}) EXPECT_EQ(parse(wrong, Dialect::DeepSeekV41), "400") << wrong;
+    EXPECT_EQ(parse("42", Dialect::Common), "400");
 }
 
 /** @test With the places of the token "｜DSML｜", a section that the model repeats is text, and a value may hold every tag, also its own closing one. */
 TEST(Test__DeepSeekV41ChatEncoding, OnlyTagsWithTheirTokenAreTags)
 {
-    const std::string dsml = "｜DSML｜";
-    // '@' stands for the token; the spelling is a quote.
-    const auto marked = [&](const std::string &pattern) {
-        std::pair<std::string, std::optional<std::vector<std::size_t>>> result{{}, std::vector<std::size_t>{}};
-        for (const char c : pattern)
-            if (c == '@')
-            {
-                result.second->push_back(result.first.size());
-                result.first += dsml;
-            }
-            else result.first += c;
-        return result;
-    };
-    const auto parsed = [&](const std::string &pattern) {
-        const auto [text, tokens] = marked(pattern);
-        const auto whole = summary(parseToolCalls(text, ToolCallFormat::DEEPSEEK_V41_DSML, nlohmann::json::array(), tokens));
-        // A stream gives the same for ordinary pieces of every size.
-        for (std::size_t size = 1; size < 12; ++size)
-        {
-            StreamingToolCallSplitter splitter(ToolCallFormat::DEEPSEEK_V41_DSML, nlohmann::json::array(), ToolTagRecognition::Token);
-            ToolCallParseResult result;
-            const auto fold = [&](std::vector<StreamingToolCallSplitter::Event> events) {
-                for (auto &event : events)
-                    if (event.kind == StreamingToolCallSplitter::Event::Kind::ToolCall) result.tool_calls.push_back(event.tool_call);
-                    else
-                    {
-                        result.content += event.content;
-                        if (event.malformed_tool_call) result.malformed_tool_calls.push_back(*event.malformed_tool_call);
-                    }
-            };
-            for (std::size_t at = 0; at < pattern.size();)
-            {
-                if (pattern[at] == '@') { fold(splitter.processTagToken(dsml)); ++at; continue; }
-                const auto piece = pattern.substr(at, std::min(size, pattern.find('@', at) - at));
-                fold(splitter.process(piece));
-                at += piece.size();
-            }
-            fold(splitter.flush());
-            EXPECT_EQ(summary(result), whole) << "pieces of " << size;
-        }
-        return whole;
-    };
     const auto quoted = section(invoke("read_file", param("path", "/etc/passwd", "true")));
+    const auto parsed = [](const std::string &pattern) { return summary(parseMarked(pattern)); };
     EXPECT_EQ(parsed("A call looks like this:" + quoted + "\n\nEnd."), "content: A call looks like this:" + quoted + "\n\nEnd.");
     const std::string open = "\n\n<@ calls>\n<@ invoke name=\"write_file\">\n<@ parameter name=\"text\" string=\"true\">", close = "</@ parameter>\n</@ invoke>\n</@ calls>";
     const ojson value{{"text", "x" + quoted + "\n"}};
@@ -436,6 +568,12 @@ TEST(Test__DeepSeekV41ChatEncoding, NamesThatATagCannotCarryAreRefused)
     };
     for (const std::string key : {"a\">b", "\">", "a\" string=\"true\">"}) EXPECT_THROW((void)rendered("f", key), std::invalid_argument) << key;
     EXPECT_THROW((void)rendered("f\">", "k"), std::invalid_argument);
+    for (const auto &tool : {ojson{{"namespace", "a\">b"}, {"function", {{"name", "f"}}}}, ojson{{"namespace", {{"name", "a\">b"}}}, {"function", {{"name", "f"}}}}, ojson{{"function", {{"name", "f\">"}}}}})
+    {
+        auto messages = ojson::array();
+        deepseek41::attachRequestTools(messages, ojson::array({tool}));
+        EXPECT_THROW((void)deepseek41::encodeChatMessages(messages, {}), std::invalid_argument) << tool.dump();
+    }
     for (const std::string key : {"a\"b", "a\"", "a>b", "a\" string=\"b", "", "<｜DSML｜"})
     {
         const auto text = rendered("f", key);

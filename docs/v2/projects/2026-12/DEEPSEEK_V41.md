@@ -73,7 +73,7 @@ texts (prose, documentation, chat and maths, 8 natural and 8 programming languag
 the order by number. No placement changes a byte of the logits.
 
 **A prior from real requests.** `--moe-residency-maintenance observe` counts which experts the requests use; experts still never move, so `dynamic` is
-refused. `--moe-routing-prior-export FILE --moe-routing-prior-domain NAME` writes the counts when the process ends, and with
+refused. Without a tier `dynamic` has nothing to do; the start logs that and goes on. `--moe-routing-prior-export FILE --moe-routing-prior-domain NAME` writes the counts when the process ends, and with
 `--moe-routing-prior-export-interval-seconds N` also between requests. Exports under other names add up in one file, and the next start takes it with
 `--moe-routing-prior FILE`. With `--moe-startup-seeding pooled-weighted-mixture` the order is the weighted mean of the shares in all of them.
 
@@ -108,7 +108,8 @@ before layer 1, waits for them. Layer 14 finds its rows on the card. These two l
 rows are decoded inside the pre grid. The token map (0.5 MB) is a constant of the card's arena. Prefill will gather a chunk ahead.
 RAM is the default. Beside the experts no node of the target host holds the table, so its end may lie on the nodes of other ranks: the plan cuts
 it so that all nodes keep the same free memory, each rank claims the part on its node, and the reading rank maps all parts as one range. The
-plan of all ranks of a host, with 1.5 GiB per rank for the code and the runtimes that no plan contains, must also fit the memory limit of its control group. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
+plan of all ranks of a host, with 1.5 GiB per rank for the code and the runtimes that no plan contains, must also fit the memory limit of its control group; ranks with
+separate limits are counted as if they shared one. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
 explicit, separately measured mode, never entered automatically; the NFS volume is not a supported source for it.
 On this node the full 209 GB table would take the root file system that holds `/scratch` from 72% to about 86%.
 
@@ -206,22 +207,33 @@ Authority: `encoding/encoding.py` of the model repository. Golden texts: `script
   official encoder: 100.0 becomes 100 in schemas and arguments, text parts are joined by one line break instead of a blank line, and tool
   arguments that are no JSON object make it fail. The encoder also tells the tokenizer which control tokens it wrote, so `</think>` or
   `<｜DSML｜` in a file or a tool result stays text. 64 golden prompts have the official bytes and, with the real vocabulary, the official token IDs.
-- **Tool calls** are read by the DSML state machine of V4 with another dialect: tag names begin with a space, the section is `<｜DSML｜ calls>`, and the
-  grammar is as strict as the official parser. A section opens behind a blank line only. A rejected call goes back to the model with the
-  error, at most twice, before the client sees anything.
+- **Tool calls** have a reader of their own (`DeepSeekV41ToolCallReader.h`, which holds the grammar): tag names begin with a space and the section is
+  `<｜DSML｜ calls>` behind a blank line. What the official parser refuses is no call here either, with one difference: it refuses the whole
+  answer, and we keep the good calls of the first section.
+- **Nothing of an answer is lost.** Text between the calls, text behind them, a second section and a bad call beside a good one are returned as
+  content, and the log names each with its error. A second section never runs, also when its calls are good. The model does not get these
+  errors: a tool result needs a call that the client has seen, and the server keeps no state between requests.
+- **Repair.** When an answer holds no good call, a rejected one goes back to the model with the error, at most twice. The model sees its own
+  answer token for token. The client never sees the bad call, but the two paths differ in the text before it: a response has the reasoning and
+  the content of the last attempt only; a stream has sent those of the earlier attempts already, so its message joins them.
 - **Structure is recognized by token.** Only the token `</think>` ends the reasoning, and only a tag with the token `｜DSML｜` is a tool tag. The
   complete model writes both with ordinary tokens when it quotes them: in 24 of 24 answers about a file with a tool section. By spelling
-  alone, a repeated section ran as a call and a written file ended at the first tag in it.
+  alone, a repeated section ran as a call and a written file ended at the first tag in it. The official parser does not know the tokens. Here a
+  tag token inside a value shows that the parameter is not closed; neither this call nor what the value swallowed runs. A tag token outside
+  of a section, or in a reasoning without an answer behind it, is a mistake too and starts the repair.
 - `reasoning_effort` takes the OpenAI names or a number from 1 to 100. `minimal` and `low` mean 50, `medium`, `high` and `xhigh` 75, `max` 100, `none` turns
   thinking off.
-- `developer` counts as `system`, its older name. Tools may have a `namespace`; the response then carries it beside `function`.
-- Not implemented: images, `task` tokens, `response_format`, a thinking budget.
+- `developer` counts as `system`, its older name. Tools may have a `namespace`; the response then carries it beside `function`. `tool_choice` takes it
+  beside or inside `function`, or as `space::name`. A bare name that fits several tools is refused with their names.
+- `max_completion_tokens` is read as the newer name of `max_tokens`. `parallel_tool_calls: false` ends the answer with its first good call; the model is
+  not told. When the output limit cuts a second call, `finish_reason` is `tool_calls`.
+- Not implemented: images, `task` tokens, a thinking budget. `stop` and a `response_format` other than text are refused with HTTP 400.
 
 ## Reuse
 
 | Shared as is | New |
 |---|---|
-| ExpertOverlay, tickets, residency, peer sums, grid visits, admission, MXFP4, tokenizer class, DSML state machine, chat server | chat encoder, config, schema, graph, banks and records, four pre kinds, single-pass HC order, candidate selection, Engram stage, bounded suffix, 32x32 planes, and the CUDA kernels with their HC, projection, router, expert and Wo tiles |
+| ExpertOverlay, tickets, residency, peer sums, grid visits, admission, MXFP4, tokenizer class, chat server | chat encoder, tool-call reader, config, schema, graph, banks and records, four pre kinds, single-pass HC order, candidate selection, Engram stage, bounded suffix, 32x32 planes, and the CUDA kernels with their HC, projection, router, expert and Wo tiles |
 
 `deepseek41` gets its own `src/v2/models/deepseek41/`, with no inheritance from `DeepSeekV4Graph`, and its own CUDA kernels in
 `src/v2/kernels/cuda/deepseek41/`. V4's tiles fix H = 4096, F = 1024 and E = 256 as constants; they stay as they are and are not

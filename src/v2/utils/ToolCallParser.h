@@ -16,12 +16,13 @@
  *   - DEEPSEEK_V4_DSML: <｜DSML｜tool_calls><｜DSML｜invoke name="f"><｜DSML｜parameter
  *     name="k" string="true|false">v</｜DSML｜parameter>... (DeepSeek-V4)
  *   - DEEPSEEK_V41_DSML: the same with a space before every tag name and "<｜DSML｜ calls>"
- *     around the section, read as strictly as the official parser does (DeepSeek-V4.1)
+ *     around the section (DeepSeek-V4.1). DeepSeekV41ToolCallReader.h holds its grammar.
  *   - GENERIC: Fallback that looks for JSON objects with "name" and "arguments"
  */
 
 #pragma once
 
+#include "DeepSeekV41ToolCallReader.h"
 #include "ToolCallTypes.h"
 #include <optional>
 #include <string>
@@ -53,13 +54,6 @@ namespace llaminar2
                                      const nlohmann::json &tools = nlohmann::json::array(),
                                      const std::optional<std::vector<size_t>> &tag_tokens = std::nullopt);
 
-    /** @brief How StreamingToolCallSplitter tells a tag from text that only looks like one. */
-    enum class ToolTagRecognition
-    {
-        Spelling, ///< Every spelling is a tag.
-        Token     ///< A DeepSeek-V4.1 tag holds the token "｜DSML｜", given to processTagToken(). The model quotes tags with ordinary tokens.
-    };
-
     /**
      * @brief Check if text contains potential tool call markers for the given format
      *
@@ -88,32 +82,7 @@ namespace llaminar2
     class StreamingToolCallSplitter
     {
     public:
-        /** @brief One ordered piece of the model's public response stream. */
-        struct Event
-        {
-            enum class Kind
-            {
-                Content, ///< Safe ordinary assistant text.
-                ToolCall ///< One complete, validated invocation.
-            };
-
-            Kind kind{Kind::Content};
-            std::string content;
-            ToolCall tool_call;
-            /// Populated when a Content event carries a rejected tool-call block
-            /// verbatim (fail-closed literal text + exact parser/schema error).
-            std::optional<MalformedToolCallDiagnostic> malformed_tool_call;
-
-            /** @brief Construct an ordinary-content event. */
-            static Event contentEvent(std::string text);
-
-            /** @brief Construct a validated tool-call event. */
-            static Event toolCallEvent(ToolCall call);
-
-            /** @brief Construct a fail-closed literal event with a structured error. */
-            static Event malformedToolCallEvent(std::string raw_block,
-                                                MalformedToolCallDiagnostic diagnostic);
-        };
+        using Event = ToolCallStreamEvent;
 
         /**
          * @brief Bind the immutable model-native grammar for this stream.
@@ -140,6 +109,9 @@ namespace llaminar2
          */
         std::vector<Event> flush();
 
+        /** @return ToolCallReader::scannedBytes() of a DeepSeek-V4.1 answer, zero for every other format. */
+        std::uint64_t scannedBytes() const noexcept { return deepseek41_ ? deepseek41_->scannedBytes() : 0u; }
+
     private:
         enum class Phase
         {
@@ -150,8 +122,8 @@ namespace llaminar2
         /** @brief Drain all currently decidable bytes from @ref buffer_. */
         std::vector<Event> drain(bool terminal);
 
-        /** @brief DSML state machine of DeepSeek-V4 and V4.1 (multiple openers, per-invoke emission). */
-        std::vector<Event> drainDsml(bool terminal);
+        /** @brief DeepSeek-V4 DSML state machine (multiple openers, per-invoke emission). */
+        std::vector<Event> drainDeepSeekV4(bool terminal);
 
         /** @brief Mistral V15 state machine ([TOOL_CALLS]<name>(?:[CALL_ID]<id>)?[ARGS]<json_obj>). */
         std::vector<Event> drainMistralV15(bool terminal);
@@ -162,7 +134,7 @@ namespace llaminar2
         std::string close_marker_;
         Phase phase_{Phase::Content};
         std::string buffer_;
-        std::optional<std::vector<size_t>> dsml_tokens_; ///< DSML: places of the tag tokens in @ref buffer_, when tags are known by token.
+        std::optional<deepseek41::ToolCallReader> deepseek41_; ///< Owns the whole stream of a DeepSeek-V4.1 answer.
         size_t dsml_scan_ = 0;      ///< DSML: first unscanned byte of the buffered tool section.
         bool dsml_emitted_ = false; ///< DSML: whether this section already produced a call.
         std::string dsml_rejected_; ///< DSML: literal text of non-executable invokes, published at flush.

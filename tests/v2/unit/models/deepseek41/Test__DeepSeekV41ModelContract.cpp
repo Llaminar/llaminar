@@ -200,6 +200,9 @@ TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherReques
     EXPECT_EQ(verdict({"--device", "cuda:0"}), "");
     EXPECT_EQ(verdict({"--device", "cuda:0", "--prefix-cache-storage", "ram"}), caps.prefix_archive_message);
     EXPECT_EQ(verdict({"--device", "cuda:0", "--ngram-storage", "vram"}), caps.row_table_storage_message);
+    // Fixed head shards need the table in VRAM, so V4.1 never reaches the admission that is made for them alone.
+    EXPECT_EQ(verdict({"--device", "cuda:0", "--ngram-storage", "vram", "--ngram-distribution", "fixed-head-sharded"}), caps.row_table_storage_message);
+    EXPECT_THROW((void)verdict({"--device", "cuda:0", "--ngram-storage", "ram", "--ngram-distribution", "fixed-head-sharded"}), std::invalid_argument);
     EXPECT_EQ(verdict({"--device", "cuda:0", "--parallel", "2", "--serve"}), caps.single_request_message);
     EXPECT_EQ(verdict({"--device", "rocm:0"}), caps.unsupported_backend_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--mmproj", "/nonexistent.gguf"}), caps.prompt_images_message);
@@ -215,6 +218,11 @@ TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherReques
     EXPECT_EQ(tiers("cuda:0", "cpu:0", observe), "") << "observing routes moves no expert";
     EXPECT_EQ(tiers("cuda:0,cuda:1", "cpu:0", observe), "");
     EXPECT_EQ(verdict({"--device", "cuda:0", "--moe-residency-maintenance", "observe"}), caps.observed_routes_message);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    EXPECT_EQ(verdict({"--device", "cuda:0", "--moe-residency-maintenance", "dynamic"}), "");
+    const auto log = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("without an --expert-tier no expert can move; --moe-residency-maintenance dynamic is off"), std::string::npos) << log;
     EXPECT_EQ(tiers("cuda:0", "cpu:0;expert_compute=tensor-sharded", still), caps.sharded_routed_experts_message);
     EXPECT_EQ(tiers("cuda:0,cuda:1", "cpu:0", still), "");
     EXPECT_EQ(verdict({"--expert-tier", "cards=cuda:0,cuda:1;priority=0", "--moe-residency-maintenance", "off"}), "");

@@ -759,6 +759,11 @@ namespace llaminar2
     {
         const std::string encoder = "DeepSeek-V4.1 encoder";
         auto conversation = openAIConversation(messages, encoder, "reasoning_content", /*tool_parts=*/true);
+        for (std::size_t i = 0; i < messages.size(); ++i)
+        {
+            if (!messages[i].content_tool_tags.empty()) conversation[i][deepseek41::kContentToolTags] = messages[i].content_tool_tags;
+            if (!messages[i].reasoning_tool_tags.empty()) conversation[i][deepseek41::kReasoningToolTags] = messages[i].reasoning_tool_tags;
+        }
         if (const auto tools = requestTools(options, encoder); !tools.is_null())
             deepseek41::attachRequestTools(conversation, tools);
         return deepseek41::encodeChatMessages(

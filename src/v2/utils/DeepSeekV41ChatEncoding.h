@@ -51,14 +51,25 @@ namespace llaminar2::deepseek41
     void attachRequestTools(nlohmann::ordered_json &messages, const nlohmann::ordered_json &tools);
 
     /**
+     * @brief The name of a tool in the prompt: "name", or "space::name" when the tool has a namespace.
+     * @param tool A tool definition, or a tool_choice that names one; both hold "function", and "namespace" beside or inside it.
+     * @throws std::invalid_argument For a name or a namespace that the prompt cannot carry.
+     */
+    std::string qualifiedToolName(const nlohmann::ordered_json &tool);
+
+    /// Keys of an assistant message that name the places of tool tags in its content and its reasoning which the model wrote as tokens. Only the
+    /// server sets them, when it shows the model a rejected answer. A client message never carries them, because its members are copied by name.
+    inline constexpr const char *kContentToolTags = "content_tool_tags", *kReasoningToolTags = "reasoning_tool_tags";
+
+    /**
      * @brief Encode an OpenAI conversation.
      * @param messages Array of messages with "role" (system, its newer name developer, user, assistant, tool, latest_reminder),
      *        "content" (text, null or text parts), "reasoning_content", "tool_calls", "tool_call_id" and, for a system
-     *        message, "tools".
+     *        message, "tools"; also kContentToolTags and kReasoningToolTags.
      * @param policy Resolved mode and effort.
      * @param add_generation_prompt Open the answer behind a final user or later system message.
-     * @throws std::invalid_argument For input that the official encoder rejects, for integers beyond 64 bits, and for a function name or an
-     *         argument key that contains "\">", because no parser can read it back.
+     * @throws std::invalid_argument For input that the official encoder rejects, for integers beyond 64 bits, and for a function name, a namespace or
+     *         an argument key that contains "\">", because no parser can read it back.
      */
     RenderedPrompt encodeChatMessages(const nlohmann::ordered_json &messages, ChatPromptPolicy policy, bool add_generation_prompt = true);
 

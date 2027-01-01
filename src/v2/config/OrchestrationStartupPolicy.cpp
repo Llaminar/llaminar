@@ -15,6 +15,7 @@
 #include "models/GraphTypes.h"
 #include "models/ModelCapabilities.h"
 #include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include <algorithm>
 #include <cstdlib>
@@ -115,6 +116,7 @@ namespace llaminar2
             {
                 if (tiers) throw std::invalid_argument(std::string(caps.moving_routed_experts_message));
                 // Without a tier there is no other place for an expert, and the default of dynamic maintenance has nothing to do.
+                LOG_INFO("[" << model.architecture << "] without an --expert-tier no expert can move; --moe-residency-maintenance dynamic is off");
                 mode = MoERebalanceRuntimeMode::Off;
             }
         }

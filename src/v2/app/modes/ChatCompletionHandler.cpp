@@ -394,6 +394,11 @@ namespace llaminar2
                 return request.tools;
 
             json selected = json::array();
+            if (request.tool_choice.tool)
+            {
+                selected.push_back(request.tools.at(*request.tool_choice.tool));
+                return selected;
+            }
             for (const auto &tool : request.tools)
             {
                 if (tool["function"]["name"].get<std::string>() ==
@@ -422,6 +427,8 @@ namespace llaminar2
                     ? request.tools_ordered : nlohmann::ordered_json::parse(request.tools.dump());
             if (request.tool_choice.mode != ToolChoiceMode::SpecificFunction)
                 return tools.dump();
+            if (request.tool_choice.tool)
+                return nlohmann::ordered_json::array({tools.at(*request.tool_choice.tool)}).dump();
             for (const auto &tool : tools)
                 if (tool["function"]["name"].get<std::string>() == request.tool_choice.function_name)
                     return nlohmann::ordered_json::array({tool}).dump();
@@ -528,6 +535,51 @@ namespace llaminar2
                         .tool_tag = tools ? std::optional(token(deepseek41::kDsmlToken)) : std::nullopt};
             }
         };
+
+        /** @brief What the model wrote in one attempt, and where it wrote the token of a tool tag. */
+        struct WrittenAnswer
+        {
+            std::string reasoning, content;
+            std::vector<std::size_t> reasoning_tags, content_tags; ///< Empty for a model without AnswerTokens::tool_tag.
+
+            /** @brief Name the end of a text as the place of a tag token, which comes next. */
+            void markToolTag(bool in_reasoning)
+            {
+                if (in_reasoning) reasoning_tags.push_back(reasoning.size());
+                else content_tags.push_back(content.size());
+            }
+            /** @return The message that shows the model its own answer, token for token. */
+            ChatMessage message() const
+            {
+                ChatMessage message{"assistant", content};
+                message.reasoning_content = reasoning;
+                message.content_tool_tags = content_tags;
+                message.reasoning_tool_tags = reasoning_tags;
+                return message;
+            }
+            /** @return The mistake of an answer that is over after its reasoning and has tool tags in it. Nothing in the reasoning is a call. */
+            std::optional<MalformedToolCallDiagnostic> callInReasoning() const
+            {
+                if (content.find_first_not_of(" \t\r\n") != std::string::npos) return std::nullopt;
+                for (const auto tag : reasoning_tags)
+                {
+                    const auto before = std::string_view(reasoning).substr(0, tag);
+                    if (before.ends_with("<") || before.ends_with("</"))
+                        return MalformedToolCallDiagnostic{reasoning.substr(tag), {}, "the tool calls stand inside the reasoning, where nothing runs. Write '" +
+                            std::string(deepseek41::kThinkEnd) + "' first, then a blank line and the calls"};
+                }
+                return std::nullopt;
+            }
+        };
+
+        /** @brief Log what is returned as text although the model meant a call, or wrote it around its calls. The text itself is not logged. */
+        void logRejectedToolCalls(const char *path, const std::vector<MalformedToolCallDiagnostic> &rejected, std::size_t calls)
+        {
+            for (const auto &part : rejected)
+                LOG_WARN("[" << path << "] " << part.raw_block.size() << " bytes of the answer"
+                         << (part.tool_name.empty() ? std::string{} : ", a call of '" + part.tool_name + "',")
+                         << " returned as text beside " << calls << " tool call(s): " << part.error);
+        }
 
         /** @brief Whether this request may turn native markers into executable calls. */
         bool toolCallParsingEnabled(const ChatCompletionRequest &request)
@@ -784,17 +836,23 @@ namespace llaminar2
     // Request parsing (static — no instance state needed)
     // =========================================================================
 
-    ReasoningEffortValues ChatCompletionHandler::reasoningEffortValues() const
+    RequestDialect ChatCompletionHandler::requestDialect() const
     {
         return tokenizer_.hasChatTemplate() && tokenizer_.getChatTemplate().type() == ChatTemplateType::DEEPSEEK_V41
-            ? ReasoningEffortValues::NamesOrNumber : ReasoningEffortValues::Names;
+            ? RequestDialect::DeepSeekV41 : RequestDialect::Common;
     }
 
     std::optional<ChatCompletionRequest> ChatCompletionHandler::parseRequest(
         const std::string &json_body,
         ChatCompletionResponse &error_out,
-        ReasoningEffortValues efforts)
+        RequestDialect dialect)
     {
+        const bool v41 = dialect == RequestDialect::DeepSeekV41;
+        const auto refuse = [&](const std::string &message, const char *parameter) {
+            error_out.http_status = 400;
+            error_out.json_body = dumpJsonForHttp({{"error", {{"message", message}, {"type", "invalid_request_error"}, {"param", parameter}}}});
+            return std::nullopt;
+        };
         json body;
         // Key order is visible prompt text (tool schemas, tool-call
         // arguments); keep an order-preserving view for everything rendered.
@@ -942,6 +1000,21 @@ namespace llaminar2
         // context window (max_seq_len - prompt_tokens) after prefill sizing is known.
         if (body.contains("max_tokens"))
             request.max_tokens = body["max_tokens"].get<int>();
+        if (v41)
+        {
+            if (const auto limit = body.find("max_completion_tokens"); limit != body.end() && !limit->is_null())
+            {
+                if (!limit->is_number_integer() || (body.contains("max_tokens") && *limit != body["max_tokens"]))
+                    return refuse("max_completion_tokens must be an integer and agree with max_tokens, its older name", "max_completion_tokens");
+                request.max_tokens = limit->get<int>();
+            }
+            // Without these the client would get another answer than it asked for, and would not know.
+            if (const auto stop = body.find("stop"); stop != body.end() && !stop->is_null() && !(stop->is_array() && stop->empty()))
+                return refuse("stop sequences are not implemented for this model", "stop");
+            if (const auto format = body.find("response_format");
+                format != body.end() && !format->is_null() && !(format->is_object() && format->contains("type") && (*format)["type"] == "text"))
+                return refuse("response_format is not implemented for this model; only {\"type\": \"text\"} is accepted", "response_format");
+        }
 
         // Streaming and thinking control
         if (body.contains("stream"))
@@ -1017,8 +1090,7 @@ namespace llaminar2
             if (!effort) continue;
             static const std::array<const char *, 7> kEfforts = {"none", "minimal", "low", "medium", "high",
                                                                   "xhigh", "max"};
-            const bool numbers = efforts == ReasoningEffortValues::NamesOrNumber;
-            const bool number = numbers && effort->is_number_integer() && *effort >= 1 && *effort <= 100;
+            const bool number = v41 && effort->is_number_integer() && *effort >= 1 && *effort <= 100;
             const std::string chosen = number ? effort->dump() : effort->is_string() ? effort->get<std::string>() : std::string{};
             const bool known = number ||
                 std::any_of(kEfforts.begin(), kEfforts.end(),
@@ -1028,7 +1100,7 @@ namespace llaminar2
                 error_out.http_status = 400;
                 error_out.json_body = dumpJsonForHttp({{"error", {
                     {"message", std::string("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max ") +
-                                (numbers ? "or an integer from 1 to 100 " : "") +
+                                (v41 ? "or an integer from 1 to 100 " : "") +
                                 "and agree with chat_template_kwargs.reasoning_effort"},
                     {"type", "invalid_request_error"}, {"param", "reasoning_effort"}}}});
                 return std::nullopt;
@@ -1309,7 +1381,36 @@ namespace llaminar2
                 {"type", "invalid_request_error"}}}});
             return std::nullopt;
         }
-        if (request.tool_choice.mode == ToolChoiceMode::SpecificFunction)
+        if (request.tool_choice.mode == ToolChoiceMode::SpecificFunction && v41)
+        {
+            std::string wanted;
+            std::vector<std::string> names;
+            try
+            {
+                wanted = deepseek41::qualifiedToolName(ordered_body["tool_choice"]);
+                for (const auto &tool : request.tools_ordered) names.push_back(deepseek41::qualifiedToolName(tool));
+            }
+            catch (const std::invalid_argument &error) { return refuse(error.what(), "tool_choice"); }
+            const auto fitting = [&](const auto &fits) {
+                std::vector<std::size_t> places;
+                for (std::size_t i = 0; i < names.size(); ++i)
+                    if (fits(names[i])) places.push_back(i);
+                return places;
+            };
+            // A tool without a namespace is named exactly by its bare name, also beside others with that name.
+            auto places = fitting([&](const std::string &name) { return name == wanted; });
+            if (places.empty()) places = fitting([&](const std::string &name) { return name.ends_with("::" + wanted); });
+            if (places.empty()) return refuse("tool_choice names '" + wanted + "', a function absent from tools", "tool_choice");
+            if (places.size() > 1)
+            {
+                std::string all;
+                for (const auto place : places) all += (all.empty() ? "" : ", ") + names[place];
+                return refuse("tool_choice '" + wanted + "' fits several tools: " + all + ". Name one with its namespace", "tool_choice");
+            }
+            request.tool_choice.tool = places.front();
+            request.tool_choice.function_name = names[places.front()];
+        }
+        else if (request.tool_choice.mode == ToolChoiceMode::SpecificFunction)
         {
             const bool found = std::any_of(
                 request.tools.begin(), request.tools.end(),
@@ -1893,8 +1994,9 @@ namespace llaminar2
             }
         }
 
-        std::string content;
-        std::string reasoning_content;
+        WrittenAnswer written;
+        std::string &content = written.content, &reasoning_content = written.reasoning;
+        const bool one_call = answer_tokens.tool_tag && !request.parallel_tool_calls;
         // Allocate only for an explicitly requested terminal observation. The
         // runner already publishes these IDs for ordinary text output; keeping
         // them requires no extra device transfer or speculative-state access.
@@ -1915,8 +2017,7 @@ namespace llaminar2
         {
             const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
 
-            content.clear();
-            reasoning_content.clear();
+            written = {};
             attempt_completion_tokens = 0;
             finish_reason = "length";
 
@@ -1924,9 +2025,9 @@ namespace llaminar2
                 thinking_end_tag,
                 tools_enabled ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
                 thinking_start_tag);
-            // Places of the tool-tag token in content, which receives every byte of such a model at once.
-            std::optional<std::vector<size_t>> tag_tokens;
-            if (answer_tokens.tool_tag) tag_tokens.emplace();
+            // Without parallel calls the answer ends with its first call, as in a stream.
+            std::optional<StreamingToolCallSplitter> first_call;
+            if (one_call) first_call.emplace(tool_format, admitted_tools, ToolTagRecognition::Token);
             const auto append_output = [&](const StreamingThinkSplitter::SplitResult &part)
             {
                 (part.field == "reasoning_content" ? reasoning_content : content) += part.text;
@@ -2078,12 +2179,25 @@ namespace llaminar2
 
                     attempt_completion_tokens++;
                     total_completion_tokens++;
-                    if (next_token == answer_tokens.tool_tag && !splitter.inThinking())
-                        tag_tokens->push_back(content.size());
+                    // Such a model gets every byte of its text at once, so the token begins where the text ends now.
+                    const bool tool_tag = next_token == answer_tokens.tool_tag;
+                    if (tool_tag)
+                        written.markToolTag(splitter.inThinking());
                     if (next_token == answer_tokens.reasoning_close && splitter.inThinking())
                         splitter.closeReasoning();
                     else
-                        append_output(splitter.process(token_text));
+                    {
+                        const auto part = splitter.process(token_text);
+                        append_output(part);
+                        if (first_call && part.field == "content" &&
+                            std::ranges::any_of(tool_tag ? first_call->processTagToken(part.text) : first_call->process(part.text),
+                                [](const auto &event) { return event.kind == ToolCallStreamEvent::Kind::ToolCall; }))
+                        {
+                            finish_reason = "stop";
+                            stop_generation = true;
+                            break;
+                        }
+                    }
                     if (thinking_budget_active && !thinking_end_tag.empty() &&
                         !splitter.inThinking())
                     {
@@ -2114,8 +2228,11 @@ namespace llaminar2
             has_tool_calls = false;
             if (tools_enabled)
             {
-                tool_result = parseToolCalls(content, tool_format, admitted_tools, tag_tokens);
+                tool_result = parseToolCalls(content, tool_format, admitted_tools,
+                    answer_tokens.tool_tag ? std::optional(written.content_tags) : std::nullopt);
                 has_tool_calls = tool_result.hasToolCalls();
+                if (auto mistake = has_tool_calls ? std::nullopt : written.callInReasoning())
+                    tool_result.malformed_tool_calls.push_back(std::move(*mistake));
                 if (has_tool_calls)
                 {
                     content = tool_result.content;
@@ -2133,7 +2250,8 @@ namespace llaminar2
                          << ", error: " << tool_result.malformed_tool_calls.front().error
                          << "); feeding error back to model for self-repair");
                 const auto prior_summary = lane->requestRuntimeSummary();
-                active_request.messages.push_back(ChatMessage{"assistant", content});
+                active_request.messages.push_back(
+                    answer_tokens.tool_tag ? written.message() : ChatMessage{"assistant", content});
                 active_request.messages.push_back(ChatMessage{
                     "user", buildToolCallRepairUserMessage(tool_result.malformed_tool_calls)});
                 ChatCompletionResponse retry_error;
@@ -2155,6 +2273,7 @@ namespace llaminar2
             }
             break;
         }
+        logRejectedToolCalls("ChatCompletion", tool_result.malformed_tool_calls, tool_result.tool_calls.size());
 
         observation.decodeFinished();
         lane->flushStageTimeline();
@@ -2421,6 +2540,7 @@ namespace llaminar2
         const std::string streamed_tool_step_marker = generateToolCallStepMarker();
         size_t streamed_tool_step_ordinal = 0;
         bool emitted_tool_call = false;
+        const bool one_call = answer_tokens.tool_tag && !request.parallel_tool_calls;
         bool client_connected = true;
         std::optional<RequestRuntimeSummary> cached_runtime_summary;
 
@@ -2443,6 +2563,7 @@ namespace llaminar2
             int attempt_completion_tokens = 0;
             finish_reason = "length";
             std::string attempt_streamed_content;
+            WrittenAnswer written; ///< Kept only for a model whose rejected answer is shown with its tokens.
             std::string held_malformed_content;
             std::vector<MalformedToolCallDiagnostic> malformed_diagnostics;
             const bool can_hold_malformed =
@@ -2474,15 +2595,14 @@ namespace llaminar2
                     {
                         if (event.content.empty())
                             continue;
-                        if (can_hold_malformed && !emitted_tool_call &&
-                            (event.malformed_tool_call.has_value() ||
-                             !malformed_diagnostics.empty()))
+                        if (event.malformed_tool_call)
                         {
-                            if (event.malformed_tool_call)
-                            {
-                                malformed_diagnostics.push_back(
-                                    std::move(*event.malformed_tool_call));
-                            }
+                            malformed_diagnostics.push_back(
+                                std::move(*event.malformed_tool_call));
+                        }
+                        if (can_hold_malformed && !emitted_tool_call &&
+                            !malformed_diagnostics.empty())
+                        {
                             held_malformed_content += event.content;
                             continue;
                         }
@@ -2518,6 +2638,12 @@ namespace llaminar2
             {
                 if (part.text.empty())
                     return true;
+                if (answer_tokens.tool_tag)
+                {
+                    const bool in_reasoning = part.field == "reasoning_content";
+                    if (tool_tag) written.markToolTag(in_reasoning);
+                    (in_reasoning ? written.reasoning : written.content) += part.text;
+                }
                 if (part.field == "reasoning_content")
                 {
                     if (!emit_chunk({{"reasoning_content", std::move(part.text)}}, nullptr))
@@ -2748,6 +2874,11 @@ namespace llaminar2
                             break;
                         }
                     }
+                    if (one_call && emitted_tool_call)
+                    {
+                        stop_generation = true;
+                        break;
+                    }
                 }
                 if (step_context_limit && !stop_generation)
                 {
@@ -2774,6 +2905,8 @@ namespace llaminar2
 
             if (has_tools && client_connected)
                 emit_tool_events(tool_splitter.flush());
+            if (auto mistake = emitted_tool_call ? std::nullopt : written.callInReasoning())
+                malformed_diagnostics.push_back(std::move(*mistake));
 
             if (can_hold_malformed && client_connected && !emitted_tool_call &&
                 !malformed_diagnostics.empty() && finish_reason == "stop")
@@ -2786,7 +2919,7 @@ namespace llaminar2
                 const std::string failed_assistant_output =
                     attempt_streamed_content + held_malformed_content;
                 active_request.messages.push_back(
-                    ChatMessage{"assistant", failed_assistant_output});
+                    answer_tokens.tool_tag ? written.message() : ChatMessage{"assistant", failed_assistant_output});
                 active_request.messages.push_back(ChatMessage{
                     "user", buildToolCallRepairUserMessage(malformed_diagnostics)});
                 ChatCompletionResponse retry_error;
@@ -2809,6 +2942,7 @@ namespace llaminar2
 
             if (client_connected)
                 flush_held_malformed();
+            logRejectedToolCalls("ChatCompletion/stream", malformed_diagnostics, streamed_tool_call_index);
             break;
         }
 
@@ -2897,7 +3031,7 @@ namespace llaminar2
     try
     {
         ChatCompletionResponse error;
-        auto request = parseRequest(json_body, error, reasoningEffortValues());
+        auto request = parseRequest(json_body, error, requestDialect());
         if (!request)
             return error;
 

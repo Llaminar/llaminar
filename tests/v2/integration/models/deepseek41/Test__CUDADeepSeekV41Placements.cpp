@@ -489,6 +489,60 @@ TEST_P(CUDADeepSeekV41RouteObservation, ExportsEveryRouteOnce)
         for (std::size_t e = 0; e < kExperts; ++e)
             EXPECT_EQ(prior.domains[0].layer_expert_scores[layer * kExperts + e], static_cast<double>(counted[0][layer][e] + counted[1][layer][e])) << "layer " << layer << ", expert " << e;
 }
+/** @brief A request that the client gives up halfway counts the rows that were computed, and every export holds each route once, however many there are. */
+TEST_P(CUDADeepSeekV41RouteObservation, StoppedRequestsAndRepeatedExportsCountOnce)
+{
+    const auto &placement = GetParam();
+    ASSERT_EQ(world(MPI_Comm_size), placement.ranks);
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    const auto file = priorFile(placement) + "-twice";
+    if (world(MPI_Comm_rank) == 0) std::filesystem::remove(file);
+    auto arguments = observing(placement);
+    arguments[3] = file;
+    arguments.insert(arguments.end(), {"--moe-routing-prior-export-interval-seconds", "0.001"});
+    DeepSeekV41LaunchTrace trace(8, DeepSeekV41LaunchTrace::Keep::Routes);
+    auto runner = TestOrchestrationHelper::create(configOf(placement, "BF16", arguments));
+    ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
+    if (placement.ranks > 1) runner->setMPICoordinatedMode(true);
+    if (world(MPI_Comm_rank) != runner->coordinatedRootRank()) return runner->runMPIWorkerLoop();
+    (void)logits(*runner); // The trace does not know the first content of its buffers.
+    (void)OrchestrationRunnerResolvedAdmissionTestAccess::takeRoutes(*runner);
+    (void)trace.takeRoutes(0, kExperts);
+
+    std::vector<std::uint64_t> expected(8u * kExperts);
+    const auto request = [&](int prompt, int decoded) {
+        runner->clearCache();
+        ASSERT_TRUE(runner->prefill({kTokens, kTokens + prompt})) << runner->lastError();
+        for (int i = prompt; i < prompt + decoded; ++i) ASSERT_EQ(runner->forceDecodeToken(kTokens[i]).error, "");
+    };
+    const auto exported = [&] {
+        const auto chosen = trace.takeRoutes(0, kExperts);
+        for (const auto &phase : chosen)
+            for (std::size_t layer = 0; layer < 8; ++layer)
+                for (std::size_t e = 0; e < kExperts; ++e) expected[layer * kExperts + e] += phase[layer][e];
+        const auto prior = loadMoERoutedExpertRoutingPrior(file);
+        ASSERT_EQ(prior.domains.size(), 1u);
+        EXPECT_EQ(prior.domains[0].layer_expert_scores, std::vector<double>(expected.begin(), expected.end()));
+    };
+    const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(2)); };
+    EXPECT_FALSE(runner->maybeExportRoutingPriorOnIdle()) << "the first call starts the clock";
+    request(21, 3); // the last token waits for a step that nobody asks for
+    wait();
+    ASSERT_TRUE(runner->maybeExportRoutingPriorOnIdle());
+    exported();
+    wait();
+    EXPECT_FALSE(runner->maybeExportRoutingPriorOnIdle()) << "nothing new was counted";
+    request(45, 1);
+    request(8, 9);
+    wait();
+    ASSERT_TRUE(runner->maybeExportRoutingPriorOnIdle());
+    exported();
+    EXPECT_EQ(std::accumulate(expected.begin(), expected.begin() + kExperts, std::uint64_t{0}), 2u * (21 + 2 + 45 + 0 + 8 + 8)) << "two routes per computed row in layer 0";
+    runner->shutdown();
+    exported();
+}
 TEST_P(CUDADeepSeekV41RouteObservation, ItsPriorPlacesTheMostUsedExperts)
 {
     const auto &placement = GetParam();

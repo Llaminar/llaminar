@@ -250,7 +250,8 @@ namespace llaminar2
         const std::size_t spare = ranks * kUnplannedHostBytesPerRank;
         if (limit != Limit::Bytes || (planned <= bytes && spare <= bytes - planned)) return {};
         return "The ranks of this host plan " + std::to_string(planned) + " bytes of host memory and need " + std::to_string(spare) +
-               " beyond the plan, and their memory control group still allows " + std::to_string(bytes);
+               " beyond the plan, and the memory control group of this rank still allows " + std::to_string(bytes) +
+               ". The check takes all " + std::to_string(ranks) + " ranks of the host for members of this one group; ranks with limits of their own are refused here although they may fit";
     }
 
     MemoryGroupAvailability parseMemoryGroupAvailability(
