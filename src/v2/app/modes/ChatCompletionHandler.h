@@ -218,10 +218,13 @@ namespace llaminar2
          *        (e.g. Mistral V15 "[THINK]"). When non-empty, reasoning starts
          *        only if the response begins with @p start_tag; otherwise output
          *        goes directly to content without buffering into reasoning.
+         * @param verbatim_openers Markers in the answer behind which no closing marker is
+         *        structure: a tool argument may hold "</think>" as text (DeepSeek-V4.1).
          */
         explicit StreamingThinkSplitter(const std::string &end_tag,
                                         std::vector<std::string> reasoning_exits = {},
-                                        std::string start_tag = {});
+                                        std::string start_tag = {},
+                                        std::vector<std::string> verbatim_openers = {});
 
         /// Construct a no-op splitter (no thinking support)
         StreamingThinkSplitter();
@@ -251,6 +254,7 @@ namespace llaminar2
             Reasoning,      ///< Before the first complete close marker.
             AwaitingAnswer, ///< Closed reasoning, but no visible answer yet.
             Content,        ///< Answer text has begun (or reasoning is disabled).
+            Verbatim,       ///< A verbatim opener has passed; every byte is answer text.
         };
 
         /**
@@ -263,6 +267,7 @@ namespace llaminar2
         std::string start_tag_;
         std::string end_tag_;
         std::vector<std::string> reasoning_exits_; ///< Content-opening markers accepted while reasoning.
+        std::vector<std::string> verbatim_openers_; ///< Answer markers behind which nothing is structure.
         Phase phase_{Phase::Reasoning}; ///< Single authority for output transitions.
         std::string buffer_;     ///< Buffer for partial end-tag matches
     };

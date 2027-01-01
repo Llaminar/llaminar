@@ -177,11 +177,27 @@ row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and th
 All NativeQuantised and floating encodings go through the general program. On SM90, exact FP8 planes need a
 **32x32** scale grid. V4's 128x128 packer refuses this file at load, and must not be relaxed to a lossy one.
 
+## Chat and tool calls
+
+Authority: `encoding/encoding.py` of the model repository. Golden texts: `scripts/deepseek41/make_chat_encoding_golden.py`.
+
+- **Prompts come from a native encoder** (`DeepSeekV41ChatEncoding.h`), not from the template inside the GGUF. That template differs from the
+  official encoder: 100.0 becomes 100 in schemas and arguments, text parts are joined by one line break instead of a blank line, and tool
+  arguments that are no JSON object make it fail. The encoder also tells the tokenizer which control tokens it wrote, so `</think>` or
+  `<｜DSML｜` in a file or a tool result stays text. 64 golden prompts have the official bytes and, with the real vocabulary, the official token IDs.
+- **Tool calls** are read by the DSML state machine of V4 with another dialect: tag names begin with a space, the section is `<｜DSML｜ calls>`, and the
+  grammar is as strict as the official parser. A section opens behind a blank line or at the start of the answer only. A rejected call
+  goes back to the model with the error, at most twice, before the client sees anything.
+- `reasoning_effort` takes the OpenAI names or a number from 1 to 100. `minimal` and `low` mean 50, `medium`, `high` and `xhigh` 75, `max` 100, `none` turns
+  thinking off.
+- `developer` counts as `system`, its older name. Tools may have a `namespace`; the response then carries it beside `function`.
+- Not implemented: images, `task` tokens, `response_format`, a thinking budget.
+
 ## Reuse
 
 | Shared as is | New |
 |---|---|
-| ExpertOverlay, tickets, residency, peer sums, grid visits, admission, MXFP4, chat tokenizer class | config, schema, graph, banks and records, four pre kinds, single-pass HC order, candidate selection, Engram stage, bounded suffix, 32x32 planes, and the CUDA kernels with their HC, projection, router, expert and Wo tiles |
+| ExpertOverlay, tickets, residency, peer sums, grid visits, admission, MXFP4, tokenizer class, DSML state machine, chat server | chat encoder, config, schema, graph, banks and records, four pre kinds, single-pass HC order, candidate selection, Engram stage, bounded suffix, 32x32 planes, and the CUDA kernels with their HC, projection, router, expert and Wo tiles |
 
 `deepseek41` gets its own `src/v2/models/deepseek41/`, with no inheritance from `DeepSeekV4Graph`, and its own CUDA kernels in
 `src/v2/kernels/cuda/deepseek41/`. V4's tiles fix H = 4096, F = 1024 and E = 256 as constants; they stay as they are and are not

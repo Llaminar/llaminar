@@ -11400,6 +11400,20 @@ add_v2_test(V2_Integration_DeepSeekV41ChatProtocol
     LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV41;ChatTemplate;ToolCalling;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41ChatProtocol)
+add_executable(v2_test_deepseek41_chat_server unit/app/modes/Test__DeepSeekV41ChatServer.cpp "${DSV41_CHAT_GOLDEN_HEADER}")
+target_include_directories(v2_test_deepseek41_chat_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+    "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+target_link_libraries(v2_test_deepseek41_chat_server llaminar2_core GTest::gtest GTest::gtest_main GTest::gmock)
+add_v2_test(V2_Unit_DeepSeekV41ChatServer
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_chat_server>
+    LABELS "V2;Unit;DeepSeekV41;Server;ChatCompletion;ToolCalling"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_DeepSeekV41ChatServer
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_chat_server>
+    LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV41;Reasoning;ToolCalling;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41ChatServer)
 add_v2_test(V2_Integration_DeepSeekV4ToolSectionInsideReasoning
     COMMAND $<TARGET_FILE:v2_test_chat_completion_handler>
         --gtest_filter=Test__ChatCompletionHandler.DeepSeekV4ToolSectionInsideReasoningIsExecutable

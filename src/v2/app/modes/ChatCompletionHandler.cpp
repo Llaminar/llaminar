@@ -537,10 +537,12 @@ namespace llaminar2
 
     StreamingThinkSplitter::StreamingThinkSplitter(const std::string &end_tag,
                                                    std::vector<std::string> reasoning_exits,
-                                                   std::string start_tag)
+                                                   std::string start_tag,
+                                                   std::vector<std::string> verbatim_openers)
         : start_tag_(std::move(start_tag)),
           end_tag_(end_tag),
           reasoning_exits_(std::move(reasoning_exits)),
+          verbatim_openers_(std::move(verbatim_openers)),
           phase_(end_tag.empty() ? Phase::Content : (start_tag_.empty() ? Phase::Reasoning : Phase::PreThink))
     {
     }
@@ -626,12 +628,24 @@ namespace llaminar2
         size_t cursor = 0;
         while (cursor < buffer_.size())
         {
+            if (phase_ == Phase::Verbatim)
+            {
+                content.append(buffer_, cursor);
+                cursor = buffer_.size();
+                break;
+            }
             if (phase_ == Phase::AwaitingAnswer)
             {
                 const size_t first = buffer_.find_first_not_of(" \t\n\r", cursor);
                 cursor = first == std::string::npos ? buffer_.size() : first;
             }
             const size_t marker = buffer_.find(end_tag_, cursor);
+            if (std::any_of(verbatim_openers_.begin(), verbatim_openers_.end(),
+                            [&](const auto &opener) { return buffer_.find(opener, cursor) < marker; }))
+            {
+                phase_ = Phase::Verbatim;
+                continue;
+            }
             if (marker != std::string::npos)
             {
                 if (marker > cursor)
@@ -645,8 +659,11 @@ namespace llaminar2
 
             // Retain only a possible delimiter prefix across tokenizer pieces.
             // End-of-input flush preserves an incomplete literal fragment.
-            const size_t held = terminal ? 0u : std::min(
-                buffer_.size() - cursor, partialMarkerSuffixLength(buffer_, end_tag_));
+            size_t held = terminal ? 0u : partialMarkerSuffixLength(buffer_, end_tag_);
+            if (!terminal)
+                for (const auto &opener : verbatim_openers_)
+                    held = std::max(held, partialMarkerSuffixLength(buffer_, opener));
+            held = std::min(held, buffer_.size() - cursor);
             const size_t end = buffer_.size() - held;
             if (end > cursor)
             {
@@ -1871,7 +1888,8 @@ namespace llaminar2
             StreamingThinkSplitter splitter(
                 thinking_end_tag,
                 tools_enabled ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
-                thinking_start_tag);
+                thinking_start_tag,
+                tools_enabled ? toolSectionVerbatimOpeners(tool_format) : std::vector<std::string>{});
             const auto append_output = [&](const StreamingThinkSplitter::SplitResult &part)
             {
                 (part.field == "reasoning_content" ? reasoning_content : content) += part.text;
@@ -2373,7 +2391,8 @@ namespace llaminar2
                 splitter = StreamingThinkSplitter(
                     thinking_end_tag,
                     has_tools ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
-                    thinking_start_tag);
+                    thinking_start_tag,
+                    has_tools ? toolSectionVerbatimOpeners(tool_format) : std::vector<std::string>{});
             }
             StreamingToolCallSplitter tool_splitter(tool_format, admitted_tools);
             StreamingUtf8Text utf8_text;
@@ -2435,17 +2454,11 @@ namespace llaminar2
                     {
                         if (!flush_held_malformed())
                             return false;
-                        const auto &call = event.tool_call;
-                        const std::string call_id = call.id_from_model
-                            ? call.id
-                            : makeStepScopedToolCallId(streamed_tool_step_marker, ++streamed_tool_step_ordinal);
-                        json call_delta = {
-                            {"index", static_cast<int>(streamed_tool_call_index++)},
-                            {"id", call_id},
-                            {"type", "function"},
-                            {"function", {
-                                {"name", call.name},
-                                {"arguments", call.arguments}}}};
+                        auto &call = event.tool_call;
+                        if (!call.id_from_model)
+                            call.id = makeStepScopedToolCallId(streamed_tool_step_marker, ++streamed_tool_step_ordinal);
+                        json call_delta = toolCallToJson(call);
+                        call_delta["index"] = static_cast<int>(streamed_tool_call_index++);
                         emitted_tool_call = true;
                         if (!emit_chunk({{"tool_calls", json::array({std::move(call_delta)})}}, nullptr))
                         {

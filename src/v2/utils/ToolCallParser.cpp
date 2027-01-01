@@ -1818,6 +1818,11 @@ namespace llaminar2
         return dialect ? dialect->reasoning_exits : std::vector<std::string>{};
     }
 
+    std::vector<std::string> toolSectionVerbatimOpeners(ToolCallFormat format)
+    {
+        return format == ToolCallFormat::DEEPSEEK_V41_DSML ? kDsmlV41.leading_openers : std::vector<std::string>{};
+    }
+
     std::string generateToolCallId()
     {
         static thread_local std::mt19937 gen{std::random_device{}()};

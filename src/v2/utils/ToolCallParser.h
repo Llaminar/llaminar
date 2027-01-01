@@ -168,6 +168,13 @@ namespace llaminar2
     std::vector<std::string> toolSectionReasoningExits(ToolCallFormat format);
 
     /**
+     * @brief Markers behind which an answer holds tool arguments, so that "</think>" in them is text.
+     * @param format Format selected by the admitted model schema.
+     * @return The section opener of DeepSeek-V4.1; empty for every other format, whose arguments lose such a marker.
+     */
+    std::vector<std::string> toolSectionVerbatimOpeners(ToolCallFormat format);
+
+    /**
      * @brief Generate a unique tool call ID (e.g., "call_abc123def456")
      */
     std::string generateToolCallId();
