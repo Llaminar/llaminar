@@ -1113,57 +1113,22 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         ASSERT_TRUE(transfer.endCapture());
         ASSERT_TRUE(transfer.instantiate());
         ASSERT_EQ(transfer.loweredLiveLaunchSiteCount(), 2u);
-        // A separate capture witnesses both actual submissions. Keep the
-        // production selectors, argument handles, protocol nodes and edges;
-        // never include these probes in the byte-equivalence graph above.
-        CUDAGraphCapture witness(s.stream, ordinal);
-        ASSERT_TRUE(witness.beginCapture());
+        EXPECT_EQ(countHandoverKernels(transfer.graph()), 4u) << "one control and one work node on each side";
+        // Separate captures witness both actual submissions. Keep the production
+        // selectors and argument handles; never include these probes in the
+        // byte-equivalence graph above.
+        CUDAGraphCapture sparseWitness(s.stream, ordinal), rootWitness(s.stream, ordinal);
+        ASSERT_TRUE(sparseWitness.beginCapture());
         ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&publish, ordinal, s.stream));
+        ASSERT_TRUE(sparseWitness.endCapture());
+        ASSERT_TRUE(rootWitness.beginCapture());
         ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
-        ASSERT_TRUE(witness.endCapture());
+        ASSERT_TRUE(rootWitness.endCapture());
         DeviceArray<unsigned> sparseShape(6), rootShape(6);
-        std::size_t n = 0;
-        requireCUDA(cudaGraphGetNodes(witness.graph(), nullptr, &n), "count witness nodes");
-        std::vector<cudaGraphNode_t> nodes(n);
-        requireCUDA(cudaGraphGetNodes(witness.graph(), nodes.data(), &n), "list witness nodes");
-        int resident = 0;
-        bool publisher = false;
-        for (const auto node : nodes)
-        {
-            cudaGraphNodeType type{};
-            requireCUDA(cudaGraphNodeGetType(node, &type), "witness node type");
-            if (type != cudaGraphNodeTypeGraph) continue;
-            cudaGraph_t chain{};
-            cudaGraphNode_t selector{}, leaf{};
-            requireCUDA(cudaGraphChildGraphNodeGetGraph(node, &chain), "witness chain");
-            n = 1;
-            requireCUDA(cudaGraphGetRootNodes(chain, &selector, &n), "witness selector");
-            ASSERT_EQ(n, 1u);
-            requireCUDA(cudaGraphNodeGetDependentNodes(selector, &leaf, nullptr, &n), "witness leaf");
-            ASSERT_EQ(n, 1u);
-            cudaKernelNodeParams work{};
-            cudaKernelNodeAttrValue cooperative{};
-            requireCUDA(cudaGraphKernelNodeGetParams(leaf, &work), "witness work");
-            requireCUDA(cudaGraphKernelNodeGetAttribute(leaf, cudaKernelNodeAttributeCooperative, &cooperative), "witness role");
-            ASSERT_EQ(work.blockDim.x, 256u);
-            if (cooperative.cooperative)
-            {
-                ASSERT_EQ(resident, 0);
-                int occupancy = 0;
-                requireCUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, work.func, 256, work.sharedMemBytes), "return residency");
-                const int sms = cudaHardwareMetadata().at(ordinal).sm_count;
-                resident = occupancy * (sms > 4 ? sms - 2 : sms);
-            }
-            else { ASSERT_FALSE(publisher); publisher = true; }
-            void *args[]{cooperative.cooperative ? &rootShape.ptr : &sparseShape.ptr};
-            work.func = llaminar2::deepseek4::cuda::test_detail::submittedGridProbeEntry();
-            work.kernelParams = args;
-            work.sharedMemBytes = 0;
-            requireCUDA(cudaGraphKernelNodeSetParams(leaf, &work), "install shape witness");
-        }
-        ASSERT_TRUE(publisher);
-        ASSERT_GT(resident, 0);
-        ASSERT_TRUE(witness.instantiate());
+        const unsigned sparseResident = std::min(256u, installHandoverGridProbe(sparseWitness.graph(), ordinal, sparseShape.ptr));
+        const unsigned resident = installHandoverGridProbe(rootWitness.graph(), ordinal, rootShape.ptr);
+        ASSERT_TRUE(sparseWitness.instantiate());
+        ASSERT_TRUE(rootWitness.instantiate());
         const auto placement = h_parts;
         const std::vector<float> dirty(h_peer_fp32.size(), -142.f);
         std::uint64_t epoch = 2;
@@ -1216,20 +1181,21 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0)
                 << "raw slot, external slot or inactive tail changed at active=" << active;
 
-            // The witness replaces the acquire/release leaf too. Restore the
-            // acknowledged epoch before allowing the next production replay.
+            // Without GPU-owned slots the sending control releases an epoch that no
+            // probe acknowledges. Restore the lane before the next production replay.
             const auto prior = d_peer_ctrl.downloadOne(s.stream);
             sparseShape.zero(s.stream);
             rootShape.zero(s.stream);
-            ASSERT_TRUE(witness.launch());
+            ASSERT_TRUE(sparseWitness.launch());
+            ASSERT_TRUE(rootWitness.launch());
             requireCUDA(cudaStreamSynchronize(s.stream), "cohort grid witness");
             const unsigned owned = std::count_if(h_parts.begin(), h_parts.begin() + active_slots, [](int id) { return id >= 0; });
             const auto shape = [](unsigned blocks) {
                 return blocks ? std::vector<unsigned>{blocks, 1, 1, 256, 1, 1} : std::vector<unsigned>(6);
             };
-            EXPECT_EQ(sparseShape.download(s.stream), shape(std::min(owned, 256u)));
+            EXPECT_EQ(sparseShape.download(s.stream), shape(std::min(owned, sparseResident)));
             const unsigned payloadTiles = owned * ((kH + 255u) / 256u);
-            EXPECT_EQ(rootShape.download(s.stream), shape(std::min(static_cast<unsigned>(resident), std::max(1u, payloadTiles))));
+            EXPECT_EQ(rootShape.download(s.stream), shape(std::min(resident, std::max(1u, payloadTiles))));
             d_peer_ctrl.uploadOne(prior, s.stream);
         }
 
@@ -1251,7 +1217,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             ASSERT_EQ(countCapturedKernelNodes(decode.graph), total_slots <= 32u ? 2u : 4u);
             std::size_t count = 0;
             requireCUDA(cudaGraphGetNodes(decode.graph, nullptr, &count), "count fixed nodes");
-            nodes.resize(count);
+            std::vector<cudaGraphNode_t> nodes(count);
             requireCUDA(cudaGraphGetNodes(decode.graph, nodes.data(), &count), "list fixed nodes");
             unsigned cooperatives = 0;
             for (auto node : nodes)
@@ -3289,6 +3255,101 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortInlineTicketReplay)
                 std::min(resident, std::max({1u, tiles, published})), 1, 1, 256, 1, 1}));
             for (auto *ticket : {completion.host, payload.host}) storeProtocolWord(ticket->consumed_sequence, epoch);
         }
+    }
+}
+
+/**
+ * @test The second GPU's hand-over is one control and one work node, and owes one epoch in every layer.
+ *
+ * The control must wait until the root has consumed the prior epoch. Batches without GPU-owned slots submit
+ * no payload, yet still release, or the root would wait forever. An aborted lane publishes nothing, carries
+ * the abort epoch on both ends, and the same capture works again after the lane was reset.
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortPeerEpochReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    ScopedCUDAStream s;
+    constexpr int kTopK = 6, M = 65;
+    constexpr std::size_t slots = std::size_t(M) * kTopK, width = 67;
+    DeviceArray<float> dSource(slots * width), dMapped(slots * width);
+    DeviceArray<std::int32_t> dOwners(slots), dLive(1);
+    DeviceArray<std::uint64_t> dTags(slots);
+    MappedRecord<MoENodeLocalRouteLaneControl> lane;
+    lane.host->producer_participant = 1;
+    lane.host->root_participant = 0;
+    lane.host->route_capacity = slots;
+    lane.host->d_model = width;
+    std::vector<float> source(slots * width);
+    for (std::size_t i = 0; i < source.size(); ++i) source[i] = 0.125f * static_cast<float>(1u + i % 13u);
+    dSource.upload(source, s.stream);
+    const MoENodeLocalRoutePublishLaunch publish{
+        .lane = {.control = lane.device, .slot_epochs = dTags.ptr, .route_payload = dMapped.ptr,
+            .mapped_route_payload = dMapped.ptr, .producer_participant = 1, .route_capacity = slots, .d_model = width},
+        .canonical_route_contributions = dSource.ptr,
+        .domain_assignment = {.participant_ids = dOwners.ptr, .capacity = slots}, .live_route_slots = slots,
+        .ownership = MoENodeLocalRouteOwnership::ContinuationCohort, .counted_rows = dLive.ptr, .counted_top_k = kTopK};
+    CUDAGraphCapture capture(s.stream, ordinal);
+    ASSERT_TRUE(capture.beginCapture());
+    ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&publish, ordinal, s.stream));
+    ASSERT_TRUE(capture.endCapture());
+    EXPECT_EQ(countHandoverKernels(capture.graph()), 2u) << "second GPU's hand-over of one prefill layer";
+    ASSERT_TRUE(capture.instantiate());
+
+    enum class Owner { Gpu, Mixed, Last, Cpu };
+    struct Step { const char *label; int live; Owner owner; bool aborted; };
+    std::uint64_t released = 0;
+    for (const auto &step : {Step{"full", M, Owner::Gpu, false}, Step{"one row", 1, Owner::Mixed, false},
+            Step{"empty", 0, Owner::Gpu, false}, Step{"CPU only", M, Owner::Cpu, false}, Step{"skewed", M, Owner::Last, false},
+            Step{"partial", 7, Owner::Mixed, false}, Step{"aborted", M, Owner::Gpu, true}, Step{"after reset", M, Owner::Mixed, false}})
+    {
+        SCOPED_TRACE(step.label);
+        const int active = step.live * kTopK;
+        const std::vector<float> dirty(slots * width, -142.f);
+        const std::vector<std::uint64_t> staleTags(slots, 0);
+        std::vector<std::int32_t> owners(slots, 1); // Stale owners beyond the live prefix must send nothing.
+        auto wire = dirty;
+        auto tags = staleTags;
+        for (int slot = 0; slot < active; ++slot)
+        {
+            const bool gpu = step.owner == Owner::Gpu || (step.owner == Owner::Mixed && slot % 3 != 2) ||
+                (step.owner == Owner::Last && slot + 1 == active);
+            owners[slot] = gpu ? slot & 1 : -1;
+            if (!gpu || step.aborted) continue;
+            tags[slot] = released + 1;
+            std::copy_n(source.begin() + slot * width, width, wire.begin() + slot * width);
+        }
+        dOwners.upload(owners, s.stream);
+        dMapped.upload(dirty, s.stream);
+        dTags.upload(staleTags, s.stream);
+        dLive.uploadOne(step.live, s.stream);
+        requireCUDA(cudaStreamSynchronize(s.stream), "inputs of one peer publication");
+        lane.host->state = static_cast<std::uint32_t>(
+            step.aborted ? MoENodeLocalRouteExchangeState::Aborted : MoENodeLocalRouteExchangeState::Ready);
+        lane.host->code = static_cast<std::uint32_t>(
+            step.aborted ? MoENodeLocalRouteExchangeCode::PeerAborted : MoENodeLocalRouteExchangeCode::Success);
+        storeProtocolWord(lane.host->produced_epoch, released);
+        // The root still reads the prior epoch: nothing may be overwritten before it lets go.
+        const bool waits = released && !step.aborted;
+        storeProtocolWord(lane.host->consumed_epoch, waits ? released - 1 : released);
+
+        ASSERT_TRUE(capture.launch());
+        if (waits)
+        {
+            EXPECT_EQ(cudaStreamQuery(s.stream), cudaErrorNotReady) << "the prior epoch is still in use";
+            EXPECT_EQ(loadProtocolWord(lane.host->produced_epoch), released);
+            storeProtocolWord(lane.host->consumed_epoch, released);
+        }
+        requireCUDA(cudaStreamSynchronize(s.stream), "peer publication");
+        if (step.aborted)
+        {
+            EXPECT_EQ(loadProtocolWord(lane.host->produced_epoch), kMoENodeLocalRouteExchangeAbortEpoch);
+            EXPECT_EQ(loadProtocolWord(lane.host->consumed_epoch), kMoENodeLocalRouteExchangeAbortEpoch);
+        }
+        else
+            EXPECT_EQ(loadProtocolWord(lane.host->produced_epoch), ++released);
+        EXPECT_EQ(dTags.download(s.stream), tags);
+        const auto actual = dMapped.download(s.stream);
+        ASSERT_EQ(std::memcmp(wire.data(), actual.data(), wire.size() * sizeof(float)), 0);
     }
 }
 #endif

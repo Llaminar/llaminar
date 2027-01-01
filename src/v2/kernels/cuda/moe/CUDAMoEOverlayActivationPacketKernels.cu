@@ -16,6 +16,7 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 
+#include <cooperative_groups.h>
 #include <cuda_runtime.h>
 
 #include "../../common/MoEOverlayActivationPacketDevice.inl"
@@ -65,22 +66,39 @@ namespace
     constexpr unsigned int kSparseRoutePayloadBlocks = 256u;
 
 #if CUDART_VERSION >= 13000
-    /** @brief Bound the sparse publisher by actual GPU-owned slots. A fully
-     * CPU-routed or empty chunk still owes the begin/end epoch handshake. */
-    __global__ void selectCohortPayload(cudaGraphDeviceNode_t node, llaminar2::MoENodeLocalRoutePublishLaunch launch)
+    /**
+     * @brief Acquire the lane, then bound the sparse publisher by actual GPU-owned slots.
+     * @param node Cooperative payload node, which also releases the epoch behind its last block.
+     * @param launch Immutable lane, source bank and ownership ledger.
+     * @param resident Largest payload grid that can be resident at once, at most kSparseRoutePayloadBlocks.
+     *
+     * The wait ends when the root consumes the previous layer's epoch. It depends on no work behind
+     * this node. A fully CPU-routed or empty chunk still owes the root one epoch, because the root waits
+     * for it in every layer: this block releases it and submits no payload. An aborted lane releases
+     * nothing, since both ends already carry the abort epoch.
+     */
+    __global__ void selectCohortPayload(cudaGraphDeviceNode_t node, llaminar2::MoENodeLocalRoutePublishLaunch launch,
+        unsigned resident)
     {
+        using namespace llaminar2::moe_node_local_route_device;
+        if (!__syncthreads_or(acquireRoutePublication(launch)))
+        {
+            if (!threadIdx.x && cudaGraphKernelNodeSetEnabled(node, false) != cudaSuccess) __trap();
+            return;
+        }
         const int rows = *launch.counted_rows;
         if (rows < 0 || static_cast<unsigned>(rows) > launch.live_route_slots / launch.counted_top_k) __trap();
         const auto slots = static_cast<unsigned>(rows) * launch.counted_top_k;
         unsigned blocks = 0;
-        for (std::size_t base = 0; base < slots && blocks < kSparseRoutePayloadBlocks; base += blockDim.x)
+        for (std::size_t base = 0; base < slots && blocks < resident; base += blockDim.x)
         {
             const auto slot = base + threadIdx.x;
             blocks += __syncthreads_count(slot < slots && launch.domain_assignment.participant_ids[slot] >= 0);
         }
+        if (!blocks) releaseRoutePublication(launch);
         if (!threadIdx.x)
         {
-            if (blocks && cudaGraphKernelNodeSetGridDim(node, dim3(min(blocks, kSparseRoutePayloadBlocks))) != cudaSuccess)
+            if (blocks && cudaGraphKernelNodeSetGridDim(node, dim3(min(blocks, resident))) != cudaSuccess)
                 __trap();
             if (cudaGraphKernelNodeSetEnabled(node, blocks != 0u) != cudaSuccess) __trap();
         }
@@ -90,8 +108,13 @@ namespace
      * index modulo grid width. A skewed ledger cannot leave a submitted CTA
      * empty. Warp zero streams the ledger once per CTA, retaining its cursor
      * between payloads. Each ballot has at most gridDim.x winners: the grid
-     * is either the complete count or the 256-block cap. Thus a CTA takes at
-     * most one winner per ballot without a separate compacted index buffer. */
+     * is either the complete count or the resident cap, which is never below
+     * one ballot. Thus a CTA takes at most one winner per ballot without a
+     * separate compacted index buffer.
+     *
+     * The grid barrier joins every payload row and slot tag before block zero's
+     * system fence and release. One fence therefore orders the whole epoch, as
+     * it did when a separate kernel released it behind this grid. */
     __global__ void publishCountedCohortPayload(llaminar2::MoENodeLocalRoutePublishLaunch launch)
     {
         __shared__ unsigned selected;
@@ -124,6 +147,30 @@ namespace
             __syncthreads();
             return selected;
         });
+        cooperative_groups::this_grid().sync();
+        if (!blockIdx.x)
+            llaminar2::moe_node_local_route_device::releaseRoutePublication(launch);
+    }
+
+    /**
+     * @brief Bound the counted payload grid by what one cooperative launch can keep resident.
+     * @param device_ordinal Selected CUDA device.
+     * @return At most kSparseRoutePayloadBlocks, or zero when the device cannot hold one ballot.
+     *
+     * Two processors stay free for controller and collective streams, as for every other
+     * persistent cooperative kernel. The occupancy query submits nothing and is legal during capture.
+     */
+    unsigned residentCohortPayloadBlocks(int device_ordinal)
+    {
+        const int processors = llaminar2::cudaHardwareMetadata().at(device_ordinal).sm_count;
+        int per_processor = 0;
+        if (processors <= 0 || cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor,
+                publishCountedCohortPayload, static_cast<int>(kThreads), 0u) != cudaSuccess || per_processor <= 0)
+            return 0u;
+        const auto resident = static_cast<unsigned>(processors > 4 ? processors - 2 : processors) *
+            static_cast<unsigned>(per_processor);
+        constexpr unsigned ballot = 32u;
+        return resident < ballot ? 0u : std::min(resident, kSparseRoutePayloadBlocks);
     }
 
     /**
@@ -726,12 +773,11 @@ extern "C" bool cudaMoEOverlayPublishNodeLocalCanonicalRoutes(
     if (launch->counted_rows)
     {
 #if CUDART_VERSION >= 13000
-        using namespace llaminar2::moe_node_local_route_device;
-        beginRoutePublishKernel<<<1u, 32u, 0u, cuda_stream>>>(*launch);
-        if (!launchAccepted()) return false;
+        auto resident = residentCohortPayloadBlocks(device_ordinal);
+        if (!resident) return false;
         auto args = *launch;
         cudaGraphDeviceNode_t handle{};
-        void *select_args[]{&handle, &args};
+        void *select_args[]{&handle, &args, &resident};
         void *payload_args[]{&args};
         cudaKernelNodeParams control{}, payload{};
         control.func = reinterpret_cast<void *>(selectCohortPayload);
@@ -742,9 +788,8 @@ extern "C" bool cudaMoEOverlayPublishNodeLocalCanonicalRoutes(
         payload.gridDim = dim3(1);
         payload.blockDim = dim3(kThreads);
         payload.kernelParams = payload_args;
-        if (llaminar2::appendCUDADeferredKernelLaunch(cuda_stream, control, 2u, payload) != cudaSuccess) return false;
-        finishRoutePublishKernel<<<1u, 32u, 0u, cuda_stream>>>(*launch);
-        return launchAccepted();
+        return llaminar2::appendCUDADeferredKernelLaunch(cuda_stream, control, std::size(select_args), payload,
+            llaminar2::CUDACapturedKernelGrid::Cooperative) == cudaSuccess;
 #else
         return false;
 #endif
