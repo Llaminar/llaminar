@@ -3,12 +3,15 @@
  * @brief Device-free contracts of the deepseek41 banks: offsets, scratch overlay, admission bytes and state owner.
  */
 #include "DeepSeekV41MetadataFixture.h"
+#include "execution/mtp/GenerationRequestSeeds.h"
+#include "memory/DeviceArgmaxArenaGeometry.h"
 #include "memory/GraphArenaStorageLayout.h"
 #include "models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "models/deepseek41/DeepSeekV41Config.h"
 #include "models/deepseek41/DeepSeekV41Schema.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
+#include "planning/WorkspaceMemoryEstimator.h"
 
 #include <gtest/gtest.h>
 
@@ -198,7 +201,27 @@ TEST(DeepSeekV41BufferLayout, AdmissionPricesTheDeclaredArena)
     ASSERT_NE(trunk, layout.entries().end());
     EXPECT_EQ(trunk->descriptor.sizeBytes(), std::size_t{rows} * 4 * 64 * sizeof(float));
     EXPECT_EQ(bytes + trunk->descriptor.sizeBytes() * 3 / 4, arenaExtensionBytes(tiny(), rows, context));
+    // A card is priced from the roots of its own program, for any number of rows.
+    for (const int chunk : {rows, 64 * rows})
+    {
+        geometry.resident_graph_rows = chunk;
+        std::size_t roots = 0;
+        for (const auto &entry : ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, DeviceId::cuda(0)).entries()) roots += entry.descriptor.sizeBytes();
+        EXPECT_EQ(ActivationMemoryEstimator::estimate(profile, geometry, DeviceId::cuda(0)),
+                  roots + GenerationRequestSeedGeometry(geometry.batch_size, geometry.generation_request_capacity).bytes() + DeviceArgmaxArenaGeometry::bytes()) << chunk << " rows";
+    }
     // Planning metadata crosses ranks.
     const auto wire = profile.serialize();
     EXPECT_EQ(ModelMemoryProfile::deserialize(wire.data(), wire.size()).deepseek_v41, profile.deepseek_v41);
+}
+
+/** @brief The banks of the model are its only KV state, so no scratch for another precision grows with the context. */
+TEST(DeepSeekV41BufferLayout, WorkspaceDoesNotGrowWithTheContext)
+{
+    const auto profile = ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture());
+    const auto bytes = [&](int context) {
+        return WorkspaceMemoryEstimator::estimate(profile, {.device = DeviceId::cuda(0), .device_compute_units = 82, .batch_size = 1, .resident_graph_rows = 64, .max_context_rows = context,
+            .local_d_ff = profile.d_ff, .local_query_heads = profile.n_heads, .local_kv_heads = profile.n_kv_heads, .first_layer = 0, .last_layer = profile.n_layers - 1, .total_shards = 1});
+    };
+    EXPECT_EQ(bytes(256), bytes(1 << 20));
 }

@@ -777,6 +777,8 @@ namespace llaminar2
         /** @return Identity of a lane for the capture of a graph that embeds it. */
         [[nodiscard]] static std::uint64_t captureIdentity(const MoEOverlayMappedActivationDeviceLane &lane);
 
+        /** @return Device bytes that one graph with @p lanes lanes uploads; zero in a build without CUDA. */
+        [[nodiscard]] static std::size_t imageBytes(std::size_t lanes) noexcept;
         /** @brief Upload the admission images once, outside capture. */
         bool prepare(void *stream);
         /** @brief Record the launch in front of the first grid. */

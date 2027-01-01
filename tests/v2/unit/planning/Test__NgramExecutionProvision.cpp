@@ -1142,6 +1142,7 @@ TEST(NgramExecutionProvision, TensorShardedTP4WireRetainsOriginalSharedAssignmen
     {
         config.routed_compute_policy=RoutedExpertComputePolicy::TensorSharded;
         config.ngram_execution_policy->distribution=ImmutableRowTableDistribution::Replicated;
+        config.tensor_parallel_assignment->native_shared_ffn_width=profile.expert_shared_feed_forward_length;
     }
     const auto original=request(profile,configs);
     const std::array requests{original};

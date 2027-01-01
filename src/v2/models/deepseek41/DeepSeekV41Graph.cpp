@@ -116,6 +116,16 @@ GraphResolverConfig DeepSeekV41Graph::getResolverConfig(int seq_len) const
     moe_.applyMoEResolverConfig(resolver, seq_len);
     applyDeepSeekV41BufferGeometry(resolver, DeepSeekV41MemoryGeometry::fromConfig(*core_.config().deepseek_v41),
                                    std::max(resolver.seq_len, core_.config().max_activation_rows), core_.config().max_seq_len, arenaProgram(), denseShare());
+    if (arenaProgram() == DeepSeekV41ArenaProgram::GPUGrids)
+    {
+        // Only the card writes and reads these roots, so they have no host copy, and each is claimed from the admitted arena. The token map is uploaded.
+        for (const auto &entry : deepSeekV41BufferDeclarations(arenaProgram()))
+            if (entry.id != BufferId::DSV41_TOKEN_MAP) resolver.gpu_root_storage.emplace(entry.id, BufferDescriptor::StoragePolicy::DeviceOnly);
+        for (const auto id : {BufferId::HIDDEN_STATE, BufferId::NORMALIZED, BufferId::ATTN_PROJ, BufferId::LM_HEAD_INPUT_ROW, BufferId::LM_HEAD_INPUT_ROWS, BufferId::MOE_EXPERT_INDICES,
+                              BufferId::MOE_EXPERT_WEIGHTS, BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH, BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT,
+                              BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS})
+            resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    }
     return resolver;
 }
 

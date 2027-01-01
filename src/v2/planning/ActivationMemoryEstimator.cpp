@@ -220,6 +220,30 @@ MoEIntermediateShardArenaGeometry intermediateShardArena(const ModelMemoryProfil
         geometry.shared_tp_assignment, geometry.first_layer, retained_last, geometry.gpu_expert_intermediate_tiling,
         geometry.mtp_shifted_kv_head_layout);
 }
+/** @return Bytes of a device root with linear elements. */
+std::size_t linearRootBytes(const BufferDescriptor &root)
+{
+    std::size_t bytes = 0;
+    switch (root.tensor_type)
+    {
+    case BufferTensorType::FP32:
+    case BufferTensorType::INT32: bytes = 4; break;
+    case BufferTensorType::BF16:
+    case BufferTensorType::FP16: bytes = 2; break;
+    default: throw std::invalid_argument("DeepSeek device arena root has a non-linear dtype: " + root.name);
+    }
+    for (const auto dimension : root.shape) bytes = checkedMultiply(bytes, dimension, "DeepSeek arena root extent");
+    return bytes;
+}
+/** @return Arena of a DeepSeek-V4.1 card: the roots that its graph registers, request seeds and argmax partials. */
+std::size_t deepSeekV41DeviceArenaBytes(const ModelMemoryProfile &profile, const ActivationGraphMemoryGeometry &geometry, DeviceId device)
+{
+    std::size_t bytes = checkedAdd(GenerationRequestSeedGeometry(geometry.batch_size, geometry.generation_request_capacity).bytes(), DeviceArgmaxArenaGeometry::bytes(),
+                                   "DeepSeek-V4.1 request roots");
+    for (const auto &entry : ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, device).entries())
+        bytes = checkedAdd(bytes, linearRootBytes(entry.descriptor), "DeepSeek-V4.1 arena roots");
+    return bytes;
+}
 } // namespace
 
 GraphArenaStorageLayout ActivationMemoryEstimator::declareCPUStorage(
@@ -491,6 +515,8 @@ size_t ActivationMemoryEstimator::estimate(
         return declareCPUStorage(profile, geometry, device).cpuPhysicalBytes();
     if (profile.deepseek_v4)
         return deepSeekV4DeviceArenaBytes(profile, geometry, device);
+    if (profile.deepseek_v41)
+        return deepSeekV41DeviceArenaBytes(profile, geometry, device);
 
     size_t bytes = estimate(
         geometry.batch_size,
@@ -764,20 +790,7 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
     std::size_t bytes = 0, dsv4 = 0;
     for (const auto &entry : layout.entries())
     {
-        std::size_t element = 0;
-        switch (entry.descriptor.tensor_type)
-        {
-        case BufferTensorType::FP32:
-        case BufferTensorType::INT32: element = 4; break;
-        case BufferTensorType::BF16:
-        case BufferTensorType::FP16: element = 2; break;
-        default:
-            throw std::invalid_argument("DeepSeek-V4 device arena root has a non-linear dtype: " + entry.descriptor.name);
-        }
-        std::size_t elements = 1;
-        for (const auto dimension : entry.descriptor.shape)
-            elements = checkedMultiply(elements, dimension, "DeepSeek-V4 arena root extent");
-        const std::size_t root = checkedMultiply(elements, element, "DeepSeek-V4 arena root bytes");
+        const std::size_t root = linearRootBytes(entry.descriptor);
         bytes = checkedAdd(bytes, root, "DeepSeek-V4 arena roots");
         for (const auto &declaration : deepSeekV4BufferDeclarations())
             if (declaration.id == entry.id) dsv4 = checkedAdd(dsv4, root, "DeepSeek-V4 declared roots");

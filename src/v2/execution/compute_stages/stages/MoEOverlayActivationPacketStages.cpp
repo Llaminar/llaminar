@@ -3707,6 +3707,15 @@ namespace llaminar2
         return std::ranges::any_of(lanes_, [](const auto &lane) { return lane.original_invocations.deviceOwned(); });
     }
 
+    std::size_t MoEOverlayActivationGridLanes::imageBytes([[maybe_unused]] std::size_t lanes) noexcept
+    {
+#ifdef HAVE_CUDA
+        return lanes * sizeof(cuda::mapped_overlay_return_fold_gate::MappedOverlayStage0Lane);
+#else
+        return 0;
+#endif
+    }
+
     bool MoEOverlayActivationGridLanes::prepare(void *stream)
     {
 #ifdef HAVE_CUDA

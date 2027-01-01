@@ -1680,6 +1680,30 @@ namespace llaminar2
                 }
             }
 
+            // The post grids of V4.1 write the tickets of this rank's CPU and the lanes to the CPUs of other ranks themselves. Every graph
+            // has its own admission image of the lanes.
+            if (profile.deepseek_v41)
+            {
+                if (const auto hosted = MoEOverlayHostedDispatchTopology::forRank(overlay_plan, rank_plan.rank, MoEOverlayHostedDispatchTopology::ForeignCPUs::MappedLanes))
+                {
+                    const MoEOverlayHostedDispatchArenaGeometry tickets{family.first_model_layer, family.main_layer_count, input.activation_channel_row_capacity,
+                                                                        static_cast<std::uint32_t>(hosted->cpu_members.size())};
+                    physical_plan_builder.add(resourceFor(hosted->source), PhysicalMemoryOwner::ExecutionWorkspace, tickets.bytes());
+                    physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ExecutionWorkspace, tickets.directoryOffset());
+                }
+                const auto members = MoEExpertOwnerMap::declaredParticipants(overlay_plan, {.reject_tensor_sharded_domains = false});
+                const int root = std::max(0, overlay_plan.continuation_domain_spec.logical_root_participant);
+                const auto card = std::ranges::find_if(members, [&](const auto &member) {
+                    return member.participant_id == root && member.device.is_cuda() && member.world_rank_known && member.world_rank == rank_plan.rank;
+                });
+                const auto lanes = static_cast<std::size_t>(std::ranges::count_if(members, [&](const auto &member) {
+                    return member.device.is_cpu() && member.world_rank_known && member.world_rank != rank_plan.rank;
+                }));
+                if (card != members.end() && lanes)
+                    physical_plan_builder.add(resourceFor(card->device), PhysicalMemoryOwner::ExecutionWorkspace,
+                        input.captured_graph_plan.resident_executables.model_graph_identity_count * MoEOverlayActivationGridLanes::imageBytes(lanes));
+            }
+
             // Setup probes execute serially through one original reusable
             // calibration graph owner per GPU. Scratch and native handles retire
             // before the next class/phase; the one ProcessRuntime slot remains.

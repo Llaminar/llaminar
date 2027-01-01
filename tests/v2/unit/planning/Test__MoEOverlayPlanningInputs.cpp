@@ -14,6 +14,7 @@
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "execution/moe/MoEOverlayActivationChannelPlan.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
@@ -736,6 +737,26 @@ namespace llaminar2
                 }
             }
             EXPECT_EQ(prefill_owners, assignment == RoutedExpertAssignmentPolicy::StaticOwner ? 0u : 4u);
+        }
+    }
+
+    /** @test DeepSeek-V4.1 keeps a graph with and one without the vocabulary head per bucket, and the card sizes every launch of both. */
+    TEST(MoEOverlayMemoryPlanInputs, DeepSeekV41PricesBothGraphsOfABucketAndTheirLaunches)
+    {
+        MemoryInputsFixture fixture(DeviceType::CUDA);
+        const auto common = buildMoEOverlayMemoryPlanInputs(fixture.request(), 8);
+        fixture.model.architecture = "deepseek41";
+        fixture.model.deepseek_v41.emplace().layers = 2;
+        const auto result = buildMoEOverlayMemoryPlanInputs(fixture.request(), 8);
+        EXPECT_EQ(result.model_graph_identity_count, common.model_graph_identity_count) << "the sources of packets stay the same";
+        const auto &graphs = result.local_capacity.captured_graph_plan.resident_executables;
+        EXPECT_EQ(graphs.model_graph_identity_count, common.local_capacity.captured_graph_plan.resident_executables.model_graph_identity_count + 2u) << "two buckets";
+        ASSERT_EQ(graphs.cuda_arrival_owners.populations().size(), 2u);
+        for (const auto &population : graphs.cuda_arrival_owners.populations())
+        {
+            EXPECT_EQ(population.role, CUDAArrivalOwnerRole::Prefill);
+            EXPECT_EQ(population.owners, 2u);
+            EXPECT_EQ(population.sites_per_owner, deepSeekV41ChunkLaunches(2));
         }
     }
 

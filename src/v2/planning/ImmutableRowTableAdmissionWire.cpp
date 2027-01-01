@@ -26,7 +26,7 @@ namespace
 {
     // v21 adds per-GPU owner graph-object sizes after the GPU resources; a v20
     // frame lacks them and is rejected rather than reinterpreted.
-    constexpr std::uint32_t Magic = 0x4e475231u, Version = 21;
+    constexpr std::uint32_t Magic = 0x4e475231u, Version = 22;
     /** @brief Which source geometry a frame carries for its execution provision. */
     enum class ProvisionArm : std::uint32_t { Absent = 0, GPULayout = 1, HostTable = 2 };
     /** @brief Exact typed QFN layout words carried by this schema, without native padding. */
@@ -355,6 +355,10 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
                         append(out,std::uint32_t(value));
                     }
                     append(out,std::bit_cast<std::uint32_t>(assignment.work_fraction));
+                    // Zero for an assignment that was not bound to the axis of the shared source.
+                    if(assignment.native_shared_ffn_width && *assignment.native_shared_ffn_width<=0)
+                        throw std::invalid_argument("Ngram wire activation assignment has an empty shared axis");
+                    append(out,std::uint32_t(assignment.native_shared_ffn_width.value_or(0)));
                 }
                 hashIdentity(out,c.host_service_resource_identity);hashIdentity(out,c.host_service_live_identity);
                 const bool service=!c.host_service_resource_identity.empty()||!c.host_service_live_identity.empty();
@@ -623,6 +627,12 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
                     if(!std::isfinite(assignment.work_fraction) ||
                        assignment.work_fraction<0.0f || assignment.work_fraction>1.0f)
                         throw std::invalid_argument("Ngram wire activation assignment fraction is invalid");
+                    if(const auto width=in.read<std::uint32_t>())
+                    {
+                        if(width>std::uint32_t(std::numeric_limits<int>::max()))
+                            throw std::invalid_argument("Ngram wire activation assignment exceeds native coordinates");
+                        assignment.native_shared_ffn_width=static_cast<int>(width);
+                    }
                 }
                 ActivationGraphMemoryGeometry activation{
                     .batch_size = fields[1],
