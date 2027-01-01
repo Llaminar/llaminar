@@ -15,7 +15,7 @@
 
 namespace llaminar2::deepseek4::cuda
 {
-static_assert(decode_flow::kMaxServingBodyRows == serving_step::kMaxBodyRows, "serving row cap drift");
+static_assert(decode_flow::kMaxWideBodyRows == serving_step::kMaxBodyRows, "serving row cap drift");
 namespace
 {
     /** @brief One block per layer and row keeps what that row will replace. A descriptor that nobody stored stops the device. */

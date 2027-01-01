@@ -258,10 +258,8 @@ LLAMINAR_SERVING_DRAFT_SCHED_HD void scheduleStepDrafts(serving_step::State &s, 
     if (!n || n > serving_step::kMaxSeats) return;
 
     const std::uint32_t B = s.most_body_rows;
-    const std::uint32_t w_draft = !s.batched_block_drafts ? 1u : (B < 8u ? B : 8u);
+    const std::uint32_t w_draft = serving_step::mostDrafting(serving_step::bodyLimits(s));
     const auto ledger = serving_step::activeStepCostLedger(s);
-    const std::uint64_t base_us = ledger.target_base_us;
-    const std::uint64_t row_us = ledger.target_row_us;
     const std::uint64_t start_us = ledger.draft_start_us;
     const std::uint64_t per_us = ledger.draft_per_us;
 
@@ -330,7 +328,7 @@ LLAMINAR_SERVING_DRAFT_SCHED_HD void scheduleStepDrafts(serving_step::State &s, 
     const std::uint64_t sunk_draft_us = drafted_requests
         ? (start_us * serving_step::turns(drafted_requests, w_draft) + per_us * drafted_requests) : 0ull;
     const auto step_cost_us = [&](std::uint32_t total_rows) -> std::uint64_t {
-        return sunk_draft_us + base_us * serving_step::turns(total_rows, B) + row_us * total_rows;
+        return sunk_draft_us + serving_step::targetWaveCostUs(ledger, total_rows, B);
     };
 
     std::uint32_t cur_rows = mandatory_rows;

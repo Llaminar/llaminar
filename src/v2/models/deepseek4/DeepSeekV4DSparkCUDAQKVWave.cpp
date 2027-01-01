@@ -10,6 +10,7 @@
 #include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
+#include "kernels/common/ServingStepRules.h"
 #ifdef HAVE_CUDA
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
@@ -42,7 +43,8 @@ void verify(bool ok, const char *why)
 /** @brief Resolve reusable workspace from model-owned formats, independently of physical addresses. */
 std::size_t packCells(const DeepSeekV4DrafterManifest &m, std::size_t layer, int requests = 1)
 {
-    verify(requests > 0 && requests <= 8, "invalid draft Q/KV request count");
+    verify(requests > 0 && requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(m.blockSize()))),
+        "invalid draft Q/KV request count");
     int maxWidth = 0;
     for (const auto &[role, width] : {std::pair{S::QueryA, m.hidden()}, {S::KV, m.hidden()}, {S::QueryB, m.block().queryRank}})
     {
@@ -282,7 +284,8 @@ std::unique_ptr<IComputeStage> DSparkCUDAQKVWave::makeStage(std::shared_ptr<cons
     BufferArena &arena, std::size_t layer, int requests)
 {
 #ifdef HAVE_CUDA
-    verify(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 && requests <= 8,
+    verify(owner && owner->device().is_cuda() && arena.isAllocated() && layer < owner->manifest().stages() && requests > 0 &&
+        requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(owner->manifest().blockSize()))),
         "requires its exact prepared CUDA layer, request count and materialized arena");
     const auto device = owner->device();
     const auto &m = owner->manifest();

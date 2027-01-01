@@ -185,8 +185,8 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDACompetesAndMatchesAuthoredPl
     {
         const auto *gpu = bill.find({0, device});
         ASSERT_NE(gpu, nullptr);
-        // Inbox, flags and one endpoint table per inline row, and the four further bytes this bill always had. The tables are 6 rows x 2 cards x 16 bytes.
-        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), library + 4'227'268u);
+        // Inbox, flags and one endpoint table per inline channel (40-channel mid tier / 320 blocks on residency=min(512,384): 5,242,880 inbox + 40,960 flags + 1,280 tables), plus the 4-byte NCCL control.
+        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), library + 5'285'124u);
     }
     auto disabled = memory;
     disabled.cuda_peer_push->at(0) = {RankOrderedPeerPushRequest::Disabled, {}};

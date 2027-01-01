@@ -52,6 +52,7 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
+#include "planning/GPUServingDeclaration.h"
 #include "planning/MemoryPlanner.h"
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "planning/PagedKVInstancePlan.h"
@@ -290,7 +291,7 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     const auto session = plan.gpuServing();
     ASSERT_TRUE(session);
     EXPECT_EQ(session->cards, 2u);
-    EXPECT_EQ(session->most_body_rows, static_cast<std::uint32_t>(deepseek4::decode_flow::kMaxServingBodyRows)) << "rows that the decode kernels take at once";
+    EXPECT_EQ(session->most_body_rows, 4u) << "dynamically computed from seats * (1 + drafts)";
     EXPECT_EQ(session->mostRows(), 4u);
     EXPECT_EQ(session->refusal(), "");
     const auto state = profile.deepseek_v4->withIndexerStorage(deepseek4::indexerStorage(deepseek4::CountedRoutedArithmetic::GroupedBF16)).servingState();
@@ -384,7 +385,28 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
         EXPECT_EQ(rowOf(four, device).bytes(Owner::ActivationArena) - rowOf(two, device).bytes(Owner::ActivationArena),
             rowsFor(device, 4) - rowsFor(device, 2) + 2 * profile.vocab_size * sizeof(float)) << "with the complete logits, which the session owns";
     }
-    EXPECT_THROW((void)rowsFor(devices[0], deepseek4::decode_flow::kMaxServingBodyRows + 1), std::invalid_argument) << "more rows than a launch takes";
+    EXPECT_THROW((void)rowsFor(devices[0], deepseek4::decode_flow::kMaxWideBodyRows + 1), std::invalid_argument) << "more rows than a launch takes";
+
+    // Dynamic computeServingBodyRows() sizing table (Issue #163 Stage 1).
+    EXPECT_EQ(computeServingBodyRows(profile, 1u, 0u, false), 1u);
+    EXPECT_EQ(computeServingBodyRows(profile, 1u, 2u, true), 3u);
+    EXPECT_EQ(computeServingBodyRows(profile, 1u, 5u, true), 6u);
+    EXPECT_EQ(computeServingBodyRows(profile, 4u, 0u, false), 4u);
+    EXPECT_EQ(computeServingBodyRows(profile, 8u, 2u, true), 24u);
+    EXPECT_EQ(computeServingBodyRows(profile, 8u, 5u, true), 48u);
+    EXPECT_EQ(computeServingBodyRows(profile, 16u, 2u, true), 48u);
+    EXPECT_EQ(computeServingBodyRows(profile, 16u, 5u, true), 64u);
+    EXPECT_EQ(computeServingBodyRows(profile, 64u, 0u, false), 64u);
+    // Smooth graph_body_budget step-down (never below most_drafts + 1).
+    EXPECT_EQ(computeServingBodyRows(profile, 8u, 5u, true, 32u), 32u);
+    EXPECT_EQ(computeServingBodyRows(profile, 8u, 5u, true, 2u), 6u);
+    // Uniform-width budget step-down (seats=8, drafts=2 -> decode bodies = min(8,B) + min(8,B/2) + min(8,B/3)).
+    EXPECT_EQ(computeServingBodyRows(profile, 8u, 2u, false, 16u), 11u);
+    // QFN 16-row hardware kernel cap still bounds demand cleanly.
+    ModelMemoryProfile qfn_profile = profile;
+    qfn_profile.flash_next.emplace();
+    EXPECT_EQ(computeServingBodyRows(qfn_profile, 4u, 0u, false), 4u);
+    EXPECT_EQ(computeServingBodyRows(qfn_profile, 8u, 5u, false), 16u);
 
     auto different = cardsWith(64 * GiB, 64 * GiB, false);
     different[1].gpu_serving_request->seats = 3;

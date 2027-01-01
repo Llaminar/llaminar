@@ -601,6 +601,8 @@ TEST_F(Test__CUDAServingWindowDevice, StartupCalibrationProducesValidLedgerAndCl
         EXPECT_EQ(calibrated.device.geometry().cost_target_row_us, ledger.target_row_us);
         EXPECT_EQ(calibrated.device.geometry().cost_draft_start_us, ledger.draft_start_us);
         EXPECT_EQ(calibrated.device.geometry().cost_draft_per_us, ledger.draft_per_us);
+        EXPECT_EQ(calibrated.device.geometry().cost_target_knee_rows, ledger.target_knee_rows);
+        EXPECT_EQ(calibrated.device.geometry().cost_target_row_hi_us, ledger.target_row_hi_us);
         EXPECT_EQ(calibrated.device.freeFrames(), 64u) << "calibration must leave every page frame free";
 
         for (const auto &r : requests) ASSERT_NE(calibrated.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;

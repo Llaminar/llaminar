@@ -3,6 +3,7 @@
  * @brief One block per row from the last FFN sum of a drafter to its normalized head row.
  */
 #include "CUDADeepSeekV4DraftExit.h"
+#include "kernels/cuda/ops/CUDAInlineRankSum.cuh"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -56,6 +57,17 @@ namespace
         const std::size_t row = blockIdx.x;
         float *const trunk = a.trunk + row * kStreams * kHidden;
         float x[kOwn][kStreams], block[kOwn], post[kStreams], comb[kStreams][kStreams];
+        const bool hasSum = a.sum.endpoints != nullptr;
+        PeerPushBinding rowSum = a.sum;
+        unsigned epochs[kOwn / 2];
+        if (hasSum)
+        {
+            rowSum.endpoints += row * static_cast<std::size_t>(rowSum.layout.participants);
+            rowSum.channels = 1;
+#pragma unroll
+            for (int laneId = 0; laneId < kOwn / 2; ++laneId)
+                epochs[laneId] = ::llaminar2::cuda::inline_rank_sum::epochOf(rowSum, static_cast<unsigned>(laneId) * ::llaminar2::cuda::inline_rank_sum::kLaneColumns);
+        }
 #pragma unroll
         for (int i = 0; i < kOwn; ++i)
         {
@@ -70,6 +82,26 @@ namespace
             post[k] = issue(a.post + row * kStreams + k);
 #pragma unroll
             for (int j = 0; j < kStreams; ++j) comb[j][k] = issue(a.comb + (row * kStreams + j) * kStreams + k);
+        }
+        if (hasSum)
+        {
+#pragma unroll 1
+            for (int baseI = 0; baseI < kOwn; baseI += 4)
+            {
+                ::llaminar2::cuda::inline_rank_sum::FirstLook looks[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u)
+                    looks[u] = ::llaminar2::cuda::inline_rank_sum::firstLook(rowSum, static_cast<unsigned>(t + (baseI + u) * kThreads));
+#pragma unroll
+                for (int u = 0; u < 4; ++u)
+                {
+                    const int i = baseI + u;
+                    block[i] = ::llaminar2::cuda::inline_rank_sum::receive(
+                        rowSum, static_cast<unsigned>(t + i * kThreads), block[i], epochs[i >> 1], &looks[u]);
+                }
+            }
+            __syncthreads();
+            ::llaminar2::cuda::inline_rank_sum::retire(rowSum, kHidden);
         }
         float sums[kStreams + 1] = {}; // The four mixes, then the squares.
 #pragma unroll
@@ -136,7 +168,8 @@ void recordCUDADraftExit(const CUDADraftExit &a, void *exactStream)
 {
     const auto stream = static_cast<cudaStream_t>(exactStream);
     if (!stream || stream == cudaStreamLegacy || stream == cudaStreamPerThread || a.rows <= 0 || !a.block || !a.post || !a.comb || !a.trunk || !a.mixer || !a.scale || !a.base || !a.gain ||
-        !a.raw || !a.normalized || a.raw == a.normalized || !(a.normEps > 0.f) || !(a.hcEps > 0.f) || !(a.outputEps > 0.f))
+        !a.raw || !a.normalized || a.raw == a.normalized || !(a.normEps > 0.f) || !(a.hcEps > 0.f) || !(a.outputEps > 0.f) ||
+        (a.sum.endpoints && (!a.sum.abort || a.sum.rank < 0 || a.sum.rank >= a.sum.layout.participants || a.sum.channels < a.rows)))
         throw std::invalid_argument("DeepSeek-V4 draft exit: incomplete operands or no explicit stream");
     draftExitKernel<<<static_cast<unsigned>(a.rows), kThreads, 0, stream>>>(a);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 draft exit: the launch was refused");

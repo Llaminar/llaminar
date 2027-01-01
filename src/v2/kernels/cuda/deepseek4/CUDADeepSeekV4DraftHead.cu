@@ -2,6 +2,7 @@
  * @brief Cold encoder of CUDADraftHeadPlane, and the projection of the rows of a draft block.
  */
 #include "CUDADeepSeekV4DraftHead.cuh"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <stdexcept>
@@ -44,61 +45,59 @@ namespace
         });
     }
 
-    /** @brief Project up to 16 rows per pass over the 8-bit head plane using 2x36 KB dynamic SMEM (reads the plane once for n=8, k=2!). */
+    /** @brief Project up to 8*kBanks rows per pass over the 8-bit head plane using kBanks x 36 KiB dynamic SMEM (1 pass for 16 rows at kBanks=2 or 24 rows at kBanks=3 on Hopper). */
+    template <int kBanks>
     __global__ __launch_bounds__(256, CUDADraftHeadPlane::kResidents) void projectDraftHeadBatchKernel(
         const CUDADraftHeadPlane plane, const float *hidden, int requests, int proposals, int blockStride, float *logits)
     {
+        static_assert(kBanks >= 1 && kBanks <= 3);
+        constexpr int kPassRows = kBanks * 8;
         extern __shared__ unsigned char dynSmem[];
         auto *const held = reinterpret_cast<draft_head::Rows *>(dynSmem);
         const int totalRows = requests * proposals;
         const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, blocks = plane.width / CUDADraftHeadPlane::kBlock, step = static_cast<int>(gridDim.x) * 8;
 #pragma unroll 1
-        for (int base = 0; base < totalRows; base += 16)
+        for (int base = 0; base < totalRows; base += kPassRows)
         {
             const int rem = totalRows - base;
-            const int n0 = rem < 8 ? rem : 8;
-            const int n1 = rem > 8 ? ((rem - 8) < 8 ? (rem - 8) : 8) : 0;
+            const int passN = rem < kPassRows ? rem : kPassRows;
 #pragma unroll 1
-            for (int r = 0; r < n0; ++r)
+            for (int r = 0; r < passN; ++r)
             {
                 const int idx = base + r, req = idx / proposals, loc = idx % proposals;
-                draft_head::round(hidden + static_cast<std::size_t>(req * blockStride + loc) * plane.width, plane.width, r, held[0]);
+                draft_head::roundNoSync(hidden + static_cast<std::size_t>(req * blockStride + loc) * plane.width, plane.width, r & 7, held[r >> 3]);
             }
-#pragma unroll 1
-            for (int r = 0; r < n1; ++r)
-            {
-                const int idx = base + 8 + r, req = idx / proposals, loc = idx % proposals;
-                draft_head::round(hidden + static_cast<std::size_t>(req * blockStride + loc) * plane.width, plane.width, r, held[1]);
-            }
-            draft_head::Chunk arriving;
+            __syncthreads();
+            constexpr int kStep = (kBanks >= 3) ? 2 : draft_head::kAhead;
+            draft_head::Chunk<kStep> arriving;
             int group = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
-            draft_head::request(plane, group, 0, arriving);
+            draft_head::request<kStep>(plane, group, 0, arriving);
 #pragma unroll 1
             for (; group * CUDADraftHeadPlane::kGroup < plane.columns; group += step)
             {
-                float sum0[4] = {}, sum1[4] = {};
+                float sum[kBanks][4] = {};
 #pragma unroll 1
-                for (int first = 0; first < blocks; first += draft_head::kAhead)
+                for (int first = 0; first < blocks; first += kStep)
                 {
-                    const draft_head::Chunk now = arriving;
-                    const bool last = first + draft_head::kAhead == blocks;
-                    draft_head::request(plane, last ? group + step : group, last ? 0 : first + draft_head::kAhead, arriving);
-                    draft_head::accumulate(now, held[0], first, sum0);
-                    if (n1 > 0) draft_head::accumulate(now, held[1], first, sum1);
+                    const draft_head::Chunk<kStep> now = arriving;
+                    const bool last = first + kStep == blocks;
+                    draft_head::request<kStep>(plane, last ? group + step : group, last ? 0 : first + kStep, arriving);
+                    draft_head::accumulateBanks<kBanks, kStep>(now, held, first, sum);
                 }
 #pragma unroll
-                for (int i = 0; i < 4; ++i)
+                for (int bank = 0; bank < kBanks; ++bank)
                 {
-                    const int column = group * CUDADraftHeadPlane::kGroup + g + 8 * (i >> 1);
-                    const int rLocal = 2 * t + (i & 1);
-                    if (column < plane.columns)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
                     {
-                        if (rLocal < n0) logits[static_cast<std::size_t>(base + rLocal) * plane.columns + column] = sum0[i];
-                        if (rLocal < n1) logits[static_cast<std::size_t>(base + 8 + rLocal) * plane.columns + column] = sum1[i];
+                        const int column = group * CUDADraftHeadPlane::kGroup + g + 8 * (i >> 1);
+                        const int rLocal = bank * 8 + 2 * t + (i & 1);
+                        if (column < plane.columns && rLocal < passN)
+                            logits[static_cast<std::size_t>(base + rLocal) * plane.columns + column] = sum[bank][i];
                     }
                 }
             }
-            if (base + 16 < totalRows) __syncthreads();
+            if (base + kPassRows < totalRows) __syncthreads();
         }
     }
 }
@@ -116,15 +115,29 @@ void CUDADraftHeadPlane::recordBatch(const float *hidden, int requests, int prop
     if (requests == 1 && blockStride == proposals) { record(hidden, proposals, logits, processors, stream); return; }
     if (!codes || !scales || !admits(width) || columns <= 0 || !hidden || !logits || requests <= 0 || proposals <= 0 || blockStride < proposals || processors <= 0 || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
         throw std::invalid_argument("DeepSeek-V4 draft head: incomplete operands for the batched projection");
-    const std::size_t smem = (requests * proposals > 8 ? 2u : 1u) * sizeof(draft_head::Rows);
-    if (smem > 48u * 1024u)
-    {
-        const cudaError_t attr = cudaFuncSetAttribute(projectDraftHeadBatchKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        if (attr != cudaSuccess) throw std::runtime_error("DeepSeek-V4 draft head: failed to raise dynamic shared memory limit");
-    }
-    projectDraftHeadBatchKernel<<<std::min((groups(columns) + 7) / 8, processors * kResidents), 256, smem, static_cast<cudaStream_t>(stream)>>>(
-        *this, hidden, requests, proposals, blockStride, logits);
-    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 draft head: the batched projection was not launched");
+    const int totalRows = requests * proposals;
+    int maxOptinSmem = 0, dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess)
+        maxOptinSmem = static_cast<int>(cudaHardwareMetadata().at(dev).shared_memory_optin_per_block);
+    const auto launch = [&]<int kBanks>() {
+        constexpr std::size_t smem = static_cast<std::size_t>(kBanks) * sizeof(draft_head::Rows);
+        const auto kernel = projectDraftHeadBatchKernel<kBanks>;
+        if constexpr (smem > 48u * 1024u)
+        {
+            const cudaError_t attr = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+            if (attr != cudaSuccess) throw std::runtime_error("DeepSeek-V4 draft head: failed to raise dynamic shared memory limit");
+            (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        }
+        kernel<<<std::min((groups(columns) + 7) / 8, processors * kResidents), 256, smem, static_cast<cudaStream_t>(stream)>>>(
+            *this, hidden, requests, proposals, blockStride, logits);
+        if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 draft head: the batched projection was not launched");
+    };
+    if (totalRows > 16 && maxOptinSmem >= static_cast<int>(3u * sizeof(draft_head::Rows)))
+        launch.template operator()<3>();
+    else if (totalRows > 8)
+        launch.template operator()<2>();
+    else
+        launch.template operator()<1>();
 }
 
 CUDADraftHeadPlane CUDADraftHeadPlane::encode(const std::uint16_t *weights, int first, int columns, int width, std::span<std::byte> storage, void *stream)
