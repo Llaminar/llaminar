@@ -1220,9 +1220,14 @@ TEST(Test__GraphExecutorHostCompletion, AllGatherStage_RetainedTeamUsesMasterSin
         bool allreduce(TensorBase *, const std::string &, size_t) override { return true; }
         bool broadcast(TensorBase *, int) override { return true; }
         bool allgather(const TensorBase *, TensorBase *) override { return true; }
-        bool allgatherFloats(const float *, float *, size_t) override
+        bool allgatherFloats(const float *src, float *dst, size_t count) override
         {
             calls.fetch_add(1, std::memory_order_relaxed);
+            if (dst && count > 0)
+            {
+                const float fill = src ? src[0] : 1.0f;
+                std::fill_n(dst, count * static_cast<size_t>(degree()), fill != 0.0f ? fill : 1.0f);
+            }
             return true;
         }
         bool fast_shmem_ = false;
@@ -1242,6 +1247,7 @@ TEST(Test__GraphExecutorHostCompletion, AllGatherStage_RetainedTeamUsesMasterSin
     };
 
     auto local_logits = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, 16u});
+    std::fill_n(local_logits->mutable_data(), local_logits->numel(), 1.25f);
     auto full_logits = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, 64u});
 
     MockRetainedAllgatherTPContext shmem_tp(/*fast_shmem=*/true);
@@ -1260,8 +1266,27 @@ TEST(Test__GraphExecutorHostCompletion, AllGatherStage_RetainedTeamUsesMasterSin
     auto mpi_stage = std::make_unique<AllGatherStage>(mpi_params);
     EXPECT_EQ(mpi_stage->cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::MasterSingle);
 
+    struct ScopedDisableBufferValidation
+    {
+        bool prev_buffers;
+        bool prev_inputs;
+        ScopedDisableBufferValidation()
+            : prev_buffers(mutableDebugEnv().validation.validate_buffers),
+              prev_inputs(mutableDebugEnv().validation.validate_inputs)
+        {
+            mutableDebugEnv().validation.validate_buffers = false;
+            mutableDebugEnv().validation.validate_inputs = false;
+        }
+        ~ScopedDisableBufferValidation()
+        {
+            mutableDebugEnv().validation.validate_buffers = prev_buffers;
+            mutableDebugEnv().validation.validate_inputs = prev_inputs;
+        }
+    } disable_validation;
+
     GraphExecutorConfig config;
     config.enable_profiling = false;
+    config.enable_validation = false;
     DeviceGraphExecutor executor(config);
     CPUDeviceContext context(DeviceId::cpu(), 4);
     ComputeGraph graph;

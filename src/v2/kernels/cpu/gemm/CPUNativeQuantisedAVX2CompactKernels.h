@@ -30,6 +30,7 @@
 #include "CPUNativeOrderedKTile.h"
 #include "CPUNativeQuantisedAVX2CachePlan.h"
 #include "CPUNativeQuantisedMultiScaleKernels.h"
+#include "CPUNativeQuantisedX86GridTables.h"
 #include <immintrin.h>
 #include <algorithm>
 #include <array>
@@ -891,12 +892,24 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
                 };
                 step_q.template operator()<0, 1>(p0, w2);
                 step_q.template operator()<1, 2>(p0, w2);
+                if constexpr (UnsignedBiased)
+                {
+#pragma GCC unroll 2
+                    for (std::size_t r = 0; r < Rows; ++r)
+                    {
+                        dot_lo[r] = _mm256_madd_epi16(s16[r], ones16);
+                        s16[r] = _mm256_setzero_si256();
+                    }
+                }
                 step_q.template operator()<2, 3>(p1, w2);
                 step_q.template operator()<3, 0>(p1, w3);
 #pragma GCC unroll 2
                 for (std::size_t r = 0; r < Rows; ++r)
                 {
-                    dot_lo[r] = _mm256_madd_epi16(s16[r], ones16);
+                    if constexpr (UnsignedBiased)
+                        dot_lo[r] = _mm256_add_epi32(dot_lo[r], _mm256_madd_epi16(s16[r], ones16));
+                    else
+                        dot_lo[r] = _mm256_madd_epi16(s16[r], ones16);
                     dot_hi[r] = _mm256_setzero_si256();
                 }
             }
@@ -2873,7 +2886,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
     {
         if (packed.codebook_id == 7 && columns == 64)
         {
-            x86::singleScaleRows<7, 8, Rows, Reduction::Contiguous>(
+            x86::singleScaleRowsWithPrefetch<7, 8, Rows, Reduction::Contiguous>(
                 packed, activation, output, chunk, begin, end, accumulate, 1, 0, next_chunk_data, act_lut);
             return;
         }
@@ -2915,7 +2928,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         }
         if (packed.codebook_id == 7 && columns == 64)
         {
-            x86::singleScaleRows<7, 8, Rows, Reduction::OrderedPartitions>(
+            x86::singleScaleRowsWithPrefetch<7, 8, Rows, Reduction::OrderedPartitions>(
                 packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition, next_chunk_data, act_lut);
             return;
         }

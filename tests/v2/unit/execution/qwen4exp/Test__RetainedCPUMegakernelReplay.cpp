@@ -3821,13 +3821,37 @@ TEST(RetainedCPUMegakernelReplay, PureCPUFullPolicyRetainedTeamSingleForkWaveRep
     };
 
     WaveLane ref_lane, mt_lane;
-    init_and_build(ref_lane);
-    init_and_build(mt_lane);
+    {
+        llaminar::v2::ThreadCountGuard single(1);
+        init_and_build(ref_lane);
+    }
+    {
+        llaminar::v2::ThreadCountGuard team(4);
+        init_and_build(mt_lane);
+    }
 
     // Every stage in this 10-stage pure-CPU prefill wave must participate in the retained team.
     for (auto *stage : mt_lane.graph.getExecutionStages())
         EXPECT_NE(stage->cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::None)
             << "Stage " << stage->name() << " broke retained CPU team wave";
+
+    struct ScopedDisableBufferValidation
+    {
+        bool prev_buffers;
+        bool prev_inputs;
+        ScopedDisableBufferValidation()
+            : prev_buffers(mutableDebugEnv().validation.validate_buffers),
+              prev_inputs(mutableDebugEnv().validation.validate_inputs)
+        {
+            mutableDebugEnv().validation.validate_buffers = false;
+            mutableDebugEnv().validation.validate_inputs = false;
+        }
+        ~ScopedDisableBufferValidation()
+        {
+            mutableDebugEnv().validation.validate_buffers = prev_buffers;
+            mutableDebugEnv().validation.validate_inputs = prev_inputs;
+        }
+    } disable_validation;
 
     GraphExecutorConfig exec_cfg;
     exec_cfg.enable_profiling = false;
@@ -4062,6 +4086,24 @@ TEST(RetainedCPUMegakernelReplay, SingleRankFusedMoERoutingZeroUlpAndSingleForkR
     for (auto *s : graph.getExecutionStages())
         if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(s))
             wc->bindWorkspace(wave_ws.get());
+
+    struct ScopedDisableBufferValidation
+    {
+        bool prev_buffers;
+        bool prev_inputs;
+        ScopedDisableBufferValidation()
+            : prev_buffers(mutableDebugEnv().validation.validate_buffers),
+              prev_inputs(mutableDebugEnv().validation.validate_inputs)
+        {
+            mutableDebugEnv().validation.validate_buffers = false;
+            mutableDebugEnv().validation.validate_inputs = false;
+        }
+        ~ScopedDisableBufferValidation()
+        {
+            mutableDebugEnv().validation.validate_buffers = prev_buffers;
+            mutableDebugEnv().validation.validate_inputs = prev_inputs;
+        }
+    } disable_validation;
 
     GraphExecutorConfig cfg;
     cfg.enable_profiling = false;

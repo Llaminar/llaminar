@@ -296,6 +296,21 @@ namespace llaminar2
         return DeviceId::cpu();
     }
 
+    bool RankOrchestrator::requiresDecodeTokenIds() const
+    {
+        if (const IInferenceRunner *pp_sidecar = finalPPSidecarRunner())
+        {
+            if (pp_sidecar->requiresDecodeTokenIds())
+                return true;
+        }
+        for (const auto &runner : device_runners_)
+        {
+            if (runner && runner->requiresDecodeTokenIds())
+                return true;
+        }
+        return false;
+    }
+
     std::shared_ptr<CpuRoutedExpertStorageCache> RankOrchestrator::cpuExpertStorageCache() const noexcept
     {
         if (const IInferenceRunner *pp_sidecar = finalPPSidecarRunner())

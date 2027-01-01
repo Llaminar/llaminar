@@ -4149,7 +4149,7 @@ namespace llaminar2::cpu::nemochonk
             Q8_1Block *act_q8 = nullptr;
         };
 
-        struct PreparedExpertParallelBatch
+        struct PreparedRoutedExpertBatch
         {
             bool all_cpu_nq = false;
             int n_active = 0;
@@ -4187,7 +4187,7 @@ namespace llaminar2::cpu::nemochonk
             return st;
         }
 
-        PreparedExpertParallelBatch buildExpertParallelBatchInPlace(
+        PreparedRoutedExpertBatch buildRoutedExpertBatchInPlace(
             std::span<const ActiveExpertPair> batch,
             const int *route_expert_ids,
             int M,
@@ -4197,7 +4197,7 @@ namespace llaminar2::cpu::nemochonk
             int F_exp,
             const PreallocMoEPlanStorage &st) noexcept
         {
-            PreparedExpertParallelBatch plan{};
+            PreparedRoutedExpertBatch plan{};
             const int nb = static_cast<int>(batch.size());
             if (nb <= 0 || nb > E || M <= 0 || E <= 0 || K <= 0 || D <= 0)
                 return plan;
@@ -4392,9 +4392,9 @@ namespace llaminar2::cpu::nemochonk
         // ZERO activation re-quantization, persistent outer AMXWorkerRegionGuard):
         // Each core owns whole experts end-to-end (gather latent_q8 -> up -> clampedReluSqr->Q8_1 -> down -> scatter),
         // keeping the entire activated hidden tile L1/L2-resident and avoiding M=2 double weight reads.
-        void executeExpertParallelBatchInTeam(
+        void executeRoutedExpertBatchInTeam(
             std::span<const ActiveExpertPair> batch,
-            const PreparedExpertParallelBatch &plan,
+            const PreparedRoutedExpertBatch &plan,
             const Q8_1Block *latent_q8,
             float *route_outputs,
             int K,
@@ -4715,7 +4715,7 @@ namespace llaminar2::cpu::nemochonk
 
             batch_pair_cnt = 0;
             PreparedFusedMoEBatch wave_a_fused{};
-            PreparedExpertParallelBatch wave_a_ep{};
+            PreparedRoutedExpertBatch wave_a_ep{};
             bool wave_a_fallback = false;
 
             if (!defer_route_in_wave_a)
@@ -4747,7 +4747,7 @@ namespace llaminar2::cpu::nemochonk
                 {
                     if (use_ep_prefill)
                     {
-                        wave_a_ep = buildExpertParallelBatchInPlace(
+                        wave_a_ep = buildRoutedExpertBatchInPlace(
                             batch_pairs_span(), route_ids, M, E, K, D, inv.expert_intermediate, plan_storage);
                         wave_a_fallback = !wave_a_ep.all_cpu_nq;
                     }
@@ -4845,7 +4845,7 @@ namespace llaminar2::cpu::nemochonk
                         {
                             if (use_ep_prefill)
                             {
-                                wave_a_ep = buildExpertParallelBatchInPlace(
+                                wave_a_ep = buildRoutedExpertBatchInPlace(
                                     batch_pairs_span(), route_ids, M, E, K, D, inv.expert_intermediate, plan_storage);
                                 wave_a_fallback = !wave_a_ep.all_cpu_nq;
                             }
@@ -4939,7 +4939,7 @@ namespace llaminar2::cpu::nemochonk
                 {
                     if (wave_a_ep.all_cpu_nq && wave_a_ep.n_active > 0)
                     {
-                        executeExpertParallelBatchInTeam(
+                        executeRoutedExpertBatchInTeam(
                             batch_pairs_span(), wave_a_ep, latent_q8, route_outputs, K, D, inv.relu_clamp, team_failed);
                     }
                 }
@@ -4994,7 +4994,7 @@ namespace llaminar2::cpu::nemochonk
                     E, static_cast<int>(total_routes), inv.expert_intermediate, /*need_fused_descs=*/!use_ep_prefill, scratch);
                 if (use_ep_prefill)
                 {
-                    const auto ep_plan = buildExpertParallelBatchInPlace(
+                    const auto ep_plan = buildRoutedExpertBatchInPlace(
                         batch_pairs_span(), route_ids, M, E, K, D, inv.expert_intermediate, w_storage);
                     if (ep_plan.all_cpu_nq)
                     {
@@ -5002,7 +5002,7 @@ namespace llaminar2::cpu::nemochonk
                         auto run_ep_wave = [&]() {
                             llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
                             if (ep_plan.n_active > 0)
-                                executeExpertParallelBatchInTeam(batch_pairs_span(), ep_plan, latent_q8, route_outputs, K, D, inv.relu_clamp, w_failed);
+                                executeRoutedExpertBatchInTeam(batch_pairs_span(), ep_plan, latent_q8, route_outputs, K, D, inv.relu_clamp, w_failed);
                             if (is_final_wave)
                             {
                                 #pragma omp for schedule(static)

@@ -1537,6 +1537,10 @@ TEST(CPUMTP0SidecarReplay, NativeCompactArgmaxQ4WidthGateAndZeroULPParity)
     EXPECT_FALSE(isShadowModeUsingQ4Slab(static_cast<std::uint8_t>(CPULMHeadShadowMode::NativeCompactArgmax)));
 
     // 2. End-to-end LMHeadStage in NativeCompactArgmax mode on Q4_K (retained-team & standalone, tp=1 & tp=2).
+    //    (NativeQuantised GEMM workspace requires AVX2/AVX-512/NEON; Part 1 already covers width-gate logic on Scalar.)
+    if (activeISALevel() == ISALevel::Scalar)
+        return;
+
     const auto &formats = quantizedMoEVerifierFormats();
     const auto it = std::find_if(formats.begin(), formats.end(), [](const auto &f) {
         return std::string_view(f.label) == "Q4_K";

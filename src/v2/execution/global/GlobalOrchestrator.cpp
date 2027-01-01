@@ -2492,7 +2492,18 @@ namespace llaminar2
                  policy.atomic_spans.empty())
         {
             std::vector<double> stage_compute_weights;
-            const auto inv = config_.mpi_ctx ? config_.mpi_ctx->clusterInventory() : nullptr;
+            std::shared_ptr<const ClusterInventory> inv;
+            if (config_.mpi_ctx && config_.mpi_ctx->communicator() != MPI_COMM_NULL)
+            {
+                try
+                {
+                    inv = config_.mpi_ctx->clusterInventory();
+                }
+                catch (const std::logic_error &)
+                {
+                    inv.reset();
+                }
+            }
             if (inv)
             {
                 auto rank_cores = [&](int rank_id) -> double {
@@ -3745,7 +3756,11 @@ namespace llaminar2
             return runner->forwardPrefillChunkSchedule(tokens, seq_len, *prefill, pad_token_id, allow_padding);
         if (phase == ForwardExecutionPhase::Prefill)
             return runner->forwardPrefill(tokens, seq_len);
-        return runner->forward(tokens, seq_len);
+        return runner->forward(
+            (action.has_embedding || runner->primaryDeviceId().is_gpu() || runner->requiresDecodeTokenIds())
+                ? tokens
+                : nullptr,
+            seq_len);
     }
 
     bool GlobalOrchestrator::executeGroupedMTPVerifierStage(

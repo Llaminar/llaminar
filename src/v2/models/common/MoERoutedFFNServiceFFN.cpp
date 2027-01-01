@@ -502,7 +502,11 @@ namespace llaminar2
                 return false;
             const auto &authority = core_.config().moe.expert_overlay_residency_authority;
             if (!authority || !authority->noPeerResidency())
+            {
+                if (!device.is_gpu())
+                    return false;
                 throw std::logic_error("Qwen35 MoE singleton native lowering requires its sealed no-peer residency authority");
+            }
             const auto &proof = *authority->noPeerResidency();
             const auto snapshot = authority->snapshot();
             if (!snapshot || !snapshot->valid())

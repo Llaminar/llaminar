@@ -81,8 +81,19 @@ namespace llaminar2
 
         bool isCpuNodeLocalFallbackDomain(const MoEOverlayRuntimeDomain &domain)
         {
-            if ((domain.scope != ExecutionDomainScope::NODE_LOCAL &&
-                 domain.scope != ExecutionDomainScope::GLOBAL) ||
+            if (domain.scope != ExecutionDomainScope::NODE_LOCAL || domain.participants.empty())
+                return false;
+            return std::all_of(domain.participants.begin(), domain.participants.end(),
+                               [](const auto &participant)
+                               {
+                                   return participant.address.isCPU();
+                               });
+        }
+
+        bool isCpuGlobalContinuationDomain(const MoEOverlayRuntimeDomain &domain)
+        {
+            if (!domain.is_continuation_domain ||
+                domain.scope != ExecutionDomainScope::GLOBAL ||
                 domain.participants.empty())
                 return false;
             return std::all_of(domain.participants.begin(), domain.participants.end(),
@@ -199,6 +210,7 @@ namespace llaminar2
         bool hasContinuationCollectiveRuntime(const MoEOverlayRuntimeDomain &domain)
         {
             return isCpuNodeLocalFallbackDomain(domain) ||
+                   isCpuGlobalContinuationDomain(domain) ||
                    isAcceleratorLocalTPTensorShardedDomain(domain) ||
                    isLocalTPOwnerAssignedDomain(domain) ||
                    isLocalTPReplicatedDomain(domain) ||
@@ -517,6 +529,11 @@ namespace llaminar2
 
         const auto &continuation_domain = requireResolvedDomain(plan->continuation_domain, "continuation_domain");
         const auto &shared_domain = requireResolvedDomain(plan->shared_expert_domain, "shared_expert_domain");
+        for (auto &domain : domains)
+        {
+            if (domain.name == plan->continuation_domain)
+                domain.is_continuation_domain = true;
+        }
         if (options.validate_mvp_root_reachability)
         {
             validateRootDomainReachable(continuation_domain, "continuation", options.current_world_rank);

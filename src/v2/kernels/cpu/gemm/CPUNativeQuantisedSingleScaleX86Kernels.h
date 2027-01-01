@@ -2828,11 +2828,11 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
      * @throws std::invalid_argument For a chunk, a reversed or out-of-row K interval, or a tree outside the matrix.
      */
     template <int Codebook, int Lanes, std::size_t Rows, Reduction Tree, typename Packed>
-    inline void singleScaleRows(const Packed &packed, const std::array<const Q8_1Block *, Rows> &activation,
-                                const std::array<float *, Rows> &output, int chunk, int begin, int end, bool accumulate,
-                                int partitions, int blocks_per_partition,
-                                const std::uint8_t *next_chunk_data,
-                                const avx2_cache_plan::Activation4BitLutAVX2 *act_lut)
+    inline void singleScaleRowsWithPrefetch(const Packed &packed, const std::array<const Q8_1Block *, Rows> &activation,
+                                            const std::array<float *, Rows> &output, int chunk, int begin, int end,
+                                            bool accumulate, int partitions, int blocks_per_partition,
+                                            const std::uint8_t *next_chunk_data = nullptr,
+                                            const avx2_cache_plan::Activation4BitLutAVX2 *act_lut = nullptr)
     {
         static_assert(Rows >= 1 && Rows <= 4);
         requireSingleScaleTile<Tree>(packed, chunk, begin, end, partitions, blocks_per_partition);
@@ -2841,6 +2841,15 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                 packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, 0, next_chunk_data, act_lut);
         return singleScalePolicy<Codebook, Lanes, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative>(
             packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, 0, next_chunk_data, act_lut);
+    }
+
+    template <int Codebook, int Lanes, std::size_t Rows, Reduction Tree, typename Packed>
+    inline void singleScaleRows(const Packed &packed, const std::array<const Q8_1Block *, Rows> &activation,
+                                const std::array<float *, Rows> &output, int chunk, int begin, int end, bool accumulate,
+                                int partitions, int blocks_per_partition)
+    {
+        singleScaleRowsWithPrefetch<Codebook, Lanes, Rows, Tree>(
+            packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, nullptr, nullptr);
     }
 }
 

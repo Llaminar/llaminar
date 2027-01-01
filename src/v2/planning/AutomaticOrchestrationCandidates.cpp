@@ -686,8 +686,6 @@ namespace llaminar2
             result.planning_mode = OrchestrationPlanningMode::Apply;
             result.automatic_planning = {};
             result.config_file_path.clear();
-            if (result.moe_expert_storage_policy.mode == MoERoutedExpertStorageMode::Automatic)
-                result.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Resident;
             return result;
         }
 
@@ -1618,6 +1616,7 @@ namespace llaminar2
             {
                 auto ssd_base_config = config;
                 auto ssd_base_membership = membership;
+                config.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Resident;
                 publish({strategy, std::move(membership), std::move(config)});
                 publishSsdVariants(ssd_base_config, ssd_base_membership);
             }
@@ -1825,6 +1824,7 @@ namespace llaminar2
                     if(stage==stage_count){emit();return;}
                     for(const auto& pool:pools)
                     {
+                        if(caps.cpu_only_pipeline_parallel && !pool.front().address.isCPU())continue;
                         if(widths && pool.size()!=static_cast<std::size_t>((*widths)[stage]))continue;
                         if (pool.size() > 1u && pool.front().address.isCPU())
                         {
@@ -1905,12 +1905,15 @@ namespace llaminar2
             publishOverlay(OrchestrationStrategy::ExpertOverlay,
                 domains, std::move(membership));
         };
+        const bool has_gpu_pool = std::any_of(pools.begin(), pools.end(), [](const Pool &pool) {
+            return !pool.empty() && pool.front().address.isGPU();
+        });
         for (const auto &first : pools)
             for (const auto &second : pools)
             {
                 if (first.front().address.device_type == DeviceType::CPU)
                 {
-                    if (!second.front().address.isCPU() || first.size() != 1u) continue;
+                    if (has_gpu_pool || !second.front().address.isCPU() || first.size() != 1u) continue;
                     const int continuation_node = first.front().node;
                     Pool remote_second;
                     for (const auto &ep : second)

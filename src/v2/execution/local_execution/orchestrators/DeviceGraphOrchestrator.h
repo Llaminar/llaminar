@@ -2129,6 +2129,14 @@ namespace llaminar2
 
         DeviceId primaryDeviceId() const override { return state_.device_id; }
 
+        bool requiresDecodeTokenIds() const override
+        {
+            if (!graph_builder_)
+                return false;
+            const auto &cfg = graph_builder_->config();
+            return cfg.deepseek_v4 != nullptr || cfg.ngram_table_placement != nullptr;
+        }
+
         std::shared_ptr<CpuRoutedExpertStorageCache> cpuExpertStorageCache() const noexcept override
         {
             return graph_builder_ ? graph_builder_->config().moe.cpu_expert_storage_cache : nullptr;

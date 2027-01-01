@@ -44,6 +44,7 @@
 #include "CPUNativeQuantisedFP16.h"
 #include "CPUNativeQuantisedMultiScaleKernels.h"
 #include "CPUNativeQuantisedPreparedFootprint.h"
+#include "CPUNativeQuantisedX86GridTables.h"
 
 namespace llaminar2::cpu::native_quantised::multi_scale::avx512_compact
 {
@@ -1976,9 +1977,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx512_compact
                 partition_count, blocks_per_partition, next_chunk_data, pf_dist, pf_l1);
     }
 
-    /** @brief Runtime dispatcher from compact codebook id to its specialized AVX-512 M=1 kernel. */
+    /** @brief Runtime dispatcher from compact codebook id to its specialized AVX-512 M=1 kernel with next-chunk prefetch. */
     template <Reduction Tree, typename Packed>
-    inline bool dispatchCompactM1AVX512(
+    inline bool dispatchCompactM1AVX512WithPrefetch(
         const Packed &packed,
         const Q8_1Block *activation,
         float *output,
@@ -1994,7 +1995,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx512_compact
         {
             if (partitions == 1 || (blocks_per_partition == 1 && end > begin && partitions >= end - begin))
             {
-                return dispatchCompactM1AVX512<Reduction::Contiguous>(
+                return dispatchCompactM1AVX512WithPrefetch<Reduction::Contiguous>(
                     packed, activation, output, chunk, begin, end, false, 1, 0, next_chunk_data);
             }
         }
@@ -2020,6 +2021,23 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx512_compact
         case 17: run.template operator()<17>(); return true;
         default: return false;
         }
+    }
+
+    /** @brief Runtime dispatcher from compact codebook id to its specialized AVX-512 M=1 kernel. */
+    template <Reduction Tree, typename Packed>
+    inline bool dispatchCompactM1AVX512(
+        const Packed &packed,
+        const Q8_1Block *activation,
+        float *output,
+        int chunk,
+        int begin,
+        int end,
+        bool accumulate,
+        int partitions,
+        int blocks_per_partition)
+    {
+        return dispatchCompactM1AVX512WithPrefetch<Tree>(
+            packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, nullptr);
     }
 
 #undef LLAMINAR_AVX512_COMPACT_EXACT

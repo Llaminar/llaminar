@@ -1771,10 +1771,39 @@ namespace llaminar2
                 return;
             }
 
+            // DeepSeek-V4 hash-routed layers select experts deterministically from token_ids
+            // via hash_table[token * top_k + k]; the other (num_experts - top_k) logits are
+            // never read (unless an image token uses image_bias, stage_dump snapshots logits,
+            // or StageVerifier buffer validation inspects full router_logits).
+            // Evaluate ONLY the top_k hashed expert rows with the exact 0-ULP per-row dot
+            // kernel across all 3 CPU router formats (BF16, FP32, FP16 — 42.7x fewer FLOPs &
+            // DRAM reads for E=256, top_k=6, bit-identical!).
+            const bool can_hash_shortcircuit =
+                !router_scoring_.isSoftmax() &&
+                router_scoring_.hash_table != nullptr &&
+                router_scoring_.token_ids != nullptr &&
+                top_k <= 16 &&
+                (gate_type == TensorType::BF16 ||
+                 gate_type == TensorType::FP32 ||
+                 gate_type == TensorType::FP16) &&
+                !debugEnv().stage_dump.enabled &&
+                !debugEnv().validation.validate_buffers &&
+                [&]() -> bool {
+                    if (!router_scoring_.image_bias)
+                        return true;
+                    for (int r = 0; r < seq_len; ++r)
+                        if (router_scoring_.isImageToken(router_scoring_.token_ids[r]))
+                            return false;
+                    return true;
+                }();
+
             OMP_SINGLE([&]() {
                 result.expert_indices.resize(static_cast<size_t>(seq_len) * top_k);
                 result.expert_weights.resize(static_cast<size_t>(seq_len) * top_k);
-                result.router_logits.resize(static_cast<size_t>(seq_len) * num_experts);
+                if (!can_hash_shortcircuit)
+                    result.router_logits.resize(static_cast<size_t>(seq_len) * num_experts);
+                else
+                    result.router_logits.clear();
             });
 
             /*
@@ -1795,29 +1824,6 @@ namespace llaminar2
              * normalization then retain their serial per-row operation order. The
              * schedule changes ownership only; it cannot change any row's bytes.
              */
-            // DeepSeek-V4 hash-routed layers select experts deterministically from token_ids
-            // via hash_table[token * top_k + k]; the other (num_experts - top_k) logits are
-            // never read (unless an image token uses image_bias or stage_dump snapshots logits).
-            // Evaluate ONLY the top_k hashed expert rows with the exact 0-ULP per-row dot
-            // kernel across all 3 CPU router formats (BF16, FP32, FP16 — 42.7x fewer FLOPs &
-            // DRAM reads for E=256, top_k=6, bit-identical!).
-            const bool can_hash_shortcircuit =
-                !router_scoring_.isSoftmax() &&
-                router_scoring_.hash_table != nullptr &&
-                router_scoring_.token_ids != nullptr &&
-                top_k <= 16 &&
-                (gate_type == TensorType::BF16 ||
-                 gate_type == TensorType::FP32 ||
-                 gate_type == TensorType::FP16) &&
-                !debugEnv().stage_dump.enabled &&
-                [&]() -> bool {
-                    if (!router_scoring_.image_bias)
-                        return true;
-                    for (int r = 0; r < seq_len; ++r)
-                        if (router_scoring_.isImageToken(router_scoring_.token_ids[r]))
-                            return false;
-                    return true;
-                }();
             if (can_hash_shortcircuit)
             {
                 const ISALevel isa = activeISALevel();

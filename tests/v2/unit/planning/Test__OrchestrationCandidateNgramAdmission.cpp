@@ -46,7 +46,10 @@ AutomaticOrchestrationCandidate ngramCandidate(const PlanningModelSource &source
     request.automatic_planning.only_strategies={strategy};
     std::optional<AutomaticOrchestrationCandidate> selected;
     visitAutomaticOrchestrationCandidates(request,source.metadata(),candidateInventory(backend,ranks,gpu_every_rank),[&](auto c) {
-        if(c.membership.discoveryRanks().size()==static_cast<std::size_t>(ranks))selected=std::move(c);
+        if(!selected && c.membership.discoveryRanks().size()==static_cast<std::size_t>(ranks) &&
+           !c.config.moe_expert_storage_policy.enabled() &&
+           !c.config.ngram_table_policy.isHostAdaptive())
+            selected=std::move(c);
     });
     if(!selected)throw std::logic_error("Complete ngram fixture emitted no requested candidate");
     return std::move(*selected);

@@ -64,6 +64,7 @@ namespace llaminar2
         bool local_reachable_for_mvp = false;
 
         int routed_tier_count = 0;
+        bool is_continuation_domain = false;
         bool routed_rebalance_controller_eligible = false;
         std::string rebalance_domain_id;
 

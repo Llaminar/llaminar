@@ -3122,8 +3122,23 @@ namespace llaminar2::cpu::native_quantised
             : ((next_chunk >= 0) ? (packed.interleavedBase() + packed.blockOffset(next_chunk, 0)) : nullptr);
         if (packed.usesCompactMultiScale())
         {
+            if (next_chunk_base != nullptr)
+            {
+                if (packed.codebook_id >= 9 && packed.codebook_id <= 17 &&
+                    multi_scale::avx512_compact::dispatchCompactM1AVX512WithPrefetch<multi_scale::Reduction::Contiguous>(
+                        packed, A_q8, C, chunk, kb_start, kb_end, accumulate, 1, 0, next_chunk_base))
+                    return;
+#if defined(__AVX2__)
+                if (packed.codebook_id == 7)
+                {
+                    multi_scale::x86::singleScaleRowsWithPrefetch<7, 16, 1, multi_scale::Reduction::Contiguous>(
+                        packed, std::array{A_q8}, std::array{C}, chunk, kb_start, kb_end, accumulate, 1, 0, next_chunk_base);
+                    return;
+                }
+#endif
+            }
             multi_scale::dispatch<16>(packed, std::array{A_q8}, std::array{C},
-                                      chunk, kb_start, kb_end, accumulate, 64, next_chunk_base);
+                                      chunk, kb_start, kb_end, accumulate, 64);
             return;
         }
         if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale)
@@ -5355,9 +5370,28 @@ namespace llaminar2::cpu::native_quantised
         const uint8_t *next_chunk_data = nullptr)
     {
         if (packed.usesCompactMultiScale())
+        {
+            if (next_chunk_data != nullptr && K_blocks > 0 && K_blocks == packed.blocks_per_row &&
+                k_tiles > 0 && k_blocks_per_tile > 0 &&
+                static_cast<int64_t>(k_tiles) * k_blocks_per_tile >= K_blocks)
+            {
+                if (packed.codebook_id >= 9 && packed.codebook_id <= 17 &&
+                    multi_scale::avx512_compact::dispatchCompactM1AVX512WithPrefetch<multi_scale::Reduction::OrderedPartitions>(
+                        packed, row, output, chunk, 0, K_blocks, false, k_tiles, k_blocks_per_tile, next_chunk_data))
+                    return;
+#if defined(__AVX2__)
+                if (packed.codebook_id == 7)
+                {
+                    multi_scale::x86::singleScaleRowsWithPrefetch<7, 16, 1, multi_scale::Reduction::OrderedPartitions>(
+                        packed, {row}, {output}, chunk, 0, K_blocks, false, k_tiles, k_blocks_per_tile, next_chunk_data);
+                    return;
+                }
+#endif
+            }
             return multi_scale::dispatchOrdered<16, 1>(
                 packed, {row}, {output}, chunk,
-                K_blocks, k_tiles, k_blocks_per_tile, 64, next_chunk_data);
+                K_blocks, k_tiles, k_blocks_per_tile, 64);
+        }
         // Register-resident continuous-prefetch fast path for Q8_0 ordered partitions:
         // keeps all 4 ZMM partition accumulators in registers across k_tiles (zero stack
         // partial/output roundtrips) and streams cache-adaptive dual-level T1+T0 prefetches
