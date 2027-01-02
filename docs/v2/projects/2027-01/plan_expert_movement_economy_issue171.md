@@ -217,9 +217,10 @@ speed. Registered in `ProductionTestPreflight`.
 
 ### Step 6: final proof
 
-- Six pairs for each of the three workloads, with the rules of step 0 and the final binary, on a `master` that contains
+- Three pairs for each of the three workloads, with the rules of step 0 and the final binary, on a `master` that contains
   #148 if it has merged.
-- **Pass:** all six pairs positive, for each workload we claim. Report the others as not claimed.
+- **Pass:** all three pairs positive, for each workload we claim. Report the others as not claimed. Six pairs were planned.
+  Three are enough, because in step 1 the three runs of each fixed arm differed by at most 1%.
 - Identical output tokens in every pair, and byte-identical logits after reset and replay.
 - Two-GPU runs without CPU experts are unchanged.
 - Unit tests, `ProductionTestPreflight`, zero spills if a kernel changed, and a ROCm build in CI.
@@ -238,7 +239,7 @@ speed. Registered in `ProductionTestPreflight`.
 
 - **GPU time:** in PR #101 one fixed-placement run took about 3 to 4.5 minutes with startup. At that rate, without
   repeats, both H100 are needed for up to 1 hour for the pilot (12 runs), about 1.5 to 2 hours for step 1 (27 runs), and
-  about 2 to 2.5 hours for step 6 (36 runs). The repeat after step 1a comes on top. The V4.1 session uses the same cards
+  about 1 to 1.5 hours for step 6 (18 runs). The repeat after step 1a comes on top. The V4.1 session uses the same cards
   through the same lease.
 - **Step 1a is real kernel work.** The hand-over on the first GPU must go from 14 prefill kernels per layer to 3.
 - **A quiet host is the main risk.** Other sessions compile here. Without quiet windows the repeat rule can make a
