@@ -136,6 +136,19 @@ per token instead of 48. The logits have the same bytes in all three columns.
 | 8,000, varied text | 1,347 | 1,294 | 1,291 |
 | Decode step behind 1,600 tokens | 4.75 | 4.73 | 4.81 |
 
+Complete model, 48 rows per token, Release server with five prefix slots, median of 3 requests without reuse. The server streams tokens in groups of 16, so the first token was
+timed with requests for one token. For the disk and the page cache the same group was subtracted from streamed answers of another start.
+
+| | From the disk | In the page cache | Table in RAM |
+|---|---:|---:|---:|
+| First token, prompt of 330 tokens, three texts | 0.35 to 0.42 s | 0.34 to 0.40 s | 0.34 to 0.39 s |
+| 1,630 tokens, two texts | 1.04 to 1.05 s | 0.97 to 0.99 s | 0.92 to 0.95 s |
+| 8,083 tokens, varied text | 3.06 s | 2.95 s | 2.90 s |
+| Decode per token, all six | 16.6 to 18.8 ms | 16.5 to 18.7 ms | 16.7 to 18.6 ms |
+
+A prompt of 8,000 varied tokens reads 1.3 GiB. With the mapped windows it took 46 s from the disk and 14 s from the page cache. The server holds 131 GiB of host memory with the table on
+the disk and 325 GiB with the table in RAM. Over NFS a row takes 17 us with the same reader, so a chunk waits longer for its rows than it computes.
+
 **Host memory outside or above the plan.** One rank with two cards and its CPU (`cards=cuda:0,cuda:1` with `cpu:0`) plans the workspace of
 its CPU experts twice: 1.19 GiB too much with chunks of 512 rows, 4.75 GiB with 2,048. The complete model may be refused there although
 it fits; two ranks plan it once. `--no-mmap` is accepted, but the cards then copy their dense weights, 4.6 GiB for 10 layers, and no plan
@@ -281,11 +294,18 @@ Authority: `encoding/encoding.py` of the model repository. Golden texts: `script
 - **Cost:** 31 MiB per slot and card at 32,704 tokens, so 154 MiB for five. In the plan of `2xCUDA + 2xCPU` that is 224.0 instead of 224.4 experts per layer on
   the cards. Fewer slots take less. A saved prompt of 8,000 tokens is back after 0.5 ms, its logits read by the host included. Requests without reuse keep
   their bytes and, within noise, their speed.
-- **Complete model, 31 rounds of three coding tasks, with a request for a title between the rounds:** every answer had the same tokens with and without reuse. In the
-  longest task (14 rounds, last prompt 28,373 tokens) the cards read 28,373 prompt tokens instead of 294,099, and all rounds together took 189 s instead of
-  366 s, of which decode takes about 117 s in both. The n-gram table was mapped from a local disk. The rounds with reuse ran first and read its rows from
-  the disk; the repeats found them in the page cache. So the gain is understated, while every second in both columns is longer than with the table in RAM.
-- A second conversation behind a system message of 5,597 tokens took 1.4 s with its 64 new tokens, and 7.0 s when everything was read. What saving the point costs
+- **Complete model, 31 rounds of three coding tasks, n-gram table in RAM.** Each round was asked as the next of its conversation and then with no saved state. Every answer
+  had the same tokens as with the table on a local disk, in two other starts.
+
+  | Task | Rounds | Prompt tokens | Reused | Seconds for the prompts, saved states | without | Seconds for the answers |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Python | 11 | 103,533 | 90,197 | 8.9 | 41.8 | 54.0 |
+  | C++ | 14 | 294,099 | 265,726 | 18.1 | 108.5 | 105.0 |
+  | New file | 6 | 23,371 | 14,610 | 5.9 | 11.5 | 93.1 |
+
+  So the prompts take 33 s instead of 162 s, and the three tasks 285 s instead of 414 s. The last round of the C++ task has its first token after 0.36 s instead of 10.3 s.
+  With the table on a local disk the prompts take 34 s and 164 s.
+- A second conversation behind a system message of 5,597 tokens took 1.4 s with its 64 new tokens, and 7.0 s when everything was read, both with the slower table reads of before. What saving the point costs
   the first conversation is an estimate (0.25 s), not a measurement.
 - Limits: the slots end with the process, and a format without tools drops old reasoning, which changes the last token of the saved prompt.
 
