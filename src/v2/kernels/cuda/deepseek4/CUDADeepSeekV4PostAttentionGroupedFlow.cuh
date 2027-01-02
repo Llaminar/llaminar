@@ -692,7 +692,7 @@ namespace
             const unsigned c = gs.plan.cnt[t];
             if (c)
             {
-                const unsigned clamped = c <= WideGroupScratch::kMaxRows ? c : WideGroupScratch::kMaxRows;
+                const unsigned clamped = c <= rows ? c : rows;
                 atomicAdd(&gs.plan.bucketCnt[clamped], 1u);
             }
             unsigned totalPairs = 0u;
@@ -725,7 +725,7 @@ namespace
             __syncthreads();
             if (const unsigned c = gs.plan.cnt[t]; c)
             {
-                const unsigned clamped = c <= WideGroupScratch::kMaxRows ? c : WideGroupScratch::kMaxRows;
+                const unsigned clamped = c <= rows ? c : rows;
                 const unsigned pos = atomicAdd(&gs.plan.bucketOff[clamped], 1u);
                 gs.plan.lptExp[pos] = t;
             }
@@ -1195,9 +1195,11 @@ namespace
                 if (stripeBlock) resId = stripe;                                                                             // 0..255   (256 blocks)
                 else if (G >= 528u)
                 {
+                    constexpr unsigned kMaxExtraResBlocks = 50u; // Caps extra pool to resId 297..346 so router1 starts cleanly at 347 even if G > 528.
+                    const unsigned extraResEnd = min(G - 1u, kExtraRankStart + kMaxExtraResBlocks);
                     if (b == 0u) resId = kStripes;                                                                           // 256      (  1 block )
                     else if (b >= Rows::kFirstSingle && b < kCoeffStart) resId = kStripes + 1u + (b - Rows::kFirstSingle);   // 257..296 ( 40 blocks)
-                    else if (b >= kExtraRankStart && b < G - 1u) resId = kStripes + 41u + (b - kExtraRankStart);             // 297..346 ( 50 blocks)
+                    else if (b >= kExtraRankStart && b < extraResEnd) resId = kStripes + 41u + (b - kExtraRankStart);        // 297..346 (<=50 blocks)
                     else if (router1) resId = kStripes + 91u + (b - kRouter2Start);                                          // 347..432 ( 86 blocks)
                 }
                 const unsigned resBatch = (rows + maxResGroups - 1u) / maxResGroups;

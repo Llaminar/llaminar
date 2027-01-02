@@ -3,6 +3,7 @@
  * @brief Lower actual device-counted FC and packed-KV suffix publication into the original CUDA primitive family.
  */
 #include "CUDADeepSeekV4DSparkCommittedSuffix.h"
+#include "backends/cuda/CUDADriverApi.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/gemm/CUDACanonicalKPartitionFold.cuh"
 #include <algorithm>
@@ -390,9 +391,16 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span
         args.output[m] = q.output.data();
     }
     const auto native = cuda_detail::explicitStream(stream);
-    int maxOptinSmem = 0, dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess)
-        maxOptinSmem = static_cast<int>(cudaHardwareMetadata().at(dev).shared_memory_optin_per_block);
+    int dev = -1;
+    CUcontext currentCtx = nullptr, streamCtx = nullptr;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 ||
+        CUDADriverApi::instance().ctxGetCurrent(&currentCtx) != CUDA_SUCCESS || !currentCtx ||
+        CUDADriverApi::instance().streamGetCtx(native, &streamCtx) != CUDA_SUCCESS || streamCtx != currentCtx)
+        throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection: current CUDA device must own the explicit stream");
+    const auto &hwInv = cudaHardwareMetadata();
+    if (static_cast<std::size_t>(dev) >= hwInv.size())
+        throw std::out_of_range("DeepSeek-V4 DSpark committed BF16 projection: CUDA device ordinal outside admitted hardware inventory");
+    const std::size_t maxOptinSmem = hwInv.at(dev).shared_memory_optin_per_block;
     const auto enqueue = [&]<int kRows, int kWarpCols>() {
         constexpr int kColumns = kWarpCols * (cuda_detail::kThreads / 32);
         constexpr int kSharedBytes = kRows * W::kSegment * static_cast<int>(sizeof(float));
@@ -406,7 +414,7 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span
             cuda_detail::kThreads, static_cast<std::size_t>(kSharedBytes), args);
         if (!chain) alone.record(native);
     };
-    constexpr int kHopperSmem = 24 * W::kSegment * static_cast<int>(sizeof(float));
+    constexpr std::size_t kHopperSmem = 24u * W::kSegment * sizeof(float);
     if (maxOptinSmem >= kHopperSmem && rows.pitch > 12)
     {
         if (static_cast<std::size_t>(p.columns) * family.size() >= 3072u)
