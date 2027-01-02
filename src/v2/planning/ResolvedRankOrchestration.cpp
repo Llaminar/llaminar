@@ -958,7 +958,7 @@ namespace llaminar2
                 .architecture = profile.architecture});
             if (runtime.gpu_serving_group_refusal.empty()) runtime.gpu_serving_group_seats = std::exchange(runtime.batch_size, 1);
         }
-        // With CPU experts only a server has a session. benchmark and oneshot keep the generation loop for one request.
+        // With CPU experts only a server has a session. benchmark keeps the generation loop for one request.
         // Other models have no such session. They must pass here unchanged, because one exception ends the automatic search.
         else if (const auto mapped = profile.deepseek_v4 && overlay && config.serve_mode ? deepseek4::MappedShardDomain::bind(*overlay) : std::nullopt)
         {

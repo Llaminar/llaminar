@@ -20,14 +20,20 @@ class IServingHostSteps
 {
 public:
     virtual ~IServingHostSteps() = default;
-    /** @brief Before the first body of a window: let the other ranks follow. */
-    virtual bool open(std::string &error) = 0;
+    /**
+     * @brief Before the first body of a window: let the other ranks follow.
+     * @param after_idle The session had nothing to run before this window, so the time since the last body belongs to no step.
+     */
+    virtual bool open(bool after_idle, std::string &error) = 0;
     /** @brief Before a body: fix the expert placement for it. */
     virtual bool begin(std::string &error) = 0;
-    /** @brief Behind a body, once every card has launched it and every CPU expert has returned: release that placement. */
-    virtual bool end(std::string &error) = 0;
-    /** @brief Behind the last body. @param committed Outputs that the window gave to all requests together. */
-    virtual bool close(std::uint64_t committed, std::string &error) = 0;
+    /**
+     * @brief Behind a body, once every card has launched it and every CPU expert has returned: release that placement.
+     * @param decode_rows Rows of a decode step, one for each of its requests; zero for a piece of a prompt.
+     */
+    virtual bool end(std::uint32_t decode_rows, std::string &error) = 0;
+    /** @brief Behind the last body. */
+    virtual bool close(std::string &error) = 0;
     /** @brief End an open window as failed on all ranks, so that none waits for another body. Does nothing without one. */
     virtual void abort() noexcept = 0;
 };

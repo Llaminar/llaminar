@@ -25,7 +25,7 @@ class OrchestrationRunner::ServingOverlaySteps final : public IServingHostSteps
 public:
     explicit ServingOverlaySteps(OrchestrationRunner &runner) : runner_(runner) {}
 
-    bool open(std::string &error) override
+    bool open(bool after_idle, std::string &error) override
     {
         auto &r = runner_;
         const auto refuse = [&](std::string why) { return fail(error, std::move(why)); };
@@ -37,7 +37,9 @@ public:
             return refuse("this rank does not lead the ranks with CPU experts");
         // That controller takes its progress from fields that this command does not carry. Experts on CPUs have a host authority.
         if (r.moe_overlay_device_controller_graph_service_) return refuse("expert movement on this placement is controlled by the GPUs");
-        if (!r.activateMoEOverlayDemandAtRequestBoundary()) return refuse(r.last_error_);
+        // Movement is priced from step times. This starts their clock, so it belongs only behind a pause: between two windows of running
+        // requests it would throw away what the steps beside a movement have shown. Until the demand is active nothing is measured.
+        if ((after_idle || !authority->optimizationDemandActive()) && !r.activateMoEOverlayDemandAtRequestBoundary()) return refuse(r.last_error_);
         r.ensureFiniteDevicePlacementArmed();
         const auto placement = authority->snapshot();
         if (!placement || !placement->valid() || r.moe_overlay_inference_command_sequence_ == std::numeric_limits<std::uint64_t>::max())
@@ -50,18 +52,30 @@ public:
             .command_id = ++r.moe_overlay_inference_command_sequence_, .initial_placement_epoch = placement->epoch}, &error) || refuse(error);
     }
     bool begin(std::string &error) override { return (window_ && window_->command.beginGraphSequence(0, &error)) || fail(error, error); }
-    bool end(std::string &error) override { return (window_ && window_->command.retireGraphSequence(&error)) || fail(error, error); }
-    bool close(std::uint64_t committed, std::string &error) override
+    bool end(std::uint32_t decode_rows, std::string &error) override
+    {
+        // A piece of a prompt reports itself here, see retired_prefill_progress_sink.
+        if (!window_ || !window_->command.retireGraphSequence(&error)) return fail(error, error);
+        window_->decoded += decode_rows;
+        // Each body is a step, and steps of other sizes are not compared. So the report cannot wait for the end of the window.
+        if (const auto &movement = runner_.moe_expert_overlay_maintenance_service_; movement && decode_rows)
+            movement->notifyInferenceProgress({.phase = decode_rows > 1u ? MoEOverlayInferenceProgressPhase::GroupedDecode : MoEOverlayInferenceProgressPhase::Decode,
+                .completed_logical_tokens = decode_rows});
+        return true;
+    }
+    bool close(std::string &error) override
     {
         auto &r = runner_;
         if (!window_ || !window_->command.complete(&error)) return fail(error, error);
         // The expert ranks see tickets, not tokens. Their movement needs the same count as the one of this rank.
-        auto tokens = static_cast<std::int32_t>(committed);
+        auto tokens = window_->decoded;
         r.mpi_ctx_->broadcast_int32(&tokens, 1, r.mpi_coordinated_root_rank_);
         window_->all_ranks.markCompleted();
         window_.reset();
-        // The placement of the last body is released, so a new one may be published now.
-        return !committed || r.maybeApplyMoERebalance(committed) || fail(error, "expert movement after a serving window failed: " + r.last_error_);
+        r.request_state_clean_ = false;
+        r.host_retired_prefill_tokens_.store(0u, std::memory_order_release); // Only the prefill of a single request settles against it.
+        const auto &movement = r.moe_expert_overlay_maintenance_service_;
+        return !movement || movement->healthy() || fail(error, "expert movement beside a serving window failed: " + movement->failureMessage());
     }
     void abort() noexcept override { window_.reset(); }
 
@@ -80,6 +94,7 @@ private:
             : all_ranks(&mpi, true, "SERVING_WINDOW", &failure), command(std::move(coordinator)) {}
         ScopedMPIRootCommandFailureAbort all_ranks;
         ScopedMoEOverlayRootCommand command;
+        std::int32_t decoded = 0; ///< Decode rows of all bodies, so tokens of all requests together.
     };
     OrchestrationRunner &runner_;
     std::string failure_;

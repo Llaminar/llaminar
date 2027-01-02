@@ -64,6 +64,7 @@ public:
     const ServingPageBuffer *collect(int seat, std::uint32_t first_page, std::uint32_t rows, ServingStateSource state, bool logits, std::string &error) override;
     bool run(std::span<const serving_step::Command> commands, std::uint32_t steps, ServingWindowResult &result, std::string &error) override;
     bool bindHostSteps(IServingHostSteps *steps) override;
+    void resumeAfterIdle() override;
 
     /** @return The window of one card. For tests and statistics; use it on the worker of that card. */
     CUDAServingWindowDevice &card(std::size_t i) const;

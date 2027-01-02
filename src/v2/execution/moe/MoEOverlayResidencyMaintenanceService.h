@@ -80,6 +80,7 @@ namespace llaminar2
     {
         Prefill, ///< Ordinary or restored-prefix prefill rows completed.
         Decode,  ///< Serial or speculative decode output tokens completed.
+        GroupedDecode, ///< One step for several requests of a serving session, one token each. The experts record it as grouped demand.
     };
 
     /**

@@ -196,7 +196,7 @@ protected:
         ASSERT_TRUE(graph.ok) << graph.error;
         ASSERT_TRUE(coordinator->armParticipantGraph(graph));
         ASSERT_TRUE(coordinator->finishParticipantGraph(graph, true));
-        ASSERT_TRUE(window.steps->end(error)) << error;
+        ASSERT_TRUE(window.steps->end(role == Role::MainDecode ? requests : 0, error)) << error;
         EXPECT_EQ(authority->activeTicketCount(), 0u) << "between two bodies experts may move";
     }
 
@@ -210,43 +210,43 @@ protected:
 };
 const std::string kWindow = "broadcast from 0: " + std::to_string(static_cast<int>(OrchestrationRunner::MPICommand::SERVING_WINDOW));
 
-/** @test A window is one command: its tag, a ticket for each body, its end, and then the tokens that it gave. Binding alone says nothing. */
+/** @test A window is one command: its tag, a ticket for each body, its end, and then its decode rows. Binding alone says nothing. */
 TEST_F(ServingOverlaySteps, AWindowIsOneCommandWithATicketForEachBody)
 {
     ASSERT_NE(window.steps, nullptr);
     EXPECT_EQ(log, Log{});
-    ASSERT_TRUE(window.steps->open(error)) << error;
+    ASSERT_TRUE(window.steps->open(true, error)) << error;
     ASSERT_NO_FATAL_FAILURE(body(Role::MainDecode, 3, 1));
     ASSERT_NO_FATAL_FAILURE(body(Role::MainPrefill, 1, 16));
-    ASSERT_TRUE(window.steps->close(5, error)) << error;
-    EXPECT_EQ(log, (Log{kWindow, "command 1 begins", "requests 3", "experts returned", "prompt rows 16", "experts returned", "command ends", "broadcast from 0: 5"}));
+    ASSERT_TRUE(window.steps->close(error)) << error;
+    EXPECT_EQ(log, (Log{kWindow, "command 1 begins", "requests 3", "experts returned", "prompt rows 16", "experts returned", "command ends", "broadcast from 0: 3"}));
     log.clear();
     window.steps->abort(); // Without an open window there is nothing to end.
     EXPECT_EQ(log, Log{});
-    ASSERT_TRUE(window.steps->open(error)) << error;
+    ASSERT_TRUE(window.steps->open(true, error)) << error;
     ASSERT_NO_FATAL_FAILURE(body(Role::MainDecode, 4, 1));
-    ASSERT_TRUE(window.steps->close(0, error)) << error;
-    EXPECT_EQ(log, (Log{kWindow, "command 2 begins", "requests 4", "experts returned", "command ends", "broadcast from 0: 0"}));
+    ASSERT_TRUE(window.steps->close(error)) << error;
+    EXPECT_EQ(log, (Log{kWindow, "command 2 begins", "requests 4", "experts returned", "command ends", "broadcast from 0: 4"}));
 }
 
 /** @test An open window that fails aborts its command once, and its tokens are never sent. */
 TEST_F(ServingOverlaySteps, AFailedWindowAbortsItsCommand)
 {
-    ASSERT_TRUE(window.steps->open(error)) << error;
+    ASSERT_TRUE(window.steps->open(true, error)) << error;
     ASSERT_NO_FATAL_FAILURE(body(Role::MainDecode, 2, 1));
-    EXPECT_FALSE(window.steps->open(error)) << "two windows at once";
+    EXPECT_FALSE(window.steps->open(true, error)) << "two windows at once";
     window.steps->abort();
     window.steps->abort();
     EXPECT_EQ(log, (Log{kWindow, "command 1 begins", "requests 2", "experts returned", "command aborted"}));
     EXPECT_FALSE(window.steps->begin(error));
-    EXPECT_FALSE(window.steps->close(1, error));
+    EXPECT_FALSE(window.steps->close(error));
 }
 
 /** @test open() can fail when the tag is already out. Nothing follows it, neither a body nor tokens. */
 TEST_F(ServingOverlaySteps, ACommandThatDoesNotBeginIsNotFollowedByAnything)
 {
     publisher->refuses = true;
-    EXPECT_FALSE(window.steps->open(error));
+    EXPECT_FALSE(window.steps->open(true, error));
     EXPECT_NE(error, "");
     window.steps->abort();
     ASSERT_GE(log.size(), 2u);

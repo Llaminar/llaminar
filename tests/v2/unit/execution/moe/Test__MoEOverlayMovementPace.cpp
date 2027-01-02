@@ -73,6 +73,24 @@ namespace llaminar2
         }
     }
 
+    /** Steps of several requests in a serving session are grouped demand for the experts. Without a time of its own that demand would price no move. */
+    TEST(MoEOverlayMovementPace, StepsOfAServingSessionGiveGroupedDemandATime)
+    {
+        constexpr auto grouped = ExpertHistogramSource::GroupedVerifier;
+        const auto phase = expertHistogramProductionSourceIndex(grouped);
+        Replay replay;
+        replay.request();
+        for (int i = 0; i < 10; ++i) replay.step(grouped, 8u, 50u * kMs);
+        const auto step = replay.observer.usualStep(phase, 64u); // A demand window spans several steps.
+        ASSERT_TRUE(step);
+        EXPECT_EQ(step->second, 8u);
+        EXPECT_NEAR(step->first.ns, 50.0 * kMs, 1.0);
+        EXPECT_FALSE(replay.observer.usualStep(0u, 64u)) << "a step of one request is another kind of demand";
+        replay.step(kPrefill, 512u, 400u * kMs); // A piece of a prompt between two steps has its own time.
+        replay.step(grouped, 8u, 50u * kMs);
+        EXPECT_NEAR(replay.observer.usualStep(phase, 64u)->first.ns, 50.0 * kMs, 1.0);
+    }
+
     /** A wave is shorter than a prefill chunk. Its cost shows only when the chunk completes. */
     TEST(MoEOverlayMovementPace, SettlesAWaveThatEndsInsideAPrefillChunk)
     {

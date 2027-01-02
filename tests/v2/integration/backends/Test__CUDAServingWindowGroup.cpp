@@ -73,12 +73,13 @@ struct Setup
 struct RecordedSteps final : IServingHostSteps
 {
     int windows = 0, bodies = 0, aborts = 0, refused_body = 0;
-    std::uint64_t committed = 0;
     bool in_window = false, in_body = false, refuses_open = false, refuses_close = false;
-    bool open(std::string &error) override
+    int after_idle = 0, decode_rows = 0;
+    bool open(bool idle, std::string &error) override
     {
         EXPECT_FALSE(in_window);
         ++windows;
+        after_idle += idle;
         in_window = true;
         if (refuses_open) error = "no window";
         return !refuses_open;
@@ -89,13 +90,12 @@ struct RecordedSteps final : IServingHostSteps
         if (++bodies == refused_body) { error = "no placement"; return false; }
         return in_body = true;
     }
-    bool end(std::string &) override { EXPECT_TRUE(in_body); in_body = false; return true; }
-    bool close(std::uint64_t tokens, std::string &error) override
+    bool end(std::uint32_t rows, std::string &) override { EXPECT_TRUE(in_body); in_body = false; decode_rows += rows; return true; }
+    bool close(std::string &error) override
     {
         EXPECT_TRUE(in_window && !in_body);
         if (refuses_close) { error = "no end"; return false; }
         in_window = false;
-        committed += tokens;
         return true;
     }
     void abort() noexcept override { ++aborts; in_window = in_body = false; }
@@ -440,7 +440,9 @@ TEST(CUDAServingWindowGroup, TurnsOfTheHostGiveWhatTheLoopGives)
             EXPECT_GT(tier.readings, 0u);
             EXPECT_FALSE(server.steps.in_window);
             EXPECT_EQ(server.steps.aborts, 0);
-            EXPECT_EQ(server.steps.committed, tokens);
+            // Every token but the first one of a request comes from a decode row, and the session paused only between the two rounds.
+            EXPECT_EQ(server.steps.decode_rows + 2 * requests.size(), tokens);
+            EXPECT_EQ(server.steps.after_idle, 2);
             for (const auto &card : server.cards) EXPECT_EQ(card.model->launches, server.steps.bodies) << "a copy of staged rows is no work for the host";
             // An idle session and one that only gives its seats back leave the other ranks alone.
             const int windows = server.steps.windows;

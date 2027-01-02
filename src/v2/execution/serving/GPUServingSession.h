@@ -94,6 +94,8 @@ public:
      * @return False if its bodies need no host. Then @p steps is not kept. Otherwise run() fails without one.
      */
     virtual bool bindHostSteps(IServingHostSteps *steps) { (void)steps; return false; }
+    /** @brief Until now the session had nothing to run. Called before the next run(). */
+    virtual void resumeAfterIdle() {}
 };
 
 class GPUServingSession final : public IServingSession
@@ -172,6 +174,7 @@ private:
     std::uint64_t last_incarnation_ = 0;
     std::uint32_t last_order_ = 0;
     std::uint64_t suspensions_ = 0;
+    bool idle_ = true;                            ///< Nothing could run at some point since the last window.
     bool releases_first_ = false;                 ///< The commands let a request produce its first output.
     double last_step_ms_ = 0.0;                   ///< Smoothed wall ms per executed step for streaming flush cadence.
     std::string failure_;

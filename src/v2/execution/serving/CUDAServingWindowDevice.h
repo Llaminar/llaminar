@@ -114,6 +114,8 @@ public:
     ServingTurn planned() const;
     /** @return Whether the body of @p turn needs the host; copying rows of a lower tier does not. */
     bool needsHost(const ServingTurn &turn) const;
+    /** @return Rows of a decode step, or zero for a piece of a prompt. @p turn must need the host. */
+    std::uint32_t decodeRows(const ServingTurn &turn) const;
     /** @brief Run the body of @p turn, take its tokens and plan the next turn. Returns when the host has served the body. */
     bool runTurn(const ServingTurn &turn, std::string &error);
     /** @brief Close the window behind the last turn; finish() reads its report. */

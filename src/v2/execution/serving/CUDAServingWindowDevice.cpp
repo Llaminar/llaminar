@@ -922,6 +922,11 @@ bool CUDAServingWindowDevice::launch(std::string &error)
 }
 ServingTurn CUDAServingWindowDevice::planned() const { return *impl_->hosted.planned; }
 bool CUDAServingWindowDevice::needsHost(const ServingTurn &turn) const { return turn.body < impl_->hosted.bodies.size() && impl_->hosted.bodies[turn.body].model; }
+std::uint32_t CUDAServingWindowDevice::decodeRows(const ServingTurn &turn) const
+{
+    const auto &body = impl_->hosted.bodies.at(turn.body);
+    return body.piece ? 0u : static_cast<std::uint32_t>(body.rows);
+}
 bool CUDAServingWindowDevice::runTurn(const ServingTurn &turn, std::string &error)
 {
     auto &d = *impl_;

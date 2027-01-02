@@ -560,7 +560,7 @@ namespace llaminar2
             SERVING_OPEN = 11,       ///< Open a pool for continuous batching (followed by its seats)
             SERVING_OPERATION = 12,  ///< One operation of the session (followed by word count + words)
             SERVING_CLOSE = 13,      ///< Release that pool
-            SERVING_WINDOW = 14,     ///< Follow the expert tickets of one window of a GPU session (followed by the tokens that it gave)
+            SERVING_WINDOW = 14,     ///< Follow the expert tickets of one window of a GPU session (followed by its decode rows)
             SHUTDOWN = 99            ///< Exit the worker loop
         };
 

@@ -177,7 +177,7 @@ namespace llaminar2
             std::lock_guard lock(mutex_);
             const auto &usual = phases_.at(phase).usual;
             auto known = usual.find(window_tokens);
-            if (known == usual.end() && phase == 0u && latest_phase_ == 0u) known = usual.find(latest_tokens_);
+            if (known == usual.end() && phase != kPrefillPhase && latest_phase_ == phase) known = usual.find(latest_tokens_);
             if (known == usual.end()) return std::nullopt;
             return std::pair{known->second, known->first};
         }
@@ -216,6 +216,7 @@ namespace llaminar2
             comparable_ = true;
         }
 
+        static constexpr std::size_t kPrefillPhase = expertHistogramProductionSourceIndex(ExpertHistogramSource::PrefillChunk);
         static constexpr double kNewestWeight = 0.25;     ///< Averages the jitter of a few steps.
         static constexpr double kBoundWeight = 0.25;      ///< In waves like the first one.
         static constexpr unsigned kDisturbedInARow = 8u;  ///< A ninth of the steps of each size then stays free for the comparison.

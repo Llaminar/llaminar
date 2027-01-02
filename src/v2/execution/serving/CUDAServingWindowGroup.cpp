@@ -121,6 +121,7 @@ struct CUDAServingWindowGroup::Impl
     /** @brief Run a window whose bodies need the host: read what the cards plan, and launch each body on all of them. */
     bool runHosted(ServingWindowResult &result, std::string &error);
     IServingHostSteps *host = nullptr; ///< Borrowed from the session's owner.
+    bool after_idle = true;            ///< For the next window that has a body.
 };
 
 CUDAServingWindowGroup::CUDAServingWindowGroup(const GPUServingGeometry &geometry, std::vector<Card> cards, const GPUServingCodecParameters &codec, Limits limits)
@@ -256,6 +257,7 @@ bool CUDAServingWindowGroup::bindHostSteps(IServingHostSteps *steps)
     impl_->host = steps;
     return true;
 }
+void CUDAServingWindowGroup::resumeAfterIdle() { impl_->after_idle = true; }
 bool CUDAServingWindowGroup::Impl::runHosted(ServingWindowResult &result, std::string &error)
 {
     auto &d = *this;
@@ -278,7 +280,7 @@ bool CUDAServingWindowGroup::Impl::runHosted(ServingWindowResult &result, std::s
         {
             if (!d.host) return fail("nobody serves its CPU experts");
             // open() can fail after the other ranks have heard of the window, so a failure here ends it there as well.
-            if (!std::exchange(opened, true) && !d.host->open(why)) return fail(why);
+            if (!std::exchange(opened, true) && !d.host->open(std::exchange(d.after_idle, false), why)) return fail(why);
             if (!d.host->begin(why)) return fail(why);
         }
         try
@@ -299,20 +301,18 @@ bool CUDAServingWindowGroup::Impl::runHosted(ServingWindowResult &result, std::s
         {
             return fail(e.what());
         }
-        if (needs && !d.host->end(why)) return fail(why);
+        if (needs && !d.host->end(d.windows.front()->decodeRows(turn), why)) return fail(why);
     }
     if (!d.onAll(why, [&](std::size_t i, std::string &reason) { return d.windows[i]->close(reason); })) return fail(why);
     if (!d.wait(d.cards.size(), d.limits.window)) return fail("its report took longer than " + std::to_string(d.limits.window.count()) + " ms");
     const bool good = d.finishAll(result, error);
-    std::uint64_t committed = 0;
-    for (const auto &outputs : result.outputs) committed += outputs.size();
     if (!opened) return good;
     if (!good)
     {
         d.host->abort();
         return false;
     }
-    if (d.host->close(committed, why)) return true;
+    if (d.host->close(why)) return true;
     d.host->abort();
     return d.seal(error, "a serving window with CPU experts could not end on all ranks: " + why);
 }
