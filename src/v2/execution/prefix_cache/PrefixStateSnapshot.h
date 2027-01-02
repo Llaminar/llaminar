@@ -294,12 +294,15 @@ namespace llaminar2
          * @param prompt_tokens Actual incoming prompt length.
          * @param restored_tokens Actual common restored boundary.
          * @param stable_segment_tokens Optional routed-prefill alignment.
+         * @param shared_tokens Beginning that other conversations share, saved as it is; 0 for none.
          * @return Immutable reusable and terminal publication boundaries.
          * @throws std::invalid_argument for an invalid admission or token range.
          */
         static PrefixHarvestSchedule forPrefill(
             const PrefixLookupResult &admission, int prompt_tokens,
-            int restored_tokens, int stable_segment_tokens = 0);
+            int restored_tokens, int stable_segment_tokens = 0, int shared_tokens = 0);
+        /** @return The checkpoint that other conversations share; 0 for none. */
+        int sharedTokens() const noexcept { return shared_tokens_; }
         /** @return Exact final prompt frontier, never graph bucket capacity. */
         int promptTokens() const noexcept { return prompt_tokens_; }
         /** @return Strictly increasing live frontiers after restore and before the tail. */
@@ -307,9 +310,10 @@ namespace llaminar2
 
     private:
         /** @brief Construct only after the factory authenticates every frontier. */
-        PrefixHarvestSchedule(int prompt_tokens, std::vector<int> checkpoints)
-            : prompt_tokens_(prompt_tokens), checkpoints_(std::move(checkpoints)) {}
+        PrefixHarvestSchedule(int prompt_tokens, std::vector<int> checkpoints, int shared_tokens)
+            : prompt_tokens_(prompt_tokens), shared_tokens_(shared_tokens), checkpoints_(std::move(checkpoints)) {}
         int prompt_tokens_;
+        int shared_tokens_;
         std::vector<int> checkpoints_;
     };
 

@@ -11,6 +11,7 @@
  */
 
 #include "ToolCallParser.h"
+#include "DeepSeekV41ChatEncoding.h"
 #include "Logger.h"
 #include "PythonJson.h"
 #include <nlohmann/json.hpp>
@@ -20,6 +21,7 @@
 #include <iomanip>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 
 using json = nlohmann::json;
@@ -1092,6 +1094,38 @@ namespace llaminar2
         return result;
     }
 
+    /** @brief Parse a complete DeepSeek-V4.1 answer with the reader of a stream. */
+    static ToolCallParseResult parseDeepSeekV41(const std::string &text, const std::optional<std::vector<size_t>> &tag_tokens)
+    {
+        deepseek41::ToolCallReader reader(tag_tokens ? ToolTagRecognition::Token : ToolTagRecognition::Spelling);
+        ToolCallParseResult result;
+        const auto fold = [&](std::vector<ToolCallStreamEvent> events) {
+            for (auto &event : events)
+                if (event.kind == ToolCallStreamEvent::Kind::ToolCall)
+                    result.tool_calls.push_back(std::move(event.tool_call));
+                else
+                {
+                    if (event.malformed_tool_call)
+                        result.malformed_tool_calls.push_back(std::move(*event.malformed_tool_call));
+                    result.content += event.content;
+                }
+        };
+        const std::string_view all(text), tag(deepseek41::kDsmlToken);
+        size_t at = 0;
+        if (tag_tokens)
+            for (const size_t token : *tag_tokens)
+            {
+                if (token < at || token > all.size() || all.substr(token, tag.size()) != tag)
+                    throw std::invalid_argument("The places of the tag tokens must ascend without overlap and name a tag token in the text");
+                fold(reader.read(all.substr(at, token - at)));
+                at = token + tag.size();
+                fold(reader.readTagToken(tag));
+            }
+        fold(reader.read(all.substr(at)));
+        fold(reader.finish());
+        return result;
+    }
+
     // =========================================================================
     // Mistral V15 format parser ([TOOL_CALLS]<name>(?:[CALL_ID]<id>)?[ARGS]<json_obj>)
     // =========================================================================
@@ -1400,7 +1434,7 @@ namespace llaminar2
     // =========================================================================
 
     ToolCallParseResult parseToolCalls(const std::string &text, ToolCallFormat format,
-                                     const json &tools)
+                                     const json &tools, const std::optional<std::vector<size_t>> &tag_tokens)
     {
         switch (format)
         {
@@ -1412,6 +1446,9 @@ namespace llaminar2
 
         case ToolCallFormat::DEEPSEEK_V4_DSML:
             return parseDeepSeekV4Dsml(text, tools);
+
+        case ToolCallFormat::DEEPSEEK_V41_DSML:
+            return parseDeepSeekV41(text, tag_tokens);
 
         case ToolCallFormat::MISTRAL_V15:
             return parseMistralV15(text, tools);
@@ -1449,6 +1486,9 @@ namespace llaminar2
         case ToolCallFormat::DEEPSEEK_V4_DSML:
             return text.find(kDsmlInvokePrefix) != std::string::npos;
 
+        case ToolCallFormat::DEEPSEEK_V41_DSML:
+            return text.find(deepseek41::ToolCallReader::invokePrefix()) != std::string::npos;
+
         case ToolCallFormat::MISTRAL_NEMO:
         case ToolCallFormat::MISTRAL_V15:
             return text.find("[TOOL_CALLS]") != std::string::npos;
@@ -1458,39 +1498,40 @@ namespace llaminar2
         }
     }
 
-    StreamingToolCallSplitter::Event
-    StreamingToolCallSplitter::Event::contentEvent(std::string text)
+    ToolCallStreamEvent ToolCallStreamEvent::contentEvent(std::string text)
     {
-        Event event;
+        ToolCallStreamEvent event;
         event.kind = Kind::Content;
         event.content = std::move(text);
         return event;
     }
 
-    StreamingToolCallSplitter::Event
-    StreamingToolCallSplitter::Event::toolCallEvent(ToolCall call)
+    ToolCallStreamEvent ToolCallStreamEvent::toolCallEvent(ToolCall call)
     {
-        Event event;
+        ToolCallStreamEvent event;
         event.kind = Kind::ToolCall;
         event.tool_call = std::move(call);
         return event;
     }
 
-    StreamingToolCallSplitter::Event
-    StreamingToolCallSplitter::Event::malformedToolCallEvent(
+    ToolCallStreamEvent ToolCallStreamEvent::malformedToolCallEvent(
         std::string raw_block,
         MalformedToolCallDiagnostic diagnostic)
     {
-        Event event;
+        ToolCallStreamEvent event;
         event.kind = Kind::Content;
         event.content = std::move(raw_block);
         event.malformed_tool_call = std::move(diagnostic);
         return event;
     }
 
-    StreamingToolCallSplitter::StreamingToolCallSplitter(ToolCallFormat format, json tools)
+    StreamingToolCallSplitter::StreamingToolCallSplitter(ToolCallFormat format, json tools, ToolTagRecognition recognition)
         : format_(format), tools_(std::move(tools))
     {
+        if (format_ == ToolCallFormat::DEEPSEEK_V41_DSML)
+            deepseek41_.emplace(recognition);
+        else if (recognition == ToolTagRecognition::Token)
+            throw std::logic_error("Only the tool tags of DeepSeek-V4.1 are known by their token");
         switch (format_)
         {
         case ToolCallFormat::HERMES_2_PRO:
@@ -1513,15 +1554,25 @@ namespace llaminar2
     std::vector<StreamingToolCallSplitter::Event>
     StreamingToolCallSplitter::process(std::string_view text)
     {
+        if (deepseek41_)
+            return deepseek41_->read(text);
         if (!text.empty())
             buffer_.append(text.data(), text.size());
         return drain(/*terminal=*/false);
     }
 
     std::vector<StreamingToolCallSplitter::Event>
+    StreamingToolCallSplitter::processTagToken(std::string_view text)
+    {
+        if (!deepseek41_)
+            throw std::logic_error("Only the tool tags of DeepSeek-V4.1 are known by their token");
+        return deepseek41_->readTagToken(text);
+    }
+
+    std::vector<StreamingToolCallSplitter::Event>
     StreamingToolCallSplitter::flush()
     {
-        return drain(/*terminal=*/true);
+        return deepseek41_ ? deepseek41_->finish() : drain(/*terminal=*/true);
     }
 
     std::vector<StreamingToolCallSplitter::Event>
@@ -1698,10 +1749,12 @@ namespace llaminar2
 
     nlohmann::json toolCallToJson(const ToolCall &tc)
     {
-        return {
+        nlohmann::json call = {
             {"id", tc.id},
             {"type", "function"},
             {"function", {{"name", tc.name}, {"arguments", tc.arguments}}}};
+        if (!tc.name_space.empty()) call["namespace"] = tc.name_space;
+        return call;
     }
 
 } // namespace llaminar2

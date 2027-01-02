@@ -29,7 +29,7 @@ TEST(SharedPredictorConfig, CLISelectsExactPathWithNoMTPWithoutChangingMainPath)
 TEST(SharedPredictorConfig, YAMLLosslessDocumentRoundTripPreservesSourceAndNgramPolicy)
 {
     OrchestrationConfigParser parser;
-    const auto c=parser.parseYamlString("model: /models/main.gguf\nmtp:\n  model: /models/dense draft.gguf\n  enabled: false\nngram:\n  storage: mmap\n  mmap_window_bytes: 1048576\n  mmap_window_count: 2\n");
+    const auto c=parser.parseYamlString("model: /models/main.gguf\nmtp:\n  model: /models/dense draft.gguf\n  enabled: false\nngram:\n  storage: mmap\n");
     ASSERT_TRUE(c.shared_predictor); EXPECT_EQ(c.shared_predictor->path(),"/models/dense draft.gguf"); EXPECT_FALSE(c.mtp.enabled);
     const auto wire=serializeOrchestrationConfig(c); const auto copy=deserializeOrchestrationConfig(wire);
     EXPECT_EQ(copy.shared_predictor,c.shared_predictor); EXPECT_EQ(copy.model_path,c.model_path);

@@ -29,6 +29,10 @@
 #include "../../../transfer/TransferEngine.h"
 #include "../../../utils/Logger.h"
 #include "../../../utils/PerfStatsCollector.h"
+#include "planning/PhysicalMemoryAuthority.h"
+#ifdef HAVE_CUDA
+#include "kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -3654,5 +3658,112 @@ namespace llaminar2
                     ? static_cast<int>(transaction->stageOrdinal())
                     : 0);
         return info;
+    }
+
+    MoEOverlayActivationGridLanes::MoEOverlayActivationGridLanes(DeviceId device, std::vector<MoEOverlayMappedActivationDeviceLane> lanes,
+        MoEOverlayRoutePlacementDeviceBinding placement, std::int32_t physical_rows, std::int32_t first_model_layer,
+        std::shared_ptr<PhysicalMemoryAuthority> memory)
+        : device_(device), lanes_(std::move(lanes)), placement_(placement), physical_rows_(physical_rows), first_model_layer_(first_model_layer),
+          memory_(std::move(memory)), kernel_(KernelFactory::createMoEKernel(device))
+    {
+        std::int32_t width = 0, routes = 0;
+        if (!memory_ || !placement_.valid() || !validLaneTransaction(lanes_, device_, physical_rows_, 0u, first_model_layer_, &width, &routes))
+            throw std::invalid_argument("Resident grids need admitted follower lanes of one shape");
+    }
+
+    MoEOverlayActivationGridLanes::~MoEOverlayActivationGridLanes() = default;
+
+    MoEOverlayActivationGridLane MoEOverlayActivationGridLanes::bind(const MoEOverlayMappedActivationDeviceLane &lane,
+        const MoEOverlayRoutePlacementDeviceBinding &placement, std::int32_t physical_rows, std::uint32_t stage_ordinal, std::int32_t model_layer_index)
+    {
+        const auto payload = lane.dispatchPayload(physical_rows);
+        if (!validLaneStage(lane, lane.device, physical_rows, stage_ordinal, model_layer_index) || !payload.valid() || !placement.valid())
+            throw std::invalid_argument("A resident grid received an incomplete follower lane");
+        const auto bank = moeOverlayActivationBufferIndex(stage_ordinal);
+        const auto timeline = moeOverlayActivationLeasedTimelineValue(moeOverlayActivationBufferVisit(stage_ordinal));
+        MoEOverlayActivationGridLane ends{
+            .dispatch = {.placement = placement, .packet = payload.packet, .hidden_payload_layout = payload.selection.layout, .control = lane.control_device,
+                         .grant = lane.grant_device, .target_participant_id = lane.target_participant_id, .original_invocations = lane.original_invocations,
+                         .retained_stage_count = lane.retained_stage_count, .physical_rows = physical_rows, .stage_ordinal = stage_ordinal,
+                         .model_layer_index = model_layer_index, .shared_row_writer = payload.requiresBulkPublication(), .prefill_wire_policy = lanePrefillWirePolicy(lane)},
+            .returned = {.dispatch = payload.packet, .returned = lane.returned, .control = lane.control_device, .grant = lane.grant_device,
+                         .original_invocations = lane.original_invocations, .retained_stage_count = lane.retained_stage_count, .physical_rows = physical_rows,
+                         .stage_ordinal = stage_ordinal, .model_layer_index = model_layer_index, .prefill_wire_policy = lanePrefillWirePolicy(lane)}};
+        if (!bindKernelTimelinePublication(lane, lane.dispatch_signal_offsets[bank], timeline, &ends.release, "grid dispatch") ||
+            !bindKernelTimelineWait(lane, lane.return_signal_offsets[bank], timeline, &ends.arrival, "grid return"))
+            throw std::runtime_error("A resident grid could not bind the timeline of a follower lane");
+        return ends;
+    }
+
+    std::uint64_t MoEOverlayActivationGridLanes::captureIdentity(const MoEOverlayMappedActivationDeviceLane &lane)
+    {
+        std::uint64_t signature = 1469598103934665603ULL;
+        mixPacketLaneCaptureIdentity(signature, lane);
+        return signature;
+    }
+
+    bool MoEOverlayActivationGridLanes::deviceScheduled() const noexcept
+    {
+        return std::ranges::any_of(lanes_, [](const auto &lane) { return lane.original_invocations.deviceOwned(); });
+    }
+
+    std::size_t MoEOverlayActivationGridLanes::imageBytes([[maybe_unused]] std::size_t lanes) noexcept
+    {
+#ifdef HAVE_CUDA
+        return lanes * sizeof(cuda::mapped_overlay_return_fold_gate::MappedOverlayStage0Lane);
+#else
+        return 0;
+#endif
+    }
+
+    bool MoEOverlayActivationGridLanes::prepare(void *stream)
+    {
+#ifdef HAVE_CUDA
+        namespace gate = cuda::mapped_overlay_return_fold_gate;
+        if (!device_.is_cuda() || !stream) return false;
+        for (const auto &lane : lanes_)
+            if (!joinGrantInitialization(lane, stream, "resident grids")) return false;
+        if (images_) return true;
+        std::vector<gate::MappedOverlayStage0Lane> images;
+        for (const auto &lane : lanes_)
+        {
+            auto &image = images.emplace_back();
+            image.pack = bind(lane, placement_, physical_rows_, 0u, first_model_layer_).dispatch;
+            image.begin = {.original_invocations = lane.original_invocations, .control = lane.control_device, .grant = lane.grant_device,
+                           .physical_rows = physical_rows_, .retained_stage_count = lane.retained_stage_count};
+            if (!bindKernelTimelineWait(lane, lane.admission_signal_offset, kMoEOverlayActivationAdmissionTimeline, &image.admission_wait, "grid admission")) return false;
+        }
+        const auto bytes = images.size() * sizeof(images.front());
+        lease_ = std::make_unique<PhysicalMemoryAllocationLease>(memory_->claimNewAllocation(device_, PhysicalMemoryOwner::ExecutionWorkspace, bytes));
+        auto &transfer = TransferEngine::instance();
+        auto storage = transfer.allocateDeviceTransferBuffer(bytes, device_);
+        const auto copied = transfer.execute({.source = {.host_ptr = images.data(), .device = DeviceId::cpu(), .size_bytes = bytes},
+            .target_device = device_, .method = TransferMethod::HOST_TO_DEVICE, .target_ptr = storage->mutableDeviceData()});
+        if (!copied.success) return false;
+        images_ = std::move(storage);
+        return true;
+#else
+        (void)stream;
+        return false;
+#endif
+    }
+
+    bool MoEOverlayActivationGridLanes::begin(void *stream) const
+    {
+#ifdef HAVE_CUDA
+        namespace gate = cuda::mapped_overlay_return_fold_gate;
+        return images_ && gate::launchCUDAMappedOverlayStage0BeginAndAcquireBatch(device_, static_cast<const gate::MappedOverlayStage0Lane *>(images_->mutableDeviceData()),
+                                                                                static_cast<std::uint32_t>(lanes_.size()), stream);
+#else
+        (void)stream;
+        return false;
+#endif
+    }
+
+    bool MoEOverlayActivationGridLanes::end(void *stream, std::uint32_t last_stage) const
+    {
+        return std::ranges::all_of(lanes_, [&](const auto &lane) {
+            return retireOriginalInvocationIfFinalStage(*kernel_, lane, MoEOverlayActivationEndpoint::Continuation, physical_rows_, last_stage, stream);
+        });
     }
 } // namespace llaminar2

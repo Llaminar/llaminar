@@ -10,6 +10,8 @@
  */
 
 #include "loaders/GPUPreparedWeightPoolLayout.h"
+#include "models/GraphConfigBuilderRegistry.h"
+#include "../../models/deepseek41/DeepSeekV41MetadataFixture.h"
 #include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "execution/moe/MoEOverlayActivationBatchResources.h"
 #include "execution/moe/MoEOverlayPhysicalLaneDemand.h"
@@ -41,6 +43,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1108,6 +1111,66 @@ namespace llaminar2
                 incomplete_policy),
             std::invalid_argument)
             << "A graph-owned transfer directory without its maintenance workspace must fail admission.";
+    }
+
+    /** @test A layer with twice the share gets twice the experts of a tier of automatic size; a cap per layer restores the even split. */
+    TEST(MoEOverlayCapacityResolver, AutomaticFillFollowsTheSharesOfTheLayers)
+    {
+        constexpr int kLayers = 4, kExperts = 8;
+        auto model_manifest = manifest(kLayers, native_quantised_formats::Q4_K, /*vary_geometry=*/false);
+        const auto footprints = MoEOverlayCapacityResolver::preparedFootprints(model_manifest);
+        const auto fill = [&](int cap) {
+            MoEOverlayCapacityResolverInput input;
+            input.num_experts = kExperts;
+            input.initial_residency_policy = MoEOverlayInitialResidencyPolicy::PriorityFillOnly;
+            input.layer_weight_manifest = model_manifest;
+            input.physical_budgets = {exactBudget("card", DeviceId::cuda(0), footprints, {3, 3, 3, 3}, 0),
+                                      exactBudget("host", DeviceId::cpu(), footprints, {8, 8, 8, 8}, 0)};
+            input.tiers = {tier(0, "cards", 0, false, MoEOverlayLiveQuotaMode::Automatic, {participant(0, "card", 0)}),
+                           tier(1, "memory", 1, true, MoEOverlayLiveQuotaMode::Automatic, {participant(1, "host", 0)})};
+            if (cap) input.tiers[0].max_live_experts_per_layer.assign(kLayers, cap);
+            return MoEOverlayCapacityResolver::resolve(input).tier(0)->live_experts_per_layer;
+        };
+        EXPECT_EQ(fill(0), (std::vector<int>{3, 3, 3, 3}));
+        model_manifest[0].automatic_fill_share = model_manifest[1].automatic_fill_share = 2;
+        EXPECT_EQ(fill(0), (std::vector<int>{4, 4, 2, 2}));
+        EXPECT_EQ(fill(3), (std::vector<int>{3, 3, 3, 3}));
+        model_manifest[0].automatic_fill_share = 0;
+        EXPECT_FALSE(model_manifest[0].valid());
+    }
+
+    /** @test The registered shares of the 40 released DeepSeek-V4.1 layers give their experts as measured: two parts to layers 0-19, one to the others. */
+    TEST(MoEOverlayCapacityResolver, DeepSeekV41LayersGetTheirReleasedQuotas)
+    {
+        constexpr int kLayers = 40, kExperts = 384;
+        std::vector<int> layers(kLayers);
+        std::iota(layers.begin(), layers.end(), 0);
+        const auto shares = GraphConfigBuilderRegistry::create("deepseek41")->automaticExpertFillShares(test::deepSeekV41MetadataFixture(test::DeepSeekV41LayerPattern::release()), layers);
+        ASSERT_EQ(shares.size(), layers.size());
+        auto model_manifest = manifest(kLayers, native_quantised_formats::Q4_K, /*vary_geometry=*/false);
+        for (std::size_t layer = 0; layer < shares.size(); ++layer)
+        {
+            EXPECT_EQ(shares[layer], layer < 20 ? 2 : 1) << "layer " << layer;
+            model_manifest[layer].automatic_fill_share = shares[layer];
+        }
+        const auto footprints = MoEOverlayCapacityResolver::preparedFootprints(model_manifest);
+        // What two cards of 94 GB hold with chunks of 2,048 rows: 224 experts per layer on average.
+        MoEOverlayCapacityResolverInput input;
+        input.num_experts = kExperts;
+        input.initial_residency_policy = MoEOverlayInitialResidencyPolicy::PriorityFillOnly;
+        input.layer_weight_manifest = model_manifest;
+        input.physical_budgets = {exactBudget("card", DeviceId::cuda(0), footprints, std::vector<int>(kLayers, 224), 0),
+                                  exactBudget("host", DeviceId::cpu(), footprints, std::vector<int>(kLayers, kExperts), 0)};
+        input.tiers = {tier(0, "cards", 0, false, MoEOverlayLiveQuotaMode::Automatic, {participant(0, "card", 0)}),
+                       tier(1, "memory", 1, true, MoEOverlayLiveQuotaMode::Automatic, {participant(1, "host", 0)})};
+        const auto quotas = MoEOverlayCapacityResolver::resolve(input).tier(0)->live_experts_per_layer;
+        EXPECT_EQ(std::accumulate(quotas.begin(), quotas.end(), 0), 40 * 224);
+        for (int layer = 0; layer < kLayers; ++layer)
+        {
+            const int most = layer < 20 ? 299 : 150;
+            EXPECT_GE(quotas[static_cast<std::size_t>(layer)], most - 1) << "layer " << layer;
+            EXPECT_LE(quotas[static_cast<std::size_t>(layer)], most) << "layer " << layer;
+        }
     }
 
     /**
@@ -4568,7 +4631,7 @@ namespace llaminar2
         const auto input=ImmutableRowTablePlacementInput::forConsumers(extent,host,consumers);
         const ImmutableRowTableModeContributions eligible{.vram=PhysicalMemoryPlan{}};
         const std::array explicit_request{ImmutableRowTableAdmissionRequest{
-            {ImmutableRowStoragePreference::VRAM,65536,1},input,eligible}};
+            {ImmutableRowStoragePreference::VRAM},input,eligible}};
         // Final placement reports canonical capacity exhaustion. Its caller
         // finalizes outside the row/quota catch; this immutable draft cannot
         // mutate or reopen its already selected expert ownership.
@@ -4580,7 +4643,7 @@ namespace llaminar2
         EXPECT_EQ(after_rejection.front().tier(0)->participant_live_copies,frozen_copies);
         EXPECT_EQ(after_rejection.front().physical_memory_admission->plan().summary(),before);
         const std::array automatic{ImmutableRowTableAdmissionRequest{
-            {ImmutableRowStoragePreference::Automatic,65536,1},input,eligible}};
+            {ImmutableRowStoragePreference::Automatic},input,eligible}};
         const auto admitted=draft.admit(automatic);
         ASSERT_EQ(admitted.size(),1u);
         EXPECT_EQ(admitted.front().tier(0)->live_experts_per_layer,frozen_quotas);
@@ -4615,7 +4678,7 @@ namespace llaminar2
         const std::array consumers{gpu->resource()};
         const auto source=ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(0),1024,4096);
         const std::array requests{ImmutableRowTableAdmissionRequest{
-            {ImmutableRowStoragePreference::RAM,65536,1},
+            {ImmutableRowStoragePreference::RAM},
             ImmutableRowTablePlacementInput::forConsumers(source,host,consumers),{}}};
         const auto result=draft.admit(requests);
         ASSERT_EQ(result.size(),2u);

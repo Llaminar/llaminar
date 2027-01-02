@@ -28,10 +28,10 @@ ImmutableRowTableExtent extent()
 {
     return ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(0), 131072u, 4096u);
 }
-/** @return A concrete host policy using exactly one page-sized mapping window. */
+/** @return A concrete host policy. */
 ImmutableRowTablePolicy request(ImmutableRowStoragePreference preference = ImmutableRowStoragePreference::Automatic)
 {
-    return {preference, 65536u, 1u};
+    return {preference};
 }
 /** @return Synthetic checked eligibility with no incremental staging allocation. */
 ImmutableRowTableModeContributions eligible()
@@ -110,7 +110,7 @@ TEST(ImmutableRowTablePlacementPlanner, CPUConsumerAndExactHostCapacityChooseRAM
     ASSERT_NE(host, nullptr);
     EXPECT_EQ(host->bytes(PhysicalMemoryOwner::ImmutableTableStorage),
         ImmutableRowTable::physicalBytesForNativeExtent(extent().nativeBytes(),
-            ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,65536,1)));
+            ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)));
 }
 /** @test Explicit VRAM never retries a fitting RAM candidate after complete resident admission fails. */
 TEST(ImmutableRowTablePlacementPlanner, ExplicitCandidateCannotRetryOrShrinkAnyHigherPriorityOwner)
@@ -248,7 +248,7 @@ TEST(ImmutableRowTablePlacementPlanner, AdaptiveFullRAMDeclaresSourceOnceAndReje
         auto policy=request(ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD);policy.gpu_adaptive.source_backing=AdaptiveImmutableRowBacking::RAM;
         policy.gpu_adaptive.maximum_gpu_cache_rows=64;policy.gpu_adaptive.gpu_cache_physical_byte_limit=1u<<20;ASSERT_NO_THROW(policy.validate());
         const auto declared=input(consumers).gpuAdaptiveLayout(policy,0,0,16);
-        ASSERT_EQ(declared.sourceServices().size(),1u);EXPECT_EQ(declared.sourceServices().front().windows.storage(),ImmutableRowStorage::RAM);
+        ASSERT_EQ(declared.sourceServices().size(),1u);EXPECT_EQ(declared.sourceServices().front().policy.storage(),ImmutableRowStorage::RAM);
         EXPECT_FALSE(declared.tiers().contains(ImmutableRowStorage::MemoryMapped));
         const auto geometry=CpuAdaptiveImmutableRowCacheGeometry::forSubordinateGPUs(declared,{3,DeviceId::cpu()});
         EXPECT_EQ(geometry.storageBytes(),0u);EXPECT_EQ(geometry.sourceBytes(),ImmutableRowTable::physicalBytesForNativeExtent(extent().nativeBytes(),ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM)));

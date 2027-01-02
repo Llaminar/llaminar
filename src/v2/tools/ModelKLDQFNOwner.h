@@ -86,13 +86,13 @@ void observeQFNFinalOwner(std::unique_ptr<IOrchestrationRunner>& runner,Observe&
         std::forward<Observe>(observe)(std::as_const(*owner));
     }catch(...){
         primary=std::current_exception();
+        // Cancelling a follower ends its process, and native retirement can fail
+        // fatally after a partially submitted request. So the error comes first.
+        std::cerr << "QFN observation failed before final retirement: "
+                  << qfnObserverFailureText(primary) << std::endl;
         // Cancel the original command lanes before any local model/native teardown,
         // including a failure while exporting the original admitted model owner.
         std::forward<BeforeFailureCleanup>(before_failure_cleanup)(primary);
-        // Native retirement can fail fatally after a partially submitted
-        // request. Preserve the original observation error before cleanup.
-        std::cerr << "QFN observation failed before final retirement: "
-                  << qfnObserverFailureText(primary) << '\n';
     }
     try {
         retireQFNFinalOwner(runner,owner);

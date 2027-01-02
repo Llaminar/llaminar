@@ -1,20 +1,21 @@
 /**
  * @file ImmutableRowTable.h
- * @brief Native quantized row storage with explicit RAM and bounded SSD mappings.
+ * @brief Native quantized row storage in RAM, or read from its file.
  *
  * This is a CPU storage service, not an inference-state owner. Callers supply
  * row IDs and destination storage; the table never sees tokens, sampler state,
  * or an accelerator stream. GPU graphs reach it only through an explicit
  * heterogeneous storage boundary. Quantized rows are copied verbatim. Physical
- * backing is admitted and leased through PhysicalMemoryAuthority; file extent
- * and virtual mappings are reported separately from that physical budget.
+ * backing is admitted and leased through PhysicalMemoryAuthority; the file extent
+ * is reported separately from that physical budget.
  * Exact-node RAM is certified on its explicitly selected NUMA node before source reads.
- * Task-policy RAM follows inherited Linux policy without an exact-node promise. Read-only
- * shared file mappings use Linux page-cache placement; their associated host
- * resource is not a guarantee of physical locality for shared cache pages.
+ * Task-policy RAM follows inherited Linux policy without an exact-node promise. Rows
+ * read from the file pass through the page cache, whose pages belong to Linux
+ * and may lie on any node.
  */
 #pragma once
 
+#include "ImmutableRowFileReader.h"
 #include "ModelLoader.h"
 #include "ImmutableRowTablePolicy.h"
 #include "ImmutableRowTableHostPlacement.h"
@@ -60,61 +61,35 @@ struct ImmutableRowFileIdentity
     bool operator==(const ImmutableRowFileIdentity &) const = default;
 };
 
-/**
- * @brief Window-resolution work of one successfully completed native gather.
- *
- * The table produces this value while holding its existing gather mutex. It
- * never includes another client's work. Hits/misses describe retained mapping
- * windows, not OS page-cache hits or physical SSD reads. A thrown partial gather
- * returns no successful observation; stats() still retains any cache work it
- * performed before failure. RAM and empty gathers report zero window work.
- */
-struct ImmutableRowGatherObservation
-{
-    std::uint64_t windowHits = 0;
-    std::uint64_t windowMisses = 0;
-    std::uint64_t windowEvictions = 0;
-};
-
-/** @brief One selected source row and its position in a caller-owned native response; targets must be strictly ordered. */
-struct ImmutableRowTableScatterRow final
-{
-    std::int64_t source_row;
-    std::size_t response_row;
-};
-
 /** @brief Coherent storage-service counters and explicit memory/file extents. */
 struct ImmutableRowTableStats
 {
     ImmutableRowStorage storage = ImmutableRowStorage::RAM;
     std::size_t table_file_bytes = 0; ///< Durable tensor extent, not RAM demand.
-    std::size_t physical_budget_bytes = 0; ///< Sole admitted resident/cache envelope.
-    std::size_t mapped_virtual_bytes = 0; ///< Actual page-rounded virtual extent of retained file mappings; not resident/physical bytes.
+    std::size_t physical_budget_bytes = 0; ///< Sole admitted resident envelope.
     std::uint64_t requests = 0;
     std::uint64_t rows = 0;
     std::uint64_t copied_bytes = 0; ///< Requested native data, excluding page amplification.
     std::uint64_t source_metadata_checks = 0; ///< Completed fstat/stat authentication pairs, including detected identity changes.
-    std::uint64_t window_hits = 0;
-    std::uint64_t window_misses = 0;
-    std::uint64_t window_evictions = 0;
+    std::uint64_t ready_rows = 0;  ///< See ImmutableRowGatherObservation; rows of failed gathers are not counted.
+    std::uint64_t waited_rows = 0;
 };
 
 /**
- * @brief Immutable native rows backed by RAM or a bounded LRU of SSD mappings.
+ * @brief Immutable native rows in RAM or in their file.
  *
  * Source files must remain immutable for the lifetime of an open table. Every
  * gather authenticates the open descriptor and its path metadata before reading;
- * mutation, truncation and replacement fail explicitly. Independent clients are
- * serialized at this CPU service boundary so mappings cannot be evicted during
- * a copy. Neither a row lookup nor an SSD miss allocates accelerator memory.
+ * mutation, truncation and replacement fail explicitly. Independent clients may
+ * gather at the same time. No row lookup allocates memory of any kind.
  */
 class ImmutableRowTable final
 {
 public:
     /**
-     * @brief Return the exact RAM or mapping-cache demand for the canonical BOM.
+     * @brief Return the exact RAM demand for the canonical BOM; the file mode needs only its reader threads.
      * @param source Native tensor coordinates.
-     * @param policy Explicit storage choice and bounded mapping geometry.
+     * @param policy Explicit storage choice.
      * @return Physical bytes to charge to ImmutableTableStorage on the CPU resource.
      */
     [[nodiscard]] static std::size_t physicalBytes(
@@ -140,7 +115,7 @@ public:
     /**
      * @brief Open and authenticate a source, then materialize its admitted storage.
      * @param source Native tensor coordinates; never requantized.
-     * @param policy User-selected storage and cache geometry.
+     * @param policy User-selected storage.
      * @param host_device Exact admitted CPU allocator; its ordinal is not a NUMA node.
      * @param host_placement Sealed RAM locality, independent of the PMA allocation identity.
      * @param memory Shared canonical authority with an admitted CPU owner line.
@@ -153,7 +128,7 @@ public:
                       std::shared_ptr<PhysicalMemoryAuthority> memory,
                       ImmutableRowTableHostPlacement host_placement,
                       std::optional<ImmutableRowTableSourceRange> source_range = std::nullopt);
-    /** @brief Retire all mappings and RAM before releasing their physical lease. */
+    /** @brief Retire the reader and RAM before releasing their physical lease. */
     ~ImmutableRowTable();
     ImmutableRowTable(const ImmutableRowTable &) = delete;
     ImmutableRowTable &operator=(const ImmutableRowTable &) = delete;
@@ -162,21 +137,19 @@ public:
      * @brief Copy exactly the requested native rows in caller order.
      * @param ids Execution-authenticated row IDs; duplicates remain duplicated.
      * @param destination Exactly ids.size()*rowBytes() caller-owned bytes, disjoint from IDs.
-     * @return Only this successful call's mapping-window work, authored under
-     *         the same mutex as its copies and lifetime table counters.
+     * @return How the rows of this successful call came out of the file.
      * @throws std::out_of_range Before copying anything if an ID is invalid.
      * @throws std::invalid_argument For invalid byte/address extents or ID/response overlap,
      *         before output, source authentication or table observations change.
-     * @throws std::runtime_error If source metadata changed or a mapping fails;
-     *         partial cache/copy work remains visible only in table stats and
-     *         must not be claimed as successful service work.
+     * @throws std::runtime_error If source metadata changed, or the file could not be read or ended
+     *         inside a row; the destination is then incomplete and nothing was counted.
      */
     ImmutableRowGatherObservation gather(std::span<const std::int64_t> ids, std::span<std::byte> destination);
     /**
      * @brief Copy selected native rows directly to strictly increasing caller response positions.
      * @param rows Compact selected source/response rows, validated completely before any copy.
      * @param destination Complete caller response, with an exact native-row extent; unselected holes stay unchanged.
-     * @return Mapping work of this successful batch only; bytes/counters count selected rows, never response holes.
+     * @return How the rows of this batch came out of the file; bytes/counters count selected rows, never response holes.
      * @throws std::exception For invalid/overlapping/aliased metadata, changed source or native I/O failure.
      * @note One exact source transaction authenticates metadata before and after copies, independent of target count.
      */
@@ -189,13 +162,13 @@ public:
     [[nodiscard]] std::optional<ImmutableRowTableSourceRange> sourceRange() const noexcept;
     /** @return Actual immutable RAM/mmap choice admitted for this shared table. */
     [[nodiscard]] ImmutableRowStorage storage() const noexcept;
-    /** @return Sealed RAM locality; mmap page-cache locality remains Linux-owned. */
+    /** @return Sealed RAM locality; the page cache of the file mode remains Linux-owned. */
     [[nodiscard]] ImmutableRowTableHostPlacement hostPlacement() const noexcept;
     /** @return Admitted CPU allocator; affinity is carried separately. */
     [[nodiscard]] DeviceId hostDevice() const noexcept;
     /** @return Immutable file identity authenticated when the table was opened. */
     [[nodiscard]] const ImmutableRowFileIdentity &identity() const noexcept;
-    /** @return Coherent snapshot; does not walk mappings, fault pages, or scan the table. */
+    /** @return Coherent snapshot; does not touch the table. */
     [[nodiscard]] ImmutableRowTableStats stats() const;
 
 private:

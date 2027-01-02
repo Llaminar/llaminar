@@ -617,7 +617,10 @@ namespace llaminar2
             prefill_buffers.logits_local = state_.logits_local.get();
             setBuffers(prefill_buffers);
 
+            // A model that leaves the vocabulary head out of a chunk in the middle of a prompt has a second graph per bucket.
+            const int most_rows_after = graph_builder_ ? graph_builder_->relevantPromptRowsAfter(1) : 0;
             for (std::size_t program = 0; program < sparseQueryProgramCount(); ++program)
+            for (int rows_after = most_rows_after; rows_after >= 0; --rows_after)
             for (auto bucket_it = normalized_buckets.rbegin();
                  bucket_it != normalized_buckets.rend();
                  ++bucket_it)
@@ -661,6 +664,7 @@ namespace llaminar2
                  */
                 input.moe_overlay_collective_generation_id = 1;
                 input.moe_overlay_collective_step_id = 0;
+                input.prompt_rows_after = rows_after;
                 input.device_state_publication_stream = publication_stream;
                 input.device = state_.device_id;
                 input.kv_cache = state_.kv_cache.get();

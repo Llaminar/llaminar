@@ -27,6 +27,7 @@
 
 #include "planning/PlanningObservedResource.h"
 #include "MoEOverlayLocalCapacityPlanner.h"
+#include "planning/ImmutableRowTableDescription.h"
 #include "MoEIntermediateShardStaticGraphAdmission.h"
 #include "MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4GroupedRoutedSource.h"
@@ -37,6 +38,7 @@
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
+#include "models/ModelCapabilities.h"
 #include "MoEOverlayPhysicalLaneDemand.h"
 #include "ExpertTierGpuPeerTransferLane.h"
 #include "DeviceMoEOverlayEpochArena.h"
@@ -924,8 +926,12 @@ namespace llaminar2
                         if(endpoint.world_rank==rank_plan.rank && endpoint.device==device)
                             admission->participant_ids.push_back(endpoint.participant_id);
                     std::sort(admission->participant_ids.begin(),admission->participant_ids.end());
+                    // Where the grid of the logical root sends and receives the rows of the CPUs for all cards: only when several ranks share
+                    // the experts do the graphs of the other cards leave out the CPU stages, with their own copy of these roots.
+                    const int serving=modelCapabilitiesOf(profile.architecture).root_grid_serves_cpu_experts && input.cluster_inventory && input.cluster_inventory->world_size>1 ? std::max(0,overlay_plan.continuation_domain_spec.logical_root_participant) : -1;
                     for(const auto &controller:continuation_shards)
-                        admission->controller_devices.push_back(controller.device);
+                        if(serving<0 || controller.shard_index==serving)
+                            admission->controller_devices.push_back(controller.device);
                     if(admission->controller_devices.empty()) admission->controller_devices.push_back(device);
                     std::sort(admission->controller_devices.begin(),admission->controller_devices.end());
                     admission->controller_devices.erase(std::unique(admission->controller_devices.begin(),
@@ -1035,13 +1041,13 @@ namespace llaminar2
                 devices.reserve(participants.size());
                 for (const auto &participant : participants)
                     devices.push_back(participant.toLocalDeviceId());
-                if (profile.deepseek_v4)
+                if (modelCapabilitiesOf(profile.architecture).dense_tensor_parallel == ModelDenseTensorParallel::OriginalDomainFP32)
                 {
                     const auto &retained = rank_plan.runtime.retained_local_tp_assignment;
                     if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
                         !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
                             [](DeviceId device, const DeviceShardingAssignment &member) { return device == member.device; }))
-                        throw std::invalid_argument("DeepSeek-V4 overlay BOM lacks the original dense TP assignment");
+                        throw std::invalid_argument("ExpertOverlay BOM lacks the original dense TP assignment of the model");
                     config.bindTensorParallelAssignment(retained->forRank(config.shard_index));
                     return;
                 }
@@ -1219,12 +1225,11 @@ namespace llaminar2
                     config.ngram_fixed_head_pipeline = fixed_ple_pipeline;
                 }
             }
-            if(profile.flash_next)
+            if(const auto table=immutableRowTableDescription(profile))
             {
-                const auto layer=static_cast<int>(profile.flash_next->ple_decoder_layer);
                 for(auto &config:configs)
                     if(config.execution_role==DeviceExecutionMemoryRole::ContinuationGraph&&
-                        config.first_layer<=layer&&(config.last_layer<0||config.last_layer>=layer))
+                        table->readersIn(config.first_layer,config.last_layer<0?std::numeric_limits<int>::max():config.last_layer))
                     {
                         config.ngram_tp_topology=ngram_topology;
                         config.ngram_execution_policy=rank_plan.runtime.ngram_table_policy;
@@ -1722,6 +1727,32 @@ namespace llaminar2
                     physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ExecutionWorkspace,
                         outbound.directoryOffset());
                 }
+            }
+
+            // Such grids write the tickets of this rank's CPU and the lanes to the CPUs of other ranks themselves. Every graph has its own
+            // admission image of the lanes.
+            if (modelCapabilitiesOf(profile.architecture).root_grid_serves_cpu_experts)
+            {
+                if (const auto hosted = MoEOverlayHostedDispatchTopology::forRank(overlay_plan, rank_plan.rank, MoEOverlayHostedDispatchTopology::ForeignCPUs::MappedLanes))
+                {
+                    const MoEOverlayHostedDispatchArenaGeometry tickets{family.first_model_layer, family.main_layer_count, input.activation_channel_row_capacity,
+                                                                        static_cast<std::uint32_t>(hosted->cpu_members.size())};
+                    physical_plan_builder.add(resourceFor(hosted->source), PhysicalMemoryOwner::ExecutionWorkspace, tickets.bytes());
+                    physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ExecutionWorkspace, tickets.directoryOffset());
+                    physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ActivationTransportStaging,
+                        MoEOverlaySerialTicketRows::physicalBytes(family.main_layer_count, input.activation_channel_row_capacity, profile.expert_used_count, profile.d_model));
+                }
+                const auto members = MoEExpertOwnerMap::declaredParticipants(overlay_plan, {.reject_tensor_sharded_domains = false});
+                const int root = std::max(0, overlay_plan.continuation_domain_spec.logical_root_participant);
+                const auto card = std::ranges::find_if(members, [&](const auto &member) {
+                    return member.participant_id == root && member.device.is_cuda() && member.world_rank_known && member.world_rank == rank_plan.rank;
+                });
+                const auto lanes = static_cast<std::size_t>(std::ranges::count_if(members, [&](const auto &member) {
+                    return member.device.is_cpu() && member.world_rank_known && member.world_rank != rank_plan.rank;
+                }));
+                if (card != members.end() && lanes)
+                    physical_plan_builder.add(resourceFor(card->device), PhysicalMemoryOwner::ExecutionWorkspace,
+                        input.captured_graph_plan.resident_executables.model_graph_identity_count * MoEOverlayActivationGridLanes::imageBytes(lanes));
             }
 
             // Setup probes execute serially through one original reusable

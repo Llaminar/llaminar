@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,7 @@ namespace llaminar2
         MISTRAL_V15,   ///< Mistral V15: [TOOL_CALLS]<name>[ARGS]<json_obj> (NemoChonk)
         DEEPSEEK_R1,   ///< DeepSeek R1 format (with reasoning extraction)
         DEEPSEEK_V4_DSML, ///< DeepSeek-V4: \n\n<｜DSML｜tool_calls><｜DSML｜invoke name="f"><｜DSML｜parameter name="k" string="true|false">v</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>
+        DEEPSEEK_V41_DSML, ///< DeepSeek-V4.1: \n\n<｜DSML｜ calls><｜DSML｜ invoke name="f"><｜DSML｜ parameter name="k" string="true|false">v</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>
         GENERIC,       ///< Generic fallback (wraps tool calls in JSON code blocks)
     };
 
@@ -67,6 +69,8 @@ namespace llaminar2
             return "DeepSeek R1";
         case ToolCallFormat::DEEPSEEK_V4_DSML:
             return "DeepSeek V4 DSML";
+        case ToolCallFormat::DEEPSEEK_V41_DSML:
+            return "DeepSeek V4.1 DSML";
         case ToolCallFormat::GENERIC:
             return "Generic";
         default:
@@ -87,6 +91,7 @@ namespace llaminar2
     {
         std::string id;                   ///< Unique tool call ID (e.g., "call_abc123")
         std::string name;                 ///< Function name
+        std::string name_space;           ///< Tool namespace (DeepSeek-V4.1 only), empty without one
         std::string arguments = "{}";     ///< JSON string of function arguments
         bool id_from_model = false;       ///< True when the model itself emitted the call ID (e.g., Mistral V15 [CALL_ID]).
     };
@@ -105,6 +110,33 @@ namespace llaminar2
         std::string raw_block; ///< Exact rejected tool-call text preserved verbatim
         std::string tool_name; ///< Parsed tool/function name if known, else empty
         std::string error;     ///< Actionable parser/schema error description
+    };
+
+    /** @brief One ordered piece of the model's public response stream. */
+    struct ToolCallStreamEvent
+    {
+        enum class Kind
+        {
+            Content, ///< Safe ordinary assistant text.
+            ToolCall ///< One complete, validated invocation.
+        };
+
+        Kind kind{Kind::Content};
+        std::string content;
+        ToolCall tool_call;
+        /// Populated when a Content event carries a rejected tool-call block
+        /// verbatim (fail-closed literal text + exact parser/schema error).
+        std::optional<MalformedToolCallDiagnostic> malformed_tool_call;
+
+        /** @brief Construct an ordinary-content event. */
+        static ToolCallStreamEvent contentEvent(std::string text);
+
+        /** @brief Construct a validated tool-call event. */
+        static ToolCallStreamEvent toolCallEvent(ToolCall call);
+
+        /** @brief Construct a fail-closed literal event with a structured error. */
+        static ToolCallStreamEvent malformedToolCallEvent(std::string raw_block,
+                                                          MalformedToolCallDiagnostic diagnostic);
     };
 
     /**

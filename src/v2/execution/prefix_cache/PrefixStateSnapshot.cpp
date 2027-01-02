@@ -118,12 +118,13 @@ namespace llaminar2
 
     PrefixHarvestSchedule PrefixHarvestSchedule::forPrefill(
         const PrefixLookupResult &admission, int prompt_tokens,
-        int restored_tokens, int stable_segment_tokens)
+        int restored_tokens, int stable_segment_tokens, int shared_tokens)
     {
         if (!admission.supported || !admission.cache_enabled ||
             admission.block_size <= 0 || prompt_tokens <= 0 ||
             restored_tokens < 0 || restored_tokens > prompt_tokens ||
-            stable_segment_tokens < 0)
+            stable_segment_tokens < 0 || shared_tokens < 0 ||
+            (shared_tokens > 0 && (shared_tokens <= restored_tokens || shared_tokens >= prompt_tokens)))
         {
             throw std::invalid_argument("prefix harvest requires a valid coordinated prefill admission");
         }
@@ -151,7 +152,10 @@ namespace llaminar2
             }
             checkpoints.push_back(*tail);
         }
-        return PrefixHarvestSchedule(prompt_tokens, std::move(checkpoints));
+        if (shared_tokens > 0)
+            if (const auto place = std::ranges::lower_bound(checkpoints, shared_tokens); place == checkpoints.end() || *place != shared_tokens)
+                checkpoints.insert(place, shared_tokens);
+        return PrefixHarvestSchedule(prompt_tokens, std::move(checkpoints), shared_tokens);
     }
 
     PrefixLookupResult PrefixLookupResult::clampedTo(int token_count) const

@@ -59,6 +59,9 @@ namespace llaminar2
          */
         virtual GenerationResult decodeStep(int max_tokens) = 0;
 
+        /** @brief Whether a stream should ask for its first token alone, see IOrchestrationRunner::servesFirstTokenAlone(). */
+        virtual bool servesFirstTokenAlone() const = 0;
+
         /** @brief Commit @p token as the next output instead of sampling. */
         virtual GenerationResult forceDecodeToken(int32_t token) = 0;
 

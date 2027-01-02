@@ -67,7 +67,7 @@ struct Cohort
             ImmutableRowTableExtent::fromNative(source.format, source.rows, source.rowBytes()),
             ImmutableRowTableTiers::of(tiers), ImmutableRowTableResidency::Adaptive,
             std::move(owners), {coordinator}, {},
-            {{host, ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,llaminar2::hostPageBytes(),2)}},
+            {{host, ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},
             {}, positive ? std::optional(coordinator) : std::nullopt, maximum_ids);
     }
 

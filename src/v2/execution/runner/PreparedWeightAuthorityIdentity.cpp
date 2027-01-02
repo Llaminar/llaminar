@@ -72,6 +72,22 @@ namespace llaminar2
         return result;
     }
 
+    bool overlayDeviceNeedsNoPreparedWeights(
+        const MoERoutedExpertPlacementPlan& plan, const MoEExpertOwnerMap& owners, int world_rank, DeviceId device)
+    {
+        bool member = false;
+        for (const auto& participant : owners.participants())
+        {
+            if (!participant.world_rank_known || participant.world_rank != world_rank || participant.device != device) continue;
+            if (participant.domain_name == plan.continuation_domain || participant.domain_name == plan.shared_expert_domain) return false;
+            member = true;
+        }
+        return member && std::none_of(owners.owners().begin(), owners.owners().end(), [&](const MoEExpertOwner& owner) {
+            // The members of a shard cohort are not named here, so its experts may lie on any device.
+            return owner.shard_cohort || !owner.owner_world_rank_known || (owner.owner_world_rank == world_rank && owner.device == device);
+        });
+    }
+
     bool retainedMTPWeightAuthorityMatches(const MTPRuntimeConfig &retained, const MTPRuntimeConfig &requested)
     {
         return resolveMTPRetainedDraftCapacity(retained) == resolveMTPRetainedDraftCapacity(requested) &&
@@ -299,8 +315,7 @@ namespace llaminar2
         append_optional_bytes(config.max_cpu_memory_mb);
         append_string(config.activation_precision);
         append_string(config.kv_cache_precision);
-        out << ";ngram=" << static_cast<int>(config.ngram_table_policy.storage) << ','
-            << config.ngram_table_policy.window_bytes << ',' << config.ngram_table_policy.window_count
+        out << ";ngram=" << static_cast<int>(config.ngram_table_policy.storage)
             << ",distribution=" << static_cast<int>(config.ngram_table_policy.distribution);
         if(config.ngram_table_policy.isHostAdaptive())
         {

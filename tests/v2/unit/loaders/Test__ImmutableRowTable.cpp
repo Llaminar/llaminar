@@ -1,10 +1,10 @@
 /**
  * @file Test__ImmutableRowTable.cpp
- * @brief Native row parity, bounded mmap lifecycle and exact physical ownership.
+ * @brief Native row parity of both modes and exact physical ownership.
  *
  * Small private files cover all exported codecs without models or accelerators.
  * Every read is checked against original bytes, including duplicate IDs, rows
- * crossing mapping boundaries, eviction and concurrent clients. Mutation and
+ * crossing pages and concurrent clients. Mutation and
  * malformed admission fail before a destination can become partially valid.
  */
 #include "../../utils/HostNUMANodes.h"
@@ -83,8 +83,7 @@ ImmutableRowTablePlacementSelection hostPlacement(const ImmutableRowTableSource 
     const std::array consumers{host};
     return ImmutableRowTablePlacementPlanner::select(
         {.storage=policy.storage()==ImmutableRowStorage::RAM ? ImmutableRowStoragePreference::RAM :
-            ImmutableRowStoragePreference::MemoryMapped,
-         .window_bytes=policy.windowBytes(),.window_count=policy.windowCount()},
+            ImmutableRowStoragePreference::MemoryMapped},
         ImmutableRowTablePlacementInput::forConsumers(
             ImmutableRowTableExtent::fromNative(src.format,src.rows,src.rowBytes()),host,consumers,locality),
         higher.build(),{});
@@ -109,12 +108,12 @@ void expectRows(const RowFile &file, std::size_t row_bytes,
             file.bytes.data() + RowFile::offset + ids[i] * row_bytes, row_bytes), 0);
 }
 
-/** @return All public observations, including metadata authentication and mapping state. */
+/** @return All public observations, including metadata authentication. */
 auto allTableObservations(const ImmutableRowTableStats &s)
 {
-    return std::tuple{s.storage,s.table_file_bytes,s.physical_budget_bytes,s.mapped_virtual_bytes,
+    return std::tuple{s.storage,s.table_file_bytes,s.physical_budget_bytes,
         s.requests,s.rows,s.copied_bytes,s.source_metadata_checks,
-        s.window_hits,s.window_misses,s.window_evictions};
+        s.ready_rows,s.waited_rows};
 }
 }
 
@@ -132,7 +131,7 @@ TEST(ImmutableRowTable, ContiguousGatherRejectsAliasedIdsBeforeAnyMutation)
     for(const auto mode:{ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped})
     {
         SCOPED_TRACE(static_cast<int>(mode));
-        const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode,4096,2);
+        const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode);
         ImmutableRowTable table(src,policy,DeviceId::cpu(),authority(ImmutableRowTable::physicalBytes(src,policy)),
             ImmutableRowTableHostPlacement::taskPolicy());
         for(const std::size_t offset:{0u,8u})
@@ -158,7 +157,7 @@ TEST(ImmutableRowTable, ContiguousGatherAcceptsDisjointAdjacentAndEmptySpans)
     for(const auto mode:{ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped})
     {
         SCOPED_TRACE(static_cast<int>(mode));
-        const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode,4096,2);
+        const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode);
         ImmutableRowTable table(src,policy,DeviceId::cpu(),authority(ImmutableRowTable::physicalBytes(src,policy)),
             ImmutableRowTableHostPlacement::taskPolicy());
         std::array<std::byte,Rows*RowBytes> disjoint{};table.gather(ids,disjoint);expectRows(file,RowBytes,ids,disjoint);
@@ -171,12 +170,11 @@ TEST(ImmutableRowTable, ContiguousGatherAcceptsDisjointAdjacentAndEmptySpans)
         table.gather({adjacent.data()+8,ids.size()},before_ids);expectRows(file,RowBytes,ids,before_ids);
         const auto before=table.stats();const auto saved=adjacent;
         const auto empty=table.gather({adjacent.data(),0},std::as_writable_bytes(std::span(adjacent)).first(0));
-        EXPECT_EQ(adjacent,saved);EXPECT_EQ(empty.windowHits+empty.windowMisses+empty.windowEvictions,0u);
+        EXPECT_EQ(adjacent,saved);EXPECT_EQ(empty.readyRows+empty.waitedRows,0u);
         EXPECT_EQ(table.stats().requests,before.requests+1);
         EXPECT_EQ(table.stats().source_metadata_checks,before.source_metadata_checks+1);
         EXPECT_EQ(table.stats().rows,before.rows);EXPECT_EQ(table.stats().copied_bytes,before.copied_bytes);
-        EXPECT_EQ(table.stats().window_hits,before.window_hits);EXPECT_EQ(table.stats().window_misses,before.window_misses);
-        EXPECT_EQ(table.stats().window_evictions,before.window_evictions);
+        EXPECT_EQ(table.stats().ready_rows+table.stats().waited_rows,mode==ImmutableRowStorage::RAM?0u:12u);
         EXPECT_EQ(table.stats().requests,4u);EXPECT_EQ(table.stats().rows,12u);
         EXPECT_EQ(table.stats().copied_bytes,3*Rows*RowBytes);
         const auto unchanged=table.stats();const auto saved_disjoint=disjoint;
@@ -211,7 +209,7 @@ TEST(ImmutableRowTable, EveryNativeFormatPreservesBytesInBothModes)
             SCOPED_TRACE(static_cast<int>(format));
             SCOPED_TRACE(static_cast<int>(mode));
             const auto src = source(file, 97, format, 256);
-            const auto policy = ImmutableRowTableStoragePolicy::forStorage(mode, 4096, 2);
+            const auto policy = ImmutableRowTableStoragePolicy::forStorage(mode);
             auto memory = authority(ImmutableRowTable::physicalBytes(src, policy));
             ImmutableRowTable table(src, policy, DeviceId::cpu(), memory,ImmutableRowTableHostPlacement::taskPolicy());
             const std::array<std::int64_t, 8> ids{96, 0, 48, 3, 96, 4, 47, 95};
@@ -220,144 +218,27 @@ TEST(ImmutableRowTable, EveryNativeFormatPreservesBytesInBothModes)
             expectRows(file, row_bytes, ids, output);
             EXPECT_EQ(table.stats().copied_bytes, output.size());
             EXPECT_EQ(table.stats().rows, ids.size());
-            EXPECT_LE(table.stats().mapped_virtual_bytes, 8192u);
         }
     }
 }
 
-/** @test Metadata participates in checked pricing even when mapped pages alone fit size_t. */
-TEST(ImmutableRowTable, IndexedWindowMetadataOverflowRejectsBeforeAllocation)
-{
-    const auto native_page = ::sysconf(_SC_PAGESIZE);
-    ASSERT_GT(native_page, 0);
-    const auto page = static_cast<std::size_t>(native_page);
-    const auto one = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped, page, 1);
-    const auto slot_bytes = ImmutableRowTable::physicalBytesForNativeExtent(1, one);
-    ASSERT_GT(slot_bytes, page);
-    const auto maximum = std::numeric_limits<std::size_t>::max();
-    const auto safe_count = maximum / slot_bytes;
-    ASSERT_GT(safe_count, 0u);
-    const auto safe = ImmutableRowTableStoragePolicy::forStorage(
-        ImmutableRowStorage::MemoryMapped, page, safe_count);
-    EXPECT_EQ(ImmutableRowTable::physicalBytesForNativeExtent(1, safe), safe_count * slot_bytes);
-    // Both policies pass page-only geometry validation. The second fails only
-    // when the sole physical authority includes slot links and bucket heads.
-    const auto overflowing = ImmutableRowTableStoragePolicy::forStorage(
-        ImmutableRowStorage::MemoryMapped, page, safe_count + 1);
-    EXPECT_THROW((void)ImmutableRowTable::physicalBytesForNativeExtent(1, overflowing), std::invalid_argument);
-    const auto page_only_limit = ImmutableRowTableStoragePolicy::forStorage(
-        ImmutableRowStorage::MemoryMapped, page, maximum / page);
-    EXPECT_THROW((void)ImmutableRowTable::physicalBytesForNativeExtent(1, page_only_limit), std::invalid_argument);
-    EXPECT_THROW((void)ImmutableRowTable::physicalBytesForNativeExtent(0, one), std::invalid_argument);
-}
-
-/**
- * @test Replay exact LRU observations through empty, singleton, collision and full directories.
- * @details The independent timestamp oracle models the previous ascending-slot
- * tie break. Distinct windows separated by capacity deliberately share one hash
- * bucket; eviction of its head, middle and tail must not lose another mapping.
- * Every gather authenticates the source and copies original bytes. Exact PMA
- * admission remains held through all replacements and releases with the owner.
- */
-TEST(ImmutableRowTable, IndexedWindowDirectoryReplaysExactLruAndPhysicalOwnership)
-{
-    const auto native_page = ::sysconf(_SC_PAGESIZE);
-    ASSERT_GT(native_page, 0);
-    const auto page = static_cast<std::size_t>(native_page);
-    for (const std::size_t capacity : {1u, 2u, 3u, 8u, 1024u})
-    {
-        SCOPED_TRACE(capacity);
-        const auto rows = (3 * capacity + 1) * page / 4;
-        RowFile file(4, rows);
-        auto src = source(file, rows, GGUFTensorType::F32, 1);
-        src.file_offset = 0;
-        const auto policy = ImmutableRowTableStoragePolicy::forStorage(
-            ImmutableRowStorage::MemoryMapped, page, capacity);
-        const auto planned = ImmutableRowTable::physicalBytes(src, policy);
-        ASSERT_GT(planned, page * capacity);
-        EXPECT_EQ(planned, ImmutableRowTable::physicalBytesForNativeExtent(src.tensorBytes(), policy));
-        auto memory = authority(planned);
-        {
-            ImmutableRowTable table(src, policy, DeviceId::cpu(), memory,
-                ImmutableRowTableHostPlacement::taskPolicy());
-            std::vector<std::size_t> keys(capacity, std::numeric_limits<std::size_t>::max());
-            std::vector<std::size_t> touched(capacity, 0);
-            std::size_t clock = 0, hits = 0, misses = 0, evictions = 0;
-            // First fill every slot, then revisit collisions and mix distributed
-            // keys. Repeating this trace exercises replacement after warm reuse.
-            std::vector<std::size_t> trace;
-            for (std::size_t key = 0; key < capacity; ++key)
-                trace.push_back(key);
-            const std::array collisions{std::size_t{0}, capacity, 2 * capacity,
-                std::size_t{0}, 3 * capacity, capacity, 2 * capacity, 3 * capacity};
-            trace.insert(trace.end(), collisions.begin(), collisions.end());
-            std::uint32_t random = 0x71b573a9;
-            for (std::size_t i = 0; i < 3 * capacity; ++i)
-            {
-                random = random * 1664525u + 1013904223u;
-                trace.push_back(random % (3 * capacity + 1));
-            }
-            std::array<std::byte, 4> output{};
-            for (int replay = 0; replay < 3; ++replay)
-                for (const auto key : trace)
-                {
-                    auto found = std::find(keys.begin(), keys.end(), key);
-                    if (found != keys.end())
-                        ++hits;
-                    else
-                    {
-                        ++misses;
-                        const auto victim = std::min_element(touched.begin(), touched.end()) - touched.begin();
-                        if (touched[victim])
-                            ++evictions;
-                        found = keys.begin() + victim;
-                        *found = key;
-                    }
-                    touched[found - keys.begin()] = ++clock;
-                    const std::array<std::int64_t, 1> ids{static_cast<std::int64_t>(key * page / 4)};
-                    const auto observation = table.gather(ids, output);
-                    EXPECT_EQ(std::memcmp(output.data(), file.bytes.data() + key * page, output.size()), 0);
-                    const auto stats = table.stats();
-                    EXPECT_EQ(stats.window_hits, hits);
-                    EXPECT_EQ(stats.window_misses, misses);
-                    EXPECT_EQ(stats.window_evictions, evictions);
-                    EXPECT_EQ(stats.requests, clock);
-                    EXPECT_EQ(stats.source_metadata_checks, clock);
-                    EXPECT_EQ(stats.mapped_virtual_bytes, std::min(misses, capacity) * page);
-                    EXPECT_EQ(stats.physical_budget_bytes, planned);
-                    EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ImmutableTableStorage,
-                        PhysicalMemoryMaterializationKind::NewAllocation), planned);
-                    EXPECT_EQ(observation.windowHits + observation.windowMisses, 1u);
-                }
-        }
-        EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ImmutableTableStorage,
-            PhysicalMemoryMaterializationKind::NewAllocation), 0u);
-        // A budget lacking even one metadata byte cannot materialize the owner.
-        EXPECT_THROW((ImmutableRowTable(src, policy, DeviceId::cpu(), authority(planned - 1),
-            ImmutableRowTableHostPlacement::taskPolicy())), std::exception);
-    }
-}
-
-TEST(ImmutableRowTable, MmapCrossWindowRowsAndLruEvictionStayBounded)
+TEST(ImmutableRowTable, FileRowsAcrossPagesKeepTheirClaim)
 {
     RowFile file(90, 500);
     const auto src = source(file, 500);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped, 4096, 2);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped);
     const auto planned = ImmutableRowTable::physicalBytes(src, policy);
     auto memory = authority(planned);
     {
         ImmutableRowTable table(src, policy, DeviceId::cpu(), memory,ImmutableRowTableHostPlacement::taskPolicy());
-        EXPECT_EQ(table.stats().mapped_virtual_bytes, 0u);
         const std::array<std::int64_t, 8> ids{45, 0, 45, 200, 499, 45, 1, 200};
         std::vector<std::byte> output(ids.size() * 90);
         for (int replay = 0; replay < 20; ++replay)
         {
             table.gather(ids, output);
             expectRows(file, 90, ids, output);
-            EXPECT_LE(table.stats().mapped_virtual_bytes, 8192u);
         }
-        EXPECT_GT(table.stats().window_hits, 0u);
-        EXPECT_GT(table.stats().window_evictions, 0u);
+        EXPECT_EQ(table.stats().ready_rows + table.stats().waited_rows, ids.size() * 20);
         EXPECT_EQ(table.stats().rows, ids.size() * 20);
         EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ImmutableTableStorage,
             PhysicalMemoryMaterializationKind::NewAllocation), planned);
@@ -370,7 +251,7 @@ TEST(ImmutableRowTable, InvalidIdsAndExtentsCannotPartiallyPublish)
 {
     RowFile file(90, 4);
     const auto src = source(file, 4);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped, 4096, 1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped);
     ImmutableRowTable table(src, policy, DeviceId::cpu(), authority(ImmutableRowTable::physicalBytes(src, policy)),ImmutableRowTableHostPlacement::taskPolicy());
     std::vector<std::byte> output(180, std::byte{0x6a});
     const auto before = output;
@@ -393,7 +274,7 @@ TEST(ImmutableRowTable, ChangedTruncatedAndReplacedFilesFailBeforeReading)
         {
             RowFile file(90, 20);
             const auto src = source(file, 20);
-            const auto policy = ImmutableRowTableStoragePolicy::forStorage(mode, 4096, 1);
+            const auto policy = ImmutableRowTableStoragePolicy::forStorage(mode);
             ImmutableRowTable table(src, policy, DeviceId::cpu(), authority(ImmutableRowTable::physicalBytes(src, policy)),ImmutableRowTableHostPlacement::taskPolicy());
             const std::array<std::int64_t, 1> ids{19};
             std::array<std::byte, 90> output{};
@@ -422,7 +303,7 @@ TEST(ImmutableRowTable, AdmissionGeometryAndFileExtentAreAuthenticated)
 {
     RowFile file(90, 20);
     auto src = source(file, 20);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped, 4096, 1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped);
     const auto planned = ImmutableRowTable::physicalBytes(src, policy);
     EXPECT_THROW(ImmutableRowTable(src, policy, DeviceId::cpu(), nullptr,ImmutableRowTableHostPlacement::taskPolicy()), std::invalid_argument);
     EXPECT_THROW(ImmutableRowTable(src, policy, DeviceId::cpu(), authority(planned - 1),ImmutableRowTableHostPlacement::taskPolicy()), std::exception);
@@ -436,18 +317,13 @@ TEST(ImmutableRowTable, AdmissionGeometryAndFileExtentAreAuthenticated)
     EXPECT_THROW(src.rowBytes(), std::invalid_argument);
     src.row_elements = std::numeric_limits<std::uint64_t>::max() - 31;
     EXPECT_THROW(src.tensorBytes(), std::invalid_argument);
-    src = source(file, 20);
-    EXPECT_THROW(ImmutableRowTable::physicalBytes(src, ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped, 4097, 1)),
-        std::invalid_argument);
-    EXPECT_THROW(ImmutableRowTable::physicalBytes(src, ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped, 4096, 0)),
-        std::invalid_argument);
 }
 
-TEST(ImmutableRowTable, ConcurrentClientsCannotEvictAnActiveCopy)
+TEST(ImmutableRowTable, ConcurrentClientsReadAtTheSameTime)
 {
     RowFile file(90, 500);
     const auto src = source(file, 500);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped, 4096, 1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped);
     ImmutableRowTable table(src, policy, DeviceId::cpu(), authority(ImmutableRowTable::physicalBytes(src, policy)),ImmutableRowTableHostPlacement::taskPolicy());
     std::vector<std::thread> clients;
     for (int client = 0; client < 4; ++client)
@@ -465,7 +341,6 @@ TEST(ImmutableRowTable, ConcurrentClientsCannotEvictAnActiveCopy)
         client.join();
     EXPECT_EQ(table.stats().requests, 80u);
     EXPECT_EQ(table.stats().rows, 240u);
-    EXPECT_LE(table.stats().mapped_virtual_bytes, 4096u);
 }
 
 /** @test The model/rank facade shares one admitted table and rejects implicit storage changes. */
@@ -481,7 +356,7 @@ TEST(ImmutableRowTable, ModelContextOwnsOneTypedTableAcrossAllLocalConsumers)
     directory.tensors.push_back({.name = "per_layer_token_embd.weight",
         .dimensions = {3, 160}, .type = GGUFTensorType::IQ4_NL,
         .offset = 0, .size_bytes = 270, .split_idx = 0});
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped, 4096, 2);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped);
     const auto selected=hostPlacement(source(file,3),policy);
     auto memory=std::make_shared<PhysicalMemoryAuthority>(
         std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(selected.physical_plan),0);
@@ -496,7 +371,7 @@ TEST(ImmutableRowTable, ModelContextOwnsOneTypedTableAcrossAllLocalConsumers)
     std::array<std::byte,270> output;
     first->gather(ids,output); expectRows(file,90,ids,output);
     const auto other=hostPlacement(source(file,3),
-        ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,4096,2));
+        ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM));
     EXPECT_THROW(context->prepareImmutableRowTable(*other.placement,memory,{},transfers),std::logic_error);
     // A different locality is a different sealed setup identity even when its
     // mode, source, allocator and every physical byte are otherwise identical.
@@ -512,7 +387,7 @@ TEST(ImmutableRowTable, ModelContextOwnsOneTypedTableAcrossAllLocalConsumers)
 TEST(ImmutableRowTable, WholeHostTaskPolicyPreservesCanonicalAllocator)
 {
     RowFile file(90,3); const auto src=source(file,3);
-    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,4096,2);
+    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     const auto bytes=ImmutableRowTable::physicalBytes(src,policy);
     auto memory=authority(bytes,DeviceId::cpu());
     ImmutableRowTable table(src,policy,DeviceId::cpu(),memory,
@@ -534,7 +409,7 @@ TEST(ImmutableRowTable, ExplicitNumaPlacementPreservesCanonicalPhysicalOwnership
     for (const auto mode : {ImmutableRowStorage::RAM, ImmutableRowStorage::MemoryMapped})
     {
         const auto src = source(file, 3);
-        const auto policy = ImmutableRowTableStoragePolicy::forStorage(mode, 4096, 2);
+        const auto policy = ImmutableRowTableStoragePolicy::forStorage(mode);
         const auto planned = ImmutableRowTable::physicalBytes(src, policy);
         auto memory = authority(planned, DeviceId::cpu());
         {
@@ -555,55 +430,6 @@ TEST(ImmutableRowTable, ExplicitNumaPlacementPreservesCanonicalPhysicalOwnership
     }
 }
 
-/**
- * @test EOF mappings report actual virtual pages while readable rows and PMA stay exact.
- *
- * On a4KiB-page host this is an8224-byte source: the last mapping contains
- *32readable file bytes but occupies4096virtual bytes. Full and partial windows
- * are hit/evicted/remapped under one- and two-slot policies without changing
- * the existing descriptor-directory admission or admitting page padding as data.
- */
-TEST(ImmutableRowTable, EndOfFileWindowReportsPageRoundedVirtualExtentWithoutReadablePadding)
-{
-    const auto native_page=::sysconf(_SC_PAGESIZE);
-    ASSERT_GT(native_page,0);const auto page=static_cast<std::size_t>(native_page);
-    ASSERT_EQ(page%32,0u);
-    const auto rows=2*page/32+1;
-    RowFile file(32,rows);
-    // The shared fixture normally has an unaligned prefix. Truncate before
-    // immutable admission and bind offset0 for the exact EOF32-byte case.
-    ASSERT_EQ(::ftruncate(file.fd,static_cast<off_t>(rows*32)),0);
-    auto src=source(file,rows,GGUFTensorType::F32,8);src.file_offset=0;
-    for(const std::size_t slots:{1u,2u})
-    {
-        SCOPED_TRACE("slots="+std::to_string(slots));
-        const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,page,slots);
-        const auto planned=ImmutableRowTable::physicalBytes(src,policy);auto memory=authority(planned);
-        ImmutableRowTable table(src,policy,DeviceId::cpu(),memory,ImmutableRowTableHostPlacement::taskPolicy());
-        EXPECT_EQ(table.stats().mapped_virtual_bytes,0u);
-        std::array<std::byte,48> destination;
-        std::size_t calls=0;
-        for(const auto id:{rows-1,rows-1,std::size_t{0},page/32,rows-1})
-        {
-            destination.fill(std::byte{0xa5});const std::array<std::int64_t,1> ids{static_cast<std::int64_t>(id)};
-            table.gather(ids,std::span<std::byte>(destination).first(32));++calls;
-            EXPECT_EQ(std::memcmp(destination.data(),file.bytes.data()+id*32,32),0);
-            EXPECT_TRUE(std::all_of(destination.begin()+32,destination.end(),[](std::byte b){return b==std::byte{0xa5};}));
-            const auto expected_pages=slots==1||calls<=2?1u:2u;
-            EXPECT_EQ(table.stats().mapped_virtual_bytes,expected_pages*page);
-            EXPECT_EQ(table.stats().physical_budget_bytes,planned);
-            EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(),PhysicalMemoryOwner::ImmutableTableStorage,
-                PhysicalMemoryMaterializationKind::NewAllocation),planned);
-        }
-        const auto before=table.stats();const std::array<std::int64_t,1> invalid{static_cast<std::int64_t>(rows)};
-        EXPECT_THROW(table.gather(invalid,std::span<std::byte>(destination).first(32)),std::out_of_range);
-        EXPECT_EQ(table.stats().mapped_virtual_bytes,before.mapped_virtual_bytes);
-        EXPECT_EQ(table.stats().rows,5u);EXPECT_EQ(table.stats().copied_bytes,5u*32);
-        EXPECT_EQ(table.stats().window_hits,1u);EXPECT_EQ(table.stats().window_misses,4u);
-        EXPECT_EQ(table.stats().window_evictions,slots==1?3u:2u);
-    }
-}
-
 namespace {
 /** @brief The model API cannot expose a raw table to bypass adaptive ownership or truthful observations. */
 template<class T>concept HasRawImmutableTable=requires(const T &value){value.immutableRowTable();};
@@ -617,7 +443,7 @@ ImmutableRowTablePlacementSelection contextAdaptivePlacement(const ModelMemoryPr
     // geometry even though this source/provider test never executes a GEMM.
     c.device_compute_units=8;c.cpu_execution=test::kSyntheticCPUExecutionGeometry;
     c.max_seq_len=64;c.activation_seq_len=2;c.first_layer=0;c.last_layer=47;
-    c.ngram_execution_policy=ImmutableRowTablePolicy{ImmutableRowStoragePreference::HostAdaptiveRAMSSD,4096,2};
+    c.ngram_execution_policy=ImmutableRowTablePolicy{ImmutableRowStoragePreference::HostAdaptiveRAMSSD};
     c.ngram_execution_policy->host_adaptive={maximum_rows,cache_bytes,{.aging_accesses=aging}};
     const std::vector<std::vector<DevicePlanConfig>> groups{{c}};
     const auto request=MemoryPlanner::immutableRowTableAdmissionRequest(profile,*c.ngram_execution_policy,groups,{},
@@ -716,8 +542,18 @@ TEST(ImmutableRowTable, PartialRAMRangeLoadsExactHeadSliceAndRejectsForeignRows)
     const std::array<std::int64_t, 4> valid_ids{12, 27, 19, 12};
     std::vector<std::byte> out(valid_ids.size() * row_bytes);
     const auto work = shard.gather(valid_ids, out);
-    EXPECT_EQ(work.windowMisses, 0u);
+    EXPECT_EQ(work.readyRows + work.waitedRows, 0u);
     expectRows(file, row_bytes, valid_ids, out);
+
+    // Scattered rows are translated by the same range.
+    const std::array<ImmutableRowTableScatterRow, 2> targets{{{27, 0}, {12, 2}}};
+    std::vector<std::byte> scattered(3 * row_bytes, std::byte{0xa5});
+    (void)shard.gatherScattered(targets, scattered);
+    expectRows(file, row_bytes, std::array<std::int64_t, 1>{27}, std::vector<std::byte>(scattered.begin(), scattered.begin() + row_bytes));
+    expectRows(file, row_bytes, std::array<std::int64_t, 1>{12}, std::vector<std::byte>(scattered.begin() + 2 * row_bytes, scattered.end()));
+    EXPECT_TRUE(std::all_of(scattered.begin() + row_bytes, scattered.begin() + 2 * row_bytes, [](std::byte value) { return value == std::byte{0xa5}; }));
+    const std::array<ImmutableRowTableScatterRow, 1> foreign{{{28, 0}}};
+    EXPECT_THROW((void)shard.gatherScattered(foreign, scattered), std::out_of_range);
 
     // Out-of-range rows before first_row or at/after first_row + rows must throw std::out_of_range.
     const std::array<std::int64_t, 1> before_id{11};

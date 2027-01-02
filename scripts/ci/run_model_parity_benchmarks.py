@@ -721,7 +721,7 @@ def _validate_declared_passive_evidence(data: dict) -> dict:
     device_metrics=('adaptive_lookup_calls','adaptive_completed_live_ids','adaptive_cache_hit_rows','adaptive_cache_miss_rows',
         'adaptive_source_rows','adaptive_source_native_bytes','adaptive_promotions','adaptive_evictions','adaptive_failed_frames')
     host_metrics=('intervals','requests','ids','id_bytes','native_bytes','metadata_bytes','acknowledgement_bytes','terminal_bytes','failures',
-        'window_hits','window_misses','window_evictions','adaptive_batches','ram_rows','source_rows','duplicate_rows','cache_admissions',
+        'ready_rows','waited_rows','adaptive_batches','ram_rows','source_rows','duplicate_rows','cache_admissions',
         'cache_evictions','cache_admission_rejections','all_pinned_responses')
     device_seen=set();host_seen=set();observations=[]
     for (device,tag_items),group in terminal.items():
@@ -755,8 +755,8 @@ def _validate_declared_passive_evidence(data: dict) -> dict:
             if values['ram_rows']+values['source_rows']+values['duplicate_rows']!=values['ids'] or values['cache_evictions']>values['cache_admissions']:
                 raise ValueError('passive source rows do not partition completed responses')
             if backing=='RAM' and any(values[k] for k in ('ram_rows','cache_admissions','cache_evictions','cache_admission_rejections',
-                    'all_pinned_responses','window_hits','window_misses','window_evictions')):
-                raise ValueError('full RAM terminal tuple reports cache or mapping work')
+                    'all_pinned_responses','ready_rows','waited_rows')):
+                raise ValueError('full RAM terminal tuple reports cache or file work')
         observations.append(dict(device=device,tags=tags,count=next(iter(group.values()))[0],counters=values))
     if device_seen!=device_names or host_seen!=device_names:
         raise ValueError('passive measured terminal owner coverage is incomplete')
@@ -767,7 +767,7 @@ def _validate_declared_passive_evidence(data: dict) -> dict:
         terminal_observations=observations,native_submission_observations=submissions,reset_terminal_observations=resets,
         local_hot=validate_declared_local_hot_evidence(request,continuation,coordinators,local_setup,local_terminal,source_identity),
         qualification_limits=['aggregate_gpu_hits_do_not_identify_locality','native_submissions_are_not_wire_bytes',
-            'mapping_window_misses_are_not_ssd_io','startup_full_ram_preload_is_outside_measured_window'])
+            'waited_rows_are_not_ssd_io','startup_full_ram_preload_is_outside_measured_window'])
 
 
 

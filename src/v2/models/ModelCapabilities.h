@@ -34,6 +34,9 @@ namespace llaminar2
 /** @brief GGUF `general.architecture` of DeepSeek-V4; identity, not capability. */
 inline constexpr std::string_view kDeepSeekV4Architecture = "deepseek4";
 
+/** @brief GGUF `general.architecture` of DeepSeek-V4.1; identity, not capability. */
+inline constexpr std::string_view kDeepSeekV41Architecture = "deepseek41";
+
 /** @brief GGUF `general.architecture` of NemoChonk; identity, not capability. */
 inline constexpr std::string_view kNemoChonkArchitecture = "nemochonk";
 
@@ -64,6 +67,7 @@ enum class ModelChatTemplateSource : std::uint8_t
 {
     GGUFOrIdentity,   ///< Embedded GGUF template or a recognized repository identity.
     DeepSeekV4Native, ///< DeepSeek-V4's native encoder; no Jinja template.
+    DeepSeekV41Native, ///< DeepSeek-V4.1's native encoder; the GGUF template is not used.
     MistralV15Native, ///< Mistral InstructTokenizerV15 native encoder (NemoChonk).
 };
 
@@ -72,6 +76,7 @@ enum class ModelPredictorPairing : std::uint8_t
 {
     LearnedSidecar, ///< Learned MTP layers resolved through the target's sidecar manifest.
     TargetOwnedDrafter, ///< DeepSeek-V4 drafter directory (DSpark or NextN), embedded or external; validated as a pair.
+    None,           ///< No separate predictor exists; `--mtp-model` is an error with drafter_message.
 };
 
 /** @brief Dense tensor-parallel contract of the main layers. */
@@ -89,6 +94,7 @@ enum class ModelMemoryGeometry : std::uint8_t
 {
     Standard,   ///< KV-cache geometry from the generic GGUF fields.
     DeepSeekV4, ///< DeepSeekV4MemoryGeometry: compact KV records and model-owned banks.
+    DeepSeekV41, ///< DeepSeekV41MemoryGeometry: window rings per layer, compressed KV per source.
 };
 
 /** @brief Architecture-specific CUDA objects a model needs in this binary. */
@@ -96,6 +102,13 @@ enum class ModelCUDABuildRequirement : std::uint8_t
 {
     None,                  ///< Every CUDA capability runs the general kernels.
     DeepSeekV4HopperSplit, ///< Capability 9.0 requires the sm_90a members (LLAMINAR_CUDA_DSV4_HOPPER_SPLIT).
+};
+
+/** @brief Sets of participants that one model graph can run on. */
+enum class ModelParticipants : std::uint8_t
+{
+    Any,               ///< Every topology that the shared placement services resolve.
+    CardsWithCPUExperts, ///< One CPU, or the CUDA cards of one rank, compute the dense layers. Beside cards, CPUs of their host may hold whole routed experts.
 };
 
 /** @brief Capabilities of one model architecture. */
@@ -129,6 +142,60 @@ struct ModelCapabilities
     bool rocm_whole_model_only = false;
     /** @brief Admission diagnostic for a ROCm participant beside any other one. */
     std::string_view rocm_whole_model_message{};
+    /** @brief Participants among which the graph can divide the model. */
+    ModelParticipants participants = ModelParticipants::Any;
+    /** @brief Admission diagnostic for any other set of participants. */
+    std::string_view participants_message{};
+    /** @brief Whether one server or session may hold several requests. */
+    bool several_requests = true;
+    /** @brief Admission diagnostic for a second concurrent request. */
+    std::string_view single_request_message{};
+    /**
+     * @brief Conversations whose whole state the model keeps in the memory of its participants (`--prefix-cache-slots`), by default.
+     * @details Such a model has no other prefix cache: its state can be continued at the end of a saved prompt only, so no block of a prompt is
+     * shared. 0 for the models whose prefix cache archives blocks in the storage tiers.
+     */
+    int prefix_slots = 0;
+    /** @brief Admission diagnostic for another storage of the prefix cache of such a model. */
+    std::string_view prefix_slots_message{};
+    /**
+     * @brief A single prompt row behind a restored prefix runs as a prompt, not as a decode step.
+     * @details For a model whose decode step may give a row other bytes than its prompt chunks.
+     */
+    bool single_suffix_row_is_prompt = false;
+    /**
+     * @brief Every prompt runs through the chunk schedule, in chunks of the largest prefill bucket.
+     * @details A CPU participant's activation arena then holds one chunk instead of the whole context, also when GPU graph capture or its
+     * buckets are switched off. A GPU participant has no other prefill, also for a prompt of one bucket. The model must give every row the
+     * same bytes for every chunk split.
+     */
+    bool prefill_in_chunks = false;
+    /**
+     * @brief Automatic n-gram storage means RAM, and only RAM.
+     * @details The table is so large, and read so often, that serving it from a file is a separate decision. A plan without
+     * room for it fails; the memory-mapped table is used only when it is asked for.
+     */
+    bool automatic_row_table_in_ram = false;
+    /** @brief The graph reads the n-gram table from RAM or a mapped file only: no cached tier, no VRAM copy. */
+    bool row_table_whole_on_host = false;
+    /** @brief Admission diagnostic for another n-gram storage mode. */
+    std::string_view row_table_storage_message{};
+    /** @brief Whether routed experts may stay on an SSD behind a RAM cache (`--moe-expert-storage ssd`). */
+    bool routed_expert_ssd_storage = true;
+    /** @brief Admission diagnostic for SSD-backed routed experts. */
+    std::string_view routed_expert_storage_message{};
+    /**
+     * @brief Whether a routed expert may be cut into shards, and whether experts may move between participants while the model serves.
+     * @details Observing the routes moves nothing, so a model without movement still admits `--moe-residency-maintenance observe` beside `off`.
+     */
+    bool sharded_routed_experts = true, moving_routed_experts = true;
+    /** @brief Admission diagnostics for the two, and for observing routes without a tier that places the experts. */
+    std::string_view sharded_routed_experts_message{}, moving_routed_experts_message{}, observed_routes_message{};
+    /** @brief Whether the rows of an expert may go to the least loaded of several participants that hold it, or only to its owner. */
+    bool reassigned_routed_rows = true;
+    std::string_view reassigned_routed_rows_message{};
+    /** @brief One resident grid per layer on the logical root card exchanges the rows of every CPU expert, for all cards; no other stage carries them. */
+    bool root_grid_serves_cpu_experts = false;
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -141,6 +208,8 @@ struct ModelCapabilities
     std::string_view pipeline_parallel_message{};
     /** @brief Dense tensor-parallel contract of the main layers. */
     ModelDenseTensorParallel dense_tensor_parallel = ModelDenseTensorParallel::Generic;
+    /** @brief Whether an all-CPU dense domain of an OriginalDomainFP32 model may add its parts in FP16 or BF16; FP16 is then the default. */
+    bool cpu_dense_collectives_any_precision = false;
     /** @brief Whether learned in-model MTP layers (`--mtp`) may be admitted. */
     bool learned_mtp = true;
     /** @brief Admission diagnostic for a rejected learned MTP request. */
@@ -222,6 +291,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.cpu_only_pipeline_parallel = true;
         caps.pipeline_parallel_message = deepseek4::kPipelineParallelUnimplemented;
         caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
+        caps.cpu_dense_collectives_any_precision = true;
         caps.learned_mtp = false;
         caps.learned_mtp_message = "DeepSeek V4: --mtp needs a drafter, and this target embeds none; pack one with "
                                    "scripts/deepseek4/export_drafter_gguf.py or name it with --mtp-model";
@@ -242,6 +312,47 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};
         caps.prompt_images_message = "DeepSeek V4: image prompts (--mmproj) are implemented on CPU and CUDA "
                                      "continuations only";
+        return caps;
+    }
+    if (architecture == kDeepSeekV41Architecture)
+    {
+        ModelCapabilities caps;
+        caps.attention_state = AttentionStateOwner::ModelBanks;
+        caps.compute = {.cpu = true, .cuda = true, .rocm = false};
+        caps.unsupported_backend_message = "DeepSeek V4.1: the CPU and CUDA backends are implemented; ROCm is not";
+        caps.participants = ModelParticipants::CardsWithCPUExperts;
+        caps.participants_message = "DeepSeek V4.1: one CPU, one CUDA card, or the CUDA cards of the first --expert-tier compute the dense layers, and CPUs of "
+                                    "the same host may hold whole routed experts beside them (a second --expert-tier); other splits are not implemented";
+        caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
+        caps.sharded_routed_experts = false;
+        caps.sharded_routed_experts_message = "DeepSeek V4.1: every routed expert stays whole; remove tensor-sharded expert computation";
+        caps.reassigned_routed_rows = false;
+        caps.reassigned_routed_rows_message = "DeepSeek V4.1: the owner of an expert computes all of its rows; remove least-loaded-resident from the expert domain";
+        caps.moving_routed_experts = false;
+        caps.root_grid_serves_cpu_experts = true;
+        caps.moving_routed_experts_message = "DeepSeek V4.1: routed experts stay where they were loaded; add --moe-residency-maintenance off, or observe to count their routes";
+        caps.observed_routes_message = "DeepSeek V4.1: routes are counted for a later placement of the experts; --moe-residency-maintenance observe needs an --expert-tier";
+        caps.several_requests = false;
+        caps.single_request_message = "DeepSeek V4.1: one request at a time; --parallel above 1 is not implemented";
+        caps.pipeline_parallel = false;
+        caps.pipeline_parallel_message = "DeepSeek V4.1: pipeline parallelism is not implemented";
+        caps.memory_geometry = ModelMemoryGeometry::DeepSeekV41;
+        caps.chat_template = ModelChatTemplateSource::DeepSeekV41Native;
+        caps.prefix_slots = 5; // Four conversations and the system message that they share.
+        caps.prefix_slots_message = "DeepSeek V4.1: the prefix cache keeps whole conversations on the devices of the model; use --prefix-cache-storage device with "
+                                    "--prefix-cache-slots, or --no-prefix-cache";
+        caps.single_suffix_row_is_prompt = true;
+        caps.learned_mtp = false;
+        caps.automatic_row_table_in_ram = true;
+        caps.row_table_whole_on_host = true;
+        caps.row_table_storage_message = "DeepSeek V4.1: only --ngram-storage ram and mmap are implemented for the Engram table";
+        caps.routed_expert_ssd_storage = false;
+        caps.routed_expert_storage_message = "DeepSeek V4.1: SSD-backed routed experts are not implemented; remove --moe-expert-storage ssd";
+        caps.prefill_in_chunks = true;
+        caps.learned_mtp_message = "DeepSeek V4.1: speculative decoding is not implemented; remove --mtp";
+        caps.predictor_pairing = ModelPredictorPairing::None;
+        caps.drafter_message = "DeepSeek V4.1: drafters are not implemented; remove --mtp-model";
+        caps.prompt_images_message = "DeepSeek V4.1: image prompts (--mmproj) are not implemented";
         return caps;
     }
     if (architecture == kNemoChonkArchitecture)

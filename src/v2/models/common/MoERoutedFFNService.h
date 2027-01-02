@@ -52,6 +52,7 @@ namespace llaminar2
     class IMoERuntimeTable;
     class MappedHostTransferArena;
     class MoEOverlayDispatchTicketStorage;
+    class MoEOverlaySerialTicketRows;
     class MoELocalExpertSerialBufferArena;
     class MoEExpertOwnerMap;
     class MoEOverlayCollectiveWorkspace;
@@ -172,6 +173,19 @@ namespace llaminar2
 
         /// Optional: per-layer shared expert SwiGLU activation policy.
         std::function<ExpertSwiGLUActivationPolicy(int layer_idx)> shared_swiglu_activation;
+
+        /**
+         * True when one resident grid per layer carries the packets of every layer in order. A layer whose experts all lie on the cards then still
+         * sends its CPUs an empty packet, and a card or a CPU may hold no expert of a layer. The graphs of a card run one after another, so
+         * their tickets share the memory of the rows.
+         */
+        bool packets_in_every_layer = false;
+
+        /**
+         * True when the grid of the card that serves a layer counts its routes under `--moe-residency-maintenance observe`. The counts stay in
+         * the placement table of that card until they are read between requests, and no ticket counts the same routes again.
+         */
+        bool grid_counts_routes = false;
 
         /// True when a shared expert branch may execute without `shared_expert_gate_inp` (e.g., DeepSeek-V4).
         bool allow_ungated_shared_expert = false;
@@ -518,6 +532,8 @@ namespace llaminar2
             const DeviceMoEOverlayEpochTicket *epoch);
 
         std::shared_ptr<MappedHostTransferArena> mappedOverlayTicketArenaForDevice(DeviceId device);
+        /** @return Ticket rows that all graphs of @p device share, or null for a model whose tickets have rows of their own. */
+        MoEOverlaySerialTicketRows *serialTicketRowsForDevice(DeviceId device);
 
         std::shared_ptr<const MoEOverlayHostedDispatchArena> hostedDispatchArenaForContinuation(
             const MoEOverlayHostedDispatchTopology &topology, const MoEExpertOwnerMap &owners);
@@ -546,6 +562,7 @@ namespace llaminar2
         MoERoutedFFNService *placement_runtime_owner_ = nullptr; ///< Set only by borrowPlacementRuntime().
         std::unordered_map<std::string, std::unique_ptr<MoERuntimeTable>> moe_runtime_tables_;
         std::unordered_map<std::string, std::shared_ptr<MappedHostTransferArena>> moe_mapped_ticket_arenas_;
+        std::unordered_map<std::string, std::unique_ptr<MoEOverlaySerialTicketRows>> moe_serial_ticket_rows_;
         std::unordered_map<std::string, std::shared_ptr<DeviceMoEOverlayEpochArena>> moe_overlay_epoch_arenas_;
         std::unordered_map<std::string, std::shared_ptr<DeviceMoESerialRouteScratchArena>> moe_serial_route_scratch_arenas_;
         std::unordered_map<std::string, std::shared_ptr<MoELocalExpertSerialBufferArena>> moe_serial_local_expert_buffer_arenas_;

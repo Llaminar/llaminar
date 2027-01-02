@@ -124,6 +124,9 @@ namespace llaminar2
             const std::vector<size_t> &shape,
             AlignedVector<uint16_t> bf16_data);
 
+        /** @brief Borrow the BF16 words of a mapped model file, see the constructor of BF16Tensor. */
+        std::unique_ptr<BF16Tensor> createBF16ZeroCopy(const std::vector<size_t> &shape, const uint8_t *mapped, size_t bytes, std::shared_ptr<void> mapping);
+
         /**
          * @brief Create INT32 tensor with NUMA-aware allocation
          * @param shape Tensor dimensions

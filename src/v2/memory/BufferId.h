@@ -329,6 +329,26 @@ namespace llaminar2
         NEXTN_CONTEXT_NORM, ///< Normalized attention input of committed rows.
         NEXTN_PENDING_RAW, ///< Packed keys of the running proposal steps; never the committed ring.
 
+        // DeepSeek-V4.1 roots that cross a stage or a layer, request state and stage scratch.
+        DSV41_PRE, ///< Read weights of the next sublayer, written by the previous mixer [M, 4].
+        DSV41_POST, ///< Write weights of the current sublayer [M, 4].
+        DSV41_COMB, ///< Stream mixing of the current sublayer [M, 4, 4].
+        DSV41_SHORTLIST, ///< Selected compressed entries [M, top-k] (INT32); several layers read one selection.
+        DSV41_CANDIDATES, ///< Candidate blocks of the two-level selection [M, blocks] (INT32).
+        DSV41_RING, ///< Packed raw window of every layer.
+        DSV41_KV_POOL, ///< Packed compressed KV of the KV sources.
+        DSV41_INDEX_POOL, ///< Packed index keys of the KV sources.
+        DSV41_CARRY_KV, ///< KV projections of open compressor groups.
+        DSV41_CARRY_SCORE, ///< Gate projections of open compressor groups.
+        DSV41_TOKEN_HISTORY, ///< Compressed ids of the last n-gram order - 1 tokens (INT32).
+        DSV41_PREFIX_SLOTS, ///< Saved copies of the request state above, one per conversation (INT32).
+        DSV41_SCRATCH, ///< Overlaid regions of one pre-attention stage, or of one GPU grid.
+        DSV41_FFN_OUTPUT, ///< GPU: route outputs, shared output, route weights and ids of one FFN, folded by the next grid.
+        DSV41_TOKEN_MAP, ///< GPU: compressed id of every vocabulary id (INT32), constant after setup.
+        DSV41_ENGRAM_NATIVE, ///< GPU: table rows received for the current token, in the table's encoding.
+        DSV41_ENGRAM_LOOKUP_STATE, ///< GPU: position of the retained lookup protocol, one lane.
+        DSV41_CHUNK_WORDS, ///< GPU: rows behind the current prompt chunk, and the rows whose table rows were asked for ahead (INT32).
+
         // NemoChonk (Mistral 5 Nano/Flash) persistent megakernel & auxiliary state buffers.
         NEMOCHONK_EMBEDDING_ROWS,       ///< H-wide vocabulary lookup before 3-stream wide-res expansion.
         NEMOCHONK_STREAMS,              ///< 3-stream constant wide residual [M, 3, H].
@@ -772,6 +792,24 @@ namespace llaminar2
         case BufferId::NEXTN_CONTEXT_MIX: return "NEXTN_CONTEXT_MIX";
         case BufferId::NEXTN_CONTEXT_NORM: return "NEXTN_CONTEXT_NORM";
         case BufferId::NEXTN_PENDING_RAW: return "NEXTN_PENDING_RAW";
+        case BufferId::DSV41_PRE: return "DSV41_PRE";
+        case BufferId::DSV41_POST: return "DSV41_POST";
+        case BufferId::DSV41_COMB: return "DSV41_COMB";
+        case BufferId::DSV41_SHORTLIST: return "DSV41_SHORTLIST";
+        case BufferId::DSV41_CANDIDATES: return "DSV41_CANDIDATES";
+        case BufferId::DSV41_RING: return "DSV41_RING";
+        case BufferId::DSV41_KV_POOL: return "DSV41_KV_POOL";
+        case BufferId::DSV41_INDEX_POOL: return "DSV41_INDEX_POOL";
+        case BufferId::DSV41_CARRY_KV: return "DSV41_CARRY_KV";
+        case BufferId::DSV41_CARRY_SCORE: return "DSV41_CARRY_SCORE";
+        case BufferId::DSV41_TOKEN_HISTORY: return "DSV41_TOKEN_HISTORY";
+        case BufferId::DSV41_PREFIX_SLOTS: return "DSV41_PREFIX_SLOTS";
+        case BufferId::DSV41_SCRATCH: return "DSV41_SCRATCH";
+        case BufferId::DSV41_FFN_OUTPUT: return "DSV41_FFN_OUTPUT";
+        case BufferId::DSV41_TOKEN_MAP: return "DSV41_TOKEN_MAP";
+        case BufferId::DSV41_ENGRAM_NATIVE: return "DSV41_ENGRAM_NATIVE";
+        case BufferId::DSV41_ENGRAM_LOOKUP_STATE: return "DSV41_ENGRAM_LOOKUP_STATE";
+        case BufferId::DSV41_CHUNK_WORDS: return "DSV41_CHUNK_WORDS";
         case BufferId::NEMOCHONK_EMBEDDING_ROWS: return "NEMOCHONK_EMBEDDING_ROWS";
         case BufferId::NEMOCHONK_STREAMS: return "NEMOCHONK_STREAMS";
         case BufferId::NEMOCHONK_SHORTCUT: return "NEMOCHONK_SHORTCUT";

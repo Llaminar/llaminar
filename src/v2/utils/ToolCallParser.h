@@ -15,11 +15,14 @@
  *     </function></tool_call> (Qwen 3.5/3.8 hybrid families)
  *   - DEEPSEEK_V4_DSML: <｜DSML｜tool_calls><｜DSML｜invoke name="f"><｜DSML｜parameter
  *     name="k" string="true|false">v</｜DSML｜parameter>... (DeepSeek-V4)
+ *   - DEEPSEEK_V41_DSML: the same with a space before every tag name and "<｜DSML｜ calls>"
+ *     around the section (DeepSeek-V4.1). DeepSeekV41ToolCallReader.h holds its grammar.
  *   - GENERIC: Fallback that looks for JSON objects with "name" and "arguments"
  */
 
 #pragma once
 
+#include "DeepSeekV41ToolCallReader.h"
 #include "ToolCallTypes.h"
 #include <optional>
 #include <string>
@@ -42,10 +45,14 @@ namespace llaminar2
      * @param format The tool call format to parse for
      * @param tools Admitted OpenAI function definitions. Native Qwen parameters
      *        derive their types from this schema, never their generated spelling.
+     * @param tag_tokens For DeepSeek-V4.1, the ascending offsets in @p text where the model wrote the token "｜DSML｜".
+     *        Every other spelling of it is then text. Without them every spelling is a tag.
      * @return ToolCallParseResult with content and extracted tool_calls
+     * @throws std::invalid_argument When @p tag_tokens do not ascend, overlap or name another text.
      */
     ToolCallParseResult parseToolCalls(const std::string &text, ToolCallFormat format,
-                                     const nlohmann::json &tools = nlohmann::json::array());
+                                     const nlohmann::json &tools = nlohmann::json::array(),
+                                     const std::optional<std::vector<size_t>> &tag_tokens = std::nullopt);
 
     /**
      * @brief Check if text contains potential tool call markers for the given format
@@ -75,40 +82,17 @@ namespace llaminar2
     class StreamingToolCallSplitter
     {
     public:
-        /** @brief One ordered piece of the model's public response stream. */
-        struct Event
-        {
-            enum class Kind
-            {
-                Content, ///< Safe ordinary assistant text.
-                ToolCall ///< One complete, validated invocation.
-            };
-
-            Kind kind{Kind::Content};
-            std::string content;
-            ToolCall tool_call;
-            /// Populated when a Content event carries a rejected tool-call block
-            /// verbatim (fail-closed literal text + exact parser/schema error).
-            std::optional<MalformedToolCallDiagnostic> malformed_tool_call;
-
-            /** @brief Construct an ordinary-content event. */
-            static Event contentEvent(std::string text);
-
-            /** @brief Construct a validated tool-call event. */
-            static Event toolCallEvent(ToolCall call);
-
-            /** @brief Construct a fail-closed literal event with a structured error. */
-            static Event malformedToolCallEvent(std::string raw_block,
-                                                MalformedToolCallDiagnostic diagnostic);
-        };
+        using Event = ToolCallStreamEvent;
 
         /**
          * @brief Bind the immutable model-native grammar for this stream.
          * @param format Format selected by the admitted model schema.
          * @param tools Immutable admitted function definitions for this request.
+         * @param recognition ToolTagRecognition::Token for DeepSeek-V4.1 only.
          */
         explicit StreamingToolCallSplitter(ToolCallFormat format,
-                                           nlohmann::json tools = nlohmann::json::array());
+                                           nlohmann::json tools = nlohmann::json::array(),
+                                           ToolTagRecognition recognition = ToolTagRecognition::Spelling);
 
         /**
          * @brief Consume one answer-text fragment.
@@ -116,11 +100,17 @@ namespace llaminar2
          */
         std::vector<Event> process(std::string_view text);
 
+        /** @brief Consume the token "｜DSML｜" with its spelling @p text; only for ToolTagRecognition::Token. */
+        std::vector<Event> processTagToken(std::string_view text);
+
         /**
          * @brief End the stream and expose any incomplete marker as content.
          * @return Final ordered events; an incomplete call is never executable.
          */
         std::vector<Event> flush();
+
+        /** @return ToolCallReader::scannedBytes() of a DeepSeek-V4.1 answer, zero for every other format. */
+        std::uint64_t scannedBytes() const noexcept { return deepseek41_ ? deepseek41_->scannedBytes() : 0u; }
 
     private:
         enum class Phase
@@ -144,6 +134,7 @@ namespace llaminar2
         std::string close_marker_;
         Phase phase_{Phase::Content};
         std::string buffer_;
+        std::optional<deepseek41::ToolCallReader> deepseek41_; ///< Owns the whole stream of a DeepSeek-V4.1 answer.
         size_t dsml_scan_ = 0;      ///< DSML: first unscanned byte of the buffered tool section.
         bool dsml_emitted_ = false; ///< DSML: whether this section already produced a call.
         std::string dsml_rejected_; ///< DSML: literal text of non-executable invokes, published at flush.
@@ -156,7 +147,8 @@ namespace llaminar2
      *
      * DeepSeek-V4 may begin a DSML tool section before closing "</think>";
      * vLLM's parser ends reasoning there (REASONING + TOOL_START). Formats
-     * whose calls only follow the reasoning close return an empty list.
+     * whose calls only follow the reasoning close return an empty list, among
+     * them DeepSeek-V4.1, whose official parser requires the close.
      *
      * @param format Format selected by the admitted model schema.
      * @return Exact opener spellings, empty when reasoning never yields to tools.

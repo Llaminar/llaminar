@@ -12,6 +12,7 @@
  * any table metadata payload collective begins.
  */
 #include "ImmutableRowTableAdmissionWire.h"
+#include "ImmutableRowTableDescription.h"
 #include "MemoryPlanner.h"
 #include <limits>
 #include <bit>
@@ -24,8 +25,12 @@ namespace llaminar2
 namespace
 {
     // v21 adds per-GPU owner graph-object sizes after the GPU resources; a v20
-    // frame lacks them and is rejected rather than reinterpreted.
-    constexpr std::uint32_t Magic = 0x4e475231u, Version = 21;
+    // frame lacks them and is rejected rather than reinterpreted. v23 adds the
+    // conversations that an arena keeps (ActivationGraphMemoryGeometry::prefix_slots).
+    // v25 admits the fixed-head shards of a CPU domain with up to 16 participants.
+    constexpr std::uint32_t Magic = 0x4e475231u, Version = 25;
+    /** @brief Which source geometry a frame carries for its execution provision. */
+    enum class ProvisionArm : std::uint32_t { Absent = 0, GPULayout = 1, HostTable = 2 };
     /** @brief Exact typed QFN layout words carried by this schema, without native padding. */
     constexpr std::array QfnLayoutWords{
         &Qwen4ExpMemoryGeometry::residual_width,
@@ -185,8 +190,6 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
         request.requested.validate();
         append(out,static_cast<std::uint32_t>(request.requested.storage));
         append(out,static_cast<std::uint32_t>(request.requested.distribution));
-        append(out,static_cast<std::uint64_t>(request.requested.window_bytes));
-        append(out,static_cast<std::uint64_t>(request.requested.window_count));
         const auto &a=request.requested.host_adaptive;
         append(out,a.maximum_cache_rows);append(out,static_cast<std::uint64_t>(a.cache_physical_byte_limit));
         append(out,a.policy.aging_accesses);append(out,a.policy.protected_numerator);append(out,a.policy.protected_denominator);
@@ -251,23 +254,35 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
         append(out,static_cast<std::uint32_t>(request.contributions.vram.has_value()));
         if(request.contributions.vram) plan(out,*request.contributions.vram);
         plan(out,request.contributions.ram);plan(out,request.contributions.mmap);
-        append(out,static_cast<std::uint32_t>(bool(request.execution_provision)));
+        append(out,static_cast<std::uint32_t>(!request.execution_provision ? ProvisionArm::Absent
+            : request.execution_provision->hasGPULayout() ? ProvisionArm::GPULayout : ProvisionArm::HostTable));
         if(request.execution_provision)
         {
             const auto &p=*request.execution_provision;p.require(request.requested,request.input,p.requiredBase());
             // Only explicit immutable layout words are sent. The receiver
             // compares all of them with its existing authenticated source.
-            const auto &source=p.source();
-            for(const auto field:QfnLayoutWords)append(out,source.*field);
-            append(out,source.ple_table_rows);append(out,source.ple_table_row_bytes);
-            append(out,source.ple_table_native_bytes);
-            for(const auto *values:{&source.ple_head_offsets,&source.ple_head_vocab_sizes})
+            if(!p.hasGPULayout())
             {
-                append(out,count(values->size()));
-                for(const auto value:*values)append(out,value);
+                const auto &table=p.table();
+                for(const auto value:{table.gguf_type,table.row_elements,table.rows_per_token})append(out,value);
+                for(const auto value:{table.rows,table.row_bytes,table.native_bytes})append(out,value);
+                append(out,count(table.reader_layers.size()));
+                for(const auto layer:table.reader_layers)append(out,layer);
             }
-            append(out,count(source.sparse_decoder_layers.size()));
-            for(const auto layer:source.sparse_decoder_layers)append(out,layer);
+            else
+            {
+                const auto &source=p.source();
+                for(const auto field:QfnLayoutWords)append(out,source.*field);
+                append(out,source.ple_table_rows);append(out,source.ple_table_row_bytes);
+                append(out,source.ple_table_native_bytes);
+                for(const auto *values:{&source.ple_head_offsets,&source.ple_head_vocab_sizes})
+                {
+                    append(out,count(values->size()));
+                    for(const auto value:*values)append(out,value);
+                }
+                append(out,count(source.sparse_decoder_layers.size()));
+                for(const auto layer:source.sparse_decoder_layers)append(out,layer);
+            }
             append(out,count(p.consumers().size()));
             for(const auto &c:p.consumers())
             {
@@ -314,7 +329,8 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
                                         static_cast<int>(a.attention_phase_schedule),
                                         static_cast<int>(a.attention_arithmetic),
                                         static_cast<int>(a.mtp_shifted_kv_head_layout),
-                                        static_cast<int>(a.gpu_expert_intermediate_tiling)})
+                                        static_cast<int>(a.gpu_expert_intermediate_tiling),
+                                        a.prefix_slots})
                 {
                     if(value<0)throw std::invalid_argument("Ngram common activation geometry must be nonnegative");
                     append(out,static_cast<std::uint32_t>(value));
@@ -340,6 +356,10 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
                         append(out,std::uint32_t(value));
                     }
                     append(out,std::bit_cast<std::uint32_t>(assignment.work_fraction));
+                    // Zero for an assignment that was not bound to the axis of the shared source.
+                    if(assignment.native_shared_ffn_width && *assignment.native_shared_ffn_width<=0)
+                        throw std::invalid_argument("Ngram wire activation assignment has an empty shared axis");
+                    append(out,std::uint32_t(assignment.native_shared_ffn_width.value_or(0)));
                 }
                 hashIdentity(out,c.host_service_resource_identity);hashIdentity(out,c.host_service_live_identity);
                 const bool service=!c.host_service_resource_identity.empty()||!c.host_service_live_identity.empty();
@@ -381,7 +401,6 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
         if(distribution>static_cast<std::uint32_t>(ImmutableRowTableDistribution::FixedHeadSharded))
             throw std::invalid_argument("Ngram wire distribution is unknown");
         policy.distribution=static_cast<ImmutableRowTableDistribution>(distribution);
-        policy.window_bytes=size(in);policy.window_count=size(in);
         policy.host_adaptive.maximum_cache_rows=in.read<std::uint64_t>();policy.host_adaptive.cache_physical_byte_limit=size(in);
         policy.host_adaptive.policy.aging_accesses=in.read<std::uint64_t>();
         policy.host_adaptive.policy.protected_numerator=in.read<std::uint32_t>();
@@ -494,28 +513,42 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
         std::optional<PhysicalMemoryPlan> vram;
         if(available) vram=plan(in,expected_rank);
         auto ram=plan(in,expected_rank),mmap=plan(in,expected_rank);
-        const auto provision_arm=in.read<std::uint32_t>();
-        if(provision_arm>1u || (canonical_source && !provision_arm))
+        const auto provision_arm=static_cast<ProvisionArm>(in.read<std::uint32_t>());
+        if(provision_arm>ProvisionArm::HostTable || (canonical_source && provision_arm==ProvisionArm::Absent))
             throw std::invalid_argument("Ngram admission wire lacks its production execution provision");
         std::shared_ptr<const ImmutableRowTableExecutionProvision> provision;
-        if(provision_arm)
+        if(provision_arm!=ProvisionArm::Absent)
         {
             if(!canonical_source)throw std::invalid_argument("Ngram wire provision requires independent receiver-owned source metadata");
-            Qwen4ExpMemoryGeometry layout;
-            for(const auto field:QfnLayoutWords)layout.*field=in.read<std::uint32_t>();
-            layout.ple_table_rows=in.read<std::uint64_t>();layout.ple_table_row_bytes=in.read<std::uint64_t>();
-            layout.ple_table_native_bytes=in.read<std::uint64_t>();
-            for(auto *values:{&layout.ple_head_offsets,&layout.ple_head_vocab_sizes})
+            if(provision_arm==ProvisionArm::HostTable)
             {
-                const auto n=in.read<std::uint32_t>();
-                if(n>16 || n>in.remaining()/8u)throw std::invalid_argument("Ngram original head metadata exceeds its source/frame");
-                for(std::uint32_t h=0;h<n;++h)values->push_back(in.read<std::uint64_t>());
+                ImmutableRowTableDescription table;
+                for(auto *value:{&table.gguf_type,&table.row_elements,&table.rows_per_token})*value=in.read<std::uint32_t>();
+                for(auto *value:{&table.rows,&table.row_bytes,&table.native_bytes})*value=in.read<std::uint64_t>();
+                const auto readers=in.read<std::uint32_t>();
+                if(readers>in.remaining()/4u)throw std::invalid_argument("Ngram wire reader layer count exceeds its frame");
+                for(std::uint32_t i=0;i<readers;++i)table.reader_layers.push_back(in.read<std::uint32_t>());
+                if(canonical_source->flash_next || immutableRowTableDescription(*canonical_source)!=table)
+                    throw std::invalid_argument("Ngram wire provision table disagrees with independent receiver source metadata");
             }
-            const auto sparse=in.read<std::uint32_t>();
-            if(sparse>in.remaining()/4u)throw std::invalid_argument("Ngram wire layout layer count exceeds its frame");
-            for(std::uint32_t i=0;i<sparse;++i)layout.sparse_decoder_layers.push_back(in.read<std::uint32_t>());
-            if(!canonical_source->flash_next || layout!=*canonical_source->flash_next)
-                throw std::invalid_argument("Ngram wire provision layout disagrees with independent receiver source metadata");
+            else
+            {
+                Qwen4ExpMemoryGeometry layout;
+                for(const auto field:QfnLayoutWords)layout.*field=in.read<std::uint32_t>();
+                layout.ple_table_rows=in.read<std::uint64_t>();layout.ple_table_row_bytes=in.read<std::uint64_t>();
+                layout.ple_table_native_bytes=in.read<std::uint64_t>();
+                for(auto *values:{&layout.ple_head_offsets,&layout.ple_head_vocab_sizes})
+                {
+                    const auto n=in.read<std::uint32_t>();
+                    if(n>16 || n>in.remaining()/8u)throw std::invalid_argument("Ngram original head metadata exceeds its source/frame");
+                    for(std::uint32_t h=0;h<n;++h)values->push_back(in.read<std::uint64_t>());
+                }
+                const auto sparse=in.read<std::uint32_t>();
+                if(sparse>in.remaining()/4u)throw std::invalid_argument("Ngram wire layout layer count exceeds its frame");
+                for(std::uint32_t i=0;i<sparse;++i)layout.sparse_decoder_layers.push_back(in.read<std::uint32_t>());
+                if(!canonical_source->flash_next || layout!=*canonical_source->flash_next)
+                    throw std::invalid_argument("Ngram wire provision layout disagrees with independent receiver source metadata");
+            }
             const auto instances=in.read<std::uint32_t>();
             if (instances == 0 || instances > in.remaining() / 128u)
                 throw std::invalid_argument("Ngram wire provision geometry count exceeds its exact frame");
@@ -538,7 +571,7 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
                     kvStart > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
                     assignedKVHeads > static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
                     throw std::invalid_argument("Ngram wire head coordinate exceeds native range");
-                int common[11];
+                int common[12];
                 for(int &field:common)
                 {
                     const auto value=in.read<std::uint32_t>();
@@ -594,11 +627,18 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
                     if(!std::isfinite(assignment.work_fraction) ||
                        assignment.work_fraction<0.0f || assignment.work_fraction>1.0f)
                         throw std::invalid_argument("Ngram wire activation assignment fraction is invalid");
+                    if(const auto width=in.read<std::uint32_t>())
+                    {
+                        if(width>std::uint32_t(std::numeric_limits<int>::max()))
+                            throw std::invalid_argument("Ngram wire activation assignment exceeds native coordinates");
+                        assignment.native_shared_ffn_width=static_cast<int>(width);
+                    }
                 }
                 ActivationGraphMemoryGeometry activation{
                     .batch_size = fields[1],
                     .resident_graph_rows = fields[0],
                     .context_tokens = fields[2],
+                    .prefix_slots = common[11],
                     .local_d_ff = common[0],
                     .local_n_heads = common[1],
                     .local_n_kv_heads = common[2],

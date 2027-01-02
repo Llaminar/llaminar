@@ -66,9 +66,9 @@ PooledImmutablePhysicalOwnerGeometry PooledImmutablePhysicalOwnerGeometry::fromL
     // participant/coordinator checks as bounded SSD, not an invented SSD tier.
     const bool hostSource = !layout.sourceServices().empty() &&
         ((layout.tiers().contains(ImmutableRowStorage::MemoryMapped) &&
-          std::all_of(layout.sourceServices().begin(),layout.sourceServices().end(),[](const auto& source){return source.windows.storage()==ImmutableRowStorage::MemoryMapped;})) ||
+          std::all_of(layout.sourceServices().begin(),layout.sourceServices().end(),[](const auto& source){return source.policy.storage()==ImmutableRowStorage::MemoryMapped;})) ||
          (!layout.tiers().contains(ImmutableRowStorage::MemoryMapped) && layout.tiers().contains(ImmutableRowStorage::RAM) &&
-          layout.sourceServices().size()==1 && layout.sourceServices().front().windows.storage()==ImmutableRowStorage::RAM));
+          layout.sourceServices().size()==1 && layout.sourceServices().front().policy.storage()==ImmutableRowStorage::RAM));
     if ((!participants || participants > a::MaximumSlots) ||
         layout.residency() != ImmutableRowTableResidency::Adaptive ||
         !layout.tiers().contains(ImmutableRowStorage::VRAM) ||

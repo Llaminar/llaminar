@@ -40,6 +40,12 @@ namespace llaminar2
         const ModelMemoryProfile &model,
         bool cpu_only_cluster = false);
     /**
+     * @brief Resolve automatic placement choices that a model's graph narrows: experts whole and in place, the n-gram table in RAM, and the
+     * prefix cache as slots on the devices.
+     * @throws std::invalid_argument when an explicit choice contradicts it.
+     */
+    void resolveModelPlacementStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model);
+    /**
      * @brief Publish explicit prefill and deterministic startup settings once.
      * @param config Fully parsed configuration, before any model admission.
      * @throws std::invalid_argument for invalid explicit prefill capacity.

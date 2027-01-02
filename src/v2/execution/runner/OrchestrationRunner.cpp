@@ -54,6 +54,7 @@
 
 #include "collective/NativeCollectiveQualifiedLimits.h"
 #include "OrchestrationRunnerInternal.h"
+#include "planning/ImmutableRowTableDescription.h"
 #include "planning/ServingPoolAgreement.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/serving/GPUServingPooledTier.h" // Completes a type that the runner owns.
@@ -2973,6 +2974,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             }
             weight_manager->installPhysicalMemoryAuthority(
                 physical_memory_authority_);
+            if (moe_expert_overlay_memory_admission_)
+                for (const auto &placement : moe_expert_overlay_memory_admission_->ngram_table_placements)
+                    model_ctx_->lendImmutableRowTableStorage(*placement, physical_memory_authority_);
             // Ngram storage is selected in the final immutable plan. Materialization
             // occurs at each participant factory after its ordinary upload drains;
             // publishing PMA must not consume that lower-priority allocation early.
@@ -3578,6 +3582,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             {
                 msg += "\n  " + d;
             }
+            // The row table is admitted after everything above fits, so the figures above do not contain it yet.
+            if (const auto table = immutableRowTableDescription(profile); table && !plan_.runtime.ngram_table_placement)
+                msg += "\n  These figures exclude the n-gram row table of " + std::to_string(table->native_bytes / 1'000'000) + " MB (--ngram-storage)";
             return setError(msg);
         }
 

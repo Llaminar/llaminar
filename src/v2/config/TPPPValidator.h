@@ -28,6 +28,7 @@
 #include "models/deepseek4/DeepSeekV4TopologySupport.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
+#include "models/deepseek41/DeepSeekV41TensorParallel.h"
 #include <algorithm>
 #include <span>
 #include "../interfaces/IModelContext.h"
@@ -249,6 +250,12 @@ namespace llaminar2
                     {
                         result.addError(deepseek4::kDenseTensorParallelDomainRequired);
                     }
+                    else if (model.architecture() == kDeepSeekV41Architecture)
+                    {
+                        (void)deepSeekV41DenseCards(*plan);
+                        if (config.batch_size != 1) throw std::invalid_argument(std::string(caps.single_request_message));
+                        if (config.tp_allreduce_precision_override != "fp32") throw std::invalid_argument("DeepSeek V4.1: the cards add their parts in FP32");
+                    }
                     else
                     {
                         const DeepSeekV4Config exact(*source);
@@ -328,11 +335,17 @@ namespace llaminar2
                         ModelDenseTensorParallel::OriginalDomainFP32 &&
                     config.moe_routed_expert_plan && model.ggufDirectory())
                 {
-                    const DeepSeekV4Config exact(*model.ggufDirectory());
-                    const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(exact);
                     const auto count = config.tp_devices.size();
+                    if (count > 1 && model.architecture() == kDeepSeekV41Architecture)
+                    {
+                        if (deepSeekV41DenseCards(*config.moe_routed_expert_plan).participants != config.tp_devices)
+                            throw std::invalid_argument("DeepSeek V4.1: the cards of the dense layers are not those of the expert tier");
+                        return;
+                    }
                     if (count > 1)
                     {
+                        const DeepSeekV4Config exact(*model.ggufDirectory());
+                        const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(exact);
                         const auto checked = deepseek4::DenseCUDADomain::bind(*config.moe_routed_expert_plan, geometry);
                         if (checked.domain().participants != config.tp_devices)
                             throw std::invalid_argument("DeepSeek-V4 dense TP assignment names another physical domain");
@@ -458,8 +471,8 @@ namespace llaminar2
             int tp_degree = config.tp_degree;
 
             // KV heads divisibility (critical for K/V projection sharding;
-            // MQA architectures such as NemoChonk replicate their single KV head across TP ranks).
-            const bool replicated_single_kv = (n_kv_heads == 1 && model.architecture() == "nemochonk");
+            // MQA architectures such as NemoChonk and DeepSeek-V4.1 replicate their single KV head across TP ranks).
+            const bool replicated_single_kv = (n_kv_heads == 1 && (model.architecture() == "nemochonk" || model.architecture() == kDeepSeekV41Architecture));
             if (!replicated_single_kv && n_kv_heads % tp_degree != 0)
             {
                 std::ostringstream oss;
@@ -837,7 +850,7 @@ namespace llaminar2
 
                 // Check head divisibility for this domain:
                 // - DeepSeek-V4 replicates its single MQA latent and shards query heads by whole wo_a groups.
-                // - NemoChonk MQA replicates its single KV head across TP ranks.
+                // - NemoChonk and DeepSeek-V4.1 MQA replicate their single KV head across TP ranks.
                 // - Cross-node GLOBAL CPU TP replicates GQA KV heads via equalSplit
                 //   when n_kv_heads < domain_tp_degree and query heads divide evenly.
                 const bool all_cpu = std::all_of(
@@ -860,7 +873,7 @@ namespace llaminar2
                     }
                     continue;
                 }
-                const bool replicated_single_kv = (n_kv_heads == 1 && model.architecture() == "nemochonk");
+                const bool replicated_single_kv = (n_kv_heads == 1 && (model.architecture() == "nemochonk" || model.architecture() == kDeepSeekV41Architecture));
                 const bool replicated_global_cpu_gqa =
                     domain.scope == TPScope::GLOBAL && all_cpu &&
                     n_kv_heads > 0 && n_kv_heads < domain_tp_degree &&

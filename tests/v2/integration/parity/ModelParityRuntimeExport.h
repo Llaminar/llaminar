@@ -276,9 +276,7 @@ namespace llaminar2::test::parity
             }
             throw std::invalid_argument("invalid model parity requested ngram storage");
         }();
-        std::vector<std::string> arguments{"--ngram-storage", storage,
-                "--ngram-mmap-window-bytes", std::to_string(policy.window_bytes),
-                "--ngram-mmap-window-count", std::to_string(policy.window_count)};
+        std::vector<std::string> arguments{"--ngram-storage", storage};
         if(policy.isFixedHeadSharded())
             arguments.insert(arguments.end(),{"--ngram-distribution","fixed-head-sharded"});
         if(policy.isHostAdaptive())

@@ -70,13 +70,13 @@ ImmutableRowTableLayoutGeometry layout(const File &f,std::size_t slots,bool host
     const std::vector<ImmutableRowTableLayoutOwner> owners{{{Host,Storage::RAM},0,slots,limit},{{GPU,Storage::VRAM},0,0,0}};
     return ImmutableRowTableLayoutGeometry::checked(ImmutableRowTableExtent::fromNative(f.source.format,f.source.rows,f.source.rowBytes()),
         ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,owners,{hosted?GPU:Host},{},
-        {{Host,ImmutableRowTableStoragePolicy::forStorage(Storage::MemoryMapped,hostPageBytes(),2)}},{},std::nullopt,maximum_inflight_rows);
+        {{Host,ImmutableRowTableStoragePolicy::forStorage(Storage::MemoryMapped)}},{},std::nullopt,maximum_inflight_rows);
 }
 /** @return One topology certificate and sole rank materialization authority. */
 std::shared_ptr<PhysicalMemoryAuthority> authority(const Geometry &g) {
     return std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(g.bom(host())),0);
 }
-/** @brief Compare original row bytes in exact caller order, including duplicates/cross-window rows. */
+/** @brief Compare original row bytes in exact caller order, including duplicates and rows across pages. */
 void expectRows(const File &f,std::span<const std::int64_t> ids,std::span<const std::byte> bytes) {
     ASSERT_EQ(bytes.size(),ids.size()*f.source.rowBytes());
     for(std::size_t i=0;i<ids.size();++i)EXPECT_EQ(std::memcmp(bytes.data()+i*f.source.rowBytes(),
@@ -90,13 +90,13 @@ std::size_t claimed(const std::shared_ptr<PhysicalMemoryAuthority> &p,PhysicalMe
 auto cacheWork(const CpuImmutableRowCacheStats &s) {
     return std::tuple{s.completed_batches,s.completed_rows,s.completed_bytes,s.failures,
         s.ram_rows,s.source_rows,s.duplicate_rows,s.admissions,s.evictions,s.admission_rejections,
-        s.all_pinned_responses,s.source_window_hits,s.source_window_misses,s.source_window_evictions,
+        s.all_pinned_responses,s.source_ready_rows,s.source_waited_rows,
         s.resident_rows,s.pinned_rows};
 }
 /** @return Source work/extent excluding the intentional completed-authentication counter. */
 auto sourceWork(const ImmutableRowTableStats &s) {
-    return std::tuple{s.storage,s.table_file_bytes,s.physical_budget_bytes,s.mapped_virtual_bytes,
-        s.requests,s.rows,s.copied_bytes,s.window_hits,s.window_misses,s.window_evictions};
+    return std::tuple{s.storage,s.table_file_bytes,s.physical_budget_bytes,
+        s.requests,s.rows,s.copied_bytes,s.ready_rows,s.waited_rows};
 }
 }
 /** @test One/many local consumers own one exact host source without a synthetic global coordinator. */
@@ -108,7 +108,7 @@ TEST(CpuAdaptiveImmutableRowCache, ConsumerLocalSubordinateGeometryKeepsExactPMA
                 std::vector<Storage> tiers{Storage::VRAM,Storage::RAM};
                 if(backing==Storage::MemoryMapped)tiers.push_back(backing);
                 const auto source_policy=backing==Storage::RAM?ImmutableRowTableStoragePolicy::forStorage(backing):
-                    ImmutableRowTableStoragePolicy::forStorage(backing,hostPageBytes(),2);
+                    ImmutableRowTableStoragePolicy::forStorage(backing);
                 std::size_t source_bytes=0,previous_execution=0;
                 for(const std::size_t count:{1u,2u,4u,8u}) {
                     SCOPED_TRACE("backend="+std::to_string(int(backend))+" backing="+
@@ -177,7 +177,6 @@ TEST(CpuAdaptiveImmutableRowCache, ConsumerLocalSubordinateGeometryKeepsExactPMA
                     EXPECT_EQ(source_observation.storage,backing);
                     EXPECT_EQ(source_observation.physical_budget_bytes,geometry.sourceBytes());
                     if(backing==Storage::RAM){
-                        EXPECT_EQ(source_observation.mapped_virtual_bytes,0u);
                         EXPECT_EQ(geometry.storageBytes(),0u);
                         auto redundant=owners;
                         for(auto& owner:redundant)if(owner.key.tier==Storage::RAM)owner.cache_rows=2;
@@ -290,7 +289,7 @@ TEST(CpuAdaptiveImmutableRowCache, SourceScatterPreservesHolesAndCountsOnlySelec
     ASSERT_LT(start,hostPageBytes());
     ASSERT_GT(start+f.source.rowBytes(),hostPageBytes());
     for(auto storage:{Storage::RAM,Storage::MemoryMapped}) {
-        const auto policy=ImmutableRowTableStoragePolicy::forStorage(storage,hostPageBytes(),2);
+        const auto policy=ImmutableRowTableStoragePolicy::forStorage(storage);
         PhysicalMemoryPlanBuilder b;b.add(host(),PhysicalMemoryOwner::ImmutableTableStorage,ImmutableRowTable::physicalBytes(f.source,policy));
         auto p=std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(b.build()),0);
         ImmutableRowTable source(f.source,policy,DeviceId::cpu(),p,ImmutableRowTableHostPlacement::taskPolicy());
@@ -299,7 +298,7 @@ TEST(CpuAdaptiveImmutableRowCache, SourceScatterPreservesHolesAndCountsOnlySelec
         const auto before=source.stats();source.gatherScattered(rows,out);const auto after=source.stats();
         EXPECT_EQ(after.storage,storage);
         EXPECT_EQ(after.physical_budget_bytes,ImmutableRowTable::physicalBytes(f.source,policy));
-        if(storage==Storage::RAM)EXPECT_EQ(after.mapped_virtual_bytes,0u);
+        EXPECT_EQ(after.ready_rows+after.waited_rows,storage==Storage::RAM?0u:3u);
         EXPECT_EQ(after.source_metadata_checks-before.source_metadata_checks,2u);
         EXPECT_EQ(after.rows-before.rows,3u);EXPECT_EQ(after.copied_bytes-before.copied_bytes,270u);
         for(std::size_t i=0;i<8;++i) {
@@ -408,7 +407,7 @@ TEST(CpuAdaptiveImmutableRowCache, ZeroCacheDeduplicatesIntoCallerResponseWithou
     const std::array<std::int64_t,5> ids{5,2,5,5,2};std::array<std::byte,450> out{};
     const auto observed=c->gather(ids,out);expectRows(f,ids,out);
     EXPECT_EQ(observed.source_rows,2u);EXPECT_EQ(observed.duplicate_rows,3u);EXPECT_EQ(observed.admissions,0u);
-    EXPECT_EQ(observed.windows.windowHits+observed.windows.windowMisses,2u);EXPECT_EQ(c->stats().resident_rows,0u);
+    EXPECT_EQ(observed.reads.readyRows+observed.reads.waitedRows,2u);EXPECT_EQ(c->stats().resident_rows,0u);
     EXPECT_FALSE(c->tryPinResident(2));EXPECT_TRUE(p->rankComplete());
 }
 TEST(CpuAdaptiveImmutableRowCache, AllPinnedCompletesLargerRequestAndKeepsExactGenerations) {
@@ -459,7 +458,7 @@ TEST(CpuAdaptiveImmutableRowCache, NativeMetadataBudgetAndHostDomainCannotBeBypa
     const auto gpuDomain=ImmutableRowTableLayoutGeometry::checked(ImmutableRowTableExtent::fromNative(f.source.format,128,90),
         ImmutableRowTableTiers::of(tier),ImmutableRowTableResidency::Adaptive,
         {{{Host,Storage::RAM},0,2,{}},{{GPU,Storage::VRAM},0,2,{}}},{GPU},{},
-        {{Host,ImmutableRowTableStoragePolicy::forStorage(Storage::MemoryMapped,hostPageBytes(),2)}},{},GPU,4);
+        {{Host,ImmutableRowTableStoragePolicy::forStorage(Storage::MemoryMapped)}},{},GPU,4);
     EXPECT_THROW(Geometry::fromLayout(gpuDomain,Host,4),std::invalid_argument);
     EXPECT_THROW(Geometry::fromLayout(layout(f,2),Host,0),std::invalid_argument);
     const auto g=Geometry::fromLayout(layout(f,2),Host,4);auto wrong=host();wrong.world_rank=1;

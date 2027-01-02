@@ -713,6 +713,17 @@ namespace llaminar2
                         throw std::runtime_error(table_inputs.diagnostic("Final ngram local metadata admission"));
                     const auto table_result=capacity_phase({0,"overlay.final-ngram-admission"},[&] {
                         auto complete_requests=gatherOverlayImmutableTableRequests(*local_table_frame,overlay_world,profile);
+                        // No node of the target host holds the V4.1 table beside the experts of its CPU.
+                        if(profile.deepseek_v41)for(auto& request:complete_requests)
+                        {
+                            const auto& reader=cluster_inventory_.ranks.at(static_cast<std::size_t>(request.input.host().world_rank));
+                            std::vector<ImmutableRowTablePlacementInput::HostPeer> peers;
+                            for(const auto& rank:cluster_inventory_.ranks)
+                                if(rank.rank!=reader.rank && rank.node_id==reader.node_id && rank.cpu.numa_node>=0 && rank.cpu.numa_node!=reader.cpu.numa_node &&
+                                   std::none_of(peers.begin(),peers.end(),[&](const auto& peer){return peer.node==rank.cpu.numa_node;}))
+                                    peers.push_back({rank.rank,rank.cpu.numa_node});
+                            request.input=request.input.withHostPeers(std::move(peers));
+                        }
                         for (auto &req : complete_requests)
                             if (req.input.host().world_rank == plan_.rank)
                                 if (const auto node = req.input.hostPlacement().numaNode())
@@ -725,6 +736,26 @@ namespace llaminar2
                             shadow_req.eligible() ? std::optional<LMHeadShadowAdmissionRequest>(shadow_req) : std::nullopt);
                         if(admitted.size()!=1u)throw std::logic_error("Standalone overlay finalization lost its exact stage");
                         selected_capacity=std::move(admitted.front());
+                        // The nodes may have more free memory than the control group of these processes.
+                        if(profile.deepseek_v41)
+                        {
+                            using Limit=MemoryGroupAvailability::Limit;
+                            const auto group=observeMemoryGroupAvailability();
+                            const auto here=cluster_inventory_.ranks.at(static_cast<std::size_t>(plan_.rank)).node_id;
+                            std::size_t planned=0;
+                            for(const auto& bom:selected_capacity->physical_memory_admission->plan().resources())
+                                if(bom.resource().device.is_cpu() && cluster_inventory_.ranks.at(static_cast<std::size_t>(bom.resource().world_rank)).node_id==here)
+                                    planned+=bom.incrementalBytes();
+                            const auto ranks=static_cast<std::size_t>(std::count_if(cluster_inventory_.ranks.begin(),cluster_inventory_.ranks.end(),
+                                [&](const auto& rank){return rank.node_id==here;}));
+                            if(group.limit==Limit::Bytes)
+                                LOG_INFO("[MoEOverlayCapacity] The ranks of this host plan "<<planned<<" bytes of host memory; the memory control group still allows "<<group.bytes);
+                            if(group.limit==Limit::Unreadable)
+                                LOG_WARN("[MoEOverlayCapacity] The limit of the memory control group cannot be read; the plan was checked against the memory of the nodes only");
+                            if(const auto refusal=group.refusal(planned,ranks);!refusal.empty())
+                                throw PhysicalMemoryCapacityExhausted(refusal+". Shorter prefill chunks need less: set --moe-overlay-prefill-segment-rows and --prefill-max-bucket-size below "+
+                                    std::to_string(selected_prefill_segment_rows));
+                        }
                         return true;
                     });
                     if(!table_result.succeeded())

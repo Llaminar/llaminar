@@ -13,8 +13,10 @@
 
 #pragma once
 
+#include <filesystem>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,10 +27,11 @@ namespace llaminar2
      * @brief One immutable host-memory observation from a single kernel view.
      *
      * `admission_available_bytes` starts from `MemFree` plus `Inactive(file)`
-     * and adds half of clean `Active(file)` (`Active(file) - Dirty - Writeback`,
-     * saturating at 0), matching Linux's conservative active file-cache reclaim
-     * margin when repeated reads promote clean filesystem cache onto the active
-     * file LRU. When kernel `MemAvailable` is present, active-file credit never
+     * and adds a part of clean `Active(file)` (`Active(file) - Dirty - Writeback`,
+     * saturating at 0), because repeated reads promote clean filesystem cache
+     * onto the active file LRU. For a node whose low watermark is known this is
+     * everything but the mapped pages and the watermark, and never less than half;
+     * otherwise it is half. When kernel `MemAvailable` is present, active-file credit never
      * exceeds `max(MemFree + Inactive(file), MemAvailable)`, and the result is
      * always capped by physical memory. `Shmem` is retained as diagnostic
      * evidence but is not subtracted: Linux classifies swap-backed tmpfs folios
@@ -62,14 +65,32 @@ namespace llaminar2
      * Unknown fields and malformed lines are ignored.
      *
      * @param text Complete contents of a Linux memory-information file.
+     * @param reserve_bytes Free memory that the kernel keeps in the same scope
+     *        from an ordinary allocation, from parseNodeReserveBytes(). Without it, or
+     *        without a `Mapped` field, half of the clean active file cache counts.
      * @return Parsed observation, or an invalid zero observation when no
      *         physical total was present.
      */
     [[nodiscard]] HostMemoryCapacityObservation parseLinuxHostMemoryInfo(
-        std::string_view text);
+        std::string_view text, std::optional<std::size_t> reserve_bytes = std::nullopt);
+
+    /**
+     * @brief Sum what the zones of one node keep from an ordinary allocation.
+     * @details That is the low watermark of each zone, which reclaiming restores, and the free pages of a lower zone up to its `protection`.
+     * @param zoneinfo Text of `/proc/zoneinfo`.
+     * @param numa_node Node whose zones count.
+     * @param page_bytes Size of a base page, the unit of the file.
+     * @return Bytes, or nothing when the text has no watermark of this node.
+     */
+    [[nodiscard]] std::optional<std::size_t> parseNodeReserveBytes(
+        std::string_view zoneinfo, int numa_node, std::size_t page_bytes);
 
     /**
      * @brief Observe one NUMA node through its sysfs memory-information file.
+     *
+     * `/proc/zoneinfo` supplies the low watermark. A binding allocation makes the
+     * kernel reclaim clean active file cache of its node down to that mark,
+     * measured on Linux 4.18 with MPOL_BIND.
      *
      * If sysfs is unavailable, libnuma supplies total and raw-free bytes.  The
      * fallback deliberately cannot invent reclaimable-cache evidence.
@@ -85,6 +106,59 @@ namespace llaminar2
      * @return System observation, or an invalid zero observation.
      */
     [[nodiscard]] HostMemoryCapacityObservation observeSystemMemoryCapacity();
+
+    /**
+     * @brief Host memory that one rank holds beyond its plan: code, slack of the allocator and the runtimes of the GPU driver, NCCL and MPI.
+     * @details At most 1.3 GiB were measured. A test holds the ranks of DeepSeek-V4.1 to this bound, and their admission keeps it free.
+     */
+    inline constexpr std::size_t kUnplannedHostBytesPerRank = std::size_t{3} << 29;
+
+    /** @brief What the memory control group of a process still allows. */
+    struct MemoryGroupAvailability
+    {
+        enum class Limit : std::uint8_t
+        {
+            Unreadable, ///< No counters, or counters in an unknown form.
+            None,       ///< The group has no limit, so the memory of the nodes decides.
+            Bytes       ///< @ref bytes are left.
+        };
+        Limit limit = Limit::Unreadable;
+        std::size_t bytes = 0;
+
+        /**
+         * @brief Check a plan against the group.
+         * @param planned Bytes that all ranks of the host still allocate.
+         * @param ranks Ranks of the host; each one needs kUnplannedHostBytesPerRank on top.
+         * @return Why the plan does not fit, or an empty text.
+         */
+        [[nodiscard]] std::string refusal(std::size_t planned, std::size_t ranks) const;
+        friend bool operator==(const MemoryGroupAvailability &, const MemoryGroupAvailability &) = default;
+    };
+
+    /**
+     * @brief Read the counters of one memory control group.
+     * @param limit Text of `memory.max` (v2) or `memory.limit_in_bytes` (v1).
+     * @param usage Text of `memory.current` or `memory.usage_in_bytes`.
+     * @param stat Text of `memory.stat`. Its file cache, also that of child groups, is reclaimed before the limit is reached.
+     * @return Limit minus the use that cannot be reclaimed.
+     */
+    [[nodiscard]] MemoryGroupAvailability parseMemoryGroupAvailability(
+        std::string_view limit, std::string_view usage, std::string_view stat);
+
+    /**
+     * @brief Read the counters of the group of a process and of every group above it.
+     * @details A limit holds for all groups below it. Without a namespace of its own (bare metal, Slurm) a process sits somewhere below the
+     * mount root, with one in the root itself. A container may also see the path that its group has on the host, which its mount does not
+     * contain; then the mount root is its group.
+     * @param mount Directory where the control-group files are mounted.
+     * @param groups Text of `/proc/PID/cgroup`. The line of the version 1 memory controller decides if there is one, else the line of version 2.
+     * @return The smallest availability of these groups; None when none of them has a limit, Unreadable when no counter can be read.
+     */
+    [[nodiscard]] MemoryGroupAvailability observeMemoryGroupAvailability(
+        const std::filesystem::path &mount, std::string_view groups);
+
+    /** @return The same for this process. */
+    [[nodiscard]] MemoryGroupAvailability observeMemoryGroupAvailability();
 
     /**
      * @brief Allocatable bytes of an integrated accelerator's shared host pool.

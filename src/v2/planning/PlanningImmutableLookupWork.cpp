@@ -14,6 +14,7 @@
 #include "PlanningCommunicationCost.h"
 #include "AutomaticPlanningStartup.h"
 #include "OrchestrationCandidateAdmission.h"
+#include "ImmutableRowTableDescription.h"
 #include "MemoryPlanner.h"
 #include "WeightShardGeometry.h"
 #include "loaders/ResolvedImmutableRowTablePlacement.h"
@@ -88,10 +89,11 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
     PlanningImmutableLookupWork out;
     const bool table=std::any_of(profile.tensors.begin(),profile.tensors.end(),[](const auto &t){return inferWeightRole(t.name)==WeightRole::ImmutableRowTable;});
     if(!table)return out;
-    if(!profile.flash_next)throw std::invalid_argument("Immutable lookup source has no typed head geometry");
-    const auto &g=*profile.flash_next;
-    if(!g.ple_heads || !g.ple_row_elements || !g.ple_table_row_bytes ||
-       g.ple_head_offsets.size()!=g.ple_heads || g.ple_head_vocab_sizes.size()!=g.ple_heads)
+    const auto source_table=immutableRowTableDescription(profile);
+    if(!source_table)throw std::invalid_argument("Immutable lookup source has no typed head geometry");
+    const auto &t=*source_table;
+    if(!t.rows_per_token || !t.row_elements || !t.row_bytes || (profile.flash_next &&
+       (profile.flash_next->ple_head_offsets.size()!=t.rows_per_token || profile.flash_next->ple_head_vocab_sizes.size()!=t.rows_per_token)))
         throw std::invalid_argument("Immutable lookup has incomplete original row/head metadata");
     std::set<const ResolvedImmutableRowTablePlacement*> fixed_done;
     std::vector<int> cpu_fixed_discovery_ranks;
@@ -100,29 +102,28 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
     bool consumed=false;
     for(const auto &device:devices) {
         const int last=device.last_layer<0?profile.mainLayerCount()-1:device.last_layer;
-        const bool owns=device.execution_role==DeviceExecutionMemoryRole::ContinuationGraph &&
-            device.first_layer<=static_cast<int>(g.ple_decoder_layer) && last>=static_cast<int>(g.ple_decoder_layer);
-        if(!owns)continue;
+        const auto reads=device.execution_role==DeviceExecutionMemoryRole::ContinuationGraph?t.readersIn(device.first_layer,last):0u;
+        if(!reads)continue;
         consumed=true;
         const auto &placement=device.ngram_table_placement;
         if(!rows && (!placement || !placement->isFixedHeadShards()))continue;
         if(!placement)throw std::invalid_argument("Immutable lookup cost requires final admitted source placement");
-        if(placement->extent().rowBytes()!=g.ple_table_row_bytes || placement->extent().rows()!=g.ple_table_rows ||
-           placement->extent().nativeBytes()!=g.ple_table_native_bytes ||
-           static_cast<std::uint32_t>(placement->extent().format())!=g.ple_table_gguf_type)
+        if(placement->extent()!=t.extent())
             throw std::invalid_argument("Immutable lookup placement changed original native row geometry");
         if(device.ngram_execution_policy)placement->requireRequestedPolicy(*device.ngram_execution_policy);
         const PhysicalMemoryAllocatorIdentity identity{device.world_rank,device.device};
         const auto mode=placement->lookupForConsumer(identity);
         const auto reader=endpoint(identity,ranks);
         if(device.batch_size<=0)throw std::invalid_argument("Immutable lookup requires a positive admitted request batch");
-        const auto volume=PlanningImmutableLookupVolume::forTokenHeads(rows,device.batch_size,g.ple_heads,g.ple_table_row_bytes,g.ple_row_elements);
+        // Every reader layer hashes the same tokens to rows of its own.
+        const auto volume=PlanningImmutableLookupVolume::forTokenHeads(rows,device.batch_size,t.rows_per_token*reads,t.row_bytes,t.row_elements);
         const auto queries=volume.queries();
         out.live_queries=add(out.live_queries,queries);
         // Every actual PLE reader decodes the full gathered source-head vector;
         // fixed storage ownership only partitions the original native reads.
         if(rows)out.memory.push_back({reader,0,volume.decodedBytes()});
         if (mode == ImmutableRowLookupExecution::FixedHeadShardCPU) {
+            const auto &g = profile.flash_next.value();
             const auto coords = placement->cpuFixedHeadCoordinates();
             const auto range = placement->cpuFixedHeadSourceRange();
             const auto heads = headsInRange(g, range);
@@ -142,6 +143,7 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
         }
         if(mode==ImmutableRowLookupExecution::FixedHeadShardGPU) {
             if(!fixed_done.insert(placement.get()).second)continue;
+            const auto &g=profile.flash_next.value();
             std::vector<DeviceId> readers;
             const auto consumers=placement->consumers();
             for(const auto consumer:consumers) {
@@ -210,7 +212,7 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
         const auto source=endpoint(owner,ranks);const auto bytes=volume.nativeBytes();
         if(storage==ImmutableRowStorage::MemoryMapped) {
             out.requires_storage_read_service=true;
-            if(rows)out.storage_reads.push_back({source,queries,g.ple_table_row_bytes,bytes});
+            if(rows)out.storage_reads.push_back({source,queries,t.row_bytes,bytes});
         } else {
             out.memory.push_back({source,bytes,0});
         }

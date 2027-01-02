@@ -831,6 +831,15 @@ namespace llaminar2
                 params_.expert_mask.begin(),
                 params_.expert_mask.end(),
                 [](bool enabled) { return enabled; });
+        const bool declares_layer_without_experts =
+            params_.prepared_engine_binding_lifecycle ==
+            MoEPreparedEngineBindingLifecycle::DeclarationWithoutExperts;
+        if (declares_layer_without_experts &&
+            (!params_.device_id.is_gpu() || !params_.moe_runtime_table || !empty_explicit_setup_mask))
+        {
+            throw std::invalid_argument(
+                "[MoEExpertComputeStage] a declaration without experts requires a GPU, its placement table and an empty expert mask");
+        }
         if (invocation_published_registry_bank &&
             (params_.expert_weight_resolution_policy !=
                  MoEExpertWeightResolutionPolicy::PreparedRegistryOnly ||
@@ -872,6 +881,7 @@ namespace llaminar2
         if (params_.expert_weight_resolution_policy ==
                 MoEExpertWeightResolutionPolicy::PreparedRegistryOnly &&
             !invocation_published_registry_bank &&
+            !declares_layer_without_experts &&
             !hasPreparedExpertGemmEnginesForLocalOwnership() &&
             !usesCpuStorageCache())
         {
@@ -2348,6 +2358,11 @@ namespace llaminar2
 
     bool MoEExpertComputeStage::execute(IDeviceContext *ctx)
     {
+        if (params_.prepared_engine_binding_lifecycle == MoEPreparedEngineBindingLifecycle::DeclarationWithoutExperts)
+        {
+            LOG_ERROR("[MoEExpertComputeStage] layer " << params_.layer_idx << " was declared without experts and must be replaced by a resident grid");
+            return false;
+        }
         const bool in_team = llaminar::v2::inLexicalWorkshare();
         MoEOverlayParticipantBankLease standalone_apportioned_lease;
         struct StandaloneApportionedGuard
@@ -4758,11 +4773,12 @@ namespace llaminar2
                          {"seq_len", std::to_string(seq_len)},
                          {"local_route_rows", std::to_string(prep.local_route_rows)}});
                 }
-                if (PerfStatsCollector::isDomainEnabled("prefill"))
+                const char *const rows_domain = decode_rows ? "decode" : "prefill";
+                if (PerfStatsCollector::isDomainEnabled(rows_domain))
                 {
                     PerfStatsCollector::addCounter(
-                        "prefill", "moe_routed_grouped_decode_equivalent_prefill_rows",
-                        static_cast<double>(seq_len), "prefill", params_.device_id.toString(),
+                        rows_domain, decode_rows ? "moe_routed_grouped_decode_rows" : "moe_routed_grouped_decode_equivalent_prefill_rows",
+                        static_cast<double>(seq_len), rows_domain, params_.device_id.toString(),
                         {{"stage", "routed_expert"},
                          {"route", "cpu_expert_slot_grouped_retained"},
                          {"local_route_slots", std::to_string(cpu_grouped_route_slots_.size())},

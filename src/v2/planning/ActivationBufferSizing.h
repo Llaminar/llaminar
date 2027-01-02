@@ -38,10 +38,12 @@ namespace llaminar2
      * activations only need to cover the largest prefill chunk that may execute
      * as one graph shape. Ordinary resident CPU keeps the historical
      * full-context arena because there is no GPU graph bucket pressure there.
+     *
+     * @param chunks_on_cpu ModelCapabilities::prefill_in_chunks: a CPU participant then runs the same chunks.
      */
-    inline int resolveActivationBufferSeqLen(int max_seq_len, DeviceId device)
+    inline int resolveActivationBufferSeqLen(int max_seq_len, DeviceId device, bool chunks_on_cpu = false)
     {
-        if (max_seq_len <= 0 || !device.is_gpu())
+        if (max_seq_len <= 0 || (!device.is_gpu() && !chunks_on_cpu))
             return max_seq_len;
 
         return resolveBucketedActivationBufferSeqLen(max_seq_len);

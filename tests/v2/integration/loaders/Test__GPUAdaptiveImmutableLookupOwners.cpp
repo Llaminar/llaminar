@@ -60,7 +60,6 @@ DevicePlanConfig metadataConsumer(DeviceId device,std::size_t slots)
     c.associated_host_memory=PhysicalMemoryResource{0,DeviceId::cpu(),512ull<<30,500ull<<30};
     c.max_seq_len=8;c.activation_seq_len=2;c.first_layer=0;c.last_layer=47;c.batch_size=1;
     ImmutableRowTablePolicy policy;policy.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD;
-    policy.window_bytes=65536;policy.window_count=2;
     policy.gpu_adaptive={slots,1u<<20,{}, {4,1u<<20,{}}};c.ngram_execution_policy=policy;return c;
 }
 /**

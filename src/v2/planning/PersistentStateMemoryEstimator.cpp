@@ -64,7 +64,7 @@ namespace llaminar2
         {
             // DeepSeek-V4: raw window, compressor state and compressed/indexer
             // pools are model arena banks; the cache keeps only the frontier.
-            if (profile.deepseek_v4)
+            if (profile.deepseek_v4 || profile.deepseek_v41)
                 return LayerStateKind::ModelOwned;
             if (profile.flash_next)
                 return profile.flashNextLayerKind(layer) == Qwen4ExpLayerKind::GDN
@@ -130,7 +130,7 @@ namespace llaminar2
         // Model-owned attention state uses the frontier-only hybrid cache.
         result.main_kv_family =
             (profile.gdn_conv_kernel_size > 0 && profile.gdn_state_size > 0 &&
-             profile.full_attention_interval > 0) || profile.deepseek_v4
+             profile.full_attention_interval > 0) || profile.deepseek_v4 || profile.deepseek_v41
                 ? KVCacheFamily::Hybrid : KVCacheFamily::AttentionOnly;
         const int main_layer_count =
             profile.mainLayerCount();

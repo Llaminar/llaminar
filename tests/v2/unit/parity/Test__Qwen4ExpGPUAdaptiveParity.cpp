@@ -96,7 +96,7 @@ TEST(Qwen4ExpGPUAdaptiveParity, CompleteRequestedCeilingsAndPoliciesCannotShareC
 {
     auto original=qwen4exp::qwen4ExpGPUAdaptiveStorageAxes().back();const auto reference=ngramStorageTestName(original);
     std::set<std::string> names{reference};
-    for(int mutation=0;mutation<12;++mutation)
+    for(int mutation=0;mutation<10;++mutation)
     {
         auto p=original;
         switch(mutation)
@@ -111,8 +111,6 @@ TEST(Qwen4ExpGPUAdaptiveParity, CompleteRequestedCeilingsAndPoliciesCannotShareC
         case 7:++p.gpu_adaptive.host.policy.aging_accesses;break;
         case 8:++p.gpu_adaptive.host.policy.protected_denominator;break;
         case 9:p.gpu_adaptive.host.policy.protected_numerator=0;break;
-        case 10:p.window_bytes*=2;break;
-        case 11:++p.window_count;break;
         }
         EXPECT_NE(p,original);EXPECT_TRUE(names.insert(ngramStorageTestName(p)).second);
         auto cell=qwen4exp::qwen4ExpGPUAdaptiveProductionCases().back();cell.ngram_table_policy=p;
@@ -138,11 +136,6 @@ TEST(Qwen4ExpGPUAdaptiveParity, CompleteCanonicalArtifactComponentsFitNameMaxWit
         EXPECT_TRUE(std::all_of(raw.begin(),raw.end(),[](unsigned char c){return c<128;}));
         EXPECT_LE(raw.size(),255u) << raw;
         EXPECT_TRUE(components.insert(raw).second);
-        const auto old=std::string("Qwen4ExpGPUAdaptiveVRAMRAMSSD/Qwen4ExpMainParityTest/")+body+"/"+cell.testName();
-        if(cell.ngram_table_policy->gpu_adaptive.maximum_gpu_cache_rows)
-        {
-            EXPECT_GT(old.size(),255u) << "The old complete positive identity is the original-code negative control";
-        }
     }
     EXPECT_EQ(components.size(),8u);
 }

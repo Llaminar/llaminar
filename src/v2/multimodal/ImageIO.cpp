@@ -173,17 +173,28 @@ namespace llaminar2::multimodal
         return static_cast<long long>(r);
     }
 
-    RgbImage decodeImage(std::span<const std::uint8_t> bytes, std::uint64_t max_pixels)
+    ImageSize readImageSize(std::span<const std::uint8_t> bytes, std::uint64_t max_pixels)
     {
         if (bytes.empty() || bytes.size() > static_cast<std::size_t>(INT_MAX))
             throw std::invalid_argument("image payload is empty or too large");
+        const std::string_view text(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        if (text.starts_with("RIFF") && text.substr(std::min<std::size_t>(8, text.size()), 4) == "WEBP")
+            throw std::invalid_argument("WebP images are not supported; send PNG, JPEG, GIF or BMP");
         int w = 0, h = 0, channels = 0;
-        const auto *data = reinterpret_cast<const stbi_uc *>(bytes.data());
-        const int len = static_cast<int>(bytes.size());
-        if (!stbi_info_from_memory(data, len, &w, &h, &channels))
+        if (!stbi_info_from_memory(reinterpret_cast<const stbi_uc *>(bytes.data()), static_cast<int>(bytes.size()), &w, &h, &channels))
             throw std::invalid_argument(std::string("unsupported or malformed image: ") + stbi_failure_reason());
         if (w <= 0 || h <= 0 || static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) > max_pixels)
-            throw std::invalid_argument("image dimensions exceed the admitted pixel budget");
+            throw std::invalid_argument("image dimensions " + std::to_string(w) + " x " + std::to_string(h) +
+                                        " exceed the admitted pixel budget of " + std::to_string(max_pixels));
+        return {w, h};
+    }
+
+    RgbImage decodeImage(std::span<const std::uint8_t> bytes, std::uint64_t max_pixels)
+    {
+        auto [w, h] = readImageSize(bytes, max_pixels);
+        int channels = 0;
+        const auto *data = reinterpret_cast<const stbi_uc *>(bytes.data());
+        const int len = static_cast<int>(bytes.size());
         stbi_uc *pixels = stbi_load_from_memory(data, len, &w, &h, &channels, 3);
         if (!pixels)
             throw std::invalid_argument(std::string("image decoding failed: ") + stbi_failure_reason());

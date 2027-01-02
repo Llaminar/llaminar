@@ -33,6 +33,7 @@
 #include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/deepseek41/DeepSeekV41Config.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
 #include "ImmutableRowTableParticipantRole.h"
@@ -298,6 +299,14 @@ namespace llaminar2
                        : nullptr;
         }
 
+        /** @return First decoder layer that reads the model's row table, or nothing for a model without one. */
+        std::optional<int> immutableRowTableReaderLayer(const GraphConfig &graph)
+        {
+            if (graph.flash_next) return static_cast<int>(graph.flash_next->ngrams().decoder_layer);
+            if (graph.deepseek_v41) return graph.deepseek_v41->engram.layers.front();
+            return std::nullopt;
+        }
+
         /**
          * @brief Materialize a participant's lowest-priority table after ordinary weight preparation.
          * @param context Model lifetime owner shared across graph families and TP participants.
@@ -312,8 +321,8 @@ namespace llaminar2
         void prepareParticipantImmutableRowTableOriginal(
             const std::shared_ptr<IModelContext> &context, const GraphConfig &graph)
         {
-            if (!graph.flash_next) return;
-            const int ple = static_cast<int>(graph.flash_next->ngrams().decoder_layer);
+            const auto ple = immutableRowTableReaderLayer(graph);
+            if (!ple) return;
             const auto& placement = graph.ngram_table_placement;
             const auto role = immutableRowTableParticipantRole(ple, graph.pp_layer_offset, graph.n_layers,
                 graph.default_device, placement ? placement->fixedHeadPipeline() : nullptr);
@@ -397,8 +406,8 @@ namespace llaminar2
         {
             // Predictor/no-PLE graphs own no reader role and must not enter
             // a main-model cohort generation merely because policy is retained.
-            if (!graph.flash_next) return;
-            const int ple = static_cast<int>(graph.flash_next->ngrams().decoder_layer);
+            const auto ple = immutableRowTableReaderLayer(graph);
+            if (!ple) return;
             const auto& placement = graph.ngram_table_placement;
             // Storage-only PP owners must finish the same drained-loader
             // materialization as PLE readers before serving ports are bound.
@@ -2808,6 +2817,8 @@ namespace llaminar2
         const GraphConfig &graph, const MoERoutedExpertPlacementPlan *plan)
     {
         if (!plan || plan->domains.size() == 1) return TensorParallelMainPlacement::FullMainRankLocal;
+        // Its graph refuses partial layer ranges, and the CPUs beside the cards hold routed experts only.
+        if (graph.deepseek_v41) return TensorParallelMainPlacement::FullMainRankLocal;
         if (graph.deepseek_v4 && graph.pp_layer_offset == 0 && graph.n_layers == graph.deepseek_v4->layers() &&
             deepseek4::MappedShardDomain::bind(*plan))
             return TensorParallelMainPlacement::FullMainRankLocal;
@@ -2880,7 +2891,7 @@ namespace llaminar2
         };
         auto tp_config = [&]
         {
-            if (graph_config.deepseek_v4)
+            if (graph_config.deepseek_v4 || graph_config.deepseek_v41)
             {
                 // The prepared store already owns the source-coordinate windows.
                 // Do not infer the graph's query or shared-expert intervals from
@@ -2894,7 +2905,7 @@ namespace llaminar2
                         retained_assignment->assignments().begin(), [](const auto &device, const auto &member) {
                             return device.toLocalDeviceId() == member.device;
                         }))
-                    throw std::invalid_argument("DeepSeek-V4 graph requires its prepared continuation TP assignment");
+                    throw std::invalid_argument("DeepSeek graph requires its prepared continuation TP assignment");
                 return *retained_assignment;
             }
             if(!graph_config.flash_next)
@@ -3577,6 +3588,7 @@ namespace llaminar2
         // CRITICAL: Set default device for kernel dispatch
         // This determines which kernels (CPU vs CUDA) are selected for execution
         graph_config.default_device = device;
+        config_builder->admitTensorFormats(*model_ctx, device);
         LOG_DEBUG("[InferenceRunner] Default device: " << graph_config.default_device.to_string());
 
         // Propagate activation precision from runtime config
@@ -4633,6 +4645,7 @@ namespace llaminar2
         graph_config.max_seq_len = config.max_seq_len;
         graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (graph_config.deepseek_v4 || graph_config.flash_next));
         graph_config.default_device = device;
+        config_builder->admitTensorFormats(*model_ctx, device);
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(
             config,

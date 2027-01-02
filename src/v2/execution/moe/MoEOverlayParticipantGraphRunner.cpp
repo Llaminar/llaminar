@@ -2431,7 +2431,7 @@ namespace llaminar2
                     local_params.expert_intermediate = joint?joint_layer->sourceSelection()->ownership()
                         .projection(WeightRole::MoEExpertUp).rows:expert_intermediate;
                     local_params.layer_idx = layer;
-                    local_params.swiglu_activation = deepSeekV4RoutedSwiGLU(
+                    local_params.swiglu_activation = routedExpertSwiGLU(
                         config_.model_context->model(), layer);
                     local_params.cpu_workspace_source = cpuExpertWorkspaceSource(
                         config_.model_context->concreteLoader(), layer, d_model, expert_intermediate, num_experts);
@@ -2496,7 +2496,7 @@ namespace llaminar2
                             }
                         }
                         const bool permits_prefill_fixed_point =
-                            (config_.model_context->model().architecture != "deepseek4");
+                            !modelCapabilitiesOf(config_.model_context->model().architecture).requiresFP32DenseCollectives();
                         const bool prefill_token_prefold =
                             !geometry.isRoot() &&
                             continuation_is_gpu &&
@@ -3418,7 +3418,7 @@ namespace llaminar2
                                     fused_params.gate_execution_mask = gate_mask;
                                     fused_params.down_execution_mask = down_mask;
                                     fused_params.observe_histogram = true;
-                                    fused_params.routed_swiglu_limit = deepSeekV4RoutedSwiGLU(
+                                    fused_params.routed_swiglu_limit = routedExpertSwiGLU(
                                         config_.model_context->model(), layer).operandLimit();
                                     fused_params.stage_name = fused_name;
                                     endpoint->graph->addNode(
@@ -3493,7 +3493,7 @@ namespace llaminar2
                             compute_params.expert_intermediate =
                                 expert_intermediate;
                             compute_params.layer_idx = layer;
-                            compute_params.swiglu_activation = deepSeekV4RoutedSwiGLU(
+                            compute_params.swiglu_activation = routedExpertSwiGLU(
                                 config_.model_context->model(), layer);
                             compute_params.expert_mask = expert_mask;
                             compute_params.routing_indices =
@@ -3968,7 +3968,7 @@ namespace llaminar2
                     local_params.expert_intermediate =
                         expert_intermediate;
                     local_params.layer_idx = layer;
-                    local_params.swiglu_activation = deepSeekV4RoutedSwiGLU(
+                    local_params.swiglu_activation = routedExpertSwiGLU(
                         config_.model_context->model(), layer);
                     local_params.expert_mask =
                         owner_map_->expertMaskForParticipant(

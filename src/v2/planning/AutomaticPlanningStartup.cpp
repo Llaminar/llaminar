@@ -170,6 +170,7 @@ namespace llaminar2
         // A drafter directory is resolved per candidate: only some placements support it.
         if (!metadata.drafterPair()) resolveMTPStartupPolicy(shared, metadata.memoryProfile());
         resolveModelCollectiveStartupPolicy(shared, metadata.memoryProfile(), !inventory.hasAnyGPU());
+        resolveModelPlacementStartupPolicy(shared, metadata.memoryProfile());
         phase("model_read_and_metadata");
         std::optional<PlanningCUDAPeerPushBudgets> peer_output;
         const AutomaticPlanningPreparation context(shared, inventory, mpi, metadata,

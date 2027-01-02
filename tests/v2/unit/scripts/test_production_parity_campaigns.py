@@ -929,7 +929,7 @@ class ProductionParityCampaignTest(unittest.TestCase):
                 parameter = (
                     f"Qwen38FlashNext_UDQ4KXL_{backend}0_CPU0_ExpertOverlay_GpuExperts8_"
                     f"NgramAdaptiveVRAMRAMSSD_G{rows}_B{physical_bytes}_A65536_P3of4_"
-                    f"H{rows}_B{physical_bytes}_A65536_P3of4_W65536_N1024_"
+                    f"H{rows}_B{physical_bytes}_A65536_P3of4_"
                     "Static_Ordinal_ActFP32_KVFP16_MTPOff"
                 )
                 for body in ("ProductionParity", "SnapshotAdmission"):
@@ -940,14 +940,6 @@ class ProductionParityCampaignTest(unittest.TestCase):
                     self.assertNotIn("/", component)
                     self.assertNotIn(component, components)
                     components.add(component)
-                    if rows:
-                        old = exact.replace("Qwen4ExpGPUAdaptive/", "Qwen4ExpGPUAdaptiveVRAMRAMSSD/", 1)
-                        raw_old = re.sub(r'[/\\:*?"<>|]', "_", old.replace(".", "/", 1))
-                        self.assertGreater(len(raw_old.encode("utf-8")), 255)
-                        bounded_old = Path(campaigns._gtest_artifact_directory_name(old))
-                        self.assertEqual(bounded_old.parts[0], "long-identities")
-                        self.assertEqual(bounded_old.parts[-1], "artifacts")
-                        self.assertTrue(all(len(os.fsencode(part)) <= 255 for part in bounded_old.parts))
         self.assertEqual(len(components), 8)
 
     def test_long_exact_artifact_paths_preserve_full_identity_and_prefix_neighbors(self) -> None:

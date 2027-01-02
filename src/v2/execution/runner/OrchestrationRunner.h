@@ -308,6 +308,7 @@ namespace llaminar2
 
         bool prefill(const std::vector<int32_t> &tokens) override;
         bool setNextPromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows) override;
+        void saveSharedBeginningBefore(int32_t token, int minimumTokens) override { shared_beginning_ = {.end_token = token, .minimum_tokens = minimumTokens}; }
         bool supportsPrefillBatch(int request_batch) const override;
         bool prefillBatch(
             const std::vector<std::vector<int32_t>> &token_batches) override;
@@ -351,6 +352,7 @@ namespace llaminar2
         {
             return serving_session_ ? serving_session_->failure() : std::string{};
         }
+        bool servesFirstTokenAlone() const override;
         ServingBatchOccupancy servingBatchOccupancy() const override
         {
             return serving_session_ ? serving_session_->occupancy() : ServingBatchOccupancy{};
@@ -1869,6 +1871,15 @@ namespace llaminar2
         std::shared_ptr<const PromptEmbeddingRows> next_prompt_embedding_rows_;
         /// Atomic prefill spans of the request being prefilled (absolute positions).
         std::vector<std::pair<int, int>> prompt_atomic_spans_;
+        /** @brief Where a prompt stops to be shared with other conversations (saveSharedBeginningBefore()). */
+        struct SharedBeginning
+        {
+            std::optional<int32_t> end_token;
+            int minimum_tokens = 0;
+        };
+        SharedBeginning shared_beginning_;
+        /** @return Tokens of @p prompt_tokens whose state this request saves for other conversations, behind @p restored of them; 0 for none. */
+        int sharedBeginningToSave(const std::vector<int32_t> &prompt_tokens, int restored) const;
 
         /**
          * @brief Typed setup policy for graph-resident diagnostic copies.

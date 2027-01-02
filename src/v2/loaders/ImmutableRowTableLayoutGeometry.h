@@ -83,10 +83,10 @@ struct ImmutableRowTableFixedRange final {
     ImmutableRowTableCopyRole role;
     bool operator==(const ImmutableRowTableFixedRange &) const = default;
 };
-/** @brief CPU endpoint permitted to serve the original source at runtime, with concrete window policy. */
+/** @brief CPU endpoint permitted to serve the original source at runtime, with its concrete storage policy. */
 struct ImmutableRowTableSourceService final {
     PhysicalMemoryAllocatorIdentity allocator;
-    ImmutableRowTableStoragePolicy windows;
+    ImmutableRowTableStoragePolicy policy;
     bool operator==(const ImmutableRowTableSourceService &) const = default;
 };
 /** @brief Explicit adaptive replica eligibility; payload locations and row IDs remain device-owned. */
@@ -188,7 +188,7 @@ public:
         std::optional<PhysicalMemoryAllocatorIdentity> declared_transport_coordinator = std::nullopt);
     /**
      * @brief Project the EXISTING admitted whole-tier modes through the same invariant implementation.
-     * @param storage Existing concrete mode and original mmap geometry.
+     * @param storage Existing concrete mode.
      * @param extent Existing loader-authenticated native extent.
      * @param owners Existing exact whole-copy owners.
      * @param consumers Existing actual PLE consumers.

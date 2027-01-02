@@ -21,7 +21,7 @@ struct WholeImmutableRowGatherObservation final
 {
     ImmutableRowStorage storage; ///< Actual RAM or MemoryMapped table; never Automatic/VRAM/adaptive.
     std::uint64_t rows, bytes; ///< Requested native rows/bytes, including original duplicate order.
-    ImmutableRowGatherObservation windows; ///< This call's mapping work, never physical SSD reads.
+    ImmutableRowGatherObservation reads; ///< How this call's rows came out of the file; zero for RAM.
 };
 /** @brief A successful owner's unmodified per-call work; no lifetime-counter delta is sampled. */
 using HostImmutableRowGatherObservation =

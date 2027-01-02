@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -87,7 +88,8 @@ namespace llaminar2
             HostMemoryCapacityObservation &observation,
             bool saw_file_lru,
             std::size_t dirty_bytes,
-            std::size_t writeback_bytes) noexcept
+            std::size_t writeback_bytes,
+            std::optional<std::size_t> held_active_bytes) noexcept
         {
             std::size_t available = observation.free_bytes;
             if (saw_file_lru)
@@ -103,8 +105,9 @@ namespace llaminar2
                  *
                  * Repeated reads of container binaries/libraries/models promote
                  * clean page cache from Inactive(file) to Active(file). Admit
-                 * 100% of Inactive(file) plus a conservative 50% of clean
-                 * Active(file) (excluding Dirty + Writeback), never letting
+                 * 100% of Inactive(file) and, of clean Active(file) (excluding
+                 * Dirty + Writeback), what the caller does not name as held, at
+                 * least 50%. Without that evidence admit 50%. Never let
                  * active-file credit exceed kernel MemAvailable when reported.
                  */
                 const std::size_t base_available = saturatedAdd(
@@ -119,7 +122,9 @@ namespace llaminar2
                         observation.active_file_bytes > non_reclaimable_file
                             ? observation.active_file_bytes - non_reclaimable_file
                             : 0;
-                    available = saturatedAdd(available, clean_active_file / 2);
+                    const std::size_t reclaimable_active_file = held_active_bytes
+                        ? clean_active_file - std::min(clean_active_file, *held_active_bytes) : 0;
+                    available = saturatedAdd(available, std::max(clean_active_file / 2, reclaimable_active_file));
                     if (observation.kernel_available_bytes > 0)
                     {
                         const std::size_t upper = std::max(
@@ -143,13 +148,57 @@ namespace llaminar2
         }
     } // namespace
 
+    std::optional<std::size_t> parseNodeReserveBytes(
+        std::string_view zoneinfo, int numa_node, std::size_t page_bytes)
+    {
+        // "Node 0, zone   Normal" opens the lines of a zone; "  pages free     280343", "        low      76944" and
+        // "        protection: (0, 0, 255985, 255985, 255985)" are some of them.
+        std::istringstream lines(std::string{zoneinfo});
+        std::optional<std::size_t> bytes;
+        std::size_t free = 0, low = 0;
+        bool own = false, counted = false;
+        const auto closeZone = [&](std::size_t protection) {
+            // Ordinary allocations leave the protected pages of a lower zone alone. They are only missing when they are free.
+            bytes = saturatedAdd(bytes.value_or(0), (low + std::min(free - std::min(free, low), protection)) * page_bytes);
+        };
+        for (std::string line; std::getline(lines, line);)
+        {
+            std::istringstream words(line);
+            std::string name;
+            words >> name;
+            if (name == "Node")
+            {
+                if (own && counted) closeZone(0); // A kernel that prints no protection.
+                int node = -1;
+                own = static_cast<bool>(words >> node) && node == numa_node;
+                counted = false;
+                free = low = 0;
+            }
+            if (!own) continue;
+            if (std::string field; name == "pages" && words >> field && field == "free") (void)(words >> free);
+            else if (name == "low") counted = static_cast<bool>(words >> low);
+            else if (name == "protection:" && counted)
+            {
+                std::ranges::replace_if(line, [](unsigned char c) { return !std::isdigit(c); }, ' ');
+                std::istringstream zones(line);
+                std::size_t protection = 0;
+                for (std::size_t pages = 0; zones >> pages;) protection = std::max(protection, pages);
+                closeZone(protection);
+                counted = false;
+            }
+        }
+        if (own && counted) closeZone(0);
+        return bytes;
+    }
+
     HostMemoryCapacityObservation parseLinuxHostMemoryInfo(
-        std::string_view text)
+        std::string_view text, std::optional<std::size_t> reserve_bytes)
     {
         HostMemoryCapacityObservation observation;
         bool saw_file_lru = false;
         std::size_t dirty_bytes = 0;
         std::size_t writeback_bytes = 0;
+        std::optional<std::size_t> mapped_bytes;
         std::istringstream lines(std::string{text});
         std::string line;
         while (std::getline(lines, line))
@@ -195,6 +244,8 @@ namespace llaminar2
                 dirty_bytes = bytes;
             else if (field == "Writeback")
                 writeback_bytes = bytes;
+            else if (field == "Mapped")
+                mapped_bytes = bytes;
             else if (field == "Shmem")
                 observation.shared_memory_bytes = bytes;
         }
@@ -203,7 +254,10 @@ namespace llaminar2
             observation,
             saw_file_lru,
             dirty_bytes,
-            writeback_bytes);
+            writeback_bytes,
+            // Another process may be using the mapped pages.
+            reserve_bytes && mapped_bytes
+                ? std::optional(saturatedAdd(*reserve_bytes, *mapped_bytes)) : std::nullopt);
         return observation;
     }
 
@@ -215,7 +269,9 @@ namespace llaminar2
         const std::string path =
             "/sys/devices/system/node/node" +
             std::to_string(numa_node) + "/meminfo";
-        auto observation = parseLinuxHostMemoryInfo(readTextFile(path));
+        const long page_bytes = ::sysconf(_SC_PAGESIZE);
+        auto observation = parseLinuxHostMemoryInfo(readTextFile(path), page_bytes > 0
+            ? parseNodeReserveBytes(readTextFile("/proc/zoneinfo"), numa_node, static_cast<std::size_t>(page_bytes)) : std::nullopt);
         if (observation.valid())
             return observation;
 
@@ -243,6 +299,94 @@ namespace llaminar2
     HostMemoryCapacityObservation observeSystemMemoryCapacity()
     {
         return parseLinuxHostMemoryInfo(readTextFile("/proc/meminfo"));
+    }
+
+    std::string MemoryGroupAvailability::refusal(std::size_t planned, std::size_t ranks) const
+    {
+        const std::size_t spare = ranks * kUnplannedHostBytesPerRank;
+        if (limit != Limit::Bytes || (planned <= bytes && spare <= bytes - planned)) return {};
+        return "The ranks of this host plan " + std::to_string(planned) + " bytes of host memory and need " + std::to_string(spare) +
+               " beyond the plan, and the memory control group of this rank still allows " + std::to_string(bytes) +
+               ". The check takes all " + std::to_string(ranks) + " ranks of the host for members of this one group; ranks with limits of their own are refused here although they may fit";
+    }
+
+    MemoryGroupAvailability parseMemoryGroupAvailability(
+        std::string_view limit, std::string_view usage, std::string_view stat)
+    {
+        const auto number = [](std::string_view text) -> std::optional<std::size_t>
+        {
+            std::istringstream stream{std::string(text)};
+            std::size_t value = 0;
+            if (!(stream >> value)) return std::nullopt;
+            return value;
+        };
+        const auto most = number(limit), used = number(usage);
+        // Version 1 writes the largest page-aligned number for "no limit", version 2 the word "max".
+        if (limit.starts_with("max") || (most && *most >= std::size_t{1} << 62)) return {.limit = MemoryGroupAvailability::Limit::None};
+        if (!most || !used) return {};
+        std::istringstream lines{std::string(stat)};
+        std::size_t cache = 0, all_cache = 0, value = 0;
+        bool hierarchical = false;
+        for (std::string name; lines >> name >> value;)
+        {
+            if (name == "inactive_file" || name == "active_file") cache = saturatedAdd(cache, value);
+            if (name == "total_inactive_file" || name == "total_active_file")
+            {
+                all_cache = saturatedAdd(all_cache, value);
+                hierarchical = true;
+            }
+        }
+        const std::size_t held = *used - std::min(*used, hierarchical ? all_cache : cache);
+        return {.limit = MemoryGroupAvailability::Limit::Bytes, .bytes = *most - std::min(*most, held)};
+    }
+
+    MemoryGroupAvailability observeMemoryGroupAvailability(const std::filesystem::path &mount, std::string_view groups)
+    {
+        // A line is "ID:CONTROLLERS:PATH". Version 2 has ID 0 and no controllers; version 1 joins several with commas.
+        std::optional<std::string> memory, unified;
+        std::istringstream lines{std::string(groups)};
+        for (std::string line; std::getline(lines, line);)
+        {
+            const auto first = line.find(':'), second = first == std::string::npos ? first : line.find(':', first + 1);
+            if (second == std::string::npos) continue;
+            const auto controllers = "," + line.substr(first + 1, second - first - 1) + ",";
+            if (line.starts_with("0::")) unified = line.substr(second + 1);
+            else if (controllers.find(",memory,") != std::string::npos) memory = line.substr(second + 1);
+        }
+        const auto read = [&](bool version2, const std::filesystem::path &group)
+        {
+            const auto text = [&](const char *name) { return readTextFile((group / name).string()); };
+            return version2 ? parseMemoryGroupAvailability(text("memory.max"), text("memory.current"), text("memory.stat"))
+                            : parseMemoryGroupAvailability(text("memory.limit_in_bytes"), text("memory.usage_in_bytes"), text("memory.stat"));
+        };
+        using Limit = MemoryGroupAvailability::Limit;
+        const auto smallest = [&](bool version2, const std::filesystem::path &root, const std::string &path)
+        {
+            const auto relative = std::filesystem::path(path).relative_path();
+            // A group outside the namespace of the process begins with "..".
+            const bool inside = std::ranges::none_of(relative, [](const auto &part) { return part == ".."; });
+            std::error_code error;
+            auto group = inside && std::filesystem::is_directory(root / relative, error) ? relative : std::filesystem::path{};
+            auto least = read(version2, root / group);
+            while (!group.empty())
+            {
+                group = group.parent_path();
+                const auto above = read(version2, root / group);
+                // The root of a host has no counters in version 2, so an unreadable group says nothing about the others.
+                if (above.limit == Limit::Bytes && (least.limit != Limit::Bytes || above.bytes < least.bytes)) least = above;
+                if (above.limit == Limit::None && least.limit == Limit::Unreadable) least = above;
+            }
+            return least;
+        };
+        if (memory) return smallest(false, mount / "memory", *memory);
+        if (unified) return smallest(true, mount, *unified);
+        const auto root = read(true, mount);
+        return root.limit == Limit::Unreadable ? read(false, mount / "memory") : root;
+    }
+
+    MemoryGroupAvailability observeMemoryGroupAvailability()
+    {
+        return observeMemoryGroupAvailability("/sys/fs/cgroup", readTextFile("/proc/self/cgroup"));
     }
 
     std::size_t integratedAcceleratorPoolAvailableBytes(

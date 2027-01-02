@@ -1,15 +1,12 @@
 /**
  * @file ImmutableRowTable.cpp
- * @brief Bounded native row-table mappings and RAM materialization.
+ * @brief Native row-table in RAM, or read row by row from its file.
  *
  * File descriptors are opened once. RAM mode owns one anonymous, native-format
- * payload using explicit task first-touch or certified exact-node placement; mmap mode
- * retains only a fixed LRU window directory. Shared file-cache page placement
- * follows Linux task/system policy and is not a per-VMA NUMA locality promise.
- * Eviction retires a window's mapping before reusing its slot, bounding process RSS
- * independently of the full table extent. Linux's reclaimable file page cache
- * remains an OS cache, distinct from the process-owned mapping budget. There is
- * no model-wide prefault, checksum, float expansion or accelerator allocation.
+ * payload using explicit task first-touch or certified exact-node placement. The
+ * file mode owns nothing but a reader: its rows stay in the page cache of the
+ * system, which can drop them at any time and places them by its own policy.
+ * There is no model-wide prefault, checksum, float expansion or accelerator allocation.
  */
 #include "ImmutableRowTable.h"
 #include "memory/NUMAAllocator.h"
@@ -85,36 +82,14 @@ ImmutableRowFileIdentity fileIdentity(const struct stat &value)
             value.st_ctim.tv_sec, value.st_ctim.tv_nsec};
 }
 
-/** @brief Sentinel shared by the fixed hash chains and intrusive recency list. */
-constexpr auto NoWindow = std::numeric_limits<std::size_t>::max();
-
-/** @brief Fixed descriptor; indices keep hash and LRU maintenance allocation-free. */
-struct MappingWindow
-{
-    void *base = MAP_FAILED;
-    std::uint64_t file_offset = 0;
-    std::size_t length = 0;
-    std::size_t hash_previous = NoWindow;
-    std::size_t hash_next = NoWindow;
-    std::size_t older = NoWindow;
-    std::size_t newer = NoWindow;
-};
-
-/** @brief Round a mapping extent with an already authenticated native page size. */
-std::size_t pageAligned(std::size_t bytes, std::size_t page)
-{
-    if (page == 0 || bytes > std::numeric_limits<std::size_t>::max() - (page - 1))
-        throw std::invalid_argument("immutable row table page-rounded extent overflow");
-    return (bytes + page - 1) / page * page;
-}
-
-/** @brief Resolve the native page authority during setup, retaining existing RAM pricing. */
+/** @brief Round a RAM extent to whole pages. */
 std::size_t pageAligned(std::size_t bytes)
 {
-    const auto page = ::sysconf(_SC_PAGESIZE);
-    if (page <= 0)
+    const auto native = ::sysconf(_SC_PAGESIZE);
+    const auto page = static_cast<std::size_t>(native);
+    if (native <= 0 || bytes > std::numeric_limits<std::size_t>::max() - (page - 1))
         throw std::invalid_argument("immutable row table page-rounded extent overflow");
-    return pageAligned(bytes, static_cast<std::size_t>(page));
+    return (bytes + page - 1) / page * page;
 }
 }
 
@@ -152,9 +127,7 @@ std::size_t ImmutableRowTable::physicalBytesForNativeExtent(
         return table_bytes;
     if (policy.storage() == ImmutableRowStorage::RAM)
         return pageAligned(table_bytes);
-    if (policy.windowBytes() > std::numeric_limits<std::size_t>::max() - sizeof(MappingWindow) - sizeof(std::size_t))
-        throw std::invalid_argument("immutable row mmap window directory overflow");
-    return multiply(policy.windowBytes() + sizeof(MappingWindow) + sizeof(std::size_t), policy.windowCount());
+    return ImmutableRowFileReader::physicalBytes();
 }
 
 struct ImmutableRowTable::Impl
@@ -172,30 +145,21 @@ struct ImmutableRowTable::Impl
     PhysicalMemoryAllocationLease lease;
     int fd = -1;
     void *ram = MAP_FAILED;
-    std::vector<MappingWindow> windows;
-    std::vector<std::size_t> buckets;
-    std::size_t oldest = NoWindow;
-    std::size_t newest = NoWindow;
-    mutable std::mutex mutex;
+    std::unique_ptr<ImmutableRowFileReader> reader; ///< Memory-mapped mode only; gone before fd is closed.
+    mutable std::mutex mutex; ///< Guards the counters and the checks of the source, never a read.
     ImmutableRowTableStats counters;
-    std::uint64_t clock = 0;
-    // The native page size is immutable for this table. Resolver accounting
-    // performs pure integer rounding, never a syscall per lookup or miss.
-    const std::size_t page_bytes = pageAligned(1);
 
     /** @brief Retire physical storage even when construction fails partway through. */
     ~Impl()
     {
-        for (const auto &window : windows)
-            if (window.base != MAP_FAILED)
-                ::munmap(window.base, window.length);
+        reader.reset();
         if (ram != MAP_FAILED)
             ::munmap(ram, counters.physical_budget_bytes);
         if (fd >= 0)
             ::close(fd);
     }
 
-    /** @brief Reject external replacement/mutation before accessing a mapped page. */
+    /** @brief Reject external replacement/mutation before reading. */
     void requireUnchanged()
     {
         struct stat opened{}, named{};
@@ -210,131 +174,6 @@ struct ImmutableRowTable::Impl
             throw std::runtime_error("immutable row table source changed: " + source.path);
     }
 
-    /** @brief Copy one exact original native row; contiguous/scattered transactions share this byte authority. */
-    void copyRow(std::uint64_t id, std::size_t row_bytes, std::byte *out)
-    {
-        if (policy.storage() == ImmutableRowStorage::RAM)
-        {
-            const auto offset = (id - row_begin) * row_bytes;
-            std::memcpy(out, static_cast<const std::byte *>(ram) + offset, row_bytes);
-        }
-        else
-        {
-            std::size_t copied = 0;
-            const auto offset = source.file_offset + id * row_bytes;
-            while (copied < row_bytes)
-            {
-                const auto [data, available] = resolve(offset + copied);
-                const auto count = std::min(available, row_bytes - copied);
-                std::memcpy(out + copied, data, count);
-                copied += count;
-            }
-        }
-    }
-
-    /**
-     * @brief Select a fixed bucket from the window number, never its aligned byte offset.
-     * @details A power-of-two byte alignment must not collapse all keys into bucket zero.
-     */
-    std::size_t bucketFor(std::uint64_t aligned) const
-    {
-        return (aligned / policy.windowBytes()) % buckets.size();
-    }
-
-    /** @brief Unlink one retained mapping before its slot is reused; no tombstones accumulate. */
-    void eraseIndex(std::size_t index)
-    {
-        auto &slot = windows[index];
-        if (slot.hash_previous == NoWindow)
-            buckets[bucketFor(slot.file_offset)] = slot.hash_next;
-        else
-            windows[slot.hash_previous].hash_next = slot.hash_next;
-        if (slot.hash_next != NoWindow)
-            windows[slot.hash_next].hash_previous = slot.hash_previous;
-        slot.hash_previous = slot.hash_next = NoWindow;
-    }
-
-    /** @brief Publish one successfully mapped slot into its fixed collision chain. */
-    void insertIndex(std::size_t index)
-    {
-        auto &slot = windows[index];
-        auto &head = buckets[bucketFor(slot.file_offset)];
-        slot.hash_next = head;
-        if (head != NoWindow)
-            windows[head].hash_previous = index;
-        head = index;
-    }
-
-    /**
-     * @brief Move one resolved slot to most recent without scanning other windows.
-     * @details Initially all slots are unused in ascending order, matching the old
-     * min-timestamp tie break. Each successful access removes precisely that slot
-     * and appends it, preserving exact replacement order without timestamp sorting.
-     */
-    void touch(std::size_t index)
-    {
-        if (index == newest)
-            return;
-        auto &slot = windows[index];
-        if (slot.older == NoWindow)
-            oldest = slot.newer;
-        else
-            windows[slot.older].newer = slot.newer;
-        windows[slot.newer].older = slot.older;
-        windows[newest].newer = index;
-        slot.older = newest;
-        slot.newer = NoWindow;
-        newest = index;
-    }
-
-    /** @brief Resolve one byte through the indexed bounded LRU; return readable contiguous extent. */
-    std::pair<const std::byte *, std::size_t> resolve(std::uint64_t offset)
-    {
-        const auto aligned = offset - offset % policy.windowBytes();
-        auto index = buckets[bucketFor(aligned)];
-        while (index != NoWindow && windows[index].file_offset != aligned)
-            index = windows[index].hash_next;
-        if (index != NoWindow)
-            ++counters.window_hits;
-        else
-        {
-            ++counters.window_misses;
-            index = oldest;
-            auto &slot = windows[index];
-            if (slot.base != MAP_FAILED)
-            {
-                if (::munmap(slot.base, slot.length) != 0)
-                    ioError("munmap", source.path);
-                counters.mapped_virtual_bytes -= pageAligned(slot.length, page_bytes);
-                eraseIndex(index);
-                slot.base = MAP_FAILED;
-                ++counters.window_evictions;
-            }
-            const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(
-                policy.windowBytes(), identity.file_bytes - aligned));
-            void *base = ::mmap(nullptr, length, PROT_READ, MAP_SHARED, fd,
-                                static_cast<off_t>(aligned));
-            if (base == MAP_FAILED)
-                ioError("mmap", source.path);
-            slot.base = base;
-            slot.file_offset = aligned;
-            slot.length = length;
-            insertIndex(index);
-            // mmap/munmap cover complete native pages even at EOF. Keep
-            // length as readable file bytes, excluding padding from row access.
-            counters.mapped_virtual_bytes += pageAligned(length, page_bytes);
-            if (::madvise(base, length, MADV_RANDOM) != 0)
-                ioError("madvise", source.path);
-        }
-        // Retain the existing lifecycle limit even though recency uses links.
-        if (clock == std::numeric_limits<std::uint64_t>::max())
-            throw std::overflow_error("immutable row table LRU generation exhausted");
-        ++clock;
-        touch(index);
-        const auto &slot = windows[index];
-        const auto within = static_cast<std::size_t>(offset - slot.file_offset);
-        return {static_cast<const std::byte *>(slot.base) + within, slot.length - within};
-    }
 };
 
 ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
@@ -392,19 +231,15 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
     if (state.source.file_offset > state.identity.file_bytes ||
         full_table_bytes > state.identity.file_bytes - state.source.file_offset)
         throw std::invalid_argument("immutable row table tensor exceeds source file extent");
+    if (policy.storage() != ImmutableRowStorage::RAM && !host_placement.lentParts().empty())
+        throw std::invalid_argument("Only a table in RAM can lie on several nodes");
+    // The ranks that lend memory hold the claims of their parts.
+    const auto home = host_placement.homeBytes(physical);
     state.lease = state.memory->claimNewAllocation(host_device,
-        PhysicalMemoryOwner::ImmutableTableStorage, physical);
+        PhysicalMemoryOwner::ImmutableTableStorage, home);
     if (policy.storage() == ImmutableRowStorage::MemoryMapped)
     {
-        state.windows.resize(policy.windowCount());
-        state.buckets.resize(policy.windowCount(), NoWindow);
-        state.oldest = 0;
-        state.newest = policy.windowCount() - 1;
-        for (std::size_t index = 0; index < state.windows.size(); ++index)
-        {
-            state.windows[index].older = index ? index - 1 : NoWindow;
-            state.windows[index].newer = index + 1 < state.windows.size() ? index + 1 : NoWindow;
-        }
+        state.reader = std::make_unique<ImmutableRowFileReader>(state.fd, state.source.path, state.source.file_offset, state.source.rowBytes());
         return;
     }
     state.ram = ::mmap(nullptr, physical, PROT_READ | PROT_WRITE,
@@ -424,10 +259,16 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
     // before any source read. Task policy deliberately leaves fresh pages
     // untouched: pread faults them under inherited Linux task/system policy.
     // CPU allocator ordinals never select physical memory placement.
-    if (const auto node = host_placement.numaNode(); node &&
-        !NUMAAllocator::instance().prepareExternalReceiveRangeOnNode(state.ram, physical, *node))
-        throw std::runtime_error("immutable row table RAM NUMA placement failed for node " +
-                                 std::to_string(*node));
+    auto *part = static_cast<std::byte *>(state.ram);
+    const auto place = [&](std::size_t bytes, int node)
+    {
+        if (!NUMAAllocator::instance().prepareExternalReceiveRangeOnNode(part, bytes, node))
+            throw std::runtime_error("immutable row table RAM NUMA placement failed for node " +
+                                     std::to_string(node));
+        part += bytes;
+    };
+    if (const auto node = host_placement.numaNode()) place(home, *node);
+    for (const auto &lent : host_placement.lentParts()) place(lent.bytes, lent.node);
     const std::uint64_t range_file_offset = state.source.file_offset + row_begin * row_bytes;
     const auto readSpan = [&](std::size_t begin, std::size_t end)
     {
@@ -543,7 +384,7 @@ ImmutableRowGatherObservation ImmutableRowTable::gather(std::span<const std::int
             std::lock_guard lock(state.mutex);
             state.requireUnchanged();
         }
-        // Immutable RAM mapping has zero mutable window state; releasing state.mutex
+        // The rows never change; releasing state.mutex
         // lets concurrent GPU lookup workers gather in parallel with software prefetch.
         const auto *ram_base = static_cast<const std::byte *>(state.ram);
         auto *out = destination.data();
@@ -566,27 +407,21 @@ ImmutableRowGatherObservation ImmutableRowTable::gather(std::span<const std::int
         ++state.counters.requests;
         state.counters.rows += n;
         state.counters.copied_bytes += destination.size();
-        return {0, 0, 0};
+        return {};
     }
-    std::lock_guard lock(state.mutex);
-    state.requireUnchanged();
-    // One mutex interval owns both snapshots and every resolver/copy between
-    // them. Sampling stats() around a call in an independent service would
-    // race with other clients and attribute their cache work more than once.
-    const ImmutableRowGatherObservation before{state.counters.window_hits,
-        state.counters.window_misses,state.counters.window_evictions};
-    auto *out = destination.data();
-    for (const auto id : ids)
     {
-        state.copyRow(static_cast<std::uint64_t>(id), row_bytes, out);
-        out += row_bytes;
+        std::lock_guard lock(state.mutex);
+        state.requireUnchanged();
     }
+    // The reader keeps no state between calls, so the lanes of several cards read at the same time.
+    const auto seen = state.reader->read(ids, destination.data());
+    std::lock_guard lock(state.mutex);
     ++state.counters.requests;
     state.counters.rows += ids.size();
     state.counters.copied_bytes += destination.size();
-    return {state.counters.window_hits-before.windowHits,
-        state.counters.window_misses-before.windowMisses,
-        state.counters.window_evictions-before.windowEvictions};
+    state.counters.ready_rows += seen.readyRows;
+    state.counters.waited_rows += seen.waitedRows;
+    return seen;
 }
 
 ImmutableRowGatherObservation ImmutableRowTable::gatherScattered(
@@ -618,18 +453,19 @@ ImmutableRowGatherObservation ImmutableRowTable::gatherScattered(
         rows.size() * row_bytes > std::numeric_limits<std::uint64_t>::max() - state.counters.copied_bytes)
         throw std::overflow_error("native scatter observation counter exhausted");
     state.requireUnchanged();
-    const ImmutableRowGatherObservation before{state.counters.window_hits,
-        state.counters.window_misses, state.counters.window_evictions};
-    for (const auto &row : rows)
-        state.copyRow(static_cast<std::uint64_t>(row.source_row), row_bytes,
-            destination.data() + row.response_row * row_bytes);
+    ImmutableRowGatherObservation seen;
+    if (state.reader) seen = state.reader->read(rows, destination.data());
+    else
+        for (const auto &row : rows)
+            std::memcpy(destination.data() + row.response_row * row_bytes,
+                static_cast<const std::byte *>(state.ram) + (static_cast<std::uint64_t>(row.source_row) - range_begin) * row_bytes, row_bytes);
     state.requireUnchanged();
     ++state.counters.requests;
     state.counters.rows += rows.size();
     state.counters.copied_bytes += rows.size() * row_bytes;
-    return {state.counters.window_hits - before.windowHits,
-        state.counters.window_misses - before.windowMisses,
-        state.counters.window_evictions - before.windowEvictions};
+    state.counters.ready_rows += seen.readyRows;
+    state.counters.waited_rows += seen.waitedRows;
+    return seen;
 }
 
 const ImmutableRowTableSource &ImmutableRowTable::source() const noexcept

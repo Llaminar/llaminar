@@ -342,6 +342,24 @@ namespace llaminar2
             return "NEMOCHONK_FFN_MOE_MEGAKERNEL";
         case ComputeStageType::NEMOCHONK_HEAD_MTP_MEGAKERNEL:
             return "NEMOCHONK_HEAD_MTP_MEGAKERNEL";
+        case ComputeStageType::DEEPSEEK_V41_PRE_ATTENTION:
+            return "DEEPSEEK_V41_PRE_ATTENTION";
+        case ComputeStageType::DEEPSEEK_V41_STREAM_EXPAND:
+            return "DEEPSEEK_V41_STREAM_EXPAND";
+        case ComputeStageType::DEEPSEEK_V41_ENTER_FFN:
+            return "DEEPSEEK_V41_ENTER_FFN";
+        case ComputeStageType::DEEPSEEK_V41_WRITE_FFN:
+            return "DEEPSEEK_V41_WRITE_FFN";
+        case ComputeStageType::DEEPSEEK_V41_HEAD_READ:
+            return "DEEPSEEK_V41_HEAD_READ";
+        case ComputeStageType::DEEPSEEK_V41_POST_ATTENTION:
+            return "DEEPSEEK_V41_POST_ATTENTION";
+        case ComputeStageType::DEEPSEEK_V41_ENGRAM_REQUEST:
+            return "DEEPSEEK_V41_ENGRAM_REQUEST";
+        case ComputeStageType::DEEPSEEK_V41_ENGRAM_RECEIVE:
+            return "DEEPSEEK_V41_ENGRAM_RECEIVE";
+        case ComputeStageType::DEEPSEEK_V41_SEQUENCE_FRONTIER:
+            return "DEEPSEEK_V41_SEQUENCE_FRONTIER";
         default:
             return "UNKNOWN";
         }

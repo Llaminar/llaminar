@@ -719,7 +719,7 @@ through the three tiers above (`GlobalOrchestrator` -> `RankOrchestrator` ->
 `models/ModelRegistrations.cpp` is the registration point for built-in model
 families. It registers graph builders, schema factories, and graph-config
 builders strictly for persistent-megakernel production architectures:
-`qwen4exp`, `deepseek4`, and `nemochonk`. Legacy non-megakernel architectures
+`qwen4exp`, `deepseek4`, `deepseek41`, and `nemochonk`. Legacy non-megakernel architectures
 (`qwen2`, `qwen3`, `qwen35`, and `qwen35moe`) and `QwenStandardGraph` have been
 retired from production registration and serving.
 
@@ -733,7 +733,7 @@ names.
 Internal pre-contraction Qwen-family IR bases (`models/qwen/QwenGraphBase`,
 `models/qwen/Qwen2Schema.h`, `models/qwen35/Qwen35Graph`,
 `models/qwen35moe/Qwen35MoEGraph`, and `models/common/MoERoutedFFNService`)
-remain internal building blocks consumed by `qwen4exp` and `deepseek4`, but are
+remain internal building blocks consumed by `qwen4exp`, `deepseek4` and `deepseek41`, but are
 not registered as standalone serving architectures. Every GPU model graph
 unconditionally enforces the Layer-2 persistent megakernel per-layer
 compute-node budget.

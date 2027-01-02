@@ -123,6 +123,12 @@ namespace llaminar2
             result.template_source_ = TemplateSource::DeepSeekV4Native;
             return result;
         }
+        // The same holds for DeepSeek-V4.1 (DeepSeekV41ChatEncoding.h names what its embedded template gets wrong).
+        if (modelCapabilitiesOf(architecture).chat_template == ModelChatTemplateSource::DeepSeekV41Native)
+        {
+            result.template_source_ = TemplateSource::DeepSeekV41Native;
+            return result;
+        }
         if (modelCapabilitiesOf(architecture).chat_template == ModelChatTemplateSource::MistralV15Native)
         {
             result.template_source_ = TemplateSource::MistralV15Native;
@@ -155,6 +161,8 @@ namespace llaminar2
     {
         if (template_source_ == TemplateSource::DeepSeekV4Native)
             tokenizer.setChatTemplate(ChatTemplate::create(ChatTemplateType::DEEPSEEK_V4));
+        else if (template_source_ == TemplateSource::DeepSeekV41Native)
+            tokenizer.setChatTemplate(ChatTemplate::create(ChatTemplateType::DEEPSEEK_V41));
         else if (template_source_ == TemplateSource::MistralV15Native)
             tokenizer.setChatTemplate(ChatTemplate::create(ChatTemplateType::MISTRAL_V15));
     }

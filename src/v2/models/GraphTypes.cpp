@@ -9,6 +9,7 @@
 #include "nemochonk/NemoChonkConfig.h"
 #include "qwen4exp/Qwen4ExpConfig.h"
 #include "../planning/ModelMemoryProfile.h"
+#include "deepseek41/DeepSeekV41Config.h"
 #include "nemochonk/NemoChonkMemoryGeometry.h"
 #include "qwen4exp/Qwen4ExpConfig.h"
 
@@ -18,6 +19,12 @@ namespace llaminar2
 {
 int GraphConfig::residualWidth() const
 {
+    if (deepseek_v41)
+    {
+        if (deepseek_v4 || flash_next || nemochonk || d_model != deepseek_v41->hidden)
+            throw std::invalid_argument("DeepSeek-V4.1 graph compute width disagrees with its immutable metadata");
+        return DeepSeekV41Config::kHCMult * d_model;
+    }
     if (deepseek_v4)
     {
         if (flash_next || nemochonk || d_model != deepseek_v4->hidden())

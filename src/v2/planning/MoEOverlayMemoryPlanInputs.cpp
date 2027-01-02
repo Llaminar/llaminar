@@ -21,6 +21,7 @@
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
+#include "models/deepseek41/DeepSeekV41BufferLayout.h"
 #include "models/qwen/LayerGraphIdentity.h"
 #include "config/BackendSelector.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
@@ -303,6 +304,15 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
         return result;
 
     using Source = MoEOverlayActivationBatchInventory::SourceKind;
+    if (request.model.deepseek_v41)
+    {
+        // The card sizes every launch of a prompt chunk. A decode graph has fixed sizes, and both cards add their sums inside the grids.
+        for (const auto &source : sources.sources())
+            if (source.kind == Source::PrefillBucket)
+                result.add({CUDAArrivalOwnerRole::Prefill, kDeepSeekV41GraphsPerBucket * request.model_graph_topology_variant_count,
+                            deepSeekV41ChunkLaunches(request.model.deepseek_v41->layers)});
+        return result;
+    }
     const auto &runtime = request.rank_plan.runtime;
     const bool deepseek_dense_tp = request.model.deepseek_v4 && runtime.retained_local_tp_assignment;
     // Retained ordinary DeepSeek-V4 ingress always borrows its original chunk
@@ -636,8 +646,10 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
     auto graph_owners = serving.mtp_graph_owners;
     if (request.native_pipeline_maintenance_budget && graph_owners.ownsControllerExecutables())
         graph_owners = graph_owners.withVerifierPreparationTopology(MTPGraphOwnerPlan::VerifierPreparationTopology::NativePipelineMaintenance);
+    // V4.1 keeps two graphs of every source with a bucket, with and without the vocabulary head.
+    const auto graphs_without_head = request.model.deepseek_v41 ? (kDeepSeekV41GraphsPerBucket - 1) * prefill_identities : std::size_t{0};
     auto captured = resolveMoEOverlayCapturedGraphPlan(
-        family.main_layer_count, overlay->authority_execution, graph_identities,
+        family.main_layer_count, overlay->authority_execution, graph_identities + graphs_without_head,
         request.model_graph_topology_variant_count,
         family_count + graph_owners.generalAuxiliaryExecutableSlotCount(),
         graph_owners.boundedHelperExecutableSlotCount());

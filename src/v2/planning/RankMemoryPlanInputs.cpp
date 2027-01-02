@@ -22,7 +22,9 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/PlanningObservedResource.h"
+#include "planning/ImmutableRowTableDescription.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
@@ -504,7 +506,8 @@ namespace llaminar2
             cfg.activation_seq_len =
                 (device.is_cpu() && request.plan.runtime.moe_expert_storage_policy.enabled())
                     ? resolveBucketedActivationBufferSeqLen(cfg.max_seq_len)
-                    : resolveActivationBufferSeqLen(cfg.max_seq_len, device);
+                    : resolveActivationBufferSeqLen(cfg.max_seq_len, device,
+                          modelCapabilitiesOf(profile.architecture).prefill_in_chunks);
             /* Memory planning describes resident capacity, not whether this
              * request executes MTP. An MTP-off request may deliberately retain
              * the same sidecar/checkpoint envelope as a later enabled request. */
@@ -607,13 +610,13 @@ namespace llaminar2
             for (const auto &participant : participants)
                 devices.push_back(participant.toLocalDeviceId());
 
-            if (profile.deepseek_v4)
+            if (profile.deepseek_v4 || profile.deepseek_v41)
             {
                 const auto &retained = request.plan.runtime.retained_local_tp_assignment;
                 if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
                     !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
                         [](DeviceId device, const DeviceShardingAssignment &member) { return device == member.device; }))
-                    throw std::invalid_argument("DeepSeek-V4 rank BOM lacks the original dense TP assignment");
+                    throw std::invalid_argument("DeepSeek rank BOM lacks the original dense TP assignment");
                 cfg.bindTensorParallelAssignment(retained->forRank(cfg.shard_index));
                 return;
             }
@@ -871,15 +874,14 @@ namespace llaminar2
                 }
             }
         }
-        if (profile.flash_next)
+        if (const auto table = immutableRowTableDescription(profile))
         {
-            const auto layer = static_cast<int>(profile.flash_next->ple_decoder_layer);
             std::vector<ImmutableRowTableReaderPeerAccess> reader_peer_access;
             // Original native NCCL/RCCL owns homogeneous peer selection;
             // serialized peer flags are not an alternate shared-cache route.
             for (auto &cfg : device_configs)
                 if (cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
-                    cfg.first_layer <= layer && (cfg.last_layer < 0 || cfg.last_layer >= layer))
+                    table->readersIn(cfg.first_layer, cfg.last_layer < 0 ? std::numeric_limits<int>::max() : cfg.last_layer))
                 {
                     cfg.ngram_execution_policy = request.plan.runtime.ngram_table_policy;
                     cfg.ngram_reader_peer_access = reader_peer_access;

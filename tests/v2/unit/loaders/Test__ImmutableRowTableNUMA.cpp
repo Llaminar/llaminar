@@ -17,6 +17,7 @@
 #include <array>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <fcntl.h>
 #include <numa.h>
@@ -69,7 +70,7 @@ public:
 /** @brief Admit the exact same RAM owner that construction must materialize. */
 std::shared_ptr<PhysicalMemoryAuthority> authority(const ImmutableRowTableSource &source,DeviceId device)
 {
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0,.device=device,.total_bytes=1ull<<30,.admission_available_bytes=1ull<<30},
              PhysicalMemoryOwner::ImmutableTableStorage,ImmutableRowTable::physicalBytes(source,policy));
@@ -162,7 +163,7 @@ TEST(ImmutableRowTableNUMA, OwnedRAMIsCertifiedOrRejectedBeforeNativeRead)
     ASSERT_NE(control,MAP_FAILED);
     const bool capable=numa.prepareExternalReceiveRangeOnNode(control,4096,target);
     ::munmap(control,4096);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     if(!capable)
     {
         EXPECT_THROW(ImmutableRowTable(source,policy,device,memory,ImmutableRowTableHostPlacement::onNode(target)),std::runtime_error);
@@ -192,12 +193,68 @@ TEST(ImmutableRowTableNUMA, OwnedRAMIsCertifiedOrRejectedBeforeNativeRead)
     }
 }
 
+/** @test A table over two nodes is one range for its reader. Each part lies on its node, and the reader claims only its own. */
+TEST(ImmutableRowTableNUMA, LentPartLiesOnItsNodeAndIsNotClaimedByTheReader)
+{
+    auto &numa=NUMAAllocator::instance();
+    void *control=::mmap(nullptr,llaminar2::hostPageBytes(),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    ASSERT_NE(control,MAP_FAILED);
+    const bool capable=numa.isNUMAAvailable() && numa.prepareExternalReceiveRangeOnNode(control,llaminar2::hostPageBytes(),0) &&
+        numa.prepareExternalReceiveRangeOnNode(control,llaminar2::hostPageBytes(),1);
+    ::munmap(control,llaminar2::hostPageBytes());
+    if(!capable)GTEST_SKIP()<<"this process cannot place memory on two nodes";
+    SparseRows file;
+    for(const std::uint32_t row:{0u,5000u,8191u})
+    {
+        std::fstream native(file.path,std::ios::in|std::ios::out|std::ios::binary);
+        native.seekp(static_cast<std::streamoff>(row)*4096);
+        native.write(reinterpret_cast<const char*>(&row),sizeof(row));
+    }
+    const DeviceId device=DeviceId::cpu();const auto source=file.source();auto memory=authority(source,device);
+    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
+    constexpr std::size_t lent=SparseRows::Bytes/4;
+    const auto placed=ImmutableRowTableHostPlacement::onNode(0).withLentParts({{.world_rank=1,.node=1,.bytes=lent}});
+    const auto before=immutableAnonymousRanges();
+    {
+        ImmutableRowTable table(source,policy,device,memory,placed);
+        auto added=addedRanges(before,immutableAnonymousRanges());
+        // The kernel may list the two parts as one or as two neighbours.
+        std::sort(added.begin(),added.end(),[](auto a,auto b){return a.begin<b.begin;});
+        std::uintptr_t begin=0;
+        for(std::size_t i=0;i<added.size()&&!begin;++i)
+        {
+            auto end=added[i].end;
+            for(std::size_t j=i+1;j<added.size()&&added[j].begin==end;++j)end=added[j].end;
+            if(end-added[i].begin==SparseRows::Bytes)begin=added[i].begin;
+        }
+        ASSERT_NE(begin,0u);
+        const auto cut=SparseRows::Bytes-lent;
+        for(const auto &[offset,node]:{std::pair{std::size_t{0},0},{cut-4096,0},{cut,1},{SparseRows::Bytes-4096,1}})
+            EXPECT_EQ(numa.getNUMANodeForAddress(reinterpret_cast<void*>(begin+offset)),node)<<offset;
+        EXPECT_EQ(memory->claimedBytes(device,PhysicalMemoryOwner::ImmutableTableStorage,PhysicalMemoryMaterializationKind::NewAllocation),cut);
+        std::vector<std::byte> rows(3*4096);
+        const std::array<std::int64_t,3> ids{8191,0,5000};
+        table.gather(ids,rows);
+        for(std::size_t i=0;i<ids.size();++i)
+        {
+            std::uint32_t value;std::memcpy(&value,rows.data()+i*4096,sizeof(value));
+            EXPECT_EQ(value,static_cast<std::uint32_t>(ids[i]));
+        }
+    }
+    EXPECT_THROW((ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped),device,memory,placed)),std::invalid_argument);
+    using Placement=ImmutableRowTableHostPlacement;
+    EXPECT_THROW((void)Placement::taskPolicy().withLentParts({{1,1,lent}}),std::invalid_argument);
+    for(const auto &bad:std::vector<std::vector<Placement::LentPart>>{{{1,0,lent}},{{1,1,0}},{{-1,1,lent}},{{1,1,lent},{2,1,lent}}})
+        EXPECT_THROW((void)Placement::onNode(0).withLentParts(bad),std::invalid_argument);
+    EXPECT_THROW((void)placed.homeBytes(lent-1),std::invalid_argument);
+}
+
 /** @test A fictitious RAM node cannot cause native source reads or retain its lease. */
 TEST(ImmutableRowTableNUMA, InvalidOwnedNodeRejectsBeforeReadingPayload)
 {
     SparseRows file;const auto source=file.source();const DeviceId device=DeviceId::cpu();
     auto memory=authority(source,device);
-    EXPECT_THROW(ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1),device,memory,ImmutableRowTableHostPlacement::onNode(INT_MAX)),std::runtime_error);
+    EXPECT_THROW(ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM),device,memory,ImmutableRowTableHostPlacement::onNode(INT_MAX)),std::runtime_error);
     EXPECT_TRUE(file.cold());
     EXPECT_EQ(memory->claimedBytes(device,PhysicalMemoryOwner::ImmutableTableStorage,
               PhysicalMemoryMaterializationKind::NewAllocation),0u);
@@ -243,7 +300,7 @@ TEST(ImmutableRowTableNUMA, OnlyTaskPolicyRequestsHugePages)
     if(node<0)GTEST_SKIP()<<"kernel exposes no NUMA node";
     SparseRows file;const auto source=file.source();const DeviceId device=DeviceId::cpu();
     auto memory=authority(source,device);
-    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,page,1);
+    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     for(const bool exact:{true,false})
     {
         SCOPED_TRACE(exact?"exact node":"task policy");
@@ -294,7 +351,7 @@ TEST(ImmutableRowTableNUMA, ParallelLargeRAMTablePreservesEveryByteAcrossWorkers
         .format = GGUFTensorType::F32};
     const DeviceId device = DeviceId::cpu();
     auto memory = authority(source, device);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM, 4096, 1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
 
     auto &numa = NUMAAllocator::instance();
     const int cpu = ::sched_getcpu();

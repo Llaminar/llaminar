@@ -88,8 +88,6 @@ struct Options {
     AdaptiveImmutableRowBacking sourceBacking=AdaptiveImmutableRowBacking::SSD; ///< Actual full-RAM or SSD source, never inferred from row-cache slots.
     std::vector<DeviceId> consumers; ///< Explicit actual ConsumerLocal membership, never storage-owner inference.
     std::uint32_t requests=1; ///< Explicit original request-reset replay count for grouped diagnostics only.
-    std::size_t mmapWindowBytes=4096,mmapWindowCount=2; ///< Explicit original ConsumerLocal source policy; defaults preserve stress trace.
-    bool mmapGeometryProvided=false; ///< Reject unsupported actor modes rather than silently ignoring authored geometry.
     bool coldAttempt=false; ///< Owned-file advice only; observations determine whether physical I/O occurred.
 #ifdef LLAMINAR_POOLED_NATIVE_PROGRAM_DIAGNOSTIC
     ProviderReplayDiagnosticProgram diagnosticProgram=ProviderReplayDiagnosticProgram::OrdinaryLookup;
@@ -125,13 +123,6 @@ Options options(int argc,char** argv){Options o;bool slots=false,tokens=false,ca
                 begin=end+1;
                 requireProvider(begin<value.size(),"Trailing consumer delimiter");
             }
-        }
-        else if(key=="--mmap-window-bytes" || key=="--mmap-window-count"){
-            const auto valueBytes=number(value);
-            requireProvider(valueBytes>0 && valueBytes<=std::numeric_limits<std::size_t>::max(),"Invalid bounded mmap geometry");
-            if(key=="--mmap-window-bytes")o.mmapWindowBytes=static_cast<std::size_t>(valueBytes);
-            else o.mmapWindowCount=static_cast<std::size_t>(valueBytes);
-            o.mmapGeometryProvided=true;
         }
         else if(key=="--requests"){
             const auto count=number(value);
@@ -174,12 +165,10 @@ Options options(int argc,char** argv){Options o;bool slots=false,tokens=false,ca
     if(!capacity)o.shape.capacity_tokens=o.shape.tokens;
     requireProvider(tokens&&o.shape.tokens&&slots&&o.continuation.is_gpu()&&o.samples&&o.samples<=200,"Explicit continuation/tokens/gpu-slots and bounded positive samples required");
     requireProvider(o.placement=="local"||o.placement=="cross_vendor"||o.placement=="consumer_local"||o.placement=="no_peer","Placement must be local, cross_vendor, consumer_local or explicit no_peer");
-    requireProvider(!o.mmapGeometryProvided || o.placement=="consumer_local",
-        "Explicit mmap geometry is supported only by the ConsumerLocal actor");
-    (void)providerReplaySourcePolicy(o.sourceBacking,o.mmapWindowBytes,o.mmapWindowCount);
+    (void)providerReplaySourcePolicy(o.sourceBacking);
     if(o.sourceBacking==AdaptiveImmutableRowBacking::RAM)
-        requireProvider(o.ram_slots==0&&!o.mmapGeometryProvided&&!o.coldAttempt,
-            "Full RAM source requires --ram-slots 0 and excludes SSD mmap/cold-advice options");
+        requireProvider(o.ram_slots==0&&!o.coldAttempt,
+            "Full RAM source requires --ram-slots 0 and excludes the cold-advice option");
     if(o.placement=="consumer_local"){
 #ifdef LLAMINAR_POOLED_NATIVE_PROGRAM_DIAGNOSTIC
         requireProvider(o.diagnosticProgram==ProviderReplayDiagnosticProgram::OrdinaryLookup,
@@ -429,7 +418,7 @@ ImmutableRowTableLayoutGeometry consumerLocalLayout(const Options& o,const Immut
         owners.push_back({{{0,consumer},ImmutableRowStorage::VRAM},0,o.gpu_slots,{}});
     }
     owners.push_back({{host,ImmutableRowStorage::RAM},0,o.ram_slots,{}});
-    const auto sourcePolicy=providerReplaySourcePolicy(o.sourceBacking,o.mmapWindowBytes,o.mmapWindowCount);
+    const auto sourcePolicy=providerReplaySourcePolicy(o.sourceBacking);
     std::vector<ImmutableRowStorage> tiers{ImmutableRowStorage::VRAM,ImmutableRowStorage::RAM};
     if(sourcePolicy.storage()==ImmutableRowStorage::MemoryMapped)tiers.push_back(ImmutableRowStorage::MemoryMapped);
     return ImmutableRowTableLayoutGeometry::checked(
@@ -509,28 +498,18 @@ void proveConsumerLocalDeclarations(){
                         return options(static_cast<int>(argv.size()),argv.data());};
                     const auto defaults=parseArgs();
                     requireProvider(defaults.sourceBacking==backing,"CLI lost its actual typed source backing");
-                    if(ssd){
-                        requireProvider(defaults.mmapWindowBytes==4096&&defaults.mmapWindowCount==2,
-                            "Default SSD mmap stress geometry changed");
-                        args.insert(args.end(),{"--mmap-window-bytes","65536","--mmap-window-count","1024"});
-                    }
-                    const auto parsed=parseArgs();
+                    const auto& parsed=defaults;
                     const auto layout=consumerLocalLayout(parsed,source);
                     const auto request=consumerLocalRequest(parsed);
-                    const auto sourcePolicy=providerReplaySourcePolicy(backing,parsed.mmapWindowBytes,parsed.mmapWindowCount);
+                    const auto sourcePolicy=providerReplaySourcePolicy(backing);
                     requireProvider(layout.sourceServices().size()==1&&
-                        layout.sourceServices().front().windows.storage()==request.sourceStorage(),
+                        layout.sourceServices().front().policy.storage()==request.sourceStorage(),
                         "Source layout changed its original RAM/SSD backing");
-                    if(ssd)requireProvider(layout.sourceServices().front().windows.windowBytes()==65536&&
-                        layout.sourceServices().front().windows.windowCount()==1024,"Explicit SSD mmap policy lost its original geometry");
                     const auto shared=AdaptiveImmutableLookupGeometry::sharedHostGeometry(layout,request);
                     requireProvider(shared.sourceStorage()==request.sourceStorage()&&
                         shared.sourceBytes()==ImmutableRowTable::physicalBytes(source,sourcePolicy),
                         "Source BOM differs from the actual original storage authority");
-                    const auto defaultLayout=consumerLocalLayout(defaults,source);
-                    const auto defaultHost=AdaptiveImmutableLookupGeometry::sharedHostGeometry(defaultLayout,consumerLocalRequest(defaults));
-                    if(ssd)requireProvider(shared.sourceBytes()>defaultHost.sourceBytes(),"Larger mmap geometry did not reach original source BOM");
-                    else requireProvider(shared.sourceBytes()==defaultHost.sourceBytes()&&shared.storageBytes()==0,
+                    if(!ssd)requireProvider(shared.storageBytes()==0,
                         "Full RAM source retained redundant bounded RAM cache payload");
                     requireProvider(layout.consumers().size()==participantCount&&
                         layout.adaptiveGPUDomain()==ImmutableRowTableAdaptiveGPUDomain::ConsumerLocal,"CLI lost ConsumerLocal membership");
@@ -554,12 +533,9 @@ void proveConsumerLocalDeclarations(){
                         try{(void)parseArgs();}catch(const std::exception&){bad=true;}
                         args[index]=saved;requireProvider(bad,"Incompatible explicit source/cache declaration was accepted");
                     };
-                    if(ssd){reject(args.size()-3,"0");reject(args.size()-3,"1");reject(args.size()-1,"0");reject(2,"local");}
+                    if(ssd)reject(2,"local");
                     else{
                         reject(14,"8");reject(20,"1");
-                        const auto count=args.size();args.insert(args.end(),{"--mmap-window-count","1024"});
-                        bool rejected=false;try{(void)parseArgs();}catch(const std::exception&){rejected=true;}
-                        args.resize(count);requireProvider(rejected,"Full RAM source accepted SSD mmap options");
                         reject(args.size()-1,"unknown");
                     }
                     reject(6,backend+":0,"+backend+":0");
@@ -699,7 +675,6 @@ public:
             {"trace_schedule",ngram_replay::Schedule},{"trajectory_index",ngram_replay::PreludeFrames+index},
             {"tokens_per_consumer",ids.size()/16},{"capacity_tokens_per_consumer",o.shape.capacity_tokens},
             {"query_heads_per_consumer",16},{"format","IQ4_NL"},{"width",file_->columns},{"row_bytes",file_->row_bytes},
-            {"mmap_window_bytes",o.sourceBacking==AdaptiveImmutableRowBacking::SSD?nlohmann::json(o.mmapWindowBytes):nlohmann::json(nullptr)},{"mmap_window_count",o.sourceBacking==AdaptiveImmutableRowBacking::SSD?nlohmann::json(o.mmapWindowCount):nlohmann::json(nullptr)},
             {"table_rows",file_->rows},{"full_qfn_table",false},{"gpu_slots_per_consumer",o.gpu_slots},{"shared_ram_slots",o.ram_slots},
             {"channels",channels},{"group_wall_us",std::chrono::duration<double,std::micro>(complete-start).count()},
             {"scope","all_original_enqueues_through_all_native_completion_excluding_inputs_oracles_and_terminal"},
@@ -735,17 +710,16 @@ public:
             channels.push_back({{"consumer",programs_[i].device.toString()},{"requests",counters.requests},{"ids",counters.ids},
                 {"native_bytes",counters.nativeBytes},{"ram_rows",counters.ramRows},{"source_rows",counters.sourceRows},
                 {"cache_admissions",counters.cacheAdmissions},{"cache_evictions",counters.cacheEvictions},
-                {"window_hits",counters.windowHits},{"window_misses",counters.windowMisses},{"window_evictions",counters.windowEvictions}});
+                {"ready_rows",counters.readyRows},{"waited_rows",counters.waitedRows}});
         }
         requireAssertions();
         const auto source=provider_->sourceStats();
         std::cout<<"NGRAM_GROUP_TERMINAL "<<nlohmann::json{{"schema",1},{"participant_count",programs_.size()},{"channels",channels},{"shared_source",true},
             {"source_backing",o.sourceBacking==AdaptiveImmutableRowBacking::RAM?"ram":"ssd"},
-            {"mmap_window_bytes",o.sourceBacking==AdaptiveImmutableRowBacking::SSD?nlohmann::json(o.mmapWindowBytes):nlohmann::json(nullptr)},{"mmap_window_count",o.sourceBacking==AdaptiveImmutableRowBacking::SSD?nlohmann::json(o.mmapWindowCount):nlohmann::json(nullptr)},
             {"shared_cache",true},{"same_pma",true},{"all_original_channel_terminals_retired",true},
             {"source_requests_cumulative",source.requests},{"source_rows_cumulative",source.rows},
-            {"source_copied_bytes_cumulative",source.copied_bytes},{"source_window_hits_cumulative",source.window_hits},
-            {"source_window_misses_cumulative",source.window_misses},{"source_window_evictions_cumulative",source.window_evictions}}.dump()<<'\n';
+            {"source_copied_bytes_cumulative",source.copied_bytes},{"source_ready_rows_cumulative",source.ready_rows},
+            {"source_waited_rows_cumulative",source.waited_rows}}.dump()<<'\n';
     }
 private:
     /** @return Exact source-prepared worker for this declared consumer. */
@@ -861,7 +835,7 @@ int main(int argc,char** argv){
         std::cout<<"Pooled lookup measurement: --placement local|cross_vendor|consumer_local|no_peer --continuation cuda:N|rocm:N\n"
             <<"--source-backing ssd|ram (default ssd); full RAM requires --ram-slots 0.\n"
             <<"--ram-slots is a bounded SSD-source RAM row cache, never full-table RAM backing.\n"
-            <<"SSD ConsumerLocal may declare --mmap-window-bytes/--mmap-window-count and --cold-attempt; RAM rejects those options.\n"
+            <<"SSD ConsumerLocal may declare --cold-attempt; RAM rejects it.\n"
             <<"ConsumerLocal requires --consumers with unique homogeneous devices and continuation first. --self-test creates no native resources.\n";
         return 0;
     }

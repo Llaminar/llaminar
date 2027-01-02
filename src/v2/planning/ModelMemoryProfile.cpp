@@ -14,6 +14,7 @@
 #include "../models/qwen4exp/Qwen4ExpConfig.h"
 #include "../models/deepseek4/DeepSeekV4Config.h"
 #include "../models/ModelCapabilities.h"
+#include "../models/deepseek41/DeepSeekV41Config.h"
 #include "../models/nemochonk/NemoChonkConfig.h"
 #include "../models/nemochonk/NemoChonkSidecarManifest.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
@@ -69,7 +70,7 @@ namespace llaminar2
         /** @brief Stable marker preceding every serialized memory profile. */
         constexpr uint32_t kProfileWireMagic = 0x4C4D5032U; // "LMP2"
         /** @brief Current profile layout, including exact MoE geometry. */
-        constexpr uint32_t kProfileWireVersion = 8U;
+        constexpr uint32_t kProfileWireVersion = 11U;
 
         /** Exact stable order of fixed-width Flash Next geometry scalars. */
         /** @brief Wire order of the DeepSeek-V4 activation geometry. */
@@ -82,6 +83,29 @@ namespace llaminar2
             &DeepSeekV4MemoryGeometry::experts_used, &DeepSeekV4MemoryGeometry::csa_layers,
             &DeepSeekV4MemoryGeometry::hca_layers, &DeepSeekV4MemoryGeometry::rope_dim,
             &DeepSeekV4MemoryGeometry::image_bank_rows};
+        constexpr std::array<uint32_t DeepSeekV41MemoryGeometry::*, 22> kDeepSeekV41Fields{
+            &DeepSeekV41MemoryGeometry::layers,
+            &DeepSeekV41MemoryGeometry::hidden,
+            &DeepSeekV41MemoryGeometry::heads,
+            &DeepSeekV41MemoryGeometry::head_dim,
+            &DeepSeekV41MemoryGeometry::q_rank,
+            &DeepSeekV41MemoryGeometry::output_groups,
+            &DeepSeekV41MemoryGeometry::output_rank,
+            &DeepSeekV41MemoryGeometry::window,
+            &DeepSeekV41MemoryGeometry::index_heads,
+            &DeepSeekV41MemoryGeometry::index_dim,
+            &DeepSeekV41MemoryGeometry::index_topk,
+            &DeepSeekV41MemoryGeometry::candidate_blocks,
+            &DeepSeekV41MemoryGeometry::candidate_block_size,
+            &DeepSeekV41MemoryGeometry::vocab,
+            &DeepSeekV41MemoryGeometry::experts,
+            &DeepSeekV41MemoryGeometry::routes,
+            &DeepSeekV41MemoryGeometry::expert_width,
+            &DeepSeekV41MemoryGeometry::engram_order,
+            &DeepSeekV41MemoryGeometry::engram_rows_per_layer,
+            &DeepSeekV41MemoryGeometry::engram_row_elements,
+            &DeepSeekV41MemoryGeometry::engram_table_type,
+            &DeepSeekV41MemoryGeometry::engram_row_bytes};
         constexpr std::array<uint32_t NemoChonkMemoryGeometry::*, 16> kNemoChonkFields{
             &NemoChonkMemoryGeometry::hidden, &NemoChonkMemoryGeometry::latent, &NemoChonkMemoryGeometry::gdp_heads,
             &NemoChonkMemoryGeometry::gdp_key_dim, &NemoChonkMemoryGeometry::gdp_value_dim,
@@ -522,6 +546,8 @@ namespace llaminar2
         {
             if (modelCapabilitiesOf(model.architecture).memory_geometry == ModelMemoryGeometry::DeepSeekV4)
                 profile.deepseek_v4 = DeepSeekV4MemoryGeometry::fromConfig(DeepSeekV4Config(model));
+            if (modelCapabilitiesOf(model.architecture).memory_geometry == ModelMemoryGeometry::DeepSeekV41)
+                profile.deepseek_v41 = DeepSeekV41MemoryGeometry::fromConfig(DeepSeekV41Config(model));
             profile.n_layers = static_cast<int>(model.block_count);
             profile.d_model = static_cast<int>(model.embedding_length);
             profile.n_heads = static_cast<int>(model.head_count);
@@ -581,11 +607,11 @@ namespace llaminar2
             profile.d_ff = static_cast<int>(ggufFeedForwardLength(model));
             if (profile.d_ff == 0)
                 profile.d_ff = profile.d_model * 4;
-            if (profile.deepseek_v4)
+            if (profile.deepseek_v4 || profile.deepseek_v41)
             {
-                // Every DeepSeek-V4 FFN is MoE: the routed/shared expert width is the
+                // Every FFN of these models is MoE: the routed/shared expert width is the
                 // only dense projection width (the router tensor is not an FFN shape).
-                const auto &ff = model.metadata.at("deepseek4.expert_feed_forward_length");
+                const auto &ff = model.metadata.at(model.architecture + ".expert_feed_forward_length");
                 profile.d_ff = static_cast<int>(ff.asUInt64Checked());
                 profile.expert_shared_feed_forward_length = profile.d_ff;
             }
@@ -870,6 +896,17 @@ namespace llaminar2
             writeVal<uint32_t>(buf, static_cast<uint32_t>(deepseek_v4->compress_ratios.size()));
             for (const auto ratio : deepseek_v4->compress_ratios) writeVal<uint32_t>(buf, ratio);
         }
+        writeVal<uint8_t>(buf, deepseek_v41.has_value() ? 1u : 0u);
+        if (deepseek_v41)
+        {
+            for (const auto field : kDeepSeekV41Fields) writeVal<uint32_t>(buf, (*deepseek_v41).*field);
+            writeVal<uint32_t>(buf, static_cast<uint32_t>(deepseek_v41->source_layers.size()));
+            for (const auto layer : deepseek_v41->source_layers) writeVal<uint32_t>(buf, layer);
+            for (const auto ratio : deepseek_v41->source_ratios) writeVal<uint32_t>(buf, ratio);
+            writeVal<uint64_t>(buf, deepseek_v41->engram_table_rows);
+            writeVal<uint32_t>(buf, static_cast<uint32_t>(deepseek_v41->engram_layers.size()));
+            for (const auto layer : deepseek_v41->engram_layers) writeVal<uint32_t>(buf, layer);
+        }
         writeVal<uint8_t>(buf, nemochonk.has_value() ? 1u : 0u);
         if (nemochonk)
             for (const auto field : kNemoChonkFields) writeVal<uint32_t>(buf, (*nemochonk).*field);
@@ -979,6 +1016,25 @@ namespace llaminar2
             if (ratios && ratios != g.layers)
                 throw std::runtime_error("ModelMemoryProfile deserialization: invalid deepseek4 layer ratios");
             for (uint32_t layer = 0; layer < ratios; ++layer) g.compress_ratios.push_back(readVal<uint32_t>(ptr, end));
+        }
+        const auto has_deepseek_v41 = readVal<uint8_t>(ptr, end);
+        if (has_deepseek_v41 > 1u)
+            throw std::runtime_error("ModelMemoryProfile deserialization: invalid deepseek41 presence tag");
+        if (has_deepseek_v41)
+        {
+            auto &g = p.deepseek_v41.emplace();
+            for (const auto field : kDeepSeekV41Fields) g.*field = readVal<uint32_t>(ptr, end);
+            const auto sources = readVal<uint32_t>(ptr, end);
+            if (sources > g.layers || sources > static_cast<size_t>(end - ptr) / (2 * sizeof(uint32_t)))
+                throw std::runtime_error("ModelMemoryProfile deserialization: impossible deepseek41 source count");
+            for (uint32_t i = 0; i < sources; ++i) g.source_layers.push_back(readVal<uint32_t>(ptr, end));
+            for (uint32_t i = 0; i < sources; ++i) g.source_ratios.push_back(readVal<uint32_t>(ptr, end));
+            g.engram_table_rows = readVal<uint64_t>(ptr, end);
+            const auto readers = readVal<uint32_t>(ptr, end);
+            if (readers > g.layers || readers > static_cast<size_t>(end - ptr) / sizeof(uint32_t))
+                throw std::runtime_error("ModelMemoryProfile deserialization: impossible deepseek41 n-gram layer count");
+            for (uint32_t i = 0; i < readers; ++i) g.engram_layers.push_back(readVal<uint32_t>(ptr, end));
+            g.validate();
         }
         const auto has_nemochonk = readVal<uint8_t>(ptr, end);
         if (has_nemochonk > 1u)

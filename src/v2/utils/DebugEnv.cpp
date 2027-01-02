@@ -295,6 +295,7 @@ namespace llaminar2
             mtp_condition_graph_contract_trace =
                 readTruthy(
                     "LLAMINAR_MTP_CONDITION_GRAPH_CONTRACT_TRACE");
+            deepseek41_grid_records = readTruthy("LLAMINAR_DEEPSEEK41_GRID_RECORDS");
             gpu_graph_kernel_inventory =
                 readTruthy("LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY");
             cuda_gdn_pointer_trace =

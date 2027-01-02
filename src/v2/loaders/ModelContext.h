@@ -231,6 +231,14 @@ namespace qwen4exp {class PooledImmutableRetainedParticipants;}
         std::size_t residentImmutableRowTableBytes(DeviceId device) const override;
 
         /**
+         * @brief Hold the claim of the part of another rank's row table that lies in the memory of this rank.
+         * @param placement Sealed placement of the reading rank, which allocates and fills the whole table.
+         * @param authority Canonical authority of this rank. Without a part for it nothing happens.
+         */
+        void lendImmutableRowTableStorage(const ResolvedImmutableRowTablePlacement &placement,
+                                          const std::shared_ptr<PhysicalMemoryAuthority> &authority);
+
+        /**
          * @brief Materialize the sealed rank placement after ordinary weight-load staging drains.
          * @param placement Concrete policy/source extent and exact admitted allocator set.
          * @param authority Existing canonical rank PMA; replacement is forbidden.
@@ -504,6 +512,8 @@ namespace qwen4exp {class PooledImmutableRetainedParticipants;}
         mutable std::shared_ptr<const ImmutableLookupSetupObservation> immutable_lookup_setup_observation_;
         std::map<DeviceId, std::shared_ptr<const ResidentImmutableRowTable>> resident_row_tables_;
         std::shared_ptr<PhysicalMemoryAuthority> immutable_row_table_authority_;
+        std::shared_ptr<PhysicalMemoryAuthority> lent_row_table_authority_;
+        PhysicalMemoryAllocationLease lent_row_table_storage_;
 
         // Interface wrapper for loader (since loader_ is stored by value, not as shared_ptr)
         std::shared_ptr<IModelLoader> loader_interface_;

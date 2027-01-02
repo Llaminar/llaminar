@@ -71,7 +71,7 @@ python3 scripts/benchmarks/batched_serving_benchmark.py \
   --output-json /tmp/batched_serving_report.json
 ```
 
-Omit `--device` to test production `--auto` planning, or pass `--device cuda:0`, `--device rocm:0`, or `--device cpu:0` to pin a specific backend. For models with host Engram/PLE immutable tables (e.g., `Qwen4-35B-A3B`) running inside seccomp-restricted containers that block `get_mempolicy()` (`EPERM`), `--ngram-storage auto` automatically detects blocked exact-node NUMA binding and selects `MemoryMapped` with a warning (pass `--server-extra-args "--ngram-storage mmap --ngram-mmap-window-bytes 16777216 --ngram-mmap-window-count 1024"` to pin mmap explicitly and silence the warning).
+Omit `--device` to test production `--auto` planning, or pass `--device cuda:0`, `--device rocm:0`, or `--device cpu:0` to pin a specific backend. For models with host Engram/PLE immutable tables (e.g., `Qwen4-35B-A3B`) running inside seccomp-restricted containers that block `get_mempolicy()` (`EPERM`), `--ngram-storage auto` automatically detects blocked exact-node NUMA binding and selects `MemoryMapped` with a warning (pass `--server-extra-args "--ngram-storage mmap"` to pin mmap explicitly and silence the warning).
 
 ### 2. Model with External Drafter (e.g., DeepSeek-V4 + DSpark / NextN)
 

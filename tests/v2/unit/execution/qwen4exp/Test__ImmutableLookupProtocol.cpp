@@ -17,11 +17,9 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
-#include <cstdio>
 #include <exception>
 #include <functional>
 #include <thread>
-#include <sys/resource.h>
 #include <atomic>
 #include <bit>
 #include <cstring>
@@ -81,7 +79,7 @@ public:
     const std::shared_ptr<HostImmutableRowProvider> &provider() const noexcept {return provider_;}
     /** @return Original whole-source completed mapping observation, preserving the old control assertions. */
     ImmutableRowGatherObservation gather(std::span<const std::int64_t> ids,std::span<std::byte> out)
-    {return std::get<WholeImmutableRowGatherObservation>(provider_->gather(ids,out)).windows;}
+    {return std::get<WholeImmutableRowGatherObservation>(provider_->gather(ids,out)).reads;}
     /** @return Coherent source-only lifetime observations for the original control comparison. */
     ImmutableRowTableStats stats() const {return provider_->sourceStats();}
 private:
@@ -135,7 +133,7 @@ TEST(ImmutableLookupProtocol, RAMAndMmapExactLiveBytesAcrossRetainedGenerations)
     FixtureFile file;
     for(auto mode:{ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped})
     {
-        const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode,hostPageBytes(),2);
+        const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode);
         auto memory=tableAuthority(ImmutableRowTable::physicalBytes(file.source(),policy));
         WholeProtocolSource table(file.source(),policy, DeviceId::cpu(),memory,ImmutableRowTableHostPlacement::taskPolicy());Lane lane(table);
         std::uint64_t sequence=0,idsTotal=0;
@@ -169,7 +167,7 @@ TEST(ImmutableLookupProtocol, RAMAndMmapExactLiveBytesAcrossRetainedGenerations)
 /** @test Every authenticated field rejects corruption before payload becomes consumable. */
 TEST(ImmutableLookupProtocol, AuthenticationAndExactExtentRejectCorruption)
 {
-    FixtureFile file;const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,hostPageBytes(),2);
+    FixtureFile file;const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     auto memory=tableAuthority(ImmutableRowTable::physicalBytes(file.source(),policy));
     WholeProtocolSource table(file.source(),policy, DeviceId::cpu(),memory,ImmutableRowTableHostPlacement::taskPolicy());Lane lane(table);
     const std::array<std::int64_t,2> ids{1,2};lane.publish(1,7,ids);
@@ -196,7 +194,7 @@ TEST(ImmutableLookupProtocol, AuthenticationAndExactExtentRejectCorruption)
 /** @test Missing/future ack and premature close cannot free a still-live response slot. */
 TEST(ImmutableLookupProtocol, AckCloseAndInvalidIdsFailClosed)
 {
-    FixtureFile file;const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,hostPageBytes(),2);
+    FixtureFile file;const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     auto memory=tableAuthority(ImmutableRowTable::physicalBytes(file.source(),policy));
     WholeProtocolSource table(file.source(),policy, DeviceId::cpu(),memory,ImmutableRowTableHostPlacement::taskPolicy());
     {
@@ -331,7 +329,7 @@ TEST(ImmutableLookupProtocol, TerminalPerfStatsPreserveModeAndFreshnessAcrossRes
     const RetainedStorageCounters first{.requests=2,.ids=240,.idBytes=1920,.nativeBytes=21600,
         .metadataBytes=448,.failures=0,.acknowledgementBytes=16,.terminalBytes=8};
     evidence.publish(RetainedStorageTerminalObservation::between(1,HostImmutableRowMode::WholeRAM,{},first),"cuda:0");
-    auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),12u);
+    auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),11u);
     const auto find=[&](const char *name)->const PerfStatRecord &
     {
         const auto p=std::find_if(records.begin(),records.end(),[&](const auto &r){return r.name==name;});
@@ -346,7 +344,7 @@ TEST(ImmutableLookupProtocol, TerminalPerfStatsPreserveModeAndFreshnessAcrossRes
     auto total=first;total.requests+=1;total.ids+=16;total.idBytes+=128;total.nativeBytes+=1440;
     total.metadataBytes+=224;total.acknowledgementBytes+=8;total.terminalBytes+=8;
     evidence.publish(RetainedStorageTerminalObservation::between(2,HostImmutableRowMode::WholeMemoryMapped,first,total),"cuda:0");
-    records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),12u);
+    records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),11u);
     EXPECT_EQ(find("native_bytes").value,1440);EXPECT_EQ(find("requests").value,1);
     EXPECT_EQ(find("requests").tags.at("storage"),"mmap");EXPECT_EQ(find("terminal_bytes").value,8);
     EXPECT_EQ(find("ids").sequence_minimum_words,(std::vector<std::uint64_t>{2,16}));
@@ -354,43 +352,41 @@ TEST(ImmutableLookupProtocol, TerminalPerfStatsPreserveModeAndFreshnessAcrossRes
 
 namespace
 {
-/** @brief Three distinct file windows; native rows never cross a page boundary. */
-struct WindowFile
+/** @brief A file over three pages; native rows never cross a page boundary. */
+struct ThreePageFile
 {
     /** @brief Publish finite original rows before their immutable source is opened. */
-    WindowFile()
+    ThreePageFile()
     {
-        char pattern[]="/tmp/qfn-window-observation-XXXXXX";fd=::mkstemp(pattern);
-        if(fd<0)throw std::runtime_error("Window observation fixture creation failed");path=pattern;
+        char pattern[]="/tmp/qfn-lookup-observation-XXXXXX";fd=::mkstemp(pattern);
+        if(fd<0)throw std::runtime_error("Lookup observation fixture creation failed");path=pattern;
         for(std::size_t i=0;i<values.size();++i)values[i]=static_cast<float>(i)/32;
         const auto bytes=values.size()*sizeof(float);
         if(::write(fd,values.data(),bytes)!=static_cast<ssize_t>(bytes))
-        {::close(fd);::unlink(path.c_str());throw std::runtime_error("Window observation fixture write failed");}
+        {::close(fd);::unlink(path.c_str());throw std::runtime_error("Lookup observation fixture write failed");}
     }
     /** @brief Remove this source after all ordinary table/mapping owners retire. */
-    ~WindowFile(){::close(fd);::unlink(path.c_str());}
-    /** @return Original 32-byte F32 rows spanning three actual host-page windows. */
+    ~ThreePageFile(){::close(fd);::unlink(path.c_str());}
+    /** @return Original 32-byte F32 rows spanning three host pages. */
     ImmutableRowTableSource source() const
-    {return {.path=path,.tensor_name="window.fixture",.rows=static_cast<std::uint64_t>(2*rowsPerWindow+1),.row_elements=8,.format=GGUFTensorType::F32};}
+    {return {.path=path,.tensor_name="lookup.fixture",.rows=static_cast<std::uint64_t>(2*rowsPerPage+1),.row_elements=8,.format=GGUFTensorType::F32};}
     int fd=-1;std::string path;
-    // Preserve three distinct mappings and the partial final window. Scaling
-    // only the mapping policy would collapse the eviction/failure controls.
-    const std::int64_t rowsPerWindow=static_cast<std::int64_t>(hostPageBytes()/32);
-    std::vector<float> values=std::vector<float>(static_cast<std::size_t>(2*rowsPerWindow+1)*8);
+    const std::int64_t rowsPerPage=static_cast<std::int64_t>(hostPageBytes()/32);
+    std::vector<float> values=std::vector<float>(static_cast<std::size_t>(2*rowsPerPage+1)*8);
 };
 /** @brief Scope only the existing bounded immutable-lookup PerfStats domain. */
-struct WindowEvidence
+struct LookupEvidence
 {
     std::array<const char *,2> names{"LLAMINAR_PERF_STATS_JSON","LLAMINAR_PERF_STATS_FILTER"};
     std::array<std::optional<std::string>,2> previous;
     /** @brief Enable records before the actual completed table/service work. */
-    WindowEvidence()
+    LookupEvidence()
     {
         for(std::size_t i=0;i<names.size();++i)if(const char *v=std::getenv(names[i]))previous[i]=v;
         ::setenv(names[0],"1",1);::setenv(names[1],"immutable_lookup",1);PerfStatsCollector::reset();
     }
     /** @brief Restore configuration and discard only this fixture's observations. */
-    ~WindowEvidence()
+    ~LookupEvidence()
     {
         for(std::size_t i=0;i<names.size();++i)
             if(previous[i])::setenv(names[i],previous[i]->c_str(),1);else ::unsetenv(names[i]);
@@ -399,37 +395,33 @@ struct WindowEvidence
 };
 }
 
-/** @test Per-call windows describe successful mapping resolutions, not lifetime totals or OS reads. */
-TEST(ImmutableLookupProtocol, WindowGatherObservationsDistinguishRAMAndMmapWork)
+/** @test Every row of a successful file gather is counted once, for its call; RAM counts none. */
+TEST(ImmutableLookupProtocol, GatherObservationsDistinguishRAMAndFileRows)
 {
-    WindowFile file;
+    ThreePageFile file;
     for(auto mode:{ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped})
     {
-        const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode,hostPageBytes(),1);
+        const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode);
         WholeProtocolSource table(file.source(),policy,DeviceId::cpu(),tableAuthority(ImmutableRowTable::physicalBytes(file.source(),policy)),ImmutableRowTableHostPlacement::taskPolicy());
-        const std::array<std::int64_t,5> ids{0,0,file.rowsPerWindow,file.rowsPerWindow,2*file.rowsPerWindow};std::array<std::byte,5*32> destination;
+        const std::array<std::int64_t,5> ids{0,0,file.rowsPerPage,file.rowsPerPage,2*file.rowsPerPage};std::array<std::byte,5*32> destination;
         const auto first=table.gather(ids,destination);
-        EXPECT_EQ(first.windowHits,mode==ImmutableRowStorage::RAM?0u:2u);
-        EXPECT_EQ(first.windowMisses,mode==ImmutableRowStorage::RAM?0u:3u);
-        EXPECT_EQ(first.windowEvictions,mode==ImmutableRowStorage::RAM?0u:2u);
-        const std::array<std::int64_t,1> last{2*file.rowsPerWindow};std::array<std::byte,32> one;
+        EXPECT_EQ(first.readyRows+first.waitedRows,mode==ImmutableRowStorage::RAM?0u:5u);
+        const std::array<std::int64_t,1> last{2*file.rowsPerPage};std::array<std::byte,32> one;
         const auto next=table.gather(last,one);
-        EXPECT_EQ(next.windowHits,mode==ImmutableRowStorage::RAM?0u:1u);
-        EXPECT_EQ(next.windowMisses,0u);EXPECT_EQ(next.windowEvictions,0u);
+        EXPECT_EQ(next.readyRows+next.waitedRows,mode==ImmutableRowStorage::RAM?0u:1u);
         const auto empty=table.gather({},{});
-        EXPECT_EQ(empty.windowHits,0u);EXPECT_EQ(empty.windowMisses,0u);EXPECT_EQ(empty.windowEvictions,0u);
+        EXPECT_EQ(empty.readyRows,0u);EXPECT_EQ(empty.waitedRows,0u);
         const auto lifetime=table.stats();
-        EXPECT_EQ(lifetime.window_hits,first.windowHits+next.windowHits);
-        EXPECT_EQ(lifetime.window_misses,first.windowMisses+next.windowMisses);
-        EXPECT_EQ(lifetime.window_evictions,first.windowEvictions+next.windowEvictions);
+        EXPECT_EQ(lifetime.ready_rows,first.readyRows+next.readyRows);
+        EXPECT_EQ(lifetime.waited_rows,first.waitedRows+next.waitedRows);
         EXPECT_EQ(lifetime.rows,6u);EXPECT_EQ(lifetime.copied_bytes,6u*32);
     }
 }
 
-/** @test Concurrent independent host lanes charge each successful mapping resolution once. */
-TEST(ImmutableLookupProtocol, WindowConcurrentSharedTableWorkBelongsToExactlyOneService)
+/** @test Concurrent independent host lanes charge each successful row once. */
+TEST(ImmutableLookupProtocol, ConcurrentSharedTableWorkBelongsToExactlyOneService)
 {
-    WindowFile file;const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,hostPageBytes(),1);
+    ThreePageFile file;const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped);
     WholeProtocolSource table(file.source(),policy,DeviceId::cpu(),tableAuthority(ImmutableRowTable::physicalBytes(file.source(),policy)),ImmutableRowTableHostPlacement::taskPolicy());
     Lane a(table),b(table);std::barrier start(3);std::array<std::exception_ptr,2> failures{};
     const auto serve=[&](Lane &lane,int index,std::int64_t row)
@@ -450,30 +442,29 @@ TEST(ImmutableLookupProtocol, WindowConcurrentSharedTableWorkBelongsToExactlyOne
         }
         catch(...){failures[index]=std::current_exception();}
     };
-    std::thread first(serve,std::ref(a),0,0),second(serve,std::ref(b),1,file.rowsPerWindow);
+    std::thread first(serve,std::ref(a),0,0),second(serve,std::ref(b),1,file.rowsPerPage);
     start.arrive_and_wait();first.join();second.join();
     for(const auto &failure:failures)if(failure)std::rethrow_exception(failure);
     const auto sa=a.host.stats(),sb=b.host.stats();const auto global=table.stats();
     EXPECT_EQ(sa.requests,40u);EXPECT_EQ(sb.requests,40u);
-    EXPECT_EQ(sa.windowHits+sa.windowMisses,320u);EXPECT_EQ(sb.windowHits+sb.windowMisses,320u);
-    EXPECT_EQ(sa.windowHits+sb.windowHits,global.window_hits);
-    EXPECT_EQ(sa.windowMisses+sb.windowMisses,global.window_misses);
-    EXPECT_EQ(sa.windowEvictions+sb.windowEvictions,global.window_evictions);
+    EXPECT_EQ(sa.readyRows+sa.waitedRows,320u);EXPECT_EQ(sb.readyRows+sb.waitedRows,320u);
+    EXPECT_EQ(sa.readyRows+sb.readyRows,global.ready_rows);
+    EXPECT_EQ(sa.waitedRows+sb.waitedRows,global.waited_rows);
     EXPECT_EQ(sa.nativeBytes+sb.nativeBytes,global.copied_bytes);
-    EXPECT_EQ(global.requests,80u);EXPECT_GT(global.window_evictions,0u);
+    EXPECT_EQ(global.requests,80u);
 }
 
-/** @test Reset and duplicate terminals cannot replay table lifetime or another lane's windows. */
-TEST(ImmutableLookupProtocol, WindowTerminalIntervalsResetWithoutRecountingOtherServices)
+/** @test Reset and duplicate terminals cannot replay table lifetime or another lane's rows. */
+TEST(ImmutableLookupProtocol, TerminalIntervalsResetWithoutRecountingOtherServices)
 {
-    WindowEvidence environment;WindowFile file;
+    LookupEvidence environment;ThreePageFile file;
     EXPECT_THROW(recordCPUImmutableLookup(HostImmutableRowMode::WholeRAM,DeviceId::cpu(),1,32,
-        RetainedStorageCPUOutcome::Completed,WholeImmutableRowGatherObservation{ImmutableRowStorage::RAM,1,32,{1,0,0}}),std::invalid_argument);
+        RetainedStorageCPUOutcome::Completed,WholeImmutableRowGatherObservation{ImmutableRowStorage::RAM,1,32,{1,0}}),std::invalid_argument);
     EXPECT_THROW(recordCPUImmutableLookup(HostImmutableRowMode::WholeMemoryMapped,DeviceId::cpu(),0,0,
-        RetainedStorageCPUOutcome::Failed,WholeImmutableRowGatherObservation{ImmutableRowStorage::MemoryMapped,0,0,{0,1,0}}),std::invalid_argument);
-    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,hostPageBytes(),1);
+        RetainedStorageCPUOutcome::Failed,WholeImmutableRowGatherObservation{ImmutableRowStorage::MemoryMapped,0,0,{0,1}}),std::invalid_argument);
+    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped);
     WholeProtocolSource table(file.source(),policy,DeviceId::cpu(),tableAuthority(ImmutableRowTable::physicalBytes(file.source(),policy)),ImmutableRowTableHostPlacement::taskPolicy());
-    Lane a(table),b(table);const std::array<std::int64_t,2> zero{0,0},middle{file.rowsPerWindow,file.rowsPerWindow},last{2*file.rowsPerWindow,2*file.rowsPerWindow};
+    Lane a(table),b(table);const std::array<std::int64_t,2> zero{0,0},middle{file.rowsPerPage,file.rowsPerPage},last{2*file.rowsPerPage,2*file.rowsPerPage};
     a.publish(1,1,zero);ASSERT_EQ(a.host.poll(1),ImmutableLookupPoll::Completed);a.ack(1);a.close(1);ASSERT_TRUE(a.host.closed(1));
     b.publish(1,1,middle);ASSERT_EQ(b.host.poll(1),ImmutableLookupPoll::Completed);b.ack(1);b.close(1);ASSERT_TRUE(b.host.closed(1));
     RetainedStoragePerfStats pa,pb;
@@ -484,85 +475,44 @@ TEST(ImmutableLookupProtocol, WindowTerminalIntervalsResetWithoutRecountingOther
     auto records=PerfStatsCollector::snapshot({"immutable_lookup"});
     const auto total=[&](const char *name)
     {double value=0;for(const auto &record:records)if(record.name==name)value+=record.value;return value;};
-    EXPECT_EQ(total("window_hits"),2);EXPECT_EQ(total("window_misses"),2);EXPECT_EQ(total("window_evictions"),1);
+    EXPECT_EQ(total("ready_rows")+total("waited_rows"),4);
     PerfStatsCollector::reset();EXPECT_THROW(pa.publish(first,"CUDA:0"),std::logic_error);
     EXPECT_TRUE(PerfStatsCollector::snapshot({"immutable_lookup"}).empty());
     a.publish(2,2,last);ASSERT_EQ(a.host.poll(2),ImmutableLookupPoll::Completed);a.ack(2);a.close(2);ASSERT_TRUE(a.host.closed(2));
     const auto second=RetainedStorageTerminalObservation::between(2,HostImmutableRowMode::WholeMemoryMapped,before,a.host.stats());
-    pa.publish(second,"CUDA:0");records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),12u);
-    EXPECT_EQ(total("window_hits"),1);EXPECT_EQ(total("window_misses"),1);EXPECT_EQ(total("window_evictions"),1);
+    pa.publish(second,"CUDA:0");records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),11u);
+    EXPECT_EQ(total("ready_rows")+total("waited_rows"),2);
     EXPECT_EQ(total("native_bytes"),64);EXPECT_EQ(total("requests"),1);
-    for(const auto &record:records)if(record.name=="window_hits")
-        EXPECT_EQ(record.sequence_minimum_words,(std::vector<std::uint64_t>{2,1}));
-    auto regressed=a.host.stats();regressed.windowHits=0;
+    for(const auto &record:records)if(record.name=="native_bytes")
+        EXPECT_EQ(record.sequence_minimum_words,(std::vector<std::uint64_t>{2,64}));
+    auto regressed=a.host.stats();regressed.readyRows=regressed.waitedRows=0;
     EXPECT_THROW(RetainedStorageTerminalObservation::between(3,HostImmutableRowMode::WholeMemoryMapped,a.host.stats(),regressed),std::logic_error);
     const auto prior=a.host.stats();
     a.publish(3,3,{});ASSERT_EQ(a.host.poll(3),ImmutableLookupPoll::Completed);a.ack(3);a.close(3);ASSERT_TRUE(a.host.closed(3));
     const auto empty=RetainedStorageTerminalObservation::between(3,HostImmutableRowMode::WholeMemoryMapped,prior,a.host.stats());
-    EXPECT_EQ(empty.counters.windowHits,0u);EXPECT_EQ(empty.counters.windowMisses,0u);EXPECT_EQ(empty.counters.windowEvictions,0u);
+    EXPECT_EQ(empty.counters.readyRows,0u);EXPECT_EQ(empty.counters.waitedRows,0u);
     EXPECT_EQ(empty.counters.nativeBytes,0u);
     PerfStatsCollector::reset();pa.publish(empty,"CUDA:0");records=PerfStatsCollector::snapshot({"immutable_lookup"});
-    EXPECT_EQ(total("window_hits"),0);EXPECT_EQ(total("window_misses"),0);EXPECT_EQ(total("window_evictions"),0);
+    EXPECT_EQ(total("ready_rows"),0);EXPECT_EQ(total("waited_rows"),0);
     EXPECT_EQ(total("requests"),1);EXPECT_EQ(total("native_bytes"),0);
 }
 
-/**
- * @test A failed partial gather retains actual table work but authors no successful service observation.
- *
- * Only the death-test child limits its address space after warming one of two
- * slots and preallocating the channel. Cached row0 copies first; mapping the
- * next host-page window must fail under RLIMIT_AS. The limit is restored before
- * assertions and ordinary owner destruction. No production fault hook or OS
- * physical-I/O claim is introduced; this is an actual mapping-failure boundary.
- */
-TEST(ImmutableLookupProtocol, WindowFailedPartialGatherDoesNotClaimZeroTableWork)
+/** @test A source that changed fails the request with its reason; no row is claimed and none reaches the channel. */
+TEST(ImmutableLookupProtocol, ChangedSourceFailsWithoutClaimingRows)
 {
-    // Re-exec a fresh device-free test process rather than inheriting locks
-    // from any earlier CPU worker/logging threads in this shared fixture.
-    struct DeathStyle
-    {
-        std::string previous=GTEST_FLAG_GET(death_test_style);
-        /** @brief Isolate the process-wide resource limit in a fresh child. */
-        DeathStyle(){GTEST_FLAG_SET(death_test_style,"threadsafe");}
-        /** @brief Restore the caller's death-test policy even after failure. */
-        ~DeathStyle(){GTEST_FLAG_SET(death_test_style,previous);}
-    } death_style;
-    ASSERT_EXIT(([]
-    {
-        const auto verify=[]
-        {
-            WindowFile file;const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,hostPageBytes(),2);
-            WholeProtocolSource table(file.source(),policy,DeviceId::cpu(),tableAuthority(ImmutableRowTable::physicalBytes(file.source(),policy)),ImmutableRowTableHostPlacement::taskPolicy());
-            std::array<std::byte,32> warm;const std::array<std::int64_t,1> first{0};
-            (void)table.gather(first,warm);Lane lane(table);
-            const std::array<std::int64_t,2> ids{0,file.rowsPerWindow};lane.publish(1,1,ids);
-            rlimit saved{};
-            if(::getrlimit(RLIMIT_AS,&saved)!=0)throw std::runtime_error("Cannot inspect child RLIMIT_AS");
-            auto *file_state=std::fopen("/proc/self/statm","r");unsigned long long pages=0;
-            if(!file_state)throw std::runtime_error("Cannot inspect child virtual extent");
-            const bool parsed=std::fscanf(file_state,"%llu",&pages)==1;std::fclose(file_state);
-            const auto page_bytes=::sysconf(_SC_PAGESIZE);
-            if(!parsed||page_bytes<=0||pages>std::numeric_limits<rlim_t>::max()/static_cast<unsigned long long>(page_bytes))
-                throw std::runtime_error("Invalid child virtual extent");
-            rlimit bounded=saved;bounded.rlim_cur=static_cast<rlim_t>(pages)*static_cast<rlim_t>(page_bytes);
-            if(::setrlimit(RLIMIT_AS,&bounded)!=0)throw std::runtime_error("Cannot bound child virtual extent");
-            ImmutableLookupPoll result;
-            try{result=lane.host.poll(1);}
-            catch(...){if(::setrlimit(RLIMIT_AS,&saved)!=0)std::terminate();throw;}
-            if(::setrlimit(RLIMIT_AS,&saved)!=0)std::terminate();
-            EXPECT_EQ(result,ImmutableLookupPoll::Completed);
-            EXPECT_EQ(lane.host.lastStatus(),ImmutableLookupStatus::StorageFailure);
-            const auto global=table.stats();const auto service=lane.host.stats();
-            EXPECT_EQ(global.requests,1u);EXPECT_EQ(global.copied_bytes,32u); // warm success only
-            EXPECT_EQ(global.window_hits,1u);EXPECT_EQ(global.window_misses,2u); // includes failed call
-            EXPECT_EQ(service.requests,1u);EXPECT_EQ(service.failures,1u);EXPECT_EQ(service.nativeBytes,0u);
-            EXPECT_EQ(service.windowHits,0u);EXPECT_EQ(service.windowMisses,0u);EXPECT_EQ(service.windowEvictions,0u);
-            EXPECT_EQ(std::memcmp(lane.bytes.get()+lane.layout.payloadOffset(),file.values.data(),32),0);
-            EXPECT_TRUE(std::all_of(lane.bytes.get()+lane.layout.payloadOffset()+32,
-                lane.bytes.get()+lane.layout.payloadOffset()+64,[](std::byte b){return b==std::byte{0xa5};}));
-        };
-        verify();::_exit(::testing::Test::HasFailure()?1:0);
-    }()),::testing::ExitedWithCode(0),"");
+    ThreePageFile file;const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped);
+    WholeProtocolSource table(file.source(),policy,DeviceId::cpu(),tableAuthority(ImmutableRowTable::physicalBytes(file.source(),policy)),ImmutableRowTableHostPlacement::taskPolicy());
+    Lane lane(table);ASSERT_EQ(::ftruncate(file.fd,32),0);
+    const std::array<std::int64_t,2> ids{0,file.rowsPerPage};lane.publish(1,1,ids);
+    EXPECT_EQ(lane.host.poll(1),ImmutableLookupPoll::Completed);
+    EXPECT_EQ(lane.host.lastStatus(),ImmutableLookupStatus::StorageFailure);
+    EXPECT_NE(lane.host.lastFailure().find(file.path),std::string::npos);
+    const auto global=table.stats();const auto service=lane.host.stats();
+    EXPECT_EQ(global.requests,0u);EXPECT_EQ(global.ready_rows+global.waited_rows,0u);
+    EXPECT_EQ(service.requests,1u);EXPECT_EQ(service.failures,1u);EXPECT_EQ(service.nativeBytes,0u);
+    EXPECT_EQ(service.readyRows+service.waitedRows,0u);
+    EXPECT_TRUE(std::all_of(lane.bytes.get()+lane.layout.payloadOffset(),
+        lane.bytes.get()+lane.layout.payloadOffset()+64,[](std::byte b){return b==std::byte{0xa5};}));
 }
 
 namespace {
@@ -575,7 +525,7 @@ std::shared_ptr<HostImmutableRowProvider> adaptiveProtocolProvider(const Fixture
         ImmutableRowTableExtent::fromNative(src.format,src.rows,src.rowBytes()),ImmutableRowTableTiers::of(tiers),
         ImmutableRowTableResidency::Adaptive,{{{id,ImmutableRowStorage::RAM},0,slots,{}}},
         {id,{0,DeviceId::cuda(0)},{0,DeviceId::rocm(0)}},{},
-        {{id,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,hostPageBytes(),2)}},{},std::nullopt,64);
+        {{id,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},{},std::nullopt,64);
     const auto geometry=CpuAdaptiveImmutableRowCacheGeometry::fromLayout(layout,id,64);
     auto memory=std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(geometry.bom(host)),0);
     return HostImmutableRowProvider::fromAdaptiveCache(CpuAdaptiveImmutableRowCache::create(src,geometry,memory));
@@ -704,7 +654,7 @@ TEST(ImmutableLookupProtocol, PooledSubordinateTransportIsExactAndDoesNotEraseSo
 
 /** @test The actual terminal emitter preserves full-RAM adaptive counters, exact tags and failed-publication freshness. */
 TEST(ImmutableLookupProtocol, FullRAMTerminalCollectorPublishesCompleteSourceTuple){
-    WindowEvidence scope;
+    LookupEvidence scope;
     EXPECT_TRUE(hostImmutableRowModeIsAdaptive(HostImmutableRowMode::AdaptiveFullRAM));
     EXPECT_TRUE(hostImmutableRowModeIsAdaptive(HostImmutableRowMode::AdaptiveRAMSSD));
     EXPECT_FALSE(hostImmutableRowModeIsAdaptive(HostImmutableRowMode::WholeRAM));
@@ -716,24 +666,24 @@ TEST(ImmutableLookupProtocol, FullRAMTerminalCollectorPublishesCompleteSourceTup
             .metadataBytes=kLookupRequestLiveBytes+kLookupCompletionLiveBytes,
             .acknowledgementBytes=8,.terminalBytes=24};
         if(mode!=HostImmutableRowMode::WholeRAM){completed.adaptiveBatches=1;completed.sourceRows=2;}
-        if(mode==HostImmutableRowMode::AdaptiveRAMSSD){completed.sourceRows=1;completed.ramRows=1;completed.cacheAdmissions=1;completed.windowMisses=1;}
+        if(mode==HostImmutableRowMode::AdaptiveRAMSSD){completed.sourceRows=1;completed.ramRows=1;completed.cacheAdmissions=1;completed.waitedRows=1;}
         auto terminal=RetainedStorageTerminalObservation::between(1,mode,{},completed);
         terminal.transport=mode==HostImmutableRowMode::WholeRAM?RetainedStorageTransport::MappedChannel:RetainedStorageTransport::PooledSubordinate;
         ASSERT_NO_THROW(emitter.publish(terminal,"CUDA:0"));
-        const auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),mode==HostImmutableRowMode::WholeRAM?12u:20u);
+        const auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),mode==HostImmutableRowMode::WholeRAM?11u:19u);
         std::map<std::string,double> values;
         for(const auto& record:records){EXPECT_EQ(record.tags.at("storage"),hostImmutableRowModeName(mode));
             EXPECT_EQ(record.tags.at("transport"),mode==HostImmutableRowMode::WholeRAM?"mapped_channel":"pooled_subordinate");values.emplace(record.name,record.value);}
         EXPECT_EQ(values.at("native_bytes"),180);EXPECT_EQ(values.at("ids"),2);EXPECT_EQ(values.at("terminal_bytes"),24);
         if(mode==HostImmutableRowMode::AdaptiveFullRAM){
             EXPECT_EQ(values.at("source_rows"),2);EXPECT_EQ(values.at("adaptive_batches"),1);
-            for(const auto name:{"ram_rows","window_hits","window_misses","window_evictions","cache_admissions","cache_evictions","cache_admission_rejections","all_pinned_responses"})EXPECT_EQ(values.at(name),0)<<name;
+            for(const auto name:{"ram_rows","ready_rows","waited_rows","cache_admissions","cache_evictions","cache_admission_rejections","all_pinned_responses"})EXPECT_EQ(values.at(name),0)<<name;
         }
         EXPECT_THROW(emitter.publish(terminal,"CUDA:0"),std::logic_error);
     }
     // Each impossible full-RAM observation must reject BEFORE publishing or
     // consuming generation1; the correct original interval remains publishable.
-    for(const auto member:{&RetainedStorageCounters::windowHits,&RetainedStorageCounters::windowMisses,&RetainedStorageCounters::windowEvictions,
+    for(const auto member:{&RetainedStorageCounters::readyRows,&RetainedStorageCounters::waitedRows,
         &RetainedStorageCounters::ramRows,&RetainedStorageCounters::cacheAdmissions,&RetainedStorageCounters::cacheEvictions,
         &RetainedStorageCounters::cacheAdmissionRejections,&RetainedStorageCounters::allPinnedResponses}){
         PerfStatsCollector::reset();RetainedStoragePerfStats emitter;
@@ -743,20 +693,20 @@ TEST(ImmutableLookupProtocol, FullRAMTerminalCollectorPublishesCompleteSourceTup
     }
 }
 /** @test CPU-native and subordinate projections share the same closed backing laws without hiding source work. */
-TEST(ImmutableLookupProtocol, FullRAMCPUCollectorRejectsRedundantCacheAndMappingWork){
-    WindowEvidence scope;
+TEST(ImmutableLookupProtocol, FullRAMCPUCollectorRejectsRedundantCacheAndFileWork){
+    LookupEvidence scope;
     for(const auto mode:{HostImmutableRowMode::AdaptiveFullRAM,HostImmutableRowMode::AdaptiveRAMSSD}){
         PerfStatsCollector::reset();CpuImmutableRowGatherObservation actual{.rows=2,.bytes=180,.source_rows=2};
-        if(mode==HostImmutableRowMode::AdaptiveRAMSSD){actual.ram_rows=1;actual.source_rows=1;actual.windows.windowMisses=1;actual.admissions=1;}
+        if(mode==HostImmutableRowMode::AdaptiveRAMSSD){actual.ram_rows=1;actual.source_rows=1;actual.reads.waitedRows=1;actual.admissions=1;}
         ASSERT_NO_THROW(recordCPUImmutableLookup(mode,DeviceId::cpu(),2,180,RetainedStorageCPUOutcome::Completed,actual));
-        const auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),15u);
+        const auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),14u);
         bool source=false;for(const auto& record:records){EXPECT_EQ(record.tags.at("storage"),hostImmutableRowModeName(mode));EXPECT_EQ(record.tags.at("transport"),"cpu_direct");if(record.name=="source_rows"){source=true;EXPECT_EQ(record.value,actual.source_rows);}}
         EXPECT_TRUE(source);
     }
     PerfStatsCollector::reset();
     EXPECT_NO_THROW(recordCPUImmutableLookup(HostImmutableRowMode::WholeRAM,DeviceId::cpu(),2,180,RetainedStorageCPUOutcome::Completed,
         WholeImmutableRowGatherObservation{ImmutableRowStorage::RAM,2,180,{}}));
-    EXPECT_EQ(PerfStatsCollector::snapshot({"immutable_lookup"}).size(),7u);
+    EXPECT_EQ(PerfStatsCollector::snapshot({"immutable_lookup"}).size(),6u);
     for(const auto member:{&CpuImmutableRowGatherObservation::ram_rows,&CpuImmutableRowGatherObservation::admissions,
         &CpuImmutableRowGatherObservation::evictions,&CpuImmutableRowGatherObservation::admission_rejections,&CpuImmutableRowGatherObservation::all_pinned_responses}){
         PerfStatsCollector::reset();CpuImmutableRowGatherObservation invalid{.rows=2,.bytes=180,.source_rows=2};invalid.*member=1;

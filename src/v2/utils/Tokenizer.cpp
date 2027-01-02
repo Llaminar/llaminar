@@ -385,6 +385,7 @@ namespace llaminar2
             case ChatTemplateType::DEEPSEEK2:
             case ChatTemplateType::DEEPSEEK3:
             case ChatTemplateType::DEEPSEEK_V4:
+            case ChatTemplateType::DEEPSEEK_V41:
             case ChatTemplateType::COMMAND_R:
             case ChatTemplateType::UNKNOWN:
             default:
@@ -882,12 +883,10 @@ namespace llaminar2
         const std::string &tools_json,
         bool enable_thinking) const
     {
-        // Apply template to get formatted text
-        std::string formatted = applyTemplate(messages, add_generation_prompt, tools_json, enable_thinking);
-
-        // Encode the formatted text
-        // Note: We don't add BOS here because the template typically handles it
-        return encode(formatted, false, false);
+        // BOS is not added here because the template typically writes it.
+        if (chat_template_)
+            return encodeChat(messages, ChatEncodingOptions{add_generation_prompt, enable_thinking, std::nullopt, tools_json});
+        return encode(applyTemplate(messages, add_generation_prompt, tools_json, enable_thinking), false, false);
     }
 
     std::vector<int> BPETokenizer::encodeChat(
@@ -897,7 +896,35 @@ namespace llaminar2
         if (!chat_template_)
             throw std::invalid_argument("BPETokenizer::encodeChat requires a chat template for typed rendering");
         // The template (or native encoder) emits BOS itself.
-        return encode(chat_template_->apply(messages, options), false, false);
+        return encodePrompt(chat_template_->render(messages, options));
+    }
+
+    std::vector<int> BPETokenizer::encodePrompt(const RenderedPrompt &prompt) const
+    {
+        if (!prompt.control)
+            return encode(prompt.text, false, false);
+        const std::string_view text(prompt.text);
+        std::vector<int> tokens;
+        std::size_t at = 0;
+        const auto ordinary = [&](std::size_t end) {
+            if (end == at) return;
+            const auto more = encodeOrdinaryText(text.substr(at, end - at));
+            tokens.insert(tokens.end(), more.begin(), more.end());
+        };
+        for (const auto &control : *prompt.control)
+        {
+            if (!control.size || control.begin < at || control.begin > text.size() || control.size > text.size() - control.begin)
+                throw std::invalid_argument("The places of the control tokens must ascend without overlap inside the prompt");
+            ordinary(control.begin);
+            at = control.begin + control.size;
+            const auto spelling = text.substr(control.begin, control.size);
+            const auto token = std::find_if(special_tokens_.begin(), special_tokens_.end(), [&](const auto &entry) { return entry.first == spelling; });
+            if (token == special_tokens_.end())
+                throw std::runtime_error("The vocabulary has no control token " + std::string(spelling) + ", which the chat format of this model needs");
+            tokens.push_back(token->second);
+        }
+        ordinary(text.size());
+        return tokens;
     }
 
     std::string BPETokenizer::applyTemplate(

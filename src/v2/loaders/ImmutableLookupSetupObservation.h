@@ -88,7 +88,7 @@ public:
             host.allocator()!=layout.sourceServices().front().allocator ||
             source.rows!=layout.extent().rows() || source.rowBytes()!=layout.extent().rowBytes())
             throw std::invalid_argument("Lookup setup requires its complete original adaptive source/layout/PMA");
-        const auto sourceStorage=layout.sourceServices().front().windows.storage();
+        const auto sourceStorage=layout.sourceServices().front().policy.storage();
         if((mode==HostImmutableRowMode::AdaptiveFullRAM)!=(sourceStorage==ImmutableRowStorage::RAM) ||
             (mode==HostImmutableRowMode::AdaptiveFullRAM && hostGeometry.slots()))
             throw std::invalid_argument("Lookup setup backing/cache differs from original source");

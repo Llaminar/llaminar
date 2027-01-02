@@ -367,7 +367,7 @@ namespace llaminar2
                                 layer_idx,
                                 graph_local_continuation_participant,
                                 core_.config().moe.num_experts);
-                        if (!core_.hasActiveExpertMask(participant_mask))
+                        if (!core_.hasActiveExpertMask(participant_mask) && !policy_.packets_in_every_layer)
                         {
                             throw std::runtime_error(
                                 "Qwen35 MoE captured distributed continuation produced an empty graph-local expert mask");
@@ -452,7 +452,8 @@ namespace llaminar2
                                     local_params.prepared_down_gemm,
                                     device_state_publication_stream,
                                     /*allow_existing_dynamic_bank=*/true,
-                                    "captured distributed continuation decode runtime bank"))
+                                    "captured distributed continuation decode runtime bank",
+                                    policy_.packets_in_every_layer))
                             {
                                 throw std::runtime_error(
                                     "Qwen35 MoE could not initialize the captured continuation-local decode runtime table for layer " +
@@ -465,6 +466,9 @@ namespace llaminar2
                                 local_params.use_runtime_row_grouping = true;
                             }
                         }
+
+                        if (!core_.hasActiveExpertMask(local_params.expert_mask))
+                            local_params.prepared_engine_binding_lifecycle = MoEPreparedEngineBindingLifecycle::DeclarationWithoutExperts;
 
                         registerInitialOverlayParticipantBank(
                             *owner_map_lifetime,
@@ -544,7 +548,7 @@ namespace llaminar2
                         throw std::logic_error(
                             "Captured device-owned expert routing cannot create a host dispatch endpoint");
                     const auto hosted = hostedDispatchTopologyForForward(device);
-                    if (hosted && (batch_size != 1 || mtp_sidecar_context || predictor || distributed_overlay ||
+                    if (hosted && (batch_size != 1 || mtp_sidecar_context || predictor || (distributed_overlay && !hosted->mapped_ranks) ||
                         !sparse_graph_contract.ownsDispatchAuthority() || !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope())))
                         throw std::logic_error("Admitted hosted continuation lost its original sparse ticket authority");
                     if (sparse_graph_contract.ownsDispatchAuthority() &&
@@ -673,7 +677,7 @@ namespace llaminar2
                         core_.config().moe.expert_overlay_residency_authority;
                     dispatch_params.cpu_current_batch_llep_state =
                         cpu_llep_state;
-                    if (dispatch_ticket_storage && core_.config().moe.decode_histogram &&
+                    if (dispatch_ticket_storage && core_.config().moe.decode_histogram && !policy_.grid_counts_routes &&
                         (!mapped_intermediate_shards ||
                          core_.config().moe.rebalance_config.mode != MoERebalanceRuntimeMode::Off))
                     {
@@ -857,6 +861,11 @@ namespace llaminar2
                  * the initial expert masks: an initially empty endpoint must
                  * remain addressable after a later placement-bank migration.
                  */
+                const bool empty_packets = policy_.packets_in_every_layer && !mtp_sidecar_context &&
+                    std::ranges::any_of(overlay_plan->routed_tiers, [&](const RoutedExpertTier &tier) {
+                        return tier.domain != overlay_plan->continuation_domain &&
+                            std::ranges::any_of(tier.resolved_live_experts_per_layer, [](int experts) { return experts > 0; });
+                    });
                 const size_t mapped_activation_graph_family_ordinal =
                     mtp_sidecar_context
                         ? static_cast<size_t>(
@@ -918,7 +927,7 @@ namespace llaminar2
                     mapped_activation_local_participants.assign(hostService.localParticipants().begin(),hostService.localParticipants().end());
                     mapped_activation_remote_participants.assign(hostService.externalParticipants().begin(),hostService.externalParticipants().end());
                     const bool layer_has_external_residency =
-                        overlay_plan->layerHasExternalTierResidency(layer_idx);
+                        empty_packets || overlay_plan->layerHasExternalTierResidency(layer_idx);
                     const bool mapped_activation_topology =
                         layer_has_external_residency &&
                         hostService.mappedActivationTopology();
@@ -1079,7 +1088,7 @@ namespace llaminar2
                         *overlay_placement,
                         core_.config().moe.num_experts,
                         static_cast<int>(tier_index));
-                    if (!core_.hasActiveExpertMask(tier_mask))
+                    if (!core_.hasActiveExpertMask(tier_mask) && !empty_packets)
                         continue;
                     const auto targets =
                         resolve_overlay_tier_targets(tier_index);
@@ -1091,7 +1100,7 @@ namespace llaminar2
                                 layer_idx,
                                 target_participant,
                                 core_.config().moe.num_experts);
-                        if (core_.hasActiveExpertMask(participant_mask))
+                        if (core_.hasActiveExpertMask(participant_mask) || empty_packets)
                         {
                             final_overlay_participant =
                                 OrderedHostSparseReturnEndpoint{
@@ -1110,7 +1119,7 @@ namespace llaminar2
                             participant_descriptor->world_rank ==
                                 core_.config().moe.overlay_mpi_ctx->rank() &&
                             (core_.hasActiveExpertMask(participant_mask) ||
-                             use_mapped_activation_parent))
+                             use_mapped_activation_parent || empty_packets))
                         {
                             /* The rank-local ticket contains only colocated
                              * lower-tier returns, so its completion frontier
@@ -1450,7 +1459,7 @@ namespace llaminar2
                     std::vector<MoEOverlayLocalExpertGraphLane> rank_local_lanes;
                     const auto &tier = overlay_plan->routed_tiers[tier_index];
                     const bool tier_has_frozen_residency =
-                        overlay_plan->tierHasFrozenResidencyForLayer(
+                        empty_packets || overlay_plan->tierHasFrozenResidencyForLayer(
                             tier_index, layer_idx);
                     auto tier_mask = expertMaskForTier(*overlay_placement,
                                                        core_.config().moe.num_experts,
@@ -1468,7 +1477,7 @@ namespace llaminar2
                         continue;
                     }
                     if (!core_.hasActiveExpertMask(tier_mask) &&
-                        !use_mapped_activation_parent)
+                        !use_mapped_activation_parent && !empty_packets)
                     {
                         LOG_DEBUG("[Qwen35MoEGraph] Skipping inactive MoE expert overlay tier "
                                   << tier.name << " for layer " << layer_idx);
@@ -2182,7 +2191,7 @@ namespace llaminar2
                                 core_.config().moe.num_experts);
                         if (!core_.hasActiveExpertMask(participant_mask) &&
                             !(distributed_overlay &&
-                              use_mapped_activation_parent))
+                              use_mapped_activation_parent) && !empty_packets)
                             continue;
 
                         const DeviceId target_device = participantDeviceForGraphNativeOverlay(
@@ -3788,7 +3797,7 @@ namespace llaminar2
                     const bool has_external_contributions = requiresCapturedSparseReturn(
                         *overlay_plan, *owner_map_lifetime, layer_idx, core_.config().moe.rebalance_config.mode,
                         sparse_graph_contract.ownsDispatchAuthority()
-                            ? std::optional<std::string_view>{last_return_reduce} : std::nullopt);
+                            ? std::optional<std::string_view>{last_return_reduce} : std::nullopt) || empty_packets;
 
                     const auto route_transport =
                         node_local_route_transport;
@@ -4917,6 +4926,13 @@ namespace llaminar2
                 (!shared_gpu_table_verifier_prefill &&
                  (!shared_grouped_verifier_prefill &&
                   forceDecodeEquivalentMoEVerifier(shared_device)));
+            // The routed experts give every row its decode bytes in any phase. The ordinary dense prefill route does not.
+            if (shared_device.is_cpu() && core_.config().row_exact_arithmetic && !mtp_sidecar_context &&
+                !shared_params.force_decode_equivalent_verifier_prefill)
+            {
+                shared_params.decode_equivalent_rows = true;
+                shared_params.phase = ctx.routed_service_phase;
+            }
             /*
              * Phase-split MTP sidecars execute against the replicated dense-decode
              * weight view rather than the ordinary per-rank TP decode view.  The

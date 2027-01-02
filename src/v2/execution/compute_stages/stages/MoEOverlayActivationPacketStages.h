@@ -41,6 +41,8 @@ namespace llaminar2
     class IMoEKernel;
     class TensorBase;
     class PhysicalMemoryAuthority;
+    class PhysicalMemoryAllocationLease;
+    class DeviceTransferBuffer;
     class PreparedGPUContextUsePermit;
     class GPUCaptureDependencyRoster;
     class MoEOverlayActivationBatchStorage;
@@ -751,5 +753,49 @@ namespace llaminar2
             descriptor_storage_;
         /** One device word per lane, published only after authentication. */
         std::shared_ptr<MoEOverlayActivationBatchStorage> lane_valid_;
+    };
+
+    /**
+     * @brief The follower lanes of one captured graph whose resident grids carry the packets themselves.
+     * @details Every layer's grid embeds the ends of its own stage, see bind(). Around all of them lie two small launches: begin() waits for
+     * the scheduler's admission of this transaction and takes the grants, and end() retires lanes that the device schedules itself.
+     */
+    class MoEOverlayActivationGridLanes final
+    {
+    public:
+        /** @throws std::invalid_argument for lanes of another device or a shape that they cannot carry. */
+        MoEOverlayActivationGridLanes(DeviceId device, std::vector<MoEOverlayMappedActivationDeviceLane> lanes,
+                                      MoEOverlayRoutePlacementDeviceBinding placement, std::int32_t physical_rows, std::int32_t first_model_layer,
+                                      std::shared_ptr<PhysicalMemoryAuthority> memory);
+        ~MoEOverlayActivationGridLanes();
+        MoEOverlayActivationGridLanes(const MoEOverlayActivationGridLanes &) = delete;
+        MoEOverlayActivationGridLanes &operator=(const MoEOverlayActivationGridLanes &) = delete;
+
+        /** @return Both ends of one stage of one lane. Nothing is launched and no live value is read. */
+        [[nodiscard]] static MoEOverlayActivationGridLane bind(const MoEOverlayMappedActivationDeviceLane &lane,
+            const MoEOverlayRoutePlacementDeviceBinding &placement, std::int32_t physical_rows, std::uint32_t stage_ordinal, std::int32_t model_layer_index);
+        /** @return Identity of a lane for the capture of a graph that embeds it. */
+        [[nodiscard]] static std::uint64_t captureIdentity(const MoEOverlayMappedActivationDeviceLane &lane);
+
+        /** @return Device bytes that one graph with @p lanes lanes uploads; zero in a build without CUDA. */
+        [[nodiscard]] static std::size_t imageBytes(std::size_t lanes) noexcept;
+        /** @brief Upload the admission images once, outside capture. */
+        bool prepare(void *stream);
+        /** @brief Record the launch in front of the first grid. */
+        bool begin(void *stream) const;
+        /** @brief Record the launch behind the last grid; none when the host schedules every lane. */
+        bool end(void *stream, std::uint32_t last_stage) const;
+        /** @return Whether end() records anything. */
+        [[nodiscard]] bool deviceScheduled() const noexcept;
+
+    private:
+        DeviceId device_;
+        std::vector<MoEOverlayMappedActivationDeviceLane> lanes_;
+        MoEOverlayRoutePlacementDeviceBinding placement_;
+        std::int32_t physical_rows_, first_model_layer_;
+        std::shared_ptr<PhysicalMemoryAuthority> memory_;
+        std::unique_ptr<PhysicalMemoryAllocationLease> lease_;
+        std::shared_ptr<DeviceTransferBuffer> images_;
+        std::unique_ptr<IMoEKernel> kernel_;
     };
 } // namespace llaminar2

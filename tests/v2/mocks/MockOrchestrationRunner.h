@@ -90,6 +90,7 @@ namespace llaminar2::test
         MOCK_METHOD(void, shutdown, (), (override));
 
         // Inference
+        MOCK_METHOD(void, saveSharedBeginningBefore, (int32_t token, int minimumTokens), (override));
         MOCK_METHOD(bool, prefill, (const std::vector<int32_t> &tokens), (override));
         MOCK_METHOD(bool, setNextPromptEmbeddingRows, (std::shared_ptr<const PromptEmbeddingRows> rows), (override));
         MOCK_METHOD(bool, supportsPrefillBatch, (int request_batch), (const, override));
@@ -218,6 +219,7 @@ namespace llaminar2::test
             ON_CALL(*this, config()).WillByDefault(testing::ReturnRef(config_));
         }
 
+        MOCK_METHOD(bool, servesFirstTokenAlone, (), (const, override));
         // Serving: this runner holds one request at a time, so the production
         // session for such runners drives the mocked calls.
         using IOrchestrationRunner::beginServingBatch;

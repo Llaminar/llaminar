@@ -2606,10 +2606,10 @@ size_t exactKVConversionWorkspaceBytes(
         throw std::runtime_error(
             "KV workspace planning requires positive batch, context, head, and TP geometry");
     }
-    // DeepSeek-V4's model-owned attention banks publish no KV precision-
-    // conversion scratch; every other model keeps the canonical pair, even
-    // when its full-attention evidence is carried by a single layer marker.
-    const bool main_converts = !profile.deepseek_v4;
+    // The model-owned attention banks of DeepSeek-V4 and V4.1 publish no KV
+    // precision-conversion scratch; every other model keeps the canonical pair,
+    // even when its full-attention evidence is carried by a single layer marker.
+    const bool main_converts = !profile.deepseek_v4 && !profile.deepseek_v41;
 
     const int local_kv_heads =
         geometry.local_kv_heads > 0
@@ -2797,6 +2797,8 @@ bool WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(
     return ownsProjectionSource(tensor, profile, geometry) &&
         workspaceSourceRole(tensor, profile, geometry) != WeightRole::Embedding &&
         isQuantizedMatrixWeight(tensor) &&
+        // The grids of a V4.1 card read every layer matrix with scratch of the arena. Only the vocabulary head is a separate product.
+        (!profile.deepseek_v41 || !geometry.device.is_gpu() || isTerminalProjectionWeight(tensor.name)) &&
         (geometry.routed_projection_workspace !=
             RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard ||
             !isRoutedExpertWeight(tensor.name));
@@ -2918,14 +2920,14 @@ size_t WorkspaceMemoryEstimator::estimate(
     // A native shard can have an exact empty generic projection family.
     // Do not reinterpret that declaration as missing device/source geometry.
     const size_t dense_baseline_bytes =
-        exact_quantized_gemm_bytes > 0u || native_routed_projection_owner
+        exact_quantized_gemm_bytes > 0u || native_routed_projection_owner || (profile.deepseek_v41 && geometry.device.is_gpu())
             ? 0u
             : legacy_dense_baseline_bytes;
     size_t bytes = std::max(
         dense_baseline_bytes, exact_quantized_gemm_bytes);
     bytes = checkedAdd(bytes, metadataCUDAQFNResidualWorkspaceBytes(profile, geometry, schema),
         "metadata-only CUDA QFN residual activation requirements");
-    auto moe_workspace = geometry.device.is_gpu()
+    auto moe_workspace = geometry.device.is_gpu() && !profile.deepseek_v41
         ? exactMoEWorkspaceRequirements(profile, geometry)
         : WorkspaceRequirements{};
 #ifdef HAVE_CUDA

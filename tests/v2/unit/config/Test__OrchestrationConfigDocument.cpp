@@ -334,9 +334,9 @@ TEST(OrchestrationConfigDocument, EveryRequiredOrExtraObjectFieldIsRejected)
 {
     const Json document = Json::parse(serializeOrchestrationConfig(example(DeviceType::CUDA)));
     // Sweep the entire nested document, including every field in MTP, prefix,
-    // domains and movement. Only the explicitly additive local-cache and
-    // pipeline-width hints may be absent and normalize to null; all other
-    // fields retain their strict required-field contract.
+    // domains and movement. Only the explicitly additive local-cache,
+    // pipeline-width and prefix-slot hints may be absent and normalize to
+    // their default; all other fields retain their strict required-field contract.
     const auto visit = [&](const auto &self, const Json &node, const Json::json_pointer &path) -> void
     {
         if (node.is_object())
@@ -352,14 +352,18 @@ TEST(OrchestrationConfigDocument, EveryRequiredOrExtraObjectFieldIsRejected)
                 if (field == "/configuration/ngram_table_policy/gpu_adaptive/local_hot_cache" ||
                     field == "/configuration/automatic_planning/pipeline_stage_widths" ||
                     field == "/configuration/moe_startup_seeding" ||
-                    field == "/configuration/mtp_draft_diet")
+                    field == "/configuration/mtp_draft_diet" ||
+                    field == "/configuration/prefix_cache/slots" ||
+                    field == "/configuration/prefix_cache/storage_authored")
                 {
-                    ASSERT_TRUE(value.is_null());
+                    ASSERT_TRUE(value.is_null() || value == false);
                     const auto decoded = deserializeOrchestrationConfig(missing.dump());
                     EXPECT_FALSE(decoded.ngram_table_policy.gpu_adaptive.local_hot_cache);
                     EXPECT_FALSE(decoded.automatic_planning.pipeline_stage_widths);
                     EXPECT_FALSE(decoded.moe_startup_seeding);
                     EXPECT_FALSE(decoded.mtp_draft_diet);
+                    EXPECT_FALSE(decoded.prefix_cache.slots);
+                    EXPECT_FALSE(decoded.prefix_cache.storage_authored);
                     EXPECT_EQ(Json::parse(serializeOrchestrationConfig(decoded)), document);
                 }
                 else if (field == "/configuration/scatter_weights" ||
@@ -522,7 +526,7 @@ TEST(OrchestrationConfigDocument, NgramStorageIsLosslessAndRequired)
                             ImmutableRowStoragePreference::RAM, ImmutableRowStoragePreference::MemoryMapped})
     {
         auto config = example(DeviceType::CPU);
-        config.ngram_table_policy = {mode, 131072, (1ull << 33) + 3};
+        config.ngram_table_policy = {mode};
         const auto document = serializeOrchestrationConfig(config);
         const auto decoded = deserializeOrchestrationConfig(document);
         EXPECT_EQ(decoded.ngram_table_policy, config.ngram_table_policy);
@@ -530,7 +534,7 @@ TEST(OrchestrationConfigDocument, NgramStorageIsLosslessAndRequired)
         missing["configuration"].erase("ngram_table_policy");
         EXPECT_THROW((void)deserializeOrchestrationConfig(missing.dump()), std::invalid_argument);
         auto invalid = Json::parse(document);
-        invalid["configuration"]["ngram_table_policy"]["window_count"] = 0;
+        invalid["configuration"]["ngram_table_policy"]["window_count"] = 4; // A field of older documents.
         EXPECT_THROW((void)deserializeOrchestrationConfig(invalid.dump()), std::invalid_argument);
         config.ngram_table_policy.storage = static_cast<ImmutableRowStoragePreference>(255);
         EXPECT_THROW((void)serializeOrchestrationConfig(config), std::invalid_argument);
@@ -542,7 +546,7 @@ TEST(OrchestrationConfigDocument, NgramHostAdaptiveRamSsdExactDocumentAndMixedAr
 {
     for(const std::uint64_t rows:{0u,37u})
     {
-        auto c=example(DeviceType::CPU);c.ngram_table_policy={ImmutableRowStoragePreference::HostAdaptiveRAMSSD,131072,7};
+        auto c=example(DeviceType::CPU);c.ngram_table_policy={ImmutableRowStoragePreference::HostAdaptiveRAMSSD};
         c.ngram_table_policy.host_adaptive={rows,0,{.aging_accesses=97,.protected_numerator=2,.protected_denominator=5}};
         const auto document=serializeOrchestrationConfig(c);const auto decoded=deserializeOrchestrationConfig(document);
         EXPECT_EQ(decoded.ngram_table_policy,c.ngram_table_policy);
@@ -589,7 +593,6 @@ TEST(OrchestrationConfigDocument, GPUAdaptiveRequestIsLosslessWithoutEnteringAut
     {
         auto c=example(DeviceType::CUDA);auto &p=c.ngram_table_policy;
         p.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD;
-        p.window_bytes=131072;p.window_count=7;
         p.gpu_adaptive={rows,1u<<20,{.aging_accesses=97,.protected_numerator=2,.protected_denominator=5},
             {rows,2u<<20,{.aging_accesses=113,.protected_numerator=1,.protected_denominator=3}}};
         const auto text=serializeOrchestrationConfig(c);
@@ -619,7 +622,7 @@ namespace
 
 TEST(OrchestrationConfigDocument, FrozenMTPDepthScopeRoundTripsLosslesslyAtCurrentSchema)
 {
-    static_assert(kOrchestrationConfigDocumentSchemaVersion == 14);
+    static_assert(kOrchestrationConfigDocumentSchemaVersion == 16);
     for (const auto width : {MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket,
                              MTPVerifierPhysicalWidthPolicy::DynamicDeviceEnvelope,
                              MTPVerifierPhysicalWidthPolicy::ExactLogicalRows})
@@ -634,7 +637,7 @@ TEST(OrchestrationConfigDocument, FrozenMTPDepthScopeRoundTripsLosslesslyAtCurre
         EXPECT_EQ(decoded.mtp.depth_policy.scope, internal.mtp.depth_policy.scope);
         EXPECT_EQ(serializeOrchestrationConfig(decoded), document);
         const auto json = Json::parse(document);
-        EXPECT_EQ(json.at("schema_version"), 14);
+        EXPECT_EQ(json.at("schema_version"), 16);
         const auto &scope = json.at("configuration").at("mtp").at("depth_policy").at("scope");
         EXPECT_EQ(scope.size(), 10);
         EXPECT_TRUE(scope.at("verifier_width_policy").is_string());
@@ -730,7 +733,7 @@ TEST(OrchestrationConfigDocument, FrozenMTPDepthScopeCannotAuthorStartupOrReques
 TEST(OrchestrationConfigDocument, AdaptiveFullRAMBackingRejectsOldSchemaAndMissingField){
     OrchestrationConfig config;config.ngram_table_policy.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD;
     config.ngram_table_policy.gpu_adaptive.source_backing=AdaptiveImmutableRowBacking::RAM;
-    const auto valid=nlohmann::json::parse(serializeOrchestrationConfig(config));EXPECT_EQ(valid.at("schema_version"),14);
+    const auto valid=nlohmann::json::parse(serializeOrchestrationConfig(config));EXPECT_EQ(valid.at("schema_version"),16);
     EXPECT_EQ(deserializeOrchestrationConfig(valid.dump()).ngram_table_policy,config.ngram_table_policy);
     auto old=valid;old["schema_version"]=11;EXPECT_THROW(deserializeOrchestrationConfig(old.dump()),std::invalid_argument);
     // Schema 14 adds the typed serving-capacity intent axes (design §9.4). The

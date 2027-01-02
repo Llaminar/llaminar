@@ -166,6 +166,7 @@ namespace llaminar2
         bool mtp_depth_transaction_trace = false; ///< Explicit finite untimed benchmark transaction trace; conflicts with first-transaction diagnostics.
         bool mtp_device_phase_snapshots = false; ///< Preserve device-only logical-state phase snapshots until a fatal diagnostic boundary.
         bool mtp_condition_graph_contract_trace = false; ///< Trace only the participant/cache/graph lifecycle of resident MTP condition advances.
+        bool deepseek41_grid_records = false; ///< LLAMINAR_DEEPSEEK41_GRID_RECORDS: the decode grids of DeepSeek-V4.1 add up their time by wave and wait.
         bool gpu_graph_kernel_inventory = false; ///< Export captured kernel names/geometries to PerfStats during graph setup.
         bool cuda_gdn_pointer_trace = false;      ///< Emit CUDA GDN grouped-row pointer diagnostics.
         bool allow_numa_bind_fallback = false; ///< Allow requested NUMA bind failures to continue when explicitly enabled.

@@ -80,11 +80,14 @@ namespace llaminar2
         const bool gpu_serving_rows = device.is_gpu() && core_.config().servingDecodeRows() && !mtp_sidecar_context;
         const bool grouped_main_rows = gpu_serving_rows ||
             (core_.config().grouped_mtp_verifier && core_.config().compute_all_position_logits && !mtp_sidecar_context);
+        // A model with row-exact arithmetic may compute only the end of a prompt chunk here, so one row does not mean decode.
+        const auto forward_phase = core_.config().row_exact_arithmetic ? core_.forwardExecutionPhase() : std::nullopt;
+        const bool decode_rows = forward_phase ? *forward_phase == ForwardExecutionPhase::Decode : total_tokens == 1 || gpu_serving_rows;
         const MoEOverlayServicePhaseHint routed_service_phase =
             mtp_sidecar_context || core_.config().grouped_mtp_verifier ||
                     core_.config().live_mtp_request_batch_condition
                 ? MoEOverlayServicePhaseHint::GroupedVerifier
-                : (total_tokens == 1 || gpu_serving_rows
+                : (decode_rows
                        ? MoEOverlayServicePhaseHint::Decode
                        : MoEOverlayServicePhaseHint::Prefill);
         // Demand and measured service prices describe the same graph phase.
@@ -797,7 +800,9 @@ namespace llaminar2
                       ? MoERuntimeHistogramWorkload::GroupedMainVerifier
                       : MoERuntimeHistogramWorkload::NonDecode;
         const MoERuntimeHistogramProducerRole runtime_histogram_producer_role =
-            selectMoERuntimeHistogramProducerRole(
+            policy_.grid_counts_routes && register_runtime_histogram_for_decode
+                ? MoERuntimeHistogramProducerRole::ProductionDecode // Its prompt grids count into the same table.
+                : selectMoERuntimeHistogramProducerRole(
                 runtime_histogram_workload,
                 register_runtime_histogram_for_decode);
         const auto has_static_full_local_expert_ownership = [&]()

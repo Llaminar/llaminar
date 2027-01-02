@@ -293,7 +293,7 @@ TEST(Qwen4ExpBufferLayout, RuntimeProjectionsPreserveRequestedAndResolvedNgramPo
         Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(),model);
         admitQwen4ExpTestTable(model,preference);
         RuntimeConfig runtime;
-        runtime.ngram_table_policy={preference,65536,17};
+        runtime.ngram_table_policy={preference};
         runtime.ngram_table_placement=model.ngram_table_placement;
         const auto device=InferenceRunnerConfig::fromRuntime(runtime);
         const auto rank=RankOrchestrator::Config::fromRuntime(runtime);

@@ -255,24 +255,25 @@ qualification claim for distributed serving.
 Models with native ngram tables select storage with `--ngram-storage auto`
 (the default), `vram`, `ram`, or `mmap`. Automatic admission first fixes model
 weights, expert placement, KV/context, graph rows, workspace and every other
-consumer, then chooses VRAM, RAM, or bounded SSD mmap from the remaining
+consumer, then chooses VRAM, RAM, or mmap from the remaining
 canonical memory plan. VRAM keeps one original native-format table on each GPU
 that executes PLE; a real CPU PLE consumer makes VRAM ineligible. RAM and mmap
 share one rank-local host table. Explicit choices must fit and never retry a
-cheaper mode. The mmap mode reads the original GGUF through bounded read-only
-file mappings; model-file staging is a separate source-storage policy.
-`--ngram-mmap-window-bytes` sets the page-aligned mapping extent (default 65,536
-bytes), and `--ngram-mmap-window-count` sets the maximum retained mappings
-(default 1,024). The resolved mode stays fixed after admission, including on an
-allocation or SSD-read failure.
+cheaper mode. The mmap mode leaves the table in the original GGUF and reads the
+rows that a step needs, many at a time, through the page cache of the system. It
+keeps no table memory of its own and is meant for a local disk; model-file
+staging is a separate source-storage policy. The name dates from when the file
+was mapped. `--ngram-mmap-window-bytes` and `--ngram-mmap-window-count` are gone.
+The resolved mode stays fixed after admission, including on an allocation or
+disk failure.
 
 `--ngram-storage host-adaptive-ram-ssd` explicitly selects one CPU-owned native
-RAM cache over that bounded SSD source. It supports CPU lookup and the existing
+RAM cache over the same source on disk. It supports CPU lookup and the existing
 hosted GPU lookup service; it does not create GPU cache pools or change Automatic
 selection. Set both `--ngram-cache-max-rows` and `--ngram-cache-bytes` to bound the
 optional cache; the latter includes its native payload and all slot/index/policy
 metadata. Both default to zero, which is a valid SSD response service without
-RAM cache slots. Mandatory SSD windows, request metadata and lookup execution
+RAM cache slots. Mandatory request metadata and lookup execution
 are admitted before expert quotas; optional slots use only the final complete
 PMA plan after other owners are fixed. Admission can resolve fewer slots than
 the requested ceilings without changing mode, model placement or graph rows.
@@ -364,8 +365,7 @@ host-adaptive mode and cannot be mixed into this arm, regardless of flag order.
 YAML `ngram` keys are `storage`, `gpu_cache_max_rows`, `gpu_cache_bytes`,
 `gpu_aging_accesses`, `gpu_protected_numerator`, `gpu_protected_denominator`,
 `source_cache_max_rows`, `source_cache_bytes`, `source_aging_accesses`,
-`source_protected_numerator`, and `source_protected_denominator`; the unchanged
-`mmap_window_bytes` / `mmap_window_count` bound the original SSD service.
+`source_protected_numerator`, and `source_protected_denominator`.
 
 MTP is enabled automatically when the GGUF includes complete learned MTP heads.
 Dynamic depth is the default and adapts how many tokens the model proposes and
@@ -393,7 +393,7 @@ scales logits for tokens in the prompt or generated output before additive
 presence/frequency penalties, which count generated tokens only.
 Clients can send earlier assistant reasoning in `messages[].reasoning_content`.
 Template policy follows the loaded architecture (`qwen4exp` uses its embedded
-GGUF template, `deepseek4` uses its native encoder, and `nemochonk` uses
+GGUF template, `deepseek4` and `deepseek41` use their native encoders, and `nemochonk` uses
 Mistral InstructTokenizerV15). An explicit `--chat-template` selection takes
 precedence.
 
@@ -451,7 +451,7 @@ runs its requests one after another and rejects larger values. `/stats`
 names the mode of the server. Legacy non-megakernel architectures (`qwen2`,
 `qwen3`, `qwen35`, and `qwen35moe`) are retired; all production GPU serving runs
 on persistent per-layer megakernel architectures (`qwen4exp`, `deepseek4`,
-`nemochonk`).
+`deepseek41`, `nemochonk`).
 
 On a single CPU participant the server keeps the KV cache of all requests in one
 shared paged pool instead of a separate cache per request. This choice follows
@@ -494,6 +494,7 @@ The prefix-cache flags size the pool:
 | `--prefix-cache-disk-budget-mb`, `--prefix-cache-disk-dir` | Upper limit and directory of the disk tier (default 32768). Each model, codec and page geometry gets its own subdirectory. |
 | `--prefix-cache-storage` | Which tiers keep cached prefixes (table below) |
 | `--prefix-cache-terminal-state on\|off` | On (default) retains one unsampled FP32 vocabulary row per pooled prefix record, and with MTP the hidden state of the last token. An exact hit samples with the new request’s settings without running prefill. Off leaves the final prompt token to compute. |
+| `--prefix-cache-slots` | DeepSeek-V4.1 only: conversations kept on the cards (default 5). From 3 on, one of them may hold a system prompt that several conversations share. `0` turns prefix reuse off. |
 | `--no-prefix-cache` | Turns prefix reuse off; every request starts fresh |
 
 | `--prefix-cache-storage` | Discrete GPU | Unified memory | CPU |
@@ -509,6 +510,15 @@ the cache off, and `disk` is refused. To disable prefix caching, use
 `--no-prefix-cache`; `disabled` is not a storage mode. The shared CPU pool keeps
 the encoding of `--kv-cache-precision` in RAM and on disk; nothing is converted
 when a prefix moves. Choose `ram` to keep all retained prefixes in memory.
+
+DeepSeek-V4.1 keeps whole conversations on its cards instead, each in a slot, and
+its only storage is `device`, which is also its default. A prompt continues a slot
+when it begins with every token of the prompt saved there; the answer behind that
+prompt is read again. Of two conversations with the same beginning, only a shared system
+prompt with its tools is reused, in `serve` and from 2,048 tokens on: the first
+conversation saves it, and one slot keeps it until another system prompt comes.
+A slot takes 890 bytes per token of the context and 3 MiB on every card, so five
+slots cost 154 MiB at 32,704 tokens.
 
 A page covers `--prefix-cache-block-size` tokens. DeepSeek-V4 stores one row for up
 to 128 tokens, so its pages cover the next multiple of 128. DeepSeek-V4 and
@@ -2119,7 +2129,7 @@ norm, fused QKV projection, RoPE, KV-cache append, attention, SwiGLU, residual
 add, LM head projection, all-reduce, all-gather, and pipeline send/receive.
 
 The graph system is model-agnostic. `GraphBuilderRegistry` maps an architecture
-name such as `qwen4exp`, `deepseek4`, or `nemochonk` to an `IGraphBuilder`, while
+name such as `qwen4exp`, `deepseek4`, `deepseek41`, or `nemochonk` to an `IGraphBuilder`, while
 `SchemaFactoryRegistry` provides the weight sharding and stage schema for that
 architecture. Adding a model means registering a schema and graph builder; the
 orchestration, MPI, memory, and collective layers remain shared.

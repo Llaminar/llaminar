@@ -279,6 +279,13 @@ namespace llaminar2
             const std::vector<ChatMessage> &messages,
             bool add_generation_prompt = true,
             const std::string &tools_json = "") const override;
+        /**
+         * @brief Tokenize a rendered chat prompt without BOS, which the format writes itself.
+         * @throws std::runtime_error When the vocabulary lacks a control token that the format lists.
+         * @throws std::invalid_argument When the listed places do not ascend, overlap or leave the text.
+         */
+        std::vector<int> encodePrompt(const RenderedPrompt &prompt) const;
+
         /** @brief Render with every typed control (reasoning effort included), then tokenize without BOS. */
         std::vector<int> encodeChat(
             const std::vector<ChatMessage> &messages,

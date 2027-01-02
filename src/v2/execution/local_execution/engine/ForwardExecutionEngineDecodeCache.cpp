@@ -1316,6 +1316,7 @@ namespace llaminar2
                 .is_bucketed_prefill = bucketed_prefill,
                 .bucket_seq_len =
                     bucketed_prefill ? bucketed_prefill_seq_len : 0,
+                .prompt_rows_after = effective_input.prompt_rows_after,
                 .rehydrate_prefix_runtime_on_device =
                     effective_input.rehydrate_prefix_runtime_on_device,
                 .moe_placement_epoch = host.moePlacementEpoch(),

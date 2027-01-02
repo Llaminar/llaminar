@@ -1267,10 +1267,12 @@ namespace llaminar2
                                 .execution_frequency_weight;
                         if (left_weight != right_weight)
                             return left_weight > right_weight;
-                        const int left = tier.output.live_experts_per_layer[
-                            static_cast<std::size_t>(lhs)];
-                        const int right = tier.output.live_experts_per_layer[
-                            static_cast<std::size_t>(rhs)];
+                        // The layer that is furthest behind its share comes first.
+                        const auto filled = [&](int layer, int other) {
+                            return static_cast<std::int64_t>(tier.output.live_experts_per_layer[static_cast<std::size_t>(layer)]) *
+                                   input.layer_weight_manifest[static_cast<std::size_t>(other)].automatic_fill_share;
+                        };
+                        const auto left = filled(lhs, rhs), right = filled(rhs, lhs);
                         return left != right ? left < right : lhs < rhs;
                     });
 

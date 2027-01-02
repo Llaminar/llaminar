@@ -1573,6 +1573,14 @@ namespace llaminar2
         if (memory_) claim = std::make_shared<PhysicalMemoryAllocationLease>(memory_->claimNewAllocation(
             DeviceId::cpu(), PhysicalMemoryOwner::ActivationTransportStaging, requested_backing_bytes));
         auto region = transfer.allocateMappedHostRegion(requested_backing_bytes, devices_);
+        // A declaration places its slices relative to a page. The CUDA driver cuts small pinned allocations out of shared pages, so such a
+        // backing gets pages of its own, which are then registered.
+        if (memory_ && region && reinterpret_cast<std::uintptr_t>(region->mutableHostData()) % TransferEngine::mappedHostRegionAllocationBytes(1))
+        {
+            LOG_INFO("[MappedHostTransferArena] The driver placed a backing of " << requested_backing_bytes << " bytes inside a shared page; it gets registered pages of its own");
+            region.reset();
+            region = transfer.allocateMappedHostRegion(requested_backing_bytes, devices_, HostTransferAccess::CrossProcessReadable);
+        }
         if (region) region->allocation_claim_ = std::move(claim);
         if (memory_ && region && region->isBound()) {
             const auto page=TransferEngine::mappedHostRegionAllocationBytes(1);

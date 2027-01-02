@@ -35,7 +35,7 @@ ImmutableRowTableTiers tiers(std::initializer_list<Storage> values) {
 }
 /** @return Only the existing concrete bounded mapping geometry. */
 ImmutableRowTableSourceService service(Id id=cpu()) {
-    return {id,ImmutableRowTableStoragePolicy::forStorage(Storage::MemoryMapped,65536,1)};
+    return {id,ImmutableRowTableStoragePolicy::forStorage(Storage::MemoryMapped)};
 }
 const Owner v0{gpu(),Storage::VRAM},v1{gpu(1),Storage::VRAM},ram{cpu(),Storage::RAM};
 /** @return Minimal complete fixed native table, independent of consumer ownership. */

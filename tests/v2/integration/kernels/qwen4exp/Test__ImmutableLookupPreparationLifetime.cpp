@@ -106,7 +106,7 @@ void abandonOrdinaryAdmission(DeviceId device)
         for(int iteration=0;iteration<20;++iteration){
             const std::size_t source_rows=windowSpanningRows(90u,llaminar2::hostPageBytes());
             Source source(iq4Source(source_rows,160),source_rows,160,GGUFTensorType::IQ4_NL);
-            const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode,llaminar2::hostPageBytes(),2);
+            const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode);
             // Geometry guard: the source must span more MemoryMapped windows
             // than the policy's two slots, or the seam/eviction coverage this
             // lifecycle test exercises has silently vanished.
@@ -132,7 +132,7 @@ void abandonOrdinaryAdmission(DeviceId device)
                 {
                     const std::size_t source_rows=windowSpanningRows(90u,llaminar2::hostPageBytes());
                     Source source(iq4Source(source_rows, 160), source_rows, 160, GGUFTensorType::IQ4_NL);
-                    const auto policy = ImmutableRowTableStoragePolicy::forStorage(mode,llaminar2::hostPageBytes(),2);
+                    const auto policy = ImmutableRowTableStoragePolicy::forStorage(mode);
                     EXPECT_GT(source.descriptor().tensorBytes(),
                         2u*llaminar2::hostPageBytes());
                     auto &io=services.at(ordinal++);
@@ -200,7 +200,7 @@ void abandonPooledPreparation(DeviceId device)
                     ImmutableRowTableExtent::fromNative(source.format,source.rows,source.rowBytes()),
                     ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,
                     {{{gpuId,ImmutableRowStorage::VRAM},0,slots,{}},{{hostId,ImmutableRowStorage::RAM},0,slots?2u:0u,{}}},
-                    {gpuId},{},{{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,llaminar2::hostPageBytes(),2)}},
+                    {gpuId},{},{{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},
                     {},slots?std::optional(gpuId):std::nullopt,16);
                 const auto physical=PooledImmutablePhysicalOwnerGeometry::fromLayout(layout,std::array{gpuId},gpuId);
                 const auto policy=PooledImmutableCoordinatorGeometry::fromOwners(physical,{65536,1,2},64);

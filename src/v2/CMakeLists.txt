@@ -687,6 +687,29 @@ if(HAVE_CUDA)
     target_link_libraries(cuda_tensor_prefill PRIVATE CUDA::cudart)
     target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_tensor_prefill>)
 
+    # The DeepSeek-V4.1 grids call no device function of another unit either.
+    add_library(cuda_deepseek41_grids OBJECT
+        kernels/cuda/deepseek41/CUDADeepSeekV41ChunkSizing.cu
+        kernels/cuda/deepseek41/CUDADeepSeekV41EngramExchange.cu
+        kernels/cuda/deepseek41/CUDADeepSeekV41PreGridRelease.cu
+        kernels/cuda/deepseek41/CUDADeepSeekV41PreGridTiny.cu
+        kernels/cuda/deepseek41/CUDADeepSeekV41PostGridRelease.cu
+        kernels/cuda/deepseek41/CUDADeepSeekV41PostGridTiny.cu)
+    set_target_properties(cuda_deepseek41_grids PROPERTIES
+        CUDA_SEPARABLE_COMPILATION OFF
+        CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+        CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_EXTENSIONS ON
+        POSITION_INDEPENDENT_CODE ON
+        LLAMINAR_GPU_FORBID_PRIVATE_MEMORY ON)
+    target_include_directories(cuda_deepseek41_grids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(cuda_deepseek41_grids PRIVATE CUDA::cudart)
+    target_sources(cuda_backend PRIVATE
+        kernels/cuda/deepseek41/CUDADeepSeekV41Grids.cpp
+        $<TARGET_OBJECTS:cuda_deepseek41_grids>)
+
     # Resolve CUDA device symbols at library build time so downstream executables
     # (500+ test binaries) don't each need their own nvcc device-link step.
     set_target_properties(cuda_backend PROPERTIES
@@ -2049,6 +2072,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/PrefixStateCache.cpp
     execution/prefix_cache/PrefixCacheShutdown.cpp
     execution/prefix_cache/PrefixStorageBackend.cpp
+    execution/prefix_cache/PrefixSlotIndex.cpp
     execution/prefix_cache/PrefixHostArena.cpp
     execution/prefix_cache/RamPrefixStorageBackend.cpp
     execution/mtp/MTPDecodeCatchup.cpp
@@ -2111,6 +2135,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorLiveState.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixCache.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixRestore.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixSlots.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDiagnostics.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorOverlay.cpp
@@ -2229,6 +2254,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PhysicalPagePool.cpp
     planning/MemoryPlanner.cpp
     planning/ImmutableRowTablePlacementPlanner.cpp
+    planning/ImmutableRowTableDescription.cpp
     planning/ImmutableRowTableAdmissionWire.cpp
     planning/PipelineTransferMemory.cpp
     planning/RankMemoryPlanInputs.cpp
@@ -2246,6 +2272,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PlanningNativeContextEvidence.cpp
     planning/PlanningCUDAPeerPush.cpp
     planning/ResolvedRankOrchestration.cpp
+    planning/DeepSeekV41DenseTPAdmission.cpp
     planning/AutomaticOrchestrationCandidates.cpp
     planning/OrchestrationCandidateAdmission.cpp
     planning/AutomaticOrchestrationPlanner.cpp
@@ -2319,6 +2346,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/modes/LocalRequests.cpp
     loaders/DrafterDirectory.cpp
     loaders/ModelLoader.cpp
+    loaders/ImmutableRowFileReader.cpp
     loaders/ModelFileScatter.cpp
     loaders/ImmutableRowTable.cpp
     loaders/CpuAdaptiveImmutableRowCache.cpp
@@ -2366,6 +2394,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/common/ParticipantGraphCoreCollectives.cpp
     models/common/ParticipantGraphCoreForward.cpp
     models/common/RankPlanGraphConfigProjector.cpp
+    models/common/RoutedExpertActivation.cpp
     models/ModelRegistrations.cpp
     # Internal pre-contraction IR base classes inherited by Qwen4ExpGraph (not registered as serving models).
     models/qwen/QwenGraphBase.cpp
@@ -2435,6 +2464,26 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierPreSumLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp
+    kernels/cpu/deepseek41/CPUDeepSeekV41Kernels.cpp
+    kernels/deepseek41/DeepSeekV41EngramExchange.cpp
+    kernels/deepseek41/DeepSeekV41GridAdmission.cpp
+    models/deepseek41/DeepSeekV41Config.cpp
+    models/deepseek41/DeepSeekV41GraphConfigBuilder.cpp
+    models/deepseek41/DeepSeekV41MemoryGeometry.cpp
+    models/deepseek41/DeepSeekV41TensorParallel.cpp
+    models/deepseek41/DeepSeekV41BufferLayout.cpp
+    models/deepseek41/DeepSeekV41AuxiliaryState.cpp
+    models/deepseek41/DeepSeekV41EngramLookup.cpp
+    models/deepseek41/DeepSeekV41ImagePreprocess.cpp
+    models/deepseek41/DeepSeekV41PromptImages.cpp
+    models/deepseek41/DeepSeekV41Graph.cpp
+    kernels/cpu/deepseek41/CPUDeepSeekV41PreAttention.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41StageOperands.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41PreAttentionStage.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41StreamStage.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41GridStage.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41EngramExchangeStage.cpp
+    execution/compute_stages/stages/deepseek41/DeepSeekV41SequenceFrontierStage.cpp
     models/deepseek4/DeepSeekV4DrafterManifest.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.cpp
     models/deepseek4/DeepSeekV4DrafterHalfLoad.cpp
@@ -2574,6 +2623,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     utils/ChatTemplate.cpp
     multimodal/ImageIO.cpp
     utils/DeepSeekV4ChatEncoding.cpp
+    utils/DeepSeekV41ChatEncoding.cpp
+    utils/DeepSeekV41ToolCallReader.cpp
     utils/PythonJson.cpp
     utils/ChatUI.cpp
     utils/ToolCallParser.cpp

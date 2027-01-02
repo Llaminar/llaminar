@@ -2921,8 +2921,6 @@ TEST(Qwen4ExpSourceAdmissionCases, LocalHotSSDProjectionPreservesBoundedSourceAn
         const auto& policy = *cell.ngram_table_policy;
         const auto& gpu = policy.gpu_adaptive;
         EXPECT_EQ(gpu.source_backing, AdaptiveImmutableRowBacking::SSD);
-        EXPECT_GT(policy.window_bytes, 0u);
-        EXPECT_GT(policy.window_count, 0u);
         const auto consumers = qwen4ExpLocalHotOriginalConsumers(cell);
         ASSERT_EQ(consumers.size(), 2u);
         ASSERT_TRUE(gpu.local_hot_cache);
@@ -2946,8 +2944,6 @@ TEST(Qwen4ExpSourceAdmissionCases, LocalHotSSDProjectionPreservesBoundedSourceAn
         restored.ngram_table_policy = original->ngram_table_policy;
         restored.topology.test_id = original->topology.test_id;
         EXPECT_EQ(::testing::PrintToString(restored), ::testing::PrintToString(*original));
-        EXPECT_EQ(policy.window_bytes, original->ngram_table_policy->window_bytes);
-        EXPECT_EQ(policy.window_count, original->ngram_table_policy->window_count);
         EXPECT_EQ(gpu.host, original->ngram_table_policy->gpu_adaptive.host);
         const auto exported = nlohmann::json::parse(::testing::PrintToString(cell));
         ASSERT_TRUE(exported["runtime"].contains("configuration_document"));

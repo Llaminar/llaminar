@@ -15,6 +15,7 @@
 
 #include "ChatTemplate.h"
 #include "DeepSeekV4ChatEncoding.h"
+#include "DeepSeekV41ChatEncoding.h"
 #include "PythonJson.h"
 #include "Logger.h"
 #include "vendor/jinja/lexer.h"
@@ -81,6 +82,8 @@ namespace llaminar2
             return "Command-R";
         case ChatTemplateType::DEEPSEEK_V4:
             return "DeepSeek V4 (native)";
+        case ChatTemplateType::DEEPSEEK_V41:
+            return "DeepSeek V4.1 (native)";
         case ChatTemplateType::UNKNOWN:
         default:
             return "Unknown";
@@ -119,6 +122,13 @@ namespace llaminar2
             is_thinking_model_ = true;
             thinking_start_tag_ = deepseek4::kThinkStart;
             thinking_end_tag_ = deepseek4::kThinkEnd;
+            return;
+        }
+        if (type_ == ChatTemplateType::DEEPSEEK_V41)
+        {
+            is_thinking_model_ = true;
+            thinking_start_tag_ = deepseek41::kThinkStart;
+            thinking_end_tag_ = deepseek41::kThinkEnd;
             return;
         }
         if (type_ == ChatTemplateType::MISTRAL_V15)
@@ -501,6 +511,10 @@ namespace llaminar2
             std::string stripped = thinking_suffix;
             while (!stripped.empty() && (stripped.back() == '\n' || stripped.back() == ' '))
                 stripped.pop_back();
+            // The two renderings may already differ before the tag, e.g. in a line about the reasoning effort.
+            if (stripped.find('<', 1) != std::string::npos)
+                if (const std::string tag = find_trailing_open_tag(stripped); !tag.empty())
+                    stripped = tag;
             thinking_start_tag_ = stripped;
 
             // Try to find end tag in non-thinking suffix
@@ -668,55 +682,92 @@ namespace llaminar2
         return apply(messages, ChatEncodingOptions{add_generation_prompt, enable_thinking, std::nullopt, tools_json});
     }
 
+    namespace
+    {
+        using ojson = nlohmann::ordered_json;
+
+        /**
+         * @brief Present the messages in the OpenAI shape that the DeepSeek reference encoders consume.
+         * @details Tool-call objects are parsed again as order-preserving JSON, because their key order is visible text.
+         * @param encoder Name for error messages.
+         * @param reasoning_key Member that holds the reasoning of an assistant message.
+         * @param tool_parts Whether a tool result keeps its text parts. vLLM joins them by one line break before its V4 encoder.
+         */
+        ojson openAIConversation(const std::vector<ChatMessage> &messages, const std::string &encoder, const char *reasoning_key, bool tool_parts)
+        {
+            ojson conversation = ojson::array();
+            for (const auto &msg : messages)
+            {
+                ojson m = {{"role", msg.role}};
+                if (!msg.content_parts.empty() && (tool_parts || msg.role != "tool"))
+                {
+                    ojson parts = ojson::array();
+                    for (const auto &part : msg.content_parts)
+                        parts.push_back({{"type", "text"}, {"text", part}});
+                    m["content"] = std::move(parts);
+                }
+                else if (msg.hasToolCalls() && msg.content.empty())
+                    m["content"] = nullptr;
+                else
+                    m["content"] = msg.content;
+                if (msg.reasoning_content)
+                    m[reasoning_key] = *msg.reasoning_content;
+                if (!msg.tool_calls.empty())
+                {
+                    ojson calls = ojson::array();
+                    for (const auto &call : msg.tool_calls)
+                    {
+                        auto parsed = ojson::parse(call, nullptr, false);
+                        if (parsed.is_discarded() || !parsed.is_object())
+                            throw std::invalid_argument(encoder + ": assistant tool_calls entry is not a JSON object");
+                        calls.push_back(std::move(parsed));
+                    }
+                    m["tool_calls"] = std::move(calls);
+                }
+                if (!msg.tool_call_id.empty())
+                    m["tool_call_id"] = msg.tool_call_id;
+                conversation.push_back(std::move(m));
+            }
+            return conversation;
+        }
+
+        /** @return The request tools with the key order of the client, which the schema text shows; null without tools. */
+        ojson requestTools(const ChatEncodingOptions &options, const std::string &encoder)
+        {
+            if (options.tools_json.empty()) return nullptr;
+            auto tools = ojson::parse(options.tools_json, nullptr, false);
+            if (tools.is_discarded() || !tools.is_array())
+                throw std::invalid_argument(encoder + ": tools must be a JSON array");
+            return tools;
+        }
+    } // namespace
+
     std::string ChatTemplate::renderDeepSeekV4(const std::vector<ChatMessage> &messages,
                                                const ChatEncodingOptions &options) const
     {
-        using ojson = nlohmann::ordered_json;
-        // Present each message in the OpenAI shape the reference encoder
-        // consumes. Tool-call objects and the tools array are re-parsed as
-        // order-preserving JSON: schema text must keep the client's key order.
-        ojson conversation = ojson::array();
-        for (const auto &msg : messages)
-        {
-            ojson m = {{"role", msg.role}};
-            if (!msg.content_parts.empty())
-            {
-                ojson parts = ojson::array();
-                for (const auto &part : msg.content_parts)
-                    parts.push_back({{"type", "text"}, {"text", part}});
-                m["content"] = std::move(parts);
-            }
-            else if (msg.hasToolCalls() && msg.content.empty())
-                m["content"] = nullptr;
-            else
-                m["content"] = msg.content;
-            if (msg.reasoning_content)
-                m["reasoning"] = *msg.reasoning_content;
-            if (!msg.tool_calls.empty())
-            {
-                ojson calls = ojson::array();
-                for (const auto &call : msg.tool_calls)
-                {
-                    auto parsed = ojson::parse(call, nullptr, false);
-                    if (parsed.is_discarded() || !parsed.is_object())
-                        throw std::invalid_argument("DeepSeek-V4 encoder: assistant tool_calls entry is not a JSON object");
-                    calls.push_back(std::move(parsed));
-                }
-                m["tool_calls"] = std::move(calls);
-            }
-            if (!msg.tool_call_id.empty())
-                m["tool_call_id"] = msg.tool_call_id;
-            conversation.push_back(std::move(m));
-        }
-        if (!options.tools_json.empty())
-        {
-            const auto tools = ojson::parse(options.tools_json, nullptr, false);
-            if (tools.is_discarded() || !tools.is_array())
-                throw std::invalid_argument("DeepSeek-V4 encoder: tools must be a JSON array");
+        const std::string encoder = "DeepSeek-V4 encoder";
+        auto conversation = openAIConversation(messages, encoder, "reasoning", /*tool_parts=*/false);
+        if (const auto tools = requestTools(options, encoder); !tools.is_null())
             deepseek4::attachRequestTools(conversation, tools);
-        }
         return deepseek4::encodeChatMessages(
             conversation, deepseek4::resolveChatPromptPolicy(options.enable_thinking, options.reasoning_effort),
+            options.add_generation_prompt);
+    }
+
+    RenderedPrompt ChatTemplate::renderDeepSeekV41(const std::vector<ChatMessage> &messages,
+                                                   const ChatEncodingOptions &options) const
+    {
+        const std::string encoder = "DeepSeek-V4.1 encoder";
+        auto conversation = openAIConversation(messages, encoder, "reasoning_content", /*tool_parts=*/true);
+        for (std::size_t i = 0; i < messages.size(); ++i)
+        {
+            if (!messages[i].content_tool_tags.empty()) conversation[i][deepseek41::kContentToolTags] = messages[i].content_tool_tags;
+            if (!messages[i].reasoning_tool_tags.empty()) conversation[i][deepseek41::kReasoningToolTags] = messages[i].reasoning_tool_tags;
+        }
+        if (const auto tools = requestTools(options, encoder); !tools.is_null())
+            deepseek41::attachRequestTools(conversation, tools);
+        return deepseek41::encodeChatMessages(
+            conversation, deepseek41::resolveChatPromptPolicy(options.enable_thinking, options.reasoning_effort),
             options.add_generation_prompt);
     }
 
@@ -878,8 +929,17 @@ namespace llaminar2
         return out;
     }
 
+    RenderedPrompt ChatTemplate::render(const std::vector<ChatMessage> &messages, const ChatEncodingOptions &options) const
+    {
+        if (type_ == ChatTemplateType::DEEPSEEK_V41)
+            return renderDeepSeekV41(messages, options);
+        return {.text = apply(messages, options), .control = std::nullopt};
+    }
+
     std::string ChatTemplate::apply(const std::vector<ChatMessage> &messages, const ChatEncodingOptions &options) const
     {
+        if (type_ == ChatTemplateType::DEEPSEEK_V41)
+            return renderDeepSeekV41(messages, options).text;
         if (type_ == ChatTemplateType::DEEPSEEK_V4)
             return renderDeepSeekV4(messages, options);
         if (type_ == ChatTemplateType::MISTRAL_V15)
@@ -939,6 +999,8 @@ namespace llaminar2
             return applyCommandR(messages, add_generation_prompt);
         case ChatTemplateType::DEEPSEEK_V4:
             throw std::logic_error("DeepSeek-V4 has no fallback renderer; apply() owns its native encoder");
+        case ChatTemplateType::DEEPSEEK_V41:
+            throw std::logic_error("DeepSeek-V4.1 has no fallback renderer; apply() owns its native encoder");
         case ChatTemplateType::MISTRAL_V15:
             throw std::logic_error("Mistral V15 has no fallback renderer; apply() owns its native encoder");
         case ChatTemplateType::UNKNOWN:

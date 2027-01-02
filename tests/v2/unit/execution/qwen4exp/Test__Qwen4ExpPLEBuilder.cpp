@@ -77,7 +77,7 @@ struct Source
             .rows=tableRows,.row_elements=1,.format=GGUFTensorType::F32};
         // Physical mapping granularity changes with the host, not the logical
         // table rows or the independent numerical equations below.
-        auto policy=ImmutableRowTableStoragePolicy::forStorage(storage,hostPageBytes(),2);
+        auto policy=ImmutableRowTableStoragePolicy::forStorage(storage);
         PhysicalMemoryPlanBuilder plan;
         plan.add({.world_rank=0,.device=DeviceId::cpu(),.total_bytes=1u<<20,.admission_available_bytes=1u<<20},
             PhysicalMemoryOwner::ImmutableTableStorage,ImmutableRowTable::physicalBytes(source,policy));

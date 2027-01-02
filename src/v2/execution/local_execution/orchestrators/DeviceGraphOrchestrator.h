@@ -305,6 +305,7 @@ namespace llaminar2
     class PreparedWeightStore;
     class FrozenModelWeightSet;
     class PrefixStateCache;
+    class PrefixSlotIndex;
     class RamPrefixStorageBackend;
     class DiskPrefixStorageBackend;
     class DeviceHotPrefixStorageBackend;
@@ -4863,6 +4864,8 @@ namespace llaminar2
         friend struct DeviceGraphOrchestratorMTPZeroHiddenTestAccess;
         /** @brief Device-free peer of the actual cold serving-family buffer scope. */
         friend struct DeviceGraphOrchestratorServingBuffersTestAccess;
+        /** @brief Moves the request state of a model without a prefix archive between two participants of a test. */
+        friend struct DeviceGraphOrchestratorModelStateTestAccess;
         /** @brief Device-free peer of exact publication-child ownership and retirement. */
         friend struct DeviceGraphOrchestratorPublicationProgramsTestAccess;
         // =========================================================================
@@ -4976,6 +4979,8 @@ namespace llaminar2
          * @param sequence_lengths_device_override Resident request-length bank.
          * @param request_real_lengths Immutable logical row extents for this invocation.
          * @param remote_prefill_geometry Authenticated remote CPU-prefill transport width.
+         * @param prompt_rows_after Prompt rows that follow this chunk. A model that needs them for the last logits only may
+         *        leave later layers out, and then has no logits for the chunk.
          * @return nullopt on execution failure; otherwise an engaged result whose
          *         pointer is null exactly when this participant has no logits.
          *         A successful PP follower publishes activations and completion,
@@ -4993,7 +4998,8 @@ namespace llaminar2
             const int32_t *sequence_lengths_device_override = nullptr,
             std::span<const int> request_real_lengths = {},
             std::optional<RemotePrefillTransactionGeometry>
-                remote_prefill_geometry = std::nullopt);
+                remote_prefill_geometry = std::nullopt,
+            int prompt_rows_after = 0);
 
         /**
          * @brief Execute a host-token rectangular batch under an explicit role.
@@ -7187,6 +7193,9 @@ namespace llaminar2
         std::unique_ptr<PrefixArchiveDeviceStaging> prefix_archive_device_staging_;
         PrefixPayloadLayout prefix_layout_;
         PrefixCacheStats prefix_cache_stats_;
+        /** Conversations in the whole-sequence slots of a model that keeps them (ICacheSequenceSlots); then no tier above exists. */
+        std::unique_ptr<PrefixSlotIndex> prefix_slots_;
+        int prefix_slot_shared_tokens_ = 0; ///< Beginning of the running prompt that goes into the slot of a shared one (PrefixHarvestSchedule::sharedTokens()).
         /// Immutable cache namespace and its observed epoch, never a live placement mirror.
         PrefixCacheFingerprintResult prefix_identity_;
         bool prefix_cache_bypassed_ = false;
@@ -7248,6 +7257,17 @@ namespace llaminar2
             live_device_sequence_state_storage_pool_;
         bool live_checkpoint_storage_pool_initialized_ = false;
         bool ensurePrefixCacheReady();
+        /** @name Prefix cache of whole conversations on the device
+         * The model copies its state between the live banks and its slots; nothing passes through the host.
+         * @{ */
+        /** @return Whether the model keeps slots; the index of them exists from then on. */
+        bool openPrefixSlots();
+        PrefixLookupResult lookupPrefixSlot(const std::vector<int32_t> &tokens);
+        /** @brief Import the slot of @p hit, behind the reset and the joins of populatePrefix(). */
+        bool restorePrefixSlot(const PrefixLookupResult &hit, int seq_idx, void *stream);
+        /** @brief Save the state behind a prompt, or behind the beginning that it shares with others, before a later row changes it. */
+        bool savePrefixSlot(const PrefixLookupResult &admission, const std::vector<int32_t> &tokens, int prompt_token_count);
+        /** @} */
         /**
          * @brief Allocate and arena-register persistent GPU archive staging.
          *

@@ -31,7 +31,6 @@ namespace
 ImmutableRowTablePolicy policy(std::uint64_t rows)
 {
     ImmutableRowTablePolicy p;p.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD;
-    p.window_bytes=65536;p.window_count=2;
     p.gpu_adaptive={rows,1u<<20,{.aging_accesses=97,.protected_numerator=2,.protected_denominator=5},
         {rows,1u<<20,{.aging_accesses=113,.protected_numerator=1,.protected_denominator=3}}};
     return p;

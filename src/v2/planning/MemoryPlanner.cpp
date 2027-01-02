@@ -22,6 +22,7 @@
 #include "backends/NativeOrderingEventGroup.h"
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
 #include "planning/GPUServingDeclaration.h"
+#include "planning/ImmutableRowTableDescription.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "execution/serving/GPUServingGeometry.h"
@@ -90,6 +91,8 @@
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek41/DeepSeekV41BufferLayout.h"
+#include "DeepSeekV41DenseTPAdmission.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
 #include "memory/CPUStorageRoot.h"
 #include "utils/Logger.h"
@@ -471,32 +474,32 @@ size_t routedParticipantActivationBytes(
     throw std::logic_error("Unknown routed-expert compact-buffer lifetime");
 }
 
-/** @return Whether this actual continuation owns the model's PLE decoder block. */
+/** @return Whether this actual continuation owns a decoder layer that reads the model's row table. */
 bool ownsNgramLookup(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
     const auto last = cfg.last_layer < 0 ? profile.n_layers - 1 : cfg.last_layer;
-    return profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
-        cfg.first_layer <= static_cast<int>(profile.flash_next->ple_decoder_layer) &&
-        last >= static_cast<int>(profile.flash_next->ple_decoder_layer);
+    const auto table = immutableRowTableDescription(profile);
+    return table && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph && table->readersIn(cfg.first_layer, last) != 0;
 }
 /** @return Checked original source geometry without reading native table bytes. */
 ImmutableRowTableExtent ngramExtent(const ModelMemoryProfile &profile)
 {
-    if (!profile.flash_next || profile.flash_next->ple_table_row_bytes > std::numeric_limits<std::size_t>::max())
-        throw std::invalid_argument("Ngram planning requires representable original source metadata");
-    const auto &g = *profile.flash_next;
-    const auto extent = ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(g.ple_table_gguf_type),
-        g.ple_table_rows, static_cast<std::size_t>(g.ple_table_row_bytes));
-    if (extent.nativeBytes() != g.ple_table_native_bytes)
-        throw std::invalid_argument("Ngram native source extent disagrees with exact model metadata");
-    return extent;
+    const auto table = immutableRowTableDescription(profile);
+    if (!table) throw std::invalid_argument("Ngram planning requires original source metadata");
+    return table->extent();
+}
+/** @return Rows that one token reads in one gather. */
+std::size_t ngramRowsPerToken(const ModelMemoryProfile &profile)
+{
+    const auto table = immutableRowTableDescription(profile);
+    if (!table) throw std::invalid_argument("Ngram planning requires original source metadata");
+    return table->rows_per_token;
 }
 /** @return Original source geometry only; planning never opens a file or reads native payload. */
 ImmutableRowTableSource ngramNativeSource(const ModelMemoryProfile &profile)
 {
-    const auto extent=ngramExtent(profile);const auto &source=*profile.flash_next;
-    ImmutableRowTableSource result{.rows=source.ple_table_rows,.row_elements=source.ple_row_elements,
-        .format=static_cast<GGUFTensorType>(source.ple_table_gguf_type)};
+    const auto extent=ngramExtent(profile);
+    ImmutableRowTableSource result{.rows=extent.rows(),.row_elements=immutableRowTableDescription(profile)->row_elements,.format=extent.format()};
     if(result.rowBytes()!=extent.rowBytes())
         throw std::invalid_argument("Adaptive original native row elements disagree with the source byte extent");
     return result;
@@ -818,6 +821,19 @@ NgramModeMemory ngramModeMemory(const ModelMemoryProfile &profile, const DeviceP
     ImmutableRowLookupExecution storage)
 {
     if (!ownsNgramLookup(profile, cfg)) return {};
+    if (!profile.flash_next)
+    {
+        // The model's own arena layout already declares the ids, native rows and decoded rows of a host lookup.
+        if (storage != ImmutableRowLookupExecution::HostProvider)
+            throw std::invalid_argument("This model reads its ngram table on the host only");
+        if (cfg.device.is_cpu()) return {};
+        // A card receives the rows of one prompt chunk at a time, for all reading layers together, over one mapped lookup lane.
+        const auto table = immutableRowTableDescription(profile);
+        const auto ids = checkedMultiply(checkedMultiply(table->rows_per_token, table->reader_layers.size(), "n-gram ids of one token"),
+                                         static_cast<std::size_t>(ngramActivationRows(profile, cfg)), "n-gram ids of one chunk");
+        const auto layout = qwen4exp::ImmutableLookupLayout::create((ids + 15u) / 16u * 16u, table->row_bytes);
+        return {0u, qwen4exp::ImmutableLookupService::hostBytes(layout), GPUGraphMemoryContract::reservationBytesPerExecutable(cfg.device)};
+    }
     const int rows = ngramActivationRows(profile, cfg);
     const int heads = cfg.tensor_parallel_assignment ? cfg.tensor_parallel_assignment->head_count :
         std::max(1, profile.n_heads / std::max(1, cfg.total_shards));
@@ -887,6 +903,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .batch_size = cfg.batch_size,
             .resident_graph_rows = ngramActivationRows(profile, cfg),
             .context_tokens = cfg.max_seq_len > 0 ? cfg.max_seq_len : profile.max_seq_len,
+            .prefix_slots = cfg.prefix_cache.enabled ? cfg.prefix_cache.slots.value_or(0) : 0,
             .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (profile.deepseek_v4 || profile.flash_next)),
             .local_d_ff = dff,
             .local_n_heads = heads,
@@ -1196,7 +1213,7 @@ PagedKVInstancePlan MemoryPlanner::planGPUServingLowerTier(const ModelMemoryProf
             if (host_storage)
             {
                 const auto concrete = ImmutableRowTableStoragePolicy::forStorage(
-                    *host_storage, ngram_pol.window_bytes, ngram_pol.window_count);
+                    *host_storage);
                 reserve = checkedAdd(reserve,
                     ImmutableRowTable::physicalBytesForNativeExtent(ngramExtent(profile).nativeBytes(), concrete),
                     "GPU serving lower-tier host ngram reserve");
@@ -1537,8 +1554,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     native_table_bytes=ImmutableRowTable::physicalBytesForNativeExtent(
                         placement.cpuFixedHeadSourceRange().nativeBytes(),
                         ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM));
-                else native_table_bytes = native_ngram_lookup ? placement.extent().nativeBytes() :
-                    ImmutableRowTable::physicalBytesForNativeExtent(placement.extent().nativeBytes(), placement.storagePolicy());
+                else native_table_bytes = native_ngram_lookup ? placement.extent().nativeBytes() : placement.hostPlacement().homeBytes(
+                    ImmutableRowTable::physicalBytesForNativeExtent(placement.extent().nativeBytes(), placement.storagePolicy()));
             }
         }
         else if(gpu_adaptive && ownsNgramLookup(profile,cfg))
@@ -1852,7 +1869,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     cfg.captured_serving_graphs.sparse_query_program_count)
                 throw std::invalid_argument("Captured prefill program roster has invalid or overflowing native-owner quantity");
             const std::size_t prefill_executable_count = prefill_roster_count *
-                cfg.captured_serving_graphs.sparse_query_program_count;
+                cfg.captured_serving_graphs.sparse_query_program_count * (profile.deepseek_v41 ? kDeepSeekV41GraphsPerBucket : 1u);
             // A serving session captures one body for each number of requests and each size of a prompt piece. The
             // window holds all of them once more, which is as much as each body has.
             const auto serving_bodies = [&](auto count) -> std::size_t {
@@ -1896,6 +1913,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 // the resident-input definition, not the source executable.
                 arrival.add({CUDAArrivalOwnerRole::GenerationParent, programs, decode_sites});
             }
+            if (profile.deepseek_v41 && cfg.device.is_cuda())
+                arrival.add({CUDAArrivalOwnerRole::Prefill, prefill_executable_count, deepSeekV41ChunkLaunches(profile.deepseek_v41->layers)});
             CapturedGraphExecutableInventory exec_inventory{
                 .model_graph_identity_count = executable_count,
                 .model_graph_topology_variant_count = 1u,
@@ -2711,6 +2730,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
             else if (
                 cfg.device.is_cpu() && cfg.prefix_cache.enabled &&
+                !cfg.prefix_cache.slots && // Slots are a root of the arena.
                 has_prefix_main_state)
             {
                 /*
@@ -3429,7 +3449,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         : (cfg.associated_host_memory ? cfg.associated_host_memory->device : DeviceId::cpu());
                 const auto host_key = std::pair{cfg.world_rank, host_dev.toString()};
                 const auto concrete = ImmutableRowTableStoragePolicy::forStorage(
-                    *host_storage, ngram_pol.window_bytes, ngram_pol.window_count);
+                    *host_storage);
                 std::size_t ngram_host_bytes =
                     ImmutableRowTable::physicalBytesForNativeExtent(ngramExtent(profile).nativeBytes(), concrete);
                 if (!cfg.ngram_execution_policy)
@@ -3593,8 +3613,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         deepseek4::SharedArithmetic::HopperFP8K128V2
                         ? CPUStoragePlacement::local().physicalBytes<std::uint16_t>(
                             deepseek4::SharedFP8Geometry::packSourceAndScratchBytes() / sizeof(std::uint16_t))
-                        : 0u,
-                    "shared FP8 cold host scratch"));
+                        : profile.deepseek_v41
+                            ? deepSeekV41HostWeightCopyBytes(profile, cfg.device, cfg.shard_index, cfg.total_shards, cfg.tensor_parallel_assignment)
+                            : 0u,
+                    "cold host copies of dense weights"));
             host_builder.add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_host_bytes);
             if (cfg.rank_ordered_resources)
                 host_builder.add(PhysicalMemoryOwner::LocalCollective, cfg.rank_ordered_resources->hostBytes());
@@ -4143,7 +4165,7 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
         if(!inserted && *prior->second!=*placement)
             throw std::invalid_argument("One shared host provider cannot deduplicate conflicting resolved layouts/requests/live envelopes");
         if(placement->isHostAdaptive() && immutableRowTableMaximumLiveIds(ngramActivationRows(profile,cfg),cfg.batch_size,
-            profile.flash_next->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0)>
+            ngramRowsPerToken(profile),cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0)>
                 placement->hostAdaptiveMaximumLiveRows())
             throw std::invalid_argument("Resolved adaptive provider is smaller than an actual consumer's live-ID envelope");
         if(placement->isGPUAdaptive())
@@ -4217,7 +4239,7 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
             if(*cfg.ngram_execution_policy!=policy || cfg.ngram_host_placement!=first.ngram_host_placement)
                 throw std::invalid_argument("Shared host adaptive consumers have conflicting policy/locality before admission");
             maximum=std::max(maximum,immutableRowTableMaximumLiveIds(ngramActivationRows(profile,cfg),cfg.batch_size,
-                profile.flash_next->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0));
+                ngramRowsPerToken(profile),cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0));
         }
         const std::vector<std::vector<DevicePlanConfig>> groups{configs};
         const auto input=immutableRowTablePlacementInput(profile,groups,host,first.ngram_host_placement);
@@ -4723,7 +4745,7 @@ std::optional<ImmutableRowTableAdmissionRequest> MemoryPlanner::immutableRowTabl
     {
         std::size_t maximum=0;
         for(const auto &c:consumers)
-            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,profile.flash_next->ple_heads,
+            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,ngramRowsPerToken(profile),
                 c.mtp_rows,c.retained_mtp_rows));
         for(const auto &group:groups)for(const auto &cfg:group)
             if(ownsNgramLookup(profile,cfg) && cfg.ngram_host_placement!=host_placement)
@@ -4772,7 +4794,7 @@ std::optional<ImmutableRowTableAdmissionRequest> MemoryPlanner::immutableRowTabl
     const auto fixed=planGroups(profile,consumer_groups);
     for(const auto &group:fixed)for(const auto &bom:group.physicalPlan().resources())required.add(bom);
     auto provision=std::shared_ptr<const ImmutableRowTableExecutionProvision>(new ImmutableRowTableExecutionProvision(
-        requested,*profile.flash_next,host_placement,std::move(consumers),execution.build(),required.build()));
+        requested,*immutableRowTableDescription(profile),profile.flash_next,host_placement,std::move(consumers),execution.build(),required.build()));
     if(requested.isFixedHeadSharded())provision->require(requested,input,provision->requiredBase());
     // Execution is already in the frozen base; only the original bulk table
     // and genuinely incremental resident upload remain lowest priority.
@@ -4802,7 +4824,7 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     PhysicalMemoryPlan execution,PhysicalMemoryPlan required_base,const NativeOrderingEventBudgetProjection& ordering,
     const std::shared_ptr<const RetainedHostServiceDeclarations>& originalServices)
 {
-    if(!profile.flash_next || ngramExtent(profile)!=input.extent() || consumers.empty())
+    if(!immutableRowTableDescription(profile) || ngramExtent(profile)!=input.extent() || consumers.empty())
         throw std::invalid_argument("Remote ngram provision requires the receiver's exact original source metadata");
     PhysicalMemoryPlanBuilder independently_derived;
     std::set<std::tuple<int, std::string>> executionWorkers;
@@ -4892,7 +4914,7 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     {
         std::size_t maximum=0;
         for(const auto &c:consumers)
-            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,profile.flash_next->ple_heads,
+            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,ngramRowsPerToken(profile),
                 c.mtp_rows,c.retained_mtp_rows));
         PhysicalMemoryPlan mandatory;
         if(requested.isGPUAdaptive()){
@@ -4926,7 +4948,7 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     if(required_base.requiredFootprintMismatch(mandatory_floor.build()))
         throw std::invalid_argument("Remote ngram provision fixed base omits common activation plus mandatory execution");
     auto result=std::shared_ptr<const ImmutableRowTableExecutionProvision>(new ImmutableRowTableExecutionProvision(
-        requested,*profile.flash_next,input.hostPlacement(),std::move(consumers),std::move(execution),std::move(required_base)));
+        requested,*immutableRowTableDescription(profile),profile.flash_next,input.hostPlacement(),std::move(consumers),std::move(execution),std::move(required_base)));
     result->require(requested,input,result->requiredBase());return result;
 }
 

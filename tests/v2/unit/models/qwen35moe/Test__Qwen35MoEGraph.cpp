@@ -7046,6 +7046,31 @@ std::shared_ptr<MoERoutedExpertPlacementPlan> preparedJointParticipantPlan(bool 
     return plan;
 }
 }
+/** @test One expert per layer leaves the second CPU of its tier without any; only that CPU may have no prepared record. */
+TEST(Test__Qwen35MoEGraph, AnExpertEndpointWithoutExpertsNeedsNoPreparedWeights)
+{
+    auto plan = makeROCmPhaseSplitApportionedOverlayPlan("continuation");
+    plan->routed_tiers.front().fallback = false;
+    plan->routed_tiers.front().max_experts_per_layer = 4;
+    plan->routed_tiers.front().resolved_live_experts_per_layer = {3, 3};
+    plan->domains.push_back(expertDomain("memory", ExecutionDomainScope::GLOBAL, CollectiveBackendType::MPI,
+        RoutedExpertComputePolicy::Apportioned, {GlobalDeviceAddress::cpu(0), GlobalDeviceAddress::cpu(1)}, {0, 1}));
+    plan->routed_tiers.push_back({.name = "memory", .domain = "memory", .priority = 10, .max_experts_per_layer = 4, .memory_budget_bytes = 4096, .fallback = true,
+        .resolved_live_experts_per_layer = {1, 1}});
+    plan->placements = {{.layer = 0, .routed_expert_tier = {0, 0, 0, 1}}, {.layer = 1, .routed_expert_tier = {0, 0, 1, 0}}};
+    const auto owners = MoEExpertOwnerMap::build(*plan);
+    EXPECT_FALSE(overlayDeviceNeedsNoPreparedWeights(*plan, owners, 0, DeviceId::cpu()));
+    EXPECT_TRUE(overlayDeviceNeedsNoPreparedWeights(*plan, owners, 1, DeviceId::cpu()));
+    EXPECT_FALSE(overlayDeviceNeedsNoPreparedWeights(*plan, owners, 2, DeviceId::cpu())) << "not a member";
+    // Cards of the dense layers need their records whatever experts they hold.
+    plan->routed_tiers.front().resolved_live_experts_per_layer = {0, 0};
+    plan->routed_tiers.back().resolved_live_experts_per_layer = {4, 4};
+    plan->placements = {{.layer = 0, .routed_expert_tier = {1, 1, 1, 1}}, {.layer = 1, .routed_expert_tier = {1, 1, 1, 1}}};
+    const auto all_on_cpus = MoEExpertOwnerMap::build(*plan);
+    for (int gpu = 0; gpu < 4; ++gpu) EXPECT_FALSE(overlayDeviceNeedsNoPreparedWeights(*plan, all_on_cpus, 0, DeviceId::rocm(gpu)));
+    EXPECT_FALSE(overlayDeviceNeedsNoPreparedWeights(*plan, all_on_cpus, 1, DeviceId::cpu()));
+}
+
 /** @test Prepared-record membership never constructs a whole-owner map for original joint CPU fragments. */
 TEST(Test__Qwen35MoEGraph, PreparedJointParticipantProjectionDoesNotMintOwners)
 {

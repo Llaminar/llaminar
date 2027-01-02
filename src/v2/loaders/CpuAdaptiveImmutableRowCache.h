@@ -74,7 +74,7 @@ public:
     std::size_t cacheMetadataBytes()const noexcept{return slots_?payload_offset_:0;}
     /** @return Original admitted cache payload storage including terminal page alignment, not communication extent. */
     std::size_t cachePayloadStorageBytes()const noexcept{return storage_bytes_-cacheMetadataBytes();}
-    /** @return Exact original source service bytes from its unchanged RAM or bounded-mmap factory. */
+    /** @return Exact original source service bytes from its unchanged RAM or file mode. */
     std::size_t sourceBytes() const noexcept { return source_bytes_; }
     /** @return Actual original backing storage; full RAM is not a bounded cache alias. */
     ImmutableRowStorage sourceStorage() const noexcept { return source_policy_.storage(); }
@@ -106,14 +106,13 @@ private:
     std::size_t storage_bytes_=0,source_bytes_=0,execution_bytes_=0;
 };
 /**
- * @brief Actual host cache work; source-window counters cover completed source rows only.
- * A throwing source gather may have additional partial mapping work available
- * from sourceStats(); zero successful-row work never proves zero failed I/O.
+ * @brief Actual host cache work; the source counters cover completed source rows only.
+ * Zero successful-row work never proves that a failed gather read nothing.
  */
 struct CpuImmutableRowCacheStats final {
     std::uint64_t completed_batches=0,completed_rows=0,completed_bytes=0,failures=0;
     std::uint64_t ram_rows=0,source_rows=0,duplicate_rows=0,admissions=0,evictions=0,admission_rejections=0;
-    std::uint64_t all_pinned_responses=0,source_window_hits=0,source_window_misses=0,source_window_evictions=0;
+    std::uint64_t all_pinned_responses=0,source_ready_rows=0,source_waited_rows=0;
     std::size_t resident_rows=0,pinned_rows=0;
     std::uint64_t invalidations=0; ///< Successful removal of a RAM row from new subordinate reads.
 };
@@ -121,7 +120,7 @@ struct CpuImmutableRowCacheStats final {
 struct CpuImmutableRowGatherObservation final {
     std::uint64_t rows=0,bytes=0,ram_rows=0,source_rows=0,duplicate_rows=0,admissions=0,evictions=0;
     std::uint64_t admission_rejections=0,all_pinned_responses=0;
-    ImmutableRowGatherObservation windows;
+    ImmutableRowGatherObservation reads;
     std::uint64_t policy_ordinal=0; ///< Owner-minted successful gather order; neither demand-policy credit nor a GPU channel sequence.
     std::uint64_t invalidated_rows=0; ///< Exact per-call RAM detachments; never inferred GPU publications.
 };
@@ -201,7 +200,7 @@ public:
      * @param access Current demand preserves existing policy; lookup-only may retain
      * complete native bytes only in free backing. It never ages/touches demand
      * residents, credits frequency/protection, evicts, or invalidates a row.
-     * @return Actual copy/source/window work and serialized operation ordinal;
+     * @return Actual copy and source work and serialized operation ordinal;
      * lookup-only completion counts do not grant demand policy credit.
      * @throws std::exception For invalid purpose, subordinate access, invalid frame,
      * retirement or original source failure. Independent calls still cannot bypass a subordinate owner.

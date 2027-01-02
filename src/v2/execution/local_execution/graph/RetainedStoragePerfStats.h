@@ -20,13 +20,13 @@ namespace detail {
  * @brief Validate exact host backing work before freshness/collector publication.
  * @param mode Original concrete source implementation.
  * @param counters Already completed CPU-owned interval/call counters.
- * @throws std::invalid_argument For mapping work on RAM or redundant full-RAM cache work.
+ * @throws std::invalid_argument For file reads in a RAM mode or redundant full-RAM cache work.
  */
 inline void requireRetainedStorageModeWork(HostImmutableRowMode mode,const RetainedStorageCounters& counters){
     (void)hostImmutableRowModeName(mode);
     if((mode==HostImmutableRowMode::WholeRAM || mode==HostImmutableRowMode::AdaptiveFullRAM) &&
-       (counters.windowHits || counters.windowMisses || counters.windowEvictions))
-        throw std::invalid_argument("RAM lookup evidence cannot claim mapping-window work");
+       (counters.readyRows || counters.waitedRows))
+        throw std::invalid_argument("RAM lookup evidence cannot claim rows read from a file");
     if(mode==HostImmutableRowMode::AdaptiveFullRAM && (counters.ramRows || counters.cacheAdmissions ||
        counters.cacheEvictions || counters.cacheAdmissionRejections || counters.allPinnedResponses))
         throw std::invalid_argument("Full-RAM source cannot claim redundant bounded-cache work");
@@ -65,7 +65,7 @@ inline void recordCPUImmutableLookup(HostImmutableRowMode mode,DeviceId device,
     const auto record=[&](const char *name,std::uint64_t value)
     {PerfStatsCollector::addCounter("immutable_lookup",name,static_cast<double>(value),"lookup_completion",device.toString(),tags);};
     record("requests",1);record("ids",ids);record("native_bytes",nativeBytes);record("failures",outcome==RetainedStorageCPUOutcome::Failed?1:0);
-    record("window_hits",observed.windowHits);record("window_misses",observed.windowMisses);record("window_evictions",observed.windowEvictions);
+    record("ready_rows",observed.readyRows);record("waited_rows",observed.waitedRows);
     if(hostImmutableRowModeIsAdaptive(mode))
     {
     record("adaptive_batches",observed.adaptiveBatches);record("ram_rows",observed.ramRows);record("source_rows",observed.sourceRows);
@@ -110,8 +110,7 @@ public:
         record("id_bytes",c.idBytes);record("native_bytes",c.nativeBytes);
         record("metadata_bytes",c.metadataBytes);record("acknowledgement_bytes",c.acknowledgementBytes);
         record("terminal_bytes",c.terminalBytes);record("failures",c.failures);
-        record("window_hits",c.windowHits);record("window_misses",c.windowMisses);
-        record("window_evictions",c.windowEvictions);
+        record("ready_rows",c.readyRows);record("waited_rows",c.waitedRows);
         if(hostImmutableRowModeIsAdaptive(observation.mode))
         {
         record("adaptive_batches",c.adaptiveBatches);record("ram_rows",c.ramRows);record("source_rows",c.sourceRows);

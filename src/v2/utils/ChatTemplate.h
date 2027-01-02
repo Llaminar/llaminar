@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include "RenderedPrompt.h"
+
 #include <string>
 #include <vector>
 #include <memory>
@@ -53,9 +55,14 @@ namespace llaminar2
          * @ref content holds the parts joined by "\n" (vLLM's string content
          * format) for Jinja templates. Native encoders that consume the OpenAI
          * part list (DeepSeek-V4 joins parts with a blank line) read this
-         * field instead. Empty for plain-string content.
+         * field instead. A tool result keeps its parts too, for DeepSeek-V4.1;
+         * the others read its joined content. Empty for plain-string content.
          */
         std::vector<std::string> content_parts;
+
+        /// Places in @ref content and @ref reasoning_content where the model wrote the tool-tag token of DeepSeek-V4.1. Only an
+        /// answer that the server returns to the model for repair has them; the spelling in a client's text is no token.
+        std::vector<std::size_t> content_tool_tags, reasoning_tool_tags;
 
         ChatMessage() = default;
         ChatMessage(const std::string &r, const std::string &c)
@@ -92,6 +99,7 @@ namespace llaminar2
         ZEPHYR,     ///< Zephyr: <|role|>\ncontent<|endoftext|>
         VICUNA,     ///< Vicuna: USER: content\nASSISTANT:
         COMMAND_R,  ///< Command-R: <|START_OF_TURN_TOKEN|><|USER_TOKEN|>content
+        DEEPSEEK_V41, ///< DeepSeek-V4.1 native encoder (DeepSeekV41ChatEncoding.h); never Jinja
         DEEPSEEK_V4, ///< DeepSeek-V4 native encoder (DeepSeekV4ChatEncoding.h); never Jinja
         UNKNOWN     ///< Unknown format - will use raw prompt
     };
@@ -103,7 +111,8 @@ namespace llaminar2
      * positional overload. @ref reasoning_effort is already validated by the
      * request parser; Jinja templates receive it verbatim as the
      * `reasoning_effort` variable, the DeepSeek-V4 encoder maps it exactly as
-     * the production vLLM tokenizer does.
+     * the production vLLM tokenizer does, and DeepSeek-V4.1 also takes a number
+     * from 1 to 100.
      */
     struct ChatEncodingOptions
     {
@@ -199,6 +208,12 @@ namespace llaminar2
         std::string apply(const std::vector<ChatMessage> &messages, const ChatEncodingOptions &options) const;
 
         /**
+         * @brief Like apply(), with the places of the control tokens when the format knows them.
+         * @details DEEPSEEK_V41 lists them, so a tokenizer does not take their spelling in a user text or a tool result for the token.
+         */
+        RenderedPrompt render(const std::vector<ChatMessage> &messages, const ChatEncodingOptions &options) const;
+
+        /**
          * @brief Get the detected template type
          */
         ChatTemplateType type() const { return type_; }
@@ -269,6 +284,13 @@ namespace llaminar2
          */
         std::string renderDeepSeekV4(const std::vector<ChatMessage> &messages,
                                      const ChatEncodingOptions &options) const;
+
+        /**
+         * @brief Render through the native DeepSeek-V4.1 encoder.
+         * @throws std::invalid_argument On input the official encoder rejects.
+         */
+        RenderedPrompt renderDeepSeekV41(const std::vector<ChatMessage> &messages,
+                                         const ChatEncodingOptions &options) const;
 
         /**
          * @brief Render through the native Mistral V15 (InstructTokenizerV15) encoder.

@@ -64,6 +64,8 @@
 #include "../local_execution/engine/PrefillBucketUtils.h"
 #include "../local_execution/orchestrators/RankOrchestrator.h"
 #include "../moe/MoEExpertOverlayAuthorityPlan.h"
+#include "../../backends/HostMemoryCapacity.h"
+#include "../../planning/PhysicalMemoryCapacityExhausted.h"
 #include "../moe/MoEExpertOwnerMap.h"
 #include "../moe/MoEOverlayParticipantResidency.h"
 #include "../moe/MoEOverlayParticipantMigration.h"

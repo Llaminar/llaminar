@@ -769,10 +769,14 @@ namespace llaminar2
                 << " devices=" << prepared_devices.size());
             return std::nullopt;
         }
+        const auto residency = moe_expert_overlay_residency_authority_ ? moe_expert_overlay_residency_authority_->snapshot() : nullptr;
         for (const DeviceId device : prepared_devices)
         {
             if (weight_manager->preparedRecordCountForDevice(device) == 0u)
             {
+                if (residency && residency->valid() && residency->placement_plan &&
+                    overlayDeviceNeedsNoPreparedWeights(*residency->placement_plan, residency->originalOwnerMap(), plan_.rank, device))
+                    continue;
                 LOG_DEBUG(
                     "[ModelContextReuseContract] unavailable: no prepared "
                     "records for "
@@ -2920,6 +2924,14 @@ namespace llaminar2
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
             *runner_, *pooled_slots_, servingMTPBinding());
         return openServingSession(*serving_rows_adapter_, capacity, std::move(decision_storage));
+    }
+
+    bool OrchestrationRunner::servesFirstTokenAlone() const
+    {
+        // For a model that always holds one request. It has no drafts, which a window of one token would leave unverified, and no moving experts,
+        // whose maintenance follows the windows. A CPU returns every token by itself anyway.
+        const auto caps = modelCapabilitiesOf(architecture());
+        return serving_session_ && primaryDeviceId().is_gpu() && !caps.several_requests && !caps.learned_mtp && !caps.moving_routed_experts;
     }
 
     bool OrchestrationRunner::openServingSession(IServingRowExecutor &rows, int capacity,

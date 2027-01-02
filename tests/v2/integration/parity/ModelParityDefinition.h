@@ -108,15 +108,13 @@ namespace llaminar2::test::parity
                 "_A"+std::to_string(g.gpu_policy.aging_accesses)+"_P"+std::to_string(g.gpu_policy.protected_numerator)+
                 "of"+std::to_string(g.gpu_policy.protected_denominator)+"_H"+std::to_string(h.maximum_cache_rows)+
                 "_B"+std::to_string(h.cache_physical_byte_limit)+"_A"+std::to_string(h.policy.aging_accesses)+
-                "_P"+std::to_string(h.policy.protected_numerator)+"of"+std::to_string(h.policy.protected_denominator)+
-                "_W"+std::to_string(policy.window_bytes)+"_N"+std::to_string(policy.window_count)+"_";
+                "_P"+std::to_string(h.policy.protected_numerator)+"of"+std::to_string(h.policy.protected_denominator)+"_";
         }
         if(!policy.isHostAdaptive())return prefix;
         const auto &a=policy.host_adaptive;
         return prefix+"C"+std::to_string(a.maximum_cache_rows)+"_B"+std::to_string(a.cache_physical_byte_limit)+
             "_A"+std::to_string(a.policy.aging_accesses)+"_P"+std::to_string(a.policy.protected_numerator)+
-            "of"+std::to_string(a.policy.protected_denominator)+"_W"+std::to_string(policy.window_bytes)+
-            "_N"+std::to_string(policy.window_count)+"_";
+            "of"+std::to_string(a.policy.protected_denominator)+"_";
     }
 
     /** Deepest fixed/adaptive MTP draft policy in the canonical matrix. */

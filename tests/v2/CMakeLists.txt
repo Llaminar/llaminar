@@ -11260,9 +11260,22 @@ add_v2_test(V2_Integration_MoEControllerMovementNativeTransport
     MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30)
 
 # Test: ChatTemplate (chat template detection and formatting)
-add_executable(v2_test_chat_template unit/utils/Test__ChatTemplate.cpp)
+set(DSV41_TEST_TEMPLATE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV41ChatTemplate.generated.h")
+add_custom_command(OUTPUT "${DSV41_TEST_TEMPLATE_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DJINJA_INPUT=${CMAKE_CURRENT_SOURCE_DIR}/unit/models/fixtures/deepseek41_chat_template.jinja
+        -DHEADER_OUTPUT=${DSV41_TEST_TEMPLATE_HEADER}
+        -DNAMESPACE=llaminar2::test::deepseek41
+        -DSYMBOL=kGGUFChatTemplate
+        -DSOURCE_URL=https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF
+        -DLICENSE=MIT
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    DEPENDS unit/models/fixtures/deepseek41_chat_template.jinja
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    VERBATIM)
+add_executable(v2_test_chat_template unit/utils/Test__ChatTemplate.cpp "${DSV41_TEST_TEMPLATE_HEADER}")
 target_include_directories(v2_test_chat_template PRIVATE
-    "${CMAKE_BINARY_DIR}/generated/jinja_templates"
+    "${CMAKE_BINARY_DIR}/generated/jinja_templates" "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
 )
 target_link_libraries(v2_test_chat_template 
     llaminar2_core 
@@ -11362,6 +11375,48 @@ add_v2_test(V2_Integration_DeepSeekV4ChatProtocol
     LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV4;ChatTemplate;ToolCalling;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ChatProtocol)
+# The same for DeepSeek-V4.1, whose authority is the encoding.py of the model repository.
+set(DSV41_CHAT_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV41ChatGolden.generated.h")
+add_custom_command(OUTPUT "${DSV41_CHAT_GOLDEN_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DJINJA_INPUT=${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/fixtures/deepseek_v41_chat_encoding_golden.json
+        -DHEADER_OUTPUT=${DSV41_CHAT_GOLDEN_HEADER}
+        -DNAMESPACE=llaminar2::test::dsv41
+        -DSYMBOL=kChatEncodingGolden
+        -DSOURCE_URL=scripts/deepseek41/make_chat_encoding_golden.py
+        -DLICENSE=MIT
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    DEPENDS unit/utils/fixtures/deepseek_v41_chat_encoding_golden.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    VERBATIM)
+add_executable(v2_test_deepseek41_chat_encoding unit/utils/Test__DeepSeekV41ChatEncoding.cpp "${DSV41_CHAT_GOLDEN_HEADER}")
+target_include_directories(v2_test_deepseek41_chat_encoding PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+target_link_libraries(v2_test_deepseek41_chat_encoding llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41ChatEncoding
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_chat_encoding>
+    LABELS "V2;Unit;DeepSeekV41;ChatTemplate;ToolCalling;TextProcessing"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_DeepSeekV41ChatProtocol
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_chat_encoding>
+    LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV41;ChatTemplate;ToolCalling;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41ChatProtocol)
+add_executable(v2_test_deepseek41_chat_server unit/app/modes/Test__DeepSeekV41ChatServer.cpp "${DSV41_CHAT_GOLDEN_HEADER}")
+target_include_directories(v2_test_deepseek41_chat_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+    "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+target_link_libraries(v2_test_deepseek41_chat_server llaminar2_core GTest::gtest GTest::gtest_main GTest::gmock)
+add_v2_test(V2_Unit_DeepSeekV41ChatServer
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_chat_server>
+    LABELS "V2;Unit;DeepSeekV41;Server;ChatCompletion;ToolCalling"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_DeepSeekV41ChatServer
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_chat_server>
+    LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV41;Reasoning;ToolCalling;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41ChatServer)
 add_v2_test(V2_Integration_DeepSeekV4ToolSectionInsideReasoning
     COMMAND $<TARGET_FILE:v2_test_chat_completion_handler>
         --gtest_filter=Test__ChatCompletionHandler.DeepSeekV4ToolSectionInsideReasoningIsExecutable
@@ -11454,6 +11509,340 @@ target_include_directories(v2_test_deepseek4_image_preprocess PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
     ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
 target_link_libraries(v2_test_deepseek4_image_preprocess llaminar2_core GTest::gtest GTest::gtest_main)
+# DeepSeek-V4.1 images: grids, pixels, spans, limits and prefix keys against the official preprocessing.
+set(DSV41_IMAGE_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV41ImageGolden.generated.h")
+add_custom_command(OUTPUT "${DSV41_IMAGE_GOLDEN_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DJINJA_INPUT=${CMAKE_CURRENT_SOURCE_DIR}/unit/models/deepseek41/fixtures/deepseek_v41_image_golden.json
+        -DHEADER_OUTPUT=${DSV41_IMAGE_GOLDEN_HEADER}
+        -DNAMESPACE=llaminar2::test::dsv41
+        -DSYMBOL=kImageGolden
+        -DSOURCE_URL=scripts/deepseek41/make_image_golden.py
+        -DLICENSE=MIT
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    DEPENDS unit/models/deepseek41/fixtures/deepseek_v41_image_golden.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    VERBATIM)
+add_executable(v2_test_deepseek41_prompt_images unit/models/deepseek41/Test__DeepSeekV41PromptImages.cpp "${DSV41_IMAGE_GOLDEN_HEADER}")
+target_include_directories(v2_test_deepseek41_prompt_images PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+target_link_libraries(v2_test_deepseek41_prompt_images llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41PromptImages
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_prompt_images>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Vision;Multimodal"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+# DeepSeek-V4.1: directory contract, stored records and Engram hash against the Python reference.
+add_executable(v2_test_deepseek41_config unit/models/deepseek41/Test__DeepSeekV41Config.cpp)
+target_link_libraries(v2_test_deepseek41_config llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41Config
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_config>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_model_contract unit/models/deepseek41/Test__DeepSeekV41ModelContract.cpp)
+target_link_libraries(v2_test_deepseek41_model_contract llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41ModelContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_model_contract>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Contract"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_buffer_layout unit/models/deepseek41/Test__DeepSeekV41BufferLayout.cpp)
+target_link_libraries(v2_test_deepseek41_buffer_layout llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41BufferLayout
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_buffer_layout>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Planning"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_immutable_row_file_reader unit/loaders/Test__ImmutableRowFileReader.cpp)
+target_link_libraries(v2_test_immutable_row_file_reader llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_ImmutableRowFileReader
+    COMMAND $<TARGET_FILE:v2_test_immutable_row_file_reader>
+    LABELS "V2;Unit;DeviceFree;Loaders;Ngram"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_engram_lookup unit/models/deepseek41/Test__DeepSeekV41EngramLookup.cpp)
+target_link_libraries(v2_test_deepseek41_engram_lookup llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41EngramLookup
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_engram_lookup>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_auxiliary_state unit/models/deepseek41/Test__DeepSeekV41AuxiliaryState.cpp)
+target_link_libraries(v2_test_deepseek41_auxiliary_state llaminar2_core GTest::gtest GTest::gtest_main MPI::MPI_CXX)
+add_v2_test(V2_Unit_DeepSeekV41AuxiliaryState
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_auxiliary_state>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;KVCache"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_stage_contracts unit/models/deepseek41/Test__DeepSeekV41StageContracts.cpp)
+target_include_directories(v2_test_deepseek41_stage_contracts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_deepseek41_stage_contracts llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41StageContracts
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_stage_contracts>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Contract"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_engram_planning unit/models/deepseek41/Test__DeepSeekV41EngramPlanning.cpp)
+target_include_directories(v2_test_deepseek41_engram_planning PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_deepseek41_engram_planning llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41EngramPlanning
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_engram_planning>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Planning;PhysicalMemoryAuthority"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_deepseek41_grid_admission unit/models/deepseek41/Test__DeepSeekV41GridAdmission.cpp)
+target_link_libraries(v2_test_deepseek41_grid_admission llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41GridAdmission
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_grid_admission>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Contract"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+# A complete tiny decoder over the production CPU primitives: reference logits, and identical bytes for any
+# chunking, for decode, for the bounded prefill suffix and for any thread count.
+add_executable(v2_test_deepseek41_cpu_kernels unit/models/deepseek41/Test__DeepSeekV41CPUKernels.cpp)
+target_link_libraries(v2_test_deepseek41_cpu_kernels llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41CPUKernels
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_cpu_kernels>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Numerics"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_v2_test(V2_Integration_DeepSeekV41CPUKernels
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_cpu_kernels>
+    LABELS "V2;Integration;ProductionTestPreflight;DeepSeekV41;DeviceFree;Numerics;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+if(TEST V2_Integration_DeepSeekV41CPUKernels)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV41CPUKernels)
+endif()
+# The same tiny model as a file, through the production loader, planner, runner and executor.
+set(DSV41_TINY_MODEL "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/deepseek41-tiny")
+set(DSV41_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/deepseek41")
+function(add_dsv41_tiny_model suffix)
+    add_custom_command(OUTPUT "${DSV41_TINY_MODEL}${suffix}.gguf"
+        COMMAND ${Python3_EXECUTABLE} -B ${DSV41_SCRIPTS}/write_tiny_model_gguf.py "${DSV41_TINY_MODEL}${suffix}.gguf" ${ARGN}
+        DEPENDS ${DSV41_SCRIPTS}/write_tiny_model_gguf.py ${DSV41_SCRIPTS}/tiny_model.py VERBATIM)
+endfunction()
+add_dsv41_tiny_model("")
+add_dsv41_tiny_model("-bf16" --dense bf16 --experts mxfp4)
+add_dsv41_tiny_model("-q8_0" --dense q8_0 --experts mxfp4)
+add_dsv41_tiny_model("-clamped" --dense q8_0 --experts mxfp4 --swiglu-limit 0.5 --output-b bf16)
+add_executable(v2_integration_deepseek41_engine
+    integration/models/deepseek41/Test__DeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp
+    "${DSV41_TINY_MODEL}.gguf" "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
+target_include_directories(v2_integration_deepseek41_engine PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(v2_integration_deepseek41_engine PRIVATE
+    DEEPSEEK41_TINY_MODEL="${DSV41_TINY_MODEL}.gguf" DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf"
+    DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf")
+target_link_libraries(v2_integration_deepseek41_engine llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+add_v2_test(V2_Integration_DeepSeekV41Engine
+    COMMAND $<TARGET_FILE:v2_integration_deepseek41_engine>
+    LABELS "V2;Integration;ProductionTestPreflight;DeepSeekV41;DeviceFree;CPU;Numerics;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+add_executable(v2_integration_deepseek41_row_independence
+    integration/models/deepseek41/Test__DeepSeekV41RowIndependence.cpp integration/mpi_gtest_main.cpp)
+target_include_directories(v2_integration_deepseek41_row_independence PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_integration_deepseek41_row_independence llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+add_v2_test(V2_Integration_DeepSeekV41RowIndependence
+    COMMAND $<TARGET_FILE:v2_integration_deepseek41_row_independence>
+    LABELS "V2;Integration;ProductionTestPreflight;DeepSeekV41;DeviceFree;CPU;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+foreach(test V2_Integration_DeepSeekV41Engine V2_Integration_DeepSeekV41RowIndependence)
+    if(TEST ${test})
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${test})
+    endif()
+endforeach()
+
+if(HAVE_CUDA)
+    # The grids of one layer, replayed stage by stage against the CPU primitives and FP64.
+    add_executable(v2_integration_cuda_deepseek41_grids
+        integration/kernels/deepseek41/Test__CUDADeepSeekV41Grids.cpp
+        integration/kernels/deepseek41/Test__CUDADeepSeekV41Chunks.cpp
+        integration/kernels/deepseek41/CUDADeepSeekV41RecordReplay.cu)
+    if(TARGET v2_integration_cuda_deepseek41_grids) # A Release tree has only the selected test targets.
+        set_target_properties(v2_integration_cuda_deepseek41_grids PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON)
+    endif()
+    target_include_directories(v2_integration_cuda_deepseek41_grids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(v2_integration_cuda_deepseek41_grids PRIVATE llaminar2_core v2_test_utils CUDA::cudart GTest::gtest_main)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41Grids
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids> --gtest_filter=-*Chunks*:*ExpertPackets*
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV41;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Grids)
+    # Chunks of rows against the same rows one by one.
+    foreach(case "Tiny;CUDADeepSeekV41Chunks.*" "ExpertPackets;CUDADeepSeekV41ExpertPackets.*" "R63;*/R1:*/R2:*/R63" "R512;*/R512" "R513;*/R513" "R2048Pre;*PreGrids/R2048" "R2048Post;*PostGrids/R2048")
+        list(GET case 0 name)
+        list(GET case 1 filter)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV41Chunks_${name}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids> --gtest_filter=${filter}
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV41;ByteExact;Replay;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Chunks_${name})
+    endforeach()
+    # Two grids that must stop with a trap, each in a process of its own.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41ExpertPacketsStop
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_grids> --gtest_filter=CUDADeepSeekV41ExpertPacketsDeathTest.*
+        LABELS "V2;Integration;CUDA;DeepSeekV41;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    # The same tiny model as above through the engine on one card.
+    add_executable(v2_integration_cuda_deepseek41_engine
+        integration/models/deepseek41/Test__CUDADeepSeekV41Engine.cpp integration/mpi_gtest_main.cpp
+        "${DSV41_TINY_MODEL}.gguf" "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf")
+    target_include_directories(v2_integration_cuda_deepseek41_engine PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(v2_integration_cuda_deepseek41_engine PRIVATE DEEPSEEK41_TINY_MODEL="${DSV41_TINY_MODEL}.gguf"
+        DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf" DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf")
+    target_link_libraries(v2_integration_cuda_deepseek41_engine llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    # Runs by hand on a slice of the released weights; it is no CTest test, because no shared host has the slice.
+    add_executable(v2_integration_cuda_deepseek41_slice
+        integration/models/deepseek41/Test__CUDADeepSeekV41Slice.cpp integration/mpi_gtest_main.cpp)
+    target_include_directories(v2_integration_cuda_deepseek41_slice PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+    target_link_libraries(v2_integration_cuda_deepseek41_slice llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    foreach(case
+            "Refusal;CUDADeepSeekV41Engine.UnsupportedParticipantsAreRefused"
+            "Formats;CUDADeepSeekV41Engine.UnsupportedFilesAreRefused"
+            "Census;CUDADeepSeekV41Engine.CapturedGraphsHoldTwoGridsPerLayer"
+            "ConversationsBF16;Models/CUDADeepSeekV41Conversations.*/BF16" "ConversationsQ8;Models/CUDADeepSeekV41Conversations.*/Q8_0"
+            "StagesBF16C1;Models/*EveryRowMatchesTheCPUEngine/BF16_C1" "StagesBF16C8;Models/*EveryRowMatchesTheCPUEngine/BF16_C8"
+            "StagesBF16C64;Models/*EveryRowMatchesTheCPUEngine/BF16_C64" "StagesQ8C1;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C1"
+            "StagesQ8C8;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C8" "StagesQ8C64;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C64"
+            "StagesBF16Decode;Models/*EveryRowMatchesTheCPUEngine/BF16_Decode" "StagesQ8Decode;Models/*EveryRowMatchesTheCPUEngine/Q8_0_Decode"
+            "BytesBF16C1;Models/*FullRecompute/BF16_C1" "BytesBF16C2;Models/*FullRecompute/BF16_C2" "BytesBF16C3;Models/*FullRecompute/BF16_C3"
+            "BytesBF16C7;Models/*FullRecompute/BF16_C7" "BytesBF16C32;Models/*FullRecompute/BF16_C32" "BytesBF16C64;Models/*FullRecompute/BF16_C64"
+            "BytesQ8C1;Models/*FullRecompute/Q8_0_C1" "BytesQ8C2;Models/*FullRecompute/Q8_0_C2" "BytesQ8C3;Models/*FullRecompute/Q8_0_C3"
+            "BytesQ8C7;Models/*FullRecompute/Q8_0_C7" "BytesQ8C32;Models/*FullRecompute/Q8_0_C32" "BytesQ8C64;Models/*FullRecompute/Q8_0_C64")
+        list(GET case 0 name)
+        list(GET case 1 filter)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV41Engine_${name}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_engine> --gtest_filter=${filter}
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV41;GraphCapture;Replay;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41Engine_${name})
+    endforeach()
+    # Its experts on cards and CPUs. The first placement of a number of cards writes the logits that the others must
+    # repeat. The preflight set admits no test that needs another one, so these belong to the ordinary CUDA set.
+    add_executable(v2_integration_cuda_deepseek41_placements
+        integration/models/deepseek41/Test__CUDADeepSeekV41Placements.cpp integration/mpi_gtest_main.cpp
+        "${DSV41_TINY_MODEL}-bf16.gguf" "${DSV41_TINY_MODEL}-q8_0.gguf" "${DSV41_TINY_MODEL}-clamped.gguf")
+    target_include_directories(v2_integration_cuda_deepseek41_placements PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(v2_integration_cuda_deepseek41_placements PRIVATE DEEPSEEK41_PLACEMENT_LOGITS="${CMAKE_CURRENT_BINARY_DIR}/deepseek41-placement-logits"
+        DEEPSEEK41_TINY_MODEL_BF16="${DSV41_TINY_MODEL}-bf16.gguf" DEEPSEEK41_TINY_MODEL_Q8_0="${DSV41_TINY_MODEL}-q8_0.gguf"
+        DEEPSEEK41_TINY_MODEL_CLAMPED="${DSV41_TINY_MODEL}-clamped.gguf")
+    target_link_libraries(v2_integration_cuda_deepseek41_placements llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41RankWithoutExperts
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=CUDADeepSeekV41RankWithoutExperts.*
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;CPU;DeepSeekV41;ExpertOverlay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 2 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41RankWithoutExperts)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41PlacementGraphs
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=CUDADeepSeekV41PlacementGraphs.*
+        LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 2 NO_MODELS TIMEOUT 120)
+    if(TEST V2_Integration_CUDA_DeepSeekV41PlacementGraphs)
+        set_tests_properties(V2_Integration_CUDA_DeepSeekV41PlacementGraphs PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+    endif()
+    add_v2_test(V2_Integration_CUDA_DeepSeekV41GridRecords
+        COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=CUDADeepSeekV41GridRecords.*
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;CPU;DeepSeekV41;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV41GridRecords)
+    # Each route is counted once, and the exported counts place the experts of the next start.
+    foreach(case "OneCardHalfOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "TwoCards;2;1" "TwoCardsHalfOnTwoCPUs;2;2")
+        list(GET case 0 name)
+        list(GET case 1 cards)
+        list(GET case 2 ranks)
+        foreach(part "Counts;ExportsEveryRouteOnce" "Twice;StoppedRequestsAndRepeatedExportsCountOnce" "Prior;ItsPriorPlacesTheMostUsedExperts")
+            list(GET part 0 what)
+            list(GET part 1 filter)
+            set(test V2_Integration_CUDA_DeepSeekV41RouteObservation_${what}_${name})
+            if(what STREQUAL Prior AND name STREQUAL TwoCards)
+                continue() # Cards that hold every expert have nothing to choose.
+            endif()
+            add_v2_test(${test}
+                COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Tiny/CUDADeepSeekV41RouteObservation.${filter}/${name}
+                LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;ByteExact;Regression"
+                ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+                MPI_PROCS ${ranks} NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 180)
+            if(NOT TEST ${test})
+                continue()
+            endif()
+            if(cards GREATER 1)
+                set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+            endif()
+            if(what STREQUAL Counts)
+                set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED DeepSeekV41Logits${cards}BF16 FIXTURES_SETUP DeepSeekV41Prior${name})
+            elseif(what STREQUAL Prior)
+                set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED "DeepSeekV41Logits${cards}BF16;DeepSeekV41Prior${name}")
+            endif()
+        endforeach()
+    endforeach()
+    # Conversations continue from the slots of every card.
+    foreach(case "OneCardHalfOnCPU0;1;1" "OneCardHalfOnTwoCPUs;1;2" "TwoCards;2;1" "TwoCardsUnevenTwoCPUs;2;2")
+        list(GET case 0 name)
+        list(GET case 1 cards)
+        list(GET case 2 ranks)
+        set(test V2_Integration_CUDA_DeepSeekV41SavedConversations_${name})
+        add_v2_test(${test}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Tiny/CUDADeepSeekV41SavedConversations.*/${name}
+            LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;PrefixCache;ExpertOverlay;ByteExact;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS ${ranks} NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
+        if(TEST ${test})
+            set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED DeepSeekV41Logits${cards}BF16)
+            if(cards GREATER 1)
+                set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+            endif()
+        endif()
+    endforeach()
+    # The other rank fails or is killed in the middle of a request. Every rank then ends with an error, so the exit code says nothing.
+    foreach(how Failed Killed)
+        set(test V2_Integration_CUDA_DeepSeekV41StoppedRank_${how})
+        add_v2_test(${test}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Rank/CUDADeepSeekV41StoppedRank.EndsTheJob/${how}
+            LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 2 NO_MODELS TIMEOUT 120)
+        add_v2_test(${test}_Rows
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Rank/CUDADeepSeekV41StoppedRank.GaveNoWrongRow/${how}
+            LABELS "V2;Integration;CUDA;DeepSeekV41;ExpertOverlay;ByteExact;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+        if(TEST ${test})
+            set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1" FIXTURES_SETUP DeepSeekV41Stopped${how}
+                PASS_REGULAR_EXPRESSION "STOPPED the second rank" FAIL_REGULAR_EXPRESSION "NOT STOPPED")
+            set_tests_properties(${test}_Rows PROPERTIES FIXTURES_REQUIRED "DeepSeekV41Stopped${how};DeepSeekV41Logits2BF16")
+        endif()
+    endforeach()
+    foreach(encoding BF16 Q8_0 Clamped)
+        foreach(case "OneCard;1;1" "OneCardHalfOnCPU0;1;1" "OneCardFiveOnCPU0;1;1" "OneCardHalfOnCPU1;1;2" "OneCardHalfOnTwoCPUs;1;2" "OneCardFiveOnTwoCPUs;1;2"
+                     "OneCardOneOnTwoCPUs;1;2" "OneCardUnevenCPU0;1;1" "OneCardUnevenCPU1;1;2" "OneCardUnevenTwoCPUs;1;2" "TwoCards;2;1" "TwoCardsOtherOwners;2;1"
+                     "TwoCardsHalfOnCPU0;2;1" "TwoCardsHalfOnCPU1;2;2" "TwoCardsHalfOnTwoCPUs;2;2" "TwoCardsFiveOnTwoCPUs;2;2" "TwoCardsOneOnTwoCPUs;2;2"
+                     "TwoCardsOtherOwnersTwoCPUs;2;2" "TwoCardsUnevenTwoCPUs;2;2")
+            list(GET case 0 name)
+            list(GET case 1 cards)
+            list(GET case 2 ranks)
+            if(cards GREATER 1 AND encoding STREQUAL Q8_0 AND NOT name STREQUAL TwoCards)
+                continue() # Two cards would cut its blocks; TwoCards shows the refusal.
+            endif()
+            set(test V2_Integration_CUDA_DeepSeekV41Placement_${name}_${encoding})
+            add_v2_test(${test}
+                COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Tiny/*KeepsEveryByte/${name}${encoding}
+                LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;ExpertOverlay;ByteExact;Regression"
+                ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+                MPI_PROCS ${ranks} NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 180)
+            if(NOT TEST ${test})
+                continue()
+            endif()
+            if(cards GREATER 1)
+                set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+            endif()
+            if(name MATCHES "^(OneCard|TwoCards)$")
+                set_tests_properties(${test} PROPERTIES FIXTURES_SETUP DeepSeekV41Logits${cards}${encoding})
+            else()
+                set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED DeepSeekV41Logits${cards}${encoding})
+            endif()
+        endforeach()
+    endforeach()
+endif()
+
 add_v2_test(V2_Unit_DeepSeekV4ImagePreprocess
     COMMAND $<TARGET_FILE:v2_test_deepseek4_image_preprocess>
     LABELS "V2;Unit;DeepSeekV4;Vision;Multimodal"
@@ -18149,6 +18538,21 @@ foreach(participants IN ITEMS 2 4 8)
         MPI_PROCS ${participants} NO_MODELS TIMEOUT 30)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixCacheShutdownMPI_${participants})
 endforeach()
+
+# Test: conversations in the whole-sequence slots of a model
+add_executable(v2_test_prefix_slot_index unit/prefix_cache/Test__PrefixSlotIndex.cpp)
+target_link_libraries(v2_test_prefix_slot_index llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_PrefixSlotIndex
+    COMMAND $<TARGET_FILE:v2_test_prefix_slot_index>
+    LABELS "V2;Unit;PrefixCache;LRU;DeviceFree"
+    MPI_PROCS 1
+    NO_MODELS
+)
+add_v2_test(V2_Integration_PrefixSlotIndexReplay
+    COMMAND $<TARGET_FILE:v2_test_prefix_slot_index> --gtest_filter=PrefixSlotIndex.EqualRequestsLeaveEqualSlots:PrefixSlotIndex.OneOtherTokenIsAnotherConversation
+    LABELS "V2;Integration;ProductionTestPreflight;PrefixCache;DeviceFree;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixSlotIndexReplay)
 
 # Test: Prefix state cache LRU accounting
 add_executable(v2_test_prefix_state_cache_lru unit/prefix_cache/Test__PrefixStateCacheLRU.cpp)
@@ -33992,7 +34396,7 @@ add_v2_test(V2_Unit_MoERoutingStage
 )
 add_v2_test(V2_Integration_MoEOverlayHostRoutingWork
     COMMAND $<TARGET_FILE:v2_test_moe_routing_stage>
-            --gtest_filter=MoERoutingStageTest.CPUGrouped*Evidence*:MoERoutingStageTest.CPUOneRowRoutingEvidence*
+            --gtest_filter=MoERoutingStageTest.CPUGrouped*Evidence*:MoERoutingStageTest.CPURoutingEvidence*
     LABELS "V2;Integration;CPU;MoE;MTP;RoutingEvidence;Regression"
     MPI_PROCS 1 NO_MODELS
 )
@@ -37567,7 +37971,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Qwen35MTPAttention
 # Register before canonical preflight inventory closure after coherent rebuild.
 add_v2_test(V2_Integration_Qwen4ExpLookupWindowStatistics
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
-        --gtest_filter=ImmutableLookupProtocol.Window*:ImmutableLookupProtocol.TerminalStatisticsUseFreshIntervalExtents:ImmutableLookupProtocol.TerminalPerfStatsPreserveModeAndFreshnessAcrossReset:ImmutableLookupStage.CPUPerfStatsPublishExactNativeWorkAndStorageMode
+        --gtest_filter=ImmutableLookupProtocol.GatherObservations*:ImmutableLookupProtocol.ConcurrentSharedTable*:ImmutableLookupProtocol.TerminalIntervals*:ImmutableLookupProtocol.ChangedSource*:ImmutableLookupProtocol.TerminalStatisticsUseFreshIntervalExtents:ImmutableLookupProtocol.TerminalPerfStatsPreserveModeAndFreshnessAcrossReset:ImmutableLookupStage.CPUPerfStatsPublishExactNativeWorkAndStorageMode
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Stats;Concurrency;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
@@ -37576,23 +37980,14 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
 # V2_Integration_Qwen4ExpLookupStatistics continue to cover the same fixtures.
 # Native mapped-channel lookup aliases must also be rerun after coherent rebuild;
 # the actual GPU terminal path is not certified by this device-free alias.
-# Existing v2_test_qwen4exp_primitives already owns Test__ImmutableRowTable.cpp.
-# No target/source addition; register before the canonical inventory closure.
-add_v2_test(V2_Integration_ImmutableRowTableVirtualExtent
+# The file mode of every model that looks up n-gram rows, and the reader behind it.
+add_v2_test(V2_Integration_ImmutableRowTableFileRows
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
-        --gtest_filter=ImmutableRowTable.EndOfFileWindowReportsPageRoundedVirtualExtentWithoutReadablePadding
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Storage;Memory;Ownership;Regression"
+        --gtest_filter=ImmutableRowTable.EveryNativeFormatPreservesBytesInBothModes:ImmutableRowTable.ChangedTruncatedAndReplacedFilesFailBeforeReading:ImmutableRowTable.ConcurrentClientsReadAtTheSameTime:ImmutableRowTable.FileRowsAcrossPagesKeepTheirClaim
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Loaders;PhysicalMemoryAuthority;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_ImmutableRowTableVirtualExtent)
-# Exact indexed LRU replacement, native-format parity and immutable-source authentication.
-add_v2_test(V2_Integration_ImmutableRowTableIndexedWindowReplay
-    COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
-        --gtest_filter=ImmutableRowTable.IndexedWindowMetadataOverflowRejectsBeforeAllocation:ImmutableRowTable.IndexedWindowDirectoryReplaysExactLruAndPhysicalOwnership:ImmutableRowTable.EveryNativeFormatPreservesBytesInBothModes:ImmutableRowTable.ChangedTruncatedAndReplacedFilesFailBeforeReading
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Storage;Memory;Ownership;Regression;Replay"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_ImmutableRowTableIndexedWindowReplay)
+    V2_Integration_ImmutableRowTableFileRows)
 # Existing target/source already participates in Unit; no new target or source.
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_ProductionParityStageCSVSchema
@@ -41527,6 +41922,12 @@ add_v2_test(V2_Integration_ModelLoaderNativeExpertProjectionSlices
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;GGUF;MoE;NativeFormat;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_v2_test(V2_Integration_DeepSeekV41ScatteredCardExperts
+    COMMAND $<TARGET_FILE:v2_test_model_loader_row_slice>
+        --gtest_filter=*ModelLoaderExpertSelectionTest.ScatteredCardExpertsOfDeepSeekV41AreNotCopied*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV41;GGUF;MoE;Memory;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
 add_v2_test(V2_Integration_MoEIntermediateProjectionGeometry
     COMMAND $<TARGET_FILE:v2_unit_weight_manager_moe_expert_overlay_preparation>
         --gtest_filter=MoEIntermediateProjectionGeometry.*
@@ -41559,6 +41960,7 @@ add_v2_test(V2_Integration_StaticExpertProjectionNativeBlocks
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_ModelLoaderNativeExpertProjectionSlices
+    V2_Integration_DeepSeekV41ScatteredCardExperts
     V2_Integration_MoEIntermediateProjectionGeometry
     V2_Integration_MoEExpertBalancedNativeTiles
     V2_Integration_ExpertProjectionMaterialization
@@ -44994,7 +45396,7 @@ if(NOT V2_PERF_TESTS_ONLY)
                         --backend ${_host_lookup_cli} --storage ${_host_lookup_storage}
                         --table-rows 1024 --capacity-tokens 8 --tokens 1
                         --ram-slots 8 --scenario churn --warmup 2 --samples 3
-                        --cold-attempt 0 --window-bytes 4096 --window-count 2
+                        --cold-attempt 0
                     LABELS "V2;Integration;ProductionTestPreflight;${_host_lookup_backend};Ngram;NativeReplay;Ownership;Regression"
                     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
                     RESOURCE_LOCK ${_host_lookup_lock}
@@ -45532,7 +45934,7 @@ endforeach()
 # Exact source I/O abort uses the existing actual worker and its original mapped ownership.
 add_v2_test(V2_Integration_ImmutableLookupWorkerSourceAbortReplay
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
-        --gtest_filter=ImmutableLookupSubordinate.WorkerSourceAbort*:ImmutableLookupSubordinate.WorkerLateSourceAbort*:ImmutableLookupSubordinate.WorkerFailedPartialPayload*
+        --gtest_filter=ImmutableLookupSubordinate.WorkerSourceAbort*:ImmutableLookupSubordinate.WorkerLateSourceAbort*:ImmutableLookupSubordinate.WorkerFailedRead*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Ngram;Source;Ownership;TraceReplay;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1" "LLAMINAR_SKIP_ROCM_STARTUP=1")

@@ -807,12 +807,14 @@ namespace llaminar2
         if (error)
             error->clear();
 
-        const auto &execution_order = graph.getExecutionOrder();
-        if (execution_order.empty())
-            return reject("source graph has no stages");
         const bool concurrent_ticket_service =
             DeviceGraphExecutor::hasConcurrentTicketService(
                 cache.graph_replay_plan_policy);
+        // The units were recorded in this order, which keeps the CPU service of a ticket together.
+        const auto execution_order = concurrent_ticket_service && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope())
+            ? graph.retainedConcurrentTicketRecordingOrder() : graph.getExecutionOrder();
+        if (execution_order.empty())
+            return reject("source graph has no stages");
         const bool has_auxiliary_body = graph.retainedParticipantAuxiliaryRange().has_value();
         if (has_auxiliary_body)
         {

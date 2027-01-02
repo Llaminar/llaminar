@@ -4,6 +4,7 @@
  */
 #include "MoEOverlayPhysicalResidencyFabricInternal.h"
 #include "execution/mtp/MTPWeightManifest.h"
+#include "models/GraphConfigBuilderRegistry.h"
 
 namespace llaminar2
 {
@@ -28,7 +29,7 @@ namespace llaminar2
 
     bool MoEOverlayLayerWeightManifest::valid() const noexcept
     {
-        if (layer_idx < 0 || execution_frequency_weight <= 0)
+        if (layer_idx < 0 || execution_frequency_weight <= 0 || automatic_fill_share <= 0)
             return false;
         std::array<bool, 3> seen{};
         for (const auto &projection : projections)
@@ -278,6 +279,19 @@ namespace llaminar2
         return result;
     }
 
+    /** @brief Let the model say how many experts its layers should get relative to each other. */
+    static void applyAutomaticFillShares(const GGUFModel &model, std::vector<MoEOverlayLayerWeightManifest> &manifest)
+    {
+        const auto registered = GraphConfigBuilderRegistry::create(model.architecture);
+        if (!registered) return;
+        std::vector<int> layers;
+        for (const auto &layer : manifest) layers.push_back(layer.layer_idx);
+        const auto shares = registered->automaticExpertFillShares(model, layers);
+        if (shares.empty()) return;
+        if (shares.size() != manifest.size()) throw std::logic_error("ExpertOverlay needs one fill share of the model for every layer");
+        for (std::size_t i = 0; i < shares.size(); ++i) manifest[i].automatic_fill_share = shares[i];
+    }
+
     std::vector<MoEOverlayLayerWeightManifest>
     buildMoEOverlayLayerWeightManifestFromGGUF(const GGUFModel &model,
         int num_layers, int num_experts, int first_model_layer)
@@ -285,6 +299,7 @@ namespace llaminar2
         auto result = buildExpertSourceManifest([&model](const std::string &name) {
             return model.findTensor(name);
         }, num_layers, num_experts, first_model_layer);
+        applyAutomaticFillShares(model, result);
         if (model.block_count > 0 &&
             model.block_count <=
                 static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
@@ -306,6 +321,7 @@ namespace llaminar2
         auto result = buildExpertSourceManifest([&loader](const std::string &name) {
             return loader.tensorInfo(name);
         }, num_layers, num_experts, first_model_layer);
+        applyAutomaticFillShares(loader.getModel(), result);
         const std::string architecture = loader.architecture();
         if (!architecture.empty())
         {

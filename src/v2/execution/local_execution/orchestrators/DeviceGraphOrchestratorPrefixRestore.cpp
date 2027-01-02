@@ -299,6 +299,8 @@ namespace llaminar2
         {
             return false;
         }
+        if (prefix_slots_)
+            return true;
         if (prefix_cache_)
         {
             /*
@@ -338,6 +340,8 @@ namespace llaminar2
         }
         if (prefix_config.storage_mode == PrefixCacheStorageMode::Device)
         {
+            if (openPrefixSlots())
+                return true;
             disablePrefixCacheForRunner("device-only prefix cache tier is not implemented yet");
             return false;
         }
@@ -684,6 +688,8 @@ namespace llaminar2
             result.bypass_reason = prefix_cache_bypass_reason_;
             return result;
         }
+        if (prefix_slots_)
+            return lookupPrefixSlot(tokens);
 
         result.supported = true;
         result.block_size = prefix_layout_.block_size;
@@ -1010,7 +1016,7 @@ namespace llaminar2
         }
         IBackend *prefix_backend =
             state_.device_id.is_gpu() ? getBackendFor(state_.device_id) : nullptr;
-        if (state_.device_id.is_gpu() &&
+        if (state_.device_id.is_gpu() && !prefix_slots_ &&
             (!prefix_backend || !prefix_archive_device_staging_))
         {
             return fail("GPU prefix archive staging is unavailable");
@@ -1021,6 +1027,8 @@ namespace llaminar2
         {
             return fail("could not preflight live-state readiness event");
         }
+        if (prefix_slots_)
+            return restorePrefixSlot(hit, seq_idx, stream) || fail("the saved conversation could not be restored");
 
         /*
          * A lookup result owns the tier that was resident when lookup ran. Cold
@@ -1797,6 +1805,10 @@ namespace llaminar2
         {
             prefix_cache_->recordTerminalStateHit();
         }
+        else
+        {
+            ++prefix_cache_stats_.terminal_state_hits;
+        }
 
         if (graph_builder_ && graph_builder_->config().mtp.enabled &&
             terminal.has_terminal_hidden &&
@@ -1920,6 +1932,12 @@ namespace llaminar2
         const std::vector<int32_t> &tokens,
         const PrefixHarvestSchedule &schedule)
     {
+        // A slot needs no preparation: its memory exists and nothing has to be written to another tier first.
+        if (prefix_slots_)
+        {
+            prefix_slot_shared_tokens_ = schedule.sharedTokens();
+            return admission.supported && admission.cache_enabled;
+        }
         if (!admission.supported || !admission.cache_enabled ||
             !prefix_cache_ || admission.fingerprint_key == 0u)
             return false;
@@ -1973,6 +1991,8 @@ namespace llaminar2
                       << prompt_token_count << " token_count=" << tokens.size());
             return false;
         }
+        if (prefix_slots_)
+            return savePrefixSlot(admission, tokens, prompt_token_count);
         if (!ensurePrefixCacheReady() || !state_.kv_cache || !prefix_ram_backend_)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Prefix harvest rejected unavailable cache state: cache_ready="

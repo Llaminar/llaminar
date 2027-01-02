@@ -1963,7 +1963,7 @@ TEST(Test__CpuRoutedExpertStorageCache, MemoryPlannerAutoSizedSsdCacheReservesNg
     cpu_cfg.moe_expert_storage_policy.io_threads = 2;
     cpu_cfg.post_plan_host_admission_reserve_bytes = kVisionHostReserve;
     cpu_cfg.ngram_execution_policy = ImmutableRowTablePolicy{
-        ImmutableRowStoragePreference::Automatic, 16u * 1024u * 1024u, 4u};
+        ImmutableRowStoragePreference::Automatic};
 
     const auto mem_plan = MemoryPlanner::plan(profile, {cpu_cfg});
     ASSERT_TRUE(mem_plan.fits()) << mem_plan.renderTable();

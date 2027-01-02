@@ -12,6 +12,7 @@
  */
 #include "utils/DebugEnv.h"
 #include "PlanningWeightServiceModel.h"
+#include "models/ModelCapabilities.h"
 #include "execution/moe/MoEOverlayCapacityResolver.h"
 #include "execution/moe/MoEExpertShardCohort.h"
 #include "AutomaticPlanningStartup.h"
@@ -191,8 +192,10 @@ namespace llaminar2
                 !policy.isFixedHeadSharded() && policy.storage!=ImmutableRowStoragePreference::VRAM;
             measure_storage_read = immutable && !policy.isFixedHeadSharded() &&
                 policy.storage != ImmutableRowStoragePreference::VRAM &&
-                policy.storage != ImmutableRowStoragePreference::RAM;
-            if (profile.expert_count > 0 &&
+                policy.storage != ImmutableRowStoragePreference::RAM &&
+                !(policy.storage == ImmutableRowStoragePreference::Automatic &&
+                  modelCapabilitiesOf(profile.architecture).automatic_row_table_in_ram);
+            if (profile.expert_count > 0 && modelCapabilitiesOf(profile.architecture).routed_expert_ssd_storage &&
                 request->allows(DeviceType::CPU) &&
                 context.request().moe_expert_storage_policy.mode != MoERoutedExpertStorageMode::Resident)
             {

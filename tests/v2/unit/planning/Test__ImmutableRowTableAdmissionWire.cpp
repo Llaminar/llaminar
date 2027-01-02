@@ -25,7 +25,7 @@ ImmutableRowTableAdmissionRequest request()
     hosted.add(host,PhysicalMemoryOwner::ImmutableLookupStaging,128u)
         .add(consumers[0],PhysicalMemoryOwner::ActivationArena,256u)
         .add(consumers[1],PhysicalMemoryOwner::NativeGraphExecutable,512u);
-    return {{ImmutableRowStoragePreference::Automatic,65536,3},std::move(input),
+    return {{ImmutableRowStoragePreference::Automatic},std::move(input),
         {PhysicalMemoryPlan{},hosted.build(),hosted.build()}};
 }
 }
@@ -68,7 +68,7 @@ TEST(ImmutableRowTableAdmissionWire, ForeignVersionTruncationTrailingAndEnumAlia
     EXPECT_THROW(parseImmutableRowTableAdmissionRequests(bad,2),std::invalid_argument);
     bad=valid;bad[16]=0;bad[17]=1; // preference256 must not truncate to Automatic0.
     EXPECT_THROW(parseImmutableRowTableAdmissionRequests(bad,2),std::invalid_argument);
-    bad=valid;bad[176]=255;bad[177]=255; // v16 adds explicit backing; physical backend must not truncate.
+    bad=valid;bad[160]=255;bad[161]=255; // v16 adds explicit backing; physical backend must not truncate.
     EXPECT_THROW(parseImmutableRowTableAdmissionRequests(bad,2),std::invalid_argument);
 }
 /** @test A rank without PLE contributes a real empty frame; duplicate rank authority is never merged. */
@@ -167,9 +167,9 @@ TEST(ImmutableRowTableAdmissionWire, AdaptiveFullRAMBackingRoundTripsWithoutHost
     EXPECT_THROW(parseImmutableRowTableAdmissionRequests(old,2),std::invalid_argument);
     for(const std::uint32_t raw:{2u,99u,256u,257u,UINT32_MAX}){
         auto foreign=serializeImmutableRowTableAdmissionRequests(requests);
-        // The source-backing field follows the exact v16 header, window and
+        // The source-backing field follows the exact header and
         // host-policy words. Mutate all four bytes, not an already-narrowed enum.
-        for(unsigned byte=0;byte<4;++byte)foreign[72+byte]=static_cast<std::uint8_t>(raw>>(8*byte));
+        for(unsigned byte=0;byte<4;++byte)foreign[56+byte]=static_cast<std::uint8_t>(raw>>(8*byte));
         EXPECT_THROW(parseImmutableRowTableAdmissionRequests(foreign,2),std::invalid_argument)<<raw;
     }
     original.requested.gpu_adaptive.source_backing=static_cast<AdaptiveImmutableRowBacking>(99);
@@ -183,7 +183,7 @@ TEST(ImmutableRowTableAdmissionWire, PlacementModeWireRejectsFullWidthAliases){
     const std::array requests{request()};const auto valid=serializeImmutableRowTableAdmissionRequests(requests);
     for(const std::uint32_t raw:{2u,99u,256u,257u,UINT32_MAX}){
         auto foreign=valid;
-        for(unsigned byte=0;byte<4;++byte)foreign[140+byte]=static_cast<std::uint8_t>(raw>>(8*byte));
+        for(unsigned byte=0;byte<4;++byte)foreign[124+byte]=static_cast<std::uint8_t>(raw>>(8*byte));
         EXPECT_THROW(parseImmutableRowTableAdmissionRequests(foreign,2),std::invalid_argument)<<raw;
     }
 }

@@ -18,6 +18,9 @@
 #include "deepseek4/DeepSeekV4Graph.h"
 #include "deepseek4/DeepSeekV4GraphConfigBuilder.h"
 #include "deepseek4/DeepSeekV4Schema.h"
+#include "deepseek41/DeepSeekV41Graph.h"
+#include "deepseek41/DeepSeekV41GraphConfigBuilder.h"
+#include "deepseek41/DeepSeekV41Schema.h"
 #include "nemochonk/NemoChonkGraph.h"
 #include "nemochonk/NemoChonkGraphConfigBuilder.h"
 #include "nemochonk/NemoChonkSchema.h"
@@ -46,6 +49,16 @@ namespace llaminar2
         GraphConfigBuilderRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
                                                     []()
                                                     { return std::make_unique<DeepSeekV4GraphConfigBuilder>(); });
+
+        // DeepSeek-V4.1 (single-pass hyper-connections, compressed KV and shortlists shared between layers, Engram)
+        GraphBuilderRegistry::registerFactory(std::string(kDeepSeekV41Architecture),
+                                              [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
+                                              { return std::make_shared<DeepSeekV41Graph>(cfg, std::move(mpi)); },
+                                              &DeviceMoEArrivalForwardDeclaration::declare);
+        SchemaFactoryRegistry::registerFactory(std::string(kDeepSeekV41Architecture),
+                                               [] { return std::make_unique<DeepSeekV41SchemaFactory>(); });
+        GraphConfigBuilderRegistry::registerFactory(std::string(kDeepSeekV41Architecture),
+                                                    [] { return std::make_unique<DeepSeekV41GraphConfigBuilder>(); });
 
         // =================================================================
         // Qwen4Exp / Flash Next (persistent GDN + QSA + PLE + routed MoE megakernels)

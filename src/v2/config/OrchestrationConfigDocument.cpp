@@ -152,7 +152,7 @@ namespace
     X(device_initial_maintenance_period_tokens) X(release_raw_expert_weights)
     RECORD(MoERebalanceRuntimeConfig, mode, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(storage_mode) X(block_size) X(ram_budget_bytes) X(ram_budget_authored) X(device_budget_bytes) \
+#define MEMBERS(X) X(storage_mode) X(storage_authored) X(slots) X(block_size) X(ram_budget_bytes) X(ram_budget_authored) X(device_budget_bytes) \
     X(disk_budget_bytes) X(disk_dir) X(terminal_state) X(moe_policy)
     RECORD(PrefixCacheRuntimeConfig, enabled, MEMBERS)
 #undef MEMBERS
@@ -177,7 +177,7 @@ namespace
 #define MEMBERS(X) X(gpu_cache_physical_byte_limit) X(gpu_policy) X(host) X(placement) X(source_backing) X(local_hot_cache)
     RECORD(AdaptiveVRAMRAMSSDRequest, maximum_gpu_cache_rows, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(window_bytes) X(window_count) X(host_adaptive) X(distribution) X(gpu_adaptive)
+#define MEMBERS(X) X(host_adaptive) X(distribution) X(gpu_adaptive)
     RECORD(ImmutableRowTablePolicy, storage, MEMBERS)
 #undef MEMBERS
 #define MEMBERS(X) X(tp_width) X(pp_stages) X(retained_depth) X(hidden_dim) X(main_layers) \
@@ -323,6 +323,11 @@ namespace
                 if (path == "$.configuration" && json.is_object() &&
                     !json.contains(name) && std::string_view(name) == "mtp_draft_diet")
                 { value.reset(); return; }
+            // Older documents name the prefix storage without saying whether it was asked for, and no slots.
+            if constexpr (std::same_as<T, bool> || std::same_as<T, std::optional<int>>)
+                if (path.ends_with(".prefix_cache") && json.is_object() && !json.contains(name) &&
+                    (std::string_view(name) == "storage_authored" || std::string_view(name) == "slots"))
+                { value = T{}; return; }
             // Older v13 documents predate cross-node model file scatter options.
             if constexpr (std::same_as<T, ModelWeightScatterMode>)
                 if (path == "$.configuration" && json.is_object() &&

@@ -126,14 +126,15 @@ namespace llaminar2
                                        exec.prefill_graph_bucket_sizes,
                                        plan_.runtime.resident_graph_rows,
                                        exec.prefill_graph_min_seq);
+        // The CPU arena of such a model holds one chunk, whatever the switches of GPU graph capture say.
+        const bool model_prefill_in_chunks = model_ctx_ && modelCapabilitiesOf(model_ctx_->architecture()).prefill_in_chunks;
         if (plan_.primary_device.isCPU() && buckets.empty() &&
             plan_.runtime.resident_graph_rows > 0)
         {
             buckets = prefillGraphBucketSizes(plan_.runtime.resident_graph_rows);
         }
         const bool long_bucketed_prefill =
-            exec.gpu_graphs &&
-            exec.prefill_graph_buckets &&
+            ((model_prefill_in_chunks && plan_.primary_device.isCPU()) || (exec.gpu_graphs && exec.prefill_graph_buckets)) &&
             !buckets.empty() &&
             token_count > buckets.back();
         const bool cpu_exceeds_activation_capacity =
@@ -145,8 +146,9 @@ namespace llaminar2
             exec.gpu_graphs && exec.prefill_graph_buckets &&
             overlay_schedule.enabled() && !buckets.empty() &&
             token_count > 1;
+        // A GPU has no other prefill for such a model: its grids take the chunk that the device cut out of the prompt.
         const bool native_captured_prefill =
-            local_executes_physical_buckets && exec.gpu_graphs &&
+            (local_executes_physical_buckets || (model_prefill_in_chunks && !plan_.primary_device.isCPU())) && exec.gpu_graphs &&
             exec.prefill_graph_buckets && !buckets.empty();
 
         const auto safeClusterInventory = [&]() -> std::shared_ptr<const ClusterInventory> {
@@ -585,6 +587,14 @@ namespace llaminar2
             return setError("Prompt-embedding rows are malformed");
         next_prompt_embedding_rows_ = std::move(rows);
         return true;
+    }
+
+    int OrchestrationRunner::sharedBeginningToSave(const std::vector<int32_t> &prompt_tokens, int restored) const
+    {
+        if (!shared_beginning_.end_token || plan_.runtime.prefix_cache.slots.value_or(0) < kPrefixCacheSlotsWithSharedBeginning) return 0;
+        const auto end = std::ranges::find(prompt_tokens, *shared_beginning_.end_token);
+        const auto tokens = static_cast<int>(end - prompt_tokens.begin());
+        return end != prompt_tokens.end() && tokens >= shared_beginning_.minimum_tokens && tokens > restored ? tokens : 0;
     }
 
     bool OrchestrationRunner::prefill(const std::vector<int32_t> &prompt_tokens)
@@ -1257,6 +1267,11 @@ namespace llaminar2
 
                 if (matched_tokens > 0)
                 {
+                    // A saved state that cannot be shortened, such as a whole conversation, holds nothing for a shorter match.
+                    // Without this check the prompt would go on behind an empty state.
+                    if (common_hit.cached_tokens != matched_tokens)
+                        return setError("Prefix cache holds " + std::to_string(common_hit.cached_tokens) + " restorable tokens for an admitted match of " +
+                                        std::to_string(matched_tokens));
                     if (!runner_->populatePrefix(common_hit))
                     {
                         std::ostringstream error;
@@ -1308,7 +1323,8 @@ namespace llaminar2
 
                 const auto harvest_schedule = PrefixHarvestSchedule::forPrefill(
                     coordinated_hit, static_cast<int>(prompt_tokens.size()),
-                    matched_tokens, stable_prefix_prefill_segment_tokens);
+                    matched_tokens, stable_prefix_prefill_segment_tokens,
+                    sharedBeginningToSave(prefix_key_tokens, matched_tokens));
                 // Preserve only diagnostic values from the consumed restore
                 // chain. The later harvest witness deliberately owns fewer
                 // blocks and must not redefine what this request restored.
@@ -1348,7 +1364,8 @@ namespace llaminar2
                     // Paired CPU prefill owns the HC capture and committed
                     // draft append even for one exact row; ordinary decode
                     // would advance only the restored target's banks.
-                    if (suffix_start > 0 && suffix_len == 1 && !plan_.speculation)
+                    if (suffix_start > 0 && suffix_len == 1 && !plan_.speculation &&
+                        !(model_ctx_ && modelCapabilitiesOf(model_ctx_->architecture()).single_suffix_row_is_prompt))
                     {
                         /*
                          * A one-row suffix after a restored prefix is a serial

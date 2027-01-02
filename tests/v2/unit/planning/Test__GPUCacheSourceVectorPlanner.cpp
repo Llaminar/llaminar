@@ -54,7 +54,7 @@ DevicePlanConfig consumer(DeviceId local,bool bounded){
     DevicePlanConfig c;c.world_rank=0;c.device=local;c.device_compute_units=80;
     c.device_total_bytes=512ull<<30;c.device_free_bytes=500ull<<30;c.associated_host_memory=observations()[0];
     c.max_seq_len=64;c.activation_seq_len=32;c.first_layer=0;c.last_layer=47;c.batch_size=1;
-    ImmutableRowTablePolicy p{.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD};p.window_count=2;
+    ImmutableRowTablePolicy p{.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD};
     const auto remote=local.is_cuda()?DeviceId::rocm(0):DeviceId::cuda(0);
     const auto rows=bounded?64u:0u;const auto bytes=bounded?1u<<20:0u;
     p.gpu_adaptive.host={.maximum_cache_rows=rows,.cache_physical_byte_limit=bytes};
@@ -216,7 +216,7 @@ DevicePlanConfig remoteConsumer(DeviceId device)
     c.device_total_bytes=512ull<<30;c.device_free_bytes=500ull<<30;
     c.associated_host_memory=PhysicalMemoryResource{1,DeviceId::cpu(),512ull<<30,500ull<<30};
     c.max_seq_len=64;c.activation_seq_len=32;c.first_layer=0;c.last_layer=47;c.batch_size=1;
-    ImmutableRowTablePolicy p{.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD};p.window_count=2;
+    ImmutableRowTablePolicy p{.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD};
     p.validate();c.ngram_execution_policy=std::move(p);
     return c;
 }
@@ -293,7 +293,7 @@ TEST(GPUCacheSourceVectorPlanner, AdmissionWireCarriesOwnerGraphObjects)
     const auto& received=restored.front().input.graphObjects();
     // The previous schema (v20) had no owner sizes and is rejected, not reinterpreted.
     auto previous=serializeImmutableRowTableAdmissionRequests(std::array{*request});
-    ASSERT_EQ(previous[4],21u);previous[4]=20;
+    ASSERT_EQ(previous[4],25u);previous[4]=20;
     EXPECT_THROW((void)ImmutableRowTableAdmissionWireReplayAccess::parse(
         previous,0,&profile,cfg.native_ordering_events,request->retained_host_services),std::invalid_argument);
     EXPECT_EQ(received.bytes({0,local}),5003u);

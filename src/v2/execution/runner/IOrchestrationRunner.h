@@ -523,6 +523,19 @@ namespace llaminar2
         }
 
         /**
+         * @brief Name the token that ends what conversations share, such as a system message with its tools.
+         * @param token Its first occurrence in a prompt opens the part that belongs to one conversation.
+         * @param minimumTokens Shorter beginnings are not worth a saved state of their own.
+         * @details Only a runner that keeps whole conversations (--prefix-cache-slots) needs it: it then saves the state at that place, too. Set it
+         * before the first request.
+         */
+        virtual void saveSharedBeginningBefore(int32_t token, int minimumTokens = kMinimumSharedPromptTokens)
+        {
+            (void)token;
+            (void)minimumTokens;
+        }
+
+        /**
          * @brief Observe completion of the latest inference transaction for host timing.
          *
          * GPU implementations wait on the exact durable terminal event published
@@ -693,6 +706,13 @@ namespace llaminar2
         {
             return false;
         }
+
+        /**
+         * @brief Whether a stream should ask for its first token alone. Valid while a serving session is open.
+         * @details The prompt has that token ready, so it can go out at once instead of after a whole window of decode steps. True only for a
+         * session whose windows are as long as the caller asks, and whose tokens, transactions and expert placement do not depend on that length.
+         */
+        virtual bool servesFirstTokenAlone() const { return false; }
 
         /** @brief Queue one immutable prepared request for admission. */
         virtual bool submitServingRequest(ServingBatchRequest request)

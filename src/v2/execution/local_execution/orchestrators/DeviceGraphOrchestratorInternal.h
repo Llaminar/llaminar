@@ -125,6 +125,7 @@
 #include "execution/prefix_cache/DiskPrefixStorageBackend.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "execution/prefix_cache/PrefixCacheStateProbe.h"
+#include "execution/prefix_cache/PrefixSlotIndex.h"
 #include "execution/prefix_cache/PrefixStateCache.h"
 #include "execution/prefix_cache/RamPrefixStorageBackend.h"
 #include "kernels/qwen4exp/QwenAdaptiveTerminalCounters.h"

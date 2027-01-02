@@ -107,6 +107,24 @@ public:
      */
     ImmutableRowTableLayoutGeometry gpuAdaptiveLayout(const ImmutableRowTablePolicy &requested,
         std::span<const std::size_t> gpu_slots,std::size_t host_slots,std::size_t maximum_live_ids) const;
+    /** @brief Another rank of this host and the exact node whose memory it owns. */
+    struct HostPeer
+    {
+        int world_rank = -1;
+        int node = -1;
+    };
+    /**
+     * @brief Let a table in RAM that does not fit on its home node continue on the nodes of other ranks.
+     * @param peers Ranks of the same host with an exact node each. Their free memory comes from the complete plan.
+     */
+    ImmutableRowTablePlacementInput withHostPeers(std::vector<HostPeer> peers) const
+    {
+        auto copy = *this;
+        copy.host_peers_ = std::move(peers);
+        return copy;
+    }
+    /** @return Ranks of this host that may lend memory to the table. */
+    std::span<const HostPeer> hostPeers() const noexcept { return host_peers_; }
     /** @return Immutable locality policy; never interpreted as an allocator ordinal. */
     const ImmutableRowTableHostPlacement &hostPlacement() const noexcept { return host_placement_; }
     /** @return Original source geometry; no payload read is performed. */
@@ -181,6 +199,7 @@ private:
     std::optional<PeerAccessCoverage> gpu_peer_access_;
     std::vector<ImmutableRowTableReaderPeerAccess> reader_peer_access_;
     std::shared_ptr<const ImmutableFixedHeadPipelineProjection> fixed_head_pipeline_;
+    std::vector<HostPeer> host_peers_;
     std::vector<PhysicalMemoryResource> gpu_resources_; ///< Source participants never become graph consumers.
     NativeGraphObjectGeometry graph_objects_; ///< Owner evidence; never this binary's ABI for a remote GPU.
     bool cpu_routed_experts_streaming_from_ssd_ = false; ///< Explicit policy flag; never inferred from ExpertOverlay PMA owners.
@@ -237,7 +256,7 @@ public:
         const PhysicalMemoryPlan &higher_priority);
     /**
      * @brief Select after all higher-priority placement and geometry decisions are frozen.
-     * @param requested Lossless user preference and bounded mmap geometry.
+     * @param requested Lossless user preference.
      * @param input Exact original source, host resource and actual PLE consumers.
      * @param higher_priority Complete fitting plan without this rank's table/mode costs.
      * @param contributions Source-owned exact incremental mode BOMs.

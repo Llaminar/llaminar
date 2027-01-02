@@ -5,8 +5,8 @@
  * Runtime configuration and lossless documents retain the requested preference.
  * Canonical PMA planning resolves Automatic only after all higher-priority
  * obligations have been frozen. Concrete runtime values never contain Automatic;
- * a failed allocation cannot retry a different storage mode. Mapping dimensions
- * bound SSD windows; native source capacity is not an ordinary prepared weight.
+ * a failed allocation cannot retry a different storage mode. Native source
+ * capacity is not an ordinary prepared weight.
  */
 #pragma once
 
@@ -22,7 +22,11 @@
 
 namespace llaminar2
 {
-/** @brief Concrete materialized storage; preserve the existing RAM/mmap wire values. */
+/**
+ * @brief Concrete materialized storage; the values are part of the wire format.
+ * MemoryMapped keeps the name of its option, --ngram-storage mmap: the rows stay in the file and are read when they are needed
+ * (ImmutableRowFileReader). Nothing is mapped.
+ */
 enum class ImmutableRowStorage : std::uint8_t { RAM = 0, MemoryMapped = 1, VRAM = 2 };
 /** @brief Actual lookup transport, independent of whole-tier versus adaptive storage. */
 enum class ImmutableRowLookupExecution : std::uint8_t
@@ -137,7 +141,7 @@ struct AdaptiveGPUCachePlacementRequest final
  */
 AdaptiveGPUCachePlacementRequest parseAdaptiveGPUCachePlacement(const std::string &text);
 
-/** @brief Exact primary host backing; RAM owns the entire original table, SSD owns bounded mappings. */
+/** @brief Exact primary host backing; RAM owns the entire original table, SSD reads rows from the file. */
 enum class AdaptiveImmutableRowBacking : std::uint8_t {SSD,RAM};
 /**
  * @brief Explicit GPU-coordinated cache with independent storage owners and subordinate RAM/SSD.
@@ -183,52 +187,35 @@ struct AdaptiveVRAMRAMSSDRequest final
     bool operator==(const AdaptiveVRAMRAMSSDRequest &) const = default;
 };
 
-inline constexpr std::size_t kImmutableRowDefaultWindowBytes = 64u * 1024u;
-inline constexpr std::size_t kImmutableRowDefaultWindowCount = 1024u;
-
 /**
- * @brief Checked concrete mode/cache geometry, without an allocation/admission claim.
+ * @brief Checked concrete mode, without an allocation/admission claim.
  *
- * The loader owns byte sizing for this value, including RAM page alignment and
- * the exact mmap directory. Candidate planning may construct it before admission;
+ * The loader owns byte sizing for this value, including RAM page alignment. Candidate planning may construct it before admission;
  * only a sealed placement authorizes actual storage materialization.
  */
 class ImmutableRowTableStoragePolicy final
 {
 public:
     /**
-     * @brief Validate one concrete storage mode and exact retained-window geometry.
-     * @param storage Actual VRAM, RAM or bounded mmap mode; no Automatic exists here.
-     * @param window_bytes Page-aligned bytes per mmap window, retained losslessly.
-     * @param window_count Positive bounded window count.
+     * @brief Validate one concrete storage mode.
+     * @param storage Actual VRAM, RAM or file mode; no Automatic exists here.
      * @return Immutable concrete sizing input, never permission to allocate.
-     * @throws std::invalid_argument For unknown mode, invalid windows or overflow.
+     * @throws std::invalid_argument For an unknown mode.
      */
-    static ImmutableRowTableStoragePolicy forStorage(ImmutableRowStorage storage,
-        std::size_t window_bytes = kImmutableRowDefaultWindowBytes,
-        std::size_t window_count = kImmutableRowDefaultWindowCount);
+    static ImmutableRowTableStoragePolicy forStorage(ImmutableRowStorage storage);
     /** @return Concrete materialized storage kind. */
     ImmutableRowStorage storage() const noexcept { return storage_; }
-    /** @return Exact configured bytes per bounded mmap window. */
-    std::size_t windowBytes() const noexcept { return window_bytes_; }
-    /** @return Exact configured maximum retained mmap windows. */
-    std::size_t windowCount() const noexcept { return window_count_; }
     bool operator==(const ImmutableRowTableStoragePolicy &) const = default;
 private:
     /** @brief Only the validating factory constructs concrete sizing inputs. */
-    ImmutableRowTableStoragePolicy(ImmutableRowStorage storage, std::size_t bytes, std::size_t count)
-        : storage_(storage), window_bytes_(bytes), window_count_(count) {}
+    explicit ImmutableRowTableStoragePolicy(ImmutableRowStorage storage) : storage_(storage) {}
     ImmutableRowStorage storage_;
-    std::size_t window_bytes_, window_count_;
 };
 
 /** @brief Lossless requested policy, resolved once by canonical physical-memory admission. */
 struct ImmutableRowTablePolicy
 {
     ImmutableRowStoragePreference storage = ImmutableRowStoragePreference::Automatic;
-    std::size_t window_bytes = kImmutableRowDefaultWindowBytes; ///< Page-aligned extent of one SSD mapping.
-    std::size_t window_count = kImmutableRowDefaultWindowCount; ///< Maximum simultaneously retained SSD windows.
-
     HostAdaptiveRAMSSDRequest host_adaptive; ///< Used only by the explicit HostAdaptiveRAMSSD request arm.
 
     ImmutableRowTableDistribution distribution = ImmutableRowTableDistribution::Replicated;

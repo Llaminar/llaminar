@@ -32,7 +32,7 @@ const PhysicalMemoryAllocatorIdentity hostId{0, DeviceId::cpu()};
 /** @return Canonical observed host resource; no free-capacity subtraction. */
 PhysicalMemoryResource hostResource() { return {0, DeviceId::cpu(), 1ull << 34, 1ull << 34}; }
 
-/** @brief Small original native file, including cross-window rows and nonzero source offset. */
+/** @brief Small original native file, including rows across pages and nonzero source offset. */
 struct NativeFile
 {
     int fd = -1;
@@ -104,7 +104,7 @@ Geometry geometry(const NativeFile &file, std::size_t slots = 2)
         ImmutableRowTableExtent::fromNative(file.source.format, file.source.rows, file.source.rowBytes()),
         ImmutableRowTableTiers::of(tiers), ImmutableRowTableResidency::Adaptive,
         {{{hostId, Storage::RAM}, 0, slots, {}}}, {{0, DeviceId::cuda(0)}}, {},
-        {{hostId, ImmutableRowTableStoragePolicy::forStorage(Storage::MemoryMapped, hostPageBytes(), 2)}});
+        {{hostId, ImmutableRowTableStoragePolicy::forStorage(Storage::MemoryMapped)}});
     return Geometry::fromLayout(layout, hostId, 8);
 }
 /** @return Sole actual PMA for the supplied complete source-owned plan. */
@@ -116,7 +116,7 @@ std::shared_ptr<PhysicalMemoryAuthority> memory(const PhysicalMemoryPlan &plan)
 std::unique_ptr<ImmutableRowTable> whole(const NativeFile &file, Storage storage,
     std::shared_ptr<PhysicalMemoryAuthority> &authority)
 {
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(storage, hostPageBytes(), 2);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(storage);
     PhysicalMemoryPlanBuilder plan;
     plan.add(hostResource(), PhysicalMemoryOwner::ImmutableTableStorage, ImmutableRowTable::physicalBytes(file.source, policy));
     authority = memory(plan.build());
@@ -169,8 +169,8 @@ TEST(HostImmutableRowProvider, WholeArmsRetainSourceModeBytesAndOriginalPerCallW
         ASSERT_TRUE(std::holds_alternative<WholeImmutableRowGatherObservation>(observation));
         const auto &work = std::get<WholeImmutableRowGatherObservation>(observation);
         EXPECT_EQ(work.storage, storage); EXPECT_EQ(work.rows, 4u); EXPECT_EQ(work.bytes, out.size());
-        if (storage == Storage::RAM) EXPECT_EQ(work.windows.windowHits + work.windows.windowMisses, 0u);
-        else EXPECT_GT(work.windows.windowHits + work.windows.windowMisses, 0u);
+        if (storage == Storage::RAM) EXPECT_EQ(work.reads.readyRows + work.reads.waitedRows, 0u);
+        else EXPECT_EQ(work.reads.readyRows + work.reads.waitedRows, work.rows);
         service->authenticateSource();
         const auto empty = std::get<WholeImmutableRowGatherObservation>(service->gather({}, {}));
         EXPECT_EQ(empty.storage, storage); EXPECT_EQ(empty.rows, 0u); EXPECT_EQ(empty.bytes, 0u);
@@ -277,7 +277,7 @@ TEST(HostImmutableRowProvider, RetainedOwnerObservationUsesOnlyActualWholeOwnerL
     NativeFile file;
     for (auto storage : {Storage::RAM, Storage::MemoryMapped})
     {
-        const auto policy = ImmutableRowTableStoragePolicy::forStorage(storage, hostPageBytes(), 2);
+        const auto policy = ImmutableRowTableStoragePolicy::forStorage(storage);
         const auto expected = ImmutableRowTable::physicalBytes(file.source, policy);
         PhysicalMemoryPlanBuilder plan;
         plan.add(hostResource(), PhysicalMemoryOwner::ImmutableTableStorage, expected + 4096);
@@ -388,7 +388,7 @@ TEST(HostImmutableRowProvider, FullRAMSubordinateSourceSharesExactOriginalOwnerA
         EXPECT_EQ(claimed(authority,PhysicalMemoryOwner::ImmutableTableStorage),declared.sourceBytes());
         original.reset();
         for(std::size_t i=0;i<count-1;++i){readers[i].reset();EXPECT_EQ(claimed(authority,PhysicalMemoryOwner::ImmutableTableStorage),declared.sourceBytes());}
-        const auto source=readers.back()->sourceStats();EXPECT_EQ(source.storage,Storage::RAM);EXPECT_EQ(source.window_misses,0u);
+        const auto source=readers.back()->sourceStats();EXPECT_EQ(source.storage,Storage::RAM);EXPECT_EQ(source.ready_rows+source.waited_rows,0u);
         ASSERT_EQ(::ftruncate(file.fd,file.original.size()+1),0);
         EXPECT_THROW(readers.back()->authenticateSource(),std::runtime_error);
         EXPECT_EQ(claimed(authority,PhysicalMemoryOwner::ImmutableTableStorage),declared.sourceBytes());

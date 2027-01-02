@@ -29,7 +29,7 @@ public:
         bool positive=false;for(std::size_t i=0;i<slots_.size();++i){ownerIds.push_back({0,devices_[i+1]});layoutOwners.push_back({{ownerIds.back(),ImmutableRowStorage::VRAM},0,slots_[i],{}});positive|=slots_[i]!=0;}
         layoutOwners.push_back({{hostId,ImmutableRowStorage::RAM},0,2,{}});
         const auto source=file_.descriptor();const std::array tiers{ImmutableRowStorage::VRAM,ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped};
-        const auto layout=ImmutableRowTableLayoutGeometry::checked(ImmutableRowTableExtent::fromNative(source.format,source.rows,source.rowBytes()),ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,std::move(layoutOwners),{sourceId},{},{{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,4096,2)}},{},positive?std::optional(sourceId):std::nullopt,Unique);
+        const auto layout=ImmutableRowTableLayoutGeometry::checked(ImmutableRowTableExtent::fromNative(source.format,source.rows,source.rowBytes()),ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,std::move(layoutOwners),{sourceId},{},{{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},{},positive?std::optional(sourceId):std::nullopt,Unique);
         const auto physical=q::PooledImmutablePhysicalOwnerGeometry::fromLayout(layout,ownerIds,sourceId);
         const auto policy=q::PooledImmutableCoordinatorGeometry::fromOwners(physical,{65536,1,2},Maximum);
         const auto cpu=CpuAdaptiveImmutableRowCacheGeometry::forSubordinateGPU(layout,hostId,sourceId);

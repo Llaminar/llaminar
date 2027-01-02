@@ -1236,7 +1236,10 @@ namespace llaminar2
             throw std::logic_error("Shared predictor binding requires one loaded, unbound, unmaterialized target");
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
-        const bool target_owned = modelCapabilitiesOf(model_.architecture).predictor_pairing == ModelPredictorPairing::TargetOwnedDrafter;
+        const auto capabilities = modelCapabilitiesOf(model_.architecture);
+        if (capabilities.predictor_pairing == ModelPredictorPairing::None)
+            throw std::invalid_argument(std::string(capabilities.drafter_message));
+        const bool target_owned = capabilities.predictor_pairing == ModelPredictorPairing::TargetOwnedDrafter;
         auto candidate = std::make_unique<ModelLoader>(factory_);
         // Disabled DSpark authenticates metadata and keeps the file identity, not a payload mapping.
         candidate->setUseMmap(use_mmap_ && (!target_owned || materialization == SharedPredictorMaterialization::Active));
@@ -1780,6 +1783,11 @@ namespace llaminar2
         return info->dimensions;
     }
 
+    bool ModelLoader::uploadsMappedBF16(const GGUFTensorInfo &info, DeviceId device) const
+    {
+        return model_.architecture == "deepseek41" && device.is_gpu() && info.type == GGUFTensorType::BF16;
+    }
+
     std::shared_ptr<TensorBase> ModelLoader::loadTensor(const std::string &tensor_name,
                                                         DeviceId device,
                                                         WeightPrecision weight_precision)
@@ -1829,7 +1837,7 @@ namespace llaminar2
         //   3. memcpy from raw → tensor's internal raw_data_
         // The tensor holds a shared_ptr<MmapRegion> to keep the mapping alive.
         // =====================================================================
-        if (mmap_region_ && info->isQuantized() &&
+        if (mmap_region_ && (info->isQuantized() || uploadsMappedBF16(*info, device)) &&
             weight_precision == WeightPrecision::NATIVE && factory_)
         {
             // Bounds check
@@ -1860,6 +1868,8 @@ namespace llaminar2
 
             // Create tensor with zero-copy mmap backing
             auto mmap_owner = getMmapRegion(info);
+            if (info->type == GGUFTensorType::BF16)
+                return factory_->createBF16ZeroCopy(shape, src, info->size_bytes, std::move(mmap_owner));
             return factory_->createQuantizedZeroCopy(
                 ggufToTensorType(info->type), shape, src, info->size_bytes, std::move(mmap_owner));
         }
@@ -2392,10 +2402,10 @@ namespace llaminar2
         LOG_TRACE("[ModelLoader] Row slice " << tensor_name << ": rows [" << row_start << ", " << row_end
                                              << "), " << slice_bytes << " bytes (of " << info->size_bytes << " total)");
 
-        // Quantized row slices are contiguous in GGUF. Keep them as a view into
+        // Row slices are contiguous in GGUF. Keep them as a view into
         // the demand-paged mapping instead of allocating and copying the entire
         // TP shard into anonymous RAM before GPU preparation begins.
-        if (mmap_region_ && info->isQuantized() &&
+        if (mmap_region_ && (info->isQuantized() || uploadsMappedBF16(*info, device)) &&
             weight_precision == WeightPrecision::NATIVE && factory_)
         {
             auto mmap_owner = getMmapRegion(info);
@@ -2406,6 +2416,8 @@ namespace llaminar2
                 LOG_ERROR("[ModelLoader] Row slice extends past end of mapped file: " << tensor_name);
                 return nullptr;
             }
+            if (info->type == GGUFTensorType::BF16)
+                return factory_->createBF16ZeroCopy(slice_shape, getMmapPtr(info) + slice_offset, slice_bytes, std::move(mmap_owner));
             return factory_->createQuantizedZeroCopy(
                 ggufToTensorType(info->type), slice_shape,
                 getMmapPtr(info) + slice_offset, slice_bytes,

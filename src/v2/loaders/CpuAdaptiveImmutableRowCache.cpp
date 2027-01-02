@@ -54,7 +54,7 @@ std::size_t plus(std::size_t a,std::size_t b) {
     if(b>std::numeric_limits<std::size_t>::max()-a)throw std::overflow_error("CPU row cache byte sum overflows");
     return a+b;
 }
-/** @return Checked lifetime byte/window observation, failing instead of publishing wrapped work. */
+/** @return Checked lifetime observation, failing instead of publishing wrapped work. */
 std::uint64_t countPlus(std::uint64_t a,std::uint64_t b) {
     if(b>std::numeric_limits<std::uint64_t>::max()-a)throw std::overflow_error("CPU row cache observation counter overflows");
     return a+b;
@@ -173,7 +173,7 @@ CpuAdaptiveImmutableRowCacheGeometry CpuAdaptiveImmutableRowCacheGeometry::proje
     const ImmutableRowTableSourceService *service=nullptr;
     for(const auto &s:layout.sourceServices())if(s.allocator==host)service=&s;
     if(!service)throw std::invalid_argument("CPU row cache has no exact local original host source service");
-    CpuAdaptiveImmutableRowCacheGeometry g(layout.extent(),host,service->windows,
+    CpuAdaptiveImmutableRowCacheGeometry g(layout.extent(),host,service->policy,
         ImmutableRowTableHostPlacement::taskPolicy(),policy);
     g.requester_=requester;
     if(requester)g.requesters_.push_back(*requester);
@@ -591,9 +591,8 @@ CpuImmutableRowGatherObservation CpuAdaptiveImmutableRowCache::gatherImpl(
         // for zero misses. Response holes are not copied or counted as I/O.
         const auto observed=s.source->gatherScattered({targets,misses},destination);
         s.counters.source_rows=countPlus(s.counters.source_rows,misses);
-        s.counters.source_window_hits=countPlus(s.counters.source_window_hits,observed.windowHits);
-        s.counters.source_window_misses=countPlus(s.counters.source_window_misses,observed.windowMisses);
-        s.counters.source_window_evictions=countPlus(s.counters.source_window_evictions,observed.windowEvictions);
+        s.counters.source_ready_rows=countPlus(s.counters.source_ready_rows,observed.readyRows);
+        s.counters.source_waited_rows=countPlus(s.counters.source_waited_rows,observed.waitedRows);
         // Copy ALL initial hits before an earlier logical admission can evict
         // a later hit's backing. No extra native payload scratch is necessary.
         for(std::size_t i=0;i<ids.size();++i) {
@@ -650,8 +649,7 @@ CpuImmutableRowGatherObservation CpuAdaptiveImmutableRowCache::gatherImpl(
     return {ids.size(),destination.size(),a.ram_rows-before.ram_rows,a.source_rows-before.source_rows,
         a.duplicate_rows-before.duplicate_rows,a.admissions-before.admissions,a.evictions-before.evictions,
         a.admission_rejections-before.admission_rejections,a.all_pinned_responses-before.all_pinned_responses,
-        {a.source_window_hits-before.source_window_hits,a.source_window_misses-before.source_window_misses,
-         a.source_window_evictions-before.source_window_evictions},s.next_policy_ordinal-1,a.invalidations-before.invalidations};
+        {a.source_ready_rows-before.source_ready_rows,a.source_waited_rows-before.source_waited_rows},s.next_policy_ordinal-1,a.invalidations-before.invalidations};
 }
 std::optional<CpuAdaptiveImmutableRowCache::Pin> CpuAdaptiveImmutableRowCache::tryPinResident(std::int64_t row) {
     return pinImpl(row,nullptr);

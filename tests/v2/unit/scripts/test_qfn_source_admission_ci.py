@@ -607,7 +607,7 @@ class QFNSourceAdmissionCI(unittest.TestCase):
             self.assertEqual(retained.read_text(), 'evidence')
 
     def test_long_source_identity_retirement_and_nested_neighbor_cleanup(self):
-        identity = 'Qwen38FlashNext_UDQ4KXL_CUDA0_CPU0_ExpertOverlay_GpuExperts8_R15_NgramAdaptiveVRAMRAMSSD_DeclaredOwners_R0CUDA0C64B1048576_R0ROCm0C64B1048576_CoordinatorR0CUDA0_G0_B0_A65536_P3of4_H64_B1048576_A65536_P3of4_W65536_N1024_Static_Ordinal_ActFP32_KVFP16_MTPDepth1'
+        identity = 'Qwen38FlashNext_UDQ4KXL_CUDA0_CPU0_ExpertOverlay_GpuExperts8_R15_NgramAdaptiveVRAMRAMSSD_DeclaredOwners_R0CUDA0C64B1048576_R0ROCm0C64B1048576_CoordinatorR0CUDA0_G0_B0_A65536_P3of4_H64_B1048576_A65536_P3of4_Static_Ordinal_ActFP32_KVFP16_MTPDepth1'
         record = parameter(); record['id'] = identity
         selected, unavailable = select({'long': record}, hardware())
         self.assertEqual(selected, ['long']); self.assertFalse(unavailable)

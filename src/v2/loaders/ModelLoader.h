@@ -792,6 +792,8 @@ namespace llaminar2
          * @return Pointer to tensor data in mmap region, or nullptr if not mmap'd
          */
         const uint8_t *getMmapPtr(const GGUFTensorInfo *info) const;
+        /** @return Whether a card takes the BF16 words of this tensor from the mapped file. Beside the n-gram table of DeepSeek-V4.1 a host has no room for copies. */
+        bool uploadsMappedBF16(const GGUFTensorInfo &info, DeviceId device) const;
 
         /**
          * @brief Get the data offset for a tensor's split file

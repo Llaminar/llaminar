@@ -1573,7 +1573,7 @@ TEST_F(MoEExpertComputeStageTest, SharedExpert_RuntimeMVerifierAllNativeFormatsM
             {static_cast<size_t>(d), static_cast<size_t>(inter)},
             static_cast<int>(703 + 10 * format_index));
 
-        auto run_shared = [&](TensorBase *run_input, TensorBase *run_output, int run_seq, int layer)
+        auto run_shared = [&](TensorBase *run_input, TensorBase *run_output, int run_seq, int layer, bool prompt_rows = false)
         {
             auto prepared = makePreparedFFNFixture(
                 gate_w.get(), up_w.get(), down_w.get(), DeviceId::cpu(), layer, "ffn_shexp");
@@ -1592,7 +1592,10 @@ TEST_F(MoEExpertComputeStageTest, SharedExpert_RuntimeMVerifierAllNativeFormatsM
             params.prepared_ref_up = prepared.up_ref;
             params.prepared_ref_down = prepared.down_ref;
             params.prepared_store = prepared.store.get();
-            params.force_decode_equivalent_verifier_prefill = run_seq > 1;
+            params.force_decode_equivalent_verifier_prefill = run_seq > 1 && !prompt_rows;
+            params.decode_equivalent_rows = prompt_rows;
+            if (prompt_rows)
+                params.phase = MoEOverlayServicePhaseHint::Prefill;
 
             // Size the arena from the stage's own production declaration: the
             // grouped verifier route may borrow buffers (e.g. the NEON packed
@@ -1601,8 +1604,7 @@ TEST_F(MoEExpertComputeStageTest, SharedExpert_RuntimeMVerifierAllNativeFormatsM
             // hand-built fixture arena.
             SharedExpertFFNStage stage(params);
             test::CPUStageTestWorkspace workspace(stage, run_seq);
-            if (run_seq > 1)
-                EXPECT_TRUE(stage.usesCPUDecodeEquivalentVerifierPrefillForTesting());
+            EXPECT_EQ(stage.usesCPUDecodeEquivalentVerifierPrefillForTesting(), run_seq > 1 && !prompt_rows);
             return stage.execute(cpu_ctx_.get());
         };
 
@@ -1646,7 +1648,24 @@ TEST_F(MoEExpertComputeStageTest, SharedExpert_RuntimeMVerifierAllNativeFormatsM
                 seq,
                 d,
                 std::string("shared expert verifier format=") + format.label);
+
+            // The rows of a prompt can ask for the same bytes without being verifier work.
+            const auto verifier_records = PerfStatsCollector::snapshot({"mtp"}).size();
+            ASSERT_TRUE(run_shared(
+                input.get(),
+                multi_output.get(),
+                seq,
+                static_cast<int>(3000 + 100 * format_index + seq),
+                /*prompt_rows=*/true));
+            expectRowsByteEqual(
+                multi_output->data(),
+                serial_output->data(),
+                seq,
+                d,
+                std::string("shared expert prompt rows format=") + format.label);
+            EXPECT_EQ(PerfStatsCollector::snapshot({"mtp"}).size(), verifier_records);
         }
+        EXPECT_FALSE(PerfStatsCollector::snapshot({"prefill"}).empty());
 
         const auto records = PerfStatsCollector::snapshot({"mtp", "kernel"});
         EXPECT_TRUE(hasPerfCounterWithRoute(
@@ -1670,6 +1689,24 @@ TEST_F(MoEExpertComputeStageTest, SharedExpert_RuntimeMVerifierAllNativeFormatsM
             << PerfStatsCollector::summaryString({"mtp", "kernel"});
     }
     PerfStatsCollector::reset();
+}
+
+/** @test Decode bytes for prompt rows are ordinary CPU work: other declarations are contradictions. */
+TEST_F(MoEExpertComputeStageTest, SharedExpertRefusesDecodeEquivalentRowsOutsideOrdinaryCPUWork)
+{
+    SharedExpertFFNStage::Params params;
+    params.device_id = DeviceId::cpu();
+    params.decode_equivalent_rows = true;
+    EXPECT_THROW(SharedExpertFFNStage{params}, std::invalid_argument) << "no phase";
+    params.phase = MoEOverlayServicePhaseHint::GroupedVerifier;
+    EXPECT_THROW(SharedExpertFFNStage{params}, std::invalid_argument) << "verifier phase";
+    params.phase = MoEOverlayServicePhaseHint::Prefill;
+    EXPECT_NO_THROW(SharedExpertFFNStage{params});
+    params.force_decode_equivalent_verifier_prefill = true;
+    EXPECT_THROW(SharedExpertFFNStage{params}, std::invalid_argument) << "verifier rows";
+    params.force_decode_equivalent_verifier_prefill = false;
+    params.device_id = DeviceId::cuda(0);
+    EXPECT_THROW(SharedExpertFFNStage{params}, std::invalid_argument) << "GPU";
 }
 
 /** @test Floating Down scatters live expert rows into the original dense or packed slots. */

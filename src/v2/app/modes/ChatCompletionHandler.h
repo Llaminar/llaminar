@@ -68,6 +68,14 @@ namespace llaminar2
         TextAndIds,     ///< Non-streaming terminal response includes exact token IDs.
     };
 
+    /** @brief How the fields of a request are read; the chat format of the served model decides. */
+    enum class RequestDialect
+    {
+        Common,      ///< The fields that every model knows. Others are ignored, and a tool is chosen by its name alone.
+        DeepSeekV41, ///< Also numbers as effort, namespaces in tool_choice, max_completion_tokens and parallel_tool_calls. Fields that would
+                     ///< change the answer and are not implemented (stop, response_format) are refused.
+    };
+
     /** @brief Optional completed-request observations; never a live-state probe. */
     enum class CompletionRuntimeOutput
     {
@@ -100,7 +108,8 @@ namespace llaminar2
     struct ToolChoicePolicy
     {
         ToolChoiceMode mode{ToolChoiceMode::Auto};
-        std::string function_name; ///< Populated only for SpecificFunction.
+        std::string function_name; ///< Populated only for SpecificFunction; "space::name" for a tool with a namespace.
+        std::optional<std::size_t> tool; ///< Place of the chosen tool in the request. Absent: the first one with this name.
 
         /** @brief Whether generated tool calls are admitted for this request. */
         bool permitsCalls() const { return mode != ToolChoiceMode::None; }
@@ -132,6 +141,7 @@ namespace llaminar2
         std::optional<bool> enable_thinking; ///< Omission selects the loaded model's reasoning default.
         /// Validated OpenAI reasoning_effort ("none", "minimal", "low", "medium",
         /// "high", "xhigh", "max"); "none" disables thinking. Absent: model default.
+        /// RequestDialect::DeepSeekV41 also gives "1" to "100".
         std::optional<std::string> reasoning_effort;
         std::string model;          ///< Model identifier from request (optional)
 
@@ -160,8 +170,8 @@ namespace llaminar2
         /// Validated tool choice control; raw request JSON is not retained.
         ToolChoicePolicy tool_choice;
 
-        /// Allow model to call multiple tools in a single response.
-        bool parallel_tool_calls{false};
+        /// Allow model to call multiple tools in a single response. Only DeepSeek-V4.1 obeys false: its answer ends with the first call.
+        bool parallel_tool_calls{true};
 
         /// One image_url content part: its message/part slot and data: URL.
         struct ImagePart
@@ -218,6 +228,14 @@ namespace llaminar2
         /// Construct a no-op splitter (no thinking support)
         StreamingThinkSplitter();
 
+        /**
+         * @brief Start the reasoning phase of a model whose closing marker is known by its token.
+         * @details Such a model writes the same spelling as ordinary text when it quotes it, for example from a file. Only
+         * closeReasoning() ends the reasoning, and no byte of either field is removed.
+         * @param end_tag Spelling of the closing token.
+         */
+        static StreamingThinkSplitter closedByToken(const std::string &end_tag);
+
         /// Process a token's text. Returns the field name ("reasoning_content" or "content")
         /// and the text to emit. May return empty text if buffering a partial tag match.
         struct SplitResult
@@ -227,6 +245,9 @@ namespace llaminar2
         };
         /** @brief Consume one tokenizer piece, retaining a possible partial marker. */
         SplitResult process(const std::string &token_text);
+
+        /** @brief End the reasoning at the closing token, whose spelling is then no output. Only for closedByToken() while inThinking(). */
+        void closeReasoning();
 
         /// Flush any buffered partial tag match (call at end of generation)
         SplitResult flush();
@@ -255,6 +276,7 @@ namespace llaminar2
         std::string start_tag_;
         std::string end_tag_;
         std::vector<std::string> reasoning_exits_; ///< Content-opening markers accepted while reasoning.
+        bool closed_by_token_ = false; ///< The spelling of end_tag_ has no meaning.
         Phase phase_{Phase::Reasoning}; ///< Single authority for output transitions.
         std::string buffer_;     ///< Buffer for partial end-tag matches
     };
@@ -353,9 +375,14 @@ namespace llaminar2
 
         /// Parse a JSON string into a validated ChatCompletionRequest.
         /// On failure, returns an error ChatCompletionResponse.
+        /// @param dialect How the served model reads the request, see requestDialect().
         static std::optional<ChatCompletionRequest> parseRequest(
             const std::string &json_body,
-            ChatCompletionResponse &error_out);
+            ChatCompletionResponse &error_out,
+            RequestDialect dialect = RequestDialect::Common);
+
+        /** @return How the chat format of the loaded model reads a request. */
+        RequestDialect requestDialect() const;
 
         /// Execute inference for a validated request (non-streaming).
         ChatCompletionResponse handleRequest(const ChatCompletionRequest &request,
@@ -394,14 +421,7 @@ namespace llaminar2
          * @param serializer Runs a function on the thread that owns the runner: reads of live runner
          *        state, and image encoding, which computes with the same worker team.
          */
-        void setGenerationLaneFactory(GenerationLaneFactory factory, RunnerReadSerializer serializer)
-        {
-            // Snapshot before any concurrent request runs: handler threads then
-            // never read the runner while the serving thread mutates it.
-            metadata_ = ChatRunnerMetadata::snapshot(runner_);
-            lane_factory_ = std::move(factory);
-            runner_reads_ = std::move(serializer);
-        }
+        void setGenerationLaneFactory(GenerationLaneFactory factory, RunnerReadSerializer serializer);
 
         /// Generate a unique chat completion ID (e.g., "chatcmpl-a1b2c3d4e5f6")
         static std::string generateRequestId();

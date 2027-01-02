@@ -232,6 +232,26 @@ namespace llaminar2
          * Other architectures, unauthenticated/absent sources, distributed cliques
          * and explicit choices retain their own policies. No model path or filename participates.
          */
+        /** @return Whether one participant computes the dense layers and, beside a CUDA card, only CPUs hold routed experts. */
+        bool isCardsWithCPUExperts(const std::vector<RankExecutionPlan> &plans, const MoERoutedExpertPlacementPlan *experts)
+        {
+            const auto cuda = [](const GlobalDeviceAddress &member) { return member.device_type == DeviceType::CUDA; };
+            if (!experts || !experts->enabled)
+                return plans.size() == 1u && plans.front().local_tp_devices.size() <= 1u && plans.front().local_pp_devices.empty() && plans.front().my_domains.empty();
+            const auto domain = std::ranges::find(experts->domains, experts->continuation_domain, &RoutedExpertDomain::name);
+            if (domain == experts->domains.end() || domain->participants.empty() ||
+                (domain->participants.size() > 1u && !std::ranges::all_of(domain->participants, cuda)) ||
+                (!experts->shared_expert_domain.empty() && experts->shared_expert_domain != domain->name) ||
+                (!experts->base_model_domain.empty() && experts->base_model_domain != domain->name))
+                return false;
+            return experts->domains.size() == 1u ||
+                   (domain->participants.front().device_type == DeviceType::CUDA && std::ranges::all_of(experts->domains, [&](const RoutedExpertDomain &other) {
+                       return &other == &*domain || std::ranges::all_of(other.participants, [&](const GlobalDeviceAddress &member) {
+                                  return member.isCPU() && member.sameHost(domain->participants.front());
+                              });
+                   }));
+        }
+
         /** @brief Return true when a domain owns >=2 distinct homogeneous local GPUs on one rank. */
         bool isDistinctLocalGPUDomain(
             const std::vector<GlobalDeviceAddress> &devices,
@@ -339,6 +359,9 @@ namespace llaminar2
             if (model.name == "deepseek4" && distinct_local_gpu_domain && devices.front().device_type == DeviceType::CUDA &&
                 !mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
                 ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow)
+                return MTPTerminalHeadPolicy::VocabularySharded;
+            // Its cards always compute every dense layer together. A whole head on each of them would take the place of 34 routed experts per card.
+            if (model.name == "deepseek41" && distinct_local_gpu_domain && devices.front().device_type == DeviceType::CUDA)
                 return MTPTerminalHeadPolicy::VocabularySharded;
             const auto resolved_sidecar_policy = mtpSidecarDensePolicyForDomain(
                 mtp.sidecar_dense_policy, devices, ranks, model);
@@ -544,6 +567,21 @@ namespace llaminar2
                 return !caps.compute.admits(device.device_type);
             }))
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        for (const auto &plan : plans)
+        {
+            const auto &table = plan.runtime.ngram_table_policy;
+            if (caps.row_table_whole_on_host && table.storage != ImmutableRowStoragePreference::RAM && table.storage != ImmutableRowStoragePreference::MemoryMapped)
+                throw std::invalid_argument(std::string(caps.row_table_storage_message));
+            if (caps.row_table_whole_on_host && table.isFixedHeadSharded())
+                throw std::invalid_argument(model_config.name + ": the n-gram table stays whole; remove --ngram-distribution fixed-head-sharded");
+            if (!caps.routed_expert_ssd_storage && plan.runtime.moe_expert_storage_policy.enabled())
+                throw std::invalid_argument(std::string(caps.routed_expert_storage_message));
+        }
+        if (caps.prefix_slots > 0 && config.prefix_cache.enabled && (config.prefix_cache.storage_mode != PrefixCacheStorageMode::Device || config.prefix_cache.slots.value_or(0) < 1))
+            throw std::invalid_argument(std::string(caps.prefix_slots_message));
+        if (caps.participants == ModelParticipants::CardsWithCPUExperts && !isCardsWithCPUExperts(plans, config.moe_routed_expert_plan.get()))
+            throw std::invalid_argument(std::string(caps.participants_message));
+        if (!caps.several_requests && (config.batch_size != 1 || config.parallel > 1)) throw std::invalid_argument(std::string(caps.single_request_message));
         if (caps.rocm_whole_model_only)
         {
             std::optional<GlobalDeviceAddress> rocm;

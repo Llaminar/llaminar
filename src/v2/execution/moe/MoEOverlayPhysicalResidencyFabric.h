@@ -77,6 +77,11 @@ namespace llaminar2
          * alter physical weight layout or source-contract equality.
          */
         int execution_frequency_weight = 1;
+        /**
+         * Experts that this layer gets on a preferred tier of automatic size, relative to the other layers. Equal shares give an even split.
+         * Like the weight above it only steers the setup.
+         */
+        int automatic_fill_share = 1;
 
         /** @return Whether every role appears exactly once with valid metadata. */
         [[nodiscard]] bool valid() const noexcept;

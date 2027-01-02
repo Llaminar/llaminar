@@ -16,6 +16,7 @@
 
 namespace llaminar2
 {
+    class MoEExpertOwnerMap;
     struct MoERoutedExpertPlacementPlan;
     struct MoEExpertOverlayExecutionPlan;
     struct OrchestrationConfig;
@@ -36,6 +37,17 @@ namespace llaminar2
      */
     std::vector<DeviceId> admittedOverlayPreparedWeightDevices(
         const MoERoutedExpertPlacementPlan& plan, const MoEExpertOverlayExecutionPlan& execution);
+
+    /**
+     * @brief Tell whether a local device holds experts only, and the live placement gives it none.
+     * @param plan Placement whose tiers and domains @p owners describes.
+     * @param owners Live owners of whole experts.
+     * @param world_rank Rank that owns @p device.
+     * @param device Device with no prepared weight record.
+     * @return True only when the absence of records is correct. A tier can have experts while one of its members has none.
+     */
+    bool overlayDeviceNeedsNoPreparedWeights(
+        const MoERoutedExpertPlacementPlan& plan, const MoEExpertOwnerMap& owners, int world_rank, DeviceId device);
 
     /**
      * @brief Compare the physical MTP preparation contract for dense and MoE reuse.

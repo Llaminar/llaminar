@@ -36,6 +36,7 @@
 #include "models/GraphTypes.h"
 #include "utils/DebugEnv.h"
 #include <filesystem>
+#include <nlohmann/json.hpp>
 
 using namespace llaminar2;
 
@@ -554,6 +555,31 @@ TEST(Test__PrefixMTPConfig, DynamicDepthExplicitMaximumOverridesFullRange)
     EXPECT_EQ(
         resolveMTPDeviceGenerationDepthPolicy(config.mtp).maximum_depth,
         3);
+}
+
+TEST(Test__PrefixMTPConfig, PrefixSlotsSurviveTheDocumentAndOlderOnesHaveNone)
+{
+    const auto parse = [](std::initializer_list<const char *> arguments) {
+        ArgvHelper args(arguments);
+        return createOrchestrationConfigParser()->parseArgs(args.argc(), args.argv());
+    };
+    const auto plain = parse({"llaminar2"}), asked = parse({"llaminar2", "--prefix-cache-storage", "device", "--prefix-cache-slots", "6"});
+    EXPECT_FALSE(plain.prefix_cache.storage_authored);
+    EXPECT_FALSE(plain.prefix_cache.slots);
+    EXPECT_TRUE(asked.prefix_cache.storage_authored);
+    EXPECT_EQ(asked.prefix_cache.slots, 6);
+    for (const auto *config : {&plain, &asked})
+    {
+        const auto restored = deserializeOrchestrationConfig(serializeOrchestrationConfig(*config));
+        EXPECT_EQ(restored.prefix_cache.storage_authored, config->prefix_cache.storage_authored);
+        EXPECT_EQ(restored.prefix_cache.slots, config->prefix_cache.slots);
+    }
+    auto older = nlohmann::json::parse(serializeOrchestrationConfig(asked));
+    ASSERT_EQ(older.at("configuration").at("prefix_cache").erase("slots"), 1u);
+    ASSERT_EQ(older.at("configuration").at("prefix_cache").erase("storage_authored"), 1u);
+    const auto restored = deserializeOrchestrationConfig(older.dump());
+    EXPECT_FALSE(restored.prefix_cache.slots);
+    EXPECT_FALSE(restored.prefix_cache.storage_authored);
 }
 
 TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)

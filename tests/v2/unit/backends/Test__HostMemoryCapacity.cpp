@@ -30,6 +30,138 @@ namespace llaminar2::test
         constexpr std::size_t kKiB = 1024;
     }
 
+    /** @test The limit of a control group counts use that cannot be reclaimed, in both versions of the files. */
+    TEST(HostMemoryCapacity, MemoryGroupLimitIgnoresReclaimableFileCache)
+    {
+        constexpr auto v1 = "cache 500\ninactive_file 1\nactive_file 1\ntotal_cache 600\ntotal_shmem 200\ntotal_inactive_file 300\ntotal_active_file 100\n";
+        using Group = MemoryGroupAvailability;
+        const auto left = [](std::size_t bytes) { return Group{.limit = Group::Limit::Bytes, .bytes = bytes}; };
+        EXPECT_EQ(parseMemoryGroupAvailability("1000\n", "900\n", v1), left(500));
+        EXPECT_EQ(parseMemoryGroupAvailability("1000\n", "900\n", "anon 500\ninactive_file 250\nactive_file 50\n"), left(400));
+        EXPECT_EQ(parseMemoryGroupAvailability("1000\n", "1400\n", "inactive_file 100\nactive_file 0\n"), left(0));
+        EXPECT_EQ(parseMemoryGroupAvailability("max\n", "900\n", v1).limit, Group::Limit::None);
+        EXPECT_EQ(parseMemoryGroupAvailability("9223372036854771712\n", "900\n", v1).limit, Group::Limit::None) << "version 1 without a limit";
+        EXPECT_EQ(parseMemoryGroupAvailability("", "", "").limit, Group::Limit::Unreadable);
+        EXPECT_EQ(parseMemoryGroupAvailability("1000\n", "", v1).limit, Group::Limit::Unreadable);
+    }
+
+    /** @test Ranks hold more than they plan, so a plan that just fits would be killed while it loads. */
+    TEST(HostMemoryCapacity, MemoryGroupCheckKeepsRoomForWhatNoPlanContains)
+    {
+        using Group = MemoryGroupAvailability;
+        constexpr std::size_t planned = std::size_t{320} << 30;
+        const auto refusal = [&](Group::Limit limit, std::size_t bytes) { return Group{.limit = limit, .bytes = bytes}.refusal(planned, 2); };
+        EXPECT_EQ(refusal(Group::Limit::Bytes, planned + 2 * kUnplannedHostBytesPerRank), "");
+        EXPECT_NE(refusal(Group::Limit::Bytes, planned + 2 * kUnplannedHostBytesPerRank - 1).find("still allows"), std::string::npos);
+        EXPECT_NE(refusal(Group::Limit::Bytes, planned - 1).find("takes all 2 ranks of the host for members of this one group"), std::string::npos);
+        EXPECT_EQ(refusal(Group::Limit::None, 0), "");
+        EXPECT_EQ(refusal(Group::Limit::Unreadable, 0), "");
+    }
+
+    namespace
+    {
+        /** @brief A mounted control-group tree in a temporary directory. */
+        class MemoryGroupTree
+        {
+        public:
+            using Group = MemoryGroupAvailability;
+            MemoryGroupTree()
+            {
+                static int count = 0;
+                mount_ = std::filesystem::temp_directory_path() / ("llaminar-cgroup-" + std::to_string(::getpid()) + "-" + std::to_string(count++));
+                std::filesystem::create_directories(mount_);
+            }
+            ~MemoryGroupTree() { std::filesystem::remove_all(mount_); }
+            /** @brief Write the counters of a version 2 group; its path is relative to the mount. */
+            void v2(const std::string &path, const std::string &limit, int used) const
+            {
+                write(path, {{"memory.max", limit}, {"memory.current", std::to_string(used)}, {"memory.stat", "inactive_file 0\nactive_file 10\n"}});
+            }
+            /** @brief Write those of a version 1 group below the directory of the memory controller. */
+            void v1(const std::string &path, const std::string &limit, int used) const
+            {
+                write("memory/" + path, {{"memory.limit_in_bytes", limit}, {"memory.usage_in_bytes", std::to_string(used)},
+                                         {"memory.stat", "total_inactive_file 10\ntotal_active_file 0\n"}});
+            }
+            /** @brief Create a group whose counters cannot be read. */
+            void bare(const std::string &path) const { std::filesystem::create_directories(mount_ / path); }
+            Group observe(const std::string &groups) const { return observeMemoryGroupAvailability(mount_, groups); }
+            static Group left(std::size_t bytes) { return {.limit = Group::Limit::Bytes, .bytes = bytes}; }
+
+        private:
+            void write(const std::string &path, const std::vector<std::pair<const char *, std::string>> &files) const
+            {
+                bare(path);
+                for (const auto &[name, text] : files) std::ofstream(mount_ / path / name) << text << "\n";
+            }
+            std::filesystem::path mount_;
+        };
+        constexpr auto kNoLimitV1 = "9223372036854771712";
+        constexpr auto kV1Lines = "12:devices:/slurm/job_1\n7:cpuset,memory:/slurm/job_1/step_0\n1:name=systemd:/other\n0::/\n";
+    } // namespace
+
+    /** @test Without a namespace the limit of a process lies below the mount root, in both versions. */
+    TEST(HostMemoryGroup, LimitOfTheProcessOwnGroup)
+    {
+        MemoryGroupTree two;
+        two.v2("system.slice", "max", 900);
+        two.v2("system.slice/job.scope", "1000", 410); // The root of a host has no counters.
+        EXPECT_EQ(two.observe("0::/system.slice/job.scope\n"), two.left(600));
+        MemoryGroupTree one;
+        one.v1("", kNoLimitV1, 5000);
+        one.v1("slurm/job_1", kNoLimitV1, 700);
+        one.v1("slurm/job_1/step_0", "1000", 310);
+        EXPECT_EQ(one.observe(kV1Lines), one.left(700));
+    }
+
+    /** @test A limit holds for every group below it, so the smallest one on the way to the root counts. */
+    TEST(HostMemoryGroup, LimitOfAParentOnly)
+    {
+        MemoryGroupTree two;
+        two.v2("user.slice", "800", 110);
+        two.v2("user.slice/run.scope", "max", 50);
+        two.v2("other", "20", 10); // Not on the way.
+        EXPECT_EQ(two.observe("0::/user.slice/run.scope\n"), two.left(700));
+        two.v2("user.slice/run.scope", "5000", 50);
+        EXPECT_EQ(two.observe("0::/user.slice/run.scope\n"), two.left(700)) << "the larger limit of the group itself decided";
+        MemoryGroupTree one;
+        one.v1("slurm/job_1", "900", 410);
+        one.v1("slurm/job_1/step_0", kNoLimitV1, 50);
+        EXPECT_EQ(one.observe(kV1Lines), one.left(500));
+    }
+
+    /** @test A container sees the path of its group on the host, and its mount root is that group. A path outside the namespace is no better. */
+    TEST(HostMemoryGroup, PathThatTheMountDoesNotContain)
+    {
+        MemoryGroupTree two;
+        two.v2("", "1000", 210);
+        for (const char *groups : {"0::/kubepods.slice/pod.slice/container.scope\n", "0::/../other.scope\n", "0::/\n", ""}) EXPECT_EQ(two.observe(groups), two.left(800)) << groups;
+        MemoryGroupTree one;
+        one.v1("", "1000", 310);
+        for (const char *groups : {"7:memory:/kubepods.slice/container.scope\n0::/\n", ""}) EXPECT_EQ(one.observe(groups), one.left(700)) << groups;
+    }
+
+    /** @test No limit on the way differs from counters that nobody can read. */
+    TEST(HostMemoryGroup, NoLimitAndUnreadableCounters)
+    {
+        using Limit = MemoryGroupAvailability::Limit;
+        MemoryGroupTree two;
+        two.v2("a", "max", 1);
+        two.v2("a/b", "max", 1);
+        EXPECT_EQ(two.observe("0::/a/b\n").limit, Limit::None);
+        two.bare("a/b/c");
+        EXPECT_EQ(two.observe("0::/a/b/c\n").limit, Limit::None) << "the groups above can be read";
+        two.v2("a", "1000", 110);
+        EXPECT_EQ(two.observe("0::/a/b/c\n"), two.left(900));
+        MemoryGroupTree one;
+        one.v1("", kNoLimitV1, 1);
+        one.v1("slurm/job_1/step_0", kNoLimitV1, 1);
+        EXPECT_EQ(one.observe(kV1Lines).limit, Limit::None);
+        MemoryGroupTree none;
+        none.bare("a");
+        for (const char *groups : {"0::/a\n", "7:memory:/a\n", "", "no line of this file"}) EXPECT_EQ(none.observe(groups).limit, Limit::Unreadable) << groups;
+    }
+
     TEST(Test__HostMemoryCapacity, ParsesNumaGrammarWithoutDoubleChargingTmpfs)
     {
         const auto observation = parseLinuxHostMemoryInfo(
@@ -104,6 +236,89 @@ namespace llaminar2::test
             "Node 0 Active(file):    20000 kB\n"
             "Node 0 Dirty:           25000 kB\n");
         EXPECT_EQ(all_dirty.admission_available_bytes, 15000 * kKiB);
+    }
+
+    namespace
+    {
+        /// Recorded on a host with two nodes after other large models were read (Linux 4.18).
+        constexpr std::string_view kNode0 =
+            "Node 0 MemTotal:       263385692 kB\n"
+            "Node 0 MemFree:        60782976 kB\n"
+            "Node 0 Active(file):   102697420 kB\n"
+            "Node 0 Inactive(file): 44545188 kB\n"
+            "Node 0 Dirty:                88 kB\n"
+            "Node 0 Writeback:             0 kB\n"
+            "Node 0 Mapped:           635464 kB\n"
+            "Node 0 Shmem:            657776 kB\n";
+        constexpr std::string_view kNode1 =
+            "Node 1 MemTotal:       264176056 kB\n"
+            "Node 1 MemFree:        32368772 kB\n"
+            "Node 1 Active(file):   111744604 kB\n"
+            "Node 1 Inactive(file): 45274728 kB\n"
+            "Node 1 Dirty:              1008 kB\n"
+            "Node 1 Writeback:             0 kB\n"
+            "Node 1 Mapped:          1447584 kB\n"
+            "Node 1 Shmem:           1878072 kB\n";
+        constexpr std::string_view kZones =
+            "Node 0, zone      DMA\n  per-node stats\n      nr_inactive_file 11136297\n"
+            "Node 0, zone    DMA32\n  pages free     280343\n        min      52\n        low      352\n        high     652\n        managed  310198\n"
+            "        protection: (0, 0, 255985, 255985, 255985)\n"
+            "Node 0, zone   Normal\n  pages free     14912695\n        min      11412\n        low      76944\n        high     142476\n        managed  65532385\n"
+            "  pagesets\n    cpu: 0\n              count: 117\n              high:  378\n              batch: 63\n"
+            "Node 0, zone  Movable\n  pages free     0\n        min      0\n        low      0\n        high     0\n"
+            "Node 1, zone      DMA\n  pages free     0\n        min      0\n        low      0\n        high     0\n"
+            "Node 1, zone   Normal\n  pages free     11800724\n        min      11501\n        low      77542\n        high     143583\n        managed  66044014\n";
+        constexpr std::size_t kReserve0 = (352 + 255985 + 76944) * 4 * kKiB, kReserve1 = std::size_t{77542} * 4 * kKiB;
+    } // namespace
+
+    TEST(Test__HostMemoryCapacity, ReadsWhatANodeKeepsForItself)
+    {
+        EXPECT_EQ(parseNodeReserveBytes(kZones, 0, 4096), kReserve0);
+        EXPECT_EQ(parseNodeReserveBytes(kZones, 1, 4096), kReserve1);
+        EXPECT_EQ(parseNodeReserveBytes(kZones, 2, 4096), std::nullopt);
+        EXPECT_EQ(parseNodeReserveBytes("", 0, 4096), std::nullopt);
+        EXPECT_EQ(parseNodeReserveBytes("Node 0, zone Normal\n        low\n", 0, 4096), std::nullopt);
+        // The protected pages of a lower zone count once, and only as far as they are free.
+        const auto lower = [](const char *free, const char *protection) {
+            return parseNodeReserveBytes(std::string("Node 0, zone DMA32\n  pages free     ") + free + "\n        low      352\n        protection: " + protection + "\n", 0, 4096).value() / 4096;
+        };
+        EXPECT_EQ(lower("280343", "(0, 0, 255985, 255985, 255985)"), 352u + 255985u);
+        EXPECT_EQ(lower("2816", "(0, 1172, 257158, 257158, 257158)"), 2816u);
+        EXPECT_EQ(lower("100", "(0, 0, 257158)"), 352u);
+        EXPECT_EQ(lower("280343", "(0, 0, 0)"), 352u);
+    }
+
+    /**
+     * Regression: the complete DeepSeek-V4.1 model was refused after other models had been read, although their cache was clean.
+     * The kernel reclaims it for a bound allocation, so all of it counts but the mapped pages, the low watermark and the protected pages of lower zones.
+     */
+    TEST(Test__HostMemoryCapacity, AdmitsCleanActiveFileCacheDownToTheReserve)
+    {
+        const auto before = parseLinuxHostMemoryInfo(kNode0).admission_available_bytes + parseLinuxHostMemoryInfo(kNode1).admission_available_bytes;
+        const auto first = parseLinuxHostMemoryInfo(kNode0, kReserve0).admission_available_bytes, second = parseLinuxHostMemoryInfo(kNode1, kReserve1).admission_available_bytes;
+        EXPECT_EQ(first, (60782976ull + 44545188ull + 102697420ull - 88ull - 635464ull) * kKiB - kReserve0);
+        EXPECT_EQ(second, (32368772ull + 45274728ull + 111744604ull - 1008ull - 1447584ull) * kKiB - kReserve1);
+        // What the two ranks of a refused start planned. Its log has only the sums of the nodes (189 and 158 GB); the files above are of a later
+        // moment on the same host, which would have been refused as well.
+        constexpr std::size_t kPlanned = 281537800032ull + 65698460928ull;
+        EXPECT_LT(before, kPlanned);
+        EXPECT_GT(first + second, kPlanned);
+    }
+
+    TEST(Test__HostMemoryCapacity, ActiveFileCreditKeepsHalfWithoutEvidenceAndBesideMappedFiles)
+    {
+        const auto available = [](std::string_view more, std::optional<std::size_t> low) {
+            return parseLinuxHostMemoryInfo("Node 0 MemTotal: 100000 kB\nNode 0 MemFree: 10000 kB\nNode 0 Inactive(file): 5000 kB\nNode 0 Active(file): 40000 kB\n" + std::string(more), low)
+                       .admission_available_bytes / kKiB;
+        };
+        const std::string mapped = "Node 0 Mapped: 4000 kB\n", many = "Node 0 Mapped: 39000 kB\n", dirty = "Node 0 Dirty: 30000 kB\n";
+        EXPECT_EQ(available(mapped, std::nullopt), 35000u) << "no /proc/zoneinfo";
+        EXPECT_EQ(available("", 1000 * kKiB), 35000u) << "no Mapped field";
+        EXPECT_EQ(available(mapped, 1000 * kKiB), 50000u);
+        EXPECT_EQ(available(many, 1000 * kKiB), 35000u) << "never less than without the reserve";
+        EXPECT_EQ(available(mapped + dirty, 1000 * kKiB), 20000u) << "dirty pages are not clean";
+        EXPECT_EQ(available(mapped + dirty, 90000 * kKiB), 20000u);
+        EXPECT_EQ(available(mapped, 1u << 30), 35000u);
     }
 
     TEST(Test__HostMemoryCapacity, CapsActiveFileCreditAtKernelMemAvailable)

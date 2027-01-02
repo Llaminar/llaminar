@@ -147,7 +147,7 @@ public:
     static ImmutableRowTableLayoutGeometry sourceLayout(
         const ImmutableRowTableLayoutGeometry& layout,const AdaptiveVRAMRAMSSDRequest& request)
     {
-        if(layout.sourceServices().size()!=1 || layout.sourceServices().front().windows.storage()!=request.sourceStorage())
+        if(layout.sourceServices().size()!=1 || layout.sourceServices().front().policy.storage()!=request.sourceStorage())
             throw std::invalid_argument("Adaptive source differs from its explicit original backing");
         if(layout.consumers().empty())throw std::invalid_argument("Adaptive source lost its original consumers");
         if(request.placement.mode!=AdaptiveGPUCachePlacementMode::DeclaredRankLocal){
@@ -308,7 +308,7 @@ public:
     {
         if (request.placement.mode != AdaptiveGPUCachePlacementMode::ConsumerLocal ||
             layout.adaptiveGPUDomain() != ImmutableRowTableAdaptiveGPUDomain::ConsumerLocal ||
-            layout.sourceServices().size() != 1 || layout.sourceServices().front().windows.storage()!=request.sourceStorage())
+            layout.sourceServices().size() != 1 || layout.sourceServices().front().policy.storage()!=request.sourceStorage())
             throw std::invalid_argument("Grouped CPU source requires exact consumer-local placement and original backing");
         return CpuAdaptiveImmutableRowCacheGeometry::forSubordinateGPUs(
             layout, layout.sourceServices().front().allocator, request.host.policy);

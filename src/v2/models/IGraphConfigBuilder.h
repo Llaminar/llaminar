@@ -23,9 +23,12 @@
 #include "../execution/local_execution/device/LayerDevicePlacement.h"
 #include "../execution/mpi_orchestration/IExecutionPlanBuilder.h" // For ModelConfig
 #include "../loaders/IWeightManager.h"                            // For IWeightManager interface
+#include "../kernels/common/ExpertSwiGLUActivationPolicy.h"
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace llaminar2
 {
@@ -36,6 +39,7 @@ namespace llaminar2
     class IModelContext;
     class IKVCache;
     class TensorBase;
+    struct GGUFModel;
     /**
      * @brief Result of building graph configuration
      *
@@ -145,6 +149,43 @@ namespace llaminar2
         virtual bool populateFromModelContext(
             IModelContext &ctx,
             GraphConfig &config) = 0;
+
+        /**
+         * @brief Refuse a file whose tensors no kernel of the participant's backend can read, before weights are loaded.
+         * @param ctx Model context with the exact directory.
+         * @param device Compute device of the participant; its configuration is already populated.
+         * @throws std::invalid_argument naming the tensor. The default accepts every file.
+         */
+        virtual void admitTensorFormats(IModelContext &ctx, DeviceId device) const
+        {
+            (void)ctx;
+            (void)device;
+        }
+
+        /**
+         * @brief Experts that a layer gets on a preferred tier of automatic size, relative to the other layers.
+         * @param model Exact directory of the model.
+         * @param layers Model layers with routed experts.
+         * @return One positive share per entry of @p layers, or nothing for an even split, which is the default.
+         */
+        [[nodiscard]] virtual std::vector<int> automaticExpertFillShares(const GGUFModel &model, std::span<const int> layers) const
+        {
+            (void)model;
+            (void)layers;
+            return {};
+        }
+
+        /**
+         * @brief Operand limit of the routed experts of a layer, for a runner that holds only the file of the model.
+         * @return The policy that the model's own graph uses; the default is ordinary SwiGLU.
+         * @throws std::invalid_argument when the metadata of the model is invalid.
+         */
+        [[nodiscard]] virtual ExpertSwiGLUActivationPolicy routedExpertSwiGLU(const GGUFModel &model, int layer) const
+        {
+            (void)model;
+            (void)layer;
+            return {};
+        }
 
         /**
          * @brief Build model weights from a generic weight accessor

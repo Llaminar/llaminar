@@ -22,7 +22,8 @@ namespace llaminar2
         const int32_t *sequence_lengths_device_override,
         std::span<const int> request_real_lengths,
         std::optional<RemotePrefillTransactionGeometry>
-            remote_prefill_geometry)
+            remote_prefill_geometry,
+        int prompt_rows_after)
     {
         // Enable device-scoped logging for this execution
         // All LOG_* calls from this thread will include the device ID
@@ -748,6 +749,7 @@ namespace llaminar2
                 return std::nullopt;
             }
         }
+        input.prompt_rows_after = graph_builder_ ? graph_builder_->relevantPromptRowsAfter(prompt_rows_after) : 0;
         input.execution_role = execution_role;
         input.execution_phase =
             new_phase == InferencePhase::DECODE
@@ -1558,6 +1560,9 @@ namespace llaminar2
         // GPU: logits remain on device (DEVICE_AUTHORITATIVE) — avoid massive D2H transfer.
         // Callers that need host data should call logits() explicitly.
         // CPU: logits are already on host, fp32_data() is essentially free.
+        // A prompt chunk without a head leaves the logits of an earlier forward behind; they are not a result of this one.
+        if (output.without_head)
+            return nullptr;
         if (state_.device_id.is_gpu())
             return reinterpret_cast<const float *>(logits_output);
         return logits_output ? logits_output->fp32_data() : nullptr;
@@ -1960,7 +1965,8 @@ namespace llaminar2
                         RemotePrefillTransactionGeometry{
                             .physical_rows_per_request =
                                 chunk.bucket_seq_len,
-                        });
+                        },
+                        /*prompt_rows_after=*/seq_len - relative_offset - chunk.real_count);
                     endPrefillChunkSnapshotDiagnostics(chunk);
                     snapshot_scope_active = false;
                 }
@@ -2212,10 +2218,14 @@ namespace llaminar2
 
         std::vector<ForwardInput> chunk_inputs;
         chunk_inputs.reserve(chunk_bindings.size());
-        for (const auto &binding : chunk_bindings)
+        int rows_after = seq_len;
+        for (std::size_t index = 0; index < chunk_bindings.size(); ++index)
         {
+            const auto &binding = chunk_bindings[index];
             ForwardInput chunk_input = input;
             chunk_input.device_prefill_chunk = binding;
+            rows_after -= planned_chunks.chunks[index].real_count;
+            chunk_input.prompt_rows_after = graph_builder_ ? graph_builder_->relevantPromptRowsAfter(rows_after) : 0;
             // Shifted-MTP identity embeds the materializer's physical width.
             // Seal it through its existing authority too; copying the largest
             // bucket's predictor identity would miss the retained smaller graph.

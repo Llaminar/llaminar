@@ -263,6 +263,8 @@ namespace llaminar2
     {
         CompleteAtConstruction = 0,
         SparseOverlayInvocationPublished = 1,
+        /// A GPU participant that owns no expert of the layer. The stage only declares the layer for the resident grid that replaces it; running it fails.
+        DeclarationWithoutExperts = 2,
     };
 
     /**
@@ -2308,6 +2310,13 @@ namespace llaminar2
             bool force_grouped_verifier_prefill_for_decode = false;
             bool force_decode_equivalent_verifier_prefill = false;
             /**
+             * @brief Give every row the bytes of its own decode in ordinary CPU work of the declared @ref phase.
+             *
+             * It selects the arithmetic of the verifier rows and nothing else: the rows are no MTP work and are
+             * counted under their phase. The constructor refuses it on a GPU, without a phase, and for verifier work.
+             */
+            bool decode_equivalent_rows = false;
+            /**
              * @brief Borrow the resident live-row publication for padded work.
              *
              * A shared expert participates in every live row, not every slot
@@ -2573,6 +2582,8 @@ namespace llaminar2
         bool shouldUseGroupedVerifierPrefillRoute() const;
         /** @return Whether verifier rows must use the serial decode oracle. */
         bool shouldUseDecodeEquivalentVerifierPrefill() const;
+        /** @return Whether ordinary rows need the grouped kernels whose rows are independent; one row alone already is a decode. */
+        bool shouldUseDecodeEquivalentOrdinaryRows() const;
         /** @return Whether ordinary single-row execution uses grouped tables. */
         bool shouldUseGroupedDecodeRoute() const;
         /** @brief Execute the grouped verifier-prefill route when selected. */

@@ -1545,7 +1545,7 @@ namespace llaminar2
         };
         for (const auto &pool : pools)
         {
-            if (caps.rocm_whole_model_only && pool.size() > 1u && usesROCm(pool)) continue;
+            if (pool.size() > 1u && (caps.participants != ModelParticipants::Any || (caps.rocm_whole_model_only && usesROCm(pool)))) continue;
             const auto strategy = pool.size() == 1 ? OrchestrationStrategy::SingleDevice : OrchestrationStrategy::TensorParallel;
             if (!permitsPools(*policy, strategy, {pool})) continue;
             if (strategy == OrchestrationStrategy::TensorParallel &&
@@ -1591,7 +1591,8 @@ namespace llaminar2
             const bool cpu_single_moe =
                 pool.size() == 1 &&
                 pool.front().address.isCPU() &&
-                model.memoryProfile().expert_count > 0;
+                model.memoryProfile().expert_count > 0 &&
+                caps.routed_expert_ssd_storage;
             const auto requested_storage_mode = request.moe_expert_storage_policy.mode;
             const auto publishSsdVariants = [&](const OrchestrationConfig &base_config,
                                                 const ExecutionRankMembership &base_membership) {
@@ -1637,7 +1638,7 @@ namespace llaminar2
         const bool pipelines = policy->allows(OrchestrationStrategy::PipelineParallel) &&
             caps.pipeline_parallel;
         const bool overlays =
-            routed_model &&
+            routed_model && caps.participants == ModelParticipants::Any &&
             policy->allows(OrchestrationStrategy::ExpertOverlay);
         if (!pipelines && !overlays)
         {

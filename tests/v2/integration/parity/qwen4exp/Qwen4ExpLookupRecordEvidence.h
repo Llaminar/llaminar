@@ -72,8 +72,8 @@ inline Qwen4ExpLookupCounterRole classifyQwen4ExpLookupCounter(
     }
     else
     {
-        constexpr std::array<std::string_view, 7> common{
-            "requests", "ids", "native_bytes", "failures", "window_hits", "window_misses", "window_evictions"};
+        constexpr std::array<std::string_view, 6> common{
+            "requests", "ids", "native_bytes", "failures", "ready_rows", "waited_rows"};
         constexpr std::array<std::string_view, 5> mapped{
             "intervals", "id_bytes", "metadata_bytes", "acknowledgement_bytes", "terminal_bytes"};
         constexpr std::array<std::string_view, 8> adaptive{
