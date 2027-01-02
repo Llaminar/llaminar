@@ -32,7 +32,7 @@ namespace
         verifier_undo::save(u, row, static_cast<unsigned>(position), seat);
     }
 
-    /** @brief One block per layer saves only the device-counted live non-anchor rows (1..*liveRows). */
+    /** @brief Striped-row save of only the device-counted live non-anchor rows (1..*liveRows). */
     __global__ void saveVerifierRowsCounted(const VerifierUndoLayer *layers, const std::int32_t *positions, const std::uint32_t *seats,
         const std::uint8_t *reqFirst, unsigned seatCount, unsigned maxRows, unsigned perSeatRows, const std::uint32_t *liveRows)
     {
@@ -42,7 +42,7 @@ namespace
         const unsigned checkWidth = reqFirst ? (serving_step::kMaxDrafts + 1u) : perSeatRows;
         if (!u.saved || !u.valid(checkWidth)) __trap();
 #pragma unroll 1
-        for (unsigned row = 0u; row < live; ++row)
+        for (unsigned row = blockIdx.y; row < live; row += gridDim.y)
         {
             if (reqFirst && row == static_cast<unsigned>(reqFirst[row])) continue;
             const int position = positions[row];
@@ -108,7 +108,7 @@ namespace
         for (unsigned lane = 1; lane < a.hc; ++lane) sum = __fadd_rn(sum, x[std::size_t(lane) * a.hidden]);
         a.slice[row * a.pitch + column] = __fdiv_rn(sum, float(a.hc));
     }
-    /** @brief Persistent column-wide observer for device-counted live rows (hidden/256 blocks, zero idle blocks). */
+    /** @brief Persistent striped column-wide observer for device-counted live rows. */
     __global__ void observeVerifierRowsCounted(TapeArguments a)
     {
         const unsigned live = *a.liveRows;
@@ -116,7 +116,7 @@ namespace
         const std::size_t column = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
         if (column >= a.hidden) return;
 #pragma unroll 1
-        for (unsigned row = 0u; row < live; ++row)
+        for (unsigned row = blockIdx.y; row < live; row += gridDim.y)
         {
             const float *const x = a.streams + std::size_t(row) * a.hc * a.hidden + column;
             float sum = x[0];
@@ -140,7 +140,11 @@ void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, 
     const TapeArguments a{streams, bank.data() + static_cast<std::size_t>(ordinal) * hidden, static_cast<unsigned>(rows), static_cast<unsigned>(hc),
         static_cast<unsigned>(hidden), static_cast<unsigned>(layers) * static_cast<unsigned>(hidden), liveRows};
     if (liveRows)
-        observeVerifierRowsCounted<<<static_cast<unsigned>((static_cast<std::size_t>(hidden) + 255u) / 256u), 256, 0, native>>>(a);
+    {
+        const unsigned colBlocks = static_cast<unsigned>((static_cast<std::size_t>(hidden) + 255u) / 256u);
+        const unsigned rowStripes = rows >= 9 ? 8u : 1u;
+        observeVerifierRowsCounted<<<dim3(colBlocks, rowStripes), 256, 0, native>>>(a);
+    }
     else
         observeVerifierRows<<<static_cast<unsigned>((cells + 255u) / 256u), 256, 0, native>>>(a);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier rows tape could not be recorded");
@@ -180,7 +184,10 @@ void VerifierSaveProgram::record(void *stream) const
     if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread)
         throw std::invalid_argument("DeepSeek-V4 verifier save requires the stream of its forward");
     if (impl_->liveRows)
-        saveVerifierRowsCounted<<<impl_->layers, 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->reqFirst, impl_->seatCount, impl_->rows, impl_->perSeatRows, impl_->liveRows);
+    {
+        const unsigned rowStripes = impl_->rows >= 9u ? 8u : 1u;
+        saveVerifierRowsCounted<<<dim3(impl_->layers, rowStripes), 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->reqFirst, impl_->seatCount, impl_->rows, impl_->perSeatRows, impl_->liveRows);
+    }
     else
         saveVerifierRows<<<impl_->layers * impl_->rows, 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->reqFirst, impl_->seatCount, impl_->rows, impl_->perSeatRows);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier save could not be recorded");

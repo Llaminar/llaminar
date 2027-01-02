@@ -670,7 +670,7 @@ TEST_F(Test__CUDAEmbeddingGroupedVerifier, CountedLivePrefixPreservesTailAndMatc
             ASSERT_TRUE(ok);
         }
 
-        // Prove column-wide launch sizing: 1 node, gridDim.x == ceil(d_model / 256), never capacity-scaled.
+        // Prove striped column-wide launch sizing: 1 node, gridDim.x == ceil(d_model / 256), bounded row stripes (never capacity-scaled).
         std::size_t nodes = 0;
         ASSERT_EQ(cudaGraphGetNodes(captured.graph, nullptr, &nodes), cudaSuccess);
         ASSERT_EQ(nodes, 1u);
@@ -679,7 +679,7 @@ TEST_F(Test__CUDAEmbeddingGroupedVerifier, CountedLivePrefixPreservesTailAndMatc
         cudaKernelNodeParams launch{};
         ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &launch), cudaSuccess);
         EXPECT_EQ(launch.gridDim.x, static_cast<unsigned>((d_model + 255) / 256));
-        EXPECT_EQ(launch.gridDim.y, 1u);
+        EXPECT_EQ(launch.gridDim.y, 8u);
         EXPECT_EQ(launch.gridDim.z, 1u);
         EXPECT_EQ(launch.blockDim.x, 256u);
 

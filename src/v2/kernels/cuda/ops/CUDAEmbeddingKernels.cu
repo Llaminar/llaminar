@@ -106,7 +106,7 @@ extern "C"
         const int live = *live_rows;
         if (live <= 0 || live > capacity)
             __trap();
-        for (int row = 0; row < live; ++row)
+        for (int row = static_cast<int>(blockIdx.y); row < live; row += static_cast<int>(gridDim.y))
         {
             const int64_t local_id = int64_t(token_ids[row]) - int64_t(vocab_offset);
             const size_t out_idx = size_t(row) * size_t(d_model) + size_t(dim_idx);
@@ -131,8 +131,9 @@ extern "C"
         if (!stream || !embed_data || !token_ids || !output || !live_rows || capacity <= 0 || d_model <= 0 || vocab_size <= 0 || vocab_offset < 0)
             return cudaErrorInvalidValue;
         constexpr int block_size = 256;
-        const int grid_size = (d_model + block_size - 1) / block_size;
-        embedding_lookup_counted_kernel<<<grid_size, block_size, 0, stream>>>(
+        const unsigned col_blocks = static_cast<unsigned>((d_model + block_size - 1) / block_size);
+        const unsigned row_stripes = capacity >= 9 ? 8u : 1u;
+        embedding_lookup_counted_kernel<<<dim3(col_blocks, row_stripes), block_size, 0, stream>>>(
             embed_data, token_ids, output, capacity, live_rows, d_model, vocab_size, vocab_offset);
         return cudaGetLastError();
     }
@@ -252,7 +253,7 @@ extern "C"
         const int live = *live_rows;
         if (live <= 0 || live > capacity)
             __trap();
-        for (int row = 0; row < live; ++row)
+        for (int row = static_cast<int>(blockIdx.y); row < live; row += static_cast<int>(gridDim.y))
         {
             const int64_t local_id = int64_t(token_ids[row]) - int64_t(vocab_offset);
             const size_t out_idx = size_t(row) * size_t(d_model) + size_t(dim_idx);
@@ -285,7 +286,7 @@ extern "C"
         const int live = *live_rows;
         if (live <= 0 || live > capacity)
             __trap();
-        for (int row = 0; row < live; ++row)
+        for (int row = static_cast<int>(blockIdx.y); row < live; row += static_cast<int>(gridDim.y))
         {
             const int64_t local_id = int64_t(token_ids[row]) - int64_t(vocab_offset);
             const size_t out_idx = size_t(row) * size_t(d_model) + size_t(dim_idx);
@@ -316,8 +317,9 @@ extern "C"
         if (!stream || !embed_data || !token_ids || !output || !live_rows || capacity <= 0 || d_model <= 0 || vocab_size <= 0 || vocab_offset < 0)
             return cudaErrorInvalidValue;
         constexpr int block_size = 256;
-        const int grid_size = (d_model + block_size - 1) / block_size;
-        embedding_lookup_fp16_source_counted_kernel<<<grid_size, block_size, 0, stream>>>(
+        const unsigned col_blocks = static_cast<unsigned>((d_model + block_size - 1) / block_size);
+        const unsigned row_stripes = capacity >= 9 ? 8u : 1u;
+        embedding_lookup_fp16_source_counted_kernel<<<dim3(col_blocks, row_stripes), block_size, 0, stream>>>(
             embed_data, token_ids, output, capacity, live_rows, d_model, vocab_size, vocab_offset);
         return cudaGetLastError();
     }
@@ -337,8 +339,9 @@ extern "C"
         if (!stream || !embed_data || !token_ids || !output || !live_rows || capacity <= 0 || d_model <= 0 || vocab_size <= 0 || vocab_offset < 0)
             return cudaErrorInvalidValue;
         constexpr int block_size = 256;
-        const int grid_size = (d_model + block_size - 1) / block_size;
-        embedding_lookup_bf16_source_counted_kernel<<<grid_size, block_size, 0, stream>>>(
+        const unsigned col_blocks = static_cast<unsigned>((d_model + block_size - 1) / block_size);
+        const unsigned row_stripes = capacity >= 9 ? 8u : 1u;
+        embedding_lookup_bf16_source_counted_kernel<<<dim3(col_blocks, row_stripes), block_size, 0, stream>>>(
             embed_data, token_ids, output, capacity, live_rows, d_model, vocab_size, vocab_offset);
         return cudaGetLastError();
     }
@@ -433,7 +436,7 @@ __global__ void cuda_embedding_native_source_counted_kernel(
     if (column >= size_t(width)) return;
     const int live = *live_rows;
     if (live <= 0 || live > capacity) __trap();
-    for (int row = 0; row < live; ++row)
+    for (int row = static_cast<int>(blockIdx.y); row < live; row += static_cast<int>(gridDim.y))
     {
         const int64_t local = int64_t(ids[row]) - int64_t(offset);
         output[size_t(row) * size_t(width) + column] = local < 0 || local >= vocab ? 0.0f
@@ -442,7 +445,7 @@ __global__ void cuda_embedding_native_source_counted_kernel(
     }
 }
 
-/** @brief Record the device-counted native source gather with column-wide launch sizing. */
+/** @brief Record the device-counted native source gather with striped column-wide launch sizing. */
 template<llaminar2::TensorType Format>
 cudaError_t launchNativeSourceCounted(const void *source, const int *ids, float *output,
     int capacity, const int *live_rows, int width, int vocab, int offset,
@@ -453,7 +456,8 @@ cudaError_t launchNativeSourceCounted(const void *source, const int *ids, float 
     constexpr unsigned threads = 256;
     const size_t blocks_in_grid = size_t(width) / threads + (size_t(width) % threads != 0);
     if (blocks_in_grid > std::numeric_limits<unsigned>::max()) return cudaErrorInvalidValue;
-    cuda_embedding_native_source_counted_kernel<Format><<<unsigned(blocks_in_grid), threads, 0, stream>>>(
+    const unsigned row_stripes = capacity >= 9 ? 8u : 1u;
+    cuda_embedding_native_source_counted_kernel<Format><<<dim3(unsigned(blocks_in_grid), row_stripes), threads, 0, stream>>>(
         static_cast<const unsigned char *>(source), ids, output, capacity, live_rows, width, vocab, offset,
         layout.row_stride_bytes, tables);
     return cudaGetLastError();
