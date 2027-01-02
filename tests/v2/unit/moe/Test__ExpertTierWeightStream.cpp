@@ -1830,6 +1830,26 @@ namespace llaminar2
                 std::invalid_argument);
         }
     } // namespace
+/** Published XXH64 values cover the empty, tail-only, 4/8-byte and 32-byte paths of the payload hash. */
+TEST(ExpertTierWeightStream, PayloadHashMatchesPublishedXXH64)
+{
+    const auto hash = [](std::string_view text)
+    { return expertTierWeightBytesHash({reinterpret_cast<const uint8_t *>(text.data()), text.size()}); };
+    EXPECT_EQ(hash(""), 0xEF46DB3751D8E999ull);
+    EXPECT_EQ(hash("a"), 0xD24EC4F1A98C6E5Bull);
+    EXPECT_EQ(hash("abc"), 0x44BC2CF5AD770999ull);
+    EXPECT_EQ(hash("The quick brown fox jumps over the lazy dog"), 0x0B242D361FDA71BCull);
+    // One changed bit in any word of a large payload must change the fingerprint.
+    std::string payload(4096u + 13u, 'x');
+    const auto original = hash(payload);
+    for (size_t at = 0; at < payload.size(); at += 7u)
+    {
+        payload[at] ^= 1;
+        EXPECT_NE(hash(payload), original) << "byte " << at;
+        payload[at] ^= 1;
+    }
+}
+
 } // namespace llaminar2
 
 #include "ExpertTierRectangularWeightContract.inc"
