@@ -2,7 +2,7 @@
 
 - **Issue:** [#171](https://github.com/Llaminar/llaminar/issues/171)
 - **Model:** DeepSeek-V4-Flash-Vision-Exp, UD-Q8_K_XL, text only. Two H100 NVL and two sockets Xeon Gold 6530
-- **Current `master`:** `e8fa8551d` (2027-01-02, contains #157, #161 and #162). Without step 1a it cannot start this placement (fact 9)
+- **Current `master`:** `1dfb6f407` (2027-01-02, contains #148, #157, #161 and #162), merged into the branch of #173. Without step 1a it cannot start this placement (fact 9)
 - **Measured so far on:** `4d2014614`, the last commit before #162, built with AMX
 - **Status:** steps 0, 1 and 1a done, step 5 decided (not built), steps 2 to 4 built and in their last measurements. Nothing is merged into `master` yet
 
@@ -53,15 +53,12 @@ Step 1 has since shown that movement does have a cost of its own in decode, whic
 
 ### Open pull requests
 
-Checked on 2027-01-02. Both are open.
+- **#148** was merged on 2027-01-02 (`1dfb6f407`) and merged into the branch of #173 without conflicts (`b32c6fb3d`).
+  Everything measured on that merge is marked as such. Older results are from before it.
+- **#160** (DeepSeek-V4.1) is an open draft. It changes `MoEOverlayCapacityResolver.cpp`, one more reason not to build step 5
+  here, and `ResolvedRankOrchestration.cpp`, which #172 also needs.
 
-- **#148** (`df607e040`) conflicts with `master` in three files. Its faster CPU kernels hardly change the possible gain (see the
-  pilot), so nothing waits for it. It does not contain #162. Once it does, it needs step 1a for this placement.
-- **#160** (DeepSeek-V4.1) is a draft. It shares no file with step 1a.
-- Both change `MoEOverlayCapacityResolver.cpp`, one more reason not to build step 5 here. Both also change
-  `ResolvedRankOrchestration.cpp`, which #172 needs for admission.
-
-If one of them merges, merge `master` and repeat only what it affects. After #148 that is one round of arms A, B and C.
+If `master` moves again, merge it and repeat only what it affects.
 
 ## 3. Results so far
 
@@ -260,7 +257,7 @@ on the GPUs (192 per layer on average, script `quotas.py`):
 | decode | changing | 86.8% | 86.7% | -0.1 |
 
 The best case is +1.0 point (changes are computed before rounding), and two of six cases get worse. The estimate counts
-calls and does not measure time. It would also have to wait for #148 and #160, which are both open and change the
+calls and does not measure time. It would also have to wait for #160, which is open and changes the
 capacity resolver.
 
 ### Step 6: final proof
@@ -276,8 +273,8 @@ capacity resolver.
 
 | PR | Content | Shared files with open work |
 |---|---|---|
-| #173 | Everything for #171, one commit series per step | `DeepSeekV4Graph.cpp` with #148 |
-| #172 | Serving, on top of #173 | `ResolvedRankOrchestration.cpp` with #148 and #160 |
+| #173 | Everything for #171, one commit series per step | none known |
+| #172 | Serving, on top of #173 | `ResolvedRankOrchestration.cpp` with #160 |
 
 - **One PR for #171**, because its steps build on each other and are measured together.
 - **#173 can be merged after step 1a already**, if `master` should run this placement again before the rest is done. The
