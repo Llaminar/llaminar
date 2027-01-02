@@ -123,8 +123,22 @@ namespace llaminar2
     enum class MappedTransferServiceRun : std::uint8_t
     {
         CapturedInterval, ///< Progress until the primary graph closes the interval.
+        /**
+         * Like CapturedInterval, but retire as soon as no published command is outstanding.
+         * A resident kernel delays every kernel launched beside it, which a short decode
+         * graph with hundreds of launches pays for every token. Work published after the
+         * retirement is served by finite passes or by the next graph.
+         */
+        CapturedWhileOutstanding,
         FinitePass, ///< Visit the currently published inbox once and return.
     };
+
+    /** @return Whether a graph owns the service and a lifetime word bounds it. */
+    constexpr bool mappedTransferServiceIsCaptured(MappedTransferServiceRun run) noexcept
+    {
+        return run == MappedTransferServiceRun::CapturedInterval ||
+               run == MappedTransferServiceRun::CapturedWhileOutstanding;
+    }
 
     /** @brief Exact permanent CTA extent of the CUDA service paired with a retained inference graph. */
     inline constexpr unsigned kMappedTransferCapturedServiceBlocks = 1u;
@@ -244,6 +258,28 @@ namespace llaminar2
         std::uint64_t reserved[4] = {};
     };
 
+    /**
+     * @brief Host publication counts behind the records of one service inbox.
+     *
+     * The owner increments `published` after release-storing a command's generation.
+     * An idle graph-owned worker polls these words alone. Reading every inbox over
+     * PCIe instead measurably slows the inference graph that it accompanies.
+     */
+    struct alignas(64) MappedTransferServiceDoorbell
+    {
+        std::uint64_t published = 0u; ///< Commands published so far, over all inboxes.
+        std::uint64_t retired = 0u;   ///< Commands whose receipt the owner has acquired.
+        std::uint64_t reserved[6] = {};
+    };
+
+    /** @return Mapped bytes of @p capacity commands, their completions and the doorbell behind them. */
+    constexpr std::size_t mappedTransferServiceInboxBytes(std::size_t capacity) noexcept
+    {
+        return capacity * (sizeof(MappedTransferProgressCommand) + sizeof(MappedTransferProgressCompletion)) +
+               sizeof(MappedTransferServiceDoorbell);
+    }
+
+    static_assert(sizeof(MappedTransferServiceDoorbell) == 64u);
     static_assert(sizeof(MappedTransferProgressCommand) == 320u);
     static_assert(sizeof(MappedTransferProgressClaim) == 64u);
     static_assert(sizeof(MappedTransferProgressCompletion) == 64u);

@@ -1187,7 +1187,7 @@ namespace llaminar2
      */
     GraphCaptureAuxiliaryBranchFactory sourceDefinitionBoundaryFactory(IForwardExecutionHost& host,
         const ForwardInput& input,DeviceId device,bool decode,const ForwardGraphCache& cache){
-        auto factory=host.forwardGraphAuxiliaryBranchFactory(device);
+        auto factory=host.forwardGraphAuxiliaryBranchFactory(device, decode);
         if (!factory.empty() && (!factory.valid() || factory.device != device))
             throw std::logic_error("Forward graph received a foreign or incomplete auxiliary admission");
         if (cache.graph)

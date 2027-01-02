@@ -5352,7 +5352,7 @@ namespace llaminar2
         /** @copydoc IForwardExecutionHost::forwardGraphAuxiliaryBranchFactory */
         GraphCaptureAuxiliaryBranchFactory
         forwardGraphAuxiliaryBranchFactory(
-            DeviceId execution_device) override;
+            DeviceId execution_device, bool decode) override;
 
         /** Queue the cold graph-build publication onto a setup capture stream. */
         bool prepareGraphBuildStateForMaterialization(

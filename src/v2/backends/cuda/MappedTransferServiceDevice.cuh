@@ -24,18 +24,24 @@ namespace llaminar2
         return value;
     }
 
-    /** System-visible lifecycle publication ordered in the captured branch. */
+    /**
+     * @brief Publish one branch's lifetime, ordered in its captured graph.
+     *
+     * Only kernels of the same GPU exchange this word, so it lives in device memory.
+     */
     static __global__ void mappedTransferWakeStateKernel(
         std::uint64_t *wake, MappedTransferWakeState value)
     {
-        auto word = ::cuda::atomic_ref<std::uint64_t,
-            ::cuda::thread_scope_system>(*wake);
-        if (value == MappedTransferWakeState::InferenceActive)
-            word.store(0u, ::cuda::memory_order_release);
-        else
-            (void)word.fetch_or(
-                static_cast<std::uint64_t>(value),
-                ::cuda::memory_order_release);
+        ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_device>(*wake)
+            .store(static_cast<std::uint64_t>(value), ::cuda::memory_order_release);
+    }
+
+    /** @return Whether the primary graph has closed the interval of this worker. @param wake Its device word. */
+    __device__ __forceinline__ bool mappedTransferIntervalClosed(const std::uint64_t *wake)
+    {
+        return (::cuda::atomic_ref<const std::uint64_t, ::cuda::thread_scope_device>(*wake)
+                    .load(::cuda::memory_order_acquire) &
+                static_cast<std::uint64_t>(MappedTransferWakeState::InferenceComplete)) != 0u;
     }
 
     /**
@@ -47,12 +53,18 @@ namespace llaminar2
      * @param capacity Bounded physical inbox count, unrelated to model layer count.
      * @param maximum_bytes Admission-time extent limit for every command.
      * @param wake Private graph lifetime word; absent for a finite pass.
-     * @param run Typed lifetime; neither mode waits for another worker's lock.
+     * @param run Typed lifetime; no mode waits for another worker's lock.
      *
      * Every copying thread system-fences before releasing its claim or publishing
      * completion. A fence only in thread zero does not publish other threads'
      * mapped writes. While retaining a claim, successive 64 KiB copy quanta need
      * no system fence or PCIe cursor writes: only retirement/completion publishes.
+     *
+     * A graph-owned worker spends most of its life without work, beside inference
+     * that talks to the host over the same PCIe link. While idle it therefore reads
+     * only the doorbell there, and ever less often. Its lifetime word is in device
+     * memory. It visits the inboxes on entry, after a ring, and again while another
+     * worker holds one of them. CapturedWhileOutstanding returns instead of idling.
      */
     template <typename Payload>
     __global__ void mappedTransferServiceKernel(
@@ -65,26 +77,60 @@ namespace llaminar2
         constexpr std::uint64_t quantum = 64u * 1024u;
         constexpr unsigned minimum_idle_sleep_nanoseconds = 128u;
         constexpr unsigned maximum_idle_sleep_nanoseconds = 16u * 1024u;
+        // A move lasts milliseconds, so this delay before its first command costs it little.
+        constexpr unsigned maximum_poll_nanoseconds = 256u * 1024u;
         __shared__ MappedTransferProgressCommand command;
         __shared__ std::uint64_t position;
         __shared__ std::uint64_t started_nanoseconds;
         __shared__ unsigned admitted;
         __shared__ unsigned closed;
         __shared__ unsigned error;
+        __shared__ unsigned visit;
+        const auto &doorbell = *reinterpret_cast<const MappedTransferServiceDoorbell *>(completions + capacity);
+        const bool captured = run != MappedTransferServiceRun::FinitePass;
+        std::uint64_t rings = 0u;
+        bool revisit = true; // Work may have been left by an interval that closed during a copy.
+        std::uint64_t next_poll = 0u;
+        unsigned poll_interval = 0u;
         unsigned idle_sleep_nanoseconds = minimum_idle_sleep_nanoseconds;
         do
         {
             bool observed_work = false;
-            for (std::size_t slot = blockIdx.x; slot < capacity; slot += gridDim.x)
+            if (threadIdx.x == 0u)
+            {
+                closed = captured && mappedTransferIntervalClosed(wake);
+                visit = 1u;
+                if (captured)
+                {
+                    const auto now = mappedTransferNanoseconds();
+                    visit = 0u;
+                    if (revisit || now >= next_poll)
+                    {
+                        // Acquire the count before the visit, so a later command always causes another one.
+                        const auto count = ::cuda::atomic_ref<const std::uint64_t,
+                            ::cuda::thread_scope_system>(doorbell.published).load(::cuda::memory_order_acquire);
+                        if (run == MappedTransferServiceRun::CapturedWhileOutstanding &&
+                            ::cuda::atomic_ref<const std::uint64_t, ::cuda::thread_scope_system>(doorbell.retired)
+                                    .load(::cuda::memory_order_relaxed) == count)
+                            closed = 1u;
+                        visit = revisit || count != rings;
+                        rings = count;
+                        revisit = false;
+                        poll_interval = visit ? 0u : min(maximum_poll_nanoseconds,
+                            max(minimum_idle_sleep_nanoseconds, poll_interval * 2u));
+                        next_poll = now + poll_interval;
+                    }
+                }
+            }
+            __syncthreads();
+            if (closed)
+                return;
+            for (std::size_t slot = visit ? blockIdx.x : capacity; slot < capacity; slot += gridDim.x)
             {
                 if (threadIdx.x == 0u)
                 {
-                    closed = run == MappedTransferServiceRun::CapturedInterval &&
-                        (::cuda::atomic_ref<const std::uint64_t,
-                            ::cuda::thread_scope_system>(*wake)
-                            .load(::cuda::memory_order_acquire) &
-                         static_cast<std::uint64_t>(
-                             MappedTransferWakeState::InferenceComplete)) != 0u;
+                    closed = captured &&
+                        mappedTransferIntervalClosed(wake);
                     admitted = 0u;
                     if (!closed)
                     {
@@ -136,6 +182,8 @@ namespace llaminar2
                             else
                                 lock.store(0u, ::cuda::memory_order_release);
                         }
+                        else
+                            revisit = true;
                     }
                 }
                 __syncthreads();
@@ -154,12 +202,8 @@ namespace llaminar2
                     if (threadIdx.x == 0u)
                     {
                         position += count;
-                        closed = run == MappedTransferServiceRun::CapturedInterval &&
-                            (::cuda::atomic_ref<const std::uint64_t,
-                                ::cuda::thread_scope_system>(*wake)
-                                .load(::cuda::memory_order_acquire) &
-                             static_cast<std::uint64_t>(
-                                 MappedTransferWakeState::InferenceComplete)) != 0u;
+                        closed = captured &&
+                        mappedTransferIntervalClosed(wake);
                     }
                     __syncthreads();
                     if (closed)
@@ -196,7 +240,7 @@ namespace llaminar2
             // yet returns to the minimum latency immediately after useful
             // work. Every lane observes the same admitted flag after the CTA
             // barrier, so the warp follows one uniform sleep schedule.
-            if (run == MappedTransferServiceRun::CapturedInterval)
+            if (captured)
             {
                 if (observed_work)
                     idle_sleep_nanoseconds = minimum_idle_sleep_nanoseconds;
@@ -206,6 +250,6 @@ namespace llaminar2
                         maximum_idle_sleep_nanoseconds);
                 __nanosleep(idle_sleep_nanoseconds);
             }
-        } while (run == MappedTransferServiceRun::CapturedInterval);
+        } while (captured);
     }
 } // namespace llaminar2

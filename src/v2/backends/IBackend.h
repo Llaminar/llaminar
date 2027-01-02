@@ -4844,8 +4844,8 @@ namespace llaminar2
         }
 
         /**
-         * @brief Record one graph-owned mapped wake-state transition.
-         * @param wake Persistent private mapped word belonging to exactly one graph.
+         * @brief Record one graph-owned wake-state transition.
+         * @param wake Persistent private device word belonging to exactly one graph.
          * @param value Typed root arm or terminal release state.
          * @param device_id Exact GPU ordinal.
          * @param stream Non-null primary capture stream.
@@ -4862,7 +4862,8 @@ namespace llaminar2
         /**
          * @brief Submit a resumable copy worker under its explicit lifetime.
          * @param commands Exact mapped physical-inbox command array.
-         * @param completions Exact mapped device-authored receipt array.
+         * @param completions Exact mapped device-authored receipt array. The
+         *        inbox's MappedTransferServiceDoorbell follows its last record.
          * @param cursors Persistent device claimant/cursor array.
          * @param capacity Physical concurrency bound, not topology slot count.
          * @param maximum_bytes Admission bound for every immutable command.

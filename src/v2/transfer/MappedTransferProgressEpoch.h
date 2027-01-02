@@ -263,9 +263,15 @@ namespace llaminar2
          * for SDMA and finite coded work, with no captured service branch. This is a backend-owned
          * mechanism distinction, not a runtime retry or alternate inference mode.
          * The factory retains this authority; every cache owns one private
-         * mapped lifetime word and one bounded co-resident service CTA.
+         * device lifetime word and one bounded co-resident service CTA.
+         *
+         * @param run CapturedInterval for long graphs, whose transfers must progress even if
+         *        they start while the graph runs. CapturedWhileOutstanding for decode graphs,
+         *        which would pay for an idle worker with every token.
+         * @throws std::invalid_argument For a lifetime that no graph bounds.
          */
-        [[nodiscard]] GraphCaptureAuxiliaryBranchFactory graphBranchFactory();
+        [[nodiscard]] GraphCaptureAuxiliaryBranchFactory graphBranchFactory(
+            MappedTransferServiceRun run = MappedTransferServiceRun::CapturedInterval);
 
         /** Destroy only after every command and event is quiescent. */
         ~MappedTransferProgressEpoch();
