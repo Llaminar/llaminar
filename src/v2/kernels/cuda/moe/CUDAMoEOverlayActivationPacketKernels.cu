@@ -477,11 +477,12 @@ namespace llaminar2::cuda_moe_packet
         /**
          * @brief Publish the remote packets and the colocated ticket of one prefill layer.
          *
-         * Phase 1 writes the packet metadata, the ticket header and the live routes. The grid barrier then makes
-         * each lane's validated grant visible, which decides whether the lane may send rows. Phase 2 stripes the
-         * live rows: lanes that share one activation matrix have one writer for it, and a one-row bucket gives
-         * every lane its own compact row. Every block fences its mapped writes before the second grid barrier, so
-         * the releases behind it cover the whole payload for any CPU, whichever block wrote it.
+         * The colocated ticket goes first and is released on its own, so its CPU already computes while the
+         * remote rows are written. Then the lanes write their metadata. The grid barrier behind it makes each
+         * lane's validated grant visible, which decides whether the lane may send rows. Finally the live rows are
+         * striped: lanes that share one activation matrix have one writer for it, and a one-row bucket gives every
+         * lane its own compact row. Every thread fences its mapped writes before the barrier in front of a
+         * release, so each release covers its whole payload for its CPU, whichever block wrote it.
          *
          * The colocated CPU gets only rows with a CPU route. It reads the ticket's hidden plane in two places,
          * MoESparseDispatchStage::execute() and MoERankBatchDispatchStage::packParticipant(). Both copy exactly
@@ -510,12 +511,13 @@ namespace llaminar2::cuda_moe_packet
                 __trap();
             const auto rows = static_cast<unsigned>(published);
 
-#pragma unroll 1
-            for (unsigned lane = blockIdx.x; lane < a.laneCount; lane += gridDim.x)
+            // End one payload: behind the grid barrier, all its mapped writes are visible to every CPU.
+            const auto completePayload = [&]
             {
-                packDispatchMetadataBlock(a.lanes[lane].pack, scratch.metadata);
-                __syncthreads();
-            }
+                __threadfence_system();
+                grid.sync();
+            };
+
             if (!blockIdx.x && !threadIdx.x)
             {
                 *a.ticket.liveRows = published;
@@ -527,6 +529,23 @@ namespace llaminar2::cuda_moe_packet
             {
                 a.ticket.experts[i] = a.experts[i];
                 a.ticket.weights[i] = a.weights[i];
+            }
+#pragma unroll 1
+            for (unsigned row = blockIdx.x; row < rows; row += gridDim.x)
+            {
+                const std::size_t slot = static_cast<std::size_t>(row) * a.topK + threadIdx.x;
+                if (!__syncthreads_or(threadIdx.x < static_cast<unsigned>(a.topK) && a.participants[slot] < 0)) continue;
+                const std::size_t base = static_cast<std::size_t>(row) * a.width;
+                copyRowToMapped(a.hidden + base, a.ticket.hidden + base, static_cast<std::size_t>(a.width));
+            }
+            completePayload();
+            if (!blockIdx.x && !threadIdx.x) storeSystemRelease64(a.ticket.publication);
+
+#pragma unroll 1
+            for (unsigned lane = blockIdx.x; lane < a.laneCount; lane += gridDim.x)
+            {
+                packDispatchMetadataBlock(a.lanes[lane].pack, scratch.metadata);
+                __syncthreads();
             }
             grid.sync();
 
@@ -544,18 +563,12 @@ namespace llaminar2::cuda_moe_packet
                     else continue;
                     __syncthreads();
                 }
-                const std::size_t slot = static_cast<std::size_t>(row) * a.topK + threadIdx.x;
-                if (!__syncthreads_or(threadIdx.x < static_cast<unsigned>(a.topK) && a.participants[slot] < 0)) continue;
-                const std::size_t base = static_cast<std::size_t>(row) * a.width;
-                copyRowToMapped(a.hidden + base, a.ticket.hidden + base, static_cast<std::size_t>(a.width));
             }
-            __syncthreads();
-            if (!threadIdx.x) __threadfence_system();
-            grid.sync();
+            completePayload();
 
             if (blockIdx.x) return;
-            for (unsigned i = threadIdx.x; i <= a.laneCount; i += blockDim.x)
-                storeSystemRelease64(i < a.laneCount ? a.lanes[i].publication : a.ticket.publication);
+            for (unsigned i = threadIdx.x; i < a.laneCount; i += blockDim.x)
+                storeSystemRelease64(a.lanes[i].publication);
         }
     }
 
