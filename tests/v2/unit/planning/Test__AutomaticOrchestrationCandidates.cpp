@@ -13,6 +13,7 @@
  * constraints, independently of physical NUMA IDs or local GPU cardinality.
  */
 #include "planning/AutomaticOrchestrationCandidates.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "loaders/ModelContext.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/TensorParallelSourceDeclaration.h"
@@ -1629,7 +1630,7 @@ TEST(AutomaticOrchestrationCandidates, MultiTierOverlayQwen35MoEUsesTensorShardC
         const test::PlanningGGUFFixture file(/*moe=*/true, with_predictor);
         const auto source = readPlanningModelMetadata(file.path());
         ASSERT_EQ(source.memoryProfile().architecture, test::kTestSyntheticMoEArch);
-        ASSERT_FALSE(source.memoryProfile().flash_next);
+        ASSERT_EQ(qwen4exp::memoryGeometry(source.memoryProfile()), nullptr);
         for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
             for (const bool mixed : {false, true})
             for (const auto mode : {MoERebalanceRuntimeMode::Off,
@@ -2489,7 +2490,7 @@ TEST(AutomaticOrchestrationCandidates, AutoPlannerEmitsCPUPLEVariantsAndHeadFixe
                 saw_pp_host_adaptive = true;
                 EXPECT_GT(p.host_adaptive.maximum_cache_rows, 0u);
                 EXPECT_EQ(p.host_adaptive.cache_physical_byte_limit,
-                          qfn.memoryProfile().flash_next->ple_table_native_bytes);
+                          qwen4exp::memoryGeometry(qfn.memoryProfile())->ple_table_native_bytes);
             }
             // PP never emits FixedHeadSharded CPU TP.
             EXPECT_FALSE(p.isCPUFixedHeadSharded());

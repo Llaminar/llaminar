@@ -14,6 +14,7 @@
 #include "planning/RankMemoryPlanInputs.h"
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include "models/qwen4exp/Qwen4ExpFixedHeadShards.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/ImmutableRowTableExecutionProvision.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/OrchestrationCandidateAdmission.h"
@@ -36,7 +37,7 @@ ModelMemoryProfile profile(std::size_t heads=3,std::size_t elements=4,std::size_
     Qwen4ExpMemoryGeometry g;g.ple_heads=heads;g.ple_row_elements=elements;g.ple_decoder_layer=1;
     g.ple_table_rows=heads*10;g.ple_table_row_bytes=row_bytes;g.ple_table_native_bytes=g.ple_table_rows*row_bytes;
     for(std::size_t i=0;i<heads;++i){g.ple_head_offsets.push_back(i*10);g.ple_head_vocab_sizes.push_back(10);}
-    result.flash_next=g;
+    qwen4exp::setMemoryGeometry(result, g);
     result.tensors.push_back({.name="per_layer_token_embd.weight",.native_bytes=g.ple_table_native_bytes,
         .quant_type="F32",.elements=g.ple_table_rows*elements,.K=elements});
     return result;
@@ -46,7 +47,7 @@ PhysicalMemoryResource resource(DeviceId device) { return {0,device,1u<<24,1u<<2
 /** @return Actual whole-tier placement from the canonical PMA selector. */
 std::shared_ptr<const ResolvedImmutableRowTablePlacement> whole(const ModelMemoryProfile &p,
     ImmutableRowStoragePreference mode,DeviceId consumer,GGUFTensorType format=static_cast<GGUFTensorType>(0)) {
-    const auto &g=*p.flash_next;
+    const auto &g=*qwen4exp::memoryGeometry(p);
     const auto extent=ImmutableRowTableExtent::fromNative(format,g.ple_table_rows,g.ple_table_row_bytes);
     const std::array consumers{resource(consumer)};
     const auto input=ImmutableRowTablePlacementInput::forConsumers(extent,resource(DeviceId::cpu()),consumers);
@@ -115,9 +116,14 @@ TEST(PlanningImmutableLookupWork, WholeRAMAndVRAMUseLiveQueriesOnActualEndpoints
 }
 /** @test Native source gaps and unequal stored sizes never become lookup communication capacity. */
 TEST(PlanningImmutableLookupWork, FixedHeadRangesKeepGapsOutOfLiveReads) {
-    auto p=profile(16);auto &g=*p.flash_next;g.ple_head_offsets.clear();g.ple_head_vocab_sizes.assign(16,5);
-    for(std::size_t i=0;i<16;++i)g.ple_head_offsets.push_back(3+8*i);
-    g.ple_table_rows=130;g.ple_table_native_bytes=130*g.ple_table_row_bytes;
+    auto p=profile(16);
+    qwen4exp::updatePlanningGeometry(p, [](auto &pg) {
+        auto &g=pg.geometry;
+        g.ple_head_offsets.clear();g.ple_head_vocab_sizes.assign(16,5);
+        for(std::size_t i=0;i<16;++i)g.ple_head_offsets.push_back(3+8*i);
+        g.ple_table_rows=130;g.ple_table_native_bytes=130*g.ple_table_row_bytes;
+    });
+    const auto &g=*qwen4exp::memoryGeometry(p);
     const auto extent=ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(0),g.ple_table_rows,g.ple_table_row_bytes);
     for(const auto backend:{DeviceType::CUDA,DeviceType::ROCm}) {
         const std::array owners{PhysicalMemoryAllocatorIdentity{0,{backend,1}},PhysicalMemoryAllocatorIdentity{0,{backend,7}}};
@@ -136,7 +142,7 @@ TEST(PlanningImmutableLookupWork, FixedHeadRangesKeepGapsOutOfLiveReads) {
 }
 /** @test Empty work stays empty and repeated partial gathers retain exact native owner fragments. */
 TEST(PlanningImmutableLookupWork, NativeGatherFragmentsReplayPartialAndEmptyRows) {
-    const auto p=profile(16);const auto &g=*p.flash_next;
+    const auto p=profile(16);const auto &g=*qwen4exp::memoryGeometry(p);
     const auto extent=ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(0),
         g.ple_table_rows,g.ple_table_row_bytes);
     for(const auto backend:{DeviceType::CUDA,DeviceType::ROCm}) {
@@ -208,9 +214,10 @@ TEST(PlanningImmutableLookupWork, ConsumerLocalRAMUsesAdmittedSourceAndEveryRead
         for(const std::size_t rows:{7u,1u}) {
             const auto work=compilePlanningImmutableLookupWork(p,configs,discovery,rows);
             EXPECT_FALSE(work.requires_storage_read_service);EXPECT_EQ(work.channels.size(),2u);
-            EXPECT_EQ(work.live_queries,rows*p.flash_next->ple_heads*2);
+            const auto &fn=*qwen4exp::memoryGeometry(p);
+            EXPECT_EQ(work.live_queries,rows*fn.ple_heads*2);
             std::size_t reads=0;for(const auto &traffic:work.memory)if(traffic.endpoint.device.is_cpu())reads+=traffic.read_bytes;
-            EXPECT_EQ(reads,rows*p.flash_next->ple_heads*2*p.flash_next->ple_table_row_bytes);
+            EXPECT_EQ(reads,rows*fn.ple_heads*2*fn.ple_table_row_bytes);
         }
     }
 }
@@ -222,8 +229,9 @@ TEST(PlanningImmutableLookupWork, FixedPipelinePricesStorageOnlyStageAndUnequalD
     for(const std::size_t second_width:{1u,2u}) {
         std::vector<std::vector<PhysicalMemoryAllocatorIdentity>> roster{{{0,{backend,1}},{0,{backend,4}}},{}};
         for(std::size_t i=0;i<second_width;++i)roster[1].push_back({0,{backend,static_cast<int>(i+8)}});
+        const auto &fn=*qwen4exp::memoryGeometry(p);
         const auto projection=std::make_shared<const ImmutableFixedHeadPipelineProjection>(
-            ImmutableFixedHeadPipelineProjection::checked(0,0,p.flash_next->ple_heads,32,roster));
+            ImmutableFixedHeadPipelineProjection::checked(0,0,fn.ple_heads,32,roster));
         ImmutableRowTablePolicy policy{.storage=ImmutableRowStoragePreference::VRAM};policy.distribution=ImmutableRowTableDistribution::FixedHeadSharded;
         std::vector<DevicePlanConfig> configs;
         for(std::size_t stage=0;stage<roster.size();++stage) {
@@ -250,10 +258,10 @@ TEST(PlanningImmutableLookupWork, FixedPipelinePricesStorageOnlyStageAndUnequalD
                 reads+=traffic.read_bytes;writes+=traffic.write_bytes;
                 if(traffic.endpoint.device.ordinal>=8)later_reads+=traffic.read_bytes;
             }
-            EXPECT_EQ(reads,rows*p.flash_next->ple_heads*p.flash_next->ple_table_row_bytes);
+            EXPECT_EQ(reads,rows*fn.ple_heads*fn.ple_table_row_bytes);
             if(rows)EXPECT_GT(later_reads,0u);
             else EXPECT_EQ(later_reads,0u);
-            EXPECT_EQ(writes,2*rows*p.flash_next->ple_heads*p.flash_next->ple_row_elements*sizeof(float));
+            EXPECT_EQ(writes,2*rows*fn.ple_heads*fn.ple_row_elements*sizeof(float));
             EXPECT_EQ(work.channels.size(),rows?second_width+1:1u); // remote source edges plus one actual reader gather.
             const auto gather=std::find_if(work.channels.begin(),work.channels.end(),[](const auto &channel) {
                 return channel.kind==PlanningImmutableChannelKind::NativeGather;
@@ -266,7 +274,7 @@ TEST(PlanningImmutableLookupWork, FixedPipelinePricesStorageOnlyStageAndUnequalD
             // The sealed projection owns the actual local/remote head assignment;
             // storage owners feeding the same reader must accumulate there.
             for(const auto &owner:projection->owners())
-                expected_bytes[owner.consumer_index]+=rows*owner.head_count*p.flash_next->ple_table_row_bytes;
+                expected_bytes[owner.consumer_index]+=rows*owner.head_count*fn.ple_table_row_bytes;
             EXPECT_EQ(gather->owner_live_bytes,expected_bytes);
             EXPECT_EQ(gather->native_group,(std::vector<DeviceId>{roster[0][0].device,roster[0][1].device}));
             EXPECT_EQ(gather->response_bytes,expected_bytes[0]+expected_bytes[1]);
@@ -283,7 +291,8 @@ TEST(PlanningImmutableLookupWork, AutomaticPipelinePublishesFinalFixedHeadPlacem
     Qwen4ExpPlanningGGUFFixture file;
     PlanningModelSource source(file.path());
     const auto &profile=source.metadata().memoryProfile();
-    ASSERT_TRUE(profile.flash_next);
+    ASSERT_NE(qwen4exp::memoryGeometry(profile), nullptr);
+    const auto &fn=*qwen4exp::memoryGeometry(profile);
     for(const auto backend:{DeviceType::CUDA,DeviceType::ROCm}) {
         SCOPED_TRACE(deviceTypeToString(backend));
         ClusterInventory inventory;inventory.world_size=2;
@@ -345,12 +354,12 @@ TEST(PlanningImmutableLookupWork, AutomaticPipelinePublishesFinalFixedHeadPlacem
                 reads+=traffic.read_bytes;
                 if(traffic.endpoint.device.ordinal>=5)later_reads+=traffic.read_bytes;
             }
-            EXPECT_EQ(reads,rows*profile.flash_next->ple_heads*profile.flash_next->ple_table_row_bytes);
+            EXPECT_EQ(reads,rows*fn.ple_heads*fn.ple_table_row_bytes);
             EXPECT_GT(later_reads,0u);EXPECT_GT(work.live_queries,0u);
         }
         auto missing=admitted->devicePlans();bool cleared=false;
-        for(auto &device:missing)if(device.first_layer<=static_cast<int>(profile.flash_next->ple_decoder_layer) &&
-            device.last_layer>=static_cast<int>(profile.flash_next->ple_decoder_layer)) {
+        for(auto &device:missing)if(device.first_layer<=static_cast<int>(fn.ple_decoder_layer) &&
+            device.last_layer>=static_cast<int>(fn.ple_decoder_layer)) {
             device.ngram_table_placement.reset();cleared=true;break;
         }
         ASSERT_TRUE(cleared);
@@ -393,9 +402,10 @@ TEST(PlanningImmutableLookupWork, ColdStorageReadMeasurementPricesMemoryMappedPL
     const auto work = compilePlanningImmutableLookupWork(p, mapped, discovery, 3);
     EXPECT_TRUE(work.requires_storage_read_service);
     ASSERT_EQ(work.storage_reads.size(), 1u);
-    EXPECT_EQ(work.storage_reads[0].queries, 3u * p.flash_next->ple_heads);
-    EXPECT_EQ(work.storage_reads[0].row_bytes, p.flash_next->ple_table_row_bytes);
-    EXPECT_EQ(work.storage_reads[0].read_bytes, 3u * p.flash_next->ple_heads * p.flash_next->ple_table_row_bytes);
+    const auto &fn = *qwen4exp::memoryGeometry(p);
+    EXPECT_EQ(work.storage_reads[0].queries, 3u * fn.ple_heads);
+    EXPECT_EQ(work.storage_reads[0].row_bytes, fn.ple_table_row_bytes);
+    EXPECT_EQ(work.storage_reads[0].read_bytes, 3u * fn.ple_heads * fn.ple_table_row_bytes);
     // Decoded FP32 output write stays in DRAM memory, while native source read is billed only in storage_reads.
     ASSERT_EQ(work.memory.size(), 1u);
     EXPECT_EQ(work.memory[0].read_bytes, 0u);
@@ -407,8 +417,8 @@ TEST(PlanningImmutableLookupWork, CPUFixedHeadShardedCompilesHalfLocalReadAndCro
     Qwen4ExpPlanningGGUFFixture file;
     PlanningModelSource source(file.path());
     const auto &p = source.metadata().memoryProfile();
-    ASSERT_TRUE(p.flash_next.has_value());
-    const auto &g = *p.flash_next;
+    ASSERT_NE(qwen4exp::memoryGeometry(p), nullptr);
+    const auto &g = *qwen4exp::memoryGeometry(p);
 
     ImmutableRowTablePolicy policy;
     policy.storage = ImmutableRowStoragePreference::RAM;

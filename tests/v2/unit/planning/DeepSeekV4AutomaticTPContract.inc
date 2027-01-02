@@ -4,6 +4,7 @@
  * Included in the registered DeepSeekV4TopologyAdmission preflight suite.
  */
 #include "planning/AutomaticOrchestrationPlanner.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "collective/CUDAPeerPushQuote.h"
 #include "collective/NativeCollectiveQualifiedLimits.h"
 #include "planning/PlanningForwardStateWork.h"
@@ -30,7 +31,7 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDAFiltersBeforeEvaluation)
     visitAutomaticOrchestrationCandidates(request, model, observed, [&](auto candidate) {
         ASSERT_TRUE(candidate.config.moe_routed_expert_plan);
         const auto &plan = *candidate.config.moe_routed_expert_plan;
-        const auto bound = deepseek4::DenseDomain::bind(plan, *model.memoryProfile().deepseek_v4);
+        const auto bound = deepseek4::DenseDomain::bind(plan, *deepseek4::memoryGeometry(model.memoryProfile()));
         const auto &domain = bound.domain();
         if (bound.isCPU())
         {
@@ -82,7 +83,7 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDAFiltersBeforeEvaluation)
     visitAutomaticOrchestrationCandidates(request, encoded, observed, [&](auto candidate) {
         EXPECT_EQ(continuationParticipants(candidate.config), 2u);
         const auto bound = deepseek4::DenseDomain::bind(
-            *candidate.config.moe_routed_expert_plan, *encoded.memoryProfile().deepseek_v4);
+            *candidate.config.moe_routed_expert_plan, *deepseek4::memoryGeometry(encoded.memoryProfile()));
         if (bound.isCPU()) ++cpu_pairs;
         else ++cuda_pairs;
     });
@@ -97,7 +98,7 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDAFiltersBeforeEvaluation)
     int apportioned_cpu = 0;
     visitAutomaticOrchestrationCandidates(request, model, observed, [&](auto candidate) {
         const auto bound = deepseek4::DenseDomain::bind(
-            *candidate.config.moe_routed_expert_plan, *model.memoryProfile().deepseek_v4);
+            *candidate.config.moe_routed_expert_plan, *deepseek4::memoryGeometry(model.memoryProfile()));
         EXPECT_TRUE(bound.isCPU()) << "CUDA dense TP must still reject Apportioned";
         ++apportioned_cpu;
     });

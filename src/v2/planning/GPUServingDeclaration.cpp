@@ -6,6 +6,7 @@
 
 #include "execution/config/PackedCPUServingSelection.h"
 #include "execution/serving/ModelServingState.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/MemoryPlanner.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 
@@ -17,7 +18,7 @@ namespace llaminar2
 {
 std::uint32_t gpuServingKernelRows(const ModelMemoryProfile &profile) noexcept
 {
-    return profile.flash_next ? 16u : serving_step::kMaxBodyRows;
+    return qwen4exp::memoryGeometry(profile) ? 16u : serving_step::kMaxBodyRows;
 }
 
 std::uint32_t computeServingBodyRows(

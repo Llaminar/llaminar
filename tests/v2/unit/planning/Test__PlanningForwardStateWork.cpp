@@ -8,6 +8,7 @@
  * TP, hybrid layer mapping and expert-only roles keep their distinct semantics.
  */
 #include "planning/PlanningForwardStateWork.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/MemoryPlanner.h"
@@ -296,7 +297,7 @@ TEST(PlanningForwardStateWork, SparseAttentionLayersBoundPairsAndKVReadsBySelect
     sparse.indexer_key_heads = 1;
     sparse.indexer_head_dimension = 128;
     sparse.sparse_decoder_layers = {1, 3}; // Layers 0, 2 are GDN; layers 1, 3 are sparse attention.
-    sparse_profile.flash_next = sparse;
+    qwen4exp::setMemoryGeometry(sparse_profile, sparse);
     const PlanningModelMetadata sparse_meta(std::move(sparse_profile), 4);
 
     auto device = participant(DeviceId::rocm(0));

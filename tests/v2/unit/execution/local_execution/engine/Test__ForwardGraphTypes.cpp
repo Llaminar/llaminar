@@ -29,6 +29,7 @@
 
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
+#include "models/qwen4exp/Qwen4ExpPredictorPolicy.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/local_execution/graph/DeviceGraphCaptureController.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"

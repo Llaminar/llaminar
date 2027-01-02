@@ -9,6 +9,7 @@
 #include "DeepSeekV4DSparkCPUWorkspace.h"
 
 #include "DeepSeekV4DrafterManifest.h"
+#include "DeepSeekV4PlanningGeometry.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
 #include "kernels/cpu/gemm/CPUProjectionWorkspaceContract.h"
 #include "loaders/ModelLoader.h"
@@ -32,7 +33,7 @@ std::shared_ptr<const DSparkCPUWorkspacePlan> DSparkCPUWorkspacePlan::declare(Mo
         throw std::invalid_argument("DeepSeek-V4 drafter CPU workspace requires its original active paired source and allocator");
     const auto &m = *manifest;
     const auto &profile = target->profile();
-    if (profile.architecture != "deepseek4" || profile.mtp_layer_count != 0 || !profile.deepseek_v4 ||
+    if (profile.architecture != "deepseek4" || profile.mtp_layer_count != 0 || !deepseek4::memoryGeometry(profile) ||
         profile.d_model != m.hidden() || profile.vocab_size != m.block().vocab ||
         width <= 0 || width - 1 > m.proposalLimit() || width > m.window() || context < width || context > m.contextLimit() ||
         profile.serialize() != ModelMemoryProfile::fromGGUF(loader.getModel()).serialize())

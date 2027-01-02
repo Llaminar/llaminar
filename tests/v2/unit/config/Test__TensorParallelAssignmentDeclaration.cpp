@@ -122,7 +122,7 @@ TEST(TensorParallelAssignmentDeclaration, RejectsMissingForeignSourceAndPhysical
     EXPECT_THROW(TensorParallelAssignmentDeclaration::fromOriginal({24,2},KVHeadCoveragePolicy::QueryInterval),std::invalid_argument);
     EXPECT_THROW(TensorParallelAssignmentDeclaration::fromOriginal({24,2},KVHeadCoveragePolicy::QueryInterval,
         QueryHeadPartitionDeclaration::fromOriginalConsumers(28,{})),std::invalid_argument);
-    auto missing=ModelMemoryProfile::fromGGUF(declarationDirectory(false));missing.flash_next.reset();
+    auto missing=ModelMemoryProfile::fromGGUF(declarationDirectory(false));missing.model_geometry.reset();
     EXPECT_THROW(resolveProfileTPDeclaration(missing,TensorParallelMainPlacement::FullMainRankLocal,mtp,DenseParallelPolicy::TensorParallel,devices),std::invalid_argument);
     EXPECT_THROW(source.partition(members(9),{},640,248320),std::invalid_argument);
     EXPECT_THROW(source.partition(devices,{1.f,0.f,1.f,1.f},640,248320),std::invalid_argument);

@@ -9,6 +9,7 @@
 #include "../../utils/ScopedGDNProjectionArithmetic.h"
 #include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/PlanningKernelServiceCatalog.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/RankHardwareOwnership.h"
 #include "planning/PlanningWeightServiceModel.h"
 #include "planning/WorkspaceMemoryEstimator.h"
@@ -2820,8 +2821,8 @@ TEST(PlanningRequestCostModel, PipelineResidualTrunkPayloadIsIndependentOfComput
     const auto weights=requestWeights(source,cluster);const auto arithmetic=requestArithmetic(cluster);
     const auto makeCost=[&](std::optional<uint32_t> trunk) {
         auto profile=source.metadata().memoryProfile();
-        if(!profile.flash_next)throw std::logic_error("PP residual test requires complete authenticated QFN geometry");
-        profile.flash_next->residual_width=trunk.value_or(profile.d_model);
+        if(!qwen4exp::memoryGeometry(profile))throw std::logic_error("PP residual test requires complete authenticated QFN geometry");
+        qwen4exp::updatePlanningGeometry(profile,[&](auto &pg){pg.geometry.residual_width=trunk.value_or(profile.d_model);});
         return PlanningRequestCostModel(PlanningModelMetadata(std::move(profile),source.metadata().mainLayerCount()),
             cluster,weights,arithmetic,PlanningCommunicationCost(cluster,observed.native,{},observed.host_device));
     };

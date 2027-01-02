@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "CPUExecutionTestGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/WorkspaceMemoryEstimator.h"
 
 namespace llaminar2::test
@@ -27,9 +28,9 @@ inline ModelMemoryProfile qfnHCWorkspaceProfile()
     value.head_dim = 32;
     value.vocab_size = 32;
     value.max_seq_len = 4096;
-    value.flash_next = Qwen4ExpMemoryGeometry{
+    qwen4exp::setMemoryGeometry(value, Qwen4ExpMemoryGeometry{
         .residual_width = 512, .terminal_head_width = 128,
-        .residual_branches = 4, .residual_gate_rank = 32};
+        .residual_branches = 4, .residual_gate_rank = 32});
     value.tensors.push_back({.name = "blk.0.hc_attn_up.weight",
         .native_bytes = 512u * 34, .quant_type = "Q8_0",
         .elements = 512u * 32, .K = 32, .layer_index = 0});

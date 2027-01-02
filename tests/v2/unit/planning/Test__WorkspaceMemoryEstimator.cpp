@@ -28,6 +28,8 @@
 #include <gtest/gtest.h>
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "models/qwen/LayerGraphIdentity.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/qwen4exp/Qwen4ExpCPUMegakernelWorkspace.h"
 #include "planning/MemoryPlanner.h"
 #include "backends/DeviceId.h"
@@ -2846,12 +2848,13 @@ ModelMemoryProfile qfnSelectedMainWorkspaceProfile()
     profile.gdn_inner_size = 6144;
     profile.gdn_group_count = 16;
     profile.gdn_time_step_rank = 48;
-    profile.flash_next.emplace();
-    profile.flash_next->residual_branches = 4;
-    profile.flash_next->sparse_decoder_layers = {3};
-    profile.flash_next_predictor = Qwen4ExpPredictorMetadata{48,
-        Qwen4ExpPredictorAttention::Dense, Qwen4ExpPredictorHiddenNorm::PerBranch,
-        Qwen4ExpPredictorSource::SharedGGUF};
+    qwen4exp::updatePlanningGeometry(profile, [](auto &pg) {
+        pg.geometry.residual_branches = 4;
+        pg.geometry.sparse_decoder_layers = {3};
+        pg.predictor = Qwen4ExpPredictorMetadata{48,
+            Qwen4ExpPredictorAttention::Dense, Qwen4ExpPredictorHiddenNorm::PerBranch,
+            Qwen4ExpPredictorSource::SharedGGUF};
+    });
     // These are metadata inventory markers, as in the existing recurrent tests.
     // Zero K declares no GEMM payload or extra quantized/floating workspace.
     TensorSizeInfo recurrent;
@@ -2998,8 +3001,7 @@ TEST(Test__WorkspaceMemoryEstimator, QFNDensePredictorAttentionAdmission)
         auto conventional = profile;
         conventional.architecture = llaminar2::test::syntheticDenseArch();
         conventional.n_layers = 49;
-        conventional.flash_next.reset();
-        conventional.flash_next_predictor.reset();
+        conventional.model_geometry.reset();
         EXPECT_EQ(with, WorkspaceMemoryEstimator::estimate(conventional, geometry));
         for (int query = 0; query < 3; ++query)
         {
@@ -3060,8 +3062,7 @@ TEST(Test__WorkspaceMemoryEstimator, QFNWorkspaceAdmissionPreservesConventionalD
     const test::ScopedGDNProjectionArithmetic arithmetic(GDNProjectionArithmetic::Native);
     auto profile = qfnSelectedMainWorkspaceProfile();
     profile.architecture = llaminar2::test::syntheticDenseArch();
-    profile.flash_next.reset();
-    profile.flash_next_predictor.reset();
+    profile.model_geometry.reset();
     for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
     {
         auto geometry = graphGeometry(device, 320, 2);
@@ -3272,8 +3273,8 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProdu
     profile.expert_used_count = 6;
     profile.expert_feed_forward_length = 2048;
     profile.expert_shared_feed_forward_length = 2048;
-    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
-        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    deepseek4::setMemoryGeometry(profile, DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64});
 
     // The release estimator authenticates ingress and Wo codebooks before
     // quoting its split banks. Type-only sources avoid adding generic GEMM
@@ -3319,7 +3320,7 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProdu
             // not the sum of the four plane sizes. PUB's width is unchanged.
             auto smallerGate = profile;
             smallerGate.expert_used_count = 1;
-            smallerGate.deepseek_v4->experts_used = 1;
+            deepseek4::updatePlanningGeometry(smallerGate, [](auto &pg) { pg.geometry.experts_used = 1; });
             constexpr size_t kSmallGateBytes = 4096u * 4096u * sizeof(float);
             const size_t largestPlane = context == 33024 ? 135266304u : 272760832u;
             EXPECT_EQ(WorkspaceMemoryEstimator::estimate(smallerGate, geometry),
@@ -3345,8 +3346,8 @@ TEST(Test__WorkspaceMemoryEstimator, NativeDeepSeekV4ExactEmptyGenericProjection
     profile.expert_count = 256;
     profile.expert_used_count = 6;
     profile.expert_feed_forward_length = profile.expert_shared_feed_forward_length = 2048;
-    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
-        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    deepseek4::setMemoryGeometry(profile, DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64});
     profile.tensors = {{.name = "blk.0.ffn_gate_shexp.weight", .quant_type = "F32",
         .elements = 4096u * 2048u, .K = 4096, .layer_index = 0}};
     auto geometry = graphGeometry(DeviceId::cuda(0), 1024, 2);
@@ -3495,7 +3496,7 @@ TEST(Test__WorkspaceMemoryEstimator, Qwen4ExpCPUNoMTPAdmitsRetainedMegakernelScr
     g.ple_table_rows = 160;
     g.ple_table_row_bytes = 90;
     g.ple_table_native_bytes = 160 * 90;
-    profile.flash_next = g;
+    qwen4exp::setMemoryGeometry(profile, g);
     profile.tensors = {
         {"blk.0.hc_attn_down_inject.weight", 260u * 8192u, "Q8_0", 260u * 8192u, 8192u, 0},
         {"blk.0.ffn_gate_exps.weight", 16u * 512u * 2048u / 2u, "IQ4_XS", 16u * 512u * 2048u, 2048u, 0},

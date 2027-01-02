@@ -8,6 +8,7 @@
 #include "memory/CPUStorageRoot.h"
 #include "planning/ModelMemoryProfile.h"
 #include "utils/HostPageSize.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "loaders/WeightSlicer.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
@@ -831,13 +832,13 @@ TEST(Test__WeightMemoryEstimator, DeepSeekV4RouterHashUsesExactOriginalI32Bytes)
     profile.vocab_size = 129280;
     profile.expert_count = 256;
     profile.expert_used_count = 6;
-    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
-        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    deepseek4::setMemoryGeometry(profile, DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64});
     constexpr size_t table_bytes = 129280u * 6u * sizeof(std::int32_t);
     for (int layer = 0; layer < 3; ++layer)
         profile.tensors.push_back({.name = "blk." + std::to_string(layer) + ".ffn_gate_tid2eid.weight",
             .native_bytes = table_bytes, .quant_type = "I32", .elements = 129280u * 6u, .K = 6, .layer_index = layer});
-    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
+    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), 2)
         .bindParticipants({DeviceId::cuda(0), DeviceId::cuda(1)}, profile.d_ff, profile.vocab_size);
     for (const auto &a : tp.assignments())
     {

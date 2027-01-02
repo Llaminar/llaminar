@@ -12,6 +12,7 @@
 #include "execution/config/RuntimeConfig.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "loaders/WeightIdentity.h"
 #include "tensors/BlockStructures.h"
@@ -102,12 +103,12 @@ enum class TensorParallelKVProjectionSource { NativeQuantizedOriginalSlices, Flo
  */
 inline TensorParallelKVProjectionSource originalQfnKVProjectionSource(const ModelMemoryProfile &original)
 {
-    if(original.architecture!="qwen4exp" || !original.flash_next || original.n_kv_heads<=0 ||
+    if(original.architecture!="qwen4exp" || !qwen4exp::memoryGeometry(original) || original.n_kv_heads<=0 ||
         original.head_dim<=0 || original.d_model<=0)
         throw std::invalid_argument("QFN K/V source classification lacks original geometry");
     bool floating=false;
     for(int layer=0;layer<original.mainLayerCount();++layer)
-        if(original.flashNextLayerKind(layer)==Qwen4ExpLayerKind::QSA)
+        if(qwen4exp::layerKind(original, layer)==Qwen4ExpLayerKind::QSA)
             for(const char *role:{"attn_k.weight","attn_v.weight"})
             {
                 const auto name="blk."+std::to_string(layer)+"."+role;
@@ -194,11 +195,11 @@ inline TensorParallelAssignmentDeclaration resolveProfileTPDeclaration(const Mod
     std::span<const DeviceId> devices)
 {
     std::vector<OriginalGDNHeadGeometry> consumers;
-    if(original.architecture=="qwen4exp" && (!original.flash_next || original.gdn_group_count<=0 || original.gdn_time_step_rank<=0))
+    if(original.architecture=="qwen4exp" && (!qwen4exp::memoryGeometry(original) || original.gdn_group_count<=0 || original.gdn_time_step_rank<=0))
         throw std::invalid_argument("QFN TP original main/GDN source geometry is absent");
-    if(original.flash_next)
+    if(qwen4exp::memoryGeometry(original))
         for(int layer=0;layer<original.mainLayerCount();++layer)
-            if(original.flashNextLayerKind(layer)==Qwen4ExpLayerKind::GDN)
+            if(qwen4exp::layerKind(original, layer)==Qwen4ExpLayerKind::GDN)
                 consumers.push_back({original.gdn_group_count,original.gdn_time_step_rank});
     const auto source_arithmetic=original.architecture=="qwen4exp"
         ?originalQfnKVProjectionSource(original):TensorParallelKVProjectionSource::FloatingFullBank;

@@ -31,6 +31,7 @@
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"

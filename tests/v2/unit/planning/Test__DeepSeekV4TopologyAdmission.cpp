@@ -24,6 +24,7 @@
  */
 #include "planning/SpeculativePlacement.h"
 #include "models/deepseek4/DeepSeekV4GraphExtension.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "config/OrchestrationConfigDocument.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/TPPPValidator.h"
@@ -64,8 +65,8 @@ PlanningModelMetadata deepSeekV4Metadata(bool deepseek = true)
     profile.expert_count = 32;
     profile.expert_used_count = 6;
     if (deepseek)
-        profile.deepseek_v4 = DeepSeekV4MemoryGeometry{4, 512, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 32, 6,
-                                                       2, 1, 64};
+        deepseek4::setMemoryGeometry(profile, DeepSeekV4MemoryGeometry{4, 512, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 32, 6,
+                                                       2, 1, 64});
     return PlanningModelMetadata(std::move(profile), 4);
 }
 

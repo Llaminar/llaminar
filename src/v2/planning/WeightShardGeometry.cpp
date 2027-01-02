@@ -16,6 +16,7 @@
 #include "config/GDNHeadAssignment.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "loaders/WeightIdentity.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "tensors/NativeTensorExtent.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
@@ -378,15 +379,16 @@ namespace llaminar2
             if (isDeepSeekV4AttentionShardDimension(dim))
             {
                 const auto type = tensorTypeFromName(tensor.quant_type);
-                if (!assignment || !profile.deepseek_v4 || !type || !tensor.K ||
+                const auto *dsv4 = deepseek4::memoryGeometry(profile);
+                if (!assignment || !dsv4 || !type || !tensor.K ||
                     !tensor.elements || tensor.elements % tensor.K || resident_experts || expert ||
-                    profile.n_heads != static_cast<int>(profile.deepseek_v4->heads) || profile.n_kv_heads != 1)
+                    profile.n_heads != static_cast<int>(dsv4->heads) || profile.n_kv_heads != 1)
                     throw std::invalid_argument("DeepSeek-V4 TP BOM lacks original attention source or participant: " + tensor.name);
                 const bool vector = dim == Dim::DeepSeekV4SinkElements;
                 const auto rows = tensor.elements / tensor.K;
                 auto source = deepSeekV4AttentionNativeSource(*type,
                     vector ? std::vector<std::size_t>{tensor.K} : std::vector<std::size_t>{tensor.K, rows});
-                const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, total_shards);
+                const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*dsv4, total_shards);
                 const auto window = geometry.weightWindow(dim, *assignment, source);
                 if ((vector && rows != 1) || nativeMatrixExtent(rows, tensor.K,
                         source.native_group_elements, source.native_group_bytes) != tensor.native_bytes)

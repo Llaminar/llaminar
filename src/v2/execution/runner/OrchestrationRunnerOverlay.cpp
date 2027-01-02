@@ -12,6 +12,7 @@
 #include "memory/NUMAAllocator.h"
 #include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include <deque>
 #include <limits>
 #include <algorithm>
@@ -271,7 +272,7 @@ namespace llaminar2
                 // The --mmproj vision tower is priced before automatic expert
                 // capacity fills the remaining memory.
                 std::optional<VisionTowerMemoryDemand> vision_tower;
-                if (profile.deepseek_v4 && !config_.mmproj_path.empty())
+                if (deepseek4::memoryGeometry(profile) && !config_.mmproj_path.empty())
                     vision_tower = deepseek4::visionTowerMemoryDemand(
                         config_.mmproj_path, *mpi_ctx_, profile.d_model, plan_.primary_device.toLocalDeviceId(),
                         config_.vision_tower_device == OrchestrationConfig::VisionTowerDevice::CPU);

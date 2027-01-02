@@ -23,8 +23,10 @@
  */
 #include "planning/PlanningObservedResource.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
 #include "backends/NativeContextPreparation.h"
@@ -327,11 +329,12 @@ namespace llaminar2
     {
         const auto &ngram=plan.runtime.ngram_table_policy;
         ngram.validate();
+        const auto *qfn = qwen4exp::memoryGeometry(profile);
         if (ngram.isCPUFixedHeadSharded())
         {
-            if (!profile.flash_next || profile.flash_next->ple_heads != 16 ||
-                profile.flash_next->ple_head_offsets.size() != 16 ||
-                profile.flash_next->ple_head_vocab_sizes.size() != 16 ||
+            if (!qfn || qfn->ple_heads != 16 ||
+                qfn->ple_head_offsets.size() != 16 ||
+                qfn->ple_head_vocab_sizes.size() != 16 ||
                 !plan.usesGlobalTP() || plan.usesLocalTP() || !plan.local_pp_devices.empty() ||
                 plan.prev_rank || plan.next_rank || !plan.primary_device.isCPU() ||
                 plan.first_layer != 0 || (plan.last_layer >= 0 && plan.last_layer != profile.mainLayerCount() - 1) ||
@@ -351,7 +354,7 @@ namespace llaminar2
         if(ngram.isGPUFixedHeadSharded() || consumerLocal || sharedReaders)
         {
             const auto &devices=plan.local_tp_devices;
-            if(!profile.flash_next || !plan.usesLocalTP() || !plan.local_pp_devices.empty() ||
+            if(!qfn || !plan.usesLocalTP() || !plan.local_pp_devices.empty() ||
                plan.usesGlobalTP() || plan.prev_rank || plan.next_rank ||
                plan.first_layer!=0 || (plan.last_layer>=0 && plan.last_layer!=profile.mainLayerCount()-1) ||
                !plan.has_embedding || !plan.has_lm_head ||
@@ -460,16 +463,17 @@ namespace llaminar2
             cfg.world_rank = current_rank;
             cfg.device = device;
             // Attention resolves below after the exact native KV/request geometry is known.
-            cfg.qfn_hc_up_activation = profile.flash_next
+            const auto *qfn = qwen4exp::memoryGeometry(profile);
+            cfg.qfn_hc_up_activation = qfn
                 ? debugEnv().gemm.qfn_hc_up_activation
                 : QuantizedActivationOperandPrecision::SingleQ8;
-            cfg.qfn_gdn_output_activation = profile.flash_next
+            cfg.qfn_gdn_output_activation = qfn
                 ? debugEnv().gemm.qfn_gdn_output_activation
                 : QuantizedActivationOperandPrecision::SingleQ8;
-            cfg.qfn_fa_output_activation = profile.flash_next
+            cfg.qfn_fa_output_activation = qfn
                 ? debugEnv().gemm.qfn_fa_output_activation
                 : QuantizedActivationOperandPrecision::SingleQ8;
-            cfg.qfn_gdn_qkv_activation = profile.flash_next
+            cfg.qfn_gdn_qkv_activation = qfn
                 ? debugEnv().gemm.qfn_gdn_qkv_activation
                 : QuantizedActivationOperandPrecision::SingleQ8;
             cfg.device_total_bytes = inventory.total_bytes;
@@ -562,7 +566,7 @@ namespace llaminar2
                 cfg.prefix_cache.storage_mode !=
                     PrefixCacheStorageMode::Device;
             if (device.is_gpu() &&
-                (owns_host_prefix_tier || cfg.weight_load_staging.host_bytes != 0u || profile.flash_next.has_value() ||
+                (owns_host_prefix_tier || cfg.weight_load_staging.host_bytes != 0u || profile.hasImmutableRowTable() ||
                  request.serving_pool_demand_bytes.has_value()))
             {
                 // DeviceId::cpu() is the rank-local allocator used by runtime
@@ -607,7 +611,7 @@ namespace llaminar2
             for (const auto &participant : participants)
                 devices.push_back(participant.toLocalDeviceId());
 
-            if (profile.deepseek_v4)
+            if (deepseek4::memoryGeometry(profile))
             {
                 const auto &retained = request.plan.runtime.retained_local_tp_assignment;
                 if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
@@ -747,7 +751,7 @@ namespace llaminar2
                 request.plan.weight_shard.total_shards);
             if (request.plan.usesGlobalTP() && cfg.total_shards > 1)
             {
-                if (profile.deepseek_v4)
+                if (const auto *dsv4 = deepseek4::memoryGeometry(profile))
                 {
                     if (const auto &retained = request.plan.runtime.retained_local_tp_assignment;
                         retained && retained->worldSize() == cfg.total_shards)
@@ -759,7 +763,7 @@ namespace llaminar2
                         std::vector<DeviceId> devices(
                             static_cast<size_t>(cfg.total_shards), device);
                         auto assignment = DeepSeekV4TensorParallelGeometry::partition(
-                                *profile.deepseek_v4, cfg.total_shards)
+                                *dsv4, cfg.total_shards)
                             .bindParticipants(devices, profile.d_ff, profile.vocab_size);
                         if (originalSharedExpertTPGeometry(profile, request.plan.runtime.mtp).has_value())
                             assignment = bindOriginalSharedExpertTP(profile, request.plan.runtime.mtp, assignment);
@@ -782,7 +786,7 @@ namespace llaminar2
                         assignment.forRank(cfg.shard_index));
                 }
             }
-            if (device.is_cuda() && profile.flash_next.has_value() &&
+            if (device.is_cuda() && qwen4exp::memoryGeometry(profile) != nullptr &&
                 cfg.total_shards == 1 && !request.plan.usesLocalTP() &&
                 !request.plan.usesLocalPP() && !request.plan.usesGlobalTP() &&
                 !request.plan.usesPipelineParallel())
@@ -839,14 +843,15 @@ namespace llaminar2
                     query_programs);
                 // The ordinary rank planner sees only the native complete
                 // local owner. ExpertOverlay has its own typed inventory.
-                if (cfg.device.is_cuda() && profile.deepseek_v4 &&
+                if (const auto *dsv4 = deepseek4::memoryGeometry(profile);
+                    cfg.device.is_cuda() && dsv4 &&
                     deepseek4::OrdinaryResidentRequest::from(cfg.batch_size, request.plan.runtime.mtp) &&
                     !graph_inventory.mtp_graph_owners.retainsGraphCapacity() && !request.plan.usesLocalTP() &&
                     !request.plan.usesLocalPP() && !request.plan.usesGlobalTP() && !request.plan.usesPipelineParallel() &&
                     cfg.total_shards == 1 && cfg.first_layer == 0 &&
                     (cfg.last_layer < 0 || cfg.last_layer == profile.mainLayerCount() - 1))
                     graph_inventory.resident_deepseek_cuda = CapturedServingGraphMemoryInventory::ResidentDeepSeekCUDA{
-                        profile.deepseek_v4->layers, profile.deepseek_v4->csa_layers};
+                        dsv4->layers, dsv4->csa_layers};
                 cfg.captured_serving_graphs = graph_inventory;
                 if (cfg.graph_snapshot_memory.valid())
                 {
@@ -871,9 +876,9 @@ namespace llaminar2
                 }
             }
         }
-        if (profile.flash_next)
+        if (const auto *qfn = qwen4exp::memoryGeometry(profile))
         {
-            const auto layer = static_cast<int>(profile.flash_next->ple_decoder_layer);
+            const auto layer = static_cast<int>(qfn->ple_decoder_layer);
             std::vector<ImmutableRowTableReaderPeerAccess> reader_peer_access;
             // Original native NCCL/RCCL owns homogeneous peer selection;
             // serialized peer flags are not an alternate shared-cache route.

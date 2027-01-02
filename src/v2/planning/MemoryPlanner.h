@@ -23,6 +23,7 @@
 #include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "planning/ModelMemoryProfile.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/GraphSnapshotMemoryCapacity.h"
 #include "planning/PipelineTransferMemory.h"
 #include "planning/ServingPoolShape.h"
@@ -718,12 +719,13 @@ struct DevicePlanConfig
 inline bool ownsQwenSparseAttentionProgram(const ModelMemoryProfile &profile,
                                            const DevicePlanConfig &config)
 {
-    if (!profile.flash_next ||
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
+    if (!qfn ||
         config.execution_role != DeviceExecutionMemoryRole::ContinuationGraph)
         return false;
     const int last = config.last_layer < 0 ? profile.mainLayerCount() - 1 : config.last_layer;
-    return std::any_of(profile.flash_next->sparse_decoder_layers.begin(),
-                       profile.flash_next->sparse_decoder_layers.end(),
+    return std::any_of(qfn->sparse_decoder_layers.begin(),
+                       qfn->sparse_decoder_layers.end(),
                        [&](auto layer) {
                            return static_cast<int>(layer) >= config.first_layer &&
                                   static_cast<int>(layer) <= last;
@@ -771,7 +773,7 @@ projectAdmittedQwenSparseAttentionPrograms(const ModelMemoryProfile &profile,
                                            const std::vector<DevicePlanConfig> &inputs,
                                            int rank)
 {
-    if (!profile.flash_next)
+    if (!qwen4exp::memoryGeometry(profile))
         return {};
     std::vector<qwen4exp::QwenSparseAttentionParticipantProgram> participants;
     for (const auto &input : inputs)

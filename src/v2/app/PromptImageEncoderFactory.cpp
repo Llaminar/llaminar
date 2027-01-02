@@ -33,7 +33,7 @@ std::shared_ptr<const multimodal::IPromptImageEncoder> createPromptImageEncoder(
     // Admission (ExecutionPlanBuilder) rejects this first; kept as the owner's guard.
     if (!caps.prompt_images.admits(continuation.type))
         throw std::invalid_argument(std::string(caps.prompt_images_message));
-    if (!profile.deepseek_v4 || profile.deepseek_v4->image_bank_rows == 0)
+    if (profile.imageBankRows() == 0)
         throw std::invalid_argument("--mmproj requires a DeepSeek-V4 vision checkpoint (exp_probs_b_vl on every layer)");
     const auto placement = deepseek4::selectVisionTowerPlacement(continuation, force_host);
     if (placement == deepseek4::VisionTowerPlacement::CUDADevice)

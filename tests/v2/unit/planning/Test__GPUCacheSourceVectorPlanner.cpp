@@ -8,6 +8,7 @@
  * This proves planning/ownership consumption, not remote captured inference.
  */
 #include "planning/MemoryPlanner.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "execution/qwen4exp/PooledImmutableRetainedParticipantBudget.h"
 #include "fixtures/planning/ImmutableRowTableAdmissionWireReplayAccess.h"
 #include "fixtures/planning/RecordedNgramOrdering.h"
@@ -94,9 +95,10 @@ TEST(GPUCacheSourceVectorPlanner, OriginalTwoWorkerSourceFeedsFinalQFNPlanAtC0An
         ASSERT_EQ(request->input.gpuResources().size(),2u);EXPECT_EQ(request->input.consumers()[0].device,local);
         EXPECT_EQ(request->input.gpuResources()[1].device,remote);
         const auto maximum=request->execution_provision->maximumLiveIds();
+        const auto &fn=*qwen4exp::memoryGeometry(profile);
         const auto zero=AdaptiveImmutableLookupGeometry::fromLayout(request->input.gpuAdaptiveLayout(*cfg.ngram_execution_policy,0,0,maximum),
-            {.rows=profile.flash_next->ple_table_rows,.row_elements=profile.flash_next->ple_row_elements,
-             .format=static_cast<GGUFTensorType>(profile.flash_next->ple_table_gguf_type)},cfg.ngram_execution_policy->gpu_adaptive);
+            {.rows=fn.ple_table_rows,.row_elements=fn.ple_row_elements,
+             .format=static_cast<GGUFTensorType>(fn.ple_table_gguf_type)},cfg.ngram_execution_policy->gpu_adaptive);
         const auto mandatory_lookup=llaminar2::test::recordedNgramMandatory(zero,request->input.gpuResources(),request->input.host());
         for(const auto device:devices){const PhysicalMemoryAllocatorIdentity id{0,device};
             EXPECT_EQ(bytes(frozen,id,PhysicalMemoryOwner::NativeExecutionContext),bytes(mandatory_source,id,PhysicalMemoryOwner::NativeExecutionContext));
@@ -120,8 +122,8 @@ TEST(GPUCacheSourceVectorPlanner, OriginalTwoWorkerSourceFeedsFinalQFNPlanAtC0An
         EXPECT_FALSE(selected.placement->containsAllocator({1,remote}));
 
         const auto geometry=AdaptiveImmutableLookupGeometry::fromLayout(layout,
-            {.rows=profile.flash_next->ple_table_rows,.row_elements=profile.flash_next->ple_row_elements,
-             .format=static_cast<GGUFTensorType>(profile.flash_next->ple_table_gguf_type)},cfg.ngram_execution_policy->gpu_adaptive);
+            {.rows=fn.ple_table_rows,.row_elements=fn.ple_row_elements,
+             .format=static_cast<GGUFTensorType>(fn.ple_table_gguf_type)},cfg.ngram_execution_policy->gpu_adaptive);
         ASSERT_EQ(geometry.physical().owners().size(),2u);
         const auto channels=qwen4exp::PooledImmutableDirectedTransport::completeBOM(
             geometry.physical(),geometry.coordinator(),request->input.host(),request->input.gpuResources());
@@ -301,9 +303,10 @@ TEST(GPUCacheSourceVectorPlanner, AdmissionWireCarriesOwnerGraphObjects)
 
     // Production pricing (installed projection) charges the received size.
     const auto maximum=request->execution_provision->maximumLiveIds();
+    const auto &fn=*qwen4exp::memoryGeometry(profile);
     const auto geometry=AdaptiveImmutableLookupGeometry::fromLayout(request->input.gpuAdaptiveLayout(*cfg.ngram_execution_policy,0,0,maximum),
-        {.rows=profile.flash_next->ple_table_rows,.row_elements=profile.flash_next->ple_row_elements,
-         .format=static_cast<GGUFTensorType>(profile.flash_next->ple_table_gguf_type)},cfg.ngram_execution_policy->gpu_adaptive);
+        {.rows=fn.ple_table_rows,.row_elements=fn.ple_row_elements,
+         .format=static_cast<GGUFTensorType>(fn.ple_table_gguf_type)},cfg.ngram_execution_policy->gpu_adaptive);
     const auto program=qwen4exp::PooledImmutableDirectedOwnerProgram::declare(geometry.physical(),geometry.coordinator(),1);
     const auto gpu=source->originalResource(remote);
     NativeGraphObjectGeometry larger;larger.publish({0,remote},7011+4096);

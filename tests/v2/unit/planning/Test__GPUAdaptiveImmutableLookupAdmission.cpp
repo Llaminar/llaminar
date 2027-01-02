@@ -30,6 +30,7 @@
 #include "transfer/TransferEngine.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "memory/BufferArena.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include <gtest/gtest.h>
@@ -64,7 +65,7 @@ DevicePlanConfig consumer(DeviceType backend,std::uint64_t rows=64)
 /** @return Original native source words only; source/file authentication remains a separate real owner duty. */
 ImmutableRowTableSource source(const ModelMemoryProfile &profile)
 {
-    const auto &g=*profile.flash_next;
+    const auto &g=*qwen4exp::memoryGeometry(profile);
     return {.rows=g.ple_table_rows,.row_elements=g.ple_row_elements,.format=static_cast<GGUFTensorType>(g.ple_table_gguf_type)};
 }
 /** @return Canonical immutable request after mandatory graph/source owners are declared. */
@@ -267,7 +268,7 @@ TEST(GPUAdaptiveImmutableLookupAdmission, WireRoundTripIsLosslessAndMixedTruncat
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(bad,0,&profile,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
         bad=wire;bad[16]=static_cast<std::uint8_t>(ImmutableRowStoragePreference::MemoryMapped);
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(bad,0,&profile,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
-        auto foreign=profile;++foreign.flash_next->ple_row_elements;
+        auto foreign=profile;qwen4exp::updatePlanningGeometry(foreign,[](auto &pg){++pg.geometry.ple_row_elements;});
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(wire,0,&foreign,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
     }
 }

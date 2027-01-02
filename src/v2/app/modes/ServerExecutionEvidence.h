@@ -17,6 +17,7 @@
 #include "execution/moe/MoEExpertOverlayExecutionPlan.h"
 #include "execution/mpi_orchestration/RankExecutionPlan.h"
 #include "execution/mpi_orchestration/DeviceInventory.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/ObservedPeerGrouping.h"
@@ -144,8 +145,8 @@ namespace llaminar2
             for (int layer = first; layer < end; ++layer)
             {
                 if (!PersistentStateMemoryEstimator::isFullAttentionLayer(model, layer)) continue;
-                const auto selected = model.flash_next &&
-                    model.flashNextLayerKind(layer) == Qwen4ExpLayerKind::QSA
+                const auto selected = qwen4exp::memoryGeometry(model) &&
+                    qwen4exp::layerKind(model, layer) == Qwen4ExpLayerKind::QSA
                     ? AttentionFamily::Sparse : AttentionFamily::Flash;
                 if (selected == family) return true;
             }

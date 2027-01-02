@@ -10,6 +10,7 @@
 #include "kernels/DeviceSequenceStateGeometry.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include <gtest/gtest.h>
 #include <limits>
 
@@ -50,20 +51,21 @@ TEST(Qwen4ExpCheckpointGeometry, MetadataOnlyGPUCheckpointBOMIncludesExactAuxili
     profile.gdn_group_count = 16;
     profile.gdn_time_step_rank = 48;
     profile.full_attention_interval = 4;
-    profile.flash_next.emplace();
-    profile.flash_next->residual_width = 10240;
-    profile.flash_next->ple_decoder_layer = 1;
-    for (uint32_t layer = 3; layer < 48; layer += 4)
-        profile.flash_next->sparse_decoder_layers.push_back(layer);
-    profile.flash_next->sparse_decoder_layers.push_back(48);
-    // This fixture intentionally describes an inline Sparse4 predictor. The
-    // published separate Dense0 artifact is covered by PredictorProfile tests.
-    profile.flash_next_predictor = Qwen4ExpPredictorMetadata{
-        .source_layer = 48, .attention = Qwen4ExpPredictorAttention::Sparse,
-        .hidden_norm = Qwen4ExpPredictorHiddenNorm::PerBranch,
-        .source = Qwen4ExpPredictorSource::Inline};
+    qwen4exp::updatePlanningGeometry(profile, [](auto &pg) {
+        pg.geometry.residual_width = 10240;
+        pg.geometry.ple_decoder_layer = 1;
+        for (uint32_t layer = 3; layer < 48; layer += 4)
+            pg.geometry.sparse_decoder_layers.push_back(layer);
+        pg.geometry.sparse_decoder_layers.push_back(48);
+        // This fixture intentionally describes an inline Sparse4 predictor. The
+        // published separate Dense0 artifact is covered by PredictorProfile tests.
+        pg.predictor = Qwen4ExpPredictorMetadata{
+            .source_layer = 48, .attention = Qwen4ExpPredictorAttention::Sparse,
+            .hidden_norm = Qwen4ExpPredictorHiddenNorm::PerBranch,
+            .source = Qwen4ExpPredictorSource::Inline};
+    });
     auto missing_policy = profile;
-    missing_policy.flash_next_predictor.reset();
+    qwen4exp::setPredictorMetadata(missing_policy, std::nullopt);
     EXPECT_THROW((void)PersistentStateMemoryEstimator::isFullAttentionLayer(missing_policy, 48),
         std::invalid_argument);
     EXPECT_EQ(profile.mainLayerCount(), 48);
@@ -104,7 +106,7 @@ TEST(Qwen4ExpCheckpointGeometry, RejectsInvalidAndOverflowingLayerCounts)
     EXPECT_EQ(profile.totalLayerCount(), 49);
     profile.n_layers = 0;
     EXPECT_THROW((void)profile.mainLayerCount(), std::invalid_argument);
-    profile.flash_next.emplace();
+    llaminar2::qwen4exp::setMemoryGeometry(profile, {});
     profile.n_layers = std::numeric_limits<int>::max();
     EXPECT_THROW((void)profile.totalLayerCount(), std::overflow_error);
 }

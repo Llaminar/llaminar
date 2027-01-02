@@ -8,6 +8,7 @@
  * without preparing weights or discovering a backend.
  */
 #include "../../utils/Qwen4ExpHCWorkspaceFixture.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "models/qwen4exp/Qwen4ExpProjectionWorkspace.h"
 #include <gtest/gtest.h>
 using namespace llaminar2;
@@ -21,9 +22,9 @@ ModelMemoryProfile source()
     auto profile = test::qfnHCWorkspaceProfile();
     profile.n_layers = 2;
     profile.mtp_layer_count = 1;
-    profile.flash_next_predictor = Qwen4ExpPredictorMetadata{
+    qwen4exp::setPredictorMetadata(profile, Qwen4ExpPredictorMetadata{
         2, Qwen4ExpPredictorAttention::Dense, Qwen4ExpPredictorHiddenNorm::PerBranch,
-        Qwen4ExpPredictorSource::SharedGGUF};
+        Qwen4ExpPredictorSource::SharedGGUF});
     profile.d_model = 2560;
     profile.d_ff = 640;
     profile.n_heads = 24;
@@ -34,9 +35,11 @@ ModelMemoryProfile source()
     profile.gdn_state_size = 128;
     profile.gdn_inner_size = 6144;
     profile.gdn_conv_kernel_size = 4;
-    profile.flash_next->residual_width = 10240;
-    profile.flash_next->terminal_head_width = 2560;
-    profile.flash_next->residual_gate_rank = 320;
+    qwen4exp::updatePlanningGeometry(profile, [](auto &pg) {
+        pg.geometry.residual_width = 10240;
+        pg.geometry.terminal_head_width = 2560;
+        pg.geometry.residual_gate_rank = 320;
+    });
     profile.tensors.clear();
     profile.tensors.push_back({.name = "blk.0.hc_attn_up.weight", .native_bytes = 10240ull * 320 / 32 * 34,
         .quant_type = "Q8_0", .elements = 10240ull * 320, .K = 320, .layer_index = 0});

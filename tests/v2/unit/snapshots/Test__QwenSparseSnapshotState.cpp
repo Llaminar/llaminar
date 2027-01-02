@@ -7,6 +7,7 @@
  * descriptors and price GPU metadata without opening a device or model.
  */
 #include "planning/QwenSparseSnapshotMemory.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "utils/SyntheticPlanningFixtureRegistration.h"
 #include <gtest/gtest.h>
 #include <limits>
@@ -226,7 +227,7 @@ TEST(QwenSparseSnapshotState, ActualDescriptorsAndPlannerShareStateCapacityAndOn
             .wide_main_bytes=wide_ordinary,.scalar_main_bytes=scalar_ordinary};
         cfg.graph_snapshot_memory.retained_forward_arena_count=owners.allOwners();
         cfg.graph_snapshot_memory.retained_main_forward_arena_count=owners.mainOwners();
-        const auto contribution=qwenSparseSnapshotMemory(*profile.flash_next,48,first,last,4096,1,9,3,selected);
+        const auto contribution=qwenSparseSnapshotMemory(*qwen4exp::memoryGeometry(profile),48,first,last,4096,1,9,3,selected);
         const auto plan=MemoryPlanner::plan(profile,{cfg});
         ASSERT_FALSE(cfg.ngram_table_placement);
         ASSERT_EQ(plan.devices.size(),1u);

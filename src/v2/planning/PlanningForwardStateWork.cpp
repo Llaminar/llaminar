@@ -13,7 +13,8 @@
 #include "PlanningModelMetadata.h"
 #include "PersistentStateMemoryEstimator.h"
 #include "ModelMemoryProfile.h"
-#include "../models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "../models/deepseek4/DeepSeekV4PlanningGeometry.h"
+#include "../models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "execution/config/RuntimeConfig.h"
 #include <algorithm>
 #include <cmath>
@@ -52,7 +53,7 @@ namespace llaminar2
         PlanningAttentionStateWork deepSeekV4SparseAttentionWork(const ModelMemoryProfile &profile,
             const PlanningForwardInvocation &invocation, int query_heads)
         {
-            const auto &g = *profile.deepseek_v4;
+            const auto &g = *deepseek4::memoryGeometry(profile);
             const double rows = invocation.rows();
             const double position = invocation.precedingContext() + (rows - 1.0) / 2.0 + 1.0; // mean p + 1
             const double layers = std::max<double>(1.0, g.layers);
@@ -152,17 +153,18 @@ namespace llaminar2
                 const double position = two - one;
                 const double anchor = one - (two - one);
                 const double pairs = invocation.causalPairs();
-                const bool is_sparse = profile.flash_next &&
-                    profile.flash_next->selected_token_budget > 0 &&
-                    std::find(profile.flash_next->sparse_decoder_layers.begin(),
-                              profile.flash_next->sparse_decoder_layers.end(),
-                              static_cast<uint32_t>(layer)) != profile.flash_next->sparse_decoder_layers.end();
+                const auto *qfn = qwen4exp::memoryGeometry(profile);
+                const bool is_sparse = qfn &&
+                    qfn->selected_token_budget > 0 &&
+                    std::find(qfn->sparse_decoder_layers.begin(),
+                              qfn->sparse_decoder_layers.end(),
+                              static_cast<uint32_t>(layer)) != qfn->sparse_decoder_layers.end();
                 double effective_pairs = pairs;
                 double operations = 0.0;
                 double kv_read_bytes = (invocation.precedingContext() + rows) * position + anchor;
                 if (is_sparse)
                 {
-                    const auto &sparse = *profile.flash_next;
+                    const auto &sparse = *qfn;
                     const double k_budget = static_cast<double>(sparse.selected_token_budget);
                     // Exact per-row bounded selected token count: sum_{r=0..M-1} min(C + r + 1, K).
                     const double n_below = std::clamp(std::floor(k_budget - invocation.precedingContext()), 0.0, rows);

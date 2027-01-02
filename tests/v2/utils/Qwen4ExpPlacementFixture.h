@@ -8,6 +8,7 @@
 #pragma once
 #include "models/GraphTypes.h"
 #include "models/qwen4exp/Qwen4ExpGraphExtension.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include <array>

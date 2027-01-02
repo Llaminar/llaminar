@@ -15,13 +15,16 @@
 #include "qwen4exp/Qwen4ExpGraph.h"
 #include "qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "qwen4exp/Qwen4ExpGraphExtension.h"
+#include "qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "qwen4exp/Qwen4ExpSchema.h"
 #include "deepseek4/DeepSeekV4Graph.h"
 #include "deepseek4/DeepSeekV4GraphConfigBuilder.h"
 #include "deepseek4/DeepSeekV4GraphExtension.h"
+#include "deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "deepseek4/DeepSeekV4Schema.h"
 #include "nemochonk/NemoChonkGraph.h"
 #include "nemochonk/NemoChonkGraphConfigBuilder.h"
+#include "nemochonk/NemoChonkPlanningGeometry.h"
 #include "nemochonk/NemoChonkSchema.h"
 #include "../execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "../execution/local_execution/graph/SchemaFactoryRegistry.h"
@@ -50,6 +53,7 @@ namespace llaminar2
                                                     { return std::make_unique<DeepSeekV4GraphConfigBuilder>(); });
         ModelWeightBindingLoaderRegistry::registerLoader(
             std::string(kDeepSeekV4Architecture), deepseek4::makeWeightBindingLoader());
+        PlanningGeometryCodecRegistry::registerCodec(deepseek4::makePlanningGeometryCodec());
 
         // =================================================================
         // Qwen4Exp / Flash Next (persistent GDN + QSA + PLE + routed MoE megakernels)
@@ -64,6 +68,7 @@ namespace llaminar2
             [](){return std::make_unique<Qwen4ExpGraphConfigBuilder>();});
         ModelWeightBindingLoaderRegistry::registerLoader(
             "qwen4exp", qwen4exp::makeWeightBindingLoader());
+        PlanningGeometryCodecRegistry::registerCodec(qwen4exp::makePlanningGeometryCodec());
 
         // NemoChonk (Mistral 5 Nano/Flash: GDP + NoPE Sparse MQA+DSA + Wide-Res + Latent Shortcut MoE)
         GraphBuilderRegistry::registerFactory("nemochonk",
@@ -73,6 +78,7 @@ namespace llaminar2
             []() { return std::make_unique<NemoChonkSchemaFactory>(); });
         GraphConfigBuilderRegistry::registerFactory("nemochonk",
             []() { return std::make_unique<NemoChonkGraphConfigBuilder>(); });
+        PlanningGeometryCodecRegistry::registerCodec(nemochonk::makePlanningGeometryCodec());
 
         // =================================================================
         // Future models: add registration calls here

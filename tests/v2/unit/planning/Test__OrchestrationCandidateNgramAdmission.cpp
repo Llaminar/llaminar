@@ -8,6 +8,7 @@
  */
 #include "../../utils/PlanningHostServiceFixture.h"
 #include "planning/OrchestrationCandidateAdmission.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "fixtures/planning/RecordedNgramOrdering.h"
 #include "planning/RankMemoryPlanInputs.h"
 #include "loaders/ImmutableRowTable.h"
@@ -265,7 +266,7 @@ TEST(OrchestrationCandidateNgramAdmission, MultirankConsumersRetainDistinctOrigi
             ASSERT_NE(consumer,result.devicePlans().end());
             EXPECT_EQ(consumer->execution_role,DeviceExecutionMemoryRole::ContinuationGraph);
             EXPECT_EQ(consumer->first_layer,0);
-            EXPECT_GE(consumer->last_layer,static_cast<int>(source.metadata().memoryProfile().flash_next->ple_decoder_layer));
+            EXPECT_GE(consumer->last_layer,static_cast<int>(qwen4exp::memoryGeometry(source.metadata().memoryProfile())->ple_decoder_layer));
         }
         ASSERT_TRUE(result.overlayCapacity());
         EXPECT_EQ(result.overlayCapacity()->physical_memory_admission.get(),&result.physicalAdmission());

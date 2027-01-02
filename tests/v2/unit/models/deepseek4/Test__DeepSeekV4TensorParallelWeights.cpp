@@ -10,6 +10,7 @@
 #include "utils/DeepSeekV4TensorParallelFixture.h"
 #include "loaders/PreparedWeightStore.h"
 #include "loaders/WeightManager.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "planning/ModelMemoryProfile.h"
@@ -130,7 +131,7 @@ TEST(DeepSeekV4TensorParallelWeights, OriginalBlockBytesAndSourceIntervalsAgreeW
         const auto profile = sourceProfile(loader, selected);
         WeightManager manager(loader);
         manager.setWeightShardingConfig(DeepSeekV4SchemaFactory().getWeightShardingConfig());
-        const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 3);
+        const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), 3);
         const auto tp = std::make_shared<TensorParallelConfig>(geometry.bindParticipants(declarationMembers(3), 256, 32));
         manager.setTensorParallelConfig(tp);
         const std::array<size_t,3> start{0,3,6}, count{3,3,2}; // Original 8 groups, not equal individual heads.
@@ -194,7 +195,7 @@ TEST(DeepSeekV4TensorParallelWeights, VectorsAndGroupedRowsAreExactWhileReplicas
         for (const int width : {1,3,5,8})
         {
             SCOPED_TRACE(width);
-            const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4,width);
+            const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile),width);
             const auto tp = std::make_shared<TensorParallelConfig>(geometry.bindParticipants(declarationMembers(width),256,32));
             manager.clearCache();
             manager.setTensorParallelConfig(tp);
@@ -247,8 +248,8 @@ TEST(DeepSeekV4TensorParallelWeights, UnequalDomainsKeepIndependentNativeSourceO
     // Two independent odd-width domains use the same ordinal and local rank.
     // The rank's original interval must follow the retained plan, not its key
     // alone. These endpoints are declaration-only, not an execution topology.
-    const auto threeGeometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 3);
-    const auto fiveGeometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 5);
+    const auto threeGeometry = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), 3);
+    const auto fiveGeometry = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), 5);
     const auto three = std::make_shared<TensorParallelConfig>(threeGeometry.bindParticipants(declarationMembers(3), 256, 32));
     const auto five = std::make_shared<TensorParallelConfig>(fiveGeometry.bindParticipants(declarationMembers(5), 256, 32));
     const auto device = three->forRank(1).device;
@@ -299,7 +300,7 @@ TEST(DeepSeekV4TensorParallelWeights, RejectsForeignPlansAxesBlocksAndByteExtent
     ModelLoader loader;
     ASSERT_TRUE(loader.loadModel(file.path()));
     const auto profile = sourceProfile(loader,selected);
-    const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4,8);
+    const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile),8);
     const auto plan = geometry.bindParticipants(declarationMembers(8),256,32);
     const auto source = loader.nativeWeightSourceGeometry(std::string(kDSV4Output));
     const auto &first = plan.forRank(0);
@@ -310,18 +311,18 @@ TEST(DeepSeekV4TensorParallelWeights, RejectsForeignPlansAxesBlocksAndByteExtent
     EXPECT_THROW((void)geometry.weightWindow(WeightDimensionType::DeepSeekV4SinkElements,first,wrongSink),std::invalid_argument);
     EXPECT_THROW((void)WeightShardGeometryResolver(profile,first.device,0,8,first).resolve(profile.tensors.front()),std::invalid_argument);
     // One K32 tile is half a Q2_0 source block: it cannot own the shared scale.
-    auto halfBlockModel = *profile.deepseek_v4;
+    auto halfBlockModel = *deepseek4::memoryGeometry(profile);
     halfBlockModel.o_rank = 32;
     const auto halfBlock = DeepSeekV4TensorParallelGeometry::partition(halfBlockModel,8);
     const auto q2 = deepSeekV4AttentionNativeSource(TensorType::Q2_0,{256,64});
     EXPECT_EQ(q2.native_group_elements,64u);
     EXPECT_THROW((void)halfBlock.weightWindow(WeightDimensionType::DeepSeekV4OutputColumns,first,q2),std::invalid_argument);
     EXPECT_THROW((void)geometry.bindParticipants(std::vector<DeviceId>(8,DeviceId::cuda(0)),256,32),std::invalid_argument);
-    const auto three = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4,3);
+    const auto three = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile),3);
     const auto old = TensorParallelConfig::proportionalSplit(declarationMembers(3),{1.f,1.f,1.f},16,1,256,32);
     EXPECT_NE(old.forRank(1).head_count,three.shard(1).head_count);
     EXPECT_THROW((void)three.weightWindow(WeightDimensionType::DeepSeekV4OutputColumns,old.forRank(1),source),std::invalid_argument);
-    const auto two = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4,2);
+    const auto two = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile),2);
     const auto retained = two.bindParticipants(declarationMembers(2),256,32);
     EXPECT_NO_THROW((void)two.weightWindow(WeightDimensionType::DeepSeekV4OutputColumns,retained.forRank(0),source));
     auto t = profile.tensors.front();
@@ -366,7 +367,7 @@ TEST(DeepSeekV4TensorParallelWeights, CPUPreparedShardUsesAndRetiresExactlyTheAd
     const auto device = DeviceId::cpu();
     // Logical CPU participants share one storage key. Only the middle
     // coordinate materializes on the actual local allocator in this test.
-    const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4,3);
+    const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile),3);
     auto tp = std::make_shared<TensorParallelConfig>(geometry.bindParticipants({device,device,device},256,32));
     DevicePlanConfig spec;
     spec.device = device;

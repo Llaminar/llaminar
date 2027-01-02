@@ -4,7 +4,7 @@
  */
 #include "Qwen4ExpGraphExtension.h"
 #include "Qwen4ExpConfig.h"
-#include "../../planning/ModelMemoryProfile.h"
+#include "Qwen4ExpMemoryGeometry.h"
 
 #include <stdexcept>
 

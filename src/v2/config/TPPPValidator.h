@@ -26,6 +26,7 @@
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4TopologySupport.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
 #include <algorithm>

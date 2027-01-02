@@ -3,6 +3,7 @@
  * @brief WeightManager cache, decode shards, proportional slicing, device-aware access, and preparation.
  */
 #include "WeightManagerInternal.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include <fstream>

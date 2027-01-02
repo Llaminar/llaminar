@@ -20,6 +20,7 @@
 #include "kernels/qwen4exp/QwenSparseMath.h"
 #include "loaders/PreparedWeightStore.h"
 #include "models/GraphTypes.h"
+#include "models/qwen4exp/Qwen4ExpPredictorPolicy.h"
 #include "execution/mtp/MTPSpecStatePublisher.h"
 #include "tensors/Tensors.h"
 #include "utils/MPIContext.h"

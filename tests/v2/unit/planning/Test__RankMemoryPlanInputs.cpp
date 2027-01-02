@@ -12,6 +12,8 @@
  * projection aggregates their storage into the single rank-local host allocator.
  */
 #include "planning/RankMemoryPlanInputs.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "planning/MemoryPlanner.h"
@@ -483,7 +485,7 @@ TEST(RankMemoryPlanInputs, DeepSeekV4ResidentCUDARequiresCompleteOrdinarySinglet
 {
     const auto setModel = [](Fixture &f) {
         f.model.architecture = "deepseek4";
-        f.model.deepseek_v4 = DeepSeekV4MemoryGeometry{.layers = 4, .csa_layers = 2};
+        deepseek4::setMemoryGeometry(f.model, DeepSeekV4MemoryGeometry{.layers = 4, .csa_layers = 2});
         f.plan.runtime.mtp.enabled = false;
         f.plan.runtime.mtp.graph_capacity_draft_tokens = 0;
     };
@@ -1108,7 +1110,7 @@ TEST(RankMemoryPlanInputs, NgramStorageElectsOneRankOwnerAndKeepsExactUserPolicy
         for (const int degree : {1,2})
         {
             Fixture fixture(backend,degree);
-            fixture.model.flash_next.emplace();fixture.model.flash_next->ple_decoder_layer=1;
+            qwen4exp::updatePlanningGeometry(fixture.model, [](auto &pg) { pg.geometry.ple_decoder_layer = 1; });
             fixture.plan.runtime.ngram_table_policy={ImmutableRowStoragePreference::MemoryMapped,131072,7};
             const auto configs=buildRankMemoryPlanInputs(fixture.request());
             for (const auto &cfg:configs)

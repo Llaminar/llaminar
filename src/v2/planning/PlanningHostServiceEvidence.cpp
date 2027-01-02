@@ -69,7 +69,7 @@ std::uint8_t potentialRoles(const AutomaticPlanningPreparation& context, int ran
     });
     if (!gpu) return 0;
     const auto& model = context.metadata().memoryProfile();
-    return (model.flash_next ? kLookup : 0) | (model.expert_count > 0 ? kExecutor : 0);
+    return (model.hasImmutableRowTable() ? kLookup : 0) | (model.expert_count > 0 ? kExecutor : 0);
 }
 }
 

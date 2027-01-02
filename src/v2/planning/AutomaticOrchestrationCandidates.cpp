@@ -27,6 +27,8 @@
 #include "planning/ResolvedRankOrchestration.h"
 #include "config/GDNHeadAssignment.h"
 #include "models/ModelCapabilities.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "config/TensorParallelConfig.h"
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "execution/moe/MoEProjectionArenaGeometry.h"
@@ -733,7 +735,7 @@ namespace llaminar2
         {
             if (pool.size() <= 1)
                 return true;
-            if (profile.deepseek_v4)
+            if (deepseek4::memoryGeometry(profile))
                 return single_domain && dense == DenseParallelPolicy::TensorParallel;
             const bool has_gdn = profile.gdn_group_count != 0 || profile.gdn_time_step_rank != 0;
             if (has_gdn && (profile.gdn_group_count <= 0 || profile.gdn_time_step_rank <= 0))
@@ -750,7 +752,7 @@ namespace llaminar2
 
             const auto sharding = [&]
             {
-                if(!profile.flash_next)
+                if(!qwen4exp::memoryGeometry(profile))
                     return TensorParallelConfig::equalSplit(static_cast<int>(pool.size()),profile.n_heads,
                         profile.n_kv_heads,profile.d_ff,profile.vocab_size);
                 std::vector<DeviceId> devices;
@@ -989,7 +991,7 @@ namespace llaminar2
                 : MoEContinuationDensePolicyIntent::Automatic;
             if (dense_policy)
                 overlay->continuation_domain_spec.setDensePolicy(*dense_policy);
-            const bool whole_groups = profile.deepseek_v4 && pools.size() == 1;
+            const bool whole_groups = deepseek4::memoryGeometry(profile) && pools.size() == 1;
             if (whole_groups)
             {
                 // Match the explicit `main=...;expert_compute=tensor-sharded` tier.
@@ -1271,9 +1273,10 @@ namespace llaminar2
             }
         };
         const auto &profile_for_ple = model.memoryProfile();
-        const bool has_ple_table = profile_for_ple.flash_next.has_value() &&
-            profile_for_ple.flash_next->ple_table_rows > 0 &&
-            profile_for_ple.flash_next->ple_table_native_bytes > 0 &&
+        const auto *qfn_for_ple = qwen4exp::memoryGeometry(profile_for_ple);
+        const bool has_ple_table = qfn_for_ple &&
+            qfn_for_ple->ple_table_rows > 0 &&
+            qfn_for_ple->ple_table_native_bytes > 0 &&
             std::any_of(profile_for_ple.tensors.begin(), profile_for_ple.tensors.end(), [](const auto &t) {
                 return inferWeightRole(t.name) == WeightRole::ImmutableRowTable;
             });
@@ -1287,7 +1290,7 @@ namespace llaminar2
                 return {cfg.device_for_this_rank.has_value() && cfg.device_for_this_rank->isCPU(), 1u};
             if (proposal.strategy == OrchestrationStrategy::PipelineParallel)
             {
-                const int ple_layer = static_cast<int>(profile_for_ple.flash_next->ple_decoder_layer);
+                const int ple_layer = static_cast<int>(qfn_for_ple->ple_decoder_layer);
                 for (const auto &st : cfg.pp_stage_definitions)
                 {
                     if (st.first_layer <= ple_layer && ple_layer <= st.last_layer)
@@ -1384,19 +1387,19 @@ namespace llaminar2
                 adaptive.config.ngram_table_policy.storage = ImmutableRowStoragePreference::HostAdaptiveRAMSSD;
                 adaptive.config.ngram_table_policy.distribution = ImmutableRowTableDistribution::Replicated;
                 adaptive.config.ngram_table_policy.host_adaptive.maximum_cache_rows =
-                    std::min<std::uint64_t>(profile_for_ple.flash_next->ple_table_rows,
+                    std::min<std::uint64_t>(qfn_for_ple->ple_table_rows,
                         static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) - 1u);
                 adaptive.config.ngram_table_policy.host_adaptive.cache_physical_byte_limit =
-                    static_cast<std::size_t>(profile_for_ple.flash_next->ple_table_native_bytes);
+                    static_cast<std::size_t>(qfn_for_ple->ple_table_native_bytes);
                 visit(std::move(adaptive));
             }
             // Option 2: Cross-node head-sharded CPU RAM PLE (FixedHeadSharded + RAM)
             // when Global/Node-Local CPU TP degree evenly divides the 16 n-gram heads.
             if (proposal.strategy == OrchestrationStrategy::TensorParallel &&
                 cpu_tp_degree >= 2u && cpu_tp_degree <= 16u && (16u % cpu_tp_degree) == 0u &&
-                profile_for_ple.flash_next->ple_heads == 16u &&
-                profile_for_ple.flash_next->ple_head_offsets.size() == 16u &&
-                profile_for_ple.flash_next->ple_head_vocab_sizes.size() == 16u)
+                qfn_for_ple->ple_heads == 16u &&
+                qfn_for_ple->ple_head_offsets.size() == 16u &&
+                qfn_for_ple->ple_head_vocab_sizes.size() == 16u)
             {
                 auto sharded = std::move(proposal);
                 sharded.config.ngram_table_policy.storage = ImmutableRowStoragePreference::RAM;
@@ -1409,7 +1412,7 @@ namespace llaminar2
                                         ExecutionRankMembership membership) {
             auto default_config = overlayConfig(request, domains, membership, model.memoryProfile());
             const auto &placement = *default_config.moe_routed_expert_plan;
-            if (model.memoryProfile().deepseek_v4 && domains.size() == 1)
+            if (deepseek4::memoryGeometry(model.memoryProfile()) && domains.size() == 1)
             {
                 const bool is_cpu_pool = domains.front().front().address.isCPU();
                 if (!is_cpu_pool && !supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, false)) return;

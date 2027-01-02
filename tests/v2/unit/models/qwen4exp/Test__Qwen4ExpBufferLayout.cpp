@@ -16,6 +16,7 @@
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "models/GraphTypes.h"
 #include "execution/local_execution/graph/GraphResolver.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
@@ -386,7 +387,7 @@ TEST(Qwen4ExpBufferLayout, Phase33EstimatorAndAllocatorAdaptersAgree)
     directory.tensors.push_back({.name="blk.0.ssm_alpha.weight",.dimensions={48,2560},.type=GGUFTensorType::F16});
     directory.tensors.push_back({.name="blk.0.ssm_beta.weight",.dimensions={48,2560},.type=GGUFTensorType::F16});
     const auto profile=ModelMemoryProfile::fromGGUF(directory);
-    ASSERT_TRUE(profile.flash_next.has_value());
+    ASSERT_NE(qwen4exp::memoryGeometry(profile), nullptr);
     const auto inventory=qwen4ExpBufferDeclarations();
     const auto spec=std::find_if(inventory.begin(),inventory.end(),[](const auto& d){return d.id==qwen4exp::QFN_QSA_PARTIALS;});
     ASSERT_NE(spec,inventory.end());
@@ -463,7 +464,7 @@ void checkPreparedSchemaFamily(PreparedSchemaFamily family)
         ModelMemoryProfile profile = ModelMemoryProfile::fromGGUF(directory);
         if (family != Family::FlashNext)
         {
-            profile.flash_next.reset();
+            profile.model_geometry.reset();
             profile.architecture = family == Family::Dense ? "qwen35" : "qwen35moe";
             profile.gdn_state_size = width;
             profile.gdn_inner_size = 48 * width;
@@ -659,20 +660,23 @@ TEST(Qwen4ExpBufferLayout, Qwen4_35B_A3BResolvesExactArenaAndMemoryProfileGeomet
     EXPECT_EQ(profile.mainLayerCount(), 40);
     EXPECT_EQ(profile.totalLayerCount(), 41);
     EXPECT_EQ(profile.mtp_layer_count, 1);
-    ASSERT_TRUE(profile.flash_next);
-    EXPECT_EQ(profile.flash_next->residual_width, 8192u);
-    EXPECT_EQ(profile.flash_next->residual_gate_rank, 256u);
-    EXPECT_EQ(profile.flash_next->ple_row_elements, 128u);
-    EXPECT_EQ(profile.flash_next->ple_table_row_bytes, 72u);
-    ASSERT_TRUE(profile.flash_next_predictor);
-    EXPECT_EQ(profile.flash_next_predictor->source_layer, 40u);
-    EXPECT_EQ(profile.flash_next_predictor->source, Qwen4ExpPredictorSource::Inline);
+    const auto *fn = qwen4exp::memoryGeometry(profile);
+    ASSERT_NE(fn, nullptr);
+    EXPECT_EQ(fn->residual_width, 8192u);
+    EXPECT_EQ(fn->residual_gate_rank, 256u);
+    EXPECT_EQ(fn->ple_row_elements, 128u);
+    EXPECT_EQ(fn->ple_table_row_bytes, 72u);
+    const auto &pred = qwen4exp::predictorMetadata(profile);
+    ASSERT_TRUE(pred);
+    EXPECT_EQ(pred->source_layer, 40u);
+    EXPECT_EQ(pred->source, Qwen4ExpPredictorSource::Inline);
     const auto wire = profile.serialize();
     const auto roundtrip = ModelMemoryProfile::deserialize(wire.data(), wire.size());
     EXPECT_EQ(roundtrip.d_model, 2048);
     EXPECT_EQ(roundtrip.n_layers, 40);
-    EXPECT_EQ(roundtrip.flash_next, profile.flash_next);
-    EXPECT_EQ(roundtrip.flash_next_predictor, profile.flash_next_predictor);
+    ASSERT_NE(qwen4exp::memoryGeometry(roundtrip), nullptr);
+    EXPECT_EQ(*qwen4exp::memoryGeometry(roundtrip), *fn);
+    EXPECT_EQ(qwen4exp::predictorMetadata(roundtrip), pred);
 
     for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
     {

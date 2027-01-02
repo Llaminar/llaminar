@@ -2,6 +2,7 @@
  * @brief Device-free fixed-row cut selection. Physical score space and
  * original projection encodings, not a particular expert tier, choose the owner.
  */
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4DecodePreSum.h"
 #include <algorithm>
 #include <gtest/gtest.h>

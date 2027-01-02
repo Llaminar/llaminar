@@ -52,6 +52,7 @@
 #include "DeepSeekV4VerifierBankPublicationStage.h"
 #include "DeepSeekV4VerifierUndoStage.h"
 #include "DeepSeekV4AuxiliaryState.h"
+#include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4GraphExtension.h"
 #include <span>

@@ -14,6 +14,7 @@
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "execution/moe/MoEOverlayActivationChannelPlan.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
@@ -1041,7 +1042,7 @@ namespace llaminar2
             SharedPredictorMaterialization::Active);
         ASSERT_EQ(profile.mainLayerCount(),48);
         ASSERT_EQ(profile.totalLayerCount(),49);
-        ASSERT_EQ(profile.flashNextSparseLayerCount(48,48),0u);
+        ASSERT_EQ(profile.sparseLayerCount(48,48),0u);
         for (const auto backend : {DeviceType::CPU,DeviceType::CUDA,DeviceType::ROCm})
             for (const auto interval : {std::pair{0,47},std::pair{0,7},std::pair{8,19},std::pair{20,47},
                                        std::pair{0,0},std::pair{1,1},std::pair{2,47}})
@@ -1213,9 +1214,10 @@ namespace llaminar2
     {
         MemoryInputsFixture fixture(DeviceType::ROCm);
         auto scope = fixture.stage(0, 32, true);
-        fixture.model.flash_next.emplace();
         fixture.model.n_layers = 64; // Flash Next counts main separately from its predictor.
-        fixture.model.flash_next->sparse_decoder_layers = {64}; // Predictor only: one main program.
+        qwen4exp::updatePlanningGeometry(fixture.model, [](auto &pg) {
+            pg.geometry.sparse_decoder_layers = {64}; // Predictor only: one main program.
+        });
         fixture.rank.runtime.mtp.graph_capacity_draft_tokens = 15;
         fixture.family.max_decode_rows = resolveMTPRetainedTargetQueryRows(fixture.rank.runtime.mtp);
         fixture.family.max_mtp_draft_depth = resolveMTPRetainedDraftCapacity(fixture.rank.runtime.mtp);
@@ -1223,7 +1225,9 @@ namespace llaminar2
         request.pipeline_stage = scope;
         request.snapshot_capacity = {.per_accelerator_bytes = 4096};
         const auto one = buildMoEOverlayMemoryPlanInputs(request, 1);
-        fixture.model.flash_next->sparse_decoder_layers = {63, 64}; // Main QSA lies outside this owned stage.
+        qwen4exp::updatePlanningGeometry(fixture.model, [](auto &pg) {
+            pg.geometry.sparse_decoder_layers = {63, 64}; // Main QSA lies outside this owned stage.
+        });
         ASSERT_EQ(fixture.model.sparseQueryProgramCount(), 2u);
         const auto two = buildMoEOverlayMemoryPlanInputs(request, 1);
         const auto one_serving = resolveCapturedServingGraphMemoryInventory(

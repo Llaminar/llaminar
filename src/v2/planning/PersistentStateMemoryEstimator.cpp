@@ -13,6 +13,8 @@
 #include "kernels/HybridGDNStateGeometry.h"
 #include "kernels/DeviceSequenceStateGeometry.h"
 #include "kernels/qwen4exp/Qwen4ExpCheckpointGeometry.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
 
@@ -64,10 +66,10 @@ namespace llaminar2
         {
             // DeepSeek-V4: raw window, compressor state and compressed/indexer
             // pools are model arena banks; the cache keeps only the frontier.
-            if (profile.deepseek_v4)
+            if (deepseek4::memoryGeometry(profile))
                 return LayerStateKind::ModelOwned;
-            if (profile.flash_next)
-                return profile.flashNextLayerKind(layer) == Qwen4ExpLayerKind::GDN
+            if (qwen4exp::memoryGeometry(profile))
+                return qwen4exp::layerKind(profile, layer) == Qwen4ExpLayerKind::GDN
                     ? LayerStateKind::GDN : LayerStateKind::FullAttention;
             if (layerHasTensor(profile, layer, ".attn_qkv.weight"))
                 return LayerStateKind::GDN;
@@ -130,7 +132,7 @@ namespace llaminar2
         // Model-owned attention state uses the frontier-only hybrid cache.
         result.main_kv_family =
             (profile.gdn_conv_kernel_size > 0 && profile.gdn_state_size > 0 &&
-             profile.full_attention_interval > 0) || profile.deepseek_v4
+             profile.full_attention_interval > 0) || deepseek4::memoryGeometry(profile)
                 ? KVCacheFamily::Hybrid : KVCacheFamily::AttentionOnly;
         const int main_layer_count =
             profile.mainLayerCount();
@@ -169,13 +171,10 @@ namespace llaminar2
             }
         }
 
-        if (profile.flash_next)
-        {
-            if (first_main_layer <= last_main_layer)
-                result.main_sparse_attention_layers = profile.flashNextSparseLayerCount(first_main_layer, last_main_layer);
-            if (mtp_role == MTPStateRole::PredictorOwner && main_layer_count < profile.totalLayerCount())
-                result.mtp_sparse_attention_layers = profile.flashNextSparseLayerCount(main_layer_count, profile.totalLayerCount() - 1);
-        }
+        if (first_main_layer <= last_main_layer)
+            result.main_sparse_attention_layers = profile.sparseLayerCount(first_main_layer, last_main_layer);
+        if (mtp_role == MTPStateRole::PredictorOwner && main_layer_count < profile.totalLayerCount())
+            result.mtp_sparse_attention_layers = profile.sparseLayerCount(main_layer_count, profile.totalLayerCount() - 1);
 
         /*
          * Runtime owns committed and shifted KV as distinct cache objects.
@@ -253,8 +252,9 @@ namespace llaminar2
                                      gdn_layers)
                                : geometry.localPayloadBytes(gdn_layers);
                 };
-            const size_t terminal_width = profile.flash_next
-                ? profile.flash_next->residual_width : static_cast<size_t>(std::max(0, profile.d_model));
+            const auto *qfn_geom = qwen4exp::memoryGeometry(profile);
+            const size_t terminal_width = qfn_geom
+                ? qfn_geom->residual_width : static_cast<size_t>(std::max(0, profile.d_model));
             const size_t main_payload_bytes = checkedAdd(
                 checkpointPayloadBytes(result.main_gdn_layers), terminal_width * sizeof(float),
                 "terminal residual checkpoint");
@@ -264,9 +264,9 @@ namespace llaminar2
                 kMTPConcurrentLiveCheckpointSets *
                 (main_payload_bytes + shifted_payload_bytes);
 
-            if (!device.is_gpu() && profile.flash_next)
+            if (!device.is_gpu() && qfn_geom)
             {
-                const auto &qfn = *profile.flash_next;
+                const auto &qfn = *qfn_geom;
                 const bool owns_ple = first_main_layer <= static_cast<int>(qfn.ple_decoder_layer) &&
                     static_cast<int>(qfn.ple_decoder_layer) <= last_main_layer;
                 // The CPU rollback pool borrows the same number of admitted
@@ -323,9 +323,9 @@ namespace llaminar2
                         ? DeviceSequenceStateGeometry(
                               result.mtp_full_attention_layers).checkpointBytes()
                         : 0;
-                if (profile.flash_next)
+                if (qfn_geom)
                 {
-                    const auto &qfn = *profile.flash_next;
+                    const auto &qfn = *qfn_geom;
                     const bool owns_ple = first_main_layer <= static_cast<int>(qfn.ple_decoder_layer) &&
                         static_cast<int>(qfn.ple_decoder_layer) <= last_main_layer;
                     // Cache-owned opaque snapshots append only raw tails and

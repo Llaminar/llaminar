@@ -13,6 +13,7 @@
 #include "utils/MPIContext.h"
 #include "utils/OpenMPUtils.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "models/qwen4exp/Qwen4ExpEarlyCurrentInput.h"
 #include "models/GraphTypes.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"

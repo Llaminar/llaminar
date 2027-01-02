@@ -19,9 +19,11 @@
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "utils/DebugEnv.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/qwen/LayerGraphIdentity.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "config/BackendSelector.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "execution/moe/MoEOverlayNodeLocalRankBatchTransport.h"
@@ -304,12 +306,13 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
 
     using Source = MoEOverlayActivationBatchInventory::SourceKind;
     const auto &runtime = request.rank_plan.runtime;
-    const bool deepseek_dense_tp = request.model.deepseek_v4 && runtime.retained_local_tp_assignment;
+    const auto *dsv4 = deepseek4::memoryGeometry(request.model);
+    const bool deepseek_dense_tp = dsv4 && runtime.retained_local_tp_assignment;
     // Retained ordinary DeepSeek-V4 ingress always borrows its original chunk
     // count, even when that chunk can contain only one row. Other arrival
     // operators add sites to this same native owner, not another pool.
     const auto ingressSitesPerLayer = [&](const auto &source) -> std::size_t {
-        return request.model.deepseek_v4 && runtime.batch_size == 1 &&
+        return dsv4 && runtime.batch_size == 1 &&
             (source.kind == Source::PrefillBucket || source.kind == Source::RequestPrefill ||
              source.kind == Source::PrefixRehydration)
                 ? deepseek4::ingressCUDAArrivalSites(deepseek4::CUDAArrivalPhase::CountedPrefill) : 0u;
@@ -327,7 +330,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
         if (deepseek_dense_tp && (ingress || source.kind == Source::Decode))
         {
             using Phase = deepseek4::CUDAArrivalPhase;
-            const auto &model = *request.model.deepseek_v4;
+            const auto &model = *dsv4;
             if (source.model_layers.size() != model.layers || source.model_layers.front() != 0 ||
                 source.model_layers.back() != static_cast<int>(model.layers) - 1)
                 throw std::invalid_argument("DeepSeek-V4 dense TP native handles require the complete original layer roster");
@@ -361,7 +364,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
     // parent executable, not another native pool per layer. Its one live
     // post-attention handle replaces the standalone counted payload sites:
     // release, CPU acquire and canonical materialization are in-grid roles.
-    const auto ordinary_deepseek = request.model.deepseek_v4
+    const auto ordinary_deepseek = dsv4
         ? deepseek4::OrdinaryResidentRequest::from(request.graph_family.max_request_count, request.retained_mtp) : std::nullopt;
     const auto transfer = debugEnv().moe_expert_overlay.dense_transfer
         ? MoEExpertTransferMode::DenseFullSequence : MoEExpertTransferMode::SparseTokenRows;
@@ -373,7 +376,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
         {
             const auto ingress = ingressSitesPerLayer(source);
             if (!ingress && source.kind != Source::Decode) continue;
-            const auto &geometry = *request.model.deepseek_v4;
+            const auto &geometry = *dsv4;
             if (source.model_layers.size() != geometry.layers || source.model_layers.empty() ||
                 source.model_layers.front() != 0 || source.model_layers.back() != static_cast<int>(geometry.layers) - 1 ||
                 geometry.csa_layers > geometry.layers)
@@ -554,7 +557,7 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
     if (request.prefill.bucket_rows.empty())
         throw std::invalid_argument("ExpertOverlay memory inputs require an explicit prefill graph bucket inventory");
     const bool exact_widths = request.prefill.exact_fixed_pipeline_widths ||
-        (request.model.deepseek_v4 && deepseek4::requiresExactMappedWidths(overlay));
+        (deepseek4::memoryGeometry(request.model) && deepseek4::requiresExactMappedWidths(overlay));
     if (!exact_widths &&
         request.prefill.maximum_cached_buckets <= static_cast<int>(kExpertOverlayPrefillGraphIdentityReserve))
         throw std::invalid_argument("ExpertOverlay prefill graph cache cannot retain its runtime identities and one bucket");
@@ -653,7 +656,7 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
     const bool mapped_gpu_cpu_overlay =
         !stationary_tensor_shard &&
         hasMappedGPUCPUIntermediateShardTopology(*overlay);
-    if (request.model.flash_next &&
+    if (qwen4exp::memoryGeometry(request.model) &&
         (stationary_tensor_shard || cuda_mapped_device_resident_overlay || mapped_gpu_cpu_overlay) &&
         request.execution.ownsContinuationGraph())
     {

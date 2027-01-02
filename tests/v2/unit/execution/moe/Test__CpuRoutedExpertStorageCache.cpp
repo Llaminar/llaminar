@@ -39,6 +39,7 @@
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/ModelMemoryProfile.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "tensors/FP16Utils.h"
 #include "tensors/TensorFactory.h"
@@ -1933,7 +1934,7 @@ TEST(Test__CpuRoutedExpertStorageCache, MemoryPlannerAutoSizedSsdCacheReservesNg
     fn.ple_table_native_bytes = 65536ull * 2048ull; // 128 MiB native RAM, 64 MiB mmap windows
     fn.ple_head_offsets = {0, 32768};
     fn.ple_head_vocab_sizes = {32768, 32768};
-    profile.flash_next = fn;
+    qwen4exp::setMemoryGeometry(profile, fn);
 
     // CPU config with auto-sized SSD cache (cache_budget_bytes=0, max_cached_experts=0)
     // and explicit post-plan VisionHostTower reservation (16 MiB), plus tight host RAM (256 MiB)

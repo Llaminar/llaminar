@@ -7,6 +7,7 @@
  * is covered separately by an explicit native CUDA integration test.
  */
 #include "../../utils/Qwen4ExpHCWorkspaceFixture.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "models/qwen4exp/Qwen4ExpHCUpWorkspace.h"
 #include <gtest/gtest.h>
 #include <array>
@@ -113,7 +114,7 @@ TEST(Qwen4ExpHCUpWorkspaceAdmission, FloatingSourceHasNoCorrectionDelta)
         source.quant_type=format;
         source.K=4;source.elements=512u*source.K;
         source.native_bytes=source.elements*(std::string_view(format)=="F32"?4:2);
-        profile.flash_next->residual_gate_rank=4;
+        qwen4exp::updatePlanningGeometry(profile, [](auto &pg) { pg.geometry.residual_gate_rank = 4; });
         auto geometry=test::qfnHCWorkspaceGeometry(device,rows);
         geometry.qfn_hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
         const auto ordinary=WorkspaceMemoryEstimator::estimate(profile,geometry);

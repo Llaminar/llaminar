@@ -24,6 +24,7 @@
 #include "transfer/TransferEngine.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "memory/BufferArena.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include <gtest/gtest.h>
@@ -50,7 +51,7 @@ struct SetupRetirement final
 /** @return Original source words, never a requantized table or fabricated full resident view. */
 ImmutableRowTableSource nativeSource(const ModelMemoryProfile &profile)
 {
-    const auto &g=*profile.flash_next;
+    const auto &g=*qwen4exp::memoryGeometry(profile);
     return {.rows=g.ple_table_rows,.row_elements=g.ple_row_elements,.format=static_cast<GGUFTensorType>(g.ple_table_gguf_type)};
 }
 /** @return Full metadata request for the actual production selector; capacity here is metadata-only. */

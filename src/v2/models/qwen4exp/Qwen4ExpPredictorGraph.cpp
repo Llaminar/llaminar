@@ -9,6 +9,7 @@
  */
 #include "Qwen4ExpGraph.h"
 #include "Qwen4ExpGraphExtension.h"
+#include "Qwen4ExpPredictorPolicy.h"
 #include "Qwen4ExpSidecarManifest.h"
 #include "../../execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"

@@ -42,6 +42,7 @@ extern "C" bool hipOps_rope_fp32_decode(float *,float *,const float *,int,int,in
 #include "execution/local_execution/graph/GraphResolver.h"
 #include "kernels/common/KVHadamardQ81Contract.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "tensors/Tensors.h"
 #include <iostream>
 #include <iomanip>
