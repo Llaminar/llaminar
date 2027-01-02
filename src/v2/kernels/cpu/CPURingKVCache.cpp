@@ -1966,6 +1966,35 @@ namespace llaminar2
         return true;
     }
 
+    template <ActivationPrecision KPrecision, ActivationPrecision VPrecision>
+    bool CPURingKVCache<KPrecision, VPrecision>::advanceExternalSequenceMetadata(int seq_idx, int added_tokens)
+    {
+        if (seq_idx < 0 || seq_idx >= batch_size_ || added_tokens < 0)
+        {
+            return false;
+        }
+        if (added_tokens == 0)
+        {
+            return true;
+        }
+        for (int layer = 0; layer < n_layers_; ++layer)
+        {
+            auto &entry = entries_[layer][seq_idx];
+            const int next = entry.size + added_tokens;
+            if (next <= max_seq_len_)
+            {
+                entry.size = next;
+            }
+            else
+            {
+                const int overflow = next - max_seq_len_;
+                entry.head = (entry.head + overflow) % max_seq_len_;
+                entry.size = max_seq_len_;
+            }
+        }
+        return true;
+    }
+
     // =========================================================================
     // Factory Functions
     // =========================================================================

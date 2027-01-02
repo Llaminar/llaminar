@@ -10,6 +10,7 @@
 #include "tensors/MXFP4Format.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "tensors/NativeQuantisedQ6Scale.h"
+#include "utils/CPUFeatures.h"
 #include "utils/OpenMPUtils.h"
 
 #include <algorithm>
@@ -21,10 +22,75 @@
 #include <stdexcept>
 #include <string>
 
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
+#endif
+
 namespace llaminar2::cpu::native_quantised
 {
     namespace
     {
+        [[nodiscard]] inline size_t repackL1dBytes() noexcept
+        {
+            static const size_t l1d = []() noexcept -> size_t {
+                const auto &obs = cpu_cache_observation();
+                const size_t raw = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                         : static_cast<size_t>(cpu_l1_cache_size());
+                return std::max<size_t>(16u * 1024u, raw > 0u ? raw : size_t{32u * 1024u});
+            }();
+            return l1d;
+        }
+
+        [[nodiscard]] inline bool shouldUseRepackNTStore(size_t total_dst_bytes) noexcept
+        {
+#if defined(__AVX512F__) || defined(__AVX2__)
+            // Only bypass cache for large expert/projection matrices (>= 256 KiB) where RFOs
+            // would thrash active OpenMP dense weights in L2/L3 during concurrent streaming.
+            return total_dst_bytes >= (256u * 1024u);
+#else
+            (void)total_dst_bytes;
+            return false;
+#endif
+        }
+
+        inline void streamCopyAligned(uint8_t *dst, const uint8_t *src, size_t nbytes, bool use_nt) noexcept
+        {
+#if defined(__AVX512F__)
+            if (use_nt && ((reinterpret_cast<uintptr_t>(dst) & 63u) == 0u) && ((nbytes & 63u) == 0u))
+            {
+                for (size_t off = 0; off < nbytes; off += 64u)
+                {
+                    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void *>(src + off));
+                    _mm512_stream_si512(reinterpret_cast<__m512i *>(dst + off), v);
+                }
+                return;
+            }
+#endif
+#if defined(__AVX2__)
+            if (use_nt && ((reinterpret_cast<uintptr_t>(dst) & 31u) == 0u) && ((nbytes & 31u) == 0u))
+            {
+                for (size_t off = 0; off < nbytes; off += 32u)
+                {
+                    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + off));
+                    _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + off), v);
+                }
+                return;
+            }
+#endif
+            (void)use_nt;
+            std::memcpy(dst, src, nbytes);
+        }
+
+        inline void repackStoreFence(bool use_nt) noexcept
+        {
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE2__)
+            if (use_nt)
+                _mm_sfence();
+#else
+            (void)use_nt;
+#endif
+        }
+
         template <typename Fn>
         inline void forEachChunk(int chunks, bool allow_omp, Fn &&fn)
         {
@@ -60,11 +126,12 @@ namespace llaminar2::cpu::native_quantised
             }
         }
 
+        /** @brief Load IEEE-754 binary16 word verbatim (fp32_to_fp16(fp16_to_fp32(h)) == h for all 65,536 values). */
         inline uint16_t canonicalizeFp16(const uint8_t *src) noexcept
         {
             uint16_t raw = 0;
             std::memcpy(&raw, src, 2u);
-            return fp32_to_fp16(fp16_to_fp32(raw));
+            return raw;
         }
 
         /** @brief Write one column's 4-bit nibble into a 32-byte nibble plane without assuming zeroed input. */
@@ -166,34 +233,50 @@ namespace llaminar2::cpu::native_quantised
         {
             const size_t blocks_per_row = static_cast<size_t>(k) / 32u;
             const size_t src_row_stride = blocks_per_row * BlockBytes;
+            const size_t tile_blocks = std::clamp<size_t>(
+                (repackL1dBytes() / 4u) / 2176u, size_t{2u}, size_t{4u});
+            const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
             forEachChunk(chunks, allow_omp, [&](int chunk) {
                 const int row0 = chunk * 64;
                 const int chunk_rows = std::min(64, n - row0);
                 uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                if (chunk_rows < 64)
-                    std::memset(chunk_dst, 0, row_chunk_stride);
+                alignas(64) uint8_t tile_buf[4u * 2176u];
 
-                for (size_t kb0 = 0; kb0 < blocks_per_row; kb0 += 4u)
+                for (size_t kb0 = 0; kb0 < blocks_per_row; kb0 += tile_blocks)
                 {
-                    const size_t kb_end = std::min(blocks_per_row, kb0 + 4u);
+                    const size_t kb_end = std::min(blocks_per_row, kb0 + tile_blocks);
+                    const size_t tb_cnt = kb_end - kb0;
+                    if (chunk_rows < 64)
+                        std::memset(tile_buf, 0, tb_cnt * 2176u);
+
                     for (int col = 0; col < chunk_rows; ++col)
                     {
                         const uint8_t *row_ptr =
                             src_bytes + static_cast<size_t>(row0 + col) * src_row_stride + kb0 * BlockBytes;
                         const size_t col4 = static_cast<size_t>(col) * 4u;
                         const size_t col2 = static_cast<size_t>(col) * 2u;
-                        for (size_t kb = kb0; kb < kb_end; ++kb, row_ptr += BlockBytes)
+                        for (size_t t = 0; t < tb_cnt; ++t, row_ptr += BlockBytes)
                         {
                             const uint16_t scale = canonicalizeFp16(row_ptr);
                             const uint8_t *qs = row_ptr + QsOffset;
-                            uint8_t *target = chunk_dst + kb * 2176u;
+                            uint8_t *target = tile_buf + t * 2176u;
                             for (int g = 0; g < 8; ++g)
-                                std::memcpy(target + static_cast<size_t>(g) * 256u + col4, qs + static_cast<size_t>(g) * 4u, 4u);
+                                std::memcpy(target + static_cast<size_t>(g) * 256u + col4,
+                                            qs + static_cast<size_t>(g) * 4u, 4u);
                             std::memcpy(target + 2048u + col2, &scale, 2u);
                         }
                     }
+
+                    for (size_t t = 0; t < tb_cnt; ++t)
+                    {
+                        uint8_t *dst_blk = chunk_dst + (kb0 + t) * 2176u;
+                        const uint8_t *src_blk = tile_buf + t * 2176u;
+                        streamCopyAligned(dst_blk, src_blk, 2048u, use_nt);
+                        std::memcpy(dst_blk + 2048u, src_blk + 2048u, 128u);
+                    }
                 }
+                repackStoreFence(use_nt);
             });
         }
     } // namespace
@@ -319,6 +402,9 @@ namespace llaminar2::cpu::native_quantised
                 static_assert(sizeof(MXFP4Block) == 17 && offsetof(MXFP4Block, e) == 0 && offsetof(MXFP4Block, qs) == 1);
                 const size_t blocks_per_row = static_cast<size_t>(k) / 32u;
                 const size_t src_row_stride = blocks_per_row * sizeof(MXFP4Block);
+                const size_t tile_blocks = std::clamp<size_t>(
+                    (repackL1dBytes() / 4u) / 1088u, size_t{4u}, size_t{8u});
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
                 std::atomic<int> bad_exponent{-1};
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
@@ -327,29 +413,88 @@ namespace llaminar2::cpu::native_quantised
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t tile_buf[8u * 1088u];
 
-                    for (size_t kb0 = 0; kb0 < blocks_per_row; kb0 += 8u)
+                    auto recordBad = [&](uint8_t e) {
+                        int expected = -1;
+                        bad_exponent.compare_exchange_strong(expected, static_cast<int>(e),
+                                                             std::memory_order_relaxed);
+                    };
+
+                    for (size_t kb0 = 0; kb0 < blocks_per_row; kb0 += tile_blocks)
                     {
-                        const size_t kb_end = std::min(blocks_per_row, kb0 + 8u);
-                        for (int col = 0; col < chunk_rows; ++col)
+                        if (bad_exponent.load(std::memory_order_relaxed) >= 0)
+                            return;
+                        const size_t kb_end = std::min(blocks_per_row, kb0 + tile_blocks);
+                        const size_t tb_cnt = kb_end - kb0;
+                        if (chunk_rows < 64)
+                            std::memset(tile_buf, 0, tb_cnt * 1088u);
+
+                        int col = 0;
+#if defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__)
+                        for (; col + 4 <= chunk_rows; col += 4)
+                        {
+                            const uint8_t *p0 = src_bytes + static_cast<size_t>(row0 + col + 0) * src_row_stride + kb0 * 17u;
+                            const uint8_t *p1 = src_bytes + static_cast<size_t>(row0 + col + 1) * src_row_stride + kb0 * 17u;
+                            const uint8_t *p2 = src_bytes + static_cast<size_t>(row0 + col + 2) * src_row_stride + kb0 * 17u;
+                            const uint8_t *p3 = src_bytes + static_cast<size_t>(row0 + col + 3) * src_row_stride + kb0 * 17u;
+                            const size_t col4 = static_cast<size_t>(col) * 4u;
+                            for (size_t t = 0; t < tb_cnt; ++t, p0 += 17u, p1 += 17u, p2 += 17u, p3 += 17u)
+                            {
+                                uint8_t e0 = p0[0], e1 = p1[0], e2 = p2[0], e3 = p3[0];
+                                if (__builtin_expect(
+                                        static_cast<unsigned>(static_cast<uint8_t>(e0 - 2u)) > 250u ||
+                                        static_cast<unsigned>(static_cast<uint8_t>(e1 - 2u)) > 250u ||
+                                        static_cast<unsigned>(static_cast<uint8_t>(e2 - 2u)) > 250u ||
+                                        static_cast<unsigned>(static_cast<uint8_t>(e3 - 2u)) > 250u,
+                                        0))
+                                {
+                                    if (!mxfp4::blockFitsNativeE8M0(e0, p0 + 1u)) { recordBad(e0); return; }
+                                    if (!mxfp4::blockFitsNativeE8M0(e1, p1 + 1u)) { recordBad(e1); return; }
+                                    if (!mxfp4::blockFitsNativeE8M0(e2, p2 + 1u)) { recordBad(e2); return; }
+                                    if (!mxfp4::blockFitsNativeE8M0(e3, p3 + 1u)) { recordBad(e3); return; }
+                                    e0 = mxfp4::preparedNativeE8M0Byte(e0);
+                                    e1 = mxfp4::preparedNativeE8M0Byte(e1);
+                                    e2 = mxfp4::preparedNativeE8M0Byte(e2);
+                                    e3 = mxfp4::preparedNativeE8M0Byte(e3);
+                                }
+                                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 1u));
+                                const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 1u));
+                                const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p2 + 1u));
+                                const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p3 + 1u));
+                                const __m128i t0 = _mm_unpacklo_epi32(v0, v1);
+                                const __m128i t1 = _mm_unpacklo_epi32(v2, v3);
+                                const __m128i t2 = _mm_unpackhi_epi32(v0, v1);
+                                const __m128i t3 = _mm_unpackhi_epi32(v2, v3);
+                                uint8_t *target = tile_buf + t * 1088u;
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(target + 0u + col4), _mm_unpacklo_epi64(t0, t1));
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(target + 256u + col4), _mm_unpackhi_epi64(t0, t1));
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(target + 512u + col4), _mm_unpacklo_epi64(t2, t3));
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(target + 768u + col4), _mm_unpackhi_epi64(t2, t3));
+                                const uint32_t e_pack =
+                                    static_cast<uint32_t>(e0) |
+                                    (static_cast<uint32_t>(e1) << 8) |
+                                    (static_cast<uint32_t>(e2) << 16) |
+                                    (static_cast<uint32_t>(e3) << 24);
+                                std::memcpy(target + 1024u + static_cast<size_t>(col), &e_pack, 4u);
+                            }
+                        }
+#endif
+                        for (; col < chunk_rows; ++col)
                         {
                             const uint8_t *row_ptr =
-                                src_bytes + static_cast<size_t>(row0 + col) * src_row_stride + kb0 * sizeof(MXFP4Block);
+                                src_bytes + static_cast<size_t>(row0 + col) * src_row_stride + kb0 * 17u;
                             const size_t col4 = static_cast<size_t>(col) * 4u;
-                            for (size_t kb = kb0; kb < kb_end; ++kb, row_ptr += sizeof(MXFP4Block))
+                            for (size_t t = 0; t < tb_cnt; ++t, row_ptr += 17u)
                             {
                                 const uint8_t e = row_ptr[0];
                                 const uint8_t *qs = row_ptr + 1u;
                                 if (!mxfp4::blockFitsNativeE8M0(e, qs))
                                 {
-                                    int expected = -1;
-                                    bad_exponent.compare_exchange_strong(expected, static_cast<int>(e),
-                                                                         std::memory_order_relaxed);
-                                    break;
+                                    recordBad(e);
+                                    return;
                                 }
-                                uint8_t *target = chunk_dst + kb * 1088u;
+                                uint8_t *target = tile_buf + t * 1088u;
                                 std::memcpy(target + col4, qs, 4u);
                                 std::memcpy(target + 256u + col4, qs + 4u, 4u);
                                 std::memcpy(target + 512u + col4, qs + 8u, 4u);
@@ -357,7 +502,16 @@ namespace llaminar2::cpu::native_quantised
                                 target[1024u + static_cast<size_t>(col)] = mxfp4::preparedNativeE8M0Byte(e);
                             }
                         }
+
+                        // 1088 = 17 * 64: exact 64B-aligned streaming flush (zero RFO write-allocate!)
+                        for (size_t t = 0; t < tb_cnt; ++t)
+                        {
+                            uint8_t *dst_blk = chunk_dst + (kb0 + t) * 1088u;
+                            const uint8_t *src_blk = tile_buf + t * 1088u;
+                            streamCopyAligned(dst_blk, src_blk, 1088u, use_nt);
+                        }
                     }
+                    repackStoreFence(use_nt);
                 });
                 const int failed_e = bad_exponent.load(std::memory_order_relaxed);
                 if (failed_e >= 0)
@@ -478,30 +632,46 @@ namespace llaminar2::cpu::native_quantised
                               offsetof(Q5_1Block, qs) == 8);
                 const size_t blocks_per_row = static_cast<size_t>(k) / 32u;
                 const size_t src_row_stride = blocks_per_row * sizeof(Q5_1Block);
+                const size_t tile_blocks = std::clamp<size_t>(
+                    (repackL1dBytes() / 4u) / 1536u, size_t{2u}, size_t{8u});
+                const bool use_nt = shouldUseRepackNTStore(dst_root_span.size());
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t tile_buf[8u * 1536u];
 
-                    for (size_t kb0 = 0; kb0 < blocks_per_row; kb0 += 8u)
+                    for (size_t kb0 = 0; kb0 < blocks_per_row; kb0 += tile_blocks)
                     {
-                        const size_t kb_end = std::min(blocks_per_row, kb0 + 8u);
+                        const size_t kb_end = std::min(blocks_per_row, kb0 + tile_blocks);
+                        const size_t tb_cnt = kb_end - kb0;
+                        if (chunk_rows < 64)
+                            std::memset(tile_buf, 0, tb_cnt * 1536u);
+
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *row_ptr =
                                 src_bytes + static_cast<size_t>(row0 + col) * src_row_stride + kb0 * sizeof(Q5_1Block);
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE2__)
+                            if (col + 2 < chunk_rows)
+                            {
+                                _mm_prefetch(
+                                    reinterpret_cast<const char *>(
+                                        src_bytes + static_cast<size_t>(row0 + col + 2) * src_row_stride +
+                                        kb0 * sizeof(Q5_1Block)),
+                                    _MM_HINT_T0);
+                            }
+#endif
                             const size_t col4 = static_cast<size_t>(col) * 4u;
                             const size_t col2 = static_cast<size_t>(col) * 2u;
-                            for (size_t kb = kb0; kb < kb_end; ++kb, row_ptr += sizeof(Q5_1Block))
+                            for (size_t t = 0; t < tb_cnt; ++t, row_ptr += sizeof(Q5_1Block))
                             {
                                 const uint16_t scale = canonicalizeFp16(row_ptr);
                                 const uint16_t minimum = canonicalizeFp16(row_ptr + 2u);
                                 const uint32_t fifth = packQ5SingleScaleFifthBits(row_ptr + 4u);
                                 const uint8_t *qs = row_ptr + 8u;
-                                uint8_t *target = chunk_dst + kb * 1536u;
+                                uint8_t *target = tile_buf + t * 1536u;
                                 std::memcpy(target + col4, qs, 4u);
                                 std::memcpy(target + 256u + col4, qs + 4u, 4u);
                                 std::memcpy(target + 512u + col4, qs + 8u, 4u);
@@ -511,7 +681,16 @@ namespace llaminar2::cpu::native_quantised
                                 std::memcpy(target + 1408u + col2, &minimum, 2u);
                             }
                         }
+
+                        for (size_t t = 0; t < tb_cnt; ++t)
+                        {
+                            uint8_t *dst_blk = chunk_dst + (kb0 + t) * 1536u;
+                            const uint8_t *src_blk = tile_buf + t * 1536u;
+                            streamCopyAligned(dst_blk, src_blk, 1280u, use_nt);
+                            std::memcpy(dst_blk + 1280u, src_blk + 1280u, 256u);
+                        }
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -606,27 +785,69 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(Q4_KBlock);
                 constexpr size_t sb_dst_stride = 8u * 1120u + 256u;
+                const bool use_nt = shouldUseRepackNTStore(dst_root_span.size());
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
                         uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 1120u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_buf = sb_buf + 8u * 1120u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
                                 src_bytes + static_cast<size_t>(row0 + col) * src_row_stride + sb * sizeof(Q4_KBlock);
-                            std::memcpy(hdr_dst + static_cast<size_t>(col) * 4u, blk_ptr, 4u);
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE2__)
+                            if (col + 2 < chunk_rows)
+                            {
+                                const char *pf = reinterpret_cast<const char *>(
+                                    src_bytes + static_cast<size_t>(row0 + col + 2) * src_row_stride +
+                                    sb * sizeof(Q4_KBlock));
+                                _mm_prefetch(pf, _MM_HINT_T0);
+                                _mm_prefetch(pf + 64, _MM_HINT_T0);
+                                _mm_prefetch(pf + 128, _MM_HINT_T0);
+                            }
+#endif
+                            std::memcpy(hdr_buf + static_cast<size_t>(col) * 4u, blk_ptr, 4u);
                             const uint8_t *scales_ptr = blk_ptr + 4u;
                             const uint8_t *qs_ptr = blk_ptr + 16u;
                             const size_t col4 = static_cast<size_t>(col) * 4u;
 
+#if defined(__SSE2__)
+                            const __m128i mask0f = _mm_set1_epi8(0x0F);
+                            const __m128i maskf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+                            for (int pair = 0; pair < 4; ++pair)
+                            {
+                                const uint8_t *src32 = qs_ptr + static_cast<size_t>(pair) * 32u;
+                                const __m128i lo16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src32));
+                                const __m128i hi16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src32 + 16u));
+                                const __m128i rep0 = _mm_or_si128(
+                                    _mm_and_si128(lo16, mask0f),
+                                    _mm_slli_epi16(_mm_and_si128(hi16, mask0f), 4));
+                                const __m128i rep1 = _mm_or_si128(
+                                    _mm_and_si128(_mm_srli_epi16(lo16, 4), mask0f),
+                                    _mm_and_si128(hi16, maskf0));
+                                alignas(16) uint32_t w0[4], w1[4];
+                                _mm_store_si128(reinterpret_cast<__m128i *>(w0), rep0);
+                                _mm_store_si128(reinterpret_cast<__m128i *>(w1), rep1);
+                                uint8_t *t0 = sb_buf + static_cast<size_t>(pair * 2) * 1120u;
+                                uint8_t *t1 = t0 + 1120u;
+                                std::memcpy(t0 + col4, &w0[0], 4u);
+                                std::memcpy(t0 + 256u + col4, &w0[1], 4u);
+                                std::memcpy(t0 + 512u + col4, &w0[2], 4u);
+                                std::memcpy(t0 + 768u + col4, &w0[3], 4u);
+                                std::memcpy(t1 + col4, &w1[0], 4u);
+                                std::memcpy(t1 + 256u + col4, &w1[1], 4u);
+                                std::memcpy(t1 + 512u + col4, &w1[2], 4u);
+                                std::memcpy(t1 + 768u + col4, &w1[3], 4u);
+                            }
+#else
                             for (int b = 0; b < 8; ++b)
                             {
                                 const uint8_t *src32 = qs_ptr + static_cast<size_t>(b >> 1) * 32u;
@@ -641,12 +862,16 @@ namespace llaminar2::cpu::native_quantised
                                     for (int i = 0; i < 16; ++i)
                                         repacked[i] = static_cast<uint8_t>((src32[i] & 0x0Fu) | ((src32[i + 16] & 0x0Fu) << 4));
                                 }
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 1120u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 1120u;
                                 std::memcpy(target + col4, repacked, 4u);
                                 std::memcpy(target + 256u + col4, repacked + 4u, 4u);
                                 std::memcpy(target + 512u + col4, repacked + 8u, 4u);
                                 std::memcpy(target + 768u + col4, repacked + 12u, 4u);
-
+                            }
+#endif
+                            for (int b = 0; b < 8; ++b)
+                            {
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 1120u;
                                 uint8_t sc = 0, m_val = 0;
                                 getScaleMinK4Fast(b, scales_ptr, sc, m_val);
                                 const uint32_t code = static_cast<uint32_t>(sc) | (static_cast<uint32_t>(m_val) << 6);
@@ -654,7 +879,17 @@ namespace llaminar2::cpu::native_quantised
                                 writeNibbleCol(target + 1088u, col, static_cast<uint8_t>(code >> 8));
                             }
                         }
+
+                        for (int b = 0; b < 8; ++b)
+                        {
+                            uint8_t *dst_blk = sb_dst + static_cast<size_t>(b) * 1120u;
+                            const uint8_t *src_blk = sb_buf + static_cast<size_t>(b) * 1120u;
+                            streamCopyAligned(dst_blk, src_blk, 1024u, use_nt);
+                            std::memcpy(dst_blk + 1024u, src_blk + 1024u, 96u);
+                        }
+                        std::memcpy(sb_dst + 8u * 1120u, hdr_buf, 256u);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -827,23 +1062,25 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(Q5_KBlock);
                 constexpr size_t sb_dst_stride = 8u * 1376u + 256u;
+                const bool use_nt = shouldUseRepackNTStore(dst_root_span.size());
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
                         uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 1376u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_buf = sb_buf + 8u * 1376u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
                                 src_bytes + static_cast<size_t>(row0 + col) * src_row_stride + sb * sizeof(Q5_KBlock);
-                            std::memcpy(hdr_dst + static_cast<size_t>(col) * 4u, blk_ptr, 4u);
+                            std::memcpy(hdr_buf + static_cast<size_t>(col) * 4u, blk_ptr, 4u);
                             const uint8_t *scales_ptr = blk_ptr + 4u;
                             const uint8_t *qh_ptr = blk_ptr + 16u;
                             const uint8_t *qs_ptr = blk_ptr + 48u;
@@ -852,6 +1089,35 @@ namespace llaminar2::cpu::native_quantised
                             uint32_t qh_words[8];
                             std::memcpy(qh_words, qh_ptr, 32u);
 
+#if defined(__SSE2__)
+                            const __m128i mask0f = _mm_set1_epi8(0x0F);
+                            const __m128i maskf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+                            for (int pair = 0; pair < 4; ++pair)
+                            {
+                                const uint8_t *src32 = qs_ptr + static_cast<size_t>(pair) * 32u;
+                                const __m128i lo16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src32));
+                                const __m128i hi16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src32 + 16u));
+                                const __m128i rep0 = _mm_or_si128(
+                                    _mm_and_si128(lo16, mask0f),
+                                    _mm_slli_epi16(_mm_and_si128(hi16, mask0f), 4));
+                                const __m128i rep1 = _mm_or_si128(
+                                    _mm_and_si128(_mm_srli_epi16(lo16, 4), mask0f),
+                                    _mm_and_si128(hi16, maskf0));
+                                alignas(16) uint32_t w0[4], w1[4];
+                                _mm_store_si128(reinterpret_cast<__m128i *>(w0), rep0);
+                                _mm_store_si128(reinterpret_cast<__m128i *>(w1), rep1);
+                                uint8_t *t0 = sb_buf + static_cast<size_t>(pair * 2) * 1376u;
+                                uint8_t *t1 = t0 + 1376u;
+                                std::memcpy(t0 + col4, &w0[0], 4u);
+                                std::memcpy(t0 + 256u + col4, &w0[1], 4u);
+                                std::memcpy(t0 + 512u + col4, &w0[2], 4u);
+                                std::memcpy(t0 + 768u + col4, &w0[3], 4u);
+                                std::memcpy(t1 + col4, &w1[0], 4u);
+                                std::memcpy(t1 + 256u + col4, &w1[1], 4u);
+                                std::memcpy(t1 + 512u + col4, &w1[2], 4u);
+                                std::memcpy(t1 + 768u + col4, &w1[3], 4u);
+                            }
+#else
                             for (int b = 0; b < 8; ++b)
                             {
                                 const uint8_t *src32 = qs_ptr + static_cast<size_t>(b >> 1) * 32u;
@@ -866,12 +1132,16 @@ namespace llaminar2::cpu::native_quantised
                                     for (int i = 0; i < 16; ++i)
                                         repacked[i] = static_cast<uint8_t>((src32[i] & 0x0Fu) | ((src32[i + 16] & 0x0Fu) << 4));
                                 }
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 1376u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 1376u;
                                 std::memcpy(target + col4, repacked, 4u);
                                 std::memcpy(target + 256u + col4, repacked + 4u, 4u);
                                 std::memcpy(target + 512u + col4, repacked + 8u, 4u);
                                 std::memcpy(target + 768u + col4, repacked + 12u, 4u);
-
+                            }
+#endif
+                            for (int b = 0; b < 8; ++b)
+                            {
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 1376u;
                                 for (int g = 0; g < 8; ++g)
                                 {
                                     const uint8_t bits = static_cast<uint8_t>(gatherBitNibble(qh_words[g], b));
@@ -885,7 +1155,17 @@ namespace llaminar2::cpu::native_quantised
                                 writeNibbleCol(target + 1344u, col, static_cast<uint8_t>(code >> 8));
                             }
                         }
+
+                        for (int b = 0; b < 8; ++b)
+                        {
+                            uint8_t *dst_blk = sb_dst + static_cast<size_t>(b) * 1376u;
+                            const uint8_t *src_blk = sb_buf + static_cast<size_t>(b) * 1376u;
+                            streamCopyAligned(dst_blk, src_blk, 1280u, use_nt);
+                            std::memcpy(dst_blk + 1280u, src_blk + 1280u, 96u);
+                        }
+                        std::memcpy(sb_dst + 8u * 1376u, hdr_buf, 256u);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -911,10 +1191,13 @@ namespace llaminar2::cpu::native_quantised
                     if (chunk_rows < 64)
                         std::memset(chunk_dst, 0, row_chunk_stride);
 
+                    const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 640u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 640u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -931,13 +1214,15 @@ namespace llaminar2::cpu::native_quantised
                                 const int shift = (b & 3) * 2;
                                 const uint32_t w0 = packSixteenTwoBitWord(qs_half, shift);
                                 const uint32_t w1 = packSixteenTwoBitWord(qs_half + 16u, shift);
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 640u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 640u;
                                 std::memcpy(target + col4, &w0, 4u);
                                 std::memcpy(target + 256u + col4, &w1, 4u);
                                 std::memcpy(target + 512u + col2, scales_ptr + static_cast<size_t>(b) * 2u, 2u);
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -955,18 +1240,19 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(Q3_KBlock);
                 constexpr size_t sb_dst_stride = 8u * 864u + 128u;
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 864u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 864u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -998,7 +1284,7 @@ namespace llaminar2::cpu::native_quantised
                                 for (int g = 0; g < 8; ++g)
                                     w2 |= gatherBitNibble(hm[g], b) << (g * 4);
 
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 864u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 864u;
                                 std::memcpy(target + col4, &w0, 4u);
                                 std::memcpy(target + 256u + col4, &w1, 4u);
                                 std::memcpy(target + 512u + col4, &w2, 4u);
@@ -1010,7 +1296,9 @@ namespace llaminar2::cpu::native_quantised
                                 writeNibbleCol(target + 832u, col, static_cast<uint8_t>(code >> 8));
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -1028,18 +1316,19 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(IQ3_SBlock);
                 constexpr size_t sb_dst_stride = 8u * 864u + 128u;
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 864u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 864u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -1059,7 +1348,7 @@ namespace llaminar2::cpu::native_quantised
                                     (static_cast<uint32_t>(s_b[0]) << 8) |
                                     (static_cast<uint32_t>(s_b[1]) << 16) |
                                     (static_cast<uint32_t>(s_b[2]) << 24);
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 864u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 864u;
                                 std::memcpy(target + col4, qs_ptr + static_cast<size_t>(b) * 8u, 4u);
                                 std::memcpy(target + 256u + col4, qs_ptr + static_cast<size_t>(b) * 8u + 4u, 4u);
                                 std::memcpy(target + 512u + col4, &w2, 4u);
@@ -1070,7 +1359,9 @@ namespace llaminar2::cpu::native_quantised
                                 writeNibbleCol(target + 832u, col, nib);
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -1087,18 +1378,19 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(IQ3_XXSBlock);
                 constexpr size_t sb_dst_stride = 8u * 768u + 128u;
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 768u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 768u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -1110,7 +1402,7 @@ namespace llaminar2::cpu::native_quantised
 
                             for (int b = 0; b < 8; ++b)
                             {
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 768u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 768u;
                                 std::memcpy(target + col4, qs_ptr + static_cast<size_t>(b) * 8u, 4u);
                                 std::memcpy(target + 256u + col4, qs_ptr + static_cast<size_t>(b) * 8u + 4u, 4u);
                                 uint32_t aux32 = 0;
@@ -1125,7 +1417,9 @@ namespace llaminar2::cpu::native_quantised
                                 std::memcpy(target + 512u + col4, &w2, 4u);
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -1143,18 +1437,19 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(IQ2_SBlock);
                 constexpr size_t sb_dst_stride = 8u * 640u + 128u;
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 640u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 640u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -1173,14 +1468,16 @@ namespace llaminar2::cpu::native_quantised
                                     (static_cast<uint32_t>(signs_b[0]) << 8) |
                                     (static_cast<uint32_t>(signs_b[1]) << 16) |
                                     (static_cast<uint32_t>(signs_b[2]) << 24);
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 640u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 640u;
                                 std::memcpy(target + col4, qs_ptr + static_cast<size_t>(b) * 4u, 4u);
                                 std::memcpy(target + 256u + col4, &w1, 4u);
                                 target[512u + static_cast<size_t>(col)] = signs_b[3];
                                 target[576u + static_cast<size_t>(col)] = scales_ptr[b];
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -1197,18 +1494,19 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(IQ2_XSBlock);
                 constexpr size_t sb_dst_stride = 8u * 576u + 128u;
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 576u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 576u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -1241,13 +1539,15 @@ namespace llaminar2::cpu::native_quantised
                                 const uint8_t p8 = static_cast<uint8_t>((e[3] >> 9) | (((sc >> 3) & 1u) << 7));
                                 const uint32_t w1 = p4 | (p5 << 8) | (p6 << 16) | (p7 << 24);
 
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 576u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 576u;
                                 std::memcpy(target + col4, &w0, 4u);
                                 std::memcpy(target + 256u + col4, &w1, 4u);
                                 target[512u + static_cast<size_t>(col)] = p8;
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -1264,18 +1564,19 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(IQ2_XXSBlock);
                 constexpr size_t sb_dst_stride = 8u * 512u + 128u;
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 512u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 512u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -1296,12 +1597,14 @@ namespace llaminar2::cpu::native_quantised
                                 const uint32_t p7 = ((aux32[1] >> 21) & 0x7Fu) | (((nibble >> 3) & 1u) << 7);
                                 const uint32_t w1 = p4 | (p5 << 8) | (p6 << 16) | (p7 << 24);
 
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 512u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 512u;
                                 std::memcpy(target + col4, &aux32[0], 4u);
                                 std::memcpy(target + 256u + col4, &w1, 4u);
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -1318,18 +1621,19 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(IQ1_SBlock);
                 constexpr size_t sb_dst_stride = 8u * 384u + 128u;
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 384u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 384u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -1342,12 +1646,14 @@ namespace llaminar2::cpu::native_quantised
 
                             for (int b = 0; b < 8; ++b)
                             {
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 384u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 384u;
                                 std::memcpy(target + col4, qs_ptr + static_cast<size_t>(b) * 4u, 4u);
                                 std::memcpy(target + 256u + col2, qh_ptr + static_cast<size_t>(b) * 2u, 2u);
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }
@@ -1364,18 +1670,19 @@ namespace llaminar2::cpu::native_quantised
                 const size_t sb_per_row = static_cast<size_t>(k) / 256u;
                 const size_t src_row_stride = sb_per_row * sizeof(IQ1_MBlock);
                 constexpr size_t sb_dst_stride = 8u * 432u + 128u;
+                const bool use_nt = shouldUseRepackNTStore(static_cast<size_t>(chunks) * row_chunk_stride);
 
                 forEachChunk(chunks, allow_omp, [&](int chunk) {
                     const int row0 = chunk * 64;
                     const int chunk_rows = std::min(64, n - row0);
                     uint8_t *chunk_dst = dst_root + static_cast<size_t>(chunk) * row_chunk_stride;
-                    if (chunk_rows < 64)
-                        std::memset(chunk_dst, 0, row_chunk_stride);
+                    alignas(64) uint8_t sb_buf[sb_dst_stride];
 
                     for (size_t sb = 0; sb < sb_per_row; ++sb)
                     {
-                        uint8_t *sb_dst = chunk_dst + sb * sb_dst_stride;
-                        uint8_t *hdr_dst = sb_dst + 8u * 432u;
+                        if (chunk_rows < 64)
+                            std::memset(sb_buf, 0, sb_dst_stride);
+                        uint8_t *hdr_dst = sb_buf + 8u * 432u;
                         for (int col = 0; col < chunk_rows; ++col)
                         {
                             const uint8_t *blk_ptr =
@@ -1394,7 +1701,7 @@ namespace llaminar2::cpu::native_quantised
 
                             for (int b = 0; b < 8; ++b)
                             {
-                                uint8_t *target = sb_dst + static_cast<size_t>(b) * 432u;
+                                uint8_t *target = sb_buf + static_cast<size_t>(b) * 432u;
                                 std::memcpy(target + col4, qs_ptr + static_cast<size_t>(b) * 4u, 4u);
                                 std::memcpy(target + 256u + col2, qh_ptr + static_cast<size_t>(b) * 2u, 2u);
 
@@ -1403,7 +1710,9 @@ namespace llaminar2::cpu::native_quantised
                                 writeCrumbCol(target + 416u, col, static_cast<uint8_t>((code >> 4) & 3u));
                             }
                         }
+                        streamCopyAligned(chunk_dst + sb * sb_dst_stride, sb_buf, sb_dst_stride, use_nt);
                     }
+                    repackStoreFence(use_nt);
                 });
                 return true;
             }

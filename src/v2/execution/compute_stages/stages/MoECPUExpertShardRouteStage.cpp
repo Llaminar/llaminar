@@ -117,14 +117,15 @@ MoECPUExpertShardRouteStage::MoECPUExpertShardRouteStage(Params params)
     if(!p.original_sparse_routes && (!p.standalone_execution_phase ||
         expertHistogramProductionSourceIndex(*p.standalone_execution_phase)==kExpertHistogramProductionSourceCount))
         throw std::invalid_argument("CPU shard standalone execution requires an explicit production phase");
-    if(!p.original_source || !p.tp || p.tp->scope()!=TPScope::NODE_LOCAL ||
+    if(!p.original_source || !p.tp ||
+       (p.tp->scope()!=TPScope::NODE_LOCAL && p.tp->scope()!=TPScope::GLOBAL) ||
        !p.packed_records ||
        (!p.original_sparse_routes && (!p.route_indices || !p.route_weights)) ||
        (p.original_sparse_routes && (p.route_indices || p.route_weights)) ||
        (p.tp->myIndex()==p.root_participant && !p.combined_routes) ||
        p.rows<=0 || p.top_k<=0 || p.columns<=0 || p.root_participant<0 ||
        p.root_participant>=p.tp->degree())
-        throw std::invalid_argument("CPU expert shard publication requires original NODE_LOCAL source/context/buffers");
+        throw std::invalid_argument("CPU expert shard publication requires original NODE_LOCAL or GLOBAL source/context/buffers");
     const auto &source=*p.original_source;
     const auto &cohort=source.cohort();
     if(!cohort || cohort->participants().size()!=static_cast<size_t>(p.tp->degree()) ||

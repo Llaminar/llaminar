@@ -239,27 +239,30 @@ namespace llaminar2
         /** @brief Row height of the decode-equivalent skinny FP32 tile. */
         inline constexpr int kSkinnyFP32RowTile = 4;
 
-        /** @brief Fixed K-partition count for narrow wide-K FP32 projections (e.g. HC inject [4, 10240]). */
+        /** @brief Fixed K-partition count for narrow wide-K FP32 projections (e.g. HC inject / DSv4 hc_*_fn / indexer.proj). */
         inline constexpr int kSkinnyFP32FixedKTiles = 4;
-        /** @brief Maximum output width admitted by the fixed-K 16-lane SIMD tree. */
-        inline constexpr int kSkinnyFP32FixedTreeMaxN = 8;
+        /** @brief Maximum output width admitted by K-tiled stack partials for tiny N (e.g. N=4). */
+        inline constexpr int kSkinnyFP32FixedTreeSmallN = 8;
+        /** @brief Maximum output width admitted by the fixed-K 16-lane SIMD tree (covers DSv4 N=24/64). */
+        inline constexpr int kSkinnyFP32FixedTreeMaxN = 64;
         /** @brief Cache-line float stride per partial slot (64 bytes) to eliminate multi-core false sharing. */
         inline constexpr int kSkinnyFP32PartialStrideFloats = 16;
 
         /**
          * @brief Return whether an FP32 transposed skinny projection uses the fixed 4x16 SIMD tree.
          *
-         * Narrow wide-K projections like QFN `hc_inject` (`N=4, K=10240`) leave 24/28
-         * cores idle under N-only scalar loops. Using 4 fixed K-partitions of 16-lane
-         * FMA vectors gives 16 single-wave parallel tasks across all memory channels
-         * with a deterministic reduction order that is bitwise identical across Scalar,
-         * AVX2, AVX-512, every thread count, and M=1 vs grouped verifier execution.
-         * Narrow GDN projections (`N=24/48`) stay outside this predicate.
+         * Covers narrow wide-K projections like QFN `hc_inject` (`N=4, K=10240`) as well as
+         * DeepSeek-V4 hyper-connection projections (`N=24, K=16384`; `N=4, K=16384`) and
+         * lightning-indexer projections (`N=64, K=4096`) while leaving narrower-K GDN projections
+         * (`N=24/48, K<=3072`) untouched. Every path keeps the exact 4x16 reduction tree so
+         * results are bitwise identical across Scalar, AVX2, AVX-512, every thread count, and
+         * M=1 vs grouped verifier / prefill execution.
          */
         inline constexpr bool usesFixedTreeSkinnyFP32(int N, int K, bool transpose_B) noexcept
         {
-            return transpose_B && N > 0 && N <= kSkinnyFP32FixedTreeMaxN &&
-                   K >= 2048 && (K % 64) == 0;
+            return transpose_B && N > 0 && (K % 64) == 0 &&
+                   ((N <= kSkinnyFP32FixedTreeSmallN && K >= 2048) ||
+                    (N <= kSkinnyFP32FixedTreeMaxN && K >= 4096));
         }
 
         /**
@@ -519,11 +522,17 @@ namespace llaminar2
                 const ISALevel isa = activeISALevel();
                 const int tile_k = K / kSkinnyFP32FixedKTiles;
                 constexpr int kStackMaxRows = 16;
-                if (M <= kStackMaxRows && !omp_in_parallel())
+
+                auto storeOut = [&](int row, int col, float acc) noexcept {
+                    float *output = C + static_cast<size_t>(row) * N + col;
+                    *output = completeSkinnyMatmulValue(acc, alpha, beta, output,
+                                                        bias ? bias + col : nullptr);
+                };
+
+                // Tiny-N (N <= 8) standalone small-M: parallelize across K-tiles so all cores saturate DRAM.
+                if (N <= kSkinnyFP32FixedTreeSmallN && M <= kStackMaxRows && !omp_in_parallel())
                 {
-                    // Pad each task slot to a full 64-byte cache line so concurrent workers
-                    // never trigger RFO false-sharing storms on adjacent partial floats.
-                    alignas(64) float tile_partials[kStackMaxRows * kSkinnyFP32FixedTreeMaxN *
+                    alignas(64) float tile_partials[kStackMaxRows * kSkinnyFP32FixedTreeSmallN *
                                                     kSkinnyFP32FixedKTiles * kSkinnyFP32PartialStrideFloats];
                     const int total_tasks = M * N * kSkinnyFP32FixedKTiles;
                     auto run_k_tiles = [&]()
@@ -554,107 +563,333 @@ namespace llaminar2
                             float acc = 0.0f;
                             for (int tile = 0; tile < kSkinnyFP32FixedKTiles; ++tile)
                                 acc += tile_partials[(base + tile) * kSkinnyFP32PartialStrideFloats];
-                            float *output = C + static_cast<size_t>(row) * N + col;
-                            *output = completeSkinnyMatmulValue(acc, alpha, beta, output,
-                                bias ? bias + col : nullptr);
+                            storeOut(row, col, acc);
                         }
                     }
                     return true;
                 }
-                if (M <= kStackMaxRows)
+
+#if defined(__AVX512F__)
+                if (isa == ISALevel::AVX512 && N >= 4)
                 {
-                    // Inside an enclosing retained OpenMP team, avoid stack-local
-                    // tile_partials (which would be thread-private per worker) while
-                    // keeping the exact 0-ULP 4-tile reduction order for each (row, col).
-                    auto run_in_team = [&]()
-                    {
-#pragma omp for collapse(2) schedule(static)
-                        for (int row = 0; row < M; ++row)
-                        {
-                            for (int col = 0; col < N; ++col)
-                            {
-                                if (selection && !selection->hostRowIsActive(row))
-                                    continue;
-                                float acc = 0.0f;
-                                for (int tile = 0; tile < kSkinnyFP32FixedKTiles; ++tile)
-                                {
-                                    acc += dotFP32Fixed16LaneRange(
-                                        A + static_cast<size_t>(row) * K,
-                                        B + static_cast<size_t>(col) * K,
-                                        tile * tile_k, (tile + 1) * tile_k, isa);
-                                }
-                                float *output = C + static_cast<size_t>(row) * N + col;
-                                *output = completeSkinnyMatmulValue(acc, alpha, beta, output,
-                                    bias ? bias + col : nullptr);
-                            }
-                        }
-                    };
-                    OMP_WORKSHARE_REGION(run_in_team);
-                    return true;
-                }
-                auto run_large_m = [&]()
-                {
-                    // Stream each activation row A[row] ONCE into L1 across all N <= 8 columns
-                    // (e.g. QFN hc_write_projection [512, 10240] x [4, 10240]), cutting DRAM traffic
-                    // by N-fold while preserving the exact fixed 4x16 per-column reduction tree.
-#pragma omp for schedule(static)
-                    for (int row = 0; row < M; ++row)
-                    {
-                        if (selection && !selection->hostRowIsActive(row))
-                            continue;
-                        const float *a_row = A + static_cast<size_t>(row) * K;
-                        float col_acc[kSkinnyFP32FixedTreeMaxN] = {};
+                    // Exact 0-ULP 4x16 fixed-tree register-blocked micro-tile: Rx4 (R in 1..4) -> up to 16 ZMMs, 0 spills!
+                    auto runRx4AVX512 = [&]<int R>(int r0, int c0) noexcept {
+                        const float *a_ptr[R];
+                        for (int r = 0; r < R; ++r)
+                            a_ptr[r] = A + static_cast<size_t>(r0 + r) * K;
+                        const float *b0 = B + static_cast<size_t>(c0 + 0) * K;
+                        const float *b1 = B + static_cast<size_t>(c0 + 1) * K;
+                        const float *b2 = B + static_cast<size_t>(c0 + 2) * K;
+                        const float *b3 = B + static_cast<size_t>(c0 + 3) * K;
+                        float total[R][4] = {};
                         for (int t = 0; t < kSkinnyFP32FixedKTiles; ++t)
                         {
                             const int begin = t * tile_k;
                             const int end = begin + tile_k;
-#if defined(__AVX512F__)
-                            if (isa == ISALevel::AVX512 && N == 4)
+                            __m512 acc[R][4];
+#pragma GCC unroll 4
+                            for (int r = 0; r < R; ++r)
                             {
-                                const float *b0 = B;
-                                const float *b1 = B + static_cast<size_t>(K);
-                                const float *b2 = B + static_cast<size_t>(2) * K;
-                                const float *b3 = B + static_cast<size_t>(3) * K;
-                                __m512 acc0 = _mm512_setzero_ps();
-                                __m512 acc1 = _mm512_setzero_ps();
-                                __m512 acc2 = _mm512_setzero_ps();
-                                __m512 acc3 = _mm512_setzero_ps();
-                                for (int i = begin; i < end; i += 16)
+                                acc[r][0] = _mm512_setzero_ps();
+                                acc[r][1] = _mm512_setzero_ps();
+                                acc[r][2] = _mm512_setzero_ps();
+                                acc[r][3] = _mm512_setzero_ps();
+                            }
+                            for (int i = begin; i < end; i += 16)
+                            {
+                                const __m512 bv0 = _mm512_loadu_ps(b0 + i);
+                                const __m512 bv1 = _mm512_loadu_ps(b1 + i);
+                                const __m512 bv2 = _mm512_loadu_ps(b2 + i);
+                                const __m512 bv3 = _mm512_loadu_ps(b3 + i);
+#pragma GCC unroll 4
+                                for (int r = 0; r < R; ++r)
                                 {
-                                    const __m512 av = _mm512_loadu_ps(a_row + i);
-                                    acc0 = _mm512_fmadd_ps(av, _mm512_loadu_ps(b0 + i), acc0);
-                                    acc1 = _mm512_fmadd_ps(av, _mm512_loadu_ps(b1 + i), acc1);
-                                    acc2 = _mm512_fmadd_ps(av, _mm512_loadu_ps(b2 + i), acc2);
-                                    acc3 = _mm512_fmadd_ps(av, _mm512_loadu_ps(b3 + i), acc3);
+                                    const __m512 av = _mm512_loadu_ps(a_ptr[r] + i);
+                                    acc[r][0] = _mm512_fmadd_ps(av, bv0, acc[r][0]);
+                                    acc[r][1] = _mm512_fmadd_ps(av, bv1, acc[r][1]);
+                                    acc[r][2] = _mm512_fmadd_ps(av, bv2, acc[r][2]);
+                                    acc[r][3] = _mm512_fmadd_ps(av, bv3, acc[r][3]);
                                 }
-                                alignas(64) float lanes[4][16];
-                                _mm512_store_ps(lanes[0], acc0);
-                                _mm512_store_ps(lanes[1], acc1);
-                                _mm512_store_ps(lanes[2], acc2);
-                                _mm512_store_ps(lanes[3], acc3);
-                                for (int col = 0; col < 4; ++col)
+                            }
+                            alignas(64) float lanes[16];
+                            for (int r = 0; r < R; ++r)
+                                for (int c = 0; c < 4; ++c)
                                 {
-                                    float sum = lanes[col][0];
+                                    _mm512_store_ps(lanes, acc[r][c]);
+                                    float sum = lanes[0];
                                     for (int l = 1; l < 16; ++l)
-                                        sum += lanes[col][l];
-                                    col_acc[col] += sum;
+                                        sum += lanes[l];
+                                    total[r][c] += sum;
+                                }
+                        }
+                        for (int r = 0; r < R; ++r)
+                            for (int c = 0; c < 4; ++c)
+                                storeOut(r0 + r, c0 + c, total[r][c]);
+                    };
+
+                    const int col_quads = N / 4;
+                    const int tail_start = col_quads * 4;
+                    const int row_strips = (M + 3) / 4;
+                    const int quad_tasks = row_strips * col_quads;
+                    const int tail_tasks = M * (N - tail_start);
+                    auto avx512_work = [&]()
+                    {
+#pragma omp for schedule(static) nowait
+                        for (int task = 0; task < quad_tasks; ++task)
+                        {
+                            const int rs = task / col_quads;
+                            const int cq = task % col_quads;
+                            const int r0 = rs * 4;
+                            const int mr = std::min(4, M - r0);
+                            const int c0 = cq * 4;
+                            bool all_active = true;
+                            if (selection)
+                            {
+                                for (int r = 0; r < mr; ++r)
+                                    if (!selection->hostRowIsActive(r0 + r))
+                                        all_active = false;
+                            }
+                            if (!all_active)
+                            {
+                                for (int r = 0; r < mr; ++r)
+                                {
+                                    if (!selection->hostRowIsActive(r0 + r))
+                                        continue;
+                                    runRx4AVX512.template operator()<1>(r0 + r, c0);
                                 }
                                 continue;
                             }
-#endif
-                            for (int col = 0; col < N; ++col)
-                                col_acc[col] += dotFP32Fixed16LaneRange(
-                                    a_row, B + static_cast<size_t>(col) * K, begin, end, isa);
+                            switch (mr)
+                            {
+                            case 4: runRx4AVX512.template operator()<4>(r0, c0); break;
+                            case 3: runRx4AVX512.template operator()<3>(r0, c0); break;
+                            case 2: runRx4AVX512.template operator()<2>(r0, c0); break;
+                            default: runRx4AVX512.template operator()<1>(r0, c0); break;
+                            }
                         }
+                        if (tail_tasks > 0)
+                        {
+                            const int tail_cols = N - tail_start;
+#pragma omp for schedule(static) nowait
+                            for (int task = 0; task < tail_tasks; ++task)
+                            {
+                                const int row = task / tail_cols;
+                                const int col = tail_start + (task % tail_cols);
+                                if (selection && !selection->hostRowIsActive(row))
+                                    continue;
+                                storeOut(row, col, dotFP32FixedTreeComplete(
+                                    A + static_cast<size_t>(row) * K,
+                                    B + static_cast<size_t>(col) * K, K, isa));
+                            }
+                        }
+#pragma omp barrier
+                    };
+                    OMP_WORKSHARE_REGION(avx512_work);
+                    return true;
+                }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                if (isa == ISALevel::AVX2 && N >= 2)
+                {
+                    // Exact 0-ULP 4x16 fixed-tree register-blocked AVX2 micro-tiles:
+                    //   M==1 & N>=4: 1x4 (8 YMM accs, 0 spills, 100% DRAM BW)
+                    //   M>=2:        Rx2 (R in 1..3 -> up to 12 YMM accs + 2 b + 1 a = 15 YMMs, 0 spills, 100% FMA pipe!)
+                    auto run1x4AVX2 = [&](int row, int c0) noexcept {
+                        const float *a_row = A + static_cast<size_t>(row) * K;
+                        const float *b0 = B + static_cast<size_t>(c0 + 0) * K;
+                        const float *b1 = B + static_cast<size_t>(c0 + 1) * K;
+                        const float *b2 = B + static_cast<size_t>(c0 + 2) * K;
+                        const float *b3 = B + static_cast<size_t>(c0 + 3) * K;
+                        float total[4] = {};
+                        for (int t = 0; t < kSkinnyFP32FixedKTiles; ++t)
+                        {
+                            const int begin = t * tile_k;
+                            const int end = begin + tile_k;
+                            __m256 a0l = _mm256_setzero_ps(), a0h = _mm256_setzero_ps();
+                            __m256 a1l = _mm256_setzero_ps(), a1h = _mm256_setzero_ps();
+                            __m256 a2l = _mm256_setzero_ps(), a2h = _mm256_setzero_ps();
+                            __m256 a3l = _mm256_setzero_ps(), a3h = _mm256_setzero_ps();
+                            for (int i = begin; i < end; i += 16)
+                            {
+                                const __m256 avl = _mm256_loadu_ps(a_row + i);
+                                a0l = _mm256_fmadd_ps(avl, _mm256_loadu_ps(b0 + i), a0l);
+                                a1l = _mm256_fmadd_ps(avl, _mm256_loadu_ps(b1 + i), a1l);
+                                a2l = _mm256_fmadd_ps(avl, _mm256_loadu_ps(b2 + i), a2l);
+                                a3l = _mm256_fmadd_ps(avl, _mm256_loadu_ps(b3 + i), a3l);
+                                const __m256 avh = _mm256_loadu_ps(a_row + i + 8);
+                                a0h = _mm256_fmadd_ps(avh, _mm256_loadu_ps(b0 + i + 8), a0h);
+                                a1h = _mm256_fmadd_ps(avh, _mm256_loadu_ps(b1 + i + 8), a1h);
+                                a2h = _mm256_fmadd_ps(avh, _mm256_loadu_ps(b2 + i + 8), a2h);
+                                a3h = _mm256_fmadd_ps(avh, _mm256_loadu_ps(b3 + i + 8), a3h);
+                            }
+                            alignas(32) float lanes[4][16];
+                            _mm256_store_ps(lanes[0], a0l); _mm256_store_ps(lanes[0] + 8, a0h);
+                            _mm256_store_ps(lanes[1], a1l); _mm256_store_ps(lanes[1] + 8, a1h);
+                            _mm256_store_ps(lanes[2], a2l); _mm256_store_ps(lanes[2] + 8, a2h);
+                            _mm256_store_ps(lanes[3], a3l); _mm256_store_ps(lanes[3] + 8, a3h);
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                float sum = lanes[c][0];
+                                for (int l = 1; l < 16; ++l)
+                                    sum += lanes[c][l];
+                                total[c] += sum;
+                            }
+                        }
+                        for (int c = 0; c < 4; ++c)
+                            storeOut(row, c0 + c, total[c]);
+                    };
+
+                    auto runRx2AVX2 = [&]<int R>(int r0, int c0) noexcept {
+                        const float *a_ptr[R];
+                        for (int r = 0; r < R; ++r)
+                            a_ptr[r] = A + static_cast<size_t>(r0 + r) * K;
+                        const float *b0 = B + static_cast<size_t>(c0 + 0) * K;
+                        const float *b1 = B + static_cast<size_t>(c0 + 1) * K;
+                        float total[R][2] = {};
+                        for (int t = 0; t < kSkinnyFP32FixedKTiles; ++t)
+                        {
+                            const int begin = t * tile_k;
+                            const int end = begin + tile_k;
+                            __m256 lo[R][2], hi[R][2];
+#pragma GCC unroll 3
+                            for (int r = 0; r < R; ++r)
+                            {
+                                lo[r][0] = _mm256_setzero_ps(); hi[r][0] = _mm256_setzero_ps();
+                                lo[r][1] = _mm256_setzero_ps(); hi[r][1] = _mm256_setzero_ps();
+                            }
+                            for (int i = begin; i < end; i += 16)
+                            {
+                                const __m256 b0l = _mm256_loadu_ps(b0 + i);
+                                const __m256 b1l = _mm256_loadu_ps(b1 + i);
+#pragma GCC unroll 3
+                                for (int r = 0; r < R; ++r)
+                                {
+                                    const __m256 avl = _mm256_loadu_ps(a_ptr[r] + i);
+                                    lo[r][0] = _mm256_fmadd_ps(avl, b0l, lo[r][0]);
+                                    lo[r][1] = _mm256_fmadd_ps(avl, b1l, lo[r][1]);
+                                }
+                                const __m256 b0h = _mm256_loadu_ps(b0 + i + 8);
+                                const __m256 b1h = _mm256_loadu_ps(b1 + i + 8);
+#pragma GCC unroll 3
+                                for (int r = 0; r < R; ++r)
+                                {
+                                    const __m256 avh = _mm256_loadu_ps(a_ptr[r] + i + 8);
+                                    hi[r][0] = _mm256_fmadd_ps(avh, b0h, hi[r][0]);
+                                    hi[r][1] = _mm256_fmadd_ps(avh, b1h, hi[r][1]);
+                                }
+                            }
+                            alignas(32) float lanes[16];
+                            for (int r = 0; r < R; ++r)
+                                for (int c = 0; c < 2; ++c)
+                                {
+                                    _mm256_store_ps(lanes, lo[r][c]);
+                                    _mm256_store_ps(lanes + 8, hi[r][c]);
+                                    float sum = lanes[0];
+                                    for (int l = 1; l < 16; ++l)
+                                        sum += lanes[l];
+                                    total[r][c] += sum;
+                                }
+                        }
+                        for (int r = 0; r < R; ++r)
+                            for (int c = 0; c < 2; ++c)
+                                storeOut(r0 + r, c0 + c, total[r][c]);
+                    };
+
+                    if (M == 1 && N >= 4)
+                    {
+                        const int col_quads = N / 4;
+                        const int tail_start = col_quads * 4;
+                        auto m1_avx2_work = [&]()
+                        {
+                            const bool active = !selection || selection->hostRowIsActive(0);
+                            if (active)
+                            {
+#pragma omp for schedule(static) nowait
+                                for (int cq = 0; cq < col_quads; ++cq)
+                                    run1x4AVX2(0, cq * 4);
+                                if (tail_start < N)
+                                {
+#pragma omp for schedule(static) nowait
+                                    for (int col = tail_start; col < N; ++col)
+                                        storeOut(0, col, dotFP32FixedTreeComplete(A, B + static_cast<size_t>(col) * K, K, isa));
+                                }
+                            }
+#pragma omp barrier
+                        };
+                        OMP_WORKSHARE_REGION(m1_avx2_work);
+                        return true;
+                    }
+
+                    const int col_pairs = N / 2;
+                    const int tail_start = col_pairs * 2;
+                    const int row_strips = (M + 2) / 3;
+                    const int pair_tasks = row_strips * col_pairs;
+                    auto avx2_work = [&]()
+                    {
+#pragma omp for schedule(static) nowait
+                        for (int task = 0; task < pair_tasks; ++task)
+                        {
+                            const int rs = task / col_pairs;
+                            const int cp = task % col_pairs;
+                            const int r0 = rs * 3;
+                            const int mr = std::min(3, M - r0);
+                            const int c0 = cp * 2;
+                            bool all_active = true;
+                            if (selection)
+                            {
+                                for (int r = 0; r < mr; ++r)
+                                    if (!selection->hostRowIsActive(r0 + r))
+                                        all_active = false;
+                            }
+                            if (!all_active)
+                            {
+                                for (int r = 0; r < mr; ++r)
+                                    if (selection->hostRowIsActive(r0 + r))
+                                        runRx2AVX2.template operator()<1>(r0 + r, c0);
+                                continue;
+                            }
+                            switch (mr)
+                            {
+                            case 3: runRx2AVX2.template operator()<3>(r0, c0); break;
+                            case 2: runRx2AVX2.template operator()<2>(r0, c0); break;
+                            default: runRx2AVX2.template operator()<1>(r0, c0); break;
+                            }
+                        }
+                        if (tail_start < N)
+                        {
+#pragma omp for schedule(static) nowait
+                            for (int row = 0; row < M; ++row)
+                            {
+                                if (selection && !selection->hostRowIsActive(row))
+                                    continue;
+                                storeOut(row, tail_start, dotFP32FixedTreeComplete(
+                                    A + static_cast<size_t>(row) * K,
+                                    B + static_cast<size_t>(tail_start) * K, K, isa));
+                            }
+                        }
+#pragma omp barrier
+                    };
+                    OMP_WORKSHARE_REGION(avx2_work);
+                    return true;
+                }
+#endif
+                // Scalar / narrow fallback (also covers N < 4 on AVX-512, N == 1 on AVX2, and AArch64).
+                auto fixed_tree_fallback = [&]()
+                {
+#pragma omp for collapse(2) schedule(static)
+                    for (int row = 0; row < M; ++row)
+                    {
                         for (int col = 0; col < N; ++col)
                         {
-                            float *output = C + static_cast<size_t>(row) * N + col;
-                            *output = completeSkinnyMatmulValue(col_acc[col], alpha, beta, output,
-                                bias ? bias + col : nullptr);
+                            if (selection && !selection->hostRowIsActive(row))
+                                continue;
+                            storeOut(row, col, dotFP32FixedTreeComplete(
+                                A + static_cast<size_t>(row) * K,
+                                B + static_cast<size_t>(col) * K, K, isa));
                         }
                     }
                 };
-                OMP_WORKSHARE_REGION(run_large_m);
+                OMP_WORKSHARE_REGION(fixed_tree_fallback);
                 return true;
             }
 
@@ -859,9 +1094,20 @@ namespace llaminar2
                         const auto &owner = members[member];
                         const int col = column - offsets[static_cast<size_t>(member)];
                         float accumulators[kSkinnyFP32WideRowTile] = {};
-                        skinnyFP32TileRows(A + static_cast<size_t>(first_row) * K,
-                                           owner.B + static_cast<size_t>(col) * K,
-                                           tile_rows, K, accumulators);
+                        if (usesFixedTreeSkinnyFP32(owner.N, K, /*transpose_B=*/true))
+                        {
+                            const ISALevel isa = activeISALevel();
+                            const float *b_col = owner.B + static_cast<size_t>(col) * K;
+                            for (int tile_row = 0; tile_row < tile_rows; ++tile_row)
+                                accumulators[tile_row] = dotFP32FixedTreeComplete(
+                                    A + static_cast<size_t>(first_row + tile_row) * K, b_col, K, isa);
+                        }
+                        else
+                        {
+                            skinnyFP32TileRows(A + static_cast<size_t>(first_row) * K,
+                                               owner.B + static_cast<size_t>(col) * K,
+                                               tile_rows, K, accumulators);
+                        }
                         for (int tile_row = 0; tile_row < tile_rows; ++tile_row)
                         {
                             const size_t output_index =
@@ -1971,52 +2217,126 @@ namespace llaminar2
             constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
             const std::size_t stride = static_cast<std::size_t>(k);
             const std::size_t elem_bytes = (WeightType == TensorType::FP32) ? 4u : 2u;
-            alignas(32) float partials[4][kLanes];
+            const char *const wb = static_cast<const char *>(weights);
             const std::size_t w0_row = first_weight_row;
             const std::size_t w1_row = first_weight_row + stride;
             const std::size_t w2_row = first_weight_row + stride * 2u;
             const std::size_t w3_row = first_weight_row + stride * 3u;
 
-            for (int base = 0; base < k; base += kLanes)
+            auto load_act8 = [&](std::size_t k_off) __attribute__((always_inline)) -> __m256 {
+                if constexpr (HalfStorage)
+                    return load_gpu_aligned_expert_weight_avx2<TensorType::FP16>(activations, k_off, 8);
+                else
+                {
+                    __m256 a = _mm256_loadu_ps(activations + k_off);
+                    if constexpr (HalfRNE)
+                        a = _mm256_cvtph_ps(_mm256_cvtps_ph(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                    return a;
+                }
+            };
+
+            // Zero-stack in-register exact 256-lane binary reduction tree when k == 256
+            // (e.g. DSpark markov_w2 BF16 [129280, 256]): eliminates 4 KiB stack store/reload.
+            // Each leaf uses explicit `fmadd(a, w, +0.0f)` with a zero-cost register barrier so
+            // `-ffp-contract=fast` cannot fuse `p0 + p1` into `fma(a0, w0, a1*w1)` (1-ULP drift)
+            // and `-0.0f` matches `dot_gpu_aligned_expert_rows_avx2` bit-for-bit.
+            const __m256 z = _mm256_setzero_ps();
+            if (k == kLanes)
             {
-                const bool first_base = (base == 0);
-                const bool has_next = (base + kLanes < k);
-                const std::size_t next_off = static_cast<std::size_t>(base + kLanes);
+                auto reduce8 = [](__m256 v) __attribute__((always_inline)) -> float {
+                    const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+                    const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                    const __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+                    return _mm_cvtss_f32(s1);
+                };
+                auto exact_prod = [&](__m256 a, __m256 w) __attribute__((always_inline)) -> __m256 {
+                    __m256 p = _mm256_fmadd_ps(a, w, z);
+                    __asm__("" : "+x"(p));
+                    return p;
+                };
+                __m256 a_cache[32];
+                for (int g = 0; g < 32; ++g)
+                    a_cache[g] = load_act8(static_cast<std::size_t>(g) * 8u);
+                const std::size_t rows4[4] = {w0_row, w1_row, w2_row, w3_row};
+                for (int c = 0; c < 4; ++c)
+                {
+                    const std::size_t wr = rows4[c];
+                    auto p64 = [&](int g) __attribute__((always_inline)) -> __m256 {
+                        const __m256 p0 = exact_prod(a_cache[g],
+                            load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + static_cast<std::size_t>(g) * 8u, 8));
+                        const __m256 p1 = exact_prod(a_cache[g + 16],
+                            load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + static_cast<std::size_t>(g + 16) * 8u, 8));
+                        const __m256 p2 = exact_prod(a_cache[g + 8],
+                            load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + static_cast<std::size_t>(g + 8) * 8u, 8));
+                        const __m256 p3 = exact_prod(a_cache[g + 24],
+                            load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + static_cast<std::size_t>(g + 24) * 8u, 8));
+                        return _mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3));
+                    };
+                    const __m256 q0 = _mm256_add_ps(p64(0), p64(4));
+                    const __m256 q2 = _mm256_add_ps(p64(2), p64(6));
+                    const __m256 u0 = _mm256_add_ps(q0, q2);
+                    const __m256 q1 = _mm256_add_ps(p64(1), p64(5));
+                    const __m256 q3 = _mm256_add_ps(p64(3), p64(7));
+                    const __m256 u1 = _mm256_add_ps(q1, q3);
+                    reduced[c] = reduce8(_mm256_add_ps(u0, u1));
+                }
+                return;
+            }
+
+            alignas(32) float partials[4][kLanes];
+
+            auto emit_pf = [&](int target_base, int lane) __attribute__((always_inline)) {
+                const std::size_t pfo = static_cast<std::size_t>(target_base + lane);
+                _mm_prefetch(wb + (w0_row + pfo) * elem_bytes, _MM_HINT_T0);
+                _mm_prefetch(wb + (w1_row + pfo) * elem_bytes, _MM_HINT_T0);
+                _mm_prefetch(wb + (w2_row + pfo) * elem_bytes, _MM_HINT_T0);
+                _mm_prefetch(wb + (w3_row + pfo) * elem_bytes, _MM_HINT_T0);
+            };
+
+            auto load_act_pair = [&](std::size_t k_off, __m256 &a0, __m256 &a1) __attribute__((always_inline)) {
+                a0 = load_act8(k_off + 0);
+                a1 = load_act8(k_off + 8);
+            };
+
+            constexpr int kPfMask = (WeightType == TensorType::FP32) ? 15 : 31;
+
+            // base == 0: branch-free initial product store (fmadd(..., +0.0f) preserves +0.0f contract)
+            for (int lane = 0; lane < kLanes; lane += 16)
+            {
+                if (kLanes < k && (lane & kPfMask) == 0)
+                    emit_pf(kLanes, lane);
+                const std::size_t k_off = static_cast<std::size_t>(lane);
+                __m256 a0, a1;
+                load_act_pair(k_off, a0, a1);
+                auto init_col = [&](int c, std::size_t wr) noexcept {
+                    _mm256_store_ps(partials[c] + lane + 0,
+                        _mm256_fmadd_ps(a0, load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + k_off + 0, 8), z));
+                    _mm256_store_ps(partials[c] + lane + 8,
+                        _mm256_fmadd_ps(a1, load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + k_off + 8, 8), z));
+                };
+                init_col(0, w0_row);
+                init_col(1, w1_row);
+                init_col(2, w2_row);
+                init_col(3, w3_row);
+            }
+
+            // base >= kLanes: branch-free FMA streaming
+            for (int base = kLanes; base < k; base += kLanes)
+            {
+                const int next_base = base + kLanes;
+                const bool has_next = (next_base < k);
                 for (int lane = 0; lane < kLanes; lane += 16)
                 {
-                    if (has_next)
-                    {
-                        const std::size_t pfo = next_off + static_cast<std::size_t>(lane);
-                        const char *wb = static_cast<const char *>(weights);
-                        _mm_prefetch(wb + (w0_row + pfo) * elem_bytes, _MM_HINT_T0);
-                        _mm_prefetch(wb + (w1_row + pfo) * elem_bytes, _MM_HINT_T0);
-                        _mm_prefetch(wb + (w2_row + pfo) * elem_bytes, _MM_HINT_T0);
-                        _mm_prefetch(wb + (w3_row + pfo) * elem_bytes, _MM_HINT_T0);
-                    }
+                    if (has_next && (lane & kPfMask) == 0)
+                        emit_pf(next_base, lane);
                     const std::size_t k_off = static_cast<std::size_t>(base + lane);
                     __m256 a0, a1;
-                    if constexpr (HalfStorage)
-                    {
-                        a0 = load_gpu_aligned_expert_weight_avx2<TensorType::FP16>(activations, k_off + 0, 8);
-                        a1 = load_gpu_aligned_expert_weight_avx2<TensorType::FP16>(activations, k_off + 8, 8);
-                    }
-                    else
-                    {
-                        a0 = _mm256_loadu_ps(activations + k_off + 0);
-                        a1 = _mm256_loadu_ps(activations + k_off + 8);
-                        if constexpr (HalfRNE)
-                        {
-                            a0 = _mm256_cvtph_ps(_mm256_cvtps_ph(a0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                            a1 = _mm256_cvtph_ps(_mm256_cvtps_ph(a1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                        }
-                    }
+                    load_act_pair(k_off, a0, a1);
                     auto step_col = [&](int c, std::size_t wr) noexcept {
                         const __m256 w0 = load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + k_off + 0, 8);
                         const __m256 w1 = load_gpu_aligned_expert_weight_avx2<WeightType>(weights, wr + k_off + 8, 8);
-                        const __m256 p0 = first_base ? _mm256_setzero_ps() : _mm256_load_ps(partials[c] + lane + 0);
-                        const __m256 p1 = first_base ? _mm256_setzero_ps() : _mm256_load_ps(partials[c] + lane + 8);
-                        _mm256_store_ps(partials[c] + lane + 0, _mm256_fmadd_ps(a0, w0, p0));
-                        _mm256_store_ps(partials[c] + lane + 8, _mm256_fmadd_ps(a1, w1, p1));
+                        _mm256_store_ps(partials[c] + lane + 0, _mm256_fmadd_ps(a0, w0, _mm256_load_ps(partials[c] + lane + 0)));
+                        _mm256_store_ps(partials[c] + lane + 8, _mm256_fmadd_ps(a1, w1, _mm256_load_ps(partials[c] + lane + 8)));
                     };
                     step_col(0, w0_row);
                     step_col(1, w1_row);
@@ -2508,6 +2828,19 @@ namespace llaminar2
                 if (selection->physicalRows() != M)
                     throw std::invalid_argument("Floating projection selection exceeds matrix rows");
                 selection->validateHostPublications();
+                // Dense all-active verifier/draft selections (e.g. DSpark M=1..6) can take the
+                // fast multi-column SIMD paths directly without masked-row overhead.
+                bool all_active = true;
+                for (int r = 0; r < M; ++r)
+                {
+                    if (!selection->hostRowIsActive(r))
+                    {
+                        all_active = false;
+                        break;
+                    }
+                }
+                if (all_active)
+                    selection = nullptr;
             }
             constexpr int kRowTile = 4;
             constexpr int kLanes =
@@ -2763,12 +3096,24 @@ namespace llaminar2
                 if (M == 1 && !selection && N >= 16 && (K % kLanes) == 0)
                 {
                     const int col_quads = N / 4;
+                    constexpr std::size_t elem_bytes = (WeightType == TensorType::FP32) ? 4u : 2u;
+                    const char *const b_bytes = static_cast<const char *>(B);
                     auto m1_quad_work = [&]()
                     {
 #pragma omp for schedule(static)
                         for (int q = 0; q < col_quads; ++q)
                         {
                             const int col0 = q * 4;
+                            if (K == kLanes && q + 2 < col_quads)
+                            {
+                                const std::size_t pf_base = static_cast<std::size_t>(col0 + 8) * static_cast<std::size_t>(K) * elem_bytes;
+                                const std::size_t row_bytes = static_cast<std::size_t>(K) * elem_bytes;
+                                for (int c = 0; c < 4; ++c)
+                                {
+                                    _mm_prefetch(b_bytes + pf_base + static_cast<std::size_t>(c) * row_bytes, _MM_HINT_T0);
+                                    _mm_prefetch(b_bytes + pf_base + static_cast<std::size_t>(c) * row_bytes + 256u, _MM_HINT_T0);
+                                }
+                            }
                             float out4[4];
                             dot_gpu_aligned_expert_1x4_avx2<WeightType, HalfRNE, HalfStorage>(
                                 A, B, static_cast<std::size_t>(col0) * static_cast<std::size_t>(K), K, out4);
@@ -2798,13 +3143,14 @@ namespace llaminar2
                     OMP_WORKSHARE_REGION(m1_quad_work);
                     return true;
                 }
-                if (M >= 6 && !selection && N >= 16 && (K % kLanes) == 0 && K <= 4096 && !omp_in_parallel())
+                if (M >= 4 && !selection && N >= 16 && (K % kLanes) == 0 && K <= 4096)
                 {
-                    // Pre-packed lane-major 3x4 AVX2 prefill path: rounds HalfRNE / widens FP16/BF16
+                    // Pre-packed lane-major 3x4 AVX2 prefill/verifier path: rounds HalfRNE / widens FP16/BF16
                     // sequentially (`b` outer, `lg` inner -> zero 1024 B stride cache-line amplification),
                     // pre-packs B once when it fits the detected L3 budget, and derives the A row band
                     // dynamically from detected private L2 size so A_band + B_quad stay private-L2-hot
                     // across all AVX2 CPUs (256 KiB Haswell/Skylake, 512 KiB Zen 2/3, 1-2 MiB Zen 4/5).
+                    // Works seamlessly both inside and outside retained OpenMP teams via copyprivate.
                     const auto &cache_obs = cpu_cache_observation();
                     const std::size_t l2_bytes = cache_obs.private_l2_bytes
                         ? static_cast<std::size_t>(cache_obs.private_l2_bytes)
@@ -2821,19 +3167,8 @@ namespace llaminar2
                     const int col_quads = N / 4;
                     const std::size_t b_pack_floats = static_cast<std::size_t>(col_quads) * static_cast<std::size_t>(4 * K) + 16u;
                     const std::size_t prepack_cap_floats = std::max<std::size_t>(4u * 1024u * 1024u, (l3_bytes * 2u) / sizeof(float));
-                    const bool prepack_b_once = (b_pack_floats <= prepack_cap_floats);
-                    thread_local std::vector<float> a_band_storage;
-                    thread_local std::vector<float> b_pack_storage;
+                    const bool prepack_b_once = (M > kBandRows) && (b_pack_floats <= prepack_cap_floats);
                     const std::size_t band_floats = static_cast<std::size_t>(std::min(M, kBandRows)) * static_cast<std::size_t>(K) + 16u;
-                    if (a_band_storage.size() < band_floats)
-                        a_band_storage.resize(band_floats);
-                    if (prepack_b_once && b_pack_storage.size() < b_pack_floats)
-                        b_pack_storage.resize(b_pack_floats);
-                    const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(a_band_storage.data());
-                    float *const a_band_ptr = reinterpret_cast<float *>((raw_addr + 31u) & ~std::uintptr_t{31u});
-                    float *const b_pack_ptr = prepack_b_once
-                        ? reinterpret_cast<float *>((reinterpret_cast<std::uintptr_t>(b_pack_storage.data()) + 31u) & ~std::uintptr_t{31u})
-                        : nullptr;
 
                     auto publish_val = [&](int row, int col, float raw_v) noexcept {
                         const std::size_t idx = static_cast<std::size_t>(row) * N + static_cast<std::size_t>(col);
@@ -2850,6 +3185,23 @@ namespace llaminar2
 
                     auto packed_3x4_work = [&]()
                     {
+                        float *a_band_ptr = nullptr;
+                        float *b_pack_ptr = nullptr;
+#pragma omp single copyprivate(a_band_ptr, b_pack_ptr)
+                        {
+                            thread_local std::vector<float> a_band_storage;
+                            thread_local std::vector<float> b_pack_storage;
+                            if (a_band_storage.size() < band_floats)
+                                a_band_storage.resize(band_floats);
+                            if (prepack_b_once && b_pack_storage.size() < b_pack_floats)
+                                b_pack_storage.resize(b_pack_floats);
+                            const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(a_band_storage.data());
+                            a_band_ptr = reinterpret_cast<float *>((raw_addr + 31u) & ~std::uintptr_t{31u});
+                            b_pack_ptr = prepack_b_once
+                                ? reinterpret_cast<float *>((reinterpret_cast<std::uintptr_t>(b_pack_storage.data()) + 31u) & ~std::uintptr_t{31u})
+                                : nullptr;
+                        }
+
                         alignas(32) float w_quad_local[4 * 4096];
                         const std::size_t w_lg_stride = static_cast<std::size_t>(n_base) * 32u;
                         const std::size_t quad_stride = static_cast<std::size_t>(4 * K);
@@ -3046,12 +3398,49 @@ namespace llaminar2
                 if (M == 1 && !selection && N >= 16 && (K % kLanes) == 0)
                 {
                     const int col_quads = N / 4;
+                    constexpr std::size_t elem_bytes = (WeightType == TensorType::FP32) ? 4u : 2u;
+                    const char *const b_bytes = static_cast<const char *>(B);
+                    const bool fast_k256_stripe =
+                        (K == kLanes && alpha == 1.0f && beta == 0.0f && bias == nullptr);
                     auto m1_quad_work = [&]()
                     {
+                        if (fast_k256_stripe)
+                        {
+                            const int nt = std::max(1, omp_get_num_threads());
+                            const int tid = omp_get_thread_num();
+                            const int base = col_quads / nt;
+                            const int rem = col_quads % nt;
+                            const int q_begin = tid * base + std::min(tid, rem);
+                            const int q_end = q_begin + base + (tid < rem ? 1 : 0);
+                            if (q_begin < q_end)
+                            {
+                                constexpr bool kNormalizeNegZero = !(HalfRNE || SkinnyEpilogue);
+                                bf16_avx512::runStripeExact256K256HoldAAVX512<
+                                    WeightType, HalfRNE, HalfStorage, kNormalizeNegZero>(
+                                    A, B, C, q_begin, q_end, col_quads);
+                            }
+                            if (col_quads * 4 < N && tid == 0)
+                            {
+                                for (int col = col_quads * 4; col < N; ++col)
+                                    run_tile_col(0, col);
+                            }
+#pragma omp barrier
+                            return;
+                        }
 #pragma omp for schedule(static)
                         for (int q = 0; q < col_quads; ++q)
                         {
                             const int col0 = q * 4;
+                            if (K == kLanes && q + 2 < col_quads)
+                            {
+                                const std::size_t pf_base = static_cast<std::size_t>(col0 + 8) * static_cast<std::size_t>(K) * elem_bytes;
+                                const std::size_t row_bytes = static_cast<std::size_t>(K) * elem_bytes;
+                                for (int c = 0; c < 4; ++c)
+                                {
+                                    _mm_prefetch(b_bytes + pf_base + static_cast<std::size_t>(c) * row_bytes, _MM_HINT_T0);
+                                    _mm_prefetch(b_bytes + pf_base + static_cast<std::size_t>(c) * row_bytes + 256u, _MM_HINT_T0);
+                                }
+                            }
                             float out4[4];
                             dot_gpu_aligned_expert_1x4_avx512<WeightType, HalfRNE, HalfStorage>(
                                 A, B, static_cast<std::size_t>(col0) * static_cast<std::size_t>(K), K, out4);
@@ -3084,28 +3473,21 @@ namespace llaminar2
             }
 #endif
 
-            // For large M (prefill) and wide N (e.g. FP16/BF16 routers, BF16 PLE projections,
-            // and QSA key projections), use L1d-resident 6x16 blocking with 6x4 AVX-512
-            // micro-tiles (24 ZMMs, 0 spills), padded lg-outer sequential pre-pack of A
-            // (<=1024-row L3-resident chunks, 0-scatter writes) and hoisted lg-outer sequential
-            // pre-pack of B (16 cols = ~130 KiB L2-hot, +16-float stride pad per lg eliminating
-            // 8 KiB L1d conflict misses):
-            //   - Keeps fold_stack[4][4][25][16] = 25 KiB strictly L1d-pinned (no 4 KiB aliasing).
-            //   - Reuses every B load across 6 rows (1.5x fewer B loads than 4x16) and every
-            //     A load across 4 columns, with explicit unrolled binary-tree fold levels.
-            //   - Balances both wide N (ple_key N=8192 -> m_bands=1, 1.0x DRAM read of B) and
-            //     narrow N (router N=256 -> 2D (nt, mb) grid >= 3*workers, zero barrier tail).
-            //   - Preserves 0-ULP bit-identical 256-lane binary-tree arithmetic.
+            // For M >= 5 (DSpark draft/verifier & prefill) and wide N (e.g. FP16/BF16 routers,
+            // BF16 PLE projections, and QSA key projections), use L1d-resident 6x16 blocking
+            // with 6x4 AVX-512 micro-tiles (24 ZMMs, 0 spills), padded lg-outer sequential
+            // pre-pack of A (<=1024-row L3-resident chunks, shared across retained OpenMP teams
+            // via copyprivate) and hoisted lg-outer sequential pre-pack of B (16 cols = ~130 KiB
+            // L2-hot, +16-float stride pad per lg eliminating 8 KiB L1d conflict misses).
 #if defined(__AVX512F__) && defined(__AVX512BW__)
             if constexpr (ISA == ISALevel::AVX512 && !HalfStorage)
             {
                 constexpr int kMaxStackRoundedK = 8192;
                 constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
-                constexpr int kMaxKSteps = kMaxStackRoundedK / kLanes;
                 constexpr int kMTile = 6;
                 constexpr int kNTile = 16;
                 constexpr int kMaxMChunk = 1024;
-                if (M >= 8 && N >= 32 && K <= kMaxStackRoundedK && (K % kLanes) == 0 && !selection)
+                if (M >= 5 && N >= 32 && K <= kMaxStackRoundedK && (K % kLanes) == 0 && !selection)
                 {
                     const int n_tiles = N / kNTile;
                     const int k_steps = K / kLanes;
@@ -3115,84 +3497,78 @@ namespace llaminar2
                     static constexpr int kTreeOrder16[16] = {
                         0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
 
-                    // Pre-pack A into 64B-aligned L3-resident [m_tiles][16 lg][k_steps*6*16 + 16 pad]
-                    // when entering a fresh parallel region; inside an enclosing team, pack
-                    // per-mt a_local[k_steps][6][16] (<= 6 KiB) locally to remain race-free.
-                    const bool use_shared_a_pack = !omp_in_parallel();
-                    thread_local std::vector<float> shared_a_pack;
+                    const int max_chunk_m_tiles = (std::min(M, kMaxMChunk) + kMTile - 1) / kMTile;
+                    const std::size_t a_lg_stride = static_cast<std::size_t>(k_steps) * kMTile * 16u + 16u;
+                    const std::size_t a_mt_floats = 16u * a_lg_stride;
 
-                    for (int m_chunk0 = 0; m_chunk0 < M; m_chunk0 += kMaxMChunk)
+                    auto prefill_2d_work = [&]()
                     {
-                        const int chunk_m = std::min(kMaxMChunk, M - m_chunk0);
-                        const int chunk_m_tiles = (chunk_m + kMTile - 1) / kMTile;
-                        const std::size_t a_lg_stride = static_cast<std::size_t>(k_steps) * kMTile * 16u + 16u;
-                        const std::size_t a_mt_floats = 16u * a_lg_stride;
                         float *a_pack_base = nullptr;
-                        if (use_shared_a_pack)
+#pragma omp single copyprivate(a_pack_base)
                         {
-                            const std::size_t need_a = static_cast<std::size_t>(chunk_m_tiles) * a_mt_floats + 16u;
+                            thread_local std::vector<float> shared_a_pack;
+                            const std::size_t need_a = static_cast<std::size_t>(max_chunk_m_tiles) * a_mt_floats + 16u;
                             if (shared_a_pack.size() < need_a)
                                 shared_a_pack.resize(need_a);
                             a_pack_base = reinterpret_cast<float *>(
                                 (reinterpret_cast<std::uintptr_t>(shared_a_pack.data()) + 63u) & ~std::uintptr_t(63u));
                         }
 
-                        const int target_tasks = workers * 3;
-                        const int m_bands = (n_tiles >= target_tasks)
-                            ? 1
-                            : std::clamp((target_tasks + n_tiles - 1) / n_tiles, 1, std::max(1, chunk_m_tiles));
-                        const int total_band_tasks = n_tiles * m_bands;
-                        const int base_mt = chunk_m_tiles / m_bands;
-                        const int rem_mt = chunk_m_tiles % m_bands;
+                        thread_local std::vector<float> b_pack_vec;
+                        const std::size_t b_lg_stride = static_cast<std::size_t>(k_steps) * kNTile * 16u + 16u;
+                        const std::size_t need_b = 16u * b_lg_stride + 16u;
+                        if (b_pack_vec.size() < need_b)
+                            b_pack_vec.resize(need_b);
+                        float *const b_pack = reinterpret_cast<float *>(
+                            (reinterpret_cast<std::uintptr_t>(b_pack_vec.data()) + 63u) & ~std::uintptr_t(63u));
 
-                        auto prefill_2d_work = [&]()
+                        // 4 fold levels x 4 col-blocks x 25 padded slots (24 live 6x4 vectors + 1 pad) = 25 KiB < 32 KiB L1d.
+                        alignas(64) float fold_stack[4][4][25][16];
+
+                        for (int m_chunk0 = 0; m_chunk0 < M; m_chunk0 += kMaxMChunk)
                         {
-                            if (use_shared_a_pack)
-                            {
+                            const int chunk_m = std::min(kMaxMChunk, M - m_chunk0);
+                            const int chunk_m_tiles = (chunk_m + kMTile - 1) / kMTile;
+
 #pragma omp for schedule(static)
-                                for (int mt = 0; mt < chunk_m_tiles; ++mt)
+                            for (int mt = 0; mt < chunk_m_tiles; ++mt)
+                            {
+                                float *const dst_mt = a_pack_base + static_cast<std::size_t>(mt) * a_mt_floats;
+                                const int r0 = m_chunk0 + mt * kMTile;
+                                const float *row_ptrs[kMTile];
+                                for (int r = 0; r < kMTile; ++r)
+                                    row_ptrs[r] = A + static_cast<std::size_t>(std::min(r0 + r, M - 1)) * k_stride;
+                                // Loop lg outer for 100% sequential 64-byte stores (zero 16-way L1d scatter).
+                                for (int lg = 0; lg < 16; ++lg)
                                 {
-                                    float *const dst_mt = a_pack_base + static_cast<std::size_t>(mt) * a_mt_floats;
-                                    const int r0 = m_chunk0 + mt * kMTile;
-                                    const float *row_ptrs[kMTile];
-                                    for (int r = 0; r < kMTile; ++r)
-                                        row_ptrs[r] = A + static_cast<std::size_t>(std::min(r0 + r, M - 1)) * k_stride;
-                                    // Loop lg outer for 100% sequential 64-byte stores (zero 16-way L1d scatter).
-                                    for (int lg = 0; lg < 16; ++lg)
+                                    const std::size_t lane_off = static_cast<std::size_t>(lg) * 16u;
+                                    float *const dst_lg = dst_mt + static_cast<std::size_t>(lg) * a_lg_stride;
+                                    for (int step = 0; step < k_steps; ++step)
                                     {
-                                        const std::size_t lane_off = static_cast<std::size_t>(lg) * 16u;
-                                        float *const dst_lg = dst_mt + static_cast<std::size_t>(lg) * a_lg_stride;
-                                        for (int step = 0; step < k_steps; ++step)
+                                        const std::size_t k_off = static_cast<std::size_t>(step) * kLanes + lane_off;
+                                        float *const dst_step = dst_lg + static_cast<std::size_t>(step) * (kMTile * 16u);
+                                        for (int r = 0; r < kMTile; ++r)
                                         {
-                                            const std::size_t k_off = static_cast<std::size_t>(step) * kLanes + lane_off;
-                                            float *const dst_step = dst_lg + static_cast<std::size_t>(step) * (kMTile * 16u);
-                                            for (int r = 0; r < kMTile; ++r)
+                                            __m512 v = _mm512_loadu_ps(row_ptrs[r] + k_off);
+                                            if constexpr (HalfRNE)
                                             {
-                                                __m512 v = _mm512_loadu_ps(row_ptrs[r] + k_off);
-                                                if constexpr (HalfRNE)
-                                                {
-                                                    v = _mm512_cvtph_ps(
-                                                        _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                                                }
-                                                _mm512_store_ps(dst_step + static_cast<std::size_t>(r) * 16u, v);
+                                                v = _mm512_cvtph_ps(
+                                                    _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                                             }
+                                            _mm512_store_ps(dst_step + static_cast<std::size_t>(r) * 16u, v);
                                         }
                                     }
                                 }
-                                // Implicit barrier publishes a_pack_base across all workers.
                             }
+                            // Implicit barrier publishes a_pack_base across all workers.
 
-                            thread_local std::vector<float> b_pack_vec;
-                            const std::size_t b_lg_stride = static_cast<std::size_t>(k_steps) * kNTile * 16u + 16u;
-                            const std::size_t need_b = 16u * b_lg_stride + 16u;
-                            if (b_pack_vec.size() < need_b)
-                                b_pack_vec.resize(need_b);
-                            float *const b_pack = reinterpret_cast<float *>(
-                                (reinterpret_cast<std::uintptr_t>(b_pack_vec.data()) + 63u) & ~std::uintptr_t(63u));
-
-                            // 4 fold levels x 4 col-blocks x 25 padded slots (24 live 6x4 vectors + 1 pad) = 25 KiB < 32 KiB L1d.
-                            alignas(64) float fold_stack[4][4][25][16];
-                            alignas(64) float a_local[kMaxKSteps][kMTile][16];
+                            const int target_tasks = workers * 3;
+                            const int m_bands = (n_tiles >= target_tasks)
+                                ? 1
+                                : std::clamp((target_tasks + n_tiles - 1) / n_tiles, 1, std::max(1, chunk_m_tiles));
+                            const int total_band_tasks = n_tiles * m_bands;
+                            const int base_mt = chunk_m_tiles / m_bands;
+                            const int rem_mt = chunk_m_tiles % m_bands;
 
 #pragma omp for schedule(static)
                             for (int task = 0; task < total_band_tasks; ++task)
@@ -3246,40 +3622,12 @@ namespace llaminar2
                                 {
                                     const int row0 = m_chunk0 + mt * kMTile;
                                     const int live_r = std::min(kMTile, M - row0);
-                                    const float *const a_mt = use_shared_a_pack
-                                        ? (a_pack_base + static_cast<std::size_t>(mt) * a_mt_floats)
-                                        : nullptr;
+                                    const float *const a_mt = a_pack_base + static_cast<std::size_t>(mt) * a_mt_floats;
 
                                     for (int step_idx = 0; step_idx < 16; ++step_idx)
                                     {
                                         const int lg = kTreeOrder16[step_idx];
-                                        const float *a_lg = nullptr;
-                                        if (use_shared_a_pack)
-                                        {
-                                            a_lg = a_mt + static_cast<std::size_t>(lg) * a_lg_stride;
-                                        }
-                                        else
-                                        {
-                                            const std::size_t lane_off = static_cast<std::size_t>(lg) * 16u;
-                                            for (int r = 0; r < kMTile; ++r)
-                                            {
-                                                const int src_row = std::min(row0 + r, M - 1);
-                                                const float *const ar =
-                                                    A + static_cast<std::size_t>(src_row) * k_stride + lane_off;
-                                                for (int step = 0; step < k_steps; ++step)
-                                                {
-                                                    __m512 v = _mm512_loadu_ps(ar + static_cast<std::size_t>(step) * kLanes);
-                                                    if constexpr (HalfRNE)
-                                                    {
-                                                        v = _mm512_cvtph_ps(
-                                                            _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                                                    }
-                                                    _mm512_store_ps(a_local[step][r], v);
-                                                }
-                                            }
-                                            a_lg = &a_local[0][0][0];
-                                        }
-
+                                        const float *const a_lg = a_mt + static_cast<std::size_t>(lg) * a_lg_stride;
                                         const float *const b_lg = b_pack + static_cast<std::size_t>(lg) * b_lg_stride;
                                         const int fl = __builtin_ctz(~static_cast<unsigned>(step_idx));
 
@@ -3403,9 +3751,9 @@ namespace llaminar2
                                     }
                                 }
                             }
-                        };
-                        OMP_WORKSHARE_REGION(prefill_2d_work);
-                    }
+                        }
+                    };
+                    OMP_WORKSHARE_REGION(prefill_2d_work);
 
                     // Tail columns (N % 16 != 0) across all M rows.
                     if (full_n < N)
@@ -3786,7 +4134,7 @@ namespace llaminar2
          * bit-for-bit identical to @ref run_gpu_aligned_expert_fp32_matmul while eliminating
          * per-column activation conversion overhead and OpenMP barrier overhead.
          */
-        template <TensorType WeightType>
+        template <TensorType WeightType, bool HalfRNE = false>
         inline float dot_gpu_aligned_expert_one_row(
             const float *a_fp32,
             const void *weights,
@@ -3801,10 +4149,10 @@ namespace llaminar2
                 if (k >= floating_expert_numerical_contract::kReductionLanes &&
                     (k % floating_expert_numerical_contract::kReductionLanes) == 0)
                 {
-                    return bf16_avx512::dot1x1Exact256LaneSequentialAVX512<WeightType, false, false>(
+                    return bf16_avx512::dot1x1Exact256LaneSequentialAVX512<WeightType, HalfRNE, false>(
                         a_fp32, weights, weight_row, k, false);
                 }
-                dot_gpu_aligned_expert_rows_avx512<WeightType, 1, false, false>(
+                dot_gpu_aligned_expert_rows_avx512<WeightType, 1, HalfRNE, false>(
                     a_fp32, weights, weight_row, k, &out);
                 return out;
             }
@@ -3812,7 +4160,7 @@ namespace llaminar2
 #if defined(__AVX2__)
             if (isa >= ISALevel::AVX2)
             {
-                dot_gpu_aligned_expert_rows_avx2<WeightType, 1, false, false>(
+                dot_gpu_aligned_expert_rows_avx2<WeightType, 1, HalfRNE, false>(
                     a_fp32, weights, weight_row, k, &out);
                 return out;
             }
@@ -3821,7 +4169,12 @@ namespace llaminar2
             std::array<float, 1> reduced{};
             floating_expert_numerical_contract::dotRows<1>(
                 1, k,
-                [&](int, int idx) { return a_fp32[idx]; },
+                [&](int, int idx) {
+                    if constexpr (HalfRNE)
+                        return roundFloatingOperandHalfRNE(a_fp32[idx]);
+                    else
+                        return a_fp32[idx];
+                },
                 [&](int idx) {
                     return load_gpu_aligned_expert_weight_scalar<WeightType>(
                         weights, weight_row + static_cast<std::size_t>(idx));
@@ -3846,6 +4199,53 @@ namespace llaminar2
         inline bool fp32MatmulUsesSkinnyPrimitive(int M, int N, bool transpose_B) noexcept
         {
             return transpose_B ? (M == 1 || N <= 64) : (M <= 64 && N <= 64);
+        }
+
+        /**
+         * @brief Execute a row-independent oneDNN primitive safely inside a retained OpenMP team.
+         *
+         * Outside an OpenMP parallel region, executes `[0, M)` directly so oneDNN uses its
+         * own thread team. Inside a retained OpenMP team (`inLexicalWorkshare()`), partitions
+         * disjoint row ranges `[r0, r1)` across the active team threads via each thread's
+         * `thread_local` oneDNN engine/stream when `M >= nt` and nested OpenMP is inactive
+         * (zero extra forks, full multi-core throughput), or serializes onto one thread via
+         * `#pragma omp single copyprivate` otherwise. Always finishes on a full team barrier
+         * so subsequent stages in the retained wave observe every written output element.
+         */
+        template <typename SliceFn>
+        inline bool run_onednn_retained_team_rows(int M, SliceFn &&slice_fn)
+        {
+            if (!::llaminar::v2::inLexicalWorkshare())
+                return slice_fn(0, M);
+
+            const int nt = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            if (nt <= 1 || M < nt ||
+                (omp_get_max_active_levels() > 1 &&
+                 omp_get_active_level() < omp_get_max_active_levels()))
+            {
+                bool ok = true;
+#pragma omp single copyprivate(ok)
+                {
+                    ok = (M > 0) ? slice_fn(0, M) : true;
+                }
+                return ok;
+            }
+
+            std::atomic<bool> team_ok_storage{true};
+            std::atomic<bool> *team_ok = nullptr;
+#pragma omp single copyprivate(team_ok)
+            {
+                team_ok = &team_ok_storage;
+            }
+            const int r0 = (M * tid) / nt;
+            const int r1 = (M * (tid + 1)) / nt;
+            if (!slice_fn(r0, r1 - r0))
+                team_ok->store(false, std::memory_order_relaxed);
+#pragma omp barrier
+            const bool ok = team_ok->load(std::memory_order_acquire);
+#pragma omp barrier
+            return ok;
         }
 
         /**
@@ -3882,7 +4282,7 @@ namespace llaminar2
                 LOG_ERROR("OneDNN FP32 matmul received null pointer: "
                           << "A=" << static_cast<const void *>(A)
                           << " B=" << static_cast<const void *>(B)
-                          << " C=" << static_cast<void *>(C)
+                          << " C=" << static_cast<const void *>(C)
                           << " M=" << M << " N=" << N << " K=" << K);
                 return false;
             }
@@ -3896,116 +4296,121 @@ namespace llaminar2
              * from a historical `M<=4` size range would conflate execution mode
              * with shape and break as soon as speculative depth grows.
              */
-            if (fp32MatmulUsesSkinnyPrimitive(M, N, transpose_B))
+            if (fp32MatmulUsesSkinnyPrimitive(M, N, transpose_B) ||
+                usesFixedTreeSkinnyFP32(N, K, transpose_B))
                 return run_fp32_skinny_matmul(A, B, C, M, N, K, transpose_B, alpha, beta, bias);
 
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                using tag = dnnl::memory::format_tag;
+                const float *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(K);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(N);
 
-            try
-            {
-                struct CachedFP32MatmulEntry
+                try
                 {
-                    int m = 0, n = 0, k = 0;
-                    bool transpose_b = false;
-                    bool has_bias = false;
-                    uint32_t alpha_bits = 0, beta_bits = 0;
-                    bool valid = false;
-                    dnnl::memory::desc src_md;
-                    dnnl::memory::desc weight_md;
-                    dnnl::memory::desc bias_md;
-                    dnnl::memory::desc dst_md;
-                    dnnl::matmul prim;
-                };
-                constexpr int kCacheSlots = 16;
-                static thread_local std::array<CachedFP32MatmulEntry, kCacheSlots> prim_cache{};
-                static thread_local int prim_cache_next = 0;
-
-                uint32_t alpha_bits = 0, beta_bits = 0;
-                std::memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
-                std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
-                const bool has_bias = (bias != nullptr);
-
-                CachedFP32MatmulEntry *entry = nullptr;
-                for (auto &slot : prim_cache)
-                {
-                    if (slot.valid && slot.m == M && slot.n == N && slot.k == K &&
-                        slot.transpose_b == transpose_B && slot.has_bias == has_bias &&
-                        slot.alpha_bits == alpha_bits && slot.beta_bits == beta_bits)
+                    struct CachedFP32MatmulEntry
                     {
-                        entry = &slot;
-                        break;
-                    }
-                }
-                if (!entry)
-                {
-                    entry = &prim_cache[static_cast<size_t>(prim_cache_next % kCacheSlots)];
-                    prim_cache_next = (prim_cache_next + 1) % kCacheSlots;
-                    dnnl::memory::dims src_dims = {M, K};
-                    dnnl::memory::dims weight_dims = {K, N};
-                    dnnl::memory::dims dst_dims = {M, N};
+                        int m = 0, n = 0, k = 0;
+                        bool transpose_b = false;
+                        bool has_bias = false;
+                        uint32_t alpha_bits = 0, beta_bits = 0;
+                        bool valid = false;
+                        dnnl::memory::desc src_md;
+                        dnnl::memory::desc weight_md;
+                        dnnl::memory::desc bias_md;
+                        dnnl::memory::desc dst_md;
+                        dnnl::matmul prim;
+                    };
+                    constexpr int kCacheSlots = 16;
+                    static thread_local std::array<CachedFP32MatmulEntry, kCacheSlots> prim_cache{};
+                    static thread_local int prim_cache_next = 0;
 
-                    entry->src_md = dnnl::memory::desc(src_dims, dt::f32, tag::ab);
-                    entry->weight_md = dnnl::memory::desc(weight_dims, dt::f32, transpose_B ? tag::ba : tag::ab);
-                    entry->dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+                    uint32_t alpha_bits = 0, beta_bits = 0;
+                    std::memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
+                    std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
+                    const bool has_bias = (bias != nullptr);
+
+                    CachedFP32MatmulEntry *entry = nullptr;
+                    for (auto &slot : prim_cache)
+                    {
+                        if (slot.valid && slot.m == local_m && slot.n == N && slot.k == K &&
+                            slot.transpose_b == transpose_B && slot.has_bias == has_bias &&
+                            slot.alpha_bits == alpha_bits && slot.beta_bits == beta_bits)
+                        {
+                            entry = &slot;
+                            break;
+                        }
+                    }
+                    if (!entry)
+                    {
+                        entry = &prim_cache[static_cast<size_t>(prim_cache_next % kCacheSlots)];
+                        prim_cache_next = (prim_cache_next + 1) % kCacheSlots;
+                        dnnl::memory::dims src_dims = {local_m, K};
+                        dnnl::memory::dims weight_dims = {K, N};
+                        dnnl::memory::dims dst_dims = {local_m, N};
+
+                        entry->src_md = dnnl::memory::desc(src_dims, dt::f32, tag::ab);
+                        entry->weight_md = dnnl::memory::desc(weight_dims, dt::f32, transpose_B ? tag::ba : tag::ab);
+                        entry->dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+                        if (has_bias)
+                        {
+                            dnnl::memory::dims bias_dims = {1, N};
+                            entry->bias_md = dnnl::memory::desc(bias_dims, dt::f32, tag::ab);
+                        }
+
+                        dnnl::primitive_attr attr;
+                        dnnl::post_ops ops;
+                        if (alpha != 1.0f)
+                            ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                        if (beta != 0.0f)
+                            ops.append_sum(beta);
+                        attr.set_post_ops(ops);
+
+                        dnnl::matmul::primitive_desc matmul_pd = has_bias
+                            ? dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->bias_md, entry->dst_md, attr)
+                            : dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->dst_md, attr);
+                        entry->prim = dnnl::matmul(matmul_pd);
+                        entry->m = local_m;
+                        entry->n = N;
+                        entry->k = K;
+                        entry->transpose_b = transpose_B;
+                        entry->has_bias = has_bias;
+                        entry->alpha_bits = alpha_bits;
+                        entry->beta_bits = beta_bits;
+                        entry->valid = true;
+                    }
+
+                    dnnl::memory src_mem(entry->src_md, onednn_engine(), const_cast<float *>(A_slice));
+                    dnnl::memory weight_mem(entry->weight_md, onednn_engine(), const_cast<float *>(B));
+                    dnnl::memory dst_mem(entry->dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.reserve(has_bias ? 4u : 3u);
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
                     if (has_bias)
                     {
-                        dnnl::memory::dims bias_dims = {1, N};
-                        entry->bias_md = dnnl::memory::desc(bias_dims, dt::f32, tag::ab);
+                        dnnl::memory bias_mem(entry->bias_md, onednn_engine(), const_cast<float *>(bias));
+                        args.insert({DNNL_ARG_BIAS, bias_mem});
                     }
 
-                    dnnl::primitive_attr attr;
-                    dnnl::post_ops ops;
-                    if (alpha != 1.0f)
-                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                    if (beta != 0.0f)
-                        ops.append_sum(beta);
-                    attr.set_post_ops(ops);
-
-                    dnnl::matmul::primitive_desc matmul_pd = has_bias
-                        ? dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->bias_md, entry->dst_md, attr)
-                        : dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->dst_md, attr);
-                    entry->prim = dnnl::matmul(matmul_pd);
-                    entry->m = M;
-                    entry->n = N;
-                    entry->k = K;
-                    entry->transpose_b = transpose_B;
-                    entry->has_bias = has_bias;
-                    entry->alpha_bits = alpha_bits;
-                    entry->beta_bits = beta_bits;
-                    entry->valid = true;
+                    entry->prim.execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-
-                dnnl::memory src_mem(entry->src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(entry->weight_md, onednn_engine(), const_cast<float *>(B));
-                dnnl::memory dst_mem(entry->dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.reserve(has_bias ? 4u : 3u);
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-                if (has_bias)
+                catch (const dnnl::error &e)
                 {
-                    dnnl::memory bias_mem(entry->bias_md, onednn_engine(), const_cast<float *>(bias));
-                    args.insert({DNNL_ARG_BIAS, bias_mem});
+                    LOG_ERROR("OneDNN FP32 matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR("OneDNN FP32 matmul failed: " << e.what());
+                    return false;
                 }
 
-                entry->prim.execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN FP32 matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-            catch (const std::exception &e)
-            {
-                LOG_ERROR("OneDNN FP32 matmul failed: " << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4040,54 +4445,58 @@ namespace llaminar2
                 return run_bf16_skinny_matmul(A, B, C, M, N, K, transpose_B, alpha, beta);
             }
 
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                using tag = dnnl::memory::format_tag;
+                const uint16_t *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(K);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(N);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims weight_dims = {K, N};
-                dnnl::memory::dims dst_dims = {M, N};
-
-                auto src_md = dnnl::memory::desc(src_dims, dt::bf16, tag::ab);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, transpose_B ? tag::ba : tag::ab);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
-                if (alpha != 1.0f)
+                try
                 {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims weight_dims = {K, N};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::bf16, tag::ab);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, transpose_B ? tag::ba : tag::ab);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                if (beta != 0.0f)
+                catch (const dnnl::error &e)
                 {
-                    ops.append_sum(beta);
+                    LOG_ERROR("OneDNN BF16 matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
-                attr.set_post_ops(ops);
 
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN BF16 matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4122,55 +4531,59 @@ namespace llaminar2
                 return run_fp16_skinny_matmul(A, B, C, M, N, K, transpose_B, alpha, beta);
             }
 
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                using tag = dnnl::memory::format_tag;
+                const uint16_t *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(K);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(N);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims weight_dims = {K, N};
-                dnnl::memory::dims dst_dims = {M, N};
-
-                auto src_md = dnnl::memory::desc(src_dims, dt::f16, tag::ab);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, transpose_B ? tag::ba : tag::ab);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
-                if (alpha != 1.0f)
+                try
                 {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims weight_dims = {K, N};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f16, tag::ab);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, transpose_B ? tag::ba : tag::ab);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                if (beta != 0.0f)
+                catch (const dnnl::error &e)
                 {
-                    ops.append_sum(beta);
+                    LOG_WARN("OneDNN FP16 matmul failed (likely unsupported hardware): status=" << e.status
+                                                                                                << " message=" << e.what());
+                    return false;
                 }
-                attr.set_post_ops(ops);
 
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_WARN("OneDNN FP16 matmul failed (likely unsupported hardware): status=" << e.status
-                                                                                            << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         // ========== Strided OneDNN GEMM Primitives ==========
@@ -4211,88 +4624,91 @@ namespace llaminar2
             const KernelType profile_type = (M == 1) ? KernelType::GEMV_FP32 : KernelType::GEMM_FP32;
             KERNEL_PROFILE_SCOPE(profile_type);
 
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const float *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                // Memory dimensions (logical shape)
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-
-                // Strides for row-major layout: {stride_between_rows, stride_between_cols}
-                // For row-major: stride_between_cols = 1, stride_between_rows = lda
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                // Weight dimensions and strides depend on transpose_B
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    // B is stored as [N, K] (each row is a K-vector)
-                    // We want to compute A @ B^T, so logical weight shape is [K, N]
-                    weight_dims = {K, N};
-                    // B^T: to get element at logical [k, n], we access B[n, k] = B[n * ldb + k]
-                    // OneDNN strides for transposed: {1, ldb} means:
-                    //   - stride along K (first dim) = 1
-                    //   - stride along N (second dim) = ldb
-                    weight_strides = {1, ldb};
+                    // Memory dimensions (logical shape)
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+
+                    // Strides for row-major layout: {stride_between_rows, stride_between_cols}
+                    // For row-major: stride_between_cols = 1, stride_between_rows = lda
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    // Weight dimensions and strides depend on transpose_B
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        // B is stored as [N, K] (each row is a K-vector)
+                        // We want to compute A @ B^T, so logical weight shape is [K, N]
+                        weight_dims = {K, N};
+                        // B^T: to get element at logical [k, n], we access B[n, k] = B[n * ldb + k]
+                        // OneDNN strides for transposed: {1, ldb} means:
+                        //   - stride along K (first dim) = 1
+                        //   - stride along N (second dim) = ldb
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        // B is stored as [K, N], logical shape is [K, N]
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::f32, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
+                    // This is more robust than set_scales_mask for simple scalar multiplication
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<float *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    // B is stored as [K, N], logical shape is [K, N]
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_ERROR("OneDNN FP32 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
-
-                auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f32, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
-                // This is more robust than set_scales_mask for simple scalar multiplication
-                if (alpha != 1.0f)
+                catch (const std::exception &e)
                 {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    LOG_ERROR("OneDNN FP32 strided matmul failed: " << e.what());
+                    return false;
                 }
 
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<float *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN FP32 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-            catch (const std::exception &e)
-            {
-                LOG_ERROR("OneDNN FP32 strided matmul failed: " << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4311,69 +4727,72 @@ namespace llaminar2
                                                    float alpha = 1.0f,
                                                    float beta = 0.0f)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const uint16_t *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {1, ldb};
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::bf16, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_ERROR("OneDNN BF16 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
 
-                auto src_md = dnnl::memory::desc(src_dims, dt::bf16, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN BF16 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4392,69 +4811,72 @@ namespace llaminar2
                                                    float alpha = 1.0f,
                                                    float beta = 0.0f)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const uint16_t *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {1, ldb};
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f16, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_WARN("OneDNN FP16 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
 
-                auto src_md = dnnl::memory::desc(src_dims, dt::f16, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<uint16_t *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_WARN("OneDNN FP16 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4475,70 +4897,73 @@ namespace llaminar2
                                                         float alpha = 1.0f,
                                                         float beta = 0.0f)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const float *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {1, ldb};
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    // Mixed precision: FP32 source, BF16 weights, FP32 output
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_WARN("OneDNN FP32×BF16 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
 
-                // Mixed precision: FP32 source, BF16 weights, FP32 output
-                auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::bf16, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_WARN("OneDNN FP32×BF16 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4559,70 +4984,73 @@ namespace llaminar2
                                                         float alpha = 1.0f,
                                                         float beta = 0.0f)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            return run_onednn_retained_team_rows(M, [&](int row_begin, int local_m) -> bool {
+                using dt = dnnl::memory::data_type;
+                const float *A_slice = A + static_cast<size_t>(row_begin) * static_cast<size_t>(lda);
+                float *C_slice = C + static_cast<size_t>(row_begin) * static_cast<size_t>(ldc);
 
-            try
-            {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims dst_dims = {M, N};
-                dnnl::memory::dims src_strides = {lda, 1};
-                dnnl::memory::dims dst_strides = {ldc, 1};
-
-                dnnl::memory::dims weight_dims;
-                dnnl::memory::dims weight_strides;
-
-                if (transpose_B)
+                try
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {1, ldb};
+                    dnnl::memory::dims src_dims = {local_m, K};
+                    dnnl::memory::dims dst_dims = {local_m, N};
+                    dnnl::memory::dims src_strides = {lda, 1};
+                    dnnl::memory::dims dst_strides = {ldc, 1};
+
+                    dnnl::memory::dims weight_dims;
+                    dnnl::memory::dims weight_strides;
+
+                    if (transpose_B)
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {1, ldb};
+                    }
+                    else
+                    {
+                        weight_dims = {K, N};
+                        weight_strides = {ldb, 1};
+                    }
+
+                    // Mixed precision: FP32 source, FP16 weights, FP32 output
+                    auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
+                    auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, weight_strides);
+                    auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+
+                    // Use eltwise linear for alpha scaling
+                    if (alpha != 1.0f)
+                    {
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    }
+                    if (beta != 0.0f)
+                    {
+                        ops.append_sum(beta);
+                    }
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
+
+                    dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A_slice));
+                    dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
+                    dnnl::memory dst_mem(dst_md, onednn_engine(), C_slice);
+
+                    std::unordered_map<int, dnnl::memory> args;
+                    args.insert({DNNL_ARG_SRC, src_mem});
+                    args.insert({DNNL_ARG_WEIGHTS, weight_mem});
+                    args.insert({DNNL_ARG_DST, dst_mem});
+
+                    dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                    onednn_stream().wait();
                 }
-                else
+                catch (const dnnl::error &e)
                 {
-                    weight_dims = {K, N};
-                    weight_strides = {ldb, 1};
+                    LOG_WARN("OneDNN FP32×FP16 strided matmul failed: status=" << e.status << " message=" << e.what());
+                    return false;
                 }
 
-                // Mixed precision: FP32 source, FP16 weights, FP32 output
-                auto src_md = dnnl::memory::desc(src_dims, dt::f32, src_strides);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f16, weight_strides);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, dst_strides);
-
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                dnnl::matmul::primitive_desc matmul_pd(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<uint16_t *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
-
-                std::unordered_map<int, dnnl::memory> args;
-                args.insert({DNNL_ARG_SRC, src_mem});
-                args.insert({DNNL_ARG_WEIGHTS, weight_mem});
-                args.insert({DNNL_ARG_DST, dst_mem});
-
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_WARN("OneDNN FP32×FP16 strided matmul failed: status=" << e.status << " message=" << e.what());
-                return false;
-            }
-
-            return true;
+                return true;
+            });
         }
 
         /**
@@ -4633,44 +5061,48 @@ namespace llaminar2
          */
         inline void run_onednn_softmax(float *data, int rows, int cols, int stride)
         {
-            using dt = dnnl::memory::data_type;
-            using tag = dnnl::memory::format_tag;
+            (void)run_onednn_retained_team_rows(rows, [&](int row_begin, int local_rows) -> bool {
+                using dt = dnnl::memory::data_type;
+                float *data_slice = data + static_cast<size_t>(row_begin) * static_cast<size_t>(stride);
 
-            try
-            {
-                // Logical dimensions: {rows, cols}
-                dnnl::memory::dims dims = {rows, cols};
+                try
+                {
+                    // Logical dimensions: {local_rows, cols}
+                    dnnl::memory::dims dims = {local_rows, cols};
 
-                // Strides: {stride, 1}
-                // OneDNN expects strides to match the memory layout
-                dnnl::memory::dims strides = {stride, 1};
+                    // Strides: {stride, 1}
+                    // OneDNN expects strides to match the memory layout
+                    dnnl::memory::dims strides = {stride, 1};
 
-                auto md = dnnl::memory::desc(dims, dt::f32, strides);
+                    auto md = dnnl::memory::desc(dims, dt::f32, strides);
 
-                // Create memory object wrapping the data
-                dnnl::memory mem(md, onednn_engine(), data);
+                    // Create memory object wrapping the data
+                    dnnl::memory mem(md, onednn_engine(), data_slice);
 
-                // Softmax primitive descriptor
-                // axis = 1 (columns)
-                auto softmax_pd = dnnl::softmax_forward::primitive_desc(
-                    onednn_engine(),
-                    dnnl::prop_kind::forward_inference,
-                    dnnl::algorithm::softmax_accurate,
-                    md,
-                    md,
-                    1);
+                    // Softmax primitive descriptor
+                    // axis = 1 (columns)
+                    auto softmax_pd = dnnl::softmax_forward::primitive_desc(
+                        onednn_engine(),
+                        dnnl::prop_kind::forward_inference,
+                        dnnl::algorithm::softmax_accurate,
+                        md,
+                        md,
+                        1);
 
-                // Execute
-                dnnl::softmax_forward(softmax_pd).execute(onednn_stream(), {
-                                                                               {DNNL_ARG_SRC, mem}, {DNNL_ARG_DST, mem} // In-place
-                                                                           });
+                    // Execute
+                    dnnl::softmax_forward(softmax_pd).execute(onednn_stream(), {
+                                                                                   {DNNL_ARG_SRC, mem}, {DNNL_ARG_DST, mem} // In-place
+                                                                               });
 
-                onednn_stream().wait();
-            }
-            catch (const dnnl::error &e)
-            {
-                LOG_ERROR("OneDNN softmax failed: status=" << e.status << " message=" << e.what());
-            }
+                    onednn_stream().wait();
+                }
+                catch (const dnnl::error &e)
+                {
+                    LOG_ERROR("OneDNN softmax failed: status=" << e.status << " message=" << e.what());
+                    return false;
+                }
+                return true;
+            });
         }
 
         // ========== Floating-Point GEMM Kernel ==========
@@ -5710,7 +6142,7 @@ namespace llaminar2
                      * this pure value independently, so reuse changes cost but
                      * not the published arithmetic program.
                      */
-                    if (m > 1 && input_elements >= 4096u)
+                    if (::llaminar::v2::inLexicalWorkshare() || (m > 1 && input_elements >= 4096u))
                     {
                         float *const sw_dst = swiglu_scratch.data();
                         auto sw_work = [=]()
@@ -5766,7 +6198,7 @@ namespace llaminar2
                     }
                 }
 #endif
-                if (m == 1)
+                if (m == 1 && !::llaminar::v2::inLexicalWorkshare())
                 {
                     primitives::compute_swiglu_serial(
                         gate_data,

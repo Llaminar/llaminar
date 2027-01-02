@@ -5,6 +5,7 @@
 #include "DeviceGraphCaptureControllerInternal.h"
 #include <chrono>
 #include "utils/DebugEnv.h"
+#include "utils/LlaminarPaths.h"
 #include "utils/Logger.h"
 
 namespace llaminar2
@@ -2228,7 +2229,9 @@ namespace llaminar2
             }
         }
 
-        FILE *f = fopen("/tmp/graph_phase3.log", "a");
+        const std::string log_path = paths::defaultGraphCaptureLogPath();
+        paths::ensureParentDirectoryExists(log_path);
+        FILE *f = fopen(log_path.c_str(), "a");
         float seg_max_diff = 0;
 
         for (size_t s = 0; s < segment.stage_names.size(); s++)

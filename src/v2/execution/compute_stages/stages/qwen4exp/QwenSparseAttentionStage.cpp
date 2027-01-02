@@ -21,6 +21,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <omp.h>
 #include "utils/PerfStatsCollector.h"
 #include "utils/Logger.h"
 #include "snapshots/Qwen4ExpSnapshotGeometry.h"
@@ -415,7 +416,7 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 pointer<qwen4exp::QwenSparseTransactionPrior>(a.output.storage,Access::Output),
                 pointer<qwen4exp::QwenSparsePriorTraffic>(a.traffic,Access::Output),
                 params_.rowCapacity,params_.tokenCapacity,a.terminalCounters ? a.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{}},stream);
-            if(device().is_cpu()) {
+            if(device().is_cpu() && omp_get_thread_num() == 0) {
                 const auto* actual=pointer<const qwen4exp::QwenSparsePriorTraffic>(a.traffic,Access::Input);
                 observeHost({actual->metadata_bytes,actual->payload_bytes,0,0},device());
             }
@@ -448,8 +449,8 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .observations=a.observations ? pointer<qwen4exp::QwenSparseAttentionObservation>(*a.observations,Access::Output) : nullptr,
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.query_heads=a.queryHeads,.kv_heads=a.kvHeads,
                 .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.gqa_group_size=a.gqaGroupSize,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation,
-                .terminal_row_only=a.terminalRowOnly},stream);
-            if (device().is_cpu())
+                .terminal_row_only=a.terminalRowOnly,.cpu_tiled_prefill=a.cpuTiledPrefill},stream);
+            if (device().is_cpu() && omp_get_thread_num() == 0)
                 publishAttentionProgram("qsa", "attention_program_executions", "execute");
         },
         [&](const RetainCandidates &a) {
@@ -662,6 +663,7 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
         mix(static_cast<uint64_t>(attention->keyRotarySource));
         mix(reinterpret_cast<std::uintptr_t>(attention->kvRotation));
         mix(static_cast<uint64_t>(attention->terminalRowOnly));
+        if(attention->cpuTiledPrefill)mix(1ULL);
         for(const auto& weight:weights_){mix(reinterpret_cast<std::uintptr_t>(weight.tensor));mix(weight.elements);}
     }
     if(retained) {

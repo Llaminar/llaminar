@@ -31,7 +31,7 @@ namespace llaminar2 {
  */
 inline bool isObservedFixedNativePipeline(const OrchestrationConfig& config) {
     if (!config.execution_rank_selection || config.mpi_procs <= 1 ||
-        config.pp_stage_definitions.empty() || !config.ngram_table_policy.isFixedHeadSharded())
+        config.pp_stage_definitions.empty() || !config.ngram_table_policy.isGPUFixedHeadSharded())
         return false;
     if (config.planning_mode != OrchestrationPlanningMode::Apply || !config.hostfile.empty() ||
         config.execution_rank_selection->size() != 1 || config.pp_stage_definitions.size() < 2 ||

@@ -1121,8 +1121,12 @@ namespace llaminar2
          * invocation, and focused regression tests compare those rows against a
          * diagnostic serial oracle outside production execution.
          */
-        IMoEKernel *kernel = ensureMoEKernel();
-        cached_routing_ = MoERoutingResult{};
+        IMoEKernel *kernel = ::llaminar::v2::inLexicalWorkshare() && moe_kernel_
+                                 ? moe_kernel_
+                                 : ensureMoEKernel();
+        OMP_SINGLE([&]() {
+            cached_routing_ = MoERoutingResult{};
+        });
         if (!kernel->routeWithTensors(
                 full_input,
                 params_.gate_weights,
@@ -1135,8 +1139,10 @@ namespace llaminar2
                 full_output_weights,
                 cached_routing_))
         {
-            LOG_ERROR("[MoERoutingStage] Grouped CPU decode-equivalent verifier routing failed "
-                      "for layer " << params_.layer_idx);
+            OMP_SINGLE([&]() {
+                LOG_ERROR("[MoERoutingStage] Grouped CPU decode-equivalent verifier routing failed "
+                          "for layer " << params_.layer_idx);
+            });
             return false;
         }
 
@@ -1145,80 +1151,100 @@ namespace llaminar2
         if (cached_routing_.expert_indices.size() < expected_topk ||
             cached_routing_.expert_weights.size() < expected_topk)
         {
-            LOG_ERROR("[MoERoutingStage] Grouped CPU verifier routing produced incomplete "
-                      "top-k results for layer " << params_.layer_idx);
-            routing_indices_f32_.clear();
-            routing_weights_.clear();
-            router_logits_.clear();
-            invalidateDumpInfoCache();
+            OMP_SINGLE([&]() {
+                LOG_ERROR("[MoERoutingStage] Grouped CPU verifier routing produced incomplete "
+                          "top-k results for layer " << params_.layer_idx);
+                routing_indices_f32_.clear();
+                routing_weights_.clear();
+                router_logits_.clear();
+                invalidateDumpInfoCache();
+            });
             return false;
         }
 
-        if (!cached_routing_.router_logits.empty())
-            router_logits_ = std::move(cached_routing_.router_logits);
-        else
-            router_logits_.clear();
-        stashRoutingResults(cached_routing_.expert_indices,
-                            cached_routing_.expert_weights,
-                            seq_len,
-                            top_k);
+        bool published_ok = true;
+        auto finish_routing = [&]() -> bool {
+            if (!cached_routing_.router_logits.empty())
+                router_logits_ = std::move(cached_routing_.router_logits);
+            else
+                router_logits_.clear();
+            stashRoutingResults(cached_routing_.expert_indices,
+                                cached_routing_.expert_weights,
+                                seq_len,
+                                top_k);
 
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_decode_equivalent_verifier_prefill_runs",
-            1.0,
-            "verifier",
-            params_.device_id.toString(),
-            {{"stage", "router"},
-             {"route", "grouped_tensor"},
-             {"seq_len", std::to_string(seq_len)},
-             {"layer", std::to_string(params_.layer_idx)}});
-        if (params_.device_id.is_cpu() &&
-            params_.cpu_expert_storage_cache &&
-            params_.layer_idx >= 0 &&
-            params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx) &&
-            full_indices && full_output_weights)
-        {
-            const float *idx_data = full_indices->data();
-            const float *wt_data = full_output_weights->data();
-            if (idx_data && wt_data)
+            if (PerfStatsCollector::isDomainEnabled("mtp"))
             {
-                const int logical_rows =
-                    params_.host_logical_row_count > 0
-                        ? std::min(params_.host_logical_row_count, seq_len)
-                        : seq_len;
-                const std::size_t max_wave =
-                    params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx);
-                std::vector<int> wave_experts;
-                wave_experts.reserve(std::min<std::size_t>(
-                    max_wave, static_cast<std::size_t>(logical_rows) * static_cast<std::size_t>(top_k)));
-                for (int r = 0; r < logical_rows && wave_experts.size() < max_wave; ++r)
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "moe_decode_equivalent_verifier_prefill_runs",
+                    1.0,
+                    "verifier",
+                    params_.device_id.toString(),
+                    {{"stage", "router"},
+                     {"route", "grouped_tensor"},
+                     {"seq_len", std::to_string(seq_len)},
+                     {"layer", std::to_string(params_.layer_idx)}});
+            }
+            if (params_.device_id.is_cpu() &&
+                params_.cpu_expert_storage_cache &&
+                params_.layer_idx >= 0 &&
+                params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx) &&
+                full_indices && full_output_weights)
+            {
+                const float *idx_data = full_indices->data();
+                const float *wt_data = full_output_weights->data();
+                if (idx_data && wt_data)
                 {
-                    for (int k = 0; k < top_k && wave_experts.size() < max_wave; ++k)
+                    const int logical_rows =
+                        params_.host_logical_row_count > 0
+                            ? std::min(params_.host_logical_row_count, seq_len)
+                            : seq_len;
+                    const std::size_t max_wave =
+                        params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx);
+                    std::vector<int> wave_experts;
+                    wave_experts.reserve(std::min<std::size_t>(
+                        max_wave, static_cast<std::size_t>(logical_rows) * static_cast<std::size_t>(top_k)));
+                    for (int r = 0; r < logical_rows && wave_experts.size() < max_wave; ++r)
                     {
-                        const std::size_t slot =
-                            static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k) +
-                            static_cast<std::size_t>(k);
-                        if (wt_data[slot] == 0.0f)
-                            continue;
-                        const int eid = static_cast<int>(idx_data[slot]);
-                        if (eid < 0 || eid >= num_experts)
-                            continue;
-                        if (std::find(wave_experts.begin(), wave_experts.end(), eid) == wave_experts.end())
-                            wave_experts.push_back(eid);
+                        for (int k = 0; k < top_k && wave_experts.size() < max_wave; ++k)
+                        {
+                            const std::size_t slot =
+                                static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k) +
+                                static_cast<std::size_t>(k);
+                            if (wt_data[slot] == 0.0f)
+                                continue;
+                            const int eid = static_cast<int>(idx_data[slot]);
+                            if (eid < 0 || eid >= num_experts)
+                                continue;
+                            if (std::find(wave_experts.begin(), wave_experts.end(), eid) == wave_experts.end())
+                                wave_experts.push_back(eid);
+                        }
+                    }
+                    if (!wave_experts.empty())
+                    {
+                        params_.cpu_expert_storage_cache->prefetchExact(params_.layer_idx, wave_experts);
                     }
                 }
-                if (!wave_experts.empty())
-                {
-                    params_.cpu_expert_storage_cache->prefetchExact(params_.layer_idx, wave_experts);
-                }
+            }
+
+            // Every executed candidate costs service, even when MTP later rejects
+            // it. Preserve one whole invocation; request groups are concurrent work,
+            // not serial samples. Accepted KV/GDN/token publication is independent.
+            return publishCPURoutingEvidence();
+        };
+        if (::llaminar::v2::inLexicalWorkshare())
+        {
+#pragma omp single copyprivate(published_ok)
+            {
+                published_ok = finish_routing();
             }
         }
-
-        // Every executed candidate costs service, even when MTP later rejects
-        // it. Preserve one whole invocation; request groups are concurrent work,
-        // not serial samples. Accepted KV/GDN/token publication is independent.
-        return publishCPURoutingEvidence();
+        else
+        {
+            published_ok = finish_routing();
+        }
+        return published_ok;
     }
 
     bool MoERoutingStage::prepareGroupedVerifierHistogramProducer(
@@ -1425,6 +1451,25 @@ namespace llaminar2
         };
     }
 
+    void MoERoutingStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        (void)ensureMoEKernel();
+        const size_t packed_width = static_cast<size_t>(params_.top_k) * 2u;
+        const size_t need_packed = static_cast<size_t>(params_.seq_len) * packed_width;
+        if (sp_packed_routes_.size() < need_packed)
+            sp_packed_routes_.resize(need_packed);
+        if (!sp_router_scratch_)
+            sp_router_scratch_ = std::make_shared<SPPrefillRouterScratch>();
+        const size_t need_a = static_cast<size_t>((params_.seq_len + 3) / 4) * 4u * static_cast<size_t>(params_.d_model) + 16u;
+        const size_t need_l = static_cast<size_t>(std::max(1, params_.seq_len)) * static_cast<size_t>(params_.num_experts);
+        if (sp_router_scratch_->a_packed.size() < need_a)
+            sp_router_scratch_->a_packed.resize(need_a);
+        if (sp_router_scratch_->logits.size() < need_l)
+            sp_router_scratch_->logits.resize(need_l);
+    }
+
     bool MoERoutingStage::execute(IDeviceContext *ctx)
     {
         if (!ctx)
@@ -1485,7 +1530,9 @@ namespace llaminar2
                 LOG_ERROR("[MoERoutingStage] scored grouped verifier routing requires fixed native CPU rows without a deferred route ledger");
                 return false;
             }
-            ensureMoEKernel()->setRouterScoringPolicy(policy);
+            OMP_SINGLE([&]() {
+                ensureMoEKernel()->setRouterScoringPolicy(policy);
+            });
         }
 
         if (params_.force_decode_equivalent_verifier_prefill)
@@ -1496,7 +1543,9 @@ namespace llaminar2
         // GPU: routing runs on device, results written D2D to tensors,
         //      host_result populated via D2H for CPU-side expert dispatch.
         //      No intermediate H2D transfers.
-        IMoEKernel *kernel = ensureMoEKernel();
+        IMoEKernel *kernel = moe_kernel_;
+        if (!::llaminar::v2::inLexicalWorkshare() || !kernel)
+            kernel = ensureMoEKernel();
 
         if (params_.owned_rows)
         {
@@ -1785,7 +1834,16 @@ namespace llaminar2
         }
 
         bool routed = false;
-        if (sp_prefill_tp_ctx_ && params_.device_id.is_cpu() && !device_active_rows &&
+        const bool try_single_rank_fused_router =
+            (!sp_prefill_tp_ctx_ && seq_len >= 4 && params_.device_id.is_cpu() && !device_active_rows &&
+             params_.scoring_function == MoERouterScoringPolicy::Function::Softmax &&
+             !params_.scoring_selection_bias && !params_.scoring_hash_table &&
+             params_.scoring_route_scale == 1.0f &&
+             params_.input->native_type() == TensorType::FP32 &&
+             params_.output_indices->native_type() == TensorType::FP32 &&
+             params_.output_weights->native_type() == TensorType::FP32);
+        if ((sp_prefill_tp_ctx_ || try_single_rank_fused_router) &&
+            params_.device_id.is_cpu() && !device_active_rows &&
             params_.scoring_function == MoERouterScoringPolicy::Function::Softmax &&
             params_.input->native_type() == TensorType::FP32 &&
             params_.output_indices->native_type() == TensorType::FP32 &&
@@ -1817,15 +1875,12 @@ namespace llaminar2
                 params_.output_indices->numel() >= route_count &&
                 params_.output_weights->numel() >= route_count)
             {
-                const auto slice = computeQwen4ExpSPRowSlice(
-                    seq_len, sp_prefill_rank_, sp_prefill_tp_ctx_->degree());
+                const auto slice = sp_prefill_tp_ctx_
+                    ? computeQwen4ExpSPRowSlice(seq_len, sp_prefill_rank_, sp_prefill_tp_ctx_->degree())
+                    : computeQwen4ExpSPRowSlice(seq_len, 0, 1);
                 const int row_start = slice.row_start;
                 const int row_count = slice.row_count;
                 const size_t packed_width = static_cast<size_t>(top_k) * 2u;
-                if (sp_packed_routes_.size() < static_cast<size_t>(seq_len) * packed_width)
-                    sp_packed_routes_.resize(static_cast<size_t>(seq_len) * packed_width);
-                float *const packed_all = sp_packed_routes_.data();
-
                 bool used_fused_sp_avx512 = false;
 #if defined(__AVX512F__) && defined(__AVX512BW__)
                 Q8_1Block *const q8_dst = cpu_kernel->routerQ8HiddenDestination(seq_len, d_model);
@@ -1836,23 +1891,31 @@ namespace llaminar2
                     num_experts >= 4 && (num_experts % 4) == 0 && num_experts <= 512 &&
                     top_k <= num_experts)
                 {
-                    float *snapshot_logits = nullptr;
+                    OMP_SINGLE([&]() {
+                        if (sp_packed_routes_.size() < static_cast<size_t>(seq_len) * packed_width)
+                            sp_packed_routes_.resize(static_cast<size_t>(seq_len) * packed_width);
 #ifdef ENABLE_PIPELINE_SNAPSHOTS
-                    cached_routing_.router_logits.resize(
-                        static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts));
-                    snapshot_logits = cached_routing_.router_logits.data();
+                        cached_routing_.router_logits.resize(
+                            static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts));
 #else
-                    cached_routing_.router_logits.clear();
+                        cached_routing_.router_logits.clear();
+#endif
+                        if (!sp_router_scratch_)
+                            sp_router_scratch_ = std::make_shared<SPPrefillRouterScratch>();
+                        const size_t need_a = static_cast<size_t>((row_count + 3) / 4) * 4u * static_cast<size_t>(d_model) + 16u;
+                        const size_t need_l = static_cast<size_t>(std::max(1, row_count)) * static_cast<size_t>(num_experts);
+                        if (sp_router_scratch_->a_packed.size() < need_a)
+                            sp_router_scratch_->a_packed.resize(need_a);
+                        if (sp_router_scratch_->logits.size() < need_l)
+                            sp_router_scratch_->logits.resize(need_l);
+                    });
+                    float *const packed_all = sp_packed_routes_.data();
+#ifdef ENABLE_PIPELINE_SNAPSHOTS
+                    float *const snapshot_logits = cached_routing_.router_logits.data();
+#else
+                    float *const snapshot_logits = nullptr;
 #endif
                     const auto *gate_u16 = static_cast<const uint16_t *>(gate_data);
-                    if (!sp_router_scratch_)
-                        sp_router_scratch_ = std::make_shared<SPPrefillRouterScratch>();
-                    const size_t need_a = static_cast<size_t>((row_count + 3) / 4) * 4u * static_cast<size_t>(d_model) + 16u;
-                    const size_t need_l = static_cast<size_t>(std::max(1, row_count)) * static_cast<size_t>(num_experts);
-                    if (sp_router_scratch_->a_packed.size() < need_a)
-                        sp_router_scratch_->a_packed.resize(need_a);
-                    if (sp_router_scratch_->logits.size() < need_l)
-                        sp_router_scratch_->logits.resize(need_l);
                     const uintptr_t raw_a = reinterpret_cast<uintptr_t>(sp_router_scratch_->a_packed.data());
                     float *const a_packed_aligned = reinterpret_cast<float *>((raw_a + 63u) & ~uintptr_t{63u});
                     float *const logits_buf = sp_router_scratch_->logits.data();
@@ -1870,165 +1933,179 @@ namespace llaminar2
                             seq_len, row_start, row_count, d_model, num_experts, top_k,
                             params_.norm_topk_prob);
                     }
-                    cpu_kernel->markRouterQ8HiddenPublished(hidden, seq_len, d_model);
-                    if (PerfStatsCollector::isDomainEnabled("kernel"))
-                    {
-                        if (gate_type == TensorType::FP16)
+                    OMP_SINGLE([&]() {
+                        cpu_kernel->markRouterQ8HiddenPublished(hidden, seq_len, d_model);
+                        if (PerfStatsCollector::isDomainEnabled("kernel"))
                         {
-                            PerfStatsCollector::addCounter(
-                                "kernel", "cpu_moe_fp16_operand_router_calls", 1.0,
-                                "router", "cpu",
-                                {{"rows", std::to_string(row_count)},
-                                 {"num_experts", std::to_string(num_experts)},
-                                 {"hidden_operand", "half_rne"},
-                                 {"gate_weights", "fp16"},
-                                 {"accumulation", "fp32"},
-                                 {"expert_q8_source", "original_fp32_hidden"},
-                                 {"reduction", "fixed_256_lane_tree"},
-                                 {"schedule", "sp_single_team_l1d_4x4"}});
+                            if (gate_type == TensorType::FP16)
+                            {
+                                PerfStatsCollector::addCounter(
+                                    "kernel", "cpu_moe_fp16_operand_router_calls", 1.0,
+                                    "router", "cpu",
+                                    {{"rows", std::to_string(row_count)},
+                                     {"num_experts", std::to_string(num_experts)},
+                                     {"hidden_operand", "half_rne"},
+                                     {"gate_weights", "fp16"},
+                                     {"accumulation", "fp32"},
+                                     {"expert_q8_source", "original_fp32_hidden"},
+                                     {"reduction", "fixed_256_lane_tree"},
+                                     {"schedule", sp_prefill_tp_ctx_ ? "sp_single_team_l1d_4x4" : "single_rank_l1d_4x4"}});
+                            }
+                            else
+                            {
+                                PerfStatsCollector::addCounter(
+                                    "kernel", "cpu_moe_bf16_router_calls", 1.0,
+                                    "router", "cpu",
+                                    {{"rows", std::to_string(row_count)},
+                                     {"num_experts", std::to_string(num_experts)},
+                                     {"hidden_operand", "fp32"},
+                                     {"gate_weights", "bf16"},
+                                     {"accumulation", "fp32"},
+                                     {"reduction", "fixed_256_lane_tree"},
+                                     {"schedule", sp_prefill_tp_ctx_ ? "sp_single_team_l1d_4x4" : "single_rank_l1d_4x4"}});
+                            }
                         }
-                        else
-                        {
-                            PerfStatsCollector::addCounter(
-                                "kernel", "cpu_moe_bf16_router_calls", 1.0,
-                                "router", "cpu",
-                                {{"rows", std::to_string(row_count)},
-                                 {"num_experts", std::to_string(num_experts)},
-                                 {"hidden_operand", "fp32"},
-                                 {"gate_weights", "bf16"},
-                                 {"accumulation", "fp32"},
-                                 {"reduction", "fixed_256_lane_tree"},
-                                 {"schedule", "sp_single_team_l1d_4x4"}});
-                        }
-                    }
+                    });
                     used_fused_sp_avx512 = true;
                 }
 #endif
 
-                thread_local MoERoutingResult local_routing;
-                if (!used_fused_sp_avx512)
+                if (used_fused_sp_avx512 || sp_prefill_tp_ctx_)
                 {
-                    if (row_count > 0)
+                    if (!used_fused_sp_avx512 && sp_packed_routes_.size() < static_cast<size_t>(seq_len) * packed_width)
+                        sp_packed_routes_.resize(static_cast<size_t>(seq_len) * packed_width);
+                    float *const packed_all = sp_packed_routes_.data();
+                    thread_local MoERoutingResult local_routing;
+                    if (!used_fused_sp_avx512)
                     {
-                        struct BorrowedFP32SliceTensor final : ITensor
+                        if (row_count > 0)
                         {
-                            const float *ro_ptr = nullptr;
-                            float *rw_ptr = nullptr;
-                            std::vector<size_t> dims;
-                            size_t count = 0;
-
-                            BorrowedFP32SliceTensor(const float *ro, float *rw, size_t r, size_t c)
-                                : ro_ptr(ro), rw_ptr(rw), dims{r, c}, count(r * c) {}
-                            int native_type_id() const override { return static_cast<int>(TensorType::FP32); }
-                            const std::vector<size_t> &shape() const override { return dims; }
-                            size_t numel() const override { return count; }
-                            size_t size_bytes() const override { return count * sizeof(float); }
-                            DeviceId home_device() const override { return DeviceId::cpu(); }
-                            const float *data() const override { return ro_ptr; }
-                            float *mutable_data() override { return rw_ptr; }
-                            const void *raw_data() const override { return ro_ptr; }
-                            void *raw_mutable_data() override { return rw_ptr; }
-                            const void *gpu_data_ptr() const override { return nullptr; }
-                            void *gpu_data_ptr() override { return nullptr; }
-                            void to_fp32(float *dst) const override
+                            struct BorrowedFP32SliceTensor final : ITensor
                             {
-                                if (dst && ro_ptr && count > 0)
-                                    std::memcpy(dst, ro_ptr, count * sizeof(float));
+                                const float *ro_ptr = nullptr;
+                                float *rw_ptr = nullptr;
+                                std::vector<size_t> dims;
+                                size_t count = 0;
+
+                                BorrowedFP32SliceTensor(const float *ro, float *rw, size_t r, size_t c)
+                                    : ro_ptr(ro), rw_ptr(rw), dims{r, c}, count(r * c) {}
+                                int native_type_id() const override { return static_cast<int>(TensorType::FP32); }
+                                const std::vector<size_t> &shape() const override { return dims; }
+                                size_t numel() const override { return count; }
+                                size_t size_bytes() const override { return count * sizeof(float); }
+                                DeviceId home_device() const override { return DeviceId::cpu(); }
+                                const float *data() const override { return ro_ptr; }
+                                float *mutable_data() override { return rw_ptr; }
+                                const void *raw_data() const override { return ro_ptr; }
+                                void *raw_mutable_data() override { return rw_ptr; }
+                                const void *gpu_data_ptr() const override { return nullptr; }
+                                void *gpu_data_ptr() override { return nullptr; }
+                                void to_fp32(float *dst) const override
+                                {
+                                    if (dst && ro_ptr && count > 0)
+                                        std::memcpy(dst, ro_ptr, count * sizeof(float));
+                                }
+                            };
+                            const float *slice_hidden =
+                                hidden + static_cast<size_t>(row_start) * static_cast<size_t>(d_model);
+                            float *slice_idx =
+                                out_idx + static_cast<size_t>(row_start) * static_cast<size_t>(top_k);
+                            float *slice_wt =
+                                out_wt + static_cast<size_t>(row_start) * static_cast<size_t>(top_k);
+                            BorrowedFP32SliceTensor hidden_view(
+                                slice_hidden, nullptr, static_cast<size_t>(row_count), static_cast<size_t>(d_model));
+                            BorrowedFP32SliceTensor idx_view(
+                                slice_idx, slice_idx, static_cast<size_t>(row_count), static_cast<size_t>(top_k));
+                            BorrowedFP32SliceTensor wt_view(
+                                slice_wt, slice_wt, static_cast<size_t>(row_count), static_cast<size_t>(top_k));
+                            if (!kernel->routeWithTensors(
+                                    &hidden_view,
+                                    params_.gate_weights,
+                                    row_count, d_model, num_experts, top_k,
+                                    params_.norm_topk_prob,
+                                    &idx_view, &wt_view,
+                                    local_routing))
+                            {
+                                LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill routeWithTensors failed");
+                                return false;
                             }
-                        };
-                        const float *slice_hidden =
-                            hidden + static_cast<size_t>(row_start) * static_cast<size_t>(d_model);
-                        float *slice_idx =
-                            out_idx + static_cast<size_t>(row_start) * static_cast<size_t>(top_k);
-                        float *slice_wt =
-                            out_wt + static_cast<size_t>(row_start) * static_cast<size_t>(top_k);
-                        BorrowedFP32SliceTensor hidden_view(
-                            slice_hidden, nullptr, static_cast<size_t>(row_count), static_cast<size_t>(d_model));
-                        BorrowedFP32SliceTensor idx_view(
-                            slice_idx, slice_idx, static_cast<size_t>(row_count), static_cast<size_t>(top_k));
-                        BorrowedFP32SliceTensor wt_view(
-                            slice_wt, slice_wt, static_cast<size_t>(row_count), static_cast<size_t>(top_k));
-                        if (!cpu_kernel->routeWithTensors(
-                                &hidden_view,
-                                params_.gate_weights,
-                                row_count, d_model, num_experts, top_k,
-                                params_.norm_topk_prob,
-                                &idx_view, &wt_view,
-                                local_routing))
+                            for (int rl = 0; rl < row_count; ++rl)
+                            {
+                                const int rg = row_start + rl;
+                                const size_t lbase = static_cast<size_t>(rl) * static_cast<size_t>(top_k);
+                                float *dst_pack = packed_all + static_cast<size_t>(rg) * packed_width;
+                                for (int k = 0; k < top_k; ++k)
+                                {
+                                    dst_pack[static_cast<size_t>(k)] =
+                                        static_cast<float>(local_routing.expert_indices[lbase + static_cast<size_t>(k)]);
+                                    dst_pack[static_cast<size_t>(top_k + k)] =
+                                        local_routing.expert_weights[lbase + static_cast<size_t>(k)];
+                                }
+                            }
+                        }
+
+                        // Publish complete seq_len-row router Q8_1 hidden bank for downstream tensor-sharded experts.
+                        if (!cpu_kernel->publishTransportedRouterQ8Hidden(hidden, seq_len, d_model))
                         {
-                            LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill routeWithTensors failed");
+                            LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill Q8 hidden publication failed");
                             return false;
                         }
-                        for (int rl = 0; rl < row_count; ++rl)
-                        {
-                            const int rg = row_start + rl;
-                            const size_t lbase = static_cast<size_t>(rl) * static_cast<size_t>(top_k);
-                            float *dst_pack = packed_all + static_cast<size_t>(rg) * packed_width;
-                            for (int k = 0; k < top_k; ++k)
-                            {
-                                dst_pack[static_cast<size_t>(k)] =
-                                    static_cast<float>(local_routing.expert_indices[lbase + static_cast<size_t>(k)]);
-                                dst_pack[static_cast<size_t>(top_k + k)] =
-                                    local_routing.expert_weights[lbase + static_cast<size_t>(k)];
-                            }
-                        }
                     }
 
-                    // Publish complete seq_len-row router Q8_1 hidden bank for downstream tensor-sharded experts.
-                    if (!cpu_kernel->publishTransportedRouterQ8Hidden(hidden, seq_len, d_model))
+                    if (sp_prefill_tp_ctx_ &&
+                        !sp_prefill_tp_ctx_->allgatherRowSlicesFloats(
+                            packed_all, seq_len, static_cast<int>(packed_width)))
                     {
-                        LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill Q8 hidden publication failed");
+                        LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill route allgather failed");
                         return false;
                     }
-                }
 
-                if (!sp_prefill_tp_ctx_->allgatherRowSlicesFloats(
-                        packed_all, seq_len, static_cast<int>(packed_width)))
-                {
-                    LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill route allgather failed");
-                    return false;
-                }
-
-                cached_routing_.expert_indices.resize(route_count);
-                cached_routing_.expert_weights.resize(route_count);
+                    OMP_SINGLE([&]() {
+                        cached_routing_.expert_indices.resize(route_count);
+                        cached_routing_.expert_weights.resize(route_count);
 #ifdef ENABLE_PIPELINE_SNAPSHOTS
-                if (!used_fused_sp_avx512)
-                {
-                    cached_routing_.router_logits.resize(
-                        static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts));
-                    if (row_count > 0)
-                    {
-                        std::memcpy(
-                            cached_routing_.router_logits.data() +
-                                static_cast<size_t>(row_start) * static_cast<size_t>(num_experts),
-                            local_routing.router_logits.data(),
-                            static_cast<size_t>(row_count) * static_cast<size_t>(num_experts) * sizeof(float));
-                    }
-                }
-                if (!sp_prefill_tp_ctx_->allgatherRowSlicesFloats(
-                        cached_routing_.router_logits.data(), seq_len, num_experts))
-                {
-                    LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill snapshot logit allgather failed");
-                    return false;
-                }
+                        if (!used_fused_sp_avx512)
+                        {
+                            cached_routing_.router_logits.resize(
+                                static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts));
+                            if (row_count > 0)
+                            {
+                                std::memcpy(
+                                    cached_routing_.router_logits.data() +
+                                        static_cast<size_t>(row_start) * static_cast<size_t>(num_experts),
+                                    local_routing.router_logits.data(),
+                                    static_cast<size_t>(row_count) * static_cast<size_t>(num_experts) * sizeof(float));
+                            }
+                        }
 #else
-                cached_routing_.router_logits.clear();
+                        cached_routing_.router_logits.clear();
 #endif
-                for (int r = 0; r < seq_len; ++r)
-                {
-                    const float *src_pack = packed_all + static_cast<size_t>(r) * packed_width;
-                    const size_t base = static_cast<size_t>(r) * static_cast<size_t>(top_k);
-                    for (int k = 0; k < top_k; ++k)
+                        for (int r = 0; r < seq_len; ++r)
+                        {
+                            const float *src_pack = packed_all + static_cast<size_t>(r) * packed_width;
+                            const size_t base = static_cast<size_t>(r) * static_cast<size_t>(top_k);
+                            for (int k = 0; k < top_k; ++k)
+                            {
+                                const float f_idx = src_pack[static_cast<size_t>(k)];
+                                const float wt = src_pack[static_cast<size_t>(top_k + k)];
+                                out_idx[base + static_cast<size_t>(k)] = f_idx;
+                                out_wt[base + static_cast<size_t>(k)] = wt;
+                                cached_routing_.expert_indices[base + static_cast<size_t>(k)] = static_cast<int>(f_idx);
+                                cached_routing_.expert_weights[base + static_cast<size_t>(k)] = wt;
+                            }
+                        }
+                    });
+#ifdef ENABLE_PIPELINE_SNAPSHOTS
+                    if (sp_prefill_tp_ctx_ &&
+                        !sp_prefill_tp_ctx_->allgatherRowSlicesFloats(
+                            cached_routing_.router_logits.data(), seq_len, num_experts))
                     {
-                        const float f_idx = src_pack[static_cast<size_t>(k)];
-                        const float wt = src_pack[static_cast<size_t>(top_k + k)];
-                        out_idx[base + static_cast<size_t>(k)] = f_idx;
-                        out_wt[base + static_cast<size_t>(k)] = wt;
-                        cached_routing_.expert_indices[base + static_cast<size_t>(k)] = static_cast<int>(f_idx);
-                        cached_routing_.expert_weights[base + static_cast<size_t>(k)] = wt;
+                        LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill snapshot logit allgather failed");
+                        return false;
                     }
+#endif
+                    routed = true;
                 }
-                routed = true;
             }
         }
         if (!routed)
@@ -2054,99 +2131,105 @@ namespace llaminar2
             return false;
         }
 
+        OMP_SINGLE([&]() {
+            team_post_ok_ = true;
 #ifdef ENABLE_PIPELINE_SNAPSHOTS
-        /*
-         * GPU routing always publishes device-authoritative tensors. Snapshot
-         * collection drains those tensors only at its explicit observation
-         * boundary; live routing never manufactures or adopts a host mirror.
-         */
-        if (!cached_routing_.router_logits.empty())
-            router_logits_ = std::move(cached_routing_.router_logits);
-        else
-            router_logits_.clear();
+            /*
+             * GPU routing always publishes device-authoritative tensors. Snapshot
+             * collection drains those tensors only at its explicit observation
+             * boundary; live routing never manufactures or adopts a host mirror.
+             */
+            if (!cached_routing_.router_logits.empty())
+                router_logits_ = std::move(cached_routing_.router_logits);
+            else
+                router_logits_.clear();
 
-        const size_t expected_topk =
-            static_cast<size_t>(seq_len) * static_cast<size_t>(top_k);
-        if (cached_routing_.expert_indices.size() >= expected_topk &&
-            cached_routing_.expert_weights.size() >= expected_topk)
-        {
-            stashRoutingResults(cached_routing_.expert_indices,
-                                cached_routing_.expert_weights,
-                                seq_len,
-                                top_k);
-        }
-        else
-        {
-            routing_indices_f32_.clear();
-            routing_weights_.clear();
-            invalidateDumpInfoCache();
-        }
+            const size_t expected_topk =
+                static_cast<size_t>(seq_len) * static_cast<size_t>(top_k);
+            if (cached_routing_.expert_indices.size() >= expected_topk &&
+                cached_routing_.expert_weights.size() >= expected_topk)
+            {
+                stashRoutingResults(cached_routing_.expert_indices,
+                                    cached_routing_.expert_weights,
+                                    seq_len,
+                                    top_k);
+            }
+            else
+            {
+                routing_indices_f32_.clear();
+                routing_weights_.clear();
+                invalidateDumpInfoCache();
+            }
 #endif
 
-        // Publish exact host-owned routing evidence. Multi-row CPU execution
-        // contributes every logical row at once; GPU evidence remains in its
-        // device runtime table until an explicit maintenance boundary.
-        if (params_.decode_histogram && params_.device_id.is_cpu())
-        {
-            if (!publishCPURoutingEvidence())
+            // Publish exact host-owned routing evidence. Multi-row CPU execution
+            // contributes every logical row at once; GPU evidence remains in its
+            // device runtime table until an explicit maintenance boundary.
+            if (params_.decode_histogram && params_.device_id.is_cpu())
             {
-                return false;
-            }
-        }
-        else if (params_.decode_histogram && params_.layer_idx >= 0 && seq_len == 1)
-        {
-            if (cached_routing_.expert_indices.size() >= static_cast<size_t>(top_k) &&
-                cached_routing_.expert_weights.size() >= static_cast<size_t>(top_k))
-            {
-                params_.decode_histogram->record(
-                    params_.layer_idx,
-                    cached_routing_.expert_indices.data(),
-                    cached_routing_.expert_weights.data(),
-                    top_k);
-            }
-        }
-
-        if (params_.device_id.is_cpu() &&
-            params_.cpu_expert_storage_cache &&
-            params_.layer_idx >= 0 &&
-            params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx) &&
-            params_.output_indices && params_.output_weights)
-        {
-            const float *idx_data = params_.output_indices->data();
-            const float *wt_data = params_.output_weights->data();
-            if (idx_data && wt_data)
-            {
-                const int logical_rows =
-                    params_.host_logical_row_count > 0
-                        ? std::min(params_.host_logical_row_count, seq_len)
-                        : seq_len;
-                const std::size_t max_wave =
-                    params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx);
-                std::vector<int> wave_experts;
-                wave_experts.reserve(std::min<std::size_t>(
-                    max_wave, static_cast<std::size_t>(logical_rows) * static_cast<std::size_t>(top_k)));
-                for (int r = 0; r < logical_rows && wave_experts.size() < max_wave; ++r)
+                if (!publishCPURoutingEvidence())
                 {
-                    for (int k = 0; k < top_k && wave_experts.size() < max_wave; ++k)
+                    team_post_ok_ = false;
+                    return;
+                }
+            }
+            else if (params_.decode_histogram && params_.layer_idx >= 0 && seq_len == 1)
+            {
+                if (cached_routing_.expert_indices.size() >= static_cast<size_t>(top_k) &&
+                    cached_routing_.expert_weights.size() >= static_cast<size_t>(top_k))
+                {
+                    params_.decode_histogram->record(
+                        params_.layer_idx,
+                        cached_routing_.expert_indices.data(),
+                        cached_routing_.expert_weights.data(),
+                        top_k);
+                }
+            }
+
+            if (params_.device_id.is_cpu() &&
+                params_.cpu_expert_storage_cache &&
+                params_.layer_idx >= 0 &&
+                params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx) &&
+                params_.output_indices && params_.output_weights)
+            {
+                const float *idx_data = params_.output_indices->data();
+                const float *wt_data = params_.output_weights->data();
+                if (idx_data && wt_data)
+                {
+                    const int logical_rows =
+                        params_.host_logical_row_count > 0
+                            ? std::min(params_.host_logical_row_count, seq_len)
+                            : seq_len;
+                    const std::size_t max_wave =
+                        params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx);
+                    std::vector<int> wave_experts;
+                    wave_experts.reserve(std::min<std::size_t>(
+                        max_wave, static_cast<std::size_t>(logical_rows) * static_cast<std::size_t>(top_k)));
+                    for (int r = 0; r < logical_rows && wave_experts.size() < max_wave; ++r)
                     {
-                        const std::size_t slot =
-                            static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k) +
-                            static_cast<std::size_t>(k);
-                        if (wt_data[slot] == 0.0f)
-                            continue;
-                        const int eid = static_cast<int>(idx_data[slot]);
-                        if (eid < 0 || eid >= num_experts)
-                            continue;
-                        if (std::find(wave_experts.begin(), wave_experts.end(), eid) == wave_experts.end())
-                            wave_experts.push_back(eid);
+                        for (int k = 0; k < top_k && wave_experts.size() < max_wave; ++k)
+                        {
+                            const std::size_t slot =
+                                static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k) +
+                                static_cast<std::size_t>(k);
+                            if (wt_data[slot] == 0.0f)
+                                continue;
+                            const int eid = static_cast<int>(idx_data[slot]);
+                            if (eid < 0 || eid >= num_experts)
+                                continue;
+                            if (std::find(wave_experts.begin(), wave_experts.end(), eid) == wave_experts.end())
+                                wave_experts.push_back(eid);
+                        }
+                    }
+                    if (!wave_experts.empty())
+                    {
+                        params_.cpu_expert_storage_cache->prefetchExact(params_.layer_idx, wave_experts);
                     }
                 }
-                if (!wave_experts.empty())
-                {
-                    params_.cpu_expert_storage_cache->prefetchExact(params_.layer_idx, wave_experts);
-                }
             }
-        }
+        });
+        if (!team_post_ok_)
+            return false;
 
         LOG_TRACE("[MoERoutingStage] Routed " << seq_len << " tokens to top-"
                                               << top_k << " of " << num_experts << " experts");

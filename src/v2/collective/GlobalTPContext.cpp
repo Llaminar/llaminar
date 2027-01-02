@@ -372,7 +372,8 @@ namespace llaminar2
                 std::get<NativeCPUCollectiveProgram::ProcessUse>(use).retireAfterNativeSplit();
                 return {};
             }
-            if(!original || !original->backend_ || !original->all_same_node_ ||
+            if(!original || !original->backend_ ||
+               (!original->all_same_node_ && program.backend()!=CollectiveBackendType::MPI) ||
                original->world_ranks_.size()!=members.size())throw std::runtime_error("CPU expert domain lost original native membership/backend");
             for(size_t i=0;i<members.size();++i)if(original->world_ranks_[i]!=members[i].world_rank)
                 throw std::runtime_error("CPU expert domain reordered original members");
@@ -787,6 +788,130 @@ namespace llaminar2
         return backend_->allreduce(data, count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM);
     }
 
+    namespace
+    {
+        CollectiveDataType wireDataTypeForGlobalAllreducePrecision(const std::string &precision) noexcept
+        {
+            if (precision == "fp16" || precision == "f16")
+                return CollectiveDataType::FLOAT16;
+            if (precision == "bf16")
+                return CollectiveDataType::BFLOAT16;
+            return CollectiveDataType::FLOAT32;
+        }
+    } // namespace
+
+    bool GlobalTPContext::allreduceWithPrecision(
+        TensorBase *tensor,
+        const std::string &stage_name,
+        size_t count,
+        const std::string &precision)
+    {
+        const CollectiveDataType wire_dtype = wireDataTypeForGlobalAllreducePrecision(precision);
+        if (wire_dtype == CollectiveDataType::FLOAT32)
+            return allreduce(tensor, stage_name, count);
+
+        if (isAbortRequested())
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - abort already requested for domain " << domain_id_);
+            return false;
+        }
+        if (!tensor)
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - tensor is null");
+            return false;
+        }
+        if (!backend_)
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - backend not initialized");
+            return false;
+        }
+        float *data = tensor->mutable_data();
+        if (!data)
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - tensor has no mutable FP32 data");
+            return false;
+        }
+        const size_t tensor_numel = tensor->numel();
+        const size_t effective_count = (count > 0) ? count : tensor_numel;
+        if (effective_count > tensor_numel)
+        {
+            LOG_ERROR("GlobalTPContext::allreduceWithPrecision - effective_count=" << effective_count
+                                                                                   << " exceeds tensor numel=" << tensor_numel);
+            return false;
+        }
+        if (effective_count == 0)
+            return true;
+
+        const uint64_t sequence =
+            allreduce_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const char *const diagnostic_stage =
+            stage_name.empty() ? "(none)" : stage_name.c_str();
+        if (debugEnv().tp_collective_contract_trace)
+        {
+            LOG_DEBUG("[TP_COLLECTIVE_CONTRACT] event=globaltp_allreduce_enter"
+                      << " domain=" << domain_id_
+                      << " rank=" << my_rank_in_domain_
+                      << " sequence=" << sequence
+                      << " stage=" << diagnostic_stage
+                      << " count=" << effective_count
+                      << " wire_precision=" << precision
+                      << " backend=" << backend_->name());
+        }
+
+        bool success = false;
+        if (auto *upi = dynamic_cast<UPICollectiveBackend *>(backend_.get()))
+        {
+            success = upi->allreduceFP32WithWirePrecision(
+                data, effective_count, wire_dtype, CollectiveOp::ALLREDUCE_SUM);
+        }
+        else
+        {
+            success = backend_->allreduce(
+                data, effective_count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM);
+        }
+        if (debugEnv().tp_collective_contract_trace)
+        {
+            LOG_DEBUG("[TP_COLLECTIVE_CONTRACT] event=globaltp_allreduce_exit"
+                      << " domain=" << domain_id_
+                      << " rank=" << my_rank_in_domain_
+                      << " sequence=" << sequence
+                      << " stage=" << diagnostic_stage
+                      << " count=" << effective_count
+                      << " wire_precision=" << precision
+                      << " backend=" << backend_->name()
+                      << " success=" << (success ? "true" : "false"));
+        }
+        return success;
+    }
+
+    bool GlobalTPContext::allreduceFloatsWithPrecision(
+        float *data,
+        size_t count,
+        const std::string &precision)
+    {
+        const CollectiveDataType wire_dtype = wireDataTypeForGlobalAllreducePrecision(precision);
+        if (wire_dtype == CollectiveDataType::FLOAT32)
+            return allreduceFloats(data, count);
+        if (isAbortRequested())
+        {
+            LOG_ERROR("GlobalTPContext::allreduceFloatsWithPrecision - abort already requested for domain " << domain_id_);
+            return false;
+        }
+        if (!backend_ || (count > 0 && !data))
+        {
+            LOG_ERROR("GlobalTPContext::allreduceFloatsWithPrecision - invalid backend or buffer for domain " << domain_id_);
+            return false;
+        }
+        if (count == 0)
+            return true;
+        if (auto *upi = dynamic_cast<UPICollectiveBackend *>(backend_.get()))
+        {
+            return upi->allreduceFP32WithWirePrecision(
+                data, count, wire_dtype, CollectiveOp::ALLREDUCE_SUM);
+        }
+        return backend_->allreduce(data, count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM);
+    }
+
     bool GlobalTPContext::broadcast(TensorBase *tensor, int source_index)
     {
         if (isAbortRequested())
@@ -929,6 +1054,11 @@ namespace llaminar2
         if (auto *shmem = dynamic_cast<ShmemSpinBackend *>(backend_.get()))
         {
             return shmem->reduceScatterRowSliceFloats(full_buffer, total_rows, row_width);
+        }
+        if (auto *upi = dynamic_cast<UPICollectiveBackend *>(backend_.get()))
+        {
+            if (upi->reduceScatterRowSliceFloats(full_buffer, total_rows, row_width))
+                return true;
         }
         // Fallback for non-ShmemSpin global backends: full FP32 allreduce leaves every slice exact.
         return backend_->allreduce(
@@ -1090,6 +1220,32 @@ namespace llaminar2
         }
 
         const int count = static_cast<int>(byte_count);
+        if (domain_size_ == 2)
+        {
+            const int peer = 1 - my_rank_in_domain_;
+            auto *dst = static_cast<std::byte *>(recv_data);
+            MPI_Request reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+            int result = MPI_Irecv(dst + static_cast<size_t>(peer) * byte_count,
+                                   count, MPI_BYTE, peer, 0x4147, domain_comm_, &reqs[0]);
+            if (result == MPI_SUCCESS)
+            {
+                result = MPI_Isend(send_data, count, MPI_BYTE, peer, 0x4147, domain_comm_, &reqs[1]);
+            }
+            std::memcpy(dst + static_cast<size_t>(my_rank_in_domain_) * byte_count,
+                        send_data, byte_count);
+            if (result == MPI_SUCCESS)
+            {
+                result = MPI_Waitall(2, reqs, MPI_STATUSES_IGNORE);
+            }
+            if (result != MPI_SUCCESS)
+            {
+                LOG_ERROR("GlobalTPContext::allgatherBytes - 2-rank P2P exchange failed with code "
+                          << result << " on domain " << domain_id_ << " rank "
+                          << my_rank_in_domain_ << "/" << domain_size_);
+                return false;
+            }
+            return true;
+        }
         const int result = MPI_Allgather(send_data, count, MPI_BYTE,
                                          recv_data, count, MPI_BYTE,
                                          domain_comm_);
@@ -1139,7 +1295,7 @@ namespace llaminar2
             return false;
         };
         if(!authenticatesOriginalCPUExpertBorrow(owner) || !cohort ||
-           scope()!=TPScope::NODE_LOCAL || domain_size_<=1 || my_rank_in_domain_<0 ||
+           (scope()!=TPScope::NODE_LOCAL && scope()!=TPScope::GLOBAL) || domain_size_<=1 || my_rank_in_domain_<0 ||
            my_rank_in_domain_>=domain_size_ || root_index<0 || root_index>=domain_size_ ||
            (my_rank_in_domain_==root_index && local!=root) ||
            source.participantIndex()!=static_cast<size_t>(my_rank_in_domain_) ||
@@ -1199,7 +1355,7 @@ namespace llaminar2
             packet.key.histogram_source == ExpertHistogramSource::DecodeToken ||
             packet.key.histogram_source == ExpertHistogramSource::GroupedVerifier;
         if(!authenticatesOriginalCPUExpertBorrow(owner) || !cohort ||
-           scope()!=TPScope::NODE_LOCAL || domain_size_<=1 || my_rank_in_domain_<0 ||
+           (scope()!=TPScope::NODE_LOCAL && scope()!=TPScope::GLOBAL) || domain_size_<=1 || my_rank_in_domain_<0 ||
            my_rank_in_domain_>=domain_size_ || root_index<0 || root_index>=domain_size_ ||
            (!record_count_override.has_value() && my_rank_in_domain_==root_index && local!=root) ||
            source.participantIndex()!=static_cast<size_t>(my_rank_in_domain_) ||

@@ -33,10 +33,10 @@ inline constexpr int QwenSparsePool = 4; ///< Visible tokens per complete pool.
 inline constexpr int QwenSparseBlocks = 512; ///< Maximum selected complete pools.
 inline constexpr int kQwenSparsePhase2AMinBlockCapacity = 4097; ///< Minimum admitted pool capacity (>16K context) where Phase 2A int8x4 screening activates.
 
-/** @brief Whether `backend` implements Phase 2A exact `int8x4` (`sdot4`/`__dp4a`) QSA indexer screening. */
+/** @brief Whether `backend` implements Phase 2A exact `int8x4` (`sdot4`/`__dp4a`/AMX/VNNI/AVX2) QSA indexer screening. */
 constexpr bool supportsQwenSparseQ8Screening(DeviceType backend) noexcept
 {
-    return backend == DeviceType::ROCm || backend == DeviceType::CUDA;
+    return backend == DeviceType::ROCm || backend == DeviceType::CUDA || backend == DeviceType::CPU;
 }
 
 /** @brief Whether `backend` with admitted `block_capacity` pools enables the Phase 2A Q8 screening sidecar. */
@@ -359,6 +359,11 @@ struct QwenSparseAttention
      * `output[last_r, :, :]` (0 differing FP32 bits on the terminal row).
      */
     bool terminal_row_only = false;
+    /**
+     * @brief Opt-in CPU serving prefill flag for cache-adaptive 3-ISA (AMX BF16 / AVX-512 / AVX2)
+     *        stacked-row tiled core attention (default false preserves 0-ULP FixedFP32).
+     */
+    bool cpu_tiled_prefill = false;
 };
 
 /** @brief Number of fixed-size GroupHeads CTA slots needed per GQA KV group without straddling a KV boundary. */
@@ -510,6 +515,10 @@ void rocmQwenSparseQuantizePoolsRangeOnStream(
 void cudaQwenSparseQuantizePoolsRangeOnStream(
     const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
     int first_block, int block_count, void *stream);
+/** @brief CPU Phase 2A Q8 pool re-quantization entry for backend-neutral callers (archive import). */
+void cpuQwenSparseQuantizePoolsRange(
+    const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block, int block_count);
 /** @brief Construct the allocation-free CPU sparse primitive bundle during setup. */
 std::unique_ptr<IQwenSparseAttentionKernels> createCPUQwenSparseAttentionKernels();
 /** @brief Construct the allocation-free CUDA sparse primitive bundle during setup. */

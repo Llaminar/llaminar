@@ -95,13 +95,15 @@ namespace llaminar2::cpu::native_quantised
             bool accumulate,
             __m256i decode_lut,
             int partitions,
-            int blocks_per_partition) noexcept
+            int blocks_per_partition,
+            const uint8_t *next_chunk_data = nullptr) noexcept
         {
             static_assert(Rows >= 1 && Rows <= 4);
             const std::size_t block_stride = static_cast<std::size_t>(packed.interleaved_block_stride);
             const std::size_t data_stride = static_cast<std::size_t>(packed.data_stride);
+            const int bpr = packed.blocks_per_row;
             const uint8_t *const chunk_base = packed.interleavedBase() +
-                static_cast<std::size_t>(chunk) * static_cast<std::size_t>(packed.blocks_per_row) * block_stride;
+                static_cast<std::size_t>(chunk) * static_cast<std::size_t>(bpr) * block_stride;
             const int weight_bias = nibbleWeightBiasAVX2<Domain>(packed.codebook_id);
             const bool is_asym = (Domain == NibbleDotAVX2::Linear) && packed.is_asymmetric;
             const __m256i mask_0F = _mm256_set1_epi8(0x0F);
@@ -111,11 +113,24 @@ namespace llaminar2::cpu::native_quantised
             if constexpr (Rows == 1)
             {
                 // Single-linear-pass 32-col half-chunk streaming (2 halves x 4 YMMs):
-                // reads each 128B pair of cache lines once sequentially with software prefetch
-                // and shares every activation broadcast across 4 vectors.
+                // reads each 128B pair of cache lines once sequentially with runtime cache-adaptive
+                // dual-level T1 (L2) + T0 (L1d) prefetching across chunk boundaries.
                 alignas(32) float reduced_buf[8][8]{};
                 alignas(32) float acc_buf[8][8];
-                const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(block_stride);
+                const int pf_dist = avx2_cache_plan::decodeStreamPrefetchBlocksAVX2(block_stride);
+                const int pf_l1 = avx2_cache_plan::decodeStreamL1PrefetchBlocksAVX2(block_stride);
+                const bool use_t1 = avx2_cache_plan::decodeStreamPrefetchT1AVX2();
+                auto emit_pf = [&](const char *p1, const char *p0, std::size_t off) noexcept {
+                    if (use_t1)
+                    {
+                        if (p1 != nullptr) _mm_prefetch(p1 + off, _MM_HINT_T1);
+                        if (p0 != nullptr) _mm_prefetch(p0 + off, _MM_HINT_T0);
+                    }
+                    else if (p1 != nullptr)
+                    {
+                        _mm_prefetch(p1 + off, _MM_HINT_T0);
+                    }
+                };
                 for (int p = 0; p < partition_count; ++p)
                 {
                     for (int s = 0; s < 8; ++s)
@@ -126,13 +141,17 @@ namespace llaminar2::cpu::native_quantised
                         ? orderedKTileBegin(p, blocks_per_partition, kb_end) : kb_start;
                     const int last = (Tree == multi_scale::Reduction::OrderedPartitions)
                         ? std::min(first + blocks_per_partition, kb_end) : kb_end;
+                    const uint8_t *const tail_next = next_chunk_data;
                     const uint8_t *unit = chunk_base + static_cast<std::size_t>(first) * block_stride;
                     for (int kb = first; kb < last; ++kb, unit += block_stride)
                     {
                         const Q8_1Block &act = a[0][kb];
-                        const int pf_kb = std::min(kb + pf_dist, last - 1);
-                        const char *const pf = reinterpret_cast<const char *>(
-                            chunk_base + static_cast<std::size_t>(pf_kb) * block_stride);
+                        const char *const pf_t1 = avx2_cache_plan::resolveFixedStreamPrefetchPtrAVX2(
+                            unit, tail_next, kb, kb_end, bpr, pf_dist, block_stride);
+                        const char *const pf_t0 = use_t1
+                            ? avx2_cache_plan::resolveFixedStreamPrefetchPtrAVX2(
+                                  unit, tail_next, kb, kb_end, bpr, pf_l1, block_stride)
+                            : nullptr;
                         const float act_scale = nativeQuantisedFP16ScaleToFP32(act.d);
                         const __m256i bias_vec = _mm256_set1_epi32(weight_bias * act.sum_qs);
 
@@ -146,16 +165,17 @@ namespace llaminar2::cpu::native_quantised
                                 __m256i s0_16 = _mm256_setzero_si256(), s1_16 = _mm256_setzero_si256();
                                 __m256i s2_16 = _mm256_setzero_si256(), s3_16 = _mm256_setzero_si256();
                                 const uint8_t *gp = unit + col0 * 4;
-                                const char *pfg = pf + col0 * 4;
+                                const std::size_t c_off = static_cast<std::size_t>(col0) * 4u;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                                for (int g = 0; g < 4; ++g, gp += 256, pfg += 256)
+                                for (int g = 0; g < 4; ++g, gp += 256)
                                 {
-                                    _mm_prefetch(pfg + 0, _MM_HINT_T0);
-                                    _mm_prefetch(pfg + 64, _MM_HINT_T0);
+                                    const std::size_t goff = static_cast<std::size_t>(g) * 256u + c_off;
+                                    emit_pf(pf_t1, pf_t0, goff + 0u);
+                                    emit_pf(pf_t1, pf_t0, goff + 64u);
                                     const __m256i a_lo = _mm256_set1_epi32(nativeActivationWord(act, g * 4));
                                     const __m256i a_hi = _mm256_set1_epi32(nativeActivationWord(act, g * 4 + 16));
                                     auto step = [&](const uint8_t *ptr, __m256i &acc16) noexcept {
@@ -187,10 +207,11 @@ namespace llaminar2::cpu::native_quantised
                                 // [sub0..sub3] whose 2-bit bit-slices (>> 0,2,4,6 & 0x03030303)
                                 // align directly with transposed activations [a0,a4,a8,a12] etc.
                                 // Cuts unpack ops 6.8x (7 vs 48 ops/vec) and loads raw0/raw1 ONCE.
-                                _mm_prefetch(pf + col0 * 4 + 0, _MM_HINT_T0);
-                                _mm_prefetch(pf + col0 * 4 + 64, _MM_HINT_T0);
-                                _mm_prefetch(pf + 256 + col0 * 4 + 0, _MM_HINT_T0);
-                                _mm_prefetch(pf + 256 + col0 * 4 + 64, _MM_HINT_T0);
+                                const std::size_t c_off = static_cast<std::size_t>(col0) * 4u;
+                                emit_pf(pf_t1, pf_t0, c_off + 0u);
+                                emit_pf(pf_t1, pf_t0, c_off + 64u);
+                                emit_pf(pf_t1, pf_t0, 256u + c_off + 0u);
+                                emit_pf(pf_t1, pf_t0, 256u + c_off + 64u);
                                 const __m128i shuf4x4 = _mm_setr_epi8(
                                     0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
                                 const __m128i t_lo = _mm_shuffle_epi8(
@@ -200,10 +221,6 @@ namespace llaminar2::cpu::native_quantised
                                 const __m256i m3 = _mm256_set1_epi32(0x03030303);
                                 const uint8_t *const p0 = unit + col0 * 4;
                                 const uint8_t *const p1 = unit + 256 + col0 * 4;
-                                _mm_prefetch(pf + col0 * 4 + 0, _MM_HINT_T0);
-                                _mm_prefetch(pf + col0 * 4 + 64, _MM_HINT_T0);
-                                _mm_prefetch(pf + 256 + col0 * 4 + 0, _MM_HINT_T0);
-                                _mm_prefetch(pf + 256 + col0 * 4 + 64, _MM_HINT_T0);
                                 const __m256i al0 = _mm256_set1_epi32(_mm_cvtsi128_si32(t_lo));
                                 const __m256i al1 = _mm256_set1_epi32(_mm_extract_epi32(t_lo, 1));
                                 const __m256i al2 = _mm256_set1_epi32(_mm_extract_epi32(t_lo, 2));
@@ -241,15 +258,15 @@ namespace llaminar2::cpu::native_quantised
                                     __m256i sl0 = _mm256_setzero_si256(), sh0 = _mm256_setzero_si256();
                                     __m256i sl1 = _mm256_setzero_si256(), sh1 = _mm256_setzero_si256();
                                     const uint8_t *gp = unit + col0 * 4 + q_off;
-                                    const char *pfg = pf + col0 * 4 + q_off;
+                                    const std::size_t q_base = static_cast<std::size_t>(col0 * 4 + q_off);
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                                    for (int g = 0; g < 4; ++g, gp += 256, pfg += 256)
+                                    for (int g = 0; g < 4; ++g, gp += 256)
                                     {
-                                        _mm_prefetch(pfg, _MM_HINT_T0);
+                                        emit_pf(pf_t1, pf_t0, static_cast<std::size_t>(g) * 256u + q_base);
                                         const __m256i a_lo = _mm256_set1_epi32(nativeActivationWord(act, g * 4));
                                         const __m256i a_hi = _mm256_set1_epi32(nativeActivationWord(act, g * 4 + 16));
                                         const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(gp + 0));
@@ -271,16 +288,17 @@ namespace llaminar2::cpu::native_quantised
                                 d0 = _mm256_setzero_si256(); d1 = _mm256_setzero_si256();
                                 d2 = _mm256_setzero_si256(); d3 = _mm256_setzero_si256();
                                 const uint8_t *gp = unit + col0 * 4;
-                                const char *pfg = pf + col0 * 4;
+                                const std::size_t c_off = static_cast<std::size_t>(col0) * 4u;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                                for (int g = 0; g < 4; ++g, gp += 256, pfg += 256)
+                                for (int g = 0; g < 4; ++g, gp += 256)
                                 {
-                                    _mm_prefetch(pfg + 0, _MM_HINT_T0);
-                                    _mm_prefetch(pfg + 64, _MM_HINT_T0);
+                                    const std::size_t goff = static_cast<std::size_t>(g) * 256u + c_off;
+                                    emit_pf(pf_t1, pf_t0, goff + 0u);
+                                    emit_pf(pf_t1, pf_t0, goff + 64u);
                                     const __m256i av_lo = _mm256_set1_epi32(nativeActivationWord(act, g * 4));
                                     const __m256i aa_lo = _mm256_abs_epi8(av_lo);
                                     const __m256i av_hi = _mm256_set1_epi32(nativeActivationWord(act, g * 4 + 16));
@@ -301,12 +319,13 @@ namespace llaminar2::cpu::native_quantised
                             }
                             if (half == 0)
                             {
-                                _mm_prefetch(pf + data_stride, _MM_HINT_T0);
-                                _mm_prefetch(pf + data_stride + 64, _MM_HINT_T0);
+                                emit_pf(pf_t1, pf_t0, data_stride);
+                                if constexpr (Domain != NibbleDotAVX2::SmallLUT)
+                                    emit_pf(pf_t1, pf_t0, data_stride + 64u);
                                 if (is_asym)
                                 {
-                                    _mm_prefetch(pf + data_stride + 128, _MM_HINT_T0);
-                                    _mm_prefetch(pf + data_stride + 192, _MM_HINT_T0);
+                                    emit_pf(pf_t1, pf_t0, data_stride + 128u);
+                                    emit_pf(pf_t1, pf_t0, data_stride + 192u);
                                 }
                             }
                             const __m256i dots[4] = {d0, d1, d2, d3};
@@ -1787,209 +1806,6 @@ namespace llaminar2::cpu::native_quantised
                 }
             }
         }
-        // =====================================================================
-        // 4. Q5_K (enc=3, cb=7) Decode-Once Superblock L1d Strip Panel (M >= 3)
-        // =====================================================================
-
-        template <CPUProjectionNumericalPolicy Policy>
-        inline void projectQ5KStripChunkOrderedPolicyAVX2(
-            const CPUNativeQuantisedPackedWeights &packed,
-            const Q8_1Block *const *row_ptrs,
-            int strip_rows,
-            float (*out_buf)[64],
-            int chunk,
-            int kb_start,
-            int kb_end,
-            int k_tiles,
-            int bpt) noexcept
-        {
-            using Ops = multi_scale::SIMD<8>;
-            using I = typename Ops::I;
-            using F = typename Ops::F;
-            using L = coded_metadata::Lanes<Ops>;
-            constexpr auto encoding = CPUNativeQuantisedEncoding::CompactMultiScale;
-            constexpr int data_stride = static_cast<int>(preparedDataStride(encoding, 7));
-            constexpr std::size_t block_stride = preparedInterleavedBlockStride(encoding, true, 7);
-            const auto geometry = preparedBlockGeometry(encoding, true, 7,
-                                                        static_cast<std::size_t>(packed.blocks_per_row),
-                                                        static_cast<std::size_t>(packed.superblock_phase));
-            const uint8_t *const chunk_base = packed.interleavedBase() + static_cast<std::size_t>(chunk) * geometry.rowBytes();
-            const __m256i mask0f = _mm256_set1_epi8(0x0F);
-            const __m256i q5_shuf = _mm256_setr_epi32(
-                0, 0, 0x01010101, 0x01010101, 0x02020202, 0x02020202, 0x03030303, 0x03030303);
-            const __m256i q5_masks = _mm256_setr_epi32(
-                0x08040201, static_cast<int>(0x80402010u), 0x08040201, static_cast<int>(0x80402010u),
-                0x08040201, static_cast<int>(0x80402010u), 0x08040201, static_cast<int>(0x80402010u));
-            const __m256i q5_v16 = _mm256_set1_epi8(16);
-            const __m256i ones16 = _mm256_set1_epi16(1);
-            auto q5_hi_vec = [&](const uint8_t *fifth) noexcept -> __m256i {
-                uint32_t pk;
-                std::memcpy(&pk, fifth, sizeof(pk));
-                const __m256i qh = _mm256_set1_epi32(static_cast<int>(pk));
-                const __m256i eq = _mm256_cmpeq_epi8(
-                    _mm256_and_si256(_mm256_shuffle_epi8(qh, q5_shuf), q5_masks), q5_masks);
-                return _mm256_and_si256(eq, q5_v16);
-            };
-            constexpr int kMaxRows = 64;
-
-            for (int row_base = 0; row_base < strip_rows; row_base += kMaxRows)
-            {
-                const int nr = std::min(kMaxRows, strip_rows - row_base);
-                const int parts = std::max(1, k_tiles);
-                for (int kt = 0; kt < parts; ++kt)
-                {
-                    const int p_first = (parts == 1) ? kb_start : orderedKTileBegin(kt, bpt, kb_end);
-                    const int p_last = (parts == 1) ? kb_end : std::min(p_first + bpt, kb_end);
-                    alignas(32) float part_buf[kMaxRows][64];
-                    if (p_first >= p_last)
-                    {
-                        for (int r = 0; r < nr; ++r)
-                        {
-                            float *dst = out_buf[row_base + r];
-                            if (kt == 0)
-                                std::memset(dst, 0, 64 * sizeof(float));
-                            else if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-                                for (int s = 0; s < 8; ++s)
-                                    _mm256_storeu_ps(dst + s * 8, addOrderedAVX2(_mm256_loadu_ps(dst + s * 8), _mm256_setzero_ps()));
-                        }
-                        continue;
-                    }
-                    for (int first = p_first; first < p_last;)
-                    {
-                        const int last = std::min(p_last, static_cast<int>(geometry.superblockEnd(first)));
-                        const int nb = last - first;
-                        const bool is_first = (first == p_first);
-                        float act_scale[kMaxRows][8];
-                        for (int r = 0; r < nr; ++r)
-                        {
-                            const Q8_1Block *ap = row_ptrs[row_base + r] + first;
-                            for (int t = 0; t < nb; ++t)
-                                act_scale[r][t] = nativeQuantisedFP16ScaleToFP32(ap[t].d);
-                        }
-                        const uint8_t *const header = chunk_base + geometry.headerOffset(0, first);
-                        const uint8_t *const sb_unit0 = chunk_base + geometry.blockOffset(0, first);
-                        for (int s = 0; s < 8; ++s)
-                        {
-                            const int col = s * 8;
-                            alignas(32) uint8_t w_panel[8][8][32];
-                            alignas(32) float sc_panel[8][8];
-                            alignas(32) float mn_panel[8][8];
-                            const I sb_word = L::template superblockWords<7>(header, col);
-                            const F sb_d = L::half(sb_word);
-                            const F sb_dmin = L::half(sb_word >> 16);
-                            const uint8_t *unit = sb_unit0;
-                            for (int t = 0; t < nb; ++t, unit += block_stride)
-                            {
-                                const uint8_t *const nb_p = unit + col * 4;
-                                const uint8_t *const fb_p = unit + 1024 + col / 2;
-                                for (int g = 0; g < 4; ++g)
-                                {
-                                    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb_p + g * 256));
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(w_panel[t][g]),
-                                        _mm256_or_si256(_mm256_and_si256(raw, mask0f), q5_hi_vec(fb_p + 32 * g)));
-                                    _mm256_store_si256(reinterpret_cast<__m256i *>(w_panel[t][g + 4]),
-                                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f), q5_hi_vec(fb_p + 32 * (g + 4))));
-                                }
-                                const I code = std::bit_cast<I>(_mm256_cvtepu8_epi32(
-                                    _mm_loadl_epi64(reinterpret_cast<const __m128i *>(unit + data_stride + col)))) |
-                                    (L::nibbles(unit + data_stride + 64, col) << 8);
-                                const F scale0 = L::staged(sb_d * L::toFloat(code & 63));
-                                const F scale1 = L::staged(-sb_dmin * L::toFloat((code >> 6) & 63));
-                                _mm256_store_ps(sc_panel[t], std::bit_cast<__m256>(scale0));
-                                _mm256_store_ps(mn_panel[t], std::bit_cast<__m256>(scale1));
-                            }
-                            auto consume = [&]<std::size_t R>(int r0) noexcept {
-                                alignas(32) float fp_buf[R][8];
-                                const Q8_1Block *a_rows[R];
-#pragma GCC unroll 4
-                                for (std::size_t r = 0; r < R; ++r)
-                                {
-                                    float *p_dst = (kt == 0) ? (out_buf[row_base + r0 + r] + col) : (part_buf[r0 + r] + col);
-                                    _mm256_store_ps(fp_buf[r], is_first ? _mm256_setzero_ps() : _mm256_loadu_ps(p_dst));
-                                    a_rows[r] = row_ptrs[row_base + r0 + r] + first;
-                                }
-                                for (int t = 0; t < nb; ++t)
-                                {
-                                    alignas(32) int32_t dlo[R][8];
-                                    {
-                                        __m256i s16[R];
-#pragma GCC unroll 4
-                                        for (std::size_t r = 0; r < R; ++r) s16[r] = _mm256_setzero_si256();
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-                                        for (int g = 0; g < 4; ++g)
-                                        {
-                                            const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(w_panel[t][g]));
-#pragma GCC unroll 4
-                                            for (std::size_t r = 0; r < R; ++r)
-                                                s16[r] = _mm256_add_epi16(s16[r], _mm256_maddubs_epi16(
-                                                    w, _mm256_set1_epi32(nativeActivationWord(a_rows[r][t], g * 4))));
-                                        }
-#pragma GCC unroll 4
-                                        for (std::size_t r = 0; r < R; ++r)
-                                            _mm256_store_si256(reinterpret_cast<__m256i *>(dlo[r]), _mm256_madd_epi16(s16[r], ones16));
-                                    }
-                                    __m256i s16[R];
-#pragma GCC unroll 4
-                                    for (std::size_t r = 0; r < R; ++r) s16[r] = _mm256_setzero_si256();
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-                                    for (int g = 4; g < 8; ++g)
-                                    {
-                                        const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(w_panel[t][g]));
-#pragma GCC unroll 4
-                                        for (std::size_t r = 0; r < R; ++r)
-                                            s16[r] = _mm256_add_epi16(s16[r], _mm256_maddubs_epi16(
-                                                w, _mm256_set1_epi32(nativeActivationWord(a_rows[r][t], g * 4))));
-                                    }
-                                    const __m256 sc = _mm256_load_ps(sc_panel[t]);
-                                    const __m256 mn = _mm256_load_ps(mn_panel[t]);
-#pragma GCC unroll 4
-                                    for (std::size_t r = 0; r < R; ++r)
-                                    {
-                                        const int rr = r0 + static_cast<int>(r);
-                                        const __m256i dot = _mm256_add_epi32(
-                                            _mm256_load_si256(reinterpret_cast<const __m256i *>(dlo[r])),
-                                            _mm256_madd_epi16(s16[r], ones16));
-                                        _mm256_store_ps(fp_buf[r], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
-                                            _mm256_load_ps(fp_buf[r]), dot, sc, a_rows[r][t].sum_qs, mn, act_scale[rr][t]));
-                                    }
-                                }
-#pragma GCC unroll 4
-                                for (std::size_t r = 0; r < R; ++r)
-                                {
-                                    float *p_dst = (kt == 0) ? (out_buf[row_base + r0 + r] + col) : (part_buf[r0 + r] + col);
-                                    _mm256_storeu_ps(p_dst, _mm256_load_ps(fp_buf[r]));
-                                }
-                            };
-                            int r = 0;
-                            for (; r + 4 <= nr; r += 4) consume.template operator()<4>(r);
-                            if (r + 3 <= nr) { consume.template operator()<3>(r); r += 3; }
-                            if (r + 2 <= nr) { consume.template operator()<2>(r); r += 2; }
-                            if (r < nr) consume.template operator()<1>(r);
-                        }
-                        first = last;
-                    }
-                    if (kt > 0)
-                    {
-                        for (int r = 0; r < nr; ++r)
-                        {
-                            float *dst = out_buf[row_base + r];
-                            const float *src = part_buf[r];
-                            for (int s = 0; s < 8; ++s)
-                                _mm256_storeu_ps(dst + s * 8,
-                                    foldPartitionAVX2<Policy>(_mm256_loadu_ps(dst + s * 8), _mm256_load_ps(src + s * 8)));
-                        }
-                    }
-                }
-            }
-        }
     } // namespace avx2_cb_detail
 
     // =========================================================================
@@ -2007,15 +1823,16 @@ namespace llaminar2::cpu::native_quantised
         bool accumulate,
         __m256i decode_lut,
         int partitions = 1,
-        int blocks_per_partition = 0)
+        int blocks_per_partition = 0,
+        const uint8_t *next_chunk_data = nullptr)
     {
         auto run = [&]<NibbleDotAVX2 D>() {
             if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                 avx2_cb_detail::projectPlainNibblePolicyAVX2<D, Rows, Tree, CPUProjectionNumericalPolicy::GPUAlignedExpert>(
-                    packed, a, c, chunk, kb_start, kb_end, accumulate, decode_lut, partitions, blocks_per_partition);
+                    packed, a, c, chunk, kb_start, kb_end, accumulate, decode_lut, partitions, blocks_per_partition, next_chunk_data);
             else
                 avx2_cb_detail::projectPlainNibblePolicyAVX2<D, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative>(
-                    packed, a, c, chunk, kb_start, kb_end, accumulate, decode_lut, partitions, blocks_per_partition);
+                    packed, a, c, chunk, kb_start, kb_end, accumulate, decode_lut, partitions, blocks_per_partition, next_chunk_data);
         };
         switch (nibbleDotAVX2(packed.codebook_id))
         {
@@ -2169,26 +1986,6 @@ namespace llaminar2::cpu::native_quantised
                 avx2_cb_detail::projectQ5StripChunkOrderedPolicyAVX2<false, Pol::BackendNative>(
                     packed, row_ptrs, strip_rows, out_buf, chunk, kb_start, kb_end, k_tiles, bpt);
         }
-    }
-
-    inline void projectQ5KStripChunkOrderedAVX2(
-        const CPUNativeQuantisedPackedWeights &packed,
-        const Q8_1Block *const *row_ptrs,
-        int strip_rows,
-        float (*out_buf)[64],
-        int chunk,
-        int kb_start,
-        int kb_end,
-        int k_tiles,
-        int bpt) noexcept
-    {
-        using Pol = CPUProjectionNumericalPolicy;
-        if (packed.numerical_policy == Pol::GPUAlignedExpert)
-            avx2_cb_detail::projectQ5KStripChunkOrderedPolicyAVX2<Pol::GPUAlignedExpert>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, kb_start, kb_end, k_tiles, bpt);
-        else
-            avx2_cb_detail::projectQ5KStripChunkOrderedPolicyAVX2<Pol::BackendNative>(
-                packed, row_ptrs, strip_rows, out_buf, chunk, kb_start, kb_end, k_tiles, bpt);
     }
 
 #undef LLAMINAR_AVX2_CB_EXACT_FP

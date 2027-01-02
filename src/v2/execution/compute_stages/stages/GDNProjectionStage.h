@@ -141,6 +141,16 @@ namespace llaminar2
         explicit GDNProjectionStage(Params params);
 
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                params_.input && params_.w_qkv && params_.output_qkv &&
+                params_.w_z && params_.output_z && params_.w_a && params_.output_a &&
+                params_.w_b && params_.output_b && params_.m >= 1 && params_.k > 0)
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         /**
          * @brief Identify selected arithmetic, all original bindings and borrowed row topology.

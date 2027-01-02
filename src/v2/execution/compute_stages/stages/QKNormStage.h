@@ -76,6 +76,17 @@ namespace llaminar2
         explicit QKNormStage(Params params);
 
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                params_.input && params_.output && params_.gamma &&
+                params_.input->native_type() == TensorType::FP32 &&
+                params_.output->native_type() == TensorType::FP32 &&
+                params_.gamma->native_type() == TensorType::FP32)
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         ComputeStageType type() const override { return ComputeStageType::QK_NORM; }
         size_t estimatedFlops() const override;
         size_t estimatedMemoryBytes() const override;

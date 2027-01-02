@@ -342,6 +342,18 @@ namespace llaminar2
         bool allowsZeroOutput() const override { return false; }
         bool isCollectiveStage() const override { return sp_prefill_tp_ctx_ != nullptr; }
         bool isGraphCapturable() const override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                !params_.owned_rows &&
+                !sp_prefill_tp_ctx_ &&
+                params_.input && params_.gate_weights &&
+                params_.output_indices && params_.output_weights &&
+                params_.seq_len >= 1)
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
         /**
          * @brief Enable Sequence-Parallel CPU prefill routing across TP ranks.
@@ -610,6 +622,7 @@ namespace llaminar2
          *         view was bound to the current workspace.
          */
         bool bindRouterLogitsDeviceView();
+        bool team_post_ok_ = true;
 
     };
 

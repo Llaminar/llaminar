@@ -3355,7 +3355,14 @@ namespace llaminar2
             !kv_cache_only && use_device_condition_tokens &&
             token_count == 1 && request_batch == 1 &&
             shouldUseCompactMTPDraftShardArgmax();
+        const bool use_cpu_greedy_shadow_argmax =
+            !state_.device_id.is_gpu() &&
+            !kv_cache_only &&
+            token_count == 1 && request_batch == 1 &&
+            cpu_ordinary_greedy_shadow_argmax_enabled_ &&
+            !mtp_request_penalty_policy_.enabled();
         input.compact_shard_argmax = use_compact_shard_argmax;
+        input.cpu_greedy_shadow_argmax = use_cpu_greedy_shadow_argmax;
         if (use_compact_shard_argmax)
         {
             input.argmax_partial_values_device = static_cast<float *>(argmax_partial_vals_dev_);
@@ -3388,7 +3395,8 @@ namespace llaminar2
             sidecar_cache.moe_epoch_sensitive != sidecar_moe_epoch_sensitive ||
             sidecar_cache.moe_placement_epoch != sidecar_moe_epoch_key;
         const bool compact_shard_argmax_changed =
-            sidecar_cache.compact_shard_argmax != use_compact_shard_argmax;
+            sidecar_cache.compact_shard_argmax != use_compact_shard_argmax ||
+            sidecar_cache.cpu_greedy_shadow_argmax != use_cpu_greedy_shadow_argmax;
         const bool needs_graph_rebuild =
             missing_cached_graph ||
             terminal_hidden_binding_changed ||
@@ -3444,6 +3452,7 @@ namespace llaminar2
             sidecar_cache.uses_device_token_ids = use_device_condition_tokens;
             sidecar_cache.uses_device_position_ids = use_device_position_ids;
             sidecar_cache.compact_shard_argmax = use_compact_shard_argmax;
+            sidecar_cache.cpu_greedy_shadow_argmax = use_cpu_greedy_shadow_argmax;
             sidecar_cache.condition_token_slot = condition_token_slot;
             sidecar_cache.condition_token_device = condition_token_device;
             sidecar_cache.position_ids_device = effective_position_ids_device;

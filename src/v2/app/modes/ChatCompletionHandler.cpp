@@ -1360,22 +1360,35 @@ namespace llaminar2
                     ++j;
                 }
 
-                if (!valid_split || steps.size() < 2)
+                if (!valid_split || steps.size() < 2 || j == i)
                 {
                     out.push_back(msg);
                     continue;
                 }
 
+                std::vector<bool> step_has_tool_result(steps.size(), false);
                 for (size_t k = i; k < j; ++k)
                 {
                     const auto &tool_msg = raw_messages[k];
                     if (!tool_msg.contains("tool_call_id") ||
-                        !tool_msg["tool_call_id"].is_string() ||
-                        owner_step.find(tool_msg["tool_call_id"].get_ref<const std::string &>()) == owner_step.end())
+                        !tool_msg["tool_call_id"].is_string())
                     {
                         valid_split = false;
                         break;
                     }
+                    const auto owner_it =
+                        owner_step.find(tool_msg["tool_call_id"].get_ref<const std::string &>());
+                    if (owner_it == owner_step.end())
+                    {
+                        valid_split = false;
+                        break;
+                    }
+                    step_has_tool_result[owner_it->second] = true;
+                }
+                for (size_t step_idx = 0; valid_split && step_idx + 1 < steps.size(); ++step_idx)
+                {
+                    if (!step_has_tool_result[step_idx])
+                        valid_split = false;
                 }
 
                 if (!valid_split)

@@ -278,7 +278,7 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
                     if(value<0)throw std::invalid_argument("Ngram provision wire requires normalized nonnegative graph geometry");
                     append(out,static_cast<std::uint32_t>(value));
                 }
-                if(c.tp_coordinate< -1 || c.tp_coordinate>=8)
+                if(c.tp_coordinate< -1 || c.tp_coordinate>=16)
                     throw std::invalid_argument("Ngram wire TP coordinate is out of range");
                 append(out,static_cast<std::uint32_t>(c.tp_coordinate+1));
                 append(out,static_cast<std::uint32_t>(c.tp_topology));
@@ -531,7 +531,7 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
                     field=static_cast<int>(value);
                 }
                 const auto coordinate=in.read<std::uint32_t>(),topology=in.read<std::uint32_t>();
-                if(coordinate>8 || topology>static_cast<std::uint32_t>(ImmutableRowTableTPTopology::HomogeneousFullMainRankLocal))
+                if(coordinate>16 || topology>static_cast<std::uint32_t>(ImmutableRowTableTPTopology::HomogeneousFullMainGlobalCPU))
                     throw std::invalid_argument("Ngram wire TP provenance is invalid");
                 const auto queryStart = in.read<std::uint32_t>(), kvStart = in.read<std::uint32_t>(), assignedKVHeads = in.read<std::uint32_t>();
                 if (queryStart > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||

@@ -26,6 +26,7 @@
  */
 
 #include "execution/PromptEmbeddingAdmission.h"
+#include "utils/LlaminarPaths.h"
 #include "execution/qwen4exp/PooledImmutableParticipantExecutionPolicy.h"
 #include "../../../utils/OpenMPUtils.h"
 #include "execution/qwen4exp/PooledImmutableLocalHotTransportGeometry.h"
@@ -1476,7 +1477,7 @@ namespace llaminar2
             if (!value || traceEnvIsFalsey(value))
                 return {};
             if (traceEnvIsTruthy(value))
-                return "/tmp/llaminar_moe_rebalance_trace.jsonl";
+                return paths::defaultMoERebalanceTracePath();
             return value;
         }
 

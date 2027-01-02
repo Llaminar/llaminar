@@ -90,4 +90,27 @@ inline void write(ISALevel isa, const float *streams, int count, int hidden, con
 {
     detail::columns::detail::forLanes(isa, [&]<class L>(L, int d) { return detail::write<L>(d, streams, count, hidden, block, post, comb, output); });
 }
+
+/** @brief Update only elements `[d_begin, d_end)` of one row; bit-identical to `write`. */
+inline void writeRange(ISALevel isa, const float *streams, int count, int hidden, int d_begin, int d_end,
+    const float *block, const float *post, const float *comb, float *output) noexcept
+{
+    detail::columns::detail::forLanes(isa, [&]<class L>(L, int rel) {
+        int d = d_begin + rel;
+        for (; d + L::lanes <= d_end; d += L::lanes)
+        {
+            typename L::F in[kMaxStreams];
+            for (int j = 0; j < count; ++j) in[j] = L::load(streams + static_cast<std::size_t>(j) * hidden + d);
+            const auto added = L::load(block + d);
+            for (int k = 0; k < count; ++k)
+            {
+                auto sum = L::product(L::broadcast(post + k), added);
+                for (int j = 0; j < count; ++j)
+                    sum = L::template advance<detail::columns::Step::Separate>(L::broadcast(comb + j * count + k), in[j], sum);
+                L::store(output + static_cast<std::size_t>(k) * hidden + d, sum);
+            }
+        }
+        return d - d_begin;
+    });
+}
 } // namespace llaminar2::deepseek4::cpu_streams

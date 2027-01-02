@@ -38,20 +38,33 @@ namespace llaminar2
         /**
          * @brief Execute an independent per-row embedding kernel across [0, num_tokens).
          *
-         * EmbeddingStage opts into CPURetainedTeamMode::MasterSingle inside a
-         * retained OpenMP team, so only Thread 0 invokes the kernel while workers
-         * wait or prefetch. Therefore, any call already inside an enclosing OpenMP
-         * region (@ref ::llaminar::v2::inLexicalWorkshare) must stay strictly
-         * serial and never emit a worksharing construct or inner team fork.
+         * Inside an enclosing OpenMP region (@ref ::llaminar::v2::inLexicalWorkshare),
+         * MasterSingle callers invoke this kernel on Thread 0 alone while workers wait,
+         * so execution stays strictly serial unless every worker entered a
+         * @ref ::llaminar::v2::ScopedCollectiveWorkshare (`EmbeddingStage` CollectiveTeam).
          * Outside an enclosing team, small batches (< @ref kParallelEmbeddingMinRows)
-         * also run serially to avoid decode fork overhead, while large prefill
-         * chunks fork one tracked team via @ref OMP_WORKSHARE_REGION.
+         * run serially to avoid decode fork overhead, while large prefill chunks fork
+         * one tracked team via @ref OMP_WORKSHARE_REGION.
          */
         template <typename RowFn>
         void forEachEmbeddingRow(int num_tokens, RowFn &&fn)
         {
-            if (num_tokens < kParallelEmbeddingMinRows ||
-                ::llaminar::v2::inLexicalWorkshare())
+            if (num_tokens <= 1)
+            {
+                if (num_tokens == 1)
+                    fn(0);
+                return;
+            }
+            if (::llaminar::v2::inLexicalWorkshare())
+            {
+                if (!::llaminar::v2::inCollectiveWorkshare())
+                {
+                    for (int row = 0; row < num_tokens; ++row)
+                        fn(row);
+                    return;
+                }
+            }
+            else if (num_tokens < kParallelEmbeddingMinRows)
             {
                 for (int row = 0; row < num_tokens; ++row)
                     fn(row);
@@ -81,6 +94,8 @@ namespace llaminar2
         {
             if (num_tokens < 2)
                 return;
+            if (::llaminar::v2::inLexicalWorkshare() && omp_get_thread_num() != 0)
+                return;
 
             PerfStatsCollector::addCounter(
                 "kernel",
@@ -95,6 +110,43 @@ namespace llaminar2
                  {"weight_route", weight_route},
                  {"token_source", "host"},
                  {"invocation_policy", "single_grouped_call"}});
+        }
+
+        inline void applyFP32Rows(
+            const float *embed_data,
+            const int *token_ids,
+            int num_tokens,
+            int d_model,
+            float *output,
+            bool vocab_parallel,
+            int vocab_offset,
+            int local_vocab_size)
+        {
+            if (!vocab_parallel)
+            {
+                forEachEmbeddingRow(num_tokens, [&](int i)
+                {
+                    int token_id = token_ids[i];
+                    std::memcpy(output + static_cast<size_t>(i) * d_model,
+                                embed_data + static_cast<size_t>(token_id) * d_model,
+                                static_cast<size_t>(d_model) * sizeof(float));
+                });
+                return;
+            }
+            forEachEmbeddingRow(num_tokens, [&](int i)
+            {
+                int token_id = token_ids[i];
+                int local_id = token_id - vocab_offset;
+                if (local_id < 0 || local_id >= local_vocab_size)
+                {
+                    std::memset(output + static_cast<size_t>(i) * d_model, 0,
+                                static_cast<size_t>(d_model) * sizeof(float));
+                    return;
+                }
+                std::memcpy(output + static_cast<size_t>(i) * d_model,
+                            embed_data + static_cast<size_t>(local_id) * d_model,
+                            static_cast<size_t>(d_model) * sizeof(float));
+            });
         }
     } // namespace
 
@@ -118,35 +170,8 @@ namespace llaminar2
                 return false;
             }
 
-            // Direct memcpy for FP32 output (with vocab-parallel sharding support)
-            if (!vocab_parallel_)
-            {
-                forEachEmbeddingRow(num_tokens, [&](int i)
-                {
-                    int token_id = token_ids[i];
-                    std::memcpy(output + static_cast<size_t>(i) * d_model,
-                                embed_data + static_cast<size_t>(token_id) * d_model,
-                                static_cast<size_t>(d_model) * sizeof(float));
-                });
-                return true;
-            }
-
-            forEachEmbeddingRow(num_tokens, [&](int i)
-            {
-                int token_id = token_ids[i];
-                int local_id = token_id - vocab_offset_;
-                if (local_id < 0 || local_id >= local_vocab_size_)
-                {
-                    // Token belongs to a different rank's shard — output zeros
-                    std::memset(output + static_cast<size_t>(i) * d_model, 0,
-                                static_cast<size_t>(d_model) * sizeof(float));
-                    return;
-                }
-                std::memcpy(output + static_cast<size_t>(i) * d_model,
-                            embed_data + static_cast<size_t>(local_id) * d_model,
-                            static_cast<size_t>(d_model) * sizeof(float));
-            });
-
+            applyFP32Rows(embed_data, token_ids, num_tokens, d_model, output,
+                          vocab_parallel_, vocab_offset_, local_vocab_size_);
             return true;
         }
         else
@@ -330,28 +355,37 @@ namespace llaminar2
             output->numel() < static_cast<size_t>(num_tokens) * static_cast<size_t>(d_model))
             return false;
 
-        // Compute vocab-parallel sharding state
-        // When the embedding table is column-parallel sharded, each rank holds
-        // vocab_size/tp_degree rows. Tokens outside the local range must produce zeros;
-        // the subsequent AllReduce sums partial results across ranks.
+        // Compute vocab-parallel sharding state into stack-local variables so
+        // CollectiveTeam execution inside a retained OpenMP team never races on
+        // kernel member fields.
+        int local_vocab_size = 0;
+        int vocab_offset = 0;
         if (explicit_vocab_range_)
         {
-            if (local_vocab_size_ <= 0)
-                local_vocab_size_ = static_cast<int>(embed_table->rows());
+            local_vocab_size = local_vocab_size_ > 0
+                                   ? local_vocab_size_
+                                   : static_cast<int>(embed_table->rows());
+            vocab_offset = vocab_offset_;
         }
         else
         {
-            local_vocab_size_ = static_cast<int>(embed_table->rows());
-            vocab_offset_ = 0;
+            local_vocab_size = static_cast<int>(embed_table->rows());
+            vocab_offset = 0;
             if (mpi_ctx && mpi_ctx->world_size() > 1)
             {
-                vocab_offset_ = mpi_ctx->rank() * local_vocab_size_;
+                vocab_offset = mpi_ctx->rank() * local_vocab_size;
             }
         }
-        vocab_parallel_ = explicit_vocab_range_ ||
-                          (mpi_ctx && mpi_ctx->world_size() > 1) ||
-                          vocab_offset_ != 0 ||
-                          local_vocab_size_ < static_cast<int>(embed_table->rows());
+        const bool vocab_parallel = explicit_vocab_range_ ||
+                                    (mpi_ctx && mpi_ctx->world_size() > 1) ||
+                                    vocab_offset != 0 ||
+                                    local_vocab_size < static_cast<int>(embed_table->rows());
+        if (!::llaminar::v2::inLexicalWorkshare())
+        {
+            local_vocab_size_ = local_vocab_size;
+            vocab_offset_ = vocab_offset;
+            vocab_parallel_ = vocab_parallel;
+        }
 
         // =====================================================================
         // Fast path: FP32 embedding table — no dequantization needed
@@ -366,11 +400,10 @@ namespace llaminar2
             {
                 if (output->native_type() != TensorType::FP32)
                     return false;
-                const bool ok = apply(embed_data, token_ids, num_tokens, d_model,
-                                      output->mutable_data(), mpi_ctx, device_idx);
-                if (ok)
-                    recordCPUGroupedEmbeddingCall(embed_table, output, num_tokens, d_model, "direct_fp32");
-                return ok;
+                applyFP32Rows(embed_data, token_ids, num_tokens, d_model,
+                              output->mutable_data(), vocab_parallel, vocab_offset, local_vocab_size);
+                recordCPUGroupedEmbeddingCall(embed_table, output, num_tokens, d_model, "direct_fp32");
+                return true;
             }
             else if constexpr (std::is_same_v<TensorT, BF16Tensor>)
             {
@@ -478,9 +511,9 @@ namespace llaminar2
 
             forEachEmbeddingRow(num_tokens, [&](int row)
             {
-                const int local_id = token_ids[row] - vocab_offset_;
+                const int local_id = token_ids[row] - vocab_offset;
                 auto *destination = output_bytes + static_cast<size_t>(row) * row_bytes;
-                if (local_id < 0 || local_id >= local_vocab_size_)
+                if (local_id < 0 || local_id >= local_vocab_size)
                 {
                     std::memset(destination, 0, row_bytes);
                     return;
@@ -543,9 +576,9 @@ namespace llaminar2
             float *out = output->mutable_data();
             forEachEmbeddingRow(num_tokens, [&](int row)
             {
-                const int64_t local_id = static_cast<int64_t>(token_ids[row]) - vocab_offset_;
+                const int64_t local_id = static_cast<int64_t>(token_ids[row]) - vocab_offset;
                 float *destination = out + static_cast<size_t>(row) * d_model;
-                if (local_id < 0 || local_id >= local_vocab_size_)
+                if (local_id < 0 || local_id >= local_vocab_size)
                     std::memset(destination, 0, static_cast<size_t>(d_model) * sizeof(float));
                 else
                     embed_table->to_fp32_row(static_cast<size_t>(local_id), destination);
@@ -588,8 +621,8 @@ namespace llaminar2
             forEachEmbeddingRow(num_tokens, [&](int row)
             {
                 alignas(64) float source_block[256];
-                const int64_t local_id = static_cast<int64_t>(token_ids[row]) - vocab_offset_;
-                if (local_id < 0 || local_id >= local_vocab_size_)
+                const int64_t local_id = static_cast<int64_t>(token_ids[row]) - vocab_offset;
+                if (local_id < 0 || local_id >= local_vocab_size)
                 {
                     const size_t bytes_per_row = std::is_same_v<TensorT, Q8_1Tensor>
                         ? static_cast<size_t>(d_model / 32) * sizeof(Q8_1Block)

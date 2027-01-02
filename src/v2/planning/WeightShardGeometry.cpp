@@ -156,6 +156,14 @@ namespace llaminar2
                 total = profile.n_heads;
                 break;
             case WeightDimensionType::KVHeads:
+                if (profile.n_kv_heads > 0 && profile.n_kv_heads < total_shards)
+                {
+                    return {
+                        .start = 0u,
+                        .count = static_cast<size_t>(profile.n_kv_heads),
+                        .total = static_cast<size_t>(profile.n_kv_heads),
+                    };
+                }
                 total = profile.n_kv_heads;
                 break;
             case WeightDimensionType::FFNHidden:

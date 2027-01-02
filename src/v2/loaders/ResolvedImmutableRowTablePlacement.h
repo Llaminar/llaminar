@@ -34,6 +34,20 @@ public:
     bool isGPUAdaptive() const noexcept;
     /** @return Whether this is the checked fixed-head source component; no serving selector exists yet. */
     bool isFixedHeadShards() const noexcept;
+    /** @return Whether this is a cross-node CPU RAM fixed-head shard placement. */
+    bool isCPUFixedHeadShard() const noexcept;
+    /** @brief Immutable shard coordinates for a cross-node CPU RAM fixed-head placement. */
+    struct CPUFixedHeadCoordinates final {
+        int shard_index = 0;
+        int total_shards = 0;
+        std::size_t first_head = 0;
+        std::size_t head_count = 0;
+        bool operator==(const CPUFixedHeadCoordinates &) const = default;
+    };
+    /** @return Exact original-native source range for this rank's CPU fixed-head shard. */
+    ImmutableRowTableSourceRange cpuFixedHeadSourceRange() const;
+    /** @return Exact TP shard and head-partition coordinates for this CPU fixed-head shard. */
+    CPUFixedHeadCoordinates cpuFixedHeadCoordinates() const;
     /** @return Exact decoder for the native observation interval, issued by this resolved placement. */
     ImmutableRowTableObservationMode terminalObservationMode() const noexcept {
         using Mode = ImmutableRowTableObservationMode;
@@ -140,9 +154,22 @@ private:
                 (!pipeline || *pipeline == *other.pipeline);
         }
     };
+    /** @brief Cross-node CPU TP fixed-head RAM shard owned by one rank-local host allocator. */
+    struct CPUFixedHeadShard {
+        ImmutableRowTableExtent extent;
+        ImmutableRowTableSourceRange range;
+        PhysicalMemoryAllocatorIdentity owner;
+        ImmutableRowTableHostPlacement locality;
+        CPUFixedHeadCoordinates coordinates;
+        bool operator==(const CPUFixedHeadShard &) const = default;
+    };
     /** @brief Declare checked fixed source ownership; PMA admission remains separately required before materialization. */
     explicit ResolvedImmutableRowTablePlacement(ImmutableRowTableLayoutGeometry fixed_layout,
         std::shared_ptr<const ImmutableFixedHeadPipelineProjection> pipeline = {});
+    /** @brief Seal cross-node CPU TP fixed-head RAM shard ownership after complete PMA admission. */
+    ResolvedImmutableRowTablePlacement(ImmutableRowTableExtent extent,
+        ImmutableRowTableSourceRange range, PhysicalMemoryAllocatorIdentity owner,
+        ImmutableRowTableHostPlacement locality, CPUFixedHeadCoordinates coordinates);
     /** @brief Seal existing whole-tier ownership after complete PMA admission. */
     ResolvedImmutableRowTablePlacement(ImmutableRowTableStoragePolicy storage, ImmutableRowTableExtent extent,
         std::vector<PhysicalMemoryAllocatorIdentity> allocators,
@@ -155,6 +182,6 @@ private:
         std::vector<qwen4exp::PooledImmutableLocalHotGeometry> local_hot = {});
     /** @brief Require exact membership before projecting either alternative. */
     void requireConsumer(PhysicalMemoryAllocatorIdentity identity) const;
-    std::variant<WholeTier,HostAdaptive,FixedHeadShards,GPUAdaptive> value_;
+    std::variant<WholeTier,HostAdaptive,FixedHeadShards,GPUAdaptive,CPUFixedHeadShard> value_;
 };
 } // namespace llaminar2

@@ -20,6 +20,7 @@
 #include "kernels/cpu/CPURetainedTeamBarrier.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedContributionContract.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
+#include "kernels/cpu/primitives/SIMDFastExp.h"
 #include "kernels/cpu/qwen4exp/CPUQwen4ExpSIMD.h"
 #include "utils/CPUFeatures.h"
 #include "tensors/AlignedVector.h"
@@ -158,7 +159,7 @@ namespace llaminar2::cpu::qwen4exp
         }
 
     private:
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__) && defined(__FMA__)
         template <bool GPUAligned>
         LLAMINAR_COMPACT_INJECT_EXACT_FP
         static inline __m128 accumulateBlock128(
@@ -184,7 +185,9 @@ namespace llaminar2::cpu::qwen4exp
                 return _mm_fmadd_ps(dot_fp32, combined, acc);
             }
         }
+#endif
 
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         template <bool GPUAligned>
         void executeAVX512(const Q8_1Block *A_q8, float *out) const noexcept
         {
@@ -357,6 +360,74 @@ namespace llaminar2::cpu::qwen4exp
             std::memcpy(out, acc, static_cast<size_t>(live_n_) * sizeof(float));
         }
 
+#if defined(__AVX2__) && defined(__FMA__)
+        template <bool GPUAligned>
+        void executeAVX2(const Q8_1Block *A_q8, float *out) const noexcept
+        {
+            const int bpr = blocks_per_row_;
+            const int g4_count = bpr / 4;
+            const uint8_t *const w4_base = w_4blk_.data();
+            const float *const sc_base = scales_.data();
+            const __m128i kSignFlip = _mm_set1_epi8(static_cast<char>(0x80u));
+            __m128 fp = _mm_setzero_ps();
+
+            auto eval_block = [&](const uint8_t *w_groups_base, size_t group_stride,
+                                  const Q8_1Block &a, const float *sc_ptr) noexcept
+            {
+                __m256i acc_pairs = _mm256_setzero_si256();
+#pragma GCC unroll 8
+                for (int group = 0; group < 8; ++group)
+                {
+                    const __m128i wu = _mm_load_si128(
+                        reinterpret_cast<const __m128i *>(w_groups_base + static_cast<size_t>(group) * group_stride));
+                    const __m256i ws16 = _mm256_cvtepi8_epi16(_mm_xor_si128(wu, kSignFlip));
+                    const __m128i aw = _mm_set1_epi32(
+                        cpu::native_quantised::nativeActivationWord(a, group * 4));
+                    const __m256i as16 = _mm256_cvtepi8_epi16(aw);
+                    acc_pairs = _mm256_add_epi32(acc_pairs, _mm256_madd_epi16(ws16, as16));
+                }
+                // acc_pairs holds [c0_lo, c0_hi, c1_lo, c1_hi | c2_lo, c2_hi, c3_lo, c3_hi]
+                const __m128i lo = _mm256_castsi256_si128(acc_pairs);
+                const __m128i hi = _mm256_extracti128_si256(acc_pairs, 1);
+                const __m128i dots4 = _mm_hadd_epi32(lo, hi);
+                const __m128 dot_f = _mm_cvtepi32_ps(dots4);
+                const __m128 ws = _mm_load_ps(sc_ptr);
+                const __m128 as = _mm_set1_ps(cpu::native_quantised::nativeQuantisedFP16ScaleToFP32(a.d));
+                fp = accumulateBlock128<GPUAligned>(fp, dot_f, ws, as);
+            };
+
+            for (int g4 = 0; g4 < g4_count; ++g4)
+            {
+                const int kb0 = g4 * 4;
+                const uint8_t *const wp = w4_base + static_cast<size_t>(g4) * 512u;
+                if (g4 + 2 < g4_count)
+                {
+                    const char *const pf = reinterpret_cast<const char *>(wp + 1024u);
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf + 128, _MM_HINT_T0);
+                    _mm_prefetch(pf + 256, _MM_HINT_T0);
+                    _mm_prefetch(pf + 384, _MM_HINT_T0);
+                }
+                eval_block(wp + 0u, 64u, A_q8[kb0 + 0], sc_base + static_cast<size_t>(kb0 + 0) * 4u);
+                eval_block(wp + 16u, 64u, A_q8[kb0 + 1], sc_base + static_cast<size_t>(kb0 + 1) * 4u);
+                eval_block(wp + 32u, 64u, A_q8[kb0 + 2], sc_base + static_cast<size_t>(kb0 + 2) * 4u);
+                eval_block(wp + 48u, 64u, A_q8[kb0 + 3], sc_base + static_cast<size_t>(kb0 + 3) * 4u);
+            }
+
+            const int tail_start = g4_count * 4;
+            for (int kb = tail_start; kb < bpr; ++kb)
+            {
+                const int tb = kb - tail_start;
+                const uint8_t *const wt = w_tail_.data() + static_cast<size_t>(tb) * 128u;
+                eval_block(wt, 16u, A_q8[kb], sc_base + static_cast<size_t>(kb) * 4u);
+            }
+
+            alignas(16) float tmp4[4];
+            _mm_store_ps(tmp4, fp);
+            std::memcpy(out, tmp4, static_cast<size_t>(live_n_) * sizeof(float));
+        }
+#endif
+
         template <bool GPUAligned>
         void executePolicy(const Q8_1Block *A_q8, float *out, ISALevel isa) const noexcept
         {
@@ -364,6 +435,13 @@ namespace llaminar2::cpu::qwen4exp
             if (isa >= ISALevel::AVX512)
             {
                 executeAVX512<GPUAligned>(A_q8, out);
+                return;
+            }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+            if (isa >= ISALevel::AVX2)
+            {
+                executeAVX2<GPUAligned>(A_q8, out);
                 return;
             }
 #endif
@@ -398,24 +476,52 @@ namespace llaminar2::cpu::qwen4exp
         int local_c0,
         int global_c0) noexcept
     {
+        const ISALevel isa = activeISALevel();
 #if defined(__AVX512F__)
-        for (int i = 0; i < 64; i += 16)
+        if (isa >= ISALevel::AVX512)
         {
-            const int channel = global_c0 + i;
-            __m512 sum = _mm512_setzero_ps();
-            for (int branch = 0; branch < 4; ++branch)
+            for (int i = 0; i < 64; i += 16)
             {
-                const size_t goff = static_cast<size_t>(branch) * static_cast<size_t>(local_hidden) + local_c0 + i;
-                const size_t noff = static_cast<size_t>(branch) * static_cast<size_t>(hidden) + channel;
-                sum = _mm512_fmadd_ps(
-                    ::llaminar2::qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(local_up_gate + goff)),
-                    _mm512_loadu_ps(norm_in + noff), sum);
+                const int channel = global_c0 + i;
+                __m512 sum = _mm512_setzero_ps();
+                for (int branch = 0; branch < 4; ++branch)
+                {
+                    const size_t goff = static_cast<size_t>(branch) * static_cast<size_t>(local_hidden) + local_c0 + i;
+                    const size_t noff = static_cast<size_t>(branch) * static_cast<size_t>(hidden) + channel;
+                    sum = _mm512_fmadd_ps(
+                        ::llaminar2::qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(local_up_gate + goff)),
+                        _mm512_loadu_ps(norm_in + noff), sum);
+                }
+                const __m512 out_v = _mm512_mul_ps(sum, _mm512_set1_ps(0.25f));
+                _mm512_store_ps(tmp_mixed + i, out_v);
+                _mm512_storeu_ps(out_ptr + i, out_v);
             }
-            const __m512 out_v = _mm512_mul_ps(sum, _mm512_set1_ps(0.25f));
-            _mm512_store_ps(tmp_mixed + i, out_v);
-            _mm512_storeu_ps(out_ptr + i, out_v);
+            return;
         }
-#else
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (isa >= ISALevel::AVX2)
+        {
+            for (int i = 0; i < 64; i += 8)
+            {
+                const int channel = global_c0 + i;
+                __m256 sum = _mm256_setzero_ps();
+                for (int branch = 0; branch < 4; ++branch)
+                {
+                    const size_t goff = static_cast<size_t>(branch) * static_cast<size_t>(local_hidden) + local_c0 + i;
+                    const size_t noff = static_cast<size_t>(branch) * static_cast<size_t>(hidden) + channel;
+                    sum = _mm256_fmadd_ps(
+                        ::llaminar2::avx2::fast_sigmoid(_mm256_load_ps(local_up_gate + goff)),
+                        _mm256_loadu_ps(norm_in + noff), sum);
+                }
+                const __m256 out_v = _mm256_mul_ps(sum, _mm256_set1_ps(0.25f));
+                _mm256_store_ps(tmp_mixed + i, out_v);
+                _mm256_storeu_ps(out_ptr + i, out_v);
+            }
+            return;
+        }
+#endif
+        (void)isa;
         for (int i = 0; i < 64; ++i)
         {
             const int channel = global_c0 + i;
@@ -431,7 +537,50 @@ namespace llaminar2::cpu::qwen4exp
             tmp_mixed[i] = out_v;
             out_ptr[i] = out_v;
         }
-#endif
+    }
+
+    /**
+     * @brief Runtime cache-adaptive gate for 1xCPU linear 4-branch HC up streaming.
+     *
+     * Streaming all `4 * branch_chunks` sequentially into an L2-resident `local_up_gate_[4 * hidden]`
+     * buffer eliminates the `branch_chunks` (e.g. 870 KiB) stride jump between every 21.76 KiB chunk
+     * when `4 * hidden * sizeof(float)` fits comfortably inside private L2 (`<= max(64 KiB, l2 / 4)`).
+     */
+    [[nodiscard]] inline bool canUseLinearFull4ZUp1xCPU(int hidden, size_t l2_bytes) noexcept
+    {
+        if (hidden <= 0 || (hidden % 64) != 0)
+            return false;
+        const size_t gate_bytes = static_cast<size_t>(4) * static_cast<size_t>(hidden) * sizeof(float);
+        const size_t budget = std::max<size_t>(size_t{65536u}, l2_bytes / 4u);
+        return gate_bytes <= budget;
+    }
+
+    /**
+     * @brief Parallel L2-hot 1xCPU HC ResidualRead + optional post-quant callback over `local_up_gate_`.
+     *
+     * Expects `local_up_gate_` to have just been published by `cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare`
+     * (whose trailing barrier already synchronized all workers). Runs `#pragma omp for schedule(static)`
+     * across `branch_chunks` 64-column blocks with 0-ULP parity to the fused slice path.
+     */
+    template <typename Quant64Fn>
+    inline void applyHCUpLocalGateRead1xCPUInTeam(
+        const float *local_up_gate,
+        const float *norm_in,
+        float *read_out,
+        int branch_chunks,
+        int hidden,
+        Quant64Fn &&on_block64) noexcept
+    {
+#pragma omp for schedule(static)
+        for (int lc = 0; lc < branch_chunks; ++lc)
+        {
+            alignas(64) float tmp_mixed[64];
+            const int c0 = lc * 64;
+            computeHCResidualReadBlock64FromLocalGate(
+                local_up_gate, norm_in, tmp_mixed, read_out + c0,
+                hidden, hidden, c0, c0);
+            on_block64(c0, tmp_mixed);
+        }
     }
 
     /**
@@ -1054,15 +1203,29 @@ namespace llaminar2::cpu::qwen4exp
         int tid,
         int nt) noexcept
     {
+        const ISALevel isa = activeISALevel();
         float row_max = -std::numeric_limits<float>::infinity();
         int c = 0;
 #if defined(__AVX512F__)
-        if (num_experts >= 16)
+        if (isa >= ISALevel::AVX512 && num_experts >= 16)
         {
             __m512 vmax = _mm512_set1_ps(row_max);
             for (; c + 16 <= num_experts; c += 16)
                 vmax = _mm512_max_ps(vmax, _mm512_loadu_ps(logits + c));
             row_max = _mm512_reduce_max_ps(vmax);
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2 && c + 8 <= num_experts)
+        {
+            __m256 vmax = _mm256_set1_ps(row_max);
+            for (; c + 8 <= num_experts; c += 8)
+                vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(logits + c));
+            __m128 hi = _mm256_extractf128_ps(vmax, 1);
+            __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax), hi);
+            m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+            m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+            row_max = std::max(row_max, _mm_cvtss_f32(m));
         }
 #endif
         for (; c < num_experts; ++c)
@@ -1077,26 +1240,57 @@ namespace llaminar2::cpu::qwen4exp
         const int rem = num_experts % nt;
         const int e_begin = tid * base + std::min(tid, rem);
         const int e_end = e_begin + base + (tid < rem ? 1 : 0);
-        for (int e = e_begin; e < e_end; ++e)
-            exp_buf[e] = std::exp(logits[e] - row_max);
+        int e = e_begin;
+#if defined(__AVX512F__)
+        if (isa >= ISALevel::AVX512 && e + 16 <= e_end)
+        {
+            const __m512 vm = _mm512_set1_ps(row_max);
+            for (; e + 16 <= e_end; e += 16)
+                _mm512_storeu_ps(exp_buf + e,
+                    ::llaminar2::cpu::simd_math::fastExpfAVX512(_mm512_sub_ps(_mm512_loadu_ps(logits + e), vm)));
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (isa >= ISALevel::AVX2 && e + 8 <= e_end)
+        {
+            const __m256 vm = _mm256_set1_ps(row_max);
+            for (; e + 8 <= e_end; e += 8)
+                _mm256_storeu_ps(exp_buf + e,
+                    ::llaminar2::cpu::simd_math::fastExpfAVX2(_mm256_sub_ps(_mm256_loadu_ps(logits + e), vm)));
+        }
+#endif
+        for (; e < e_end; ++e)
+            exp_buf[e] = ::llaminar2::cpu::simd_math::fastExpfScalar(logits[e] - row_max);
 
         if (nt > 1)
             ::llaminar2::cpu::retainedTeamBarrier();
 
         double sum = 0.0;
-        for (int e = 0; e < num_experts; ++e)
-            sum += exp_buf[e];
+        for (int k = 0; k < num_experts; ++k)
+            sum += exp_buf[k];
         if (sum <= 0.0)
             sum = 1.0;
         const float inv = static_cast<float>(1.0 / sum);
         int i = 0;
 #if defined(__AVX512F__)
-        const __m512 vinv = _mm512_set1_ps(inv);
-        for (; i + 16 <= num_experts; i += 16)
-            _mm512_storeu_ps(local_probs + i, _mm512_mul_ps(_mm512_loadu_ps(exp_buf + i), vinv));
+        if (isa >= ISALevel::AVX512)
+        {
+            const __m512 vinv = _mm512_set1_ps(inv);
+            for (; i + 16 <= num_experts; i += 16)
+                _mm512_storeu_ps(local_probs + i, _mm512_mul_ps(_mm512_loadu_ps(exp_buf + i), vinv));
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2)
+        {
+            const __m256 vinv = _mm256_set1_ps(inv);
+            for (; i + 8 <= num_experts; i += 8)
+                _mm256_storeu_ps(local_probs + i, _mm256_mul_ps(_mm256_loadu_ps(exp_buf + i), vinv));
+        }
 #endif
         for (; i < num_experts; ++i)
             local_probs[i] = exp_buf[i] * inv;
+        (void)isa;
     }
 } // namespace llaminar2::cpu::qwen4exp
 

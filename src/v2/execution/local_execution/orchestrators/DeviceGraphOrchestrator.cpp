@@ -16,6 +16,7 @@
 #include <chrono>
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "utils/DebugEnv.h"
+#include "utils/LlaminarPaths.h"
 #include "utils/Logger.h"
 
 namespace llaminar2
@@ -813,6 +814,7 @@ namespace llaminar2
             out << "}\n";
 
             std::lock_guard<std::mutex> lock(trace_mutex);
+            paths::ensureParentDirectoryExists(path);
             std::ofstream file(path, std::ios::out | std::ios::app);
             if (!file)
             {

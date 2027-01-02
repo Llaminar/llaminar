@@ -6495,6 +6495,27 @@ TEST_F(Test__ChatCompletionHandler, ParseRequest_LeavesForeignOrInterleavedToolC
     ASSERT_TRUE(parsed2.has_value()) << err2.json_body;
     ASSERT_EQ(parsed2->messages.size(), 5u);
     EXPECT_EQ(parsed2->messages[1].tool_calls.size(), 3u);
+    // Multi-step assistant message with no following tool results must not split
+    // into consecutive assistant messages.
+    const std::string orphan_body = R"({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_0123456789abcdef_1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_fedcba9876543210_1", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]
+            }
+        ]
+    })";
+    ChatCompletionResponse err3;
+    auto parsed3 = handler->parseRequest(orphan_body, err3);
+    ASSERT_TRUE(parsed3.has_value()) << err3.json_body;
+    ASSERT_EQ(parsed3->messages.size(), 2u);
+    EXPECT_EQ(parsed3->messages[1].tool_calls.size(), 2u);
 }
 
 TEST_F(Test__ChatCompletionHandler, HandleRequest_EmitsSharedStepMarkerAcrossCallsInOneResponse)

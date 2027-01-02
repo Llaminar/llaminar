@@ -1202,3 +1202,79 @@ TEST_F(Test__TPAllreduceStage, CanonicalSingleRequestRebindNormalizesAndRejectsT
     verify();
     EXPECT_TRUE(replacement.request_rows.has_value());
 }
+
+/** @test Cross-node GLOBAL CPU TP forwards FP16/BF16/FP32 wire precision on both normal and retained-team paths. */
+TEST_F(Test__TPAllreduceStage, GlobalCPUTPUsesFP16AndBF16WirePrecisionAndReportsHalfBytesInBOM)
+{
+    class MockGlobalCPUTPContext final : public ITPContext
+    {
+    public:
+        int degree() const override { return 4; }
+        int myIndex() const override { return 0; }
+        TPScope scope() const override { return TPScope::GLOBAL; }
+        CollectiveBackendType backend() const override { return CollectiveBackendType::UPI; }
+        bool allreduce(TensorBase *) override { last_precision = "fp32_legacy"; return true; }
+        bool allreduce(TensorBase *, const std::string &, size_t) override { last_precision = "fp32_legacy"; return true; }
+        bool allreduceFloats(float *, size_t) override { last_fast_precision = "fp32_legacy"; return true; }
+        bool allreduceWithPrecision(TensorBase *, const std::string &, size_t, const std::string &precision) override
+        {
+            last_precision = precision;
+            return true;
+        }
+        bool allreduceFloatsWithPrecision(float *, size_t, const std::string &precision) override
+        {
+            last_fast_precision = precision;
+            return true;
+        }
+        bool broadcast(TensorBase *, int) override { return true; }
+        bool allgather(const TensorBase *, TensorBase *) override { return true; }
+
+        std::string last_precision;
+        std::string last_fast_precision;
+    };
+
+    ScopedEnv enable_perf_stats("LLAMINAR_PERF_STATS_JSON", "1");
+    ScopedEnv fp16_min("LLAMINAR_ALLREDUCE_FP16_MIN_ELEMENTS", "0");
+    MockGlobalCPUTPContext global_ctx;
+    auto hidden = std::make_unique<FP32Tensor>(std::vector<size_t>{4u, 256u});
+
+    for (const auto &[req, expected_bytes] : std::vector<std::pair<std::string, size_t>>{
+             {"fp16", sizeof(uint16_t)}, {"bf16", sizeof(uint16_t)}, {"fp32", sizeof(float)}})
+    {
+        PerfStatsCollector::reset();
+        global_ctx.last_precision.clear();
+        global_ctx.last_fast_precision.clear();
+
+        TPAllreduceStage::Params params;
+        params.device_id = DeviceId::cpu();
+        params.tp_ctx = &global_ctx;
+        params.tensor = hidden.get();
+        params.count = hidden->numel();
+        params.stage_name = "layer0_attn_out_allreduce";
+        params.precision = req;
+
+        TPAllreduceStage stage(params);
+        ASSERT_TRUE(stage.execute(ctx_.get()));
+        EXPECT_EQ(global_ctx.last_precision, req);
+
+        const auto records = PerfStatsCollector::snapshot({"tp_allreduce_bom"});
+        const PerfStatRecord *bytes = nullptr;
+        for (const auto &record : records)
+            if (record.name == "bytes") bytes = &record;
+        ASSERT_NE(bytes, nullptr);
+        EXPECT_EQ(bytes->tags.at("scope"), "global");
+        EXPECT_EQ(bytes->tags.at("transport_precision"), req);
+        EXPECT_EQ(bytes->tags.at("element_bytes"), std::to_string(expected_bytes));
+        EXPECT_DOUBLE_EQ(bytes->value, static_cast<double>(hidden->numel() * expected_bytes));
+
+        // Retained-team fast path (when BOM disabled) must forward the exact same cached wire precision.
+        ScopedEnv disable_perf_stats("LLAMINAR_PERF_STATS_JSON", "0");
+        PerfStatsCollector::reset();
+        stage.prepareForRetainedTeam(ctx_.get());
+        ASSERT_TRUE(stage.execute(ctx_.get()));
+        EXPECT_EQ(global_ctx.last_fast_precision, req);
+    }
+
+    PerfStatsCollector::reset();
+}
+

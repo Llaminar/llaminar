@@ -101,6 +101,21 @@ namespace llaminar2::attention
     };
 
     /**
+     * @brief Arithmetic contract for dense prefill attention execution.
+     *
+     * `CanonicalFP32` preserves exact row-order FP32 accumulation (default for all
+     * decode, grouped verifier, and 0-ULP replay tests). `TiledServingPrefill`
+     * permits cache-adaptive 3-ISA tiled online-softmax execution (AMX BF16 with
+     * FP32 softmax/accumulation, AVX-512 6x4 ZMM FP32, AVX2 4x3 YMM FP32) during
+     * non-verifier CPU serving prefill.
+     */
+    enum class AttentionPrefillArithmetic : std::uint8_t
+    {
+        CanonicalFP32,
+        TiledServingPrefill,
+    };
+
+    /**
      * @brief Model-declared attention execution policy carried into a stage.
      *
      * Additional backend-independent axes belong here as typed fields. Avoid
@@ -114,6 +129,8 @@ namespace llaminar2::attention
             AttentionPrefillParallelAxis::QuerySequence;
         AttentionKeyCachePolicy key_cache{};
         kv_hadamard::KVHadamardQ81Policy q81_hadamard{}; ///< Explicit typed Q8_1 KV Hadamard basis stamped by the cache authority.
+        AttentionPrefillArithmetic prefill_arithmetic =
+            AttentionPrefillArithmetic::CanonicalFP32;
     };
 
     /**

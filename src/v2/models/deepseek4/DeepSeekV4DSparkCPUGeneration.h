@@ -173,10 +173,12 @@ private:
     const DSparkCPUCanonicalOperands view_;
     DSparkCPUExactTargetFamily target_;
     DSparkCPUAcceptedState state_;
-    ComputeGraph greedyDraft_, compactDraft_;
+    DSparkCPUCausalStoppingControl stoppingControl_{};
+    std::vector<ComputeGraph> greedyDraftByCap_, compactDraftByCap_;
     std::optional<Active> active_;
     RuntimePriceCalibrator priceCalibrator_;
     std::shared_ptr<CpuRoutedExpertStorageCache> storageCache_;
     std::uint64_t horizonStep_ = 0u;
+    int lastDraftActiveCap_ = 0;
 };
 } // namespace llaminar2::deepseek4

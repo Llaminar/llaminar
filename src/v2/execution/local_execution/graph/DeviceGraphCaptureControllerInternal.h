@@ -23,6 +23,7 @@
 #include "DeviceGraphCaptureController.h"
 #include "GraphCaptureGuard.h"
 #include "GraphCaptureStageActivity.h"
+#include "utils/LlaminarPaths.h"
 #include "RetainedParentPerfEvidence.h"
 
 #ifdef HAVE_CUDA
@@ -97,7 +98,9 @@ struct RocmDecodeTimelineProbe {
         if (nonzero < 10) return;
         if (++replay_count < 8) return;
         dumped = true;
-        FILE *f = std::fopen("/tmp/qfn-dual-rocm-prof/timeline_probe.txt", "w");
+        const std::string probe_path = paths::defaultTimelineProbePath();
+        paths::ensureParentDirectoryExists(probe_path);
+        FILE *f = std::fopen(probe_path.c_str(), "w");
         if (!f) f = stderr;
         const double tick_to_us = 1000.0 / static_cast<double>(khz);
         std::map<std::string, std::pair<int, double>> by_type;

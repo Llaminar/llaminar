@@ -18,7 +18,7 @@
  *   - NativeCPUCollectiveProgram same-node AUTO -> UPI topology flexibility
  *   - CPUNativeQuantisedTileConfig floor-K-tiles across physical-core counts
  *   - RetainedCPUMegakernel policy and Q16_1 serial quantization inside OMP_SINGLE (ON6 deadlock fix)
- *   - CPUGatedDeltaNet core-private L1d value-slice prefill (`runValueSlice` + `finalizeValueSliceState`)
+ *   - CPUGatedDeltaNet core-private L1d value-slice prefill (`runValueSlicePrecomputed` + `finalizeValueSliceState`)
  *     including non-zero initial phase and IEEE subnormal preservation (ON16b)
  *   - UnsignedInt8 L1d-resident `3row x 4z` strip prefill and `6row x 2z` SumPairs (ON16)
  *   - GroupedMoE `6row x 2z` / `3row x 4z`, `kStripMaxRows = 64` boundary (`rows = 65`), and `bpt == 1` (ON16)
@@ -33,11 +33,14 @@
 #include "collective/NativeCPUCollectiveProgram.h"
 #include "execution/compute_stages/stages/AttentionOutputGateStage.h"
 #include "execution/compute_stages/stages/FusedQKVGEMMStage.h"
+#include "execution/compute_stages/stages/GDNRecurrenceStage.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/KVCacheAppendStage.h"
+#include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/compute_stages/stages/QGateSplitStage.h"
 #include "execution/compute_stages/stages/RMSNormStage.h"
 #include "execution/compute_stages/stages/RoPEStage.h"
+#include "execution/compute_stages/stages/ShortConv1dStage.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpSparseAttentionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCPUGroupedVerifierStages.h"
@@ -45,11 +48,13 @@
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
+#include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "execution/qwen4exp/Qwen4ExpAuxiliaryState.h"
 #include "kernels/cpu/CPURingKVCache.h"
 #include "kernels/cpu/gdn/CPUFixedEpochGDN.h"
 #include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
+#include "kernels/cpu/gdn/CPUShortConvolution.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
@@ -72,6 +77,7 @@
 #include "tensors/SIMDHelpers.h"
 #include "tensors/TensorClasses.h"
 #include "utils/CPUPreparedStoreTestAdmission.h"
+#include "utils/CPUProjectionTestWorkspace.h"
 #include "utils/MPIContext.h"
 #include "utils/NativeQuantisedTestPartialStorage.h"
 #include "utils/DebugEnv.h"
@@ -1465,19 +1471,59 @@ TEST(RetainedCPUMegakernelReplay, GDNValueSlicePrefillMatchesSingleSliceReplay)
 
         std::vector<float> slice_state = init_state;
         std::vector<float> slice_out(static_cast<size_t>(rows * d_v), -88.0f);
-        cpu_gdn_epoch::runValueSlice(layout, slice_state.data(), slice_state.data(),
-            q.data(), k.data(), v.data(), decay.data(), beta.data(),
+        const int init_phase = static_cast<int>(slice_state[0]);
+        const int max_epochs = (rows + CPUGDNStateLayout::kPeriod - 1) / CPUGDNStateLayout::kPeriod + 1;
+        std::vector<float> pre_x(static_cast<size_t>(rows * d_k), 0.0f);
+        std::vector<float> pre_c(static_cast<size_t>(rows * CPUGDNStateLayout::kPeriod), 0.0f);
+        std::vector<uint8_t> pre_f(static_cast<size_t>(max_epochs), 0u);
+        for (int e = 0; e < max_epochs; ++e)
+        {
+            const int first_cap = CPUGDNStateLayout::kPeriod - init_phase;
+            const int epoch_first = (e == 0) ? 0 : (first_cap + (e - 1) * CPUGDNStateLayout::kPeriod);
+            if (epoch_first >= rows)
+                break;
+            const int epoch_phase = (e == 0) ? init_phase : 0;
+            const int epoch_len = std::min(rows - epoch_first, CPUGDNStateLayout::kPeriod - epoch_phase);
+            const float *k_rows[CPUGDNStateLayout::kPeriod];
+            float d_arr[CPUGDNStateLayout::kPeriod];
+            float b_arr[CPUGDNStateLayout::kPeriod];
+            for (int p = 0; p < epoch_phase; ++p)
+            {
+                const float *rec = layout.record(slice_state.data(), p);
+                k_rows[p] = rec;
+                d_arr[p] = rec[d_k + d_v];
+                b_arr[p] = rec[d_k + d_v + 1];
+            }
+            for (int r = 0; r < epoch_len; ++r)
+            {
+                const int row = epoch_first + r;
+                k_rows[epoch_phase + r] = k.data() + static_cast<size_t>(row) * d_k;
+                d_arr[epoch_phase + r] = decay[static_cast<size_t>(row)];
+                b_arr[epoch_phase + r] = beta[static_cast<size_t>(row)];
+            }
+            cpu_gdn_epoch::contractEpochQueries(
+                d_k, k_rows, d_arr, b_arr,
+                q.data() + static_cast<size_t>(epoch_first) * d_k, d_k,
+                epoch_phase, epoch_len,
+                pre_x.data() + static_cast<size_t>(epoch_first) * d_k,
+                pre_c.data() + static_cast<size_t>(epoch_first) * CPUGDNStateLayout::kPeriod,
+                /*subnormal_risk=*/false);
+        }
+        cpu_gdn_epoch::runValueSlicePrecomputed(layout, slice_state.data(), slice_state.data(),
+            k.data(), v.data(), decay.data(), beta.data(),
+            pre_x.data(), pre_c.data(), pre_f.data(),
             rows, d_k, d_v, 1, slice_out.data(), d_v, 0, 64);
-        cpu_gdn_epoch::runValueSlice(layout, slice_state.data(), slice_state.data(),
-            q.data(), k.data(), v.data(), decay.data(), beta.data(),
+        cpu_gdn_epoch::runValueSlicePrecomputed(layout, slice_state.data(), slice_state.data(),
+            k.data(), v.data(), decay.data(), beta.data(),
+            pre_x.data(), pre_c.data(), pre_f.data(),
             rows, d_k, d_v, 1, slice_out.data(), d_v, 64, 128);
         cpu_gdn_epoch::finalizeValueSliceState(layout, slice_state.data(),
             k.data(), v.data(), decay.data(), beta.data(), rows, d_k, d_v, 1);
 
         EXPECT_EQ(std::memcmp(slice_out.data(), ref_out.data(), ref_out.size() * sizeof(float)), 0)
-            << "runValueSlice output mismatch rows=" << rows;
+            << "runValueSlicePrecomputed output mismatch rows=" << rows;
         EXPECT_EQ(std::memcmp(slice_state.data(), ref_state.data(), ref_state.size() * sizeof(float)), 0)
-            << "runValueSlice terminal state mismatch rows=" << rows;
+            << "runValueSlicePrecomputed terminal state mismatch rows=" << rows;
     }
 
     // Part 2: End-to-end CPUGatedDeltaNet::chunk_forward with n_heads = 4 < 8 workers
@@ -3491,9 +3537,14 @@ TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshot
                     if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
                         wc->bindWorkspace(&low_ws);
             }
-            for (auto *stage : low_lane.graph.getExecutionStages())
             {
-                ASSERT_TRUE(stage->execute(&ctx));
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                for (auto *stage : low_lane.graph.getExecutionStages())
+                {
+                    ASSERT_TRUE(stage->execute(&ctx));
+                }
+                EXPECT_LE(scope.forks(), 1u)
+                    << "RetainedCPUGroupedVerifierQSAStage must execute in <= 1 OpenMP team fork";
             }
             EXPECT_EQ(std::memcmp(low_lane.wo_out.data(), ref_lane.wo_out.data(),
                                   low_lane.wo_out.numel() * sizeof(float)), 0);
@@ -3502,6 +3553,736 @@ TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshot
             EXPECT_EQ(std::memcmp(low_lane.prior.raw_data(), ref_lane.prior.raw_data(),
                                   low_lane.prior.size_bytes()), 0);
         }
+    }
+}
+
+/**
+ * @test Pure-CPU DeviceGraphExecutor::execute(StageRunPolicy::full()) coalesces a full
+ *       multi-stage prefill wave (RMSNorm, QGateSplit, RoPE, QSA PrepareReplay + SnapshotPrior +
+ *       CommitPartial, KVCacheAppend, ShortConv1d, GDNRecurrence, GEMM) into ONE single OpenMP
+ *       team fork with zero deadlocks and 0-ULP bit identity vs 1-thread execution.
+ */
+TEST(RetainedCPUMegakernelReplay, PureCPUFullPolicyRetainedTeamSingleForkWaveReplay)
+{
+    if (!llaminar2::hasCPUBackend())
+        llaminar2::initCPUBackend(-1);
+
+    constexpr int kM = 16;
+    constexpr int kH = 256;
+    constexpr int kHeads = 2;
+    constexpr int kKvHeads = 1;
+    constexpr int kHeadDim = 128;
+    constexpr int kGdnHeads = 2;
+    constexpr int kGdnDim = 64;
+    constexpr int kConvChannels = kGdnHeads * kGdnDim;
+    constexpr int kConvKernel = 4;
+    constexpr int kTokenCap = 64;
+
+    using Float = Qwen4ExpFloatBinding;
+    using Int = Qwen4ExpIntBinding;
+
+    const auto x_vals = makeDeterministicFloats(static_cast<size_t>(kM * kH), 1201);
+    const auto gamma_vals = makeDeterministicFloats(kH, 1202);
+    const auto q_raw_vals = makeDeterministicFloats(static_cast<size_t>(kM * kHeads * 2 * kHeadDim), 1203);
+    const auto k_vals = makeDeterministicFloats(static_cast<size_t>(kM * kKvHeads * kHeadDim), 1204);
+    const auto v_vals = makeDeterministicFloats(static_cast<size_t>(kM * kKvHeads * kHeadDim), 1205);
+    const auto qsa_raw_k_vals = makeDeterministicFloats(static_cast<size_t>(kM * 128), 1206);
+    const auto qsa_partial_vals = makeDeterministicFloats(4u * 128u, 1207);
+    const auto conv_in_vals = makeDeterministicFloats(static_cast<size_t>(kM * kConvChannels), 1208);
+    const auto conv_w_vals = makeDeterministicFloats(static_cast<size_t>(kConvChannels * kConvKernel), 1209);
+    const auto gdn_q_vals = makeDeterministicFloats(static_cast<size_t>(kM * kGdnHeads * kGdnDim), 1210);
+    const auto gdn_v_vals = makeDeterministicFloats(static_cast<size_t>(kM * kGdnHeads * kGdnDim), 1211);
+    const auto gdn_alpha_vals = makeDeterministicFloats(static_cast<size_t>(kM * kGdnHeads), 1212);
+    const auto gdn_beta_vals = makeDeterministicFloats(static_cast<size_t>(kM * kGdnHeads), 1213);
+
+    FP32Tensor gamma{{kH}};
+    for (int i = 0; i < kH; ++i)
+        gamma.mutable_data()[i] = 1.0f + 0.1f * gamma_vals[static_cast<size_t>(i)];
+    FP32Tensor conv_weight{{static_cast<size_t>(kConvChannels), static_cast<size_t>(kConvKernel)}};
+    std::copy_n(conv_w_vals.data(), conv_weight.numel(), conv_weight.mutable_data());
+    FP32Tensor a_log{{kGdnHeads}}, dt_bias{{kGdnHeads}};
+    std::fill_n(a_log.mutable_data(), kGdnHeads, -0.5f);
+    std::fill_n(dt_bias.mutable_data(), kGdnHeads, 0.1f);
+
+    std::unique_ptr<TensorBase> gemm_w;
+    if (activeISALevel() != ISALevel::Scalar)
+        gemm_w = TestTensorFactory::createQ4_KRandom({static_cast<size_t>(kH), static_cast<size_t>(kH)}, 1299u);
+    else
+        gemm_w = makeFP32Tensor(kH, kH, makeDeterministicFloats(static_cast<size_t>(kH * kH), 1299));
+    PreparedWeightStore store{ModelContextId{99501}};
+    admitCPUPreparedStoreForTest(store, {gemm_w.get()});
+    auto w_binding = makePreparedWeightTestBinding(gemm_w.get(), DeviceId::cpu(), "blk.0.wave_gemm.weight", store.modelId());
+    w_binding.prepared = store.prepareGemm(w_binding);
+
+    struct WaveLane
+    {
+        MPIContext mpi{0, 1, MPI_COMM_WORLD};
+        std::shared_ptr<IKVCache> kv_cache;
+        CPUShortConvolution short_conv_kernel;
+        CPUGatedDeltaNet gdn_kernel;
+        FP32Tensor x{{kM, kH}}, normed{{kM, kH}}, gemm_out{{kM, kH}};
+        FP32Tensor q_raw{{kM, kHeads * 2 * kHeadDim}}, q_split{{kM, kHeads * kHeadDim}},
+            gate_split{{kM, kHeads * kHeadDim}}, k_proj{{kM, kKvHeads * kHeadDim}},
+            v_proj{{kM, kKvHeads * kHeadDim}};
+        FP32Tensor qsa_raw_k{{kM, 128}}, qsa_partial{{4, 128}};
+        INT32Tensor replay{{3}}, prior{{388}}, traffic{{2}};
+        FP32Tensor conv_in{{kM, kConvChannels}}, conv_out{{kM, kConvChannels}};
+        std::vector<float> conv_state;
+        FP32Tensor gdn_q{{kM, kGdnHeads * kGdnDim}}, gdn_v{{kM, kGdnHeads * kGdnDim}},
+            gdn_alpha{{kM, kGdnHeads}}, gdn_beta{{kM, kGdnHeads}},
+            gdn_out{{kM, kGdnHeads * kGdnDim}};
+        std::vector<float> gdn_state;
+        ComputeGraph graph;
+        DeviceWorkspaceManager workspace{DeviceId::cpu(), 1u << 22};
+    };
+
+    const CPUGDNStateLayout gdn_layout(kGdnHeads, kGdnDim, kGdnDim);
+    auto init_and_build = [&](WaveLane &ln) {
+        ln.kv_cache = createCPURingKVCache(
+            ActivationPrecision::FP32, ln.mpi, 1, 1, kTokenCap, kKvHeads, kHeadDim, DeviceId::cpu());
+        std::copy_n(x_vals.data(), ln.x.numel(), ln.x.mutable_data());
+        std::copy_n(q_raw_vals.data(), ln.q_raw.numel(), ln.q_raw.mutable_data());
+        std::copy_n(k_vals.data(), ln.k_proj.numel(), ln.k_proj.mutable_data());
+        std::copy_n(v_vals.data(), ln.v_proj.numel(), ln.v_proj.mutable_data());
+        std::copy_n(qsa_raw_k_vals.data(), ln.qsa_raw_k.numel(), ln.qsa_raw_k.mutable_data());
+        std::copy_n(qsa_partial_vals.data(), ln.qsa_partial.numel(), ln.qsa_partial.mutable_data());
+        std::copy_n(conv_in_vals.data(), ln.conv_in.numel(), ln.conv_in.mutable_data());
+        std::copy_n(gdn_q_vals.data(), ln.gdn_q.numel(), ln.gdn_q.mutable_data());
+        std::copy_n(gdn_v_vals.data(), ln.gdn_v.numel(), ln.gdn_v.mutable_data());
+        std::copy_n(gdn_alpha_vals.data(), ln.gdn_alpha.numel(), ln.gdn_alpha.mutable_data());
+        std::copy_n(gdn_beta_vals.data(), ln.gdn_beta.numel(), ln.gdn_beta.mutable_data());
+        ln.conv_state.assign(static_cast<size_t>(kConvChannels * (kConvKernel - 1)), 0.0f);
+        ln.gdn_state.assign(static_cast<size_t>(kGdnHeads) * static_cast<size_t>(gdn_layout.headFloats()), 0.0f);
+        std::fill_n(ln.gemm_out.mutable_data(), ln.gemm_out.numel(), -55.0f);
+        std::fill_n(ln.gdn_out.mutable_data(), ln.gdn_out.numel(), -66.0f);
+
+        RMSNormStage::Params norm_p;
+        norm_p.device_id = DeviceId::cpu();
+        norm_p.mpi_ctx = &ln.mpi;
+        norm_p.input = &ln.x;
+        norm_p.output = &ln.normed;
+        norm_p.gamma = &gamma;
+        norm_p.seq_len = kM;
+        ln.graph.addNode("w_rmsnorm", std::make_unique<RMSNormStage>(norm_p), DeviceId::cpu());
+
+        QGateSplitStage::Params split_p;
+        split_p.device_id = DeviceId::cpu();
+        split_p.mpi_ctx = &ln.mpi;
+        split_p.input = &ln.q_raw;
+        split_p.output_q = &ln.q_split;
+        split_p.output_gate = &ln.gate_split;
+        split_p.seq_len = kM;
+        split_p.n_heads = kHeads;
+        split_p.head_dim = kHeadDim;
+        ln.graph.addNode("w_q_split", std::make_unique<QGateSplitStage>(split_p), DeviceId::cpu());
+        ln.graph.addDependency("w_q_split", "w_rmsnorm");
+
+        RoPEStage::Params rope_p;
+        rope_p.device_id = DeviceId::cpu();
+        rope_p.mpi_ctx = &ln.mpi;
+        rope_p.Q = &ln.q_split;
+        rope_p.K = &ln.k_proj;
+        rope_p.n_heads = kHeads;
+        rope_p.n_kv_heads = kKvHeads;
+        rope_p.head_dim = kHeadDim;
+        rope_p.pos_offset = 0;
+        rope_p.theta_base = 10000.0f;
+        rope_p.seq_len = kM;
+        rope_p.partial_rotary_factor = 0.5f;
+        ln.graph.addNode("w_rope", std::make_unique<RoPEStage>(rope_p), DeviceId::cpu());
+        ln.graph.addDependency("w_rope", "w_q_split");
+
+        using QSAStage = QwenSparseAttentionStage;
+        const Int replay_b(ln.replay, BufferId::QFN_QSA_REPLAY);
+        ln.graph.addNode("w_qsa_prepare",
+            std::make_unique<QSAStage>(QSAStage::Params{
+                .device_id = DeviceId::cpu(),
+                .mpi_ctx = &ln.mpi,
+                .rowCapacity = kM,
+                .tokenCapacity = kTokenCap,
+                .replay = replay_b,
+                .operation = QSAStage::PrepareReplay{
+                    *ln.kv_cache, 0, 0, std::nullopt,
+                    QSAStage::PrepareReplay::ContiguousPositions{0}, std::nullopt}}),
+            DeviceId::cpu());
+        ln.graph.addDependency("w_qsa_prepare", "w_rope");
+
+        ln.graph.addNode("w_qsa_snapshot_prior",
+            std::make_unique<QSAStage>(QSAStage::Params{
+                .device_id = DeviceId::cpu(),
+                .mpi_ctx = &ln.mpi,
+                .rowCapacity = kM,
+                .tokenCapacity = kTokenCap,
+                .replay = replay_b,
+                .operation = QSAStage::SnapshotPrior{
+                    Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
+                    {Int(ln.prior, BufferId::QFN_QSA_TRANSACTION_PRIOR)},
+                    Int(ln.traffic, BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC),
+                    std::nullopt}}),
+            DeviceId::cpu());
+        ln.graph.addDependency("w_qsa_snapshot_prior", "w_qsa_prepare");
+
+        KVCacheAppendStage::Params kva_p;
+        kva_p.device_id = DeviceId::cpu();
+        kva_p.mpi_ctx = &ln.mpi;
+        kva_p.K = &ln.k_proj;
+        kva_p.V = &ln.v_proj;
+        kva_p.kv_cache = ln.kv_cache.get();
+        kva_p.layer_idx = 0;
+        kva_p.seq_idx = 0;
+        kva_p.num_tokens = kM;
+        kva_p.batch_size = 1;
+        kva_p.seq_len = kM;
+        ln.graph.addNode("w_kv_append", std::make_unique<KVCacheAppendStage>(kva_p), DeviceId::cpu());
+        ln.graph.addDependency("w_kv_append", "w_qsa_snapshot_prior");
+
+        Int live_rows_b = replay_b;
+        live_rows_b.byteOffset += sizeof(int);
+        ln.graph.addNode("w_qsa_commit_partial",
+            std::make_unique<QSAStage>(QSAStage::Params{
+                .device_id = DeviceId::cpu(),
+                .mpi_ctx = &ln.mpi,
+                .rowCapacity = kM,
+                .tokenCapacity = kTokenCap,
+                .replay = replay_b,
+                .operation = QSAStage::CommitPartial{
+                    Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
+                    Float(ln.qsa_raw_k, BufferId::QFN_QSA_RAW_KEY),
+                    live_rows_b,
+                    Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS)}}),
+            DeviceId::cpu());
+        ln.graph.addDependency("w_qsa_commit_partial", "w_kv_append");
+
+        ShortConv1dStage::Params sc_p;
+        sc_p.device_id = DeviceId::cpu();
+        sc_p.mpi_ctx = &ln.mpi;
+        sc_p.input = &ln.conv_in;
+        sc_p.output = &ln.conv_out;
+        sc_p.weight = &conv_weight;
+        sc_p.conv_state = ln.conv_state.data();
+        sc_p.seq_len = kM;
+        sc_p.channels = kConvChannels;
+        sc_p.kernel_size = kConvKernel;
+        sc_p.layer_idx = 0;
+        sc_p.kernel = &ln.short_conv_kernel;
+        ln.graph.addNode("w_short_conv", std::make_unique<ShortConv1dStage>(sc_p), DeviceId::cpu());
+        ln.graph.addDependency("w_short_conv", "w_qsa_commit_partial");
+
+        GDNRecurrenceStage::Params gdn_p;
+        gdn_p.device_id = DeviceId::cpu();
+        gdn_p.mpi_ctx = &ln.mpi;
+        gdn_p.Q = &ln.gdn_q;
+        gdn_p.K = &ln.conv_out;
+        gdn_p.V = &ln.gdn_v;
+        gdn_p.alpha = &ln.gdn_alpha;
+        gdn_p.beta = &ln.gdn_beta;
+        gdn_p.A_log = &a_log;
+        gdn_p.dt_bias = &dt_bias;
+        gdn_p.output = &ln.gdn_out;
+        gdn_p.recurrence_state = ln.gdn_state.data();
+        gdn_p.seq_len = kM;
+        gdn_p.n_heads = kGdnHeads;
+        gdn_p.n_k_heads = kGdnHeads;
+        gdn_p.d_k = kGdnDim;
+        gdn_p.d_v = kGdnDim;
+        gdn_p.chunk_size = 64;
+        gdn_p.use_qk_l2norm = true;
+        gdn_p.layer_idx = 0;
+        gdn_p.kernel = &ln.gdn_kernel;
+        ln.graph.addNode("w_gdn", std::make_unique<GDNRecurrenceStage>(gdn_p), DeviceId::cpu());
+        ln.graph.addDependency("w_gdn", "w_short_conv");
+
+        GEMMStage::Params gemm_p;
+        gemm_p.device_id = DeviceId::cpu();
+        gemm_p.mpi_ctx = &ln.mpi;
+        gemm_p.A = &ln.normed;
+        gemm_p.B = gemm_w.get();
+        gemm_p.C = &ln.gemm_out;
+        gemm_p.m = kM;
+        gemm_p.n = kH;
+        gemm_p.k = kH;
+        gemm_p.alpha = 1.0f;
+        gemm_p.beta = 0.0f;
+        gemm_p.transpose_B = (gemm_w->native_type() == TensorType::FP32);
+        gemm_p.prepared_ref = w_binding.prepared;
+        gemm_p.prepared_store = &store;
+        ln.graph.addNode("w_gemm", std::make_unique<GEMMStage>(gemm_p), DeviceId::cpu());
+        ln.graph.addDependency("w_gemm", "w_gdn");
+
+        ln.graph.buildFastSchedule();
+        WorkspaceRequirements reqs;
+        for (auto *stage : ln.graph.getExecutionStages())
+            if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                reqs.merge(wc->getWorkspaceRequirements(kM, kH, kH));
+        ASSERT_TRUE(ln.workspace.allocate(reqs));
+        for (auto *stage : ln.graph.getExecutionStages())
+            if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                wc->bindWorkspace(&ln.workspace);
+    };
+
+    WaveLane ref_lane, mt_lane;
+    {
+        llaminar::v2::ThreadCountGuard single(1);
+        init_and_build(ref_lane);
+    }
+    {
+        llaminar::v2::ThreadCountGuard team(4);
+        init_and_build(mt_lane);
+    }
+
+    // Every stage in this 10-stage pure-CPU prefill wave must participate in the retained team.
+    for (auto *stage : mt_lane.graph.getExecutionStages())
+        EXPECT_NE(stage->cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::None)
+            << "Stage " << stage->name() << " broke retained CPU team wave";
+
+    struct ScopedDisableBufferValidation
+    {
+        bool prev_buffers;
+        bool prev_inputs;
+        ScopedDisableBufferValidation()
+            : prev_buffers(mutableDebugEnv().validation.validate_buffers),
+              prev_inputs(mutableDebugEnv().validation.validate_inputs)
+        {
+            mutableDebugEnv().validation.validate_buffers = false;
+            mutableDebugEnv().validation.validate_inputs = false;
+        }
+        ~ScopedDisableBufferValidation()
+        {
+            mutableDebugEnv().validation.validate_buffers = prev_buffers;
+            mutableDebugEnv().validation.validate_inputs = prev_inputs;
+        }
+    } disable_validation;
+
+    GraphExecutorConfig exec_cfg;
+    exec_cfg.enable_profiling = false;
+    exec_cfg.enable_validation = false;
+
+    {
+        llaminar::v2::ThreadCountGuard single(1);
+        CPUDeviceContext ctx(DeviceId::cpu(), 1);
+        DeviceGraphExecutor exec(exec_cfg);
+        ASSERT_TRUE(exec.execute(ref_lane.graph, &ctx));
+    }
+    {
+        llaminar::v2::ThreadCountGuard team(4);
+        CPUDeviceContext ctx(DeviceId::cpu(), 4);
+        DeviceGraphExecutor exec(exec_cfg);
+        const llaminar::v2::OpenMPTeamForkScope scope;
+        ASSERT_TRUE(exec.execute(mt_lane.graph, &ctx));
+        if (!PerfStatsCollector::cpuStageTimingEnabled())
+        {
+            EXPECT_EQ(scope.forks(), 1u)
+                << "Entire 10-stage pure-CPU full-policy prefill wave must execute in 1 OpenMP fork";
+        }
+    }
+
+    EXPECT_EQ(std::memcmp(mt_lane.normed.data(), ref_lane.normed.data(), ref_lane.normed.size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.q_split.data(), ref_lane.q_split.data(), ref_lane.q_split.size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.gate_split.data(), ref_lane.gate_split.data(), ref_lane.gate_split.size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.k_proj.data(), ref_lane.k_proj.data(), ref_lane.k_proj.size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.prior.raw_data(), ref_lane.prior.raw_data(), ref_lane.prior.size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.qsa_partial.data(), ref_lane.qsa_partial.data(), ref_lane.qsa_partial.size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.conv_out.data(), ref_lane.conv_out.data(), ref_lane.conv_out.size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.conv_state.data(), ref_lane.conv_state.data(), ref_lane.conv_state.size() * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.gdn_out.data(), ref_lane.gdn_out.data(), ref_lane.gdn_out.size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.gdn_state.data(), ref_lane.gdn_state.data(), ref_lane.gdn_state.size() * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(mt_lane.gemm_out.data(), ref_lane.gemm_out.data(), ref_lane.gemm_out.size_bytes()), 0);
+}
+
+/**
+ * @test Every Unsloth codebook executes TwoTermQ8 (`cpuQ8ResidualCorrectedProjection`) across
+ *       M={1, 4, 16} with 0-ULP bit identity vs serial M=1 and <= 1 OpenMP team fork.
+ */
+TEST(RetainedCPUMegakernelReplay, AllUnslothCodebooksTwoTermQ8SingleForkBitExactReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    constexpr int kN = 128;
+    constexpr int kK = 256;
+    constexpr int kBpr = kK / Q8_1Block::BLOCK_SIZE;
+
+    const auto &formats = quantizedMoEVerifierFormats();
+    ASSERT_GE(formats.size(), 18u);
+
+    for (size_t fi = 0; fi < formats.size(); ++fi)
+    {
+        const auto &fmt = formats[fi];
+        SCOPED_TRACE(::testing::Message() << "TwoTermQ8 format=" << fmt.label);
+        auto w = fmt.create({static_cast<size_t>(kN), static_cast<size_t>(kK)},
+                            14000u + static_cast<uint32_t>(fi) * 19u);
+        Kernel gemm(w.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+        ASSERT_TRUE(gemm.isValid());
+        const auto &packed = gemm.packedWeights();
+
+        for (const int M : {1, 4, 16})
+        {
+            const auto x = makeDeterministicFloats(static_cast<size_t>(M * kK), 1400 + static_cast<int>(fi) * 13 + M);
+            std::vector<float> ref(static_cast<size_t>(M * kN), -77.0f);
+            {
+                llaminar::v2::ThreadCountGuard single(1);
+                std::vector<Q8_1Block> p1(kBpr), r1(kBpr);
+                for (int r = 0; r < M; ++r)
+                {
+                    cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
+                        packed, x.data() + static_cast<size_t>(r * kK),
+                        ref.data() + static_cast<size_t>(r * kN),
+                        DeviceRowRange::fullyActive(1), p1, r1);
+                }
+            }
+
+            llaminar::v2::ThreadCountGuard team(4);
+            std::vector<float> got(static_cast<size_t>(M * kN), -88.0f);
+            std::vector<Q8_1Block> pm(static_cast<size_t>(M * kBpr)), rm(static_cast<size_t>(M * kBpr));
+            const llaminar::v2::OpenMPTeamForkScope scope;
+            cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
+                packed, x.data(), got.data(), DeviceRowRange::fullyActive(M), pm, rm);
+            EXPECT_LE(scope.forks(), 1u)
+                << "TwoTermQ8 must execute in <= 1 OpenMP fork for " << fmt.label << " M=" << M;
+            EXPECT_EQ(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)), 0)
+                << "TwoTermQ8 0-ULP mismatch for " << fmt.label << " M=" << M;
+        }
+    }
+}
+
+/**
+ * @test Single-rank fused CPU MoERoutingStage (FP16 & BF16 gate weights, M=16) matches
+ *       CPUMoEKernel::routeWithTensors 0-ULP bit-exact and runs in <= 1 OpenMP fork both
+ *       standalone and coalesced with RMSNormStage inside DeviceGraphExecutor::execute.
+ */
+TEST(RetainedCPUMegakernelReplay, SingleRankFusedMoERoutingZeroUlpAndSingleForkReplay)
+{
+    if (!llaminar2::hasCPUBackend())
+        llaminar2::initCPUBackend(-1);
+
+    constexpr int kM = 16;
+    constexpr int kD = 256;
+    constexpr int kExperts = 16;
+    constexpr int kTopK = 4;
+
+    const auto x_vals = makeDeterministicFloats(static_cast<size_t>(kM * kD), 1501);
+    const auto g_vals = makeDeterministicFloats(static_cast<size_t>(kExperts * kD), 1502);
+    const auto gamma_vals = makeDeterministicFloats(kD, 1503);
+
+    FP32Tensor hidden{{kM, kD}};
+    std::copy_n(x_vals.data(), hidden.numel(), hidden.mutable_data());
+    FP32Tensor gamma{{kD}};
+    for (int i = 0; i < kD; ++i)
+        gamma.mutable_data()[i] = 1.0f + 0.05f * gamma_vals[static_cast<size_t>(i)];
+
+    FP16Tensor gate_fp16{{kExperts, kD}};
+    BF16Tensor gate_bf16{{kExperts, kD}};
+    for (size_t i = 0; i < g_vals.size(); ++i)
+    {
+        static_cast<uint16_t *>(gate_fp16.raw_mutable_data())[i] = fp32_to_fp16(g_vals[i]);
+        static_cast<uint16_t *>(gate_bf16.raw_mutable_data())[i] = floatToBF16(g_vals[i]);
+    }
+
+    const std::array<TensorBase *, 2> gates = {&gate_fp16, &gate_bf16};
+    for (TensorBase *gate : gates)
+    {
+        for (const bool norm_topk : {true, false})
+        {
+            SCOPED_TRACE(::testing::Message()
+                         << "gate=" << (gate == &gate_fp16 ? "FP16" : "BF16")
+                         << " norm_topk=" << norm_topk);
+
+            FP32Tensor ref_idx{{static_cast<size_t>(kM * kTopK)}};
+            FP32Tensor ref_wt{{static_cast<size_t>(kM * kTopK)}};
+            const size_t q8_blocks = static_cast<size_t>(kM) * static_cast<size_t>(kD / Q8_1Block::BLOCK_SIZE);
+            CPUMoEKernel oracle;
+            oracle.bindRouterQ8HiddenStorage(AlignedVector<Q8_1Block>(q8_blocks));
+            {
+                llaminar::v2::ThreadCountGuard single(1);
+                MoERoutingResult oracle_res;
+                ASSERT_TRUE(oracle.routeWithTensors(
+                    &hidden, gate, kM, kD, kExperts, kTopK, norm_topk,
+                    &ref_idx, &ref_wt, oracle_res));
+            }
+            const Q8_1Block *ref_q8 = oracle.publishedRouterQ8Hidden(hidden.data(), kM, kD);
+            ASSERT_NE(ref_q8, nullptr);
+
+            FP32Tensor got_idx{{static_cast<size_t>(kM * kTopK)}};
+            FP32Tensor got_wt{{static_cast<size_t>(kM * kTopK)}};
+            std::fill_n(got_idx.mutable_data(), got_idx.numel(), -1.0f);
+            std::fill_n(got_wt.mutable_data(), got_wt.numel(), -1.0f);
+
+            MPIContext mpi{0, 1, MPI_COMM_WORLD};
+            auto owner = std::make_shared<MoERoutedPipelineKernelOwner>();
+            MoERoutingStage::Params rp;
+            rp.device_id = DeviceId::cpu();
+            rp.mpi_ctx = &mpi;
+            rp.input = &hidden;
+            rp.seq_len = kM;
+            rp.d_model = kD;
+            rp.gate_weights = gate;
+            rp.num_experts = kExperts;
+            rp.top_k = kTopK;
+            rp.norm_topk_prob = norm_topk;
+            rp.layer_idx = 0;
+            rp.routed_pipeline_kernel_owner = owner;
+            rp.output_indices = &got_idx;
+            rp.output_weights = &got_wt;
+            MoERoutingStage stage(rp);
+            EXPECT_EQ(stage.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::CollectiveTeam);
+
+            CPUProjectionTestWorkspace ws(stage.getWorkspaceRequirements(kM, kD, 0));
+            stage.bindWorkspace(ws.get());
+
+            {
+                llaminar::v2::ThreadCountGuard team(4);
+                CPUDeviceContext ctx(DeviceId::cpu(), 4);
+                stage.prepareForRetainedTeam(&ctx);
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                ASSERT_TRUE(stage.execute(&ctx));
+                EXPECT_LE(scope.forks(), 1u)
+                    << "Single-rank MoERoutingStage must execute in <= 1 OpenMP fork";
+            }
+
+            EXPECT_EQ(std::memcmp(got_idx.data(), ref_idx.data(), ref_idx.size_bytes()), 0);
+            EXPECT_EQ(std::memcmp(got_wt.data(), ref_wt.data(), ref_wt.size_bytes()), 0);
+            auto *stage_kernel = dynamic_cast<CPUMoEKernel *>(owner->kernel.get());
+            ASSERT_NE(stage_kernel, nullptr);
+            const Q8_1Block *got_q8 = stage_kernel->publishedRouterQ8Hidden(hidden.data(), kM, kD);
+            ASSERT_NE(got_q8, nullptr);
+            EXPECT_EQ(std::memcmp(got_q8, ref_q8, q8_blocks * sizeof(Q8_1Block)), 0);
+        }
+    }
+
+    // Coalesced RMSNormStage + MoERoutingStage retained wave via DeviceGraphExecutor::execute.
+    FP32Tensor normed{{kM, kD}};
+    FP32Tensor wave_idx{{static_cast<size_t>(kM * kTopK)}}, wave_wt{{static_cast<size_t>(kM * kTopK)}};
+    MPIContext mpi{0, 1, MPI_COMM_WORLD};
+    ComputeGraph graph;
+    RMSNormStage::Params np;
+    np.device_id = DeviceId::cpu();
+    np.mpi_ctx = &mpi;
+    np.input = &hidden;
+    np.output = &normed;
+    np.gamma = &gamma;
+    np.seq_len = kM;
+    graph.addNode("r_norm", std::make_unique<RMSNormStage>(np), DeviceId::cpu());
+
+    MoERoutingStage::Params rp;
+    rp.device_id = DeviceId::cpu();
+    rp.mpi_ctx = &mpi;
+    rp.input = &normed;
+    rp.seq_len = kM;
+    rp.d_model = kD;
+    rp.gate_weights = &gate_bf16;
+    rp.num_experts = kExperts;
+    rp.top_k = kTopK;
+    rp.norm_topk_prob = true;
+    rp.layer_idx = 0;
+    rp.output_indices = &wave_idx;
+    rp.output_weights = &wave_wt;
+    graph.addNode("r_route", std::make_unique<MoERoutingStage>(rp), DeviceId::cpu());
+    graph.addDependency("r_route", "r_norm");
+    graph.buildFastSchedule();
+
+    WorkspaceRequirements wave_reqs;
+    for (auto *s : graph.getExecutionStages())
+        if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(s))
+            wave_reqs.merge(wc->getWorkspaceRequirements(kM, kD, 0));
+    CPUProjectionTestWorkspace wave_ws(wave_reqs);
+    for (auto *s : graph.getExecutionStages())
+        if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(s))
+            wc->bindWorkspace(wave_ws.get());
+
+    struct ScopedDisableBufferValidation
+    {
+        bool prev_buffers;
+        bool prev_inputs;
+        ScopedDisableBufferValidation()
+            : prev_buffers(mutableDebugEnv().validation.validate_buffers),
+              prev_inputs(mutableDebugEnv().validation.validate_inputs)
+        {
+            mutableDebugEnv().validation.validate_buffers = false;
+            mutableDebugEnv().validation.validate_inputs = false;
+        }
+        ~ScopedDisableBufferValidation()
+        {
+            mutableDebugEnv().validation.validate_buffers = prev_buffers;
+            mutableDebugEnv().validation.validate_inputs = prev_inputs;
+        }
+    } disable_validation;
+
+    GraphExecutorConfig cfg;
+    cfg.enable_profiling = false;
+    cfg.enable_validation = false;
+    {
+        llaminar::v2::ThreadCountGuard team(4);
+        CPUDeviceContext ctx(DeviceId::cpu(), 4);
+        DeviceGraphExecutor exec(cfg);
+        const llaminar::v2::OpenMPTeamForkScope scope;
+        ASSERT_TRUE(exec.execute(graph, &ctx));
+        if (!PerfStatsCollector::cpuStageTimingEnabled())
+            EXPECT_EQ(scope.forks(), 1u);
+    }
+}
+
+TEST(RetainedCPUMegakernelReplay, FloatingPointOneDNNRetainedTeamDeterminismAndBarrierContract)
+{
+    // Regression: calling FloatingPointGemmKernel oneDNN paths (e.g. M=176 > 64 FP32 w_a/w_b
+    // or MoE router projections) or SwiGLU scratch materialization inside a retained OpenMP team
+    // must be 100% deterministic, race-free, fork-free inside the wave, and synchronized on a
+    // full team barrier before any downstream consumer reads the output buffer.
+    constexpr int kM = 176;
+    constexpr int kK = 256;
+    constexpr int kNAlpha = 32;
+    constexpr int kNRouter = 96;
+
+    const auto x_vals = makeDeterministicFloats(static_cast<size_t>(kM * kK), 1701);
+    const auto wa_vals = makeDeterministicFloats(static_cast<size_t>(kNAlpha * kK), 1702);
+    const auto wb_vals = makeDeterministicFloats(static_cast<size_t>(kNAlpha * kK), 1703);
+    const auto wr_vals = makeDeterministicFloats(static_cast<size_t>(kNRouter * kK), 1704);
+    const auto ba_vals = makeDeterministicFloats(kNAlpha, 1705);
+    const auto sw_up_vals = makeDeterministicFloats(static_cast<size_t>(kM * kK), 1706);
+
+    auto x = makeFP32Tensor(kM, kK, x_vals);
+    auto sw_up = makeFP32Tensor(kM, kK, sw_up_vals);
+    auto wa = makeFP32Tensor(kNAlpha, kK, wa_vals);
+    auto wb = makeFP32Tensor(kNAlpha, kK, wb_vals);
+    auto wr = makeFP32Tensor(kNRouter, kK, wr_vals);
+    auto ba = makeFP32Tensor(1, kNAlpha, ba_vals);
+
+    gemm::FloatingPointGemmKernel k_a(wa.get());
+    gemm::FloatingPointGemmKernel k_b(wb.get());
+    gemm::FloatingPointGemmKernel k_r(wr.get());
+
+    // Reference outputs computed standalone on 1 thread.
+    FP32Tensor ref_a{{kM, kNAlpha}}, ref_b{{kM, kNAlpha}}, ref_r{{kM, kNRouter}}, ref_sw{{kM, kNAlpha}};
+    FP32Tensor ref_sw1{{1, kNAlpha}};
+    FP32Tensor x1{{1, kK}}, up1{{1, kK}};
+    std::copy_n(x->data(), kK, x1.mutable_data());
+    std::copy_n(sw_up->data(), kK, up1.mutable_data());
+
+    CPUProjectionTestWorkspace ws(kM, kK);
+
+    {
+        llaminar::v2::ThreadCountGuard single(1);
+        std::vector<ITensorGemm::TensorProjectionDesc> fused = {
+            ITensorGemm::TensorProjectionDesc{&k_a, &ref_a, kNAlpha, ba.get(), "alpha"},
+            ITensorGemm::TensorProjectionDesc{&k_b, &ref_b, kNAlpha, nullptr, "beta"},
+        };
+        ASSERT_TRUE(k_a.multiply_fused_tensor(x.get(), fused, kM, kK, nullptr, ws.get()));
+        ASSERT_TRUE(k_r.multiply_tensor(x.get(), &ref_r, kM, kNRouter, kK, true, 1.0f, 0.0f, nullptr, nullptr, -1, ws.get()));
+        ASSERT_TRUE(k_a.multiply_tensor_with_fused_swiglu(x.get(), sw_up.get(), &ref_sw, kM, kNAlpha, kK, 1.0f, 0.0f, ws.get()));
+        ASSERT_TRUE(k_a.multiply_tensor_with_fused_swiglu(&x1, &up1, &ref_sw1, 1, kNAlpha, kK, 1.0f, 0.0f, ws.get()));
+    }
+
+    // Run 8 repeated iterations inside a 4-thread retained team, immediately consuming outputs
+    // in the same parallel region (with NO external barrier between producer and consumer).
+    FP32Tensor first_a{{kM, kNAlpha}}, first_b{{kM, kNAlpha}}, first_r{{kM, kNRouter}};
+    FP32Tensor first_sw{{kM, kNAlpha}}, first_sw1{{1, kNAlpha}};
+    for (int iter = 0; iter < 8; ++iter)
+    {
+        FP32Tensor out_a{{kM, kNAlpha}}, out_b{{kM, kNAlpha}}, out_r{{kM, kNRouter}};
+        FP32Tensor out_sw{{kM, kNAlpha}}, out_sw1{{1, kNAlpha}};
+        std::fill_n(out_a.mutable_data(), out_a.numel(), -999.0f);
+        std::fill_n(out_b.mutable_data(), out_b.numel(), -999.0f);
+        std::fill_n(out_r.mutable_data(), out_r.numel(), -999.0f);
+        std::fill_n(out_sw.mutable_data(), out_sw.numel(), -999.0f);
+        std::fill_n(out_sw1.mutable_data(), out_sw1.numel(), -999.0f);
+
+        // Consumer array populated immediately after each GEMM on cross-thread rows to expose
+        // any missing barrier inside FloatingPointGemmKernel.
+        std::vector<float> cross_a(static_cast<size_t>(kM * kNAlpha), 0.0f);
+        std::vector<float> cross_r(static_cast<size_t>(kM * kNRouter), 0.0f);
+        std::atomic<bool> all_ok{true};
+
+        llaminar::v2::ThreadCountGuard team(4);
+        const llaminar::v2::OpenMPTeamForkScope scope;
+        auto wave_body = [&]()
+        {
+            std::vector<ITensorGemm::TensorProjectionDesc> fused = {
+                ITensorGemm::TensorProjectionDesc{&k_a, &out_a, kNAlpha, ba.get(), "alpha"},
+                ITensorGemm::TensorProjectionDesc{&k_b, &out_b, kNAlpha, nullptr, "beta"},
+            };
+            if (!k_a.multiply_fused_tensor(x.get(), fused, kM, kK, nullptr, ws.get()))
+                all_ok.store(false, std::memory_order_relaxed);
+            // Reverse-row consumer immediately reads rows written by other threads.
+#pragma omp for schedule(static)
+            for (int r = 0; r < kM; ++r)
+            {
+                const int src_r = kM - 1 - r;
+                std::copy_n(out_a.data() + static_cast<size_t>(src_r) * kNAlpha,
+                            kNAlpha,
+                            cross_a.data() + static_cast<size_t>(src_r) * kNAlpha);
+            }
+
+            if (!k_r.multiply_tensor(x.get(), &out_r, kM, kNRouter, kK, true, 1.0f, 0.0f, nullptr, nullptr, -1, ws.get()))
+                all_ok.store(false, std::memory_order_relaxed);
+#pragma omp for schedule(static)
+            for (int r = 0; r < kM; ++r)
+            {
+                const int src_r = kM - 1 - r;
+                std::copy_n(out_r.data() + static_cast<size_t>(src_r) * kNRouter,
+                            kNRouter,
+                            cross_r.data() + static_cast<size_t>(src_r) * kNRouter);
+            }
+
+            if (!k_a.multiply_tensor_with_fused_swiglu(x.get(), sw_up.get(), &out_sw, kM, kNAlpha, kK, 1.0f, 0.0f, ws.get()))
+                all_ok.store(false, std::memory_order_relaxed);
+            if (!k_a.multiply_tensor_with_fused_swiglu(&x1, &up1, &out_sw1, 1, kNAlpha, kK, 1.0f, 0.0f, ws.get()))
+                all_ok.store(false, std::memory_order_relaxed);
+        };
+        OMP_LAYER_PARALLEL(wave_body(););
+
+        ASSERT_TRUE(all_ok.load());
+        EXPECT_EQ(scope.forks(), 1u) << "Retained oneDNN + SwiGLU wave must execute in 1 OpenMP fork";
+        EXPECT_EQ(std::memcmp(cross_a.data(), out_a.data(), out_a.size_bytes()), 0)
+            << "Downstream consumer observed incomplete multiply_fused_tensor output at iter=" << iter;
+        EXPECT_EQ(std::memcmp(cross_r.data(), out_r.data(), out_r.size_bytes()), 0)
+            << "Downstream consumer observed incomplete multiply_tensor output at iter=" << iter;
+
+        if (iter == 0)
+        {
+            std::copy_n(out_a.data(), out_a.numel(), first_a.mutable_data());
+            std::copy_n(out_b.data(), out_b.numel(), first_b.mutable_data());
+            std::copy_n(out_r.data(), out_r.numel(), first_r.mutable_data());
+            std::copy_n(out_sw.data(), out_sw.numel(), first_sw.mutable_data());
+            std::copy_n(out_sw1.data(), out_sw1.numel(), first_sw1.mutable_data());
+        }
+        else
+        {
+            EXPECT_EQ(std::memcmp(out_a.data(), first_a.data(), first_a.size_bytes()), 0) << "iter=" << iter;
+            EXPECT_EQ(std::memcmp(out_b.data(), first_b.data(), first_b.size_bytes()), 0) << "iter=" << iter;
+            EXPECT_EQ(std::memcmp(out_r.data(), first_r.data(), first_r.size_bytes()), 0) << "iter=" << iter;
+            EXPECT_EQ(std::memcmp(out_sw.data(), first_sw.data(), first_sw.size_bytes()), 0) << "iter=" << iter;
+            EXPECT_EQ(std::memcmp(out_sw1.data(), first_sw1.data(), first_sw1.size_bytes()), 0) << "iter=" << iter;
+        }
+
+        for (size_t i = 0; i < out_a.numel(); ++i)
+            ASSERT_NEAR(out_a.data()[i], ref_a.data()[i], 1e-4f) << "alpha idx=" << i;
+        for (size_t i = 0; i < out_b.numel(); ++i)
+            ASSERT_NEAR(out_b.data()[i], ref_b.data()[i], 1e-4f) << "beta idx=" << i;
+        for (size_t i = 0; i < out_r.numel(); ++i)
+            ASSERT_NEAR(out_r.data()[i], ref_r.data()[i], 1e-4f) << "router idx=" << i;
+        for (size_t i = 0; i < out_sw.numel(); ++i)
+            ASSERT_NEAR(out_sw.data()[i], ref_sw.data()[i], 1e-4f) << "swiglu idx=" << i;
+        EXPECT_EQ(std::memcmp(out_sw1.data(), ref_sw1.data(), ref_sw1.size_bytes()), 0);
+    }
+
+    // Small-M (M=2 < nt=4) serialized oneDNN fallback + strided matmul inside retained team.
+    constexpr int kSmallM = 2;
+    FP32Tensor x2{{kSmallM, kK}}, ref_r2{{kSmallM, kNRouter}}, out_r2{{kSmallM, kNRouter}};
+    std::copy_n(x->data(), static_cast<size_t>(kSmallM * kK), x2.mutable_data());
+    {
+        llaminar::v2::ThreadCountGuard single(1);
+        ASSERT_TRUE(k_r.multiply_tensor(&x2, &ref_r2, kSmallM, kNRouter, kK, true));
+    }
+    {
+        llaminar::v2::ThreadCountGuard team(4);
+        std::atomic<bool> ok2{true};
+        const llaminar::v2::OpenMPTeamForkScope scope;
+        auto small_body = [&]()
+        {
+            if (!k_r.multiply_tensor(&x2, &out_r2, kSmallM, kNRouter, kK, true))
+                ok2.store(false, std::memory_order_relaxed);
+        };
+        OMP_LAYER_PARALLEL(small_body(););
+        ASSERT_TRUE(ok2.load());
+        EXPECT_EQ(scope.forks(), 1u);
+        EXPECT_EQ(std::memcmp(out_r2.data(), ref_r2.data(), ref_r2.size_bytes()), 0);
     }
 }
 

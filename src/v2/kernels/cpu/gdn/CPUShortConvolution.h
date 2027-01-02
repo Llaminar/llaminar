@@ -172,6 +172,7 @@ namespace llaminar2
         int request_state_capacity_ = 0;
         std::vector<float> request_input_copy_;
         std::vector<float> verifier_raw_input_copy_;
+        std::vector<float> prefill_inplace_tail_;
     };
 
 } // namespace llaminar2

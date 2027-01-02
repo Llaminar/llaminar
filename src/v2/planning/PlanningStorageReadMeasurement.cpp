@@ -3,6 +3,7 @@
  * @brief Bounded cold random-row file read measurement for mmap-backed immutable lookup pricing.
  */
 #include "planning/PlanningStorageReadMeasurement.h"
+#include "loaders/ModelFileScatter.h"
 #include "utils/Logger.h"
 #include "utils/MPIContext.h"
 #include <nlohmann/json.hpp>
@@ -81,8 +82,14 @@ namespace llaminar2
 
         std::vector<std::uint64_t> buildSampleOffsets(const PlanningStorageReadRequest &request, std::size_t page_bytes)
         {
+            constexpr std::size_t kMaxSampleBytes = 24u * 1024u * 1024u;
+            const std::size_t byte_capped_queries = request.row_bytes > 0
+                ? std::max<std::size_t>(8u, kMaxSampleBytes / request.row_bytes)
+                : kMaxSampleQueries;
             const std::size_t target = static_cast<std::size_t>(
-                std::min<std::uint64_t>(kMaxSampleQueries, request.rows));
+                std::min<std::uint64_t>(
+                    std::min<std::uint64_t>(kMaxSampleQueries, byte_capped_queries),
+                    request.rows));
             std::vector<std::uint64_t> offsets;
             offsets.reserve(target);
             std::set<std::uint64_t> seen_pages;
@@ -304,14 +311,16 @@ namespace llaminar2
                     const auto text = wire.dump();
                     return std::vector<std::uint8_t>(text.begin(), text.end());
                 }
-                if (!is_root && ::access(request.path.c_str(), R_OK) != 0)
+                auto local_request = request;
+                local_request.path = ModelFileScatter::resolveLocalPath(request.path);
+                if (!is_root && ::access(local_request.path.c_str(), R_OK) != 0)
                 {
                     // Follower paths need not be locally readable unless this host is selected to serve mmap.
                     const Json wire{{"schema", kSchema}, {"status", "absent"}, {"node", self.node_id}};
                     const auto text = wire.dump();
                     return std::vector<std::uint8_t>(text.begin(), text.end());
                 }
-                const auto obs = measure(rank, self.node_id, request);
+                const auto obs = measure(rank, self.node_id, local_request);
                 const Json wire{
                     {"schema", kSchema},
                     {"status", "measured"},
@@ -391,5 +400,19 @@ namespace llaminar2
         if (queries > std::numeric_limits<std::size_t>::max() / row_bytes)
             throw std::overflow_error("Storage read traffic overflow");
         return obs.service.secondsFor(PlanningWorkUnit::Bytes, static_cast<double>(queries * row_bytes));
+    }
+
+    double PlanningStorageReadCatalog::secondsForBytes(int discovery_rank, double bytes) const
+    {
+        const auto it = by_rank_.find(discovery_rank);
+        if (it == by_rank_.end())
+            throw std::out_of_range("Missing measured storage read service for discovery rank " +
+                                    std::to_string(discovery_rank));
+        if (!std::isfinite(bytes) || bytes < 0.0)
+            throw std::invalid_argument("Storage read byte volume must be finite and non-negative");
+        if (bytes == 0.0)
+            return 0.0;
+        const auto &obs = observations_[it->second];
+        return obs.service.secondsFor(PlanningWorkUnit::Bytes, bytes);
     }
 } // namespace llaminar2

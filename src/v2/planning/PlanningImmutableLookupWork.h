@@ -11,10 +11,16 @@
 #include "planning/PhysicalMemoryAuthority.h"
 #include <cstddef>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace llaminar2 {
+/** @brief Fail-closed pricing error when a candidate's host lacks measured cold SSD read service. */
+class MissingImmutableStorageReadServiceError final : public std::invalid_argument {
+public:
+    using std::invalid_argument::invalid_argument;
+};
 class PlanningModelMetadata;
 class AdmittedOrchestrationCandidate;
 class PlanningWeightServiceModel;
@@ -63,7 +69,7 @@ struct PlanningImmutableStorageTraffic {
     std::size_t queries = 0, row_bytes = 0, read_bytes = 0;
 };
 /** @brief Distinct measured service families; no transport choice is made here. */
-enum class PlanningImmutableChannelKind { HostRequestReply, NativeRequestReply, NativeGather };
+enum class PlanningImmutableChannelKind { HostRequestReply, NativeRequestReply, NativeGather, CrossRankCPUAllgather };
 /** @brief Actual fixed-head graph payload transport; headers use equal native row gather. */
 enum class PlanningImmutableGatherProtocol { EqualDeviceRows, CountedDevicePrefix };
 /** @brief Exact live payload plus explicit protocol metadata, never admitted capacity. */
@@ -78,6 +84,7 @@ struct PlanningImmutableChannel {
     std::vector<std::size_t> owner_live_bytes;
     PlanningImmutableGatherProtocol gather_protocol=PlanningImmutableGatherProtocol::EqualDeviceRows;
     std::size_t header_bytes_per_owner=0; ///< Separate mandatory validation header, not native payload bytes.
+    std::vector<int> cpu_allgather_discovery_ranks; ///< CrossRankCPUAllgather: ordered discovery ranks in the CPU TP cohort.
 };
 /** @brief One complete invocation, with cold misses and no unobserved cache benefit. */
 struct PlanningImmutableLookupWork {

@@ -101,6 +101,7 @@ public:
         int retainedMtpCandidateRows = 0; ///< Existing canonical retained R; proves33 Decode capacity without a new admission ledger.
         const ActivationRotation *kvRotation = nullptr; ///< Optional CPU Q16_1 Hadamard rotation matching KVCacheAppendStage.
         bool terminalRowOnly = false; ///< Track 31B terminal-layer lightcone: attend ONLY on live_rows - 1.
+        bool cpuTiledPrefill = false; ///< Opt-in CPU serving prefill tiled attention (default false preserves 0-ULP FixedFP32).
     };
     /** @brief Publish only the accepted raw incomplete pool; frontier is published separately. */
     struct CommitPartial
@@ -199,6 +200,17 @@ public:
     bool restoreVerifierStateCaptureRowsFromDeviceIndices(std::span<const int> rows_view,int requestCount,int rowIndexStride,void *stream) override;
     /** @brief Inspect sealed operation identity without reading live state. */
     const Params &getParams() const noexcept { return params_; }
+    CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+    {
+        if (!device().is_cpu())
+            return CPURetainedTeamMode::None;
+        if (std::holds_alternative<Indexer>(params_.operation) ||
+            std::holds_alternative<SelectedAttention>(params_.operation) ||
+            std::holds_alternative<SnapshotPrior>(params_.operation) ||
+            std::holds_alternative<CommitPartial>(params_.operation))
+            return CPURetainedTeamMode::CollectiveTeam;
+        return CPURetainedTeamMode::MasterSingle;
+    }
     /**
      * @brief Seal the exact 4-token pre-pooled raw-key contract during pre-capture lowering.
      * @throws std::invalid_argument If this stage is not an ordinary FP32 Indexer without transactionPrior.

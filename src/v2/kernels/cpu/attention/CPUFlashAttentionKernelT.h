@@ -69,6 +69,7 @@
 #include "CPUQ8AttentionValue.h"
 #include "CPUAttentionInvocationAdmission.h"
 #include "CPUQ16AttentionMath.h"
+#include "CPUFlashAttentionTiledPrefill.h"
 #include "../primitives/VectorPrimitives.h"
 #if LLAMINAR_COMPILED_WITH_NEON
 #include "NEONAttentionMath.h"
@@ -5800,6 +5801,23 @@ namespace llaminar2
                     head_start, gqa_n_rep, sizeof(float))))
                 return false;
 
+            if (cpu::flash_tiled_prefill::canRunTiledServingPrefill(seq_len, kv_len, head_dim, mask, execution_policy))
+            {
+                if constexpr (Paged)
+                {
+                    cpu::flash_tiled_prefill::runFP32Paged(
+                        Q, *paged, output, seq_len, kv_len, n_heads, n_kv_heads, head_dim,
+                        causal, window_size, position_offset, head_start, gqa_n_rep);
+                }
+                else
+                {
+                    cpu::flash_tiled_prefill::runFP32(
+                        Q, K, V, output, seq_len, kv_len, n_heads, n_kv_heads, head_dim,
+                        causal, window_size, position_offset, head_start, gqa_n_rep, kv_logical_view);
+                }
+                return true;
+            }
+
             const auto physical_kv_row = [&](int logical_row) -> std::size_t
             {
                 return static_cast<std::size_t>(
@@ -7318,6 +7336,16 @@ namespace llaminar2
                 return false;
             }
 
+            if (cpu::flash_tiled_prefill::canRunTiledServingPrefill(seq_len, kv_len, head_dim, nullptr, execution_policy))
+            {
+                cpu::flash_tiled_prefill::runQ81(
+                    Q, k_blocks, v_blocks, output, seq_len, kv_len, n_heads, n_kv_heads, head_dim,
+                    causal, window_size, position_offset, head_start, gqa_n_rep,
+                    is_head_major, rows_per_head, blocks_per_head, blocks_per_kv_row,
+                    execution_policy.q81_hadamard, kv_logical_view);
+                return true;
+            }
+
             const std::size_t q8_head_row_bytes =
                 blocks_per_head * sizeof(Q8_1Block);
             const int kv_tile = detail::selectCPUFlashKVTile(
@@ -7587,6 +7615,24 @@ namespace llaminar2
                     physicalKVRows(kv_logical_view, kv_len), n_heads, n_kv_heads, head_dim,
                     head_start, gqa_n_rep, sizeof(std::uint16_t))))
                 return false;
+
+            if (cpu::flash_tiled_prefill::canRunTiledServingPrefill(seq_len, kv_len, head_dim, nullptr, execution_policy))
+            {
+                if constexpr (Paged)
+                {
+                    cpu::flash_tiled_prefill::runFP16Paged(
+                        Q, *paged, output, seq_len, kv_len, n_heads, n_kv_heads, head_dim,
+                        causal, window_size, position_offset, head_start, gqa_n_rep);
+                }
+                else
+                {
+                    constexpr bool is_bf16 = (Format == Native16BitKVFormat::BF16);
+                    cpu::flash_tiled_prefill::runNative16<is_bf16>(
+                        Q, K_native, V_native, output, seq_len, kv_len, n_heads, n_kv_heads, head_dim,
+                        causal, window_size, position_offset, head_start, gqa_n_rep, kv_logical_view);
+                }
+                return true;
+            }
 
             const auto physical_kv_row = [&](int logical_row) -> std::size_t
             {

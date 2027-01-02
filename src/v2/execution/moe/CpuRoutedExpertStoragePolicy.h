@@ -1,11 +1,13 @@
 /**
  * @file CpuRoutedExpertStoragePolicy.h
- * @brief Explicit policy, tier kind, and telemetry contracts for SSD-backed routed MoE experts.
+ * @brief Policy, tier kind, and telemetry contracts for SSD-backed routed MoE experts.
  *
  * Implements the configuration and observability surface for Issue #76:
  * storage-backed routed-expert tier for MoE models whose complete routed-expert
- * weights exceed admitted RAM. Storage mode is always explicitly selected and
- * never entered automatically as a fallback when a resident plan fails admission.
+ * weights exceed admitted RAM. Explicit `Resident` mode never enters SSD
+ * streaming; `Automatic` permits automatic planning to evaluate competing
+ * resident and SSD-backed candidates through the measured cost model and freeze
+ * a concrete resolved mode (`Resident` or `StorageBackedSSD`) in the plan.
  *
  * This header intentionally carries no kernel, loader, or PMA heavy headers.
  */
@@ -38,11 +40,12 @@ namespace llaminar2
         return "invalid";
     }
 
-    /** @brief Explicit storage backing mode for CPU routed MoE experts. */
+    /** @brief Storage backing mode for CPU routed MoE experts. */
     enum class MoERoutedExpertStorageMode : std::uint8_t
     {
-        Resident = 0,         ///< All routed experts are prepared and resident in RAM.
+        Resident = 0,         ///< All routed experts are prepared and resident in RAM (strict; never auto-spills).
         StorageBackedSSD = 1, ///< Routed experts stream on demand from the original GGUF into a PMA-bounded RAM cache.
+        Automatic = 2,        ///< Automatic planner evaluates resident and SSD-backed candidates and freezes the winner.
     };
 
     /** @return Stable diagnostic spelling for routed-expert storage mode. */
@@ -52,6 +55,7 @@ namespace llaminar2
         {
         case MoERoutedExpertStorageMode::Resident: return "resident";
         case MoERoutedExpertStorageMode::StorageBackedSSD: return "ssd";
+        case MoERoutedExpertStorageMode::Automatic: return "auto";
         }
         return "invalid";
     }

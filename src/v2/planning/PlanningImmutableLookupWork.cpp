@@ -94,6 +94,9 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
        g.ple_head_offsets.size()!=g.ple_heads || g.ple_head_vocab_sizes.size()!=g.ple_heads)
         throw std::invalid_argument("Immutable lookup has incomplete original row/head metadata");
     std::set<const ResolvedImmutableRowTablePlacement*> fixed_done;
+    std::vector<int> cpu_fixed_discovery_ranks;
+    std::size_t cpu_fixed_per_rank_bytes = 0;
+    int cpu_fixed_total_shards = 0;
     bool consumed=false;
     for(const auto &device:devices) {
         const int last=device.last_layer<0?profile.mainLayerCount()-1:device.last_layer;
@@ -119,6 +122,24 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
         // Every actual PLE reader decodes the full gathered source-head vector;
         // fixed storage ownership only partitions the original native reads.
         if(rows)out.memory.push_back({reader,0,volume.decodedBytes()});
+        if (mode == ImmutableRowLookupExecution::FixedHeadShardCPU) {
+            const auto coords = placement->cpuFixedHeadCoordinates();
+            const auto range = placement->cpuFixedHeadSourceRange();
+            const auto heads = headsInRange(g, range);
+            if (heads != coords.head_count)
+                throw std::invalid_argument("CPU fixed-head shard range disagrees with declared head count");
+            const auto owned = PlanningImmutableLookupVolume::forTokenHeads(
+                rows, device.batch_size, heads, g.ple_table_row_bytes, g.ple_row_elements);
+            if (rows) out.memory.push_back({reader, owned.nativeBytes(), 0});
+            if (cpu_fixed_total_shards == 0) {
+                cpu_fixed_total_shards = coords.total_shards;
+                cpu_fixed_per_rank_bytes = owned.nativeBytes();
+            } else if (cpu_fixed_total_shards != coords.total_shards) {
+                throw std::invalid_argument("CPU fixed-head shards disagree on total shard degree");
+            }
+            cpu_fixed_discovery_ranks.push_back(reader.discovery_rank);
+            continue;
+        }
         if(mode==ImmutableRowLookupExecution::FixedHeadShardGPU) {
             if(!fixed_done.insert(placement.get()).second)continue;
             std::vector<DeviceId> readers;
@@ -200,6 +221,19 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
             exchange(out,query,reader,queries,bytes);
         } else exchange(out,source,reader,queries,bytes);
     }
+    if (!cpu_fixed_discovery_ranks.empty()) {
+        if (static_cast<int>(cpu_fixed_discovery_ranks.size()) != cpu_fixed_total_shards)
+            throw std::invalid_argument("CPU fixed-head lookup lost original TP shard participants");
+        if (rows && cpu_fixed_discovery_ranks.size() > 1 && cpu_fixed_per_rank_bytes > 0) {
+            PlanningImmutableChannel ch{};
+            ch.kind = PlanningImmutableChannelKind::CrossRankCPUAllgather;
+            ch.producer = {0, cpu_fixed_discovery_ranks.front(), DeviceId::cpu()};
+            ch.consumer = ch.producer;
+            ch.response_bytes = cpu_fixed_per_rank_bytes;
+            ch.cpu_allgather_discovery_ranks = std::move(cpu_fixed_discovery_ranks);
+            out.channels.push_back(std::move(ch));
+        }
+    }
     if(!consumed && rows)throw std::invalid_argument("Immutable source has no admitted main-forward PLE consumer");
     return out;
 }
@@ -214,11 +248,11 @@ PlanningImmutableLookupCost pricePlanningImmutableLookupWork(const PlanningModel
             bool missing=false;
             for(const auto &traffic:work.memory)
                 if(!weights.hasStorageReadService(traffic.endpoint.discovery_rank))missing=true;
-            if(missing)throw std::invalid_argument("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
+            if(missing)throw MissingImmutableStorageReadServiceError("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
         }
         for(const auto &storage:work.storage_reads) {
             if(!weights.hasStorageReadService(storage.endpoint.discovery_rank))
-                throw std::invalid_argument("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
+                throw MissingImmutableStorageReadServiceError("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
         }
     }
     PlanningImmutableLookupCost result;
@@ -251,6 +285,24 @@ PlanningImmutableLookupCost pricePlanningImmutableLookupWork(const PlanningModel
                 channel.producer.device,channel.consumer.device,channel.response_bytes);
             result.communication_seconds+=request.seconds+response.seconds;
             result.qualifications.push_back(request.evidence);result.qualifications.push_back(response.evidence);
+        } else if (channel.kind == PlanningImmutableChannelKind::CrossRankCPUAllgather) {
+            const auto &peers = channel.cpu_allgather_discovery_ranks;
+            if (peers.size() < 2 || channel.response_bytes == 0)
+                throw std::invalid_argument("CPU fixed-head allgather channel requires >=2 participants and positive payload");
+            const int root_rank = peers.front();
+            for (std::size_t i = 1; i < peers.size(); ++i) {
+                if (peers[i] == root_rank) {
+                    result.compute_seconds += weights.memorySeconds(
+                        root_rank, DeviceId::cpu(), static_cast<double>(channel.response_bytes) * 2.0);
+                    continue;
+                }
+                const auto ex = communication.mpiExchange(
+                    {root_rank, peers[i], channel.response_bytes, channel.response_bytes});
+                result.communication_seconds += ex.seconds;
+                result.qualifications.push_back(ex.evidence);
+            }
+            result.qualifications.push_back(
+                "immutable CPU fixed-head allgather: measured host MPI exchange per peer for local head-shard native rows");
         } else {
             size_t total=0;for(const auto bytes:channel.owner_live_bytes)total=add(total,bytes);
             if(channel.request_bytes || total!=channel.response_bytes ||

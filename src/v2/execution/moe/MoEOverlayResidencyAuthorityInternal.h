@@ -115,7 +115,9 @@ namespace llaminar2
             for(const auto& domain:plan.domains)
                 if(domain.routed_compute_policy==RoutedExpertComputePolicy::TensorSharded && !domain.participants.empty() &&
                    (domain.participants.size()>1 || domain.participants.front().isGPU()) &&
-                   (domain.scope != (domain.participants.front().isCPU() ? ExecutionDomainScope::NODE_LOCAL : ExecutionDomainScope::RANK_LOCAL) ||
+                   ((domain.participants.front().isCPU()
+                        ? (domain.scope != ExecutionDomainScope::NODE_LOCAL && domain.scope != ExecutionDomainScope::GLOBAL)
+                        : (domain.scope != ExecutionDomainScope::RANK_LOCAL)) ||
                     domain.routed_phase_policy!=RoutedExpertPhasePolicy::Uniform ||
                     domain.routed_decode_assignment_policy!=RoutedExpertAssignmentPolicy::StaticOwner ||
                     domain.routed_prefill_assignment_policy!=RoutedExpertAssignmentPolicy::StaticOwner))

@@ -3191,9 +3191,10 @@ namespace llaminar2
 
         auto total_start = std::chrono::high_resolution_clock::now();
 
-        // Coalesce contiguous CPU retained-team megakernel + small CPU collective runs into ONE
-        // single OpenMP parallel region during pure-CPU fast decode, eliminating ~95 inter-stage
-        // OpenMP fork/joins per token (e.g. all 48 QFN layers execute inside 1 team).
+        // Coalesce contiguous CPU retained-team megakernel + CPU collective runs into ONE
+        // single OpenMP parallel region for pure-CPU execution (prefill, cache-miss decode,
+        // and fast decode) whenever no per-stage runtime diagnostics are active, eliminating
+        // inter-stage OpenMP fork/joins across the entire contiguous compute wave.
         const bool all_cpu_schedule = !ctx->isGPU() && std::all_of(
             schedule.begin(), schedule.end(),
             [](const auto &entry) {
@@ -3204,12 +3205,29 @@ namespace llaminar2
                     : entry.node->stage->device();
                 return dev.is_cpu();
             });
+        const bool validation_active =
+#if LLAMINAR_ASSERTIONS_ACTIVE
+            policy.validation &&
+            (debugEnv().validation.validate_inputs || debugEnv().validation.validate_buffers);
+#else
+            false;
+#endif
+        const bool profiling_active = policy.profiling && config_.enable_profiling;
+        const bool stage_dump_active = policy.stage_dump && debugEnv().stage_dump.enabled;
+        const bool transfer_profiling_active = policy.profiling && TransferProfiler::isEnabled();
         const bool retained_cpu_team_eligible =
-            all_cpu_schedule && !cpu_stage_timing_active && !collective_ctx_ &&
-            !isGraphCaptureActive() && !policy.coherence && !policy.weight_coherence &&
-            !policy.validation && !policy.profiling && !policy.stage_dump &&
-            !policy.snapshot_callback && !config_.snapshot_callback &&
-            !debugEnv().execution.trace_stages && !debugEnv().validation.sync_each_stage;
+            all_cpu_schedule && !cpu_stage_timing_active &&
+            !isGraphCaptureActive() &&
+            policy.graph_recording_authority == StageRunPolicy::GraphRecordingAuthority::RuntimeExecution &&
+            !validation_active && !profiling_active && !stage_dump_active &&
+            !transfer_profiling_active &&
+            !config_.snapshot_callback &&
+            !stageChecksumTraceEnabled() &&
+            !debugEnv().execution.trace_stages &&
+            !debugEnv().validation.sync_each_stage &&
+            !debugEnv().validation.trace_local_tp_pointer &&
+            !debugEnv().stage_output_print.enabled;
+        const bool need_wave_coherence = policy.coherence || policy.weight_coherence;
 
         // =====================================================================
         // Main execution loop — every path goes through here
@@ -3217,6 +3235,7 @@ namespace llaminar2
         for (size_t i = 0; i < schedule.size(); ++i)
         {
             if (retained_cpu_team_eligible &&
+                !(collective_ctx_ && schedule[i].is_collective) &&
                 schedule[i].node && schedule[i].node->stage &&
                 schedule[i].node->stage->cpuRetainedTeamMode() != IComputeStage::CPURetainedTeamMode::None)
             {
@@ -3224,6 +3243,8 @@ namespace llaminar2
                 bool has_collective_team = false;
                 while (run_end < schedule.size() && schedule[run_end].node && schedule[run_end].node->stage)
                 {
+                    if (collective_ctx_ && schedule[run_end].is_collective)
+                        break;
                     const auto mode = schedule[run_end].node->stage->cpuRetainedTeamMode();
                     if (mode == IComputeStage::CPURetainedTeamMode::None)
                         break;
@@ -3233,6 +3254,10 @@ namespace llaminar2
                 }
                 if (has_collective_team && run_end - i >= 2u)
                 {
+                    LOG_DEBUG("[DeviceGraphExecutor] Retained CPU team wave [" << i << ".." << run_end
+                              << ") stages=" << (run_end - i)
+                              << " first=" << schedule[i].node->name
+                              << " last=" << schedule[run_end - 1u].node->name);
                     const size_t run_len = run_end - i;
                     std::array<const ICPURetainedIdlePrefetch *, 512> stack_preloads{};
                     std::vector<const ICPURetainedIdlePrefetch *> heap_preloads;
@@ -3242,17 +3267,96 @@ namespace llaminar2
                         heap_preloads.assign(run_len, nullptr);
                         preload_targets = heap_preloads.data();
                     }
+                    std::vector<StageBufferContract> wave_contracts;
+                    std::unordered_set<int> written_in_wave;
+                    if (need_wave_coherence && arena_)
+                    {
+                        wave_contracts.resize(run_len);
+                        written_in_wave.reserve(run_len);
+                    }
                     for (size_t k = i; k < run_end; ++k)
                     {
                         auto *run_node = schedule[k].node;
                         if (cancellationRequested(run_node->name))
                             return false;
+                        const DeviceId stage_device = run_node->device.is_valid()
+                            ? run_node->device
+                            : run_node->stage->device();
                         if (run_node->stage->graphLaunchPreparationPolicy() ==
-                                GraphLaunchPreparationPolicy::HostEntry &&
-                            !run_node->stage->prepareGraphLaunch(ctx, nullptr))
+                                GraphLaunchPreparationPolicy::HostEntry)
                         {
-                            notifyStageFailure(run_node->name, "CPU stage metadata preparation failed");
-                            return false;
+                            if (!ctx || ctx->deviceId() != stage_device)
+                            {
+                                notifyStageFailure(run_node->name, "CPU metadata preparation requires its exact context");
+                                return false;
+                            }
+                            if (!run_node->stage->prepareGraphLaunch(ctx, nullptr))
+                            {
+                                notifyStageFailure(run_node->name, "CPU stage metadata preparation failed");
+                                return false;
+                            }
+                        }
+                        if (need_wave_coherence)
+                        {
+                            std::string prepared_error;
+                            if (!run_node->stage->validatePreparedWeights(&prepared_error))
+                            {
+                                LOG_ERROR("[DeviceGraphExecutor] Prepared weight validation failed for stage '"
+                                          << run_node->name << "': " << prepared_error);
+                                notifyStageFailure(run_node->name, prepared_error);
+                                return false;
+                            }
+                            if (arena_)
+                            {
+                                StageBufferContract &contract = wave_contracts[k - i];
+                                contract = run_node->stage->bufferContract();
+                                if (!validatePreparedWeightBindings(*run_node, contract, stage_device))
+                                {
+                                    notifyStageFailure(run_node->name, "prepared weight binding validation failed");
+                                    return false;
+                                }
+                                if (!contract.empty())
+                                {
+                                    if (policy.coherence)
+                                    {
+                                        for (const auto &binding : contract.allArenaReads())
+                                        {
+                                            if (written_in_wave.find(static_cast<int>(binding.id)) == written_in_wave.end() &&
+                                                !arena_->prepareForRead(binding.id, stage_device, nullptr))
+                                            {
+                                                LOG_ERROR("[DeviceGraphExecutor] Arena prepareForRead failed for "
+                                                          << bufferIdName(binding.id) << " in stage '" << run_node->name << "'");
+                                                notifyStageFailure(run_node->name, "arena prepareForRead failed");
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    if (policy.weight_coherence && !run_node->weights_cohered)
+                                    {
+                                        for (auto *weight : contract.weight_tensors)
+                                        {
+                                            if (auto *tb = dynamic_cast<TensorBase *>(weight))
+                                                TransferEngine::prepareHostInput(tb);
+                                        }
+                                        run_node->weights_cohered = true;
+                                    }
+                                    if (policy.coherence)
+                                    {
+                                        for (const auto &binding : contract.writesRequiringPrepare())
+                                        {
+                                            if (!arena_->prepareForWrite(binding.id, stage_device, nullptr))
+                                            {
+                                                LOG_ERROR("[DeviceGraphExecutor] Arena prepareForWrite failed for "
+                                                          << bufferIdName(binding.id) << " in stage '" << run_node->name << "'");
+                                                notifyStageFailure(run_node->name, "arena prepareForWrite failed");
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    for (const auto &binding : contract.allWrites())
+                                        written_in_wave.insert(static_cast<int>(binding.id));
+                                }
+                            }
                         }
                         run_node->stage->prepareForRetainedTeam(ctx);
                         if (k + 1u < run_end &&
@@ -3328,7 +3432,33 @@ namespace llaminar2
                         notifyStageFailure(schedule[fidx].node->name, "retained CPU team stage execution returned false");
                         return false;
                     }
-                    stats_.total_stages_executed += (run_end - i);
+                    if (need_wave_coherence)
+                    {
+                        if (arena_ && policy.mark_dirty)
+                        {
+                            for (size_t k = i; k < run_end; ++k)
+                            {
+                                auto *run_node = schedule[k].node;
+                                const auto &contract = wave_contracts[k - i];
+                                if (contract.empty())
+                                    continue;
+                                const DeviceId stage_device = run_node->device.is_valid()
+                                    ? run_node->device
+                                    : run_node->stage->device();
+                                for (const auto &binding : contract.allWrites())
+                                {
+                                    if (run_node->is_final_output)
+                                        arena_->markWritten(binding.id, stage_device, nullptr);
+                                    else
+                                        arena_->markWrittenFlagsOnly(binding.id, stage_device);
+                                }
+                            }
+                        }
+                        for (size_t k = i; k < run_end; ++k)
+                            graph.markCompleted(schedule[k].node->name);
+                    }
+                    if (!policy.profiling)
+                        stats_.total_stages_executed += (run_end - i);
                     i = run_end - 1u;
                     continue;
                 }
@@ -3342,6 +3472,14 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphExecutor] Invalid node at schedule index " << i);
                 notifyStageFailure("(invalid)", "invalid node in execution schedule");
                 return false;
+            }
+
+            if (retained_cpu_team_eligible)
+            {
+                LOG_DEBUG("[DeviceGraphExecutor] Standalone CPU stage index=" << i
+                          << " name=" << node->name
+                          << " type=" << computeStageTypeName(node->stage->type())
+                          << " mode=" << static_cast<int>(node->stage->cpuRetainedTeamMode()));
             }
 
             if (cancellationRequested(node->name))

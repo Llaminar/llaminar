@@ -14,6 +14,8 @@
 #pragma once
 
 #include "execution/compute_stages/IComputeStage.h"
+#include "execution/moe/CpuRoutedExpertStoragePolicy.h"
+#include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
 #include "kernels/nemochonk/NemoChonkMegakernelABI.h"
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
@@ -27,7 +29,10 @@
 
 namespace llaminar2
 {
+    class CpuRoutedExpertStorageCache;
+    class IKVCache;
     class PooledKVBlockForward;
+
     /** @brief Matrix operand reference resolved before capture (direct ITensorGemm, PreparedWeightStore, or TensorBase). */
     struct NemoChonkMatrixRef
     {
@@ -61,6 +66,21 @@ namespace llaminar2
         TensorBase *routed_norm_w = nullptr;
         NemoChonkMatrixRef latent_up{};
         float rms_eps = 1e-5f;
+    };
+
+    /** @brief Optional CPU exact-shortcut router parameters to launch SSD expert prefetch before mixer compute. */
+    struct NemoChonkCPUShortcutPrefetchParams
+    {
+        std::shared_ptr<CpuRoutedExpertStorageCache> storage_cache;
+        std::shared_ptr<cpu::nemochonk::CPUShortcutRouteHandoff> handoff;
+        CpuRoutedExpertAccessPhase access_phase = CpuRoutedExpertAccessPhase::Decode;
+        NemoChonkMatrixRef router_w{};
+        TensorBase *router_bias = nullptr;
+        int num_experts = 0;
+        int top_k = 0;
+        float expert_scale = 3.16f;
+        bool expert_norm = true;
+        bool router_bias_on_logits = false;
     };
 
     /** @brief Persistent cooperative GDP (P=3) megakernel stage. */
@@ -116,10 +136,13 @@ namespace llaminar2
             int h_local = 0;
             int d_k = 128;
             int d_v = 64;
+            int batch_size = 1;
             int max_rows = 1;
             const std::int32_t *device_live_rows = nullptr;
             float rms_eps = 1e-5f;
             float decay_min = -100.0f;
+            bool verifier_serial_mode = false;
+            NemoChonkCPUShortcutPrefetchParams cpu_shortcut_prefetch{};
         };
 
         explicit NemoChonkGDPMegakernelStage(Params params);
@@ -135,11 +158,45 @@ namespace llaminar2
         bool hasVerifierStateCapture() const override { return params_.save_mtp_snapshot; }
         bool requiresVerifierStateCaptureForPublication() const override { return params_.save_mtp_snapshot; }
         bool restoreVerifierStateCaptureRow(int row, void *stream = nullptr) override;
+        bool restoreVerifierStateCaptureRows(const int *rows, int requests, void *stream = nullptr) override;
         /** @brief Plan the copies that give the live state back the saved state after its last accepted row. */
         bool planCPUVerifierStateRestoreRows(const int *rows, int requests,
                                              std::vector<CPUVerifierStateRestorePlan> &plans) override;
         bool restoreVerifierStateCaptureRowFromDeviceIndex(std::span<const int> device_row_index_view, void *stream) override;
         void clearVerifierStateCaptureBindingAfterPublication() override {}
+        bool hasDynamicParams() const override { return !params_.device.is_gpu(); }
+        void updateDynamicParams(int /*pos_offset*/, int seq_len) override
+        {
+            if (params_.device.is_gpu() || seq_len <= 0 || inv_.device_live_rows || has_prefill_replay_rows_)
+                return;
+            int total_rows = std::max(1, params_.batch_size) * seq_len;
+            if (!params_.requests.empty())
+            {
+                int req_rows = 0;
+                for (const auto &r : params_.requests)
+                    req_rows += r.rows;
+                total_rows = req_rows > 0 ? req_rows : (static_cast<int>(params_.requests.size()) * seq_len);
+            }
+            params_.max_rows = total_rows;
+            inv_.max_rows = total_rows;
+        }
+        bool hasPrefillReplayParams() const override { return !params_.device.is_gpu(); }
+        void updatePrefillReplayParams(const PrefillReplayParams &p) override
+        {
+            if (params_.device.is_gpu() || inv_.device_live_rows)
+                return;
+            if (p.real_seq_len > 0)
+            {
+                const int total_rows = std::max(1, params_.batch_size) * p.real_seq_len;
+                params_.max_rows = total_rows;
+                inv_.max_rows = total_rows;
+                has_prefill_replay_rows_ = true;
+            }
+            else
+            {
+                has_prefill_replay_rows_ = false;
+            }
+        }
 
     protected:
         StageDumpInfo buildDumpInfoImpl() const override { return StageDumpInfo{}; }
@@ -147,7 +204,9 @@ namespace llaminar2
     private:
         Params params_;
         nemochonk::GDPMegakernelInvocation inv_{};
+        cpu::nemochonk::CPUShortcutPrefetchContext cpu_shortcut_ctx_{};
         bool bound_ = false;
+        bool has_prefill_replay_rows_ = false;
         void bindInvocation();
     };
 
@@ -207,14 +266,18 @@ namespace llaminar2
             int idx_dim = 128;
             int idx_top_k = 2048;
             int max_seq_len = 8192;
+            int batch_size = 1;
             int max_rows = 1;
             int past_len = 0;
             const std::int32_t *device_live_rows = nullptr;
             const std::int32_t *device_past_len = nullptr;
             int *device_cached_tokens_mut = nullptr;
             int *device_ring_head_mut = nullptr;
+            IKVCache *cpu_kv_cache = nullptr;
             float rms_eps = 1e-5f;
             float ln_eps = 1e-6f;
+            bool verifier_serial_mode = false;
+            NemoChonkCPUShortcutPrefetchParams cpu_shortcut_prefetch{};
         };
 
         explicit NemoChonkMQADSAMegakernelStage(Params params);
@@ -227,6 +290,61 @@ namespace llaminar2
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
         std::uint64_t graphCaptureVariantSignature() const override;
+        bool hasDynamicParams() const override { return !params_.device.is_gpu(); }
+        void updateDynamicParams(int pos_offset, int seq_len) override
+        {
+            if (params_.device.is_gpu())
+                return;
+            if (!inv_.device_past_len && pos_offset >= 0 && !has_prefill_replay_rows_)
+            {
+                params_.past_len = pos_offset;
+                inv_.past_len = pos_offset;
+            }
+            if (seq_len > 0 && !inv_.device_live_rows && !has_prefill_replay_rows_)
+            {
+                const int total_rows = !params_.seats.empty()
+                                           ? (static_cast<int>(params_.seats.size()) * seq_len)
+                                           : (std::max(1, params_.batch_size) * seq_len);
+                params_.max_rows = total_rows;
+                inv_.max_rows = total_rows;
+            }
+        }
+        void updateDynamicPositionIds(const int *position_ids, int seq_len) override
+        {
+            if (!params_.device.is_gpu() && !inv_.device_past_len && !has_prefill_replay_rows_ &&
+                position_ids && seq_len > 0 && position_ids[0] >= 0)
+            {
+                params_.past_len = position_ids[0];
+                inv_.past_len = position_ids[0];
+            }
+        }
+        bool hasPrefillReplayParams() const override { return !params_.device.is_gpu(); }
+        void updatePrefillReplayParams(const PrefillReplayParams &p) override
+        {
+            if (params_.device.is_gpu())
+                return;
+            if (!inv_.device_past_len && p.token_offset >= 0)
+            {
+                params_.past_len = p.token_offset;
+                inv_.past_len = p.token_offset;
+            }
+            if (!inv_.device_live_rows)
+            {
+                if (p.real_seq_len > 0)
+                {
+                    const int total_rows = !params_.seats.empty()
+                                               ? (static_cast<int>(params_.seats.size()) * p.real_seq_len)
+                                               : (std::max(1, params_.batch_size) * p.real_seq_len);
+                    params_.max_rows = total_rows;
+                    inv_.max_rows = total_rows;
+                    has_prefill_replay_rows_ = true;
+                }
+                else
+                {
+                    has_prefill_replay_rows_ = false;
+                }
+            }
+        }
 
     protected:
         StageDumpInfo buildDumpInfoImpl() const override { return StageDumpInfo{}; }
@@ -234,7 +352,9 @@ namespace llaminar2
     private:
         Params params_;
         nemochonk::MQADSAMegakernelInvocation inv_{};
+        cpu::nemochonk::CPUShortcutPrefetchContext cpu_shortcut_ctx_{};
         bool bound_ = false;
+        bool has_prefill_replay_rows_ = false;
         void bindInvocation();
     };
 
@@ -284,11 +404,18 @@ namespace llaminar2
             bool routed_fast_cuda_hot = false; ///< Every routed expert is CUDA hot-path NativeQuantised.
             int resolved_expert_intermediate = 0; ///< Expert intermediate width observed from routed descriptors.
 
+            /// Optional CPU SSD routed-expert cache (when managing layer_idx, static routed tables are omitted).
+            std::shared_ptr<CpuRoutedExpertStorageCache> cpu_expert_storage_cache;
+            std::shared_ptr<cpu::nemochonk::CPUShortcutRouteHandoff> cpu_shortcut_handoff;
+            int next_moe_layer_idx = -1;
+            CpuRoutedExpertAccessPhase cpu_access_phase = CpuRoutedExpertAccessPhase::Decode;
+
             int d_model = 3072;
             int d_latent = 768;
             int num_experts = 512;
             int top_k = 10;
             int expert_intermediate = 0;
+            int batch_size = 1;
             int max_rows = 1;
             const std::int32_t *device_live_rows = nullptr;
             float rms_eps = 1e-5f;
@@ -296,6 +423,7 @@ namespace llaminar2
             float expert_scale = 3.16f;
             bool expert_norm = true;
             bool router_bias_on_logits = false;
+            bool verifier_serial_mode = false;
         };
 
         explicit NemoChonkFFNMoEMegakernelStage(Params params);
@@ -308,6 +436,32 @@ namespace llaminar2
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
         std::uint64_t graphCaptureVariantSignature() const override;
+        bool hasDynamicParams() const override { return !params_.device.is_gpu(); }
+        void updateDynamicParams(int /*pos_offset*/, int seq_len) override
+        {
+            if (params_.device.is_gpu() || seq_len <= 0 || inv_.device_live_rows || has_prefill_replay_rows_)
+                return;
+            const int total_rows = std::max(1, params_.batch_size) * seq_len;
+            params_.max_rows = total_rows;
+            inv_.max_rows = total_rows;
+        }
+        bool hasPrefillReplayParams() const override { return !params_.device.is_gpu(); }
+        void updatePrefillReplayParams(const PrefillReplayParams &p) override
+        {
+            if (params_.device.is_gpu() || inv_.device_live_rows)
+                return;
+            if (p.real_seq_len > 0)
+            {
+                const int total_rows = std::max(1, params_.batch_size) * p.real_seq_len;
+                params_.max_rows = total_rows;
+                inv_.max_rows = total_rows;
+                has_prefill_replay_rows_ = true;
+            }
+            else
+            {
+                has_prefill_replay_rows_ = false;
+            }
+        }
 
     protected:
         StageDumpInfo buildDumpInfoImpl() const override { return StageDumpInfo{}; }
@@ -315,7 +469,9 @@ namespace llaminar2
     private:
         Params params_;
         nemochonk::FFNMoEMegakernelInvocation inv_{};
+        cpu::nemochonk::CPUFFNMoEStorageContext cpu_storage_ctx_{};
         bool bound_ = false;
+        bool has_prefill_replay_rows_ = false;
         void bindInvocation();
     };
 
@@ -353,10 +509,12 @@ namespace llaminar2
 
             int d_model = 3072;
             int d_latent = 768;
+            int batch_size = 1;
             int max_rows = 1;
             const std::int32_t *device_live_rows = nullptr;
             int *device_cached_tokens_mut = nullptr;
             int *device_ring_head_mut = nullptr;
+            IKVCache *cpu_kv_cache = nullptr;
             int max_ctx = 0;
             float rms_eps = 1e-5f;
         };
@@ -371,6 +529,32 @@ namespace llaminar2
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
         std::uint64_t graphCaptureVariantSignature() const override;
+        bool hasDynamicParams() const override { return !params_.device.is_gpu(); }
+        void updateDynamicParams(int /*pos_offset*/, int seq_len) override
+        {
+            if (params_.device.is_gpu() || seq_len <= 0 || inv_.device_live_rows || has_prefill_replay_rows_)
+                return;
+            const int total_rows = std::max(1, params_.batch_size) * seq_len;
+            params_.max_rows = total_rows;
+            inv_.max_rows = total_rows;
+        }
+        bool hasPrefillReplayParams() const override { return !params_.device.is_gpu(); }
+        void updatePrefillReplayParams(const PrefillReplayParams &p) override
+        {
+            if (params_.device.is_gpu() || inv_.device_live_rows)
+                return;
+            if (p.real_seq_len > 0)
+            {
+                const int total_rows = std::max(1, params_.batch_size) * p.real_seq_len;
+                params_.max_rows = total_rows;
+                inv_.max_rows = total_rows;
+                has_prefill_replay_rows_ = true;
+            }
+            else
+            {
+                has_prefill_replay_rows_ = false;
+            }
+        }
 
     protected:
         StageDumpInfo buildDumpInfoImpl() const override { return StageDumpInfo{}; }
@@ -379,6 +563,7 @@ namespace llaminar2
         Params params_;
         nemochonk::HeadMTPMegakernelInvocation inv_{};
         bool bound_ = false;
+        bool has_prefill_replay_rows_ = false;
         void bindInvocation();
     };
 

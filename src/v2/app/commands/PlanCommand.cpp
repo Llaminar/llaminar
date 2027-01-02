@@ -12,6 +12,7 @@
 #include "config/OrchestrationConfigParser.h"
 #include "config/OrchestrationConfigDocument.h"
 #include "config/OrchestrationPlanningPolicy.h"
+#include "loaders/ModelFileScatter.h"
 #include "planning/AutomaticPlanningStartup.h"
 #include "utils/Logger.h"
 
@@ -132,6 +133,8 @@ namespace llaminar2
 
         try
         {
+            // Ensure peer hosts have local GGUF/PLE files before storage-read benchmarking.
+            (void)ModelFileScatter::ensureLocalModelFiles(session.context(), request);
             // Both frontends keep discovery intact through evidence gathering;
             // only the common startup authority opens/prices the model on root.
             const auto startup = AutomaticPlanningStartup::run(request, session.inventory(), session.context());

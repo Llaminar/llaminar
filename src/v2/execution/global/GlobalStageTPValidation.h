@@ -164,8 +164,20 @@ namespace llaminar2
                     // authenticated above and never becomes a LocalTP vector.
                     std::vector<DeviceId> allocators;
                     for(const auto& endpoint:original->participants) allocators.push_back(endpoint.toLocalDeviceId());
-                    const auto assignment=TensorParallelConfig::equalSplit(action.tp_domain_size,
-                        model.headCount(),model.headCountKV(),model.feedForwardLength(),model.vocabSize(),allocators);
+                    const auto assignment = [&]() {
+                        if (model.architecture() == "deepseek4")
+                        {
+                            const auto *source = model.ggufDirectory();
+                            if (!source)
+                                throw std::invalid_argument("DeepSeek-V4 global CPU stage requires an original GGUF directory");
+                            const DeepSeekV4Config exact(*source);
+                            const auto geom = DeepSeekV4MemoryGeometry::fromConfig(exact);
+                            return DeepSeekV4TensorParallelGeometry::partition(geom, action.tp_domain_size)
+                                .bindParticipants(allocators, model.feedForwardLength(), model.vocabSize());
+                        }
+                        return TensorParallelConfig::equalSplit(action.tp_domain_size,
+                            model.headCount(),model.headCountKV(),model.feedForwardLength(),model.vocabSize(),allocators);
+                    }();
                     require(assignment.worldSize()==action.tp_domain_size &&
                         assignment.forRank(action.tp_rank_in_domain).device==action.device.toLocalDeviceId(),
                         "original CPU model assignment");

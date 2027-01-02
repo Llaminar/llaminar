@@ -18,11 +18,13 @@
 #include "ModelLoader.h"
 #include "ImmutableRowTablePolicy.h"
 #include "ImmutableRowTableHostPlacement.h"
+#include "ImmutableRowTableSourceRange.h"
 #include "HostImmutableRowOwnerObservation.h"
 #include "../planning/PhysicalMemoryAuthority.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -149,7 +151,8 @@ public:
                       ImmutableRowTableStoragePolicy policy,
                       DeviceId host_device,
                       std::shared_ptr<PhysicalMemoryAuthority> memory,
-                      ImmutableRowTableHostPlacement host_placement);
+                      ImmutableRowTableHostPlacement host_placement,
+                      std::optional<ImmutableRowTableSourceRange> source_range = std::nullopt);
     /** @brief Retire all mappings and RAM before releasing their physical lease. */
     ~ImmutableRowTable();
     ImmutableRowTable(const ImmutableRowTable &) = delete;
@@ -182,6 +185,8 @@ public:
 
     /** @return Source descriptor retained for type-correct row decoding. */
     [[nodiscard]] const ImmutableRowTableSource &source() const noexcept;
+    /** @return Materialized source range for CPU fixed-head RAM shards, or nullopt for whole tables. */
+    [[nodiscard]] std::optional<ImmutableRowTableSourceRange> sourceRange() const noexcept;
     /** @return Actual immutable RAM/mmap choice admitted for this shared table. */
     [[nodiscard]] ImmutableRowStorage storage() const noexcept;
     /** @return Sealed RAM locality; mmap page-cache locality remains Linux-owned. */

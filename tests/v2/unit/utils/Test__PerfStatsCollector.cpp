@@ -11,6 +11,7 @@
 #include "utils/DebugEnv.h"
 #include "utils/KernelProfiler.h"
 #include "utils/KVCacheProfiler.h"
+#include "utils/LlaminarPaths.h"
 #include "utils/Logger.h"
 #include "utils/WeightLoadingProfiler.h"
 #include "utils/ProductionParityEvidence.h"
@@ -1515,7 +1516,8 @@ TEST(Test__PerfStatsCollector, TerminalSidecarUsesTheSameRankAndDisabledPathAuth
         }
         {
             ScopedEnv json("LLAMINAR_PERF_STATS_JSON", "1");
-            EXPECT_EQ(PerfStatsCollector::jsonExportPath(), rank_value > 0 ? "" : "/tmp/llaminar_perf_stats.json");
+            EXPECT_EQ(PerfStatsCollector::jsonExportPath(),
+                      rank_value > 0 ? "" : paths::defaultPerfStatsJsonPath());
         }
         {
             ScopedEnv json("LLAMINAR_PERF_STATS_JSON", "/tmp/owned-perf.json");

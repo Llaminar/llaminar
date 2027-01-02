@@ -48,17 +48,20 @@ class DraftBlockAttentionStage final : public IComputeStage
 public:
     /** @brief Bind fixed work over one layer's read-only committed ring segment. */
     DraftBlockAttentionStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-        std::size_t layer, const BufferArena &arena, const std::int32_t *step)
+        std::size_t layer, const BufferArena &arena, const std::int32_t *step, int queryRows = 0)
         : IComputeStage(owner->device()), owner_(std::move(owner)),
           q_(root(arena, B::DSPARK_QUERY, device())), kv_(root(arena, B::DSPARK_KV, device())),
           positions_(root(arena, B::DSPARK_POSITIONS, device())), ring_(root(arena, B::DSPARK_RING, device())),
           out_(root(arena, B::DSPARK_ATTN, device())), decoded_(root(arena, B::DSPARK_CPU_DECODED_CONTEXT, device())),
           sinks_(*owner_->stage(layer, S::AttentionSinks).tensor), ringOffset_(layer * owner_->manifest().contextLayout().stageBytes()),
           scale_(1.f / std::sqrt(static_cast<float>(owner_->manifest().kvFormat().headDim))), step_(step),
-          pending_(step ? &root(arena, B::NEXTN_PENDING_RAW, device()) : nullptr)
+          pending_(step ? &root(arena, B::NEXTN_PENDING_RAW, device()) : nullptr),
+          queryRows_(queryRows > 0 ? queryRows : owner_->manifest().blockSize())
     {
         require((owner_->manifest().method() == DrafterMethod::LearnedNextN) == (step_ != nullptr),
                 "only a NextN draft row is ordered by a proposal step");
+        require(queryRows_ > 0 && queryRows_ <= owner_->manifest().blockSize(),
+                "draft attention query rows must lie within the admitted block");
         require(sinks_.native_type() == TensorType::FP32 && sinks_.raw_data() &&
                 sinks_.size_bytes() == sizeof(float) * owner_->manifest().block().heads,
                 "sink weight must be the exact manifested FP32 row");
@@ -78,7 +81,8 @@ public:
                 .query = static_cast<const float *>(q_.raw_data()), .key = static_cast<const float *>(kv_.raw_data()),
                 .ring = static_cast<const std::uint8_t *>(ring_.raw_data()) + ringOffset_,
                 .pending = static_cast<std::uint8_t *>(pending_->raw_mutable_data()),
-                .sinks = static_cast<const float *>(sinks_.raw_data()), .output = static_cast<float *>(out_.raw_mutable_data())},
+                .sinks = static_cast<const float *>(sinks_.raw_data()), .output = static_cast<float *>(out_.raw_mutable_data()),
+                .arithmetic = deepseek4::DeepSeekV4AttentionArithmetic::TileBF16WithFP32Totals},
                 {static_cast<float *>(decoded_.raw_mutable_data()), decoded_.size_bytes() / sizeof(float)});
             return true;
         }
@@ -87,11 +91,16 @@ public:
             .rope = m.rope(), .positions = static_cast<const std::int32_t *>(positions_.raw_data()),
             .query = static_cast<const float *>(q_.raw_data()), .blockKV = static_cast<const float *>(kv_.raw_data()),
             .ring = static_cast<const std::uint8_t *>(ring_.raw_data()) + ringOffset_,
-            .sinks = static_cast<const float *>(sinks_.raw_data()), .output = static_cast<float *>(out_.raw_mutable_data())},
+            .sinks = static_cast<const float *>(sinks_.raw_data()), .output = static_cast<float *>(out_.raw_mutable_data()),
+            .queryRows = queryRows_,
+            .arithmetic = deepseek4::DeepSeekV4AttentionArithmetic::TileBF16WithFP32Totals},
             {static_cast<float *>(decoded_.raw_mutable_data()), decoded_.size_bytes() / sizeof(float)});
         return true;
     }
 
+    /** @return Noncausal block attention runs inside the retained OpenMP team on CPU. */
+    CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+    { return device().is_cpu() ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None; }
     /** @return Base attention category; this stage has a distinct draft-only name and contract. */
     ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
     /** @return Fixed noncausal draft attention stage. */
@@ -116,6 +125,7 @@ protected:
     {
         StageDumpInfo result;
         result.addScalarInt("block_rows", owner_->manifest().blockSize());
+        result.addScalarInt("query_rows", queryRows_);
         result.addScalarInt("window", owner_->manifest().window());
         return result;
     }
@@ -128,6 +138,7 @@ private:
     float scale_; ///< Original head-width normalization.
     const std::int32_t *step_; ///< NextN proposal index, absent for a DSpark block.
     TensorBase *pending_; ///< NextN proposal records.
+    int queryRows_; ///< Live query rows (<= blockSize; Track 113 terminal-layer exact trimming).
 };
 } // namespace
 
@@ -155,7 +166,7 @@ std::array<GraphArenaStorageEntry, 13> makeDSparkCPUDraftAttentionWorkspace(
 
 std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std::string &predecessor,
     const std::string &prefix, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    std::size_t layer, const BufferArena &arena, const std::int32_t *step)
+    std::size_t layer, const BufferArena &arena, const std::int32_t *step, int terminalQueryRows)
 {
     require(owner && owner->device().is_cpu() && arena.isAllocated() && !prefix.empty() && graph.getNode(predecessor),
             "missing prepared sidecar, materialized arena or original predecessor");
@@ -165,6 +176,8 @@ std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std:
     auto &store = *owner->manager_->preparedWeightStore();
     const auto &g = m.block();
     const int rows = m.blockSize(), hidden = m.hidden(), hd = m.kvFormat().headDim;
+    const int liveQueryRows = (terminalQueryRows > 0 && !step) ? terminalQueryRows : rows;
+    require(liveQueryRows > 0 && liveQueryRows <= rows, "terminal query rows must lie in [1, blockSize]");
     const auto inventory = makeDSparkCPUDraftAttentionWorkspace(m, device);
     const auto &ring = root(arena, B::DSPARK_RING, device);
     require(ring.native_type() == TensorType::INT32 && ring.size_bytes() == m.contextLayout().ringBytes(),
@@ -188,40 +201,41 @@ std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std:
         for (const auto &dep : deps) graph.addDependency(node, dep);
         return node;
     };
-    const auto primitive = [&](const char *name, Ops::Operation op, std::initializer_list<std::string> deps) {
+    const auto primitiveRows = [&](const char *name, int opRows, Ops::Operation op, std::initializer_list<std::string> deps) {
         return add(name, std::make_unique<Ops>(Ops::Params{
-            .device_id = device, .rows = {rows, std::nullopt}, .operation = std::move(op)}), deps);
+            .device_id = device, .rows = {opRows, std::nullopt}, .operation = std::move(op)}), deps);
     };
-    const auto projection = [&](const char *name, S role, FloatBinding x, FloatBinding y,
-                                int k, int n, const std::string &dep) {
+    const auto projectionRows = [&](const char *name, int opRows, S role, FloatBinding x, FloatBinding y,
+                                    int k, int n, const std::string &dep) {
         const auto &w = owner->stage(layer, role);
         require(w.prepared && w.prepared->device == device && w.prepared->binding_id == w.binding_id && store.gemmKernel(*w.prepared) &&
                 w.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(n), static_cast<std::size_t>(k)},
                 "draft projection is not prepared on this participant");
         return add(name, std::make_unique<DSparkCPUExactProjectionStage>(GEMMStage::Params{
-            .device_id = device, .A = x.tensor, .B = w.tensor, .C = y.tensor, .m = rows, .n = n, .k = k,
+            .device_id = device, .A = x.tensor, .B = w.tensor, .C = y.tensor, .m = opRows, .n = n, .k = k,
             .a_buffer_id = x.buffer, .c_buffer_id = y.buffer, .prepared_ref = w.prepared, .prepared_store = &store}, owner), {dep});
     };
     const auto gain = [&](S role) { return ImmutableWeightBinding(*owner->stage(layer, role).tensor); };
     const auto native = [&](S role) { return DeepSeekV4NativeWeightBinding(*owner->stage(layer, role).tensor); };
-    const auto mix = primitive(".hc_mix", Ops::GroupedProjection{1, g.hcMix, g.hcWidth, native(S::HCAttnFn), trunk, mixes}, {predecessor});
-    const auto norm = primitive(".hc_read", Ops::HCRead{.hc = g.hc, .hidden = hidden, .head = false,
+    // Track 113 tight_rows: pre-attention HC and KV stay at all blockRows so every live query sees all B temporary keys.
+    const auto mix = primitiveRows(".hc_mix", rows, Ops::GroupedProjection{1, g.hcMix, g.hcWidth, native(S::HCAttnFn), trunk, mixes}, {predecessor});
+    const auto norm = primitiveRows(".hc_read", rows, Ops::HCRead{.hc = g.hc, .hidden = hidden, .head = false,
         .normEps = m.normEps(), .hcEps = g.hcEps, .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations,
         .trunk = trunk, .mixes = mixes, .scale = gain(S::HCAttnScale), .base = gain(S::HCAttnBase), .gain = gain(S::AttentionNorm),
         .mixed = std::nullopt, .output = normalized, .post = post, .comb = comb}, {mix});
-    const auto qa = projection(".q_a", S::QueryA, normalized, queryRank, hidden, g.queryRank, norm);
-    const auto qr = primitive(".q_a_norm", Ops::HeadNormRope{1, g.queryRank, true, m.normEps(), gain(S::QueryANorm), {.ropeDim = 0},
+    const auto qa = projectionRows(".q_a", liveQueryRows, S::QueryA, normalized, queryRank, hidden, g.queryRank, norm);
+    const auto qr = primitiveRows(".q_a_norm", liveQueryRows, Ops::HeadNormRope{1, g.queryRank, true, m.normEps(), gain(S::QueryANorm), {.ropeDim = 0},
         false, ActivationQuant::None, std::nullopt, queryRank}, {qa});
-    const auto qb = projection(".q_b", S::QueryB, queryRank, queries, g.queryRank, g.queryWidth, qr);
-    const auto q = primitive(".q_norm_rope", Ops::HeadNormRope{g.heads, hd, true, m.normEps(), std::nullopt, m.rope(),
+    const auto qb = projectionRows(".q_b", liveQueryRows, S::QueryB, queryRank, queries, g.queryRank, g.queryWidth, qr);
+    const auto q = primitiveRows(".q_norm_rope", liveQueryRows, Ops::HeadNormRope{g.heads, hd, true, m.normEps(), std::nullopt, m.rope(),
         false, ActivationQuant::None, positions, queries}, {qb});
-    const auto kvProjected = projection(".kv", S::KV, normalized, kv, hidden, hd, norm);
-    const auto kvRope = primitive(".kv_norm_rope", Ops::HeadNormRope{1, hd, true, m.normEps(), gain(S::KVNorm), m.rope(),
+    const auto kvProjected = projectionRows(".kv", rows, S::KV, normalized, kv, hidden, hd, norm);
+    const auto kvRope = primitiveRows(".kv_norm_rope", rows, Ops::HeadNormRope{1, hd, true, m.normEps(), gain(S::KVNorm), m.rope(),
         false, ActivationQuant::FP8NopeBF16Rope, positions, kv}, {kvProjected});
-    const auto attention = add(".block_attention", std::make_unique<DraftBlockAttentionStage>(owner, layer, arena, step), {q, kvRope});
-    const auto oa = primitive(".wo_a", Ops::GroupedProjection{g.outputGroups, g.outputRank, g.queryWidth / g.outputGroups,
+    const auto attention = add(".block_attention", std::make_unique<DraftBlockAttentionStage>(owner, layer, arena, step, liveQueryRows), {q, kvRope});
+    const auto oa = primitiveRows(".wo_a", liveQueryRows, Ops::GroupedProjection{g.outputGroups, g.outputRank, g.queryWidth / g.outputGroups,
         native(S::AttentionOutputA), attended, outputRank}, {attention});
-    const auto ob = projection(".wo_b", S::AttentionOutputB, outputRank, output, g.outputWidth, hidden, oa);
-    return primitive(".hc_write", Ops::HCWrite{g.hc, hidden, output, post, comb, trunk, trunk}, {ob});
+    const auto ob = projectionRows(".wo_b", liveQueryRows, S::AttentionOutputB, outputRank, output, g.outputWidth, hidden, oa);
+    return primitiveRows(".hc_write", liveQueryRows, Ops::HCWrite{g.hc, hidden, output, post, comb, trunk, trunk}, {ob});
 }
 } // namespace llaminar2::deepseek4

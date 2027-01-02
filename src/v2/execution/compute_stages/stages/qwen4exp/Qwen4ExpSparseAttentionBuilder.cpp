@@ -360,6 +360,9 @@ std::vector<std::string> Qwen4ExpSparseAttentionBuilder::appendRequests(ComputeG
         attention.executionPhase=p.executionPhase;
         attention.retainedMtpCandidateRows=p.retainedMtpCandidateRows;
         attention.kvRotation=c.kvRotation;
+        attention.cpuTiledPrefill=c.device.is_cpu() &&
+            p.executionPhase==ForwardExecutionPhase::Prefill &&
+            p.projectionArithmetic==Qwen4ExpProjectionArithmetic::Ordinary;
         attention.keyRotarySource=p.rotarySource==qwen4exp::QwenSparseRotarySource::AnalyticTheta ?
             qwen4exp::QwenSparseRotarySource::CanonicalEngineTheta : p.rotarySource;
         if(c.keyPolicy.transformsOnRead() && p.rotarySource==qwen4exp::QwenSparseRotarySource::TablePlanes) {
