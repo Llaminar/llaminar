@@ -1906,6 +1906,9 @@ bool OrchestrationRunner::buildExecutionPlan()
                 if (note->used) LOG_INFO("DeepSeek V4: " << note->text);
                 else LOG_WARN("DeepSeek V4: " << note->text);
             }
+            // The initialization vote ends every rank, so a refused server loads nothing anywhere.
+            if (const auto refusal = resolved.serveRefusal(*planning_model_metadata_); !refusal.empty())
+                return setError("Serving is refused: " + refusal);
             if (!resolved.pipelineStages().empty())
             {
                 // Movement storage is not the authority locus. Singleton

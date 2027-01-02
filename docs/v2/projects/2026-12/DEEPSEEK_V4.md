@@ -48,7 +48,7 @@ builds tiny random checkpoints that carry every structural feature, and
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
 | One ROCm participant (`--device rocm:N`) | Experimental. Text on one GPU that holds the whole model, `UD-Q8_K_XL` only: the resident programs need floating-point dense weights and one quantised codebook per layer. Every other published quant has quantised dense weights and is rejected while the graph is built. Each layer records three resident programs (before attention, attention, after attention) plus the shortlist: 158 prefill nodes per bucket for 43 layers. An executable forward without its row owner is an error; there is no unfused path. Any split with another device, a ROCm expert tier or hosted experts is rejected at plan admission: `DeepSeek V4: ROCm runs the whole model on one GPU; …`. `--mmproj` and drafters are rejected or unavailable on ROCm. |
 | Speculative decoding | One CPU participant, with either drafter: DSpark (Vision-Exp) or learned NextN (V4-Flash). An embedded drafter is used automatically; on every other placement the target runs without it and a warning says why, and an explicit `--mtp` or `--mtp-model` is a startup error. Methods, export and evidence: [speculative decoding](DEEPSEEK_V4_SPECULATIVE.md). |
-| More than one request per graph | CPU server: any `--parallel`, also with image prompts. Compressed rows and index keys live in the pages of the shared pool, the raw window and the compressor carry in the seat of each request. With several requests a drafter is not used. Elsewhere rejected (`exactly one request per graph`). |
+| More than one request per graph | CPU server: any `--parallel`, also with image prompts. Compressed rows and index keys live in the pages of the shared pool, the raw window and the compressor carry in the seat of each request. With several requests a drafter is not used. CUDA server whose one or several cards hold every expert: seats of a paged session. With experts on other devices, `serve` is refused before loading, for any `--parallel`. Elsewhere rejected (`exactly one request per graph`). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
 
 Generic code reads these rules from one typed record, `src/v2/models/ModelCapabilities.h`
@@ -71,10 +71,12 @@ llaminar2 serve -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf -
   --moe-continuation-dense-policy tensor-parallel --moe-residency-maintenance off
 ```
 
-Two CUDA participants with two CPU expert shards (tested text configuration):
+Two CUDA participants with two CPU expert shards (tested text configuration). `benchmark` and `oneshot` run on this
+placement. **`serve` does not yet:** it has no serving session with CPU experts and refuses before it loads the model
+([#172](https://github.com/Llaminar/llaminar/issues/172)). To serve, keep every expert on the GPUs, as in the example above.
 
 ```bash
-llaminar2 serve -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf \
+llaminar2 benchmark -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf \
   -c 33024 --threads 32 --no-mtp --no-prefix-cache --tp-allreduce-precision fp32 \
   --prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096 \
   --expert-tier 'main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded;max-experts-per-layer=192' \

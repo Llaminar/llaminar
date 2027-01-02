@@ -36,6 +36,7 @@
 #include "planning/PlanningModelMetadata.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "../../mocks/MockModelContext.h"
+#include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 
 #include <gtest/gtest.h>
 
@@ -271,6 +272,52 @@ TEST(DeepSeekV4TopologyAdmission, SingleDeviceContinuationOverlaysRemainAdmitted
             EXPECT_TRUE(result.valid) << "rank " << rank << ": " << result.toString();
         }
     }
+}
+
+/** @test A server learns before loading that its placement has no serving bodies; the same placement stays open to other commands. */
+TEST(DeepSeekV4TopologyAdmission, ServeIsRefusedFromTheResolvedPlanBeforeLoading)
+{
+    auto directory = test::deepSeekV4MetadataFixture(512, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 512});
+    for (auto &tensor : directory.tensors)
+        if (tensor.name.ends_with("_exps.weight"))
+        {
+            // CPU and CUDA shards need experts with native source blocks.
+            tensor.type = GGUFTensorType::Q8_0;
+            tensor.size_bytes = tensor.size_bytes / 4 / 32 * 34;
+        }
+    const PlanningModelMetadata model(ModelMemoryProfile::fromGGUF(directory), 3);
+    const std::vector<std::string> cards{"--no-mtp", "--moe-continuation-dense-policy", "tensor-parallel", "--tp-allreduce-precision",
+        "fp32", "--moe-residency-maintenance", "off", "--expert-tier",
+        "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded"};
+    const auto with = [&](std::vector<std::string> more) { auto all = cards; all.insert(all.end(), more.begin(), more.end()); return all; };
+    struct Case { std::vector<std::string> arguments; int cuda; int ranks; const char *refusal; };
+    const std::vector<Case> cases{
+        {{"--no-mtp", "--device", "cpu:7"}, 0, 1, ""},
+        {{"--no-mtp", "--device", "cuda:0"}, 1, 1, ""},
+        {cards, 2, 1, ""},
+        {with({"--expert-tier", "capacity=cpu:7,cpu:4;priority=10;scope=node_local;expert_compute=tensor-sharded"}), 2, 2,
+            "2 CUDA cards share the experts with 2 CPU shards"},
+        {{"--no-mtp", "--expert-tier", "accelerator=cuda:0;priority=0", "--expert-tier", "capacity=cpu:7,cpu:4;priority=10"}, 1, 2,
+            "2 expert tier(s) in 2 domain(s)"},
+    };
+    ExecutionPlanBuilder builder;
+    for (const auto &entry : cases)
+        for (const int parallel : {1, 4})
+            for (int rank = 0; rank < entry.ranks; ++rank)
+            {
+                SCOPED_TRACE(testing::Message() << entry.arguments.back() << " parallel " << parallel << " rank " << rank);
+                auto config = parse(entry.arguments);
+                const auto refusal = [&]() -> std::string {
+                    try { return ResolvedRankOrchestration::resolve(config, model, inventory(entry.ranks, entry.cuda), builder, rank).serveRefusal(model); }
+                    catch (const std::invalid_argument &error) { return error.what(); }
+                };
+                EXPECT_EQ(refusal(), "") << "only a server is refused";
+                config.serve_mode = true;
+                config.batch_size = parallel;
+                const auto text = refusal();
+                if (*entry.refusal) EXPECT_NE(text.find(entry.refusal), std::string::npos) << text;
+                else EXPECT_EQ(text, "");
+            }
 }
 
 /** @test Authored local pipeline stages are rejected with the pipeline diagnostic. */

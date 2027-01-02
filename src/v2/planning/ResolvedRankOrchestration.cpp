@@ -21,6 +21,7 @@
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "planning/DeepSeekV4DenseTPAdmission.h"
 #include "planning/WeightShardGeometry.h"
+#include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include "models/ModelCapabilities.h"
@@ -136,6 +137,14 @@ namespace llaminar2
             }
             return foundDown;
         }
+    }
+
+    /** @return Why no server runs on CUDA cards that share the experts with CPU shards, and what to do instead. */
+    static std::string mappedServeRefusal(const deepseek4::MappedShardDomain &mapped)
+    {
+        return std::to_string(mapped.continuation.participants.size()) + " CUDA cards share the experts with " +
+            std::to_string(mapped.service.participants.size()) + " CPU shards, and serving with CPU experts is not implemented yet. "
+            "benchmark and oneshot run on this placement; to serve, keep every expert on the CUDA cards (one --expert-tier)";
     }
 
     deepseek4::DenseTPAdmission deepseek4::DenseTPAdmission::bind(const MoERoutedExpertPlacementPlan &plan,
@@ -928,6 +937,9 @@ namespace llaminar2
         }
         if (profile.deepseek_v4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))
         {
+            // Say what is missing, not that a graph takes one request.
+            if (const auto mapped = deepseek4::MappedShardDomain::bind(*overlay); mapped && config.serve_mode && rank_plan.runtime.batch_size > 1)
+                throw std::invalid_argument("Serving is refused: " + mappedServeRefusal(*mapped));
             // Other declared expert policies do not acquire a dense assignment;
             // topology admission rejects them instead of reinterpreting them.
             auto [bound, assignment] = deepseek4::DenseTPAdmission::bind(*overlay, model, config,
@@ -962,5 +974,42 @@ namespace llaminar2
                                          std::move(overlay_execution), authority.disposition);
         result.speculation_note_ = std::move(speculation_note);
         return result;
+    }
+
+    std::string ResolvedRankOrchestration::serveRefusal(const PlanningModelMetadata &model) const
+    {
+        const auto &runtime = rank_plan_.runtime;
+        if (!config_.serve_mode || runtime.gpu_serving_group_seats > 0) return {};
+        const auto *overlay = config_.moe_routed_expert_plan.get();
+        // An expert-only rank gives the reason of the devices that compute the dense layers.
+        auto owner = rank_plan_.primary_device;
+        if (overlay)
+            if (const auto domain = std::ranges::find(overlay->domains, overlay->continuation_domain, &RoutedExpertDomain::name);
+                domain != overlay->domains.end() && !domain->participants.empty())
+                owner = domain->participants.front();
+        const auto device = owner.toLocalDeviceId();
+        const std::string &architecture = model.memoryProfile().architecture;
+        const bool block_drafter = rank_plan_.speculation && (rank_plan_.speculation->method() == DrafterMethod::DSparkBlock ||
+            rank_plan_.speculation->method() == DrafterMethod::LearnedNextN);
+        std::string reason = runtime.gpu_serving_group_refusal;
+        if (reason.empty() && overlay)
+        {
+            if (const auto mapped = deepseek4::MappedShardDomain::bind(*overlay))
+                reason = mappedServeRefusal(*mapped);
+            else
+                reason = "a server needs one CUDA expert tier that holds every expert; this placement has " +
+                    std::to_string(overlay->routed_tiers.size()) + " expert tier(s) in " + std::to_string(overlay->domains.size()) + " domain(s)";
+        }
+        else if (reason.empty())
+        {
+            const bool whole = device.is_cuda() && pipeline_stages_.empty() && !global_pipeline_ && !rank_plan_.usesGlobalTP() &&
+                !rank_plan_.usesLocalTP() && !rank_plan_.usesLocalPP() && !rank_plan_.usesPipelineParallel();
+            reason = gpuServingRefusal({.serving = true, .cuda_cards = whole ? 1 : 0, .mtp = retainsMTPGraphCapacity(runtime.mtp),
+                .drafter = static_cast<bool>(rank_plan_.speculation), .block_drafter = block_drafter, .architecture = architecture});
+            if (reason.empty()) return {};
+        }
+        if (auto refusal = oneAtATimeGPUServingRefusal(architecture, device.is_gpu(), device.is_cuda(), reason); !refusal.empty())
+            return refusal;
+        return oneAtATimeGPUDrafterRefusal(block_drafter && device.is_gpu(), reason);
     }
 }
